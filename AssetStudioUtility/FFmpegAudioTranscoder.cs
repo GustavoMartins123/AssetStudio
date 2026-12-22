@@ -35,6 +35,8 @@ internal static unsafe class FFmpegAudioTranscoder
         AVPacket* packet = null;
         AVFrame* frame = null;
         FileStream? outputStream = null;
+        bool createdOutput = false;
+        bool succeeded = false;
 
         try
         {
@@ -113,6 +115,7 @@ internal static unsafe class FFmpegAudioTranscoder
             }
 
             outputStream = File.Create(outputPath);
+            createdOutput = true;
             WriteWavHeader(outputStream, outputSampleRate, outputChannels, 0);
 
             long totalOutputSamples = 0;
@@ -196,6 +199,7 @@ internal static unsafe class FFmpegAudioTranscoder
             var durationMs = outputSampleRate > 0
                 ? (long)(totalOutputSamples * 1000.0 / outputSampleRate)
                 : 0;
+            succeeded = true;
             return new AudioTranscodeResult(true, durationMs, null);
         }
         catch (OperationCanceledException)
@@ -209,6 +213,19 @@ internal static unsafe class FFmpegAudioTranscoder
         finally
         {
             outputStream?.Dispose();
+            if (createdOutput && !succeeded)
+            {
+                try
+                {
+                    if (File.Exists(outputPath))
+                    {
+                        File.Delete(outputPath);
+                    }
+                }
+                catch
+                {
+                }
+            }
             if (frame != null)
             {
                 ffmpeg.av_frame_free(&frame);
@@ -258,28 +275,47 @@ internal static unsafe class FFmpegAudioTranscoder
         }
 
         var inputLayout = codecContext->ch_layout;
-        if (inputLayout.nb_channels <= 0)
-        {
-            ffmpeg.av_channel_layout_default(&inputLayout, Math.Max(1, outputChannels));
-        }
-
+        bool initializedInputLayout = false;
         AVChannelLayout outputLayout = default;
-        ffmpeg.av_channel_layout_default(&outputLayout, outputChannels);
-
-        ffmpeg.av_opt_set_chlayout(swrContext, "in_chlayout", &inputLayout, 0);
-        ffmpeg.av_opt_set_int(swrContext, "in_sample_rate", inputSampleRate, 0);
-        ffmpeg.av_opt_set_sample_fmt(swrContext, "in_sample_fmt", codecContext->sample_fmt, 0);
-        ffmpeg.av_opt_set_chlayout(swrContext, "out_chlayout", &outputLayout, 0);
-        ffmpeg.av_opt_set_int(swrContext, "out_sample_rate", outputSampleRate, 0);
-        ffmpeg.av_opt_set_sample_fmt(swrContext, "out_sample_fmt", AVSampleFormat.AV_SAMPLE_FMT_S16, 0);
-
-        if (ffmpeg.swr_init(swrContext) < 0)
+        bool initializedOutputLayout = false;
+        try
         {
-            ffmpeg.swr_free(&swrContext);
-            return null;
-        }
+            if (inputLayout.nb_channels <= 0)
+            {
+                ffmpeg.av_channel_layout_default(&inputLayout, Math.Max(1, outputChannels));
+                initializedInputLayout = true;
+            }
 
-        return swrContext;
+            ffmpeg.av_channel_layout_default(&outputLayout, outputChannels);
+            initializedOutputLayout = true;
+
+            ffmpeg.av_opt_set_chlayout(swrContext, "in_chlayout", &inputLayout, 0);
+            ffmpeg.av_opt_set_int(swrContext, "in_sample_rate", inputSampleRate, 0);
+            ffmpeg.av_opt_set_sample_fmt(swrContext, "in_sample_fmt", codecContext->sample_fmt, 0);
+            ffmpeg.av_opt_set_chlayout(swrContext, "out_chlayout", &outputLayout, 0);
+            ffmpeg.av_opt_set_int(swrContext, "out_sample_rate", outputSampleRate, 0);
+            ffmpeg.av_opt_set_sample_fmt(swrContext, "out_sample_fmt", AVSampleFormat.AV_SAMPLE_FMT_S16, 0);
+
+            if (ffmpeg.swr_init(swrContext) < 0)
+            {
+                ffmpeg.swr_free(&swrContext);
+                return null;
+            }
+
+            return swrContext;
+        }
+        finally
+        {
+            if (initializedOutputLayout)
+            {
+                ffmpeg.av_channel_layout_uninit(&outputLayout);
+            }
+
+            if (initializedInputLayout)
+            {
+                ffmpeg.av_channel_layout_uninit(&inputLayout);
+            }
+        }
     }
 
     private static int DecodePacket(

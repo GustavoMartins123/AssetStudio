@@ -20,7 +20,7 @@ public sealed class DefaultAtomicUpdateProcessLauncher : IAtomicUpdateProcessLau
     public void LaunchDetached(ProcessStartInfo startInfo)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
-        var process = Process.Start(startInfo);
+        using var process = Process.Start(startInfo);
         if (process == null)
         {
             throw new InvalidOperationException($"Failed to launch update applier process '{startInfo.FileName}'.");

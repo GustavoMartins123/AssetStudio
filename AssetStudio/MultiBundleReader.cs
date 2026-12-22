@@ -269,13 +269,13 @@ namespace AssetStudio
             }
 
             var readers = new List<FileReader>(segments.Count);
-            using var sharedHandle = SharedFileHandle.Acquire(fullPath);
+            using var sharedHandleLease = SharedFileHandle.AcquireLease(fullPath);
             try
             {
                 for (int i = 0; i < segments.Count; i++)
                 {
                     var seg = segments[i];
-                    var subStream = new SubStream(sharedHandle, seg.Offset, seg.Size);
+                    var subStream = new SubStream(sharedHandleLease.Handle, seg.Offset, seg.Size);
                     readers.Add(new FileReader(FormatVirtualPath(fullPath, seg.Index), subStream));
                 }
 

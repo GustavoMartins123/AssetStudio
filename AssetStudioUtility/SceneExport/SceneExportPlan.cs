@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 
 namespace AssetStudio;
 
@@ -46,6 +47,48 @@ internal sealed record SceneExportPlan(string Name, string ScenePath, SceneExpor
         return types;
     }
 
+    private const int DefaultMemoryLimitPercent = 90;
+    private const long MemoryPressureCollectIntervalMs = 5000;
+    private static long s_lastPressureCollectTickMs;
+
+    internal static bool TryRelieveMemoryPressureIfNeeded()
+    {
+        int limitPercent = DefaultMemoryLimitPercent;
+        string? configured = Environment.GetEnvironmentVariable("ASSETSTUDIO_MEMORY_LIMIT_PERCENT");
+        if (int.TryParse(configured, out int parsed) && parsed > 0)
+        {
+            limitPercent = Math.Min(parsed, 100);
+        }
+
+        if (limitPercent >= 100)
+        {
+            return false;
+        }
+
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        if (info.HighMemoryLoadThresholdBytes <= 0 || info.MemoryLoadBytes <= 0)
+        {
+            return false;
+        }
+
+        int loadPercent = (int)Math.Ceiling(info.MemoryLoadBytes * 100d / info.HighMemoryLoadThresholdBytes);
+        if (loadPercent < limitPercent)
+        {
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        long previous = Interlocked.Read(ref s_lastPressureCollectTickMs);
+        if (now - previous < MemoryPressureCollectIntervalMs
+            || Interlocked.CompareExchange(ref s_lastPressureCollectTickMs, now, previous) != previous)
+        {
+            return false;
+        }
+
+        GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
+        return true;
+    }
+
     internal static void ReleaseConvertedSources(IReadOnlyList<GameObject> roots,
         IReadOnlyList<SerializedFile>? files, Action? onConversionCompleted, bool spillStorage)
     {
@@ -54,8 +97,7 @@ internal sealed record SceneExportPlan(string Name, string ScenePath, SceneExpor
         if (spillStorage)
         {
             SkiaSharp.SKGraphics.PurgeAllCaches();
-            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            TryRelieveMemoryPressureIfNeeded();
         }
     }
 }

@@ -1770,10 +1770,48 @@ public sealed class UnityEditorRoundtripAutomationService
                 return (false, errors);
             }
 
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit(60_000);
-            cancellationToken.ThrowIfCancellationRequested();
+            using var cancelReg = cancellationToken.Register(() =>
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            });
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+            bool exited = proc.WaitForExit(60_000);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                try { proc.WaitForExit(5_000); } catch { }
+                AsyncTaskObserver.Observe(stdoutTask, "UnityEditorRoundtrip.StubCompileStdoutCancel");
+                AsyncTaskObserver.Observe(stderrTask, "UnityEditorRoundtrip.StubCompileStderrCancel");
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if (!exited)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                try { proc.WaitForExit(5_000); } catch { }
+                AsyncTaskObserver.Observe(stdoutTask, "UnityEditorRoundtrip.StubCompileStdoutTimeout");
+                AsyncTaskObserver.Observe(stderrTask, "UnityEditorRoundtrip.StubCompileStderrTimeout");
+                errors.Add("Stub compilation check timed out after 60 seconds.");
+                return (false, errors);
+            }
+
+            var drainTask = System.Threading.Tasks.Task.WhenAll(stdoutTask, stderrTask);
+            string stdout;
+            string stderr;
+            if (drainTask.Wait(TimeSpan.FromSeconds(5)))
+            {
+                stdout = stdoutTask.GetAwaiter().GetResult();
+                stderr = stderrTask.GetAwaiter().GetResult();
+            }
+            else
+            {
+                AsyncTaskObserver.Observe(stdoutTask, "UnityEditorRoundtrip.StubCompileStdoutDrainTimeout");
+                AsyncTaskObserver.Observe(stderrTask, "UnityEditorRoundtrip.StubCompileStderrDrainTimeout");
+                stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+                stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+            }
 
             if (proc.ExitCode != 0)
             {

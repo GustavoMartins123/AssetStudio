@@ -13,6 +13,27 @@ namespace AssetStudio
     /// </summary>
     public sealed class SharedFileHandle : IDisposable
     {
+        /// <summary>
+        /// Single-use disposable lease representing one acquired reference on a <see cref="SharedFileHandle"/>.
+        /// Disposing the lease releases that reference exactly once.
+        /// </summary>
+        public sealed class Lease : IDisposable
+        {
+            private SharedFileHandle? handle;
+
+            internal Lease(SharedFileHandle handle)
+            {
+                this.handle = handle ?? throw new ArgumentNullException(nameof(handle));
+            }
+
+            public SharedFileHandle Handle => Volatile.Read(ref handle) ?? throw new ObjectDisposedException(nameof(Lease));
+
+            public void Dispose()
+            {
+                Interlocked.Exchange(ref handle, null)?.Release();
+            }
+        }
+
         private static readonly object RegistryLock = new object();
         private static readonly Dictionary<string, SharedFileHandle> ActiveHandles =
             new Dictionary<string, SharedFileHandle>(
@@ -66,6 +87,10 @@ namespace AssetStudio
             ownerDisposed = hasExplicitOwner ? 0 : 1;
         }
 
+        /// <summary>
+        /// Acquires a shared reference to the file handle. Callers must pair each call with
+        /// <see cref="Release"/>, or use <see cref="AcquireLease"/> for <c>using</c> scopes.
+        /// </summary>
         public static SharedFileHandle Acquire(string filePath)
         {
             if (string.IsNullOrWhiteSpace(filePath))
@@ -87,6 +112,15 @@ namespace AssetStudio
             }
         }
 
+        /// <summary>
+        /// Acquires a shared reference wrapped in a single-use disposable <see cref="Lease"/>.
+        /// </summary>
+        public static Lease AcquireLease(string filePath) => new Lease(Acquire(filePath));
+
+        /// <summary>
+        /// Increments the reference count. Callers must pair each call with <see cref="Release"/>,
+        /// or use <see cref="CreateLease"/> for <c>using</c> scopes.
+        /// </summary>
         public SharedFileHandle AddRef()
         {
             lock (RegistryLock)
@@ -98,6 +132,11 @@ namespace AssetStudio
                 return this;
             }
         }
+
+        /// <summary>
+        /// Increments the reference count and returns a single-use disposable <see cref="Lease"/>.
+        /// </summary>
+        public Lease CreateLease() => new Lease(AddRef());
 
         private bool TryAddRefUnderLock()
         {
@@ -189,6 +228,10 @@ namespace AssetStudio
             return remaining;
         }
 
+        /// <summary>
+        /// Releases the constructor-owned reference once. References obtained via <see cref="Acquire"/>
+        /// or <see cref="AddRef"/> must be released via <see cref="Release"/> or a <see cref="Lease"/>.
+        /// </summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref ownerDisposed, 1) == 0)

@@ -107,7 +107,6 @@ internal sealed class ModelTextureQueue(ImageFormat imageFormat)
 
         try
         {
-            long transientEncodedBytesSinceGc = 0;
             for (int batchStart = 0; batchStart < items.Count; batchStart += batchSize)
             {
                 int batchEnd = Math.Min(batchStart + batchSize, items.Count);
@@ -186,7 +185,6 @@ internal sealed class ModelTextureQueue(ImageFormat imageFormat)
                     {
                         var (offset, length) = store.AppendFromMemoryStream(stream);
                         Textures.Add(new ImportedTexture(store, offset, length, texName));
-                        transientEncodedBytesSinceGc += length;
                     }
                     else
                     {
@@ -204,12 +202,9 @@ internal sealed class ModelTextureQueue(ImageFormat imageFormat)
                     }
                 }
 
-                if (store != null && transientEncodedBytesSinceGc >= 128L * 1024 * 1024)
+                if (store != null && SceneExportPlan.TryRelieveMemoryPressureIfNeeded())
                 {
-                    transientEncodedBytesSinceGc = 0;
                     SkiaSharp.SKGraphics.PurgeAllCaches();
-                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                 }
             }
         }

@@ -600,30 +600,6 @@ namespace AssetStudio
             catch
             {
             }
-
-            GC.SuppressFinalize(this);
-        }
-
-        ~ExportBinaryBlobStore()
-        {
-            try
-            {
-                _stream?.Dispose();
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                if (!string.IsNullOrEmpty(TempFilePath) && File.Exists(TempFilePath))
-                {
-                    File.Delete(TempFilePath);
-                }
-            }
-            catch
-            {
-            }
         }
     }
 

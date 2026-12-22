@@ -22,8 +22,59 @@ namespace AssetStudio
             : StringComparison.Ordinal;
         private static readonly ConcurrentDictionary<string, string> MergedSplitFallbackPaths =
             new ConcurrentDictionary<string, string>(PathKeyComparer);
+        private static readonly ConcurrentDictionary<string, byte> SessionStagingTempFiles =
+            new ConcurrentDictionary<string, byte>(PathKeyComparer);
+        private static readonly ConcurrentDictionary<string, byte> SessionFallbackFiles =
+            new ConcurrentDictionary<string, byte>(PathKeyComparer);
+        private static readonly ConcurrentDictionary<string, byte> SessionFallbackDirs =
+            new ConcurrentDictionary<string, byte>(PathKeyComparer);
 
         public static void ClearMergedSplitFallbackPaths() => MergedSplitFallbackPaths.Clear();
+
+        /// <summary>
+        /// Best-effort cleanup of split-merge staging files and temporary merged fallback artifacts
+        /// created by the current session, plus any empty split-merge temp directories.
+        /// </summary>
+        public static void CleanupSessionTempArtifacts()
+        {
+            foreach (var tempFile in SessionStagingTempFiles.Keys.ToArray())
+            {
+                SessionStagingTempFiles.TryRemove(tempFile, out _);
+                TryDeleteFile(tempFile);
+            }
+
+            var fallbackFilesToDelete = new HashSet<string>(PathKeyComparer);
+            foreach (var fallbackFile in SessionFallbackFiles.Keys.ToArray())
+            {
+                SessionFallbackFiles.TryRemove(fallbackFile, out _);
+                fallbackFilesToDelete.Add(fallbackFile);
+            }
+
+            foreach (var kvp in MergedSplitFallbackPaths.ToArray())
+            {
+                if (MergedSplitFallbackPaths.TryRemove(kvp.Key, out var mapped) && !string.IsNullOrEmpty(mapped))
+                {
+                    fallbackFilesToDelete.Add(mapped);
+                }
+            }
+
+            foreach (var file in fallbackFilesToDelete)
+            {
+                TryDeleteFile(file);
+            }
+
+            foreach (var dir in SessionFallbackDirs.Keys.ToArray())
+            {
+                SessionFallbackDirs.TryRemove(dir, out _);
+                TryDeleteDirectoryIfEmpty(dir);
+            }
+
+            var splitMergeRoot = Path.Combine(Path.GetTempPath(), "AssetStudio", "SplitMerge");
+            TryDeleteEmptySubdirectoriesAndRoot(splitMergeRoot);
+
+            var stagingRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_SplitStaging");
+            TryDeleteDirectoryIfEmpty(stagingRoot);
+        }
 
         public static bool TryGetMergedSplitFallbackPath(string destFull, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? fallbackPath)
         {
@@ -89,12 +140,13 @@ namespace AssetStudio
                 }
 
                 var fallbackDest = GetFallbackMergedPath(destPath, destFile);
+                var fallbackDir = Path.GetDirectoryName(fallbackDest);
                 try
                 {
-                    var fallbackDir = Path.GetDirectoryName(fallbackDest);
                     if (!string.IsNullOrEmpty(fallbackDir))
                     {
                         Directory.CreateDirectory(fallbackDir);
+                        SessionFallbackDirs[fallbackDir] = 0;
                     }
                 }
                 catch (Exception ex)
@@ -106,12 +158,18 @@ namespace AssetStudio
 
                 if (TryMergePartsToTarget(orderedParts, fallbackDest, overwriteTarget: true, out _))
                 {
+                    SessionFallbackFiles[fallbackDest] = 0;
                     MergedSplitFallbackPaths[destKey] = fallbackDest;
                     Logger.Info($"Source directory '{destPath}' is not writable; merged split asset '{destFile}' to temporary path '{fallbackDest}'.");
                 }
                 else
                 {
                     MergedSplitFallbackPaths.TryRemove(destKey, out _);
+                    TryDeleteFile(fallbackDest);
+                    if (!string.IsNullOrEmpty(fallbackDir))
+                    {
+                        TryDeleteDirectoryIfEmpty(fallbackDir);
+                    }
                 }
             }
         }
@@ -217,6 +275,7 @@ namespace AssetStudio
             }
             var tmpPath = Path.Combine(tempStagingDir, Path.GetFileName(targetPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
             bool moved = false;
+            SessionStagingTempFiles[tmpPath] = 0;
 
             try
             {
@@ -266,6 +325,7 @@ namespace AssetStudio
             }
             finally
             {
+                SessionStagingTempFiles.TryRemove(tmpPath, out _);
                 if (!moved)
                 {
                     TryDeleteFile(tmpPath);
@@ -307,6 +367,47 @@ namespace AssetStudio
             catch
             {
                 // Best-effort cleanup of temporary merge file.
+            }
+        }
+
+        private static void TryDeleteDirectoryIfEmpty(string dirPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath))
+                {
+                    return;
+                }
+
+                using var entries = Directory.EnumerateFileSystemEntries(dirPath).GetEnumerator();
+                if (!entries.MoveNext())
+                {
+                    Directory.Delete(dirPath, recursive: false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryDeleteEmptySubdirectoriesAndRoot(string rootPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(rootPath) || !Directory.Exists(rootPath))
+                {
+                    return;
+                }
+
+                foreach (var subDir in Directory.EnumerateDirectories(rootPath))
+                {
+                    TryDeleteDirectoryIfEmpty(subDir);
+                }
+
+                TryDeleteDirectoryIfEmpty(rootPath);
+            }
+            catch
+            {
             }
         }
 

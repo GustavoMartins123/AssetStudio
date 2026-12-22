@@ -235,27 +235,14 @@ namespace AssetStudio
                 if (imported.MeshList != null)
                 {
                     BuildSkeletonGroups(imported.MeshList);
-                    long encodedFlatBytesSinceGc = 0;
                     for (int i = 0; i < imported.MeshList.Count; i++)
                     {
                         var mesh = imported.MeshList[i];
-                        long meshEstBytes = mesh?.SpilledFlatData != null
-                            ? (long)mesh.EffectiveVertexCount * 48L
-                            : 0L;
                         ExportMesh(mesh, i, morphByPath, morphByNode);
                         if (ReleaseImportedBuffersAfterEncode && mesh != null)
                         {
                             mesh.ReleaseMeshPayload();
-                        }
-                        if (ReleaseImportedBuffersAfterEncode && meshEstBytes > 0)
-                        {
-                            encodedFlatBytesSinceGc += meshEstBytes;
-                            if (encodedFlatBytesSinceGc >= 128L * 1024 * 1024)
-                            {
-                                encodedFlatBytesSinceGc = 0;
-                                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                            }
+                            SceneExportPlan.TryRelieveMemoryPressureIfNeeded();
                         }
                     }
                 }

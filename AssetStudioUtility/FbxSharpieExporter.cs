@@ -4,7 +4,6 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Runtime;
 using System.Text;
 using static AssetStudio.FbxStreamWriter;
 
@@ -323,14 +322,9 @@ namespace AssetStudio
 
             if (_exportMeshes && convert.MeshList != null)
             {
-                long decodedSpilledBytesSinceGc = 0;
                 for (int i = 0; i < convert.MeshList.Count; i++)
                 {
                     var mesh = convert.MeshList[i];
-                    long estSpilledBytes = mesh?.SpilledFlatData != null
-                        ? (long)mesh.EffectiveVertexCount * 48L
-                        : 0L;
-
                     ExportMesh(mesh, convert);
 
                     if (ReleaseImportedBuffersAfterEncode && mesh != null)
@@ -345,15 +339,9 @@ namespace AssetStudio
                         }
                     }
 
-                    if (ReleaseImportedBuffersAfterEncode && estSpilledBytes > 0)
+                    if (ReleaseImportedBuffersAfterEncode)
                     {
-                        decodedSpilledBytesSinceGc += estSpilledBytes;
-                        if (decodedSpilledBytesSinceGc >= 128L * 1024 * 1024)
-                        {
-                            decodedSpilledBytesSinceGc = 0;
-                            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                        }
+                        SceneExportPlan.TryRelieveMemoryPressureIfNeeded();
                     }
                 }
             }

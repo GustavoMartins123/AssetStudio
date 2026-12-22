@@ -10,6 +10,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace AssetStudio
 {
@@ -416,13 +417,28 @@ namespace AssetStudio
             nint decoderMemorySize,
             int threadMode);
 
+        private sealed class SafeNativeLibraryHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            public SafeNativeLibraryHandle(IntPtr existingHandle, bool ownsHandle = true)
+                : base(ownsHandle)
+            {
+                SetHandle(existingHandle);
+            }
+
+            protected override bool ReleaseHandle()
+            {
+                NativeLibrary.Free(handle);
+                return true;
+            }
+        }
+
         private sealed class NativeOodleBinding
         {
-            public IntPtr LibraryHandle { get; }
+            public SafeNativeLibraryHandle LibraryHandle { get; }
             public string LibraryPath { get; }
             public OodleLzDecompressDelegate Decompress { get; }
 
-            public NativeOodleBinding(IntPtr libraryHandle, string libraryPath, OodleLzDecompressDelegate decompress)
+            public NativeOodleBinding(SafeNativeLibraryHandle libraryHandle, string libraryPath, OodleLzDecompressDelegate decompress)
             {
                 LibraryHandle = libraryHandle;
                 LibraryPath = libraryPath;
@@ -431,6 +447,8 @@ namespace AssetStudio
         }
 
         private static readonly object NativeProbeLock = new();
+        private static readonly Dictionary<string, NativeOodleBinding> s_bindingsByPath = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         private static bool s_nativeProbed;
         private static NativeOodleBinding? s_nativeBinding;
         private static string? s_nativeProbeDiagnostic;
@@ -469,7 +487,13 @@ namespace AssetStudio
                 }
 
                 GetNativeBinding();
-                return s_nativeProbeDiagnostic
+                string? probeDiagnostic;
+                lock (NativeProbeLock)
+                {
+                    probeDiagnostic = s_nativeProbeDiagnostic;
+                }
+
+                return probeDiagnostic
                     ?? $"No native Oodle library was found. Supply a user-owned oo2core_* library via {LibraryPathEnvironmentVariable} or register a custom IBlockCompressionProvider.";
             }
         }
@@ -484,8 +508,14 @@ namespace AssetStudio
                 return true;
             }
 
+            string? probeDiagnostic;
+            lock (NativeProbeLock)
+            {
+                probeDiagnostic = s_nativeProbeDiagnostic;
+            }
+
             loadedLibraryPath = null;
-            diagnostic = s_nativeProbeDiagnostic
+            diagnostic = probeDiagnostic
                 ?? $"No native Oodle library was found. Set {LibraryPathEnvironmentVariable} to a user-supplied oo2core_* library path.";
             return false;
         }
@@ -546,8 +576,10 @@ namespace AssetStudio
             byte[] dstArray = BigArrayPool<byte>.Shared.Rent(Math.Max(1, destination.Length));
             GCHandle srcPin = default;
             GCHandle dstPin = default;
+            bool addedLibraryRef = false;
             try
             {
+                native.LibraryHandle.DangerousAddRef(ref addedLibraryRef);
                 compressed.CopyTo(srcArray);
                 srcPin = GCHandle.Alloc(srcArray, GCHandleType.Pinned);
                 dstPin = GCHandle.Alloc(dstArray, GCHandleType.Pinned);
@@ -580,6 +612,7 @@ namespace AssetStudio
             {
                 if (dstPin.IsAllocated) dstPin.Free();
                 if (srcPin.IsAllocated) srcPin.Free();
+                if (addedLibraryRef) native.LibraryHandle.DangerousRelease();
                 BigArrayPool<byte>.Shared.Return(dstArray);
                 BigArrayPool<byte>.Shared.Return(srcArray);
             }
@@ -604,6 +637,16 @@ namespace AssetStudio
                 foreach (var candidate in candidates)
                 {
                     tried.Add(candidate);
+                    string cacheKey = NormalizeLibraryKey(candidate);
+                    if (s_bindingsByPath.TryGetValue(cacheKey, out var cached)
+                        && !cached.LibraryHandle.IsClosed
+                        && !cached.LibraryHandle.IsInvalid)
+                    {
+                        s_nativeBinding = cached;
+                        s_nativeProbeDiagnostic = null;
+                        return cached;
+                    }
+
                     if (!NativeLibrary.TryLoad(candidate, out IntPtr handle))
                     {
                         continue;
@@ -611,12 +654,15 @@ namespace AssetStudio
 
                     if (NativeLibrary.TryGetExport(handle, "OodleLZ_Decompress", out IntPtr symPtr))
                     {
-                        s_nativeBinding = new NativeOodleBinding(
-                            handle,
+                        var safeHandle = new SafeNativeLibraryHandle(handle, ownsHandle: true);
+                        var binding = new NativeOodleBinding(
+                            safeHandle,
                             candidate,
                             Marshal.GetDelegateForFunctionPointer<OodleLzDecompressDelegate>(symPtr));
+                        s_bindingsByPath[cacheKey] = binding;
+                        s_nativeBinding = binding;
                         s_nativeProbeDiagnostic = null;
-                        return s_nativeBinding;
+                        return binding;
                     }
 
                     NativeLibrary.Free(handle);
@@ -626,6 +672,25 @@ namespace AssetStudio
                     $"Set {LibraryPathEnvironmentVariable} to a user-supplied oo2core_* library path or register a custom IBlockCompressionProvider.";
                 return null;
             }
+        }
+
+        private static string NormalizeLibraryKey(string candidate)
+        {
+            string trimmed = candidate.Trim();
+            if (Path.IsPathRooted(trimmed)
+                || trimmed.IndexOf(Path.DirectorySeparatorChar) >= 0
+                || trimmed.IndexOf(Path.AltDirectorySeparatorChar) >= 0)
+            {
+                try
+                {
+                    return Path.GetFullPath(trimmed);
+                }
+                catch
+                {
+                }
+            }
+
+            return trimmed;
         }
 
         private static List<string> BuildCandidateLibraryNames(string? envOverride)

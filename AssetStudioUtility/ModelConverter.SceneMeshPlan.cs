@@ -126,7 +126,6 @@ public partial class ModelConverter
         {
             // Release only data decoded by this export, as soon as its last renderer is converted.
             int totalGroups = meshGroupOrder.Count;
-            long releasedMeshBytesSinceGc = 0;
             for (int g = 0; g < totalGroups; g++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -152,19 +151,13 @@ public partial class ModelConverter
                 {
                     if (!wasProcessed)
                     {
-                        long releasedEst = mesh.EstimateProcessedByteSize();
-                        if (mesh.ReleaseProcessedData())
-                        {
-                            releasedMeshBytesSinceGc += releasedEst;
-                        }
+                        mesh.ReleaseProcessedData();
                     }
                 }
 
-                if (converter._tempBlobStore != null && releasedMeshBytesSinceGc >= 128L * 1024 * 1024)
+                if (converter._tempBlobStore != null)
                 {
-                    releasedMeshBytesSinceGc = 0;
-                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    SceneExportPlan.TryRelieveMemoryPressureIfNeeded();
                 }
 
                 if (totalRoots > 0 && ((g & 7) == 0 || g == totalGroups - 1))

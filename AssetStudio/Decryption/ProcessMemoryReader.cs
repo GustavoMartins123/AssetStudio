@@ -6,37 +6,96 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace AssetStudio
 {
     internal sealed class ProcessMemoryHandle : IDisposable
     {
-        private ProcessMemoryHandle(int processId, IntPtr nativeHandle, FileStream? memoryStream)
+        private SafeProcessHandle? _nativeHandle;
+        private FileStream? _memoryStream;
+        private int _disposed;
+
+        private ProcessMemoryHandle(int processId, SafeProcessHandle? nativeHandle, FileStream? memoryStream)
         {
             ProcessId = processId;
-            NativeHandle = nativeHandle;
-            MemoryStream = memoryStream;
+            _nativeHandle = nativeHandle;
+            _memoryStream = memoryStream;
         }
 
-        public static ProcessMemoryHandle FromNative(int processId, IntPtr nativeHandle) => new(processId, nativeHandle, null);
-        public static ProcessMemoryHandle FromStream(int processId, FileStream memoryStream) => new(processId, IntPtr.Zero, memoryStream);
+        public static ProcessMemoryHandle FromNative(int processId, IntPtr nativeHandle)
+        {
+            SafeProcessHandle? safeHandle = nativeHandle != IntPtr.Zero && nativeHandle != new IntPtr(-1)
+                ? new SafeProcessHandle(nativeHandle, ownsHandle: true)
+                : null;
+            return new ProcessMemoryHandle(processId, safeHandle, null);
+        }
+
+        public static ProcessMemoryHandle FromSafeHandle(int processId, SafeProcessHandle nativeHandle)
+        {
+            ArgumentNullException.ThrowIfNull(nativeHandle);
+            if (nativeHandle.IsInvalid)
+            {
+                nativeHandle.Dispose();
+                return new ProcessMemoryHandle(processId, null, null);
+            }
+
+            return new ProcessMemoryHandle(processId, nativeHandle, null);
+        }
+
+        public static ProcessMemoryHandle FromStream(int processId, FileStream memoryStream) => new(processId, null, memoryStream);
 
         public int ProcessId { get; }
-        public IntPtr NativeHandle { get; }
-        public FileStream? MemoryStream { get; }
+
+        public SafeProcessHandle? SafeNativeHandle
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _nativeHandle;
+            }
+        }
+
+        public IntPtr NativeHandle
+        {
+            get
+            {
+                ThrowIfDisposed();
+                SafeProcessHandle? handle = _nativeHandle;
+                return handle != null && !handle.IsInvalid && !handle.IsClosed
+                    ? handle.DangerousGetHandle()
+                    : IntPtr.Zero;
+            }
+        }
+
+        public FileStream? MemoryStream
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _memoryStream;
+            }
+        }
+
+        private void ThrowIfDisposed()
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        }
 
         public void Dispose()
         {
-            if (NativeHandle != IntPtr.Zero)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                CloseHandle(NativeHandle);
+                return;
             }
 
-            MemoryStream?.Dispose();
-        }
+            SafeProcessHandle? nativeHandle = Interlocked.Exchange(ref _nativeHandle, null);
+            nativeHandle?.Dispose();
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr handle);
+            FileStream? memoryStream = Interlocked.Exchange(ref _memoryStream, null);
+            memoryStream?.Dispose();
+        }
     }
 
     internal static class ProcessMemoryReader
@@ -69,19 +128,18 @@ namespace AssetStudio
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+        private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, int processId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr handle);
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ReadProcessMemory(SafeProcessHandle process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr bytesRead);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr bytesRead);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern int VirtualQueryEx(IntPtr process, IntPtr address, out MemoryBasicInformation info, IntPtr length);
+        private static extern int VirtualQueryEx(SafeProcessHandle process, IntPtr address, out MemoryBasicInformation info, IntPtr length);
 
         public static bool IsSupported => OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
 
@@ -110,17 +168,10 @@ namespace AssetStudio
 
             if (OperatingSystem.IsWindows())
             {
-                IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
-                if (handle != IntPtr.Zero)
+                using SafeProcessHandle handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+                if (!handle.IsInvalid)
                 {
-                    try
-                    {
-                        return GetExitCodeProcess(handle, out uint exitCode) && exitCode == StillActive;
-                    }
-                    finally
-                    {
-                        CloseHandle(handle);
-                    }
+                    return GetExitCodeProcess(handle, out uint exitCode) && exitCode == StillActive;
                 }
 
                 int error = Marshal.GetLastWin32Error();
@@ -194,9 +245,16 @@ namespace AssetStudio
             errorCode = 0;
             if (OperatingSystem.IsWindows())
             {
-                IntPtr process = OpenProcess(ProcessQueryInformation | ProcessVmRead, false, processId);
-                errorCode = process == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
-                return process == IntPtr.Zero ? null : ProcessMemoryHandle.FromNative(processId, process);
+                SafeProcessHandle process = OpenProcess(ProcessQueryInformation | ProcessVmRead, false, processId);
+                if (process.IsInvalid)
+                {
+                    errorCode = Marshal.GetLastWin32Error();
+                    process.Dispose();
+                    return null;
+                }
+
+                errorCode = 0;
+                return ProcessMemoryHandle.FromSafeHandle(processId, process);
             }
 
             if (!OperatingSystem.IsLinux())
@@ -285,13 +343,15 @@ namespace AssetStudio
 
         public static List<(long Address, long Size, long RegionEnd)> EnumerateReadableChunks(ProcessMemoryHandle handle, int chunkSize)
         {
+            ArgumentNullException.ThrowIfNull(handle);
+            SafeProcessHandle? safeHandle = handle.SafeNativeHandle;
             var chunks = new List<(long Address, long Size, long RegionEnd)>();
-            if (handle.NativeHandle != IntPtr.Zero)
+            if (safeHandle != null && !safeHandle.IsInvalid && !safeHandle.IsClosed)
             {
                 long address = 0;
                 while (address < 0x7FFFFFFFFFFFL)
                 {
-                    int result = VirtualQueryEx(handle.NativeHandle, (IntPtr)address, out MemoryBasicInformation info, (IntPtr)Marshal.SizeOf<MemoryBasicInformation>());
+                    int result = VirtualQueryEx(safeHandle, (IntPtr)address, out MemoryBasicInformation info, (IntPtr)Marshal.SizeOf<MemoryBasicInformation>());
                     if (result == 0)
                     {
                         break;
@@ -324,14 +384,16 @@ namespace AssetStudio
 
         public static bool TryRead(ProcessMemoryHandle handle, long address, byte[] buffer, int length)
         {
+            ArgumentNullException.ThrowIfNull(handle);
+            SafeProcessHandle? safeHandle = handle.SafeNativeHandle;
             if (length <= 0 || length > buffer.Length)
             {
                 return false;
             }
 
-            if (handle.NativeHandle != IntPtr.Zero)
+            if (safeHandle != null && !safeHandle.IsInvalid && !safeHandle.IsClosed)
             {
-                return ReadProcessMemory(handle.NativeHandle, (IntPtr)address, buffer, (IntPtr)length, out IntPtr read) && read.ToInt64() == length;
+                return ReadProcessMemory(safeHandle, (IntPtr)address, buffer, (IntPtr)length, out IntPtr read) && read.ToInt64() == length;
             }
 
             FileStream? stream = handle.MemoryStream;

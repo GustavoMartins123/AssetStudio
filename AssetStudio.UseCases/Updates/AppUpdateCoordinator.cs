@@ -35,6 +35,7 @@ public sealed record AppUpdateSnapshot(
 /// </summary>
 public sealed class AppUpdateCoordinator : IDisposable
 {
+    // Externally owned; callers manage the lifetime of _releaseClient.
     private readonly IGitHubReleaseClient _releaseClient;
     private readonly AppUpdateEnvironment _environment;
     private readonly Func<AppSettings> _loadSettings;
@@ -648,6 +649,8 @@ public sealed class AppUpdateCoordinator : IDisposable
             return;
         }
 
+        StateChanged = null;
+        StartupUpdatePromptRequested = null;
         CancelDownload();
         if (Volatile.Read(ref _activeOperations) == 0)
         {

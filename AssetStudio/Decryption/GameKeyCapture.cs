@@ -415,9 +415,10 @@ namespace AssetStudio
             }
 
             string prefix = Path.GetFullPath(target.GameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            foreach (Process process in Process.GetProcesses())
+            Process[] processes = Process.GetProcesses();
+            try
             {
-                using (process)
+                foreach (Process process in processes)
                 {
                     string? path = TryGetMainPath(process);
                     if (path != null
@@ -427,9 +428,16 @@ namespace AssetStudio
                         return true;
                     }
                 }
-            }
 
-            return false;
+                return false;
+            }
+            finally
+            {
+                foreach (Process process in processes)
+                {
+                    process.Dispose();
+                }
+            }
         }
 
         public static DecryptionProfile BuildProfile(GameCaptureTarget target, CapturedCipher cipher)
@@ -1036,24 +1044,7 @@ namespace AssetStudio
 
             public IReadOnlyList<CapturedProcessInfo> RefreshOwned()
             {
-                List<Process> processes = tracker.RefreshOwned();
-                var result = new List<CapturedProcessInfo>(processes.Count);
-                foreach (Process process in processes)
-                {
-                    try
-                    {
-                        result.Add(new CapturedProcessInfo(
-                            process.Id,
-                            SafeProcessName(process),
-                            TryGetMainPath(process),
-                            WorkingSet(process)));
-                    }
-                    catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
-                    {
-                    }
-                }
-
-                return result;
+                return tracker.RefreshOwned();
             }
 
             public bool IsProcessAlive(int processId)
@@ -1109,7 +1100,29 @@ namespace AssetStudio
                 launchedId = processId;
             }
 
-            public List<Process> RefreshOwned()
+            public IReadOnlyList<CapturedProcessInfo> RefreshOwned()
+            {
+                Process[] snapshot = RefreshOwnedProcessesCore();
+                var result = new List<CapturedProcessInfo>(snapshot.Length);
+                foreach (Process process in snapshot)
+                {
+                    try
+                    {
+                        result.Add(new CapturedProcessInfo(
+                            process.Id,
+                            SafeProcessName(process),
+                            TryGetMainPath(process),
+                            WorkingSet(process)));
+                    }
+                    catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+                    {
+                    }
+                }
+
+                return result;
+            }
+
+            private Process[] RefreshOwnedProcessesCore()
             {
                 var current = new List<Process>();
                 foreach (Process process in Process.GetProcesses())
@@ -1131,7 +1144,7 @@ namespace AssetStudio
 
                 owned.Clear();
                 owned.AddRange(current.OrderBy(process => IsAuxiliaryProcess(process) ? 1 : 0));
-                return owned;
+                return owned.Count == 0 ? Array.Empty<Process>() : owned.ToArray();
             }
 
             private static bool IsAuxiliaryProcess(Process process)
@@ -1140,7 +1153,7 @@ namespace AssetStudio
 
             public async Task CloseAllAsync()
             {
-                foreach (Process process in RefreshOwned())
+                foreach (Process process in RefreshOwnedProcessesCore())
                 {
                     try
                     {
@@ -1157,7 +1170,7 @@ namespace AssetStudio
                 var deadline = DateTime.UtcNow + CloseGrace;
                 while (DateTime.UtcNow < deadline)
                 {
-                    if (RefreshOwned().Count == 0)
+                    if (RefreshOwnedProcessesCore().Length == 0)
                     {
                         return;
                     }
@@ -1165,7 +1178,7 @@ namespace AssetStudio
                     await Task.Delay(500).ConfigureAwait(false);
                 }
 
-                foreach (Process process in RefreshOwned())
+                foreach (Process process in RefreshOwnedProcessesCore())
                 {
                     try
                     {

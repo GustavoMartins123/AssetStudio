@@ -7,6 +7,7 @@ using System.IO;
 using System.IO.Enumeration;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
@@ -65,6 +66,9 @@ namespace AssetStudio
         private static readonly HashSet<string> pluginLoadedVariantAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static string? selectedVariantAdapterId;
         private static readonly HashSet<string> loadedPluginAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, LoadedDecryptionPluginRecord> loadedPluginRecords =
+            new Dictionary<string, LoadedDecryptionPluginRecord>(StringComparer.OrdinalIgnoreCase);
+        private static long pluginGeneration;
         private static IStreamTransformProvider[] activePipeline = BuildDefaultPipeline();
 
         private static readonly byte[] encryptionMagic = Encoding.ASCII.GetBytes("Encryption");
@@ -705,79 +709,308 @@ namespace AssetStudio
             foreach (var dllPath in Directory.EnumerateFiles(directoryPath, "*.dll", SearchOption.TopDirectoryOnly)
                 .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
             {
-                string fullPath;
-                try
-                {
-                    fullPath = Path.GetFullPath(dllPath);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var loadContext = new DecryptionPluginLoadContext(fullPath);
-                    Assembly assembly = loadContext.LoadFromAssemblyPath(fullPath);
-                    Type[] exportedTypes;
-                    try
-                    {
-                        exportedTypes = assembly.GetExportedTypes();
-                    }
-                    catch (ReflectionTypeLoadException rtle)
-                    {
-                        exportedTypes = rtle.Types.Where(static t => t != null).Cast<Type>().ToArray();
-                    }
-
-                    foreach (var type in exportedTypes)
-                    {
-                        if (type.IsAbstract || type.IsInterface)
-                        {
-                            continue;
-                        }
-
-                        bool isProvider = typeof(IStreamTransformProvider).IsAssignableFrom(type);
-                        bool isVariantAdapter = typeof(IGameVariantAdapter).IsAssignableFrom(type);
-                        if (!isProvider && !isVariantAdapter)
-                        {
-                            continue;
-                        }
-
-                        var ctor = type.GetConstructor(Type.EmptyTypes);
-                        if (ctor == null)
-                        {
-                            continue;
-                        }
-
-                        var instance = Activator.CreateInstance(type);
-                        if (isProvider && instance is IStreamTransformProvider provider)
-                        {
-                            RegisterProvider(provider);
-                            loadedProviders++;
-                        }
-                        else if (isVariantAdapter && instance is IGameVariantAdapter variantAdapter)
-                        {
-                            RegisterVariantAdapter(variantAdapter);
-                            lock (providerLock)
-                            {
-                                pluginLoadedVariantAdapterIds.Add(variantAdapter.Id);
-                            }
-                            loadedProviders++;
-                        }
-                    }
-
-                    lock (providerLock)
-                    {
-                        loadedPluginAssemblies.Add(fullPath);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Failed to load decryption plugin '{Path.GetFileName(dllPath)}': {ex.Message}");
-                }
+                loadedProviders += LoadDecryptionPlugin(dllPath);
             }
 
             return loadedProviders;
+        }
+
+        public static int LoadDecryptionPlugin(string dllPath)
+        {
+            if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
+            {
+                return 0;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(dllPath);
+            }
+            catch
+            {
+                return 0;
+            }
+
+            UnloadDecryptionPlugin(fullPath);
+            return LoadSingleDecryptionPlugin(fullPath);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int LoadSingleDecryptionPlugin(string fullPath)
+        {
+            long startGeneration;
+            lock (providerLock)
+            {
+                startGeneration = pluginGeneration;
+            }
+
+            DecryptionPluginLoadContext? loadContext = null;
+            var record = new LoadedDecryptionPluginRecord(fullPath);
+            int loadedProviders = 0;
+            bool committed = false;
+
+            try
+            {
+                loadContext = new DecryptionPluginLoadContext(fullPath);
+                byte[] assemblyBytes = File.ReadAllBytes(fullPath);
+                Assembly assembly;
+                using (var stream = new MemoryStream(assemblyBytes, writable: false))
+                {
+                    assembly = loadContext.LoadFromStream(stream);
+                }
+
+                Type[] exportedTypes;
+                try
+                {
+                    exportedTypes = assembly.GetExportedTypes();
+                }
+                catch (ReflectionTypeLoadException rtle)
+                {
+                    exportedTypes = rtle.Types.Where(static t => t != null).Cast<Type>().ToArray();
+                }
+
+                foreach (var type in exportedTypes)
+                {
+                    if (type.IsAbstract || type.IsInterface)
+                    {
+                        continue;
+                    }
+
+                    bool isProvider = typeof(IStreamTransformProvider).IsAssignableFrom(type);
+                    bool isVariantAdapter = typeof(IGameVariantAdapter).IsAssignableFrom(type);
+                    if (!isProvider && !isVariantAdapter)
+                    {
+                        continue;
+                    }
+
+                    var ctor = type.GetConstructor(Type.EmptyTypes);
+                    if (ctor == null)
+                    {
+                        continue;
+                    }
+
+                    var instance = Activator.CreateInstance(type);
+                    if (instance == null)
+                    {
+                        continue;
+                    }
+
+                    if (isProvider && instance is IStreamTransformProvider provider)
+                    {
+                        RegisterProvider(provider);
+                        record.Providers.Add(provider);
+                        if (instance is IDisposable disposableProvider)
+                        {
+                            record.Disposables.Add(disposableProvider);
+                        }
+                        loadedProviders++;
+                    }
+                    else if (isVariantAdapter && instance is IGameVariantAdapter variantAdapter)
+                    {
+                        RegisterVariantAdapter(variantAdapter);
+                        lock (providerLock)
+                        {
+                            pluginLoadedVariantAdapterIds.Add(variantAdapter.Id);
+                        }
+                        record.VariantAdapters.Add(variantAdapter);
+                        if (instance is IDisposable disposableAdapter)
+                        {
+                            record.Disposables.Add(disposableAdapter);
+                        }
+                        loadedProviders++;
+                    }
+                }
+
+                if (loadedProviders == 0)
+                {
+                    loadContext.Unload();
+                    return 0;
+                }
+
+                record.AttachContext(loadContext);
+                LoadedDecryptionPluginRecord? displaced = null;
+                bool supersededByReset;
+                lock (providerLock)
+                {
+                    supersededByReset = pluginGeneration != startGeneration;
+                    if (supersededByReset)
+                    {
+                        RemoveRecordRegistrationsLocked(record);
+                        activePipeline = BuildDefaultPipeline();
+                    }
+                    else
+                    {
+                        if (loadedPluginRecords.TryGetValue(fullPath, out displaced))
+                        {
+                            RemoveRecordRegistrationsLocked(displaced);
+                            activePipeline = BuildDefaultPipeline();
+                        }
+
+                        loadedPluginRecords[fullPath] = record;
+                        loadedPluginAssemblies.Add(fullPath);
+                    }
+                }
+
+                committed = true;
+
+                if (displaced != null)
+                {
+                    UnloadPluginRecord(displaced);
+                }
+
+                if (supersededByReset)
+                {
+                    UnloadPluginRecord(record);
+                    return 0;
+                }
+
+                return loadedProviders;
+            }
+            catch (Exception ex)
+            {
+                if (!committed)
+                {
+                    lock (providerLock)
+                    {
+                        RemoveRecordRegistrationsLocked(record);
+                        activePipeline = BuildDefaultPipeline();
+                    }
+
+                    bool contextWasAttached = record.LoadContext != null;
+                    UnloadPluginRecord(record);
+                    if (!contextWasAttached && loadContext != null)
+                    {
+                        try
+                        {
+                            loadContext.Unload();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
+                Logger.Warning($"Failed to load decryption plugin '{Path.GetFileName(fullPath)}': {ex.Message}");
+                return 0;
+            }
+        }
+
+        public static bool UnloadDecryptionPlugin(string assemblyPath)
+        {
+            if (string.IsNullOrWhiteSpace(assemblyPath))
+            {
+                return false;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(assemblyPath);
+            }
+            catch
+            {
+                fullPath = assemblyPath;
+            }
+
+            LoadedDecryptionPluginRecord? record;
+            lock (providerLock)
+            {
+                if (!loadedPluginRecords.Remove(fullPath, out record))
+                {
+                    return false;
+                }
+
+                RemoveRecordRegistrationsLocked(record);
+                loadedPluginAssemblies.Remove(fullPath);
+                activePipeline = BuildDefaultPipeline();
+            }
+
+            UnloadPluginRecord(record);
+            return true;
+        }
+
+        public static void UnloadLoadedDecryptionPlugins()
+        {
+            LoadedDecryptionPluginRecord[] recordsToUnload;
+            lock (providerLock)
+            {
+                pluginGeneration++;
+                if (loadedPluginRecords.Count == 0)
+                {
+                    return;
+                }
+
+                recordsToUnload = loadedPluginRecords.Values.ToArray();
+                loadedPluginRecords.Clear();
+                for (int i = 0; i < recordsToUnload.Length; i++)
+                {
+                    RemoveRecordRegistrationsLocked(recordsToUnload[i]);
+                    loadedPluginAssemblies.Remove(recordsToUnload[i].AssemblyPath);
+                }
+
+                activePipeline = BuildDefaultPipeline();
+            }
+
+            for (int i = 0; i < recordsToUnload.Length; i++)
+            {
+                UnloadPluginRecord(recordsToUnload[i]);
+            }
+        }
+
+        private static void RemoveRecordRegistrationsLocked(LoadedDecryptionPluginRecord record)
+        {
+            for (int i = 0; i < record.Providers.Count; i++)
+            {
+                IStreamTransformProvider provider = record.Providers[i];
+                customProviders.RemoveAll(p => ReferenceEquals(p, provider));
+            }
+
+            for (int i = 0; i < record.VariantAdapters.Count; i++)
+            {
+                IGameVariantAdapter adapter = record.VariantAdapters[i];
+                if (variantAdapterRegistry.TryGetById(adapter.Id, out IGameVariantAdapter? current)
+                    && ReferenceEquals(current, adapter))
+                {
+                    variantAdapterRegistry.Unregister(adapter.Id);
+                    pluginLoadedVariantAdapterIds.Remove(adapter.Id);
+                    if (string.Equals(selectedVariantAdapterId, adapter.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedVariantAdapterId = null;
+                    }
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void UnloadPluginRecord(LoadedDecryptionPluginRecord record)
+        {
+            for (int i = 0; i < record.Disposables.Count; i++)
+            {
+                try
+                {
+                    record.Disposables[i].Dispose();
+                }
+                catch
+                {
+                }
+            }
+
+            record.Disposables.Clear();
+            record.Providers.Clear();
+            record.VariantAdapters.Clear();
+
+            DecryptionPluginLoadContext? alc = record.DetachContext();
+            if (alc != null)
+            {
+                try
+                {
+                    alc.Unload();
+                }
+                catch
+                {
+                }
+            }
         }
 
         public static (int ProfilesLoaded, int PluginsLoaded) LoadLocalProfilesAndPlugins(string? projectRoot = null)
@@ -806,8 +1039,10 @@ namespace AssetStudio
         {
             string[] vfsIdsToRemove;
             string[] bundleIdsToRemove;
+            LoadedDecryptionPluginRecord[] recordsToUnload;
             lock (providerLock)
             {
+                pluginGeneration++;
                 registeredProfiles.Clear();
                 vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
                 registeredChunkedVfsProfileIds.Clear();
@@ -815,14 +1050,25 @@ namespace AssetStudio
                 registeredObfuscatedBundleProfileIds.Clear();
                 loadedProfileFilePaths.Clear();
                 loadedProfileFilePathSet.Clear();
+                recordsToUnload = loadedPluginRecords.Values.ToArray();
+                loadedPluginRecords.Clear();
                 customProviders.Clear();
                 foreach (var adapterId in pluginLoadedVariantAdapterIds)
                 {
                     variantAdapterRegistry.Unregister(adapterId);
+                    if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedVariantAdapterId = null;
+                    }
                 }
                 pluginLoadedVariantAdapterIds.Clear();
                 loadedPluginAssemblies.Clear();
                 activePipeline = BuildDefaultPipeline();
+            }
+
+            for (int i = 0; i < recordsToUnload.Length; i++)
+            {
+                UnloadPluginRecord(recordsToUnload[i]);
             }
 
             UnregisterLoadedContainerProfiles(vfsIdsToRemove, bundleIdsToRemove);
@@ -842,12 +1088,38 @@ namespace AssetStudio
             }
         }
 
+        private sealed class LoadedDecryptionPluginRecord
+        {
+            public string AssemblyPath { get; }
+            public DecryptionPluginLoadContext? LoadContext { get; private set; }
+            public List<IStreamTransformProvider> Providers { get; } = new();
+            public List<IGameVariantAdapter> VariantAdapters { get; } = new();
+            public List<IDisposable> Disposables { get; } = new();
+
+            public LoadedDecryptionPluginRecord(string assemblyPath)
+            {
+                AssemblyPath = assemblyPath;
+            }
+
+            public void AttachContext(DecryptionPluginLoadContext context)
+            {
+                LoadContext = context;
+            }
+
+            public DecryptionPluginLoadContext? DetachContext()
+            {
+                DecryptionPluginLoadContext? context = LoadContext;
+                LoadContext = null;
+                return context;
+            }
+        }
+
         private sealed class DecryptionPluginLoadContext : AssemblyLoadContext
         {
             private readonly AssemblyDependencyResolver resolver;
 
             public DecryptionPluginLoadContext(string pluginPath)
-                : base(isCollectible: false)
+                : base(isCollectible: true)
             {
                 resolver = new AssemblyDependencyResolver(pluginPath);
             }
@@ -860,7 +1132,14 @@ namespace AssetStudio
                 }
 
                 string? path = resolver.ResolveAssemblyToPath(assemblyName);
-                return path != null ? LoadFromAssemblyPath(path) : null;
+                if (path == null || !File.Exists(path))
+                {
+                    return null;
+                }
+
+                byte[] bytes = File.ReadAllBytes(path);
+                using var stream = new MemoryStream(bytes, writable: false);
+                return LoadFromStream(stream);
             }
         }
 
@@ -900,8 +1179,10 @@ namespace AssetStudio
 
             string[] vfsIdsToRemove;
             string[] bundleIdsToRemove;
+            LoadedDecryptionPluginRecord[] recordsToUnload;
             lock (providerLock)
             {
+                pluginGeneration++;
                 registeredProfiles.Clear();
                 vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
                 registeredChunkedVfsProfileIds.Clear();
@@ -909,9 +1190,25 @@ namespace AssetStudio
                 registeredObfuscatedBundleProfileIds.Clear();
                 loadedProfileFilePaths.Clear();
                 loadedProfileFilePathSet.Clear();
+                recordsToUnload = loadedPluginRecords.Values.ToArray();
+                loadedPluginRecords.Clear();
                 customProviders.Clear();
+                foreach (var adapterId in pluginLoadedVariantAdapterIds)
+                {
+                    variantAdapterRegistry.Unregister(adapterId);
+                    if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedVariantAdapterId = null;
+                    }
+                }
+                pluginLoadedVariantAdapterIds.Clear();
                 loadedPluginAssemblies.Clear();
                 activePipeline = BuildDefaultPipeline();
+            }
+
+            for (int i = 0; i < recordsToUnload.Length; i++)
+            {
+                UnloadPluginRecord(recordsToUnload[i]);
             }
 
             UnregisterLoadedContainerProfiles(vfsIdsToRemove, bundleIdsToRemove);

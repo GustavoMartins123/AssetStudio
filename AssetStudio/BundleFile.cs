@@ -3933,17 +3933,29 @@ namespace AssetStudio
             return false;
         }
 
+        private int _disposed;
+
         public void Dispose()
         {
-            if (fileList != null)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                for (int i = 0; i < fileList.Length; i++)
+                return;
+            }
+
+            var files = Interlocked.Exchange(ref fileList, Array.Empty<StreamFile>());
+            if (files != null)
+            {
+                for (int i = 0; i < files.Length; i++)
                 {
-                    fileList[i]?.stream?.Dispose();
+                    var entry = files[i];
+                    files[i] = null!;
+                    entry?.stream?.Dispose();
                 }
             }
-            BlocksStream?.Dispose();
+
+            var blocksStream = BlocksStream;
             BlocksStream = null;
+            blocksStream?.Dispose();
         }
 
         /// <summary>

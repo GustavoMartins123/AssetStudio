@@ -45,9 +45,10 @@ namespace AssetStudio
             string prefix = Path.GetFullPath(gameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             foreach (string name in ProcessNames)
             {
-                foreach (Process process in Process.GetProcessesByName(name))
+                Process[] processes = Process.GetProcessesByName(name);
+                try
                 {
-                    using (process)
+                    foreach (Process process in processes)
                     {
                         string? path = GameKeyCapture.TryGetMainPath(process);
                         if (path == null || path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -55,6 +56,13 @@ namespace AssetStudio
                             reason = $"Anti-cheat process '{name}' is running. Capture aborted.";
                             return true;
                         }
+                    }
+                }
+                finally
+                {
+                    foreach (Process process in processes)
+                    {
+                        process.Dispose();
                     }
                 }
             }

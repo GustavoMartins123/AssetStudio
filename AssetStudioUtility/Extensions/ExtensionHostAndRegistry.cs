@@ -50,6 +50,57 @@ public sealed class RegisteredExtensionEntry
     internal int _isInitializedFlag;
     public ExtensionDiagnostic? LastFault { get; internal set; }
     internal SemaphoreSlim InitializationGate { get; } = new(1, 1);
+    private int _gateUsers;
+    private int _gateRetired;
+    private int _gateDisposed;
+
+    internal bool TryEnterInitializationGate()
+    {
+        while (true)
+        {
+            if (Volatile.Read(ref _gateRetired) != 0)
+            {
+                return false;
+            }
+
+            int current = Volatile.Read(ref _gateUsers);
+            if (Interlocked.CompareExchange(ref _gateUsers, current + 1, current) == current)
+            {
+                if (Volatile.Read(ref _gateRetired) != 0)
+                {
+                    ExitInitializationGate();
+                    return false;
+                }
+
+                return true;
+            }
+        }
+    }
+
+    internal void ExitInitializationGate()
+    {
+        if (Interlocked.Decrement(ref _gateUsers) == 0 && Volatile.Read(ref _gateRetired) != 0)
+        {
+            TryDisposeInitializationGate();
+        }
+    }
+
+    internal void RetireInitializationGate()
+    {
+        Interlocked.Exchange(ref _gateRetired, 1);
+        if (Volatile.Read(ref _gateUsers) == 0)
+        {
+            TryDisposeInitializationGate();
+        }
+    }
+
+    private void TryDisposeInitializationGate()
+    {
+        if (Interlocked.Exchange(ref _gateDisposed, 1) == 0)
+        {
+            InitializationGate.Dispose();
+        }
+    }
 }
 
 /// <summary>
@@ -1432,6 +1483,7 @@ public sealed class ExtensionRegistry : IDisposable
             }
         }
 
+        removed?.RetireInitializationGate();
         return true;
     }
 
@@ -1761,9 +1813,21 @@ public sealed class ExtensionRegistry : IDisposable
             return;
         }
 
-        await entry.InitializationGate.WaitAsync(executionContext.CancellationToken).ConfigureAwait(false);
+        if (!entry.TryEnterInitializationGate())
+        {
+            if (Volatile.Read(ref entry._isInitializedFlag) != 0)
+            {
+                return;
+            }
+
+            throw new ObjectDisposedException(nameof(RegisteredExtensionEntry), $"Extension '{entry.Manifest.Id}' was unregistered before initialization completed.");
+        }
+
+        bool acquired = false;
         try
         {
+            await entry.InitializationGate.WaitAsync(executionContext.CancellationToken).ConfigureAwait(false);
+            acquired = true;
             if (entry.IsInitialized)
             {
                 Volatile.Write(ref entry._isInitializedFlag, 1);
@@ -1776,7 +1840,18 @@ public sealed class ExtensionRegistry : IDisposable
         }
         finally
         {
-            entry.InitializationGate.Release();
+            if (acquired)
+            {
+                try
+                {
+                    entry.InitializationGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            entry.ExitInitializationGate();
         }
     }
 
@@ -2162,6 +2237,10 @@ public sealed class ExtensionRegistry : IDisposable
                 catch
                 {
                     // Never allow a faulty extension's Dispose to disrupt host shutdown.
+                }
+                finally
+                {
+                    entry.RetireInitializationGate();
                 }
             }
 

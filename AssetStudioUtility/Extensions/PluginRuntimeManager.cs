@@ -2225,9 +2225,6 @@ public sealed class PluginRuntimeManager : IDisposable
             return;
         }
 
-        // Load legacy decryption plugins through DecryptionHelper so providers remain wired identically.
-        DecryptionHelper.LoadPluginsFromDirectory(fullRoot);
-
         for (int i = 0; i < dllFiles.Length; i++)
         {
             string dllPath = Path.GetFullPath(dllFiles[i]);
@@ -2235,6 +2232,8 @@ public sealed class PluginRuntimeManager : IDisposable
             {
                 continue;
             }
+
+            DecryptionHelper.LoadDecryptionPlugin(dllPath);
 
             string stem = Path.GetFileNameWithoutExtension(dllPath);
             string baseId = $"legacy.decryption.{SanitizePluginIdSegment(stem)}";
@@ -2437,6 +2436,13 @@ public sealed class PluginRuntimeManager : IDisposable
         slot.RegisteredProviderIds.Clear();
         slot.RegisteredVariantAdapterIds.Clear();
         slot.RegisteredMiddlewareModuleIds.Clear();
+
+        _registry.Unregister(slot.PluginId);
+
+        if (slot.Origin == PluginOrigin.LegacyDecryptionPlugin && !string.IsNullOrWhiteSpace(slot.EntryAssemblyPath))
+        {
+            DecryptionHelper.UnloadDecryptionPlugin(slot.EntryAssemblyPath);
+        }
 
         if (slot.Handle is not null)
         {

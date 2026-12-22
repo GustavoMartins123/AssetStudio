@@ -6,7 +6,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Runtime;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -389,7 +388,6 @@ public sealed partial class UnityProjectExporterService
     private const int MaxLiveTextureBatchCount = 4;
     private const long MaxLiveTextureBatchBytes = 64L * 1024 * 1024;
     private const int MeshExportBatchSize = 4;
-    private const long MeshReleaseGcThresholdBytes = 128L * 1024 * 1024;
     private const int MaxSanitizedFileNameLength = 96;
     private const string DefaultFallbackUnityVersion = "2022.3.0f1";
 
@@ -2411,7 +2409,6 @@ public sealed partial class UnityProjectExporterService
         };
 
         var batch = new List<(ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName, bool WasProcessed)>(MeshExportBatchSize);
-        long releasedBytesSinceGc = 0;
 
         void WriteSingleMeshFbx((ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName, bool WasProcessed) item)
         {
@@ -2470,11 +2467,7 @@ public sealed partial class UnityProjectExporterService
             {
                 if (!item.WasProcessed)
                 {
-                    long releasedEst = item.Asset.Mesh.EstimateProcessedByteSize();
-                    if (item.Asset.Mesh.ReleaseProcessedData())
-                    {
-                        Interlocked.Add(ref releasedBytesSinceGc, releasedEst);
-                    }
+                    item.Asset.Mesh.ReleaseProcessedData();
                 }
             }
         }
@@ -2566,13 +2559,7 @@ public sealed partial class UnityProjectExporterService
                     }
                 }
                 batch.Clear();
-
-                if (Interlocked.Read(ref releasedBytesSinceGc) >= MeshReleaseGcThresholdBytes)
-                {
-                    Interlocked.Exchange(ref releasedBytesSinceGc, 0);
-                    GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                }
+                SceneExportPlan.TryRelieveMemoryPressureIfNeeded();
             }
         }
     }
