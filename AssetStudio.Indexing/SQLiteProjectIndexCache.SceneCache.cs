@@ -698,15 +698,39 @@ namespace AssetStudio.Indexing
             var materialNames = new List<string>();
             var shaderNameToIndex = new Dictionary<string, short>(StringComparer.Ordinal);
             var shaderNames = new List<string>();
-            var assetOrigins = snapshot.Items.Select(item => item.MaterialAssetId)
-                .Concat(snapshot.UniqueMeshes.Select(mesh => mesh.MeshOriginalPath ?? string.Empty))
-                .Concat(snapshot.Environment?.HdrpDecalProjectors?.Select(decal => decal.MaterialOriginalPath ?? string.Empty)
-                    ?? Array.Empty<string>())
-                .Concat(snapshot.Environment?.UrpDecalProjectors?.Select(decal => decal.MaterialOriginalPath ?? string.Empty)
-                    ?? Array.Empty<string>())
-                .Distinct(StringComparer.Ordinal).ToArray();
-            var originIndices = assetOrigins.Select((value, index) => (value, index))
-                .ToDictionary(pair => pair.value, pair => pair.index, StringComparer.Ordinal);
+            var originIndices = new Dictionary<string, int>(StringComparer.Ordinal);
+            var assetOriginList = new List<string>();
+            void RegisterOrigin(string? value)
+            {
+                string key = value ?? string.Empty;
+                if (originIndices.TryAdd(key, assetOriginList.Count))
+                {
+                    assetOriginList.Add(key);
+                }
+            }
+            for (int i = 0; i < snapshot.Items.Count; i++)
+            {
+                RegisterOrigin(snapshot.Items[i].MaterialAssetId);
+            }
+            for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)
+            {
+                RegisterOrigin(snapshot.UniqueMeshes[i].MeshOriginalPath);
+            }
+            if (snapshot.Environment?.HdrpDecalProjectors is { Count: > 0 } hdrpOriginDecals)
+            {
+                for (int i = 0; i < hdrpOriginDecals.Count; i++)
+                {
+                    RegisterOrigin(hdrpOriginDecals[i].MaterialOriginalPath);
+                }
+            }
+            if (snapshot.Environment?.UrpDecalProjectors is { Count: > 0 } urpOriginDecals)
+            {
+                for (int i = 0; i < urpOriginDecals.Count; i++)
+                {
+                    RegisterOrigin(urpOriginDecals[i].MaterialOriginalPath);
+                }
+            }
+            var assetOrigins = assetOriginList.ToArray();
 
             static short InternString(
                 string? value,

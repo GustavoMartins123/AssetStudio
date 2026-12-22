@@ -678,6 +678,210 @@ namespace AssetStudio
             }
         }
 
+        /// <summary>
+        /// Lock-amortized read-only snapshot view over <see cref="AssetIndexArena"/> columns.
+        /// Valid only for the duration of the <see cref="ExecuteReadLocked{TState}"/> callback;
+        /// callbacks must not call back into the owning arena or escape the view.
+        /// </summary>
+        public readonly struct ArenaReadView
+        {
+            private readonly int[] _originIds;
+            private readonly long[] _pathIds;
+            private readonly long[] _byteStarts;
+            private readonly long[] _byteSizes;
+            private readonly int[] _classIds;
+            private readonly int[] _nameIds;
+            private readonly int[] _containerDirIds;
+            private readonly int[] _containerLeafIds;
+            private readonly Dictionary<int, SerializedFile>? _sourceFileByOriginId;
+            private readonly Dictionary<int, SerializedFile?>? _sourceFilesByIndex;
+            private readonly Utf8StringPool _stringPool;
+            private readonly int _count;
+
+            internal ArenaReadView(AssetIndexArena arena)
+            {
+                _originIds = arena._originIds;
+                _pathIds = arena._pathIds;
+                _byteStarts = arena._byteStarts;
+                _byteSizes = arena._byteSizes;
+                _classIds = arena._classIds;
+                _nameIds = arena._nameIds;
+                _containerDirIds = arena._containerDirIds;
+                _containerLeafIds = arena._containerLeafIds;
+                _sourceFileByOriginId = arena._sourceFileByOriginId;
+                _sourceFilesByIndex = arena._sourceFilesByIndex;
+                _stringPool = arena._stringPool;
+                _count = arena._count;
+            }
+
+            public int Count => _count;
+
+            public ClassIDType GetType(int index)
+            {
+                ValidateIndex(index);
+                return (ClassIDType)_classIds[index];
+            }
+
+            public long GetPathId(int index)
+            {
+                ValidateIndex(index);
+                return _pathIds[index];
+            }
+
+            public long GetByteStart(int index)
+            {
+                ValidateIndex(index);
+                return _byteStarts[index];
+            }
+
+            public long GetByteSize(int index)
+            {
+                ValidateIndex(index);
+                return _byteSizes[index];
+            }
+
+            public int GetOriginId(int index)
+            {
+                ValidateIndex(index);
+                return _originIds[index];
+            }
+
+            public int GetNameId(int index)
+            {
+                ValidateIndex(index);
+                return _nameIds[index];
+            }
+
+            public int GetContainerDirId(int index)
+            {
+                ValidateIndex(index);
+                return _containerDirIds[index];
+            }
+
+            public int GetContainerLeafId(int index)
+            {
+                ValidateIndex(index);
+                return _containerLeafIds[index];
+            }
+
+            public SerializedFile? GetSourceFile(int index)
+            {
+                ValidateIndex(index);
+                if (_sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(index, out SerializedFile? file))
+                {
+                    return file;
+                }
+
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(_originIds[index], out SerializedFile? originFile))
+                {
+                    return originFile;
+                }
+
+                return null;
+            }
+
+            public string GetName(int index)
+            {
+                ValidateIndex(index);
+                return _stringPool.GetString(_nameIds[index]);
+            }
+
+            public string GetContainer(int index)
+            {
+                ValidateIndex(index);
+                return _stringPool.GetConcatenatedString(_containerDirIds[index], _containerLeafIds[index]);
+            }
+
+            public bool NameContainsOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle)
+            {
+                ValidateIndex(index);
+                return _stringPool.ContainsOrdinalIgnoreCase(_nameIds[index], upperAsciiNeedle, charNeedle, isAsciiNeedle);
+            }
+
+            public bool ContainerContainsOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle)
+            {
+                ValidateIndex(index);
+                return _stringPool.ContainsTwoPartOrdinalIgnoreCase(
+                    _containerDirIds[index],
+                    _containerLeafIds[index],
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle);
+            }
+
+            public bool ContainerContainsFbxSegment(int index)
+            {
+                ValidateIndex(index);
+                return _stringPool.ContainerContainsFbxSegment(_containerDirIds[index], _containerLeafIds[index]);
+            }
+
+            public int CompareNameOrdinalIgnoreCase(int leftIndex, int rightIndex)
+            {
+                ValidateIndex(leftIndex);
+                ValidateIndex(rightIndex);
+                return _stringPool.CompareOrdinalIgnoreCase(_nameIds[leftIndex], _nameIds[rightIndex]);
+            }
+
+            public int CompareContainerOrdinalIgnoreCase(int leftIndex, int rightIndex)
+            {
+                ValidateIndex(leftIndex);
+                ValidateIndex(rightIndex);
+                return _stringPool.CompareTwoPartOrdinalIgnoreCase(
+                    _containerDirIds[leftIndex],
+                    _containerLeafIds[leftIndex],
+                    _containerDirIds[rightIndex],
+                    _containerLeafIds[rightIndex]);
+            }
+
+            public int CompareNameIdsOrdinalIgnoreCase(int leftNameId, int rightNameId) =>
+                _stringPool.CompareOrdinalIgnoreCase(leftNameId, rightNameId);
+
+            public int CompareContainerIdsOrdinalIgnoreCase(int leftDirId, int leftLeafId, int rightDirId, int rightLeafId) =>
+                _stringPool.CompareTwoPartOrdinalIgnoreCase(leftDirId, leftLeafId, rightDirId, rightLeafId);
+
+            private void ValidateIndex(int index)
+            {
+                if ((uint)index >= (uint)_count)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(index), index, $"Index must be in [0, {_count}).");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Acquires the arena read lock once and executes <paramref name="action"/> against a zero-allocation
+        /// <see cref="ArenaReadView"/>. Callbacks must not invoke methods on this arena instance.
+        /// </summary>
+        public void ExecuteReadLocked<TState>(TState state, Action<ArenaReadView, TState> action)
+        {
+            ArgumentNullException.ThrowIfNull(action);
+            lock (_syncRoot)
+            {
+                action(new ArenaReadView(this), state);
+            }
+        }
+
+        /// <summary>
+        /// Acquires the arena read lock once and executes <paramref name="func"/> against a zero-allocation
+        /// <see cref="ArenaReadView"/>. Callbacks must not invoke methods on this arena instance.
+        /// </summary>
+        public TResult ExecuteReadLocked<TState, TResult>(TState state, Func<ArenaReadView, TState, TResult> func)
+        {
+            ArgumentNullException.ThrowIfNull(func);
+            lock (_syncRoot)
+            {
+                return func(new ArenaReadView(this), state);
+            }
+        }
+
         public AssetHandle MaterializeHandle(int index)
         {
             lock (_syncRoot)
@@ -1328,9 +1532,9 @@ namespace AssetStudio
 
                 if ((ClassIDType)_classIds[index] == ClassIDType.Material)
                 {
-                    string currentName = _stringPool.GetString(_nameIds[index]);
-                    if (string.IsNullOrEmpty(currentName)
-                        || currentName.StartsWith("Unnamed_Material_", StringComparison.Ordinal))
+                    int nameId = _nameIds[index];
+                    if (_stringPool.GetUtf8Length(nameId) == 0
+                        || _stringPool.StartsWithAsciiOrdinal(nameId, "Unnamed_Material_"u8))
                     {
                         ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.Path.AsSpan());
                         if (!matName.IsEmpty)
@@ -2629,6 +2833,452 @@ namespace AssetStudio
                 }
 
                 return _lengths[id];
+            }
+
+            public bool StartsWithAsciiOrdinal(int id, ReadOnlySpan<byte> asciiPrefix)
+            {
+                if (id <= 0 || id >= _count)
+                {
+                    return false;
+                }
+
+                int len = _lengths[id];
+                if (len < asciiPrefix.Length)
+                {
+                    return false;
+                }
+
+                return _bytes.AsSpan(_offsets[id], asciiPrefix.Length).SequenceEqual(asciiPrefix);
+            }
+
+            public bool ContainsOrdinalIgnoreCase(
+                int id,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle)
+            {
+                if (id <= 0 || id >= _count || charNeedle.IsEmpty)
+                {
+                    return false;
+                }
+
+                int len = _lengths[id];
+                if (len < charNeedle.Length)
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> bytes = _bytes.AsSpan(_offsets[id], len);
+                if (isAsciiNeedle && bytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
+                {
+                    return ContainsAsciiIgnoreCase(bytes, upperAsciiNeedle);
+                }
+
+                return ContainsUtf16Fallback(bytes, ReadOnlySpan<byte>.Empty, charNeedle);
+            }
+
+            public bool ContainsTwoPartOrdinalIgnoreCase(
+                int prefixId,
+                int leafId,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle)
+            {
+                if (charNeedle.IsEmpty)
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> prefixBytes = GetValidUtf8Span(prefixId);
+                ReadOnlySpan<byte> leafBytes = GetValidUtf8Span(leafId);
+                if (prefixBytes.IsEmpty)
+                {
+                    if (leafBytes.Length < charNeedle.Length)
+                    {
+                        return false;
+                    }
+
+                    return isAsciiNeedle && leafBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
+                        ? ContainsAsciiIgnoreCase(leafBytes, upperAsciiNeedle)
+                        : ContainsUtf16Fallback(leafBytes, ReadOnlySpan<byte>.Empty, charNeedle);
+                }
+
+                if (leafBytes.IsEmpty)
+                {
+                    if (prefixBytes.Length < charNeedle.Length)
+                    {
+                        return false;
+                    }
+
+                    return isAsciiNeedle && prefixBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
+                        ? ContainsAsciiIgnoreCase(prefixBytes, upperAsciiNeedle)
+                        : ContainsUtf16Fallback(prefixBytes, ReadOnlySpan<byte>.Empty, charNeedle);
+                }
+
+                int totalLen = prefixBytes.Length + leafBytes.Length;
+                if (totalLen < charNeedle.Length)
+                {
+                    return false;
+                }
+
+                if (isAsciiNeedle
+                    && prefixBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
+                    && leafBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
+                {
+                    int needleLen = upperAsciiNeedle.Length;
+                    if (prefixBytes.Length >= needleLen && ContainsAsciiIgnoreCase(prefixBytes, upperAsciiNeedle))
+                    {
+                        return true;
+                    }
+
+                    if (leafBytes.Length >= needleLen && ContainsAsciiIgnoreCase(leafBytes, upperAsciiNeedle))
+                    {
+                        return true;
+                    }
+
+                    int startMin = Math.Max(0, prefixBytes.Length - needleLen + 1);
+                    int startMax = Math.Min(prefixBytes.Length - 1, totalLen - needleLen);
+                    for (int start = startMin; start <= startMax; start++)
+                    {
+                        bool matched = true;
+                        for (int j = 0; j < needleLen; j++)
+                        {
+                            int pos = start + j;
+                            byte b = pos < prefixBytes.Length ? prefixBytes[pos] : leafBytes[pos - prefixBytes.Length];
+                            if (ToUpperAscii(b) != upperAsciiNeedle[j])
+                            {
+                                matched = false;
+                                break;
+                            }
+                        }
+
+                        if (matched)
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }
+
+                return ContainsUtf16Fallback(prefixBytes, leafBytes, charNeedle);
+            }
+
+            public bool ContainerContainsFbxSegment(int prefixId, int leafId)
+            {
+                if (leafId > 0 && leafId < _count)
+                {
+                    ReadOnlySpan<byte> leafBytes = GetValidUtf8Span(leafId);
+                    if (!leafBytes.IsEmpty && AnySegmentEndsWithFbx(leafBytes))
+                    {
+                        return true;
+                    }
+                }
+
+                if (prefixId > 0 && prefixId < _count)
+                {
+                    ReadOnlySpan<byte> prefixBytes = GetValidUtf8Span(prefixId);
+                    if (!prefixBytes.IsEmpty && AnySegmentEndsWithFbx(prefixBytes))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            public int CompareOrdinalIgnoreCase(int leftId, int rightId)
+            {
+                if (leftId == rightId)
+                {
+                    return 0;
+                }
+
+                ReadOnlySpan<byte> left = GetValidUtf8Span(leftId);
+                ReadOnlySpan<byte> right = GetValidUtf8Span(rightId);
+                bool leftEmpty = left.IsEmpty;
+                bool rightEmpty = right.IsEmpty;
+                if (leftEmpty && rightEmpty)
+                {
+                    return 0;
+                }
+                if (leftEmpty)
+                {
+                    return 1;
+                }
+                if (rightEmpty)
+                {
+                    return -1;
+                }
+
+                return CompareUtf8OrdinalIgnoreCase(left, right);
+            }
+
+            public int CompareTwoPartOrdinalIgnoreCase(int leftDirId, int leftLeafId, int rightDirId, int rightLeafId)
+            {
+                if (leftDirId == rightDirId && leftLeafId == rightLeafId)
+                {
+                    return 0;
+                }
+
+                ReadOnlySpan<byte> leftDir = GetValidUtf8Span(leftDirId);
+                ReadOnlySpan<byte> leftLeaf = GetValidUtf8Span(leftLeafId);
+                ReadOnlySpan<byte> rightDir = GetValidUtf8Span(rightDirId);
+                ReadOnlySpan<byte> rightLeaf = GetValidUtf8Span(rightLeafId);
+
+                bool leftEmpty = leftDir.IsEmpty && leftLeaf.IsEmpty;
+                bool rightEmpty = rightDir.IsEmpty && rightLeaf.IsEmpty;
+                if (leftEmpty && rightEmpty)
+                {
+                    return 0;
+                }
+                if (leftEmpty)
+                {
+                    return 1;
+                }
+                if (rightEmpty)
+                {
+                    return -1;
+                }
+
+                if (leftDirId == rightDirId)
+                {
+                    return CompareUtf8OrdinalIgnoreCase(leftLeaf, rightLeaf);
+                }
+
+                return CompareUtf8TwoPartOrdinalIgnoreCase(leftDir, leftLeaf, rightDir, rightLeaf);
+            }
+
+            private ReadOnlySpan<byte> GetValidUtf8Span(int id)
+            {
+                if (id <= 0 || id >= _count)
+                {
+                    return ReadOnlySpan<byte>.Empty;
+                }
+
+                int len = _lengths[id];
+                return len <= 0 ? ReadOnlySpan<byte>.Empty : _bytes.AsSpan(_offsets[id], len);
+            }
+
+            private static byte ToUpperAscii(byte b) =>
+                (uint)(b - 'a') <= ('z' - 'a') ? (byte)(b - 32) : b;
+
+            private static bool ContainsAsciiIgnoreCase(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> upperNeedle)
+            {
+                int needleLen = upperNeedle.Length;
+                int limit = haystack.Length - needleLen;
+                if (limit < 0)
+                {
+                    return false;
+                }
+
+                byte firstUpper = upperNeedle[0];
+                byte firstLower = (uint)(firstUpper - 'A') <= ('Z' - 'A') ? (byte)(firstUpper + 32) : firstUpper;
+
+                int i = 0;
+                while (i <= limit)
+                {
+                    ReadOnlySpan<byte> searchWindow = haystack.Slice(i, limit - i + 1);
+                    int rel = firstUpper == firstLower
+                        ? searchWindow.IndexOf(firstUpper)
+                        : searchWindow.IndexOfAny(firstUpper, firstLower);
+                    if (rel < 0)
+                    {
+                        return false;
+                    }
+
+                    int pos = i + rel;
+                    bool match = true;
+                    for (int j = 1; j < needleLen; j++)
+                    {
+                        if (ToUpperAscii(haystack[pos + j]) != upperNeedle[j])
+                        {
+                            match = false;
+                            break;
+                        }
+                    }
+
+                    if (match)
+                    {
+                        return true;
+                    }
+
+                    i = pos + 1;
+                }
+
+                return false;
+            }
+
+            private static bool AnySegmentEndsWithFbx(ReadOnlySpan<byte> bytes)
+            {
+                ReadOnlySpan<byte> remaining = bytes;
+                while (!remaining.IsEmpty)
+                {
+                    int sep = remaining.IndexOfAny((byte)'/', (byte)'\\');
+                    ReadOnlySpan<byte> segment;
+                    if (sep < 0)
+                    {
+                        segment = remaining;
+                        remaining = default;
+                    }
+                    else
+                    {
+                        segment = remaining.Slice(0, sep);
+                        remaining = remaining.Slice(sep + 1);
+                    }
+
+                    if (segment.Length >= 4
+                        && segment[segment.Length - 4] == (byte)'.'
+                        && ToUpperAscii(segment[segment.Length - 3]) == (byte)'F'
+                        && ToUpperAscii(segment[segment.Length - 2]) == (byte)'B'
+                        && ToUpperAscii(segment[segment.Length - 1]) == (byte)'X')
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            private static bool ContainsUtf16Fallback(
+                ReadOnlySpan<byte> first,
+                ReadOnlySpan<byte> second,
+                ReadOnlySpan<char> needle)
+            {
+                int maxChars = first.Length + second.Length;
+                char[]? rented = null;
+                Span<char> charBuf = maxChars <= 512
+                    ? stackalloc char[512]
+                    : (rented = ArrayPool<char>.Shared.Rent(maxChars));
+                try
+                {
+                    int written = Encoding.UTF8.GetChars(first, charBuf);
+                    if (!second.IsEmpty)
+                    {
+                        written += Encoding.UTF8.GetChars(second, charBuf.Slice(written));
+                    }
+
+                    return charBuf.Slice(0, written).Contains(needle, StringComparison.OrdinalIgnoreCase);
+                }
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rented);
+                    }
+                }
+            }
+
+            private static int CompareUtf8OrdinalIgnoreCase(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+            {
+                int minLen = Math.Min(left.Length, right.Length);
+                for (int i = 0; i < minLen; i++)
+                {
+                    byte lb = left[i];
+                    byte rb = right[i];
+                    if (lb == rb)
+                    {
+                        continue;
+                    }
+
+                    if (((lb | rb) & 0x80) != 0)
+                    {
+                        return CompareUtf16Fallback(left, ReadOnlySpan<byte>.Empty, right, ReadOnlySpan<byte>.Empty);
+                    }
+
+                    int cmp = ToUpperAscii(lb) - ToUpperAscii(rb);
+                    if (cmp != 0)
+                    {
+                        return cmp;
+                    }
+                }
+
+                return left.Length.CompareTo(right.Length);
+            }
+
+            private static int CompareUtf8TwoPartOrdinalIgnoreCase(
+                ReadOnlySpan<byte> leftA,
+                ReadOnlySpan<byte> leftB,
+                ReadOnlySpan<byte> rightA,
+                ReadOnlySpan<byte> rightB)
+            {
+                int leftSplit = leftA.Length;
+                int rightSplit = rightA.Length;
+                int leftLen = leftSplit + leftB.Length;
+                int rightLen = rightSplit + rightB.Length;
+                int minLen = Math.Min(leftLen, rightLen);
+
+                for (int i = 0; i < minLen; i++)
+                {
+                    byte lb = i < leftSplit ? leftA[i] : leftB[i - leftSplit];
+                    byte rb = i < rightSplit ? rightA[i] : rightB[i - rightSplit];
+                    if (lb == rb)
+                    {
+                        continue;
+                    }
+
+                    if (((lb | rb) & 0x80) != 0)
+                    {
+                        return CompareUtf16Fallback(leftA, leftB, rightA, rightB);
+                    }
+
+                    int cmp = ToUpperAscii(lb) - ToUpperAscii(rb);
+                    if (cmp != 0)
+                    {
+                        return cmp;
+                    }
+                }
+
+                return leftLen.CompareTo(rightLen);
+            }
+
+            private static int CompareUtf16Fallback(
+                ReadOnlySpan<byte> leftA,
+                ReadOnlySpan<byte> leftB,
+                ReadOnlySpan<byte> rightA,
+                ReadOnlySpan<byte> rightB)
+            {
+                int leftMax = leftA.Length + leftB.Length;
+                int rightMax = rightA.Length + rightB.Length;
+                char[]? rentedLeft = null;
+                char[]? rentedRight = null;
+                Span<char> leftStack = stackalloc char[256];
+                Span<char> rightStack = stackalloc char[256];
+                try
+                {
+                    Span<char> leftBuf = leftMax <= leftStack.Length
+                        ? leftStack
+                        : (rentedLeft = ArrayPool<char>.Shared.Rent(leftMax));
+                    Span<char> rightBuf = rightMax <= rightStack.Length
+                        ? rightStack
+                        : (rentedRight = ArrayPool<char>.Shared.Rent(rightMax));
+
+                    int leftWritten = Encoding.UTF8.GetChars(leftA, leftBuf);
+                    if (!leftB.IsEmpty)
+                    {
+                        leftWritten += Encoding.UTF8.GetChars(leftB, leftBuf.Slice(leftWritten));
+                    }
+
+                    int rightWritten = Encoding.UTF8.GetChars(rightA, rightBuf);
+                    if (!rightB.IsEmpty)
+                    {
+                        rightWritten += Encoding.UTF8.GetChars(rightB, rightBuf.Slice(rightWritten));
+                    }
+
+                    return leftBuf.Slice(0, leftWritten).CompareTo(rightBuf.Slice(0, rightWritten), StringComparison.OrdinalIgnoreCase);
+                }
+                finally
+                {
+                    if (rentedLeft != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rentedLeft);
+                    }
+
+                    if (rentedRight != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rentedRight);
+                    }
+                }
             }
 
             public bool StartsWithTrimmedAsciiIgnoreCase(int id, ReadOnlySpan<byte> asciiPrefix)

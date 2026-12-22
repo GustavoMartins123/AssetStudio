@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using static AssetStudio.Modding.ProjectCacheStorage;
@@ -403,12 +404,29 @@ namespace AssetStudio.Modding
                             continue;
                         }
 
-                        var bytes = stream.ToArray();
-                        var hash = ComputeSha256Hex(bytes);
-
-                        if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled) || !Directory.Exists(next.FolderPath))
+                        byte[] bytes;
+                        string hash;
+                        if (stream.TryGetBuffer(out var bufferSeg) && bufferSeg.Array is not null)
                         {
-                            continue;
+                            var span = bufferSeg.AsSpan();
+                            hash = Convert.ToHexStringLower(SHA256.HashData(span));
+                            if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled) || !Directory.Exists(next.FolderPath))
+                            {
+                                continue;
+                            }
+
+                            bytes = bufferSeg.Offset == 0 && bufferSeg.Count == bufferSeg.Array.Length
+                                ? bufferSeg.Array
+                                : span.ToArray();
+                        }
+                        else
+                        {
+                            bytes = stream.ToArray();
+                            hash = ComputeSha256Hex(bytes);
+                            if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled) || !Directory.Exists(next.FolderPath))
+                            {
+                                continue;
+                            }
                         }
 
                         var payloadPath = GetPreviewCachePayloadPath(next.FolderPath, hash, ".texturepreview.png");

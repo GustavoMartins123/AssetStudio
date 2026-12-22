@@ -3256,8 +3256,19 @@ public sealed class CSharpProjectExporterService
             noEngineReferences = false
         };
 
-        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+        return JsonSerializer.Serialize(payload, AsmdefJsonOptions);
     }
+
+    private static readonly JsonSerializerOptions AsmdefJsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    private static readonly JsonSerializerOptions ReportJsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never
+    };
 
     private static Dictionary<string, List<ScriptMethodSymbol>> IndexScriptJsonByType(
         string scriptJsonPath,
@@ -3497,11 +3508,7 @@ public sealed class CSharpProjectExporterService
             scriptGuidMap = sortedGuidMap
         };
 
-        var json = JsonSerializer.Serialize(reportPayload, new JsonSerializerOptions
-        {
-            WriteIndented = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.Never
-        });
+        var json = JsonSerializer.Serialize(reportPayload, ReportJsonOptions);
         File.WriteAllText(result.ReportPath, json, Utf8NoBom);
     }
 

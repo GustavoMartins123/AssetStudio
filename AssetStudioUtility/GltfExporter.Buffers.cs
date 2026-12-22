@@ -64,6 +64,52 @@ namespace AssetStudio
             return sb.ToString();
         }
 
+        private ref struct HashChunkBuffer
+        {
+            private readonly IncrementalHash _hasher;
+            private readonly Span<byte> _buffer;
+            private int _position;
+
+            public HashChunkBuffer(IncrementalHash hasher, Span<byte> buffer)
+            {
+                _hasher = hasher;
+                _buffer = buffer;
+                _position = 0;
+            }
+
+            public void AppendInt(int value)
+            {
+                if (_position + 4 > _buffer.Length)
+                {
+                    Flush();
+                }
+
+                BinaryPrimitives.WriteInt32LittleEndian(_buffer.Slice(_position, 4), value);
+                _position += 4;
+            }
+
+            public void AppendFloat(float value)
+            {
+                if (_position + 4 > _buffer.Length)
+                {
+                    Flush();
+                }
+
+                float clean = SanitizeFloat(value);
+                BinaryPrimitives.WriteInt32LittleEndian(_buffer.Slice(_position, 4), BitConverter.SingleToInt32Bits(clean));
+                _position += 4;
+            }
+
+            public void Flush()
+            {
+                if (_position > 0)
+                {
+                    _hasher.AppendData(_buffer.Slice(0, _position));
+                    _position = 0;
+                }
+            }
+        }
+
         private string ComputeGeometryCacheKey(
             ImportedMesh mesh,
             ImportedFlatMeshData? flatData,
@@ -91,30 +137,17 @@ namespace AssetStudio
             }
 
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> hashChunk = stackalloc byte[1024];
+            var hashWriter = new HashChunkBuffer(hasher, hashChunk);
 
-            void AppendInt(int value)
-            {
-                Span<byte> buf = stackalloc byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-                hasher.AppendData(buf);
-            }
-
-            void AppendFloat(float value)
-            {
-                Span<byte> buf = stackalloc byte[4];
-                float clean = SanitizeFloat(value);
-                BinaryPrimitives.WriteInt32LittleEndian(buf, BitConverter.SingleToInt32Bits(clean));
-                hasher.AppendData(buf);
-            }
-
-            AppendInt(vertexCount);
-            AppendInt((mesh.hasNormal ? 1 : 0) | (mesh.hasTangent ? 2 : 0) | (mesh.hasColor && exportColors ? 4 : 0));
-            AppendInt(mesh.hasUV?.Length ?? 0);
+            hashWriter.AppendInt(vertexCount);
+            hashWriter.AppendInt((mesh.hasNormal ? 1 : 0) | (mesh.hasTangent ? 2 : 0) | (mesh.hasColor && exportColors ? 4 : 0));
+            hashWriter.AppendInt(mesh.hasUV?.Length ?? 0);
             if (mesh.hasUV != null)
             {
                 for (int u = 0; u < mesh.hasUV.Length; u++)
                 {
-                    AppendInt(mesh.hasUV[u] ? 1 : 0);
+                    hashWriter.AppendInt(mesh.hasUV[u] ? 1 : 0);
                 }
             }
 
@@ -133,29 +166,29 @@ namespace AssetStudio
                     int i3 = i * 3;
                     int i4 = i * 4;
                     int i2 = i * 2;
-                    AppendFloat(pos[i3]);
-                    AppendFloat(pos[i3 + 1]);
-                    AppendFloat(pos[i3 + 2]);
+                    hashWriter.AppendFloat(pos[i3]);
+                    hashWriter.AppendFloat(pos[i3 + 1]);
+                    hashWriter.AppendFloat(pos[i3 + 2]);
                     if (hasNormals)
                     {
-                        AppendFloat(norms![i3]);
-                        AppendFloat(norms[i3 + 1]);
-                        AppendFloat(norms[i3 + 2]);
+                        hashWriter.AppendFloat(norms![i3]);
+                        hashWriter.AppendFloat(norms[i3 + 1]);
+                        hashWriter.AppendFloat(norms[i3 + 2]);
                     }
                     else if (mesh.hasNormal)
                     {
-                        AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
+                        hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f);
                     }
                     if (hasTangents)
                     {
-                        AppendFloat(tans![i4]);
-                        AppendFloat(tans[i4 + 1]);
-                        AppendFloat(tans[i4 + 2]);
-                        AppendFloat(tans[i4 + 3]);
+                        hashWriter.AppendFloat(tans![i4]);
+                        hashWriter.AppendFloat(tans[i4 + 1]);
+                        hashWriter.AppendFloat(tans[i4 + 2]);
+                        hashWriter.AppendFloat(tans[i4 + 3]);
                     }
                     else if (mesh.hasTangent)
                     {
-                        AppendFloat(0f); AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
+                        hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f);
                     }
                     if (mesh.hasUV != null && uvs != null)
                     {
@@ -164,21 +197,21 @@ namespace AssetStudio
                             var uvArr = uvs[u];
                             if (mesh.hasUV[u] && uvArr != null && i2 + 1 < uvArr.Length)
                             {
-                                AppendFloat(uvArr[i2]);
-                                AppendFloat(uvArr[i2 + 1]);
+                                hashWriter.AppendFloat(uvArr[i2]);
+                                hashWriter.AppendFloat(uvArr[i2 + 1]);
                             }
                         }
                     }
                     if (hasColors)
                     {
-                        AppendFloat(cols![i4]);
-                        AppendFloat(cols[i4 + 1]);
-                        AppendFloat(cols[i4 + 2]);
-                        AppendFloat(cols[i4 + 3]);
+                        hashWriter.AppendFloat(cols![i4]);
+                        hashWriter.AppendFloat(cols[i4 + 1]);
+                        hashWriter.AppendFloat(cols[i4 + 2]);
+                        hashWriter.AppendFloat(cols[i4 + 3]);
                     }
                     else if (exportColors && mesh.hasColor)
                     {
-                        AppendFloat(0f); AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
+                        hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f); hashWriter.AppendFloat(0f);
                     }
                 }
             }
@@ -187,21 +220,21 @@ namespace AssetStudio
                 for (int i = 0; i < vertexCount; i++)
                 {
                     var v = mesh.VertexList[i];
-                    AppendFloat(v.Vertex.X);
-                    AppendFloat(v.Vertex.Y);
-                    AppendFloat(v.Vertex.Z);
+                    hashWriter.AppendFloat(v.Vertex.X);
+                    hashWriter.AppendFloat(v.Vertex.Y);
+                    hashWriter.AppendFloat(v.Vertex.Z);
                     if (mesh.hasNormal)
                     {
-                        AppendFloat(v.Normal.X);
-                        AppendFloat(v.Normal.Y);
-                        AppendFloat(v.Normal.Z);
+                        hashWriter.AppendFloat(v.Normal.X);
+                        hashWriter.AppendFloat(v.Normal.Y);
+                        hashWriter.AppendFloat(v.Normal.Z);
                     }
                     if (mesh.hasTangent)
                     {
-                        AppendFloat(v.Tangent.X);
-                        AppendFloat(v.Tangent.Y);
-                        AppendFloat(v.Tangent.Z);
-                        AppendFloat(v.Tangent.W);
+                        hashWriter.AppendFloat(v.Tangent.X);
+                        hashWriter.AppendFloat(v.Tangent.Y);
+                        hashWriter.AppendFloat(v.Tangent.Z);
+                        hashWriter.AppendFloat(v.Tangent.W);
                     }
                     if (mesh.hasUV != null && v.UV != null)
                     {
@@ -209,45 +242,46 @@ namespace AssetStudio
                         {
                             if (mesh.hasUV[u] && u < v.UV.Length && v.UV[u] != null && v.UV[u].Length > 0)
                             {
-                                AppendFloat(v.UV[u][0]);
-                                AppendFloat(v.UV[u].Length > 1 ? v.UV[u][1] : 0f);
+                                hashWriter.AppendFloat(v.UV[u][0]);
+                                hashWriter.AppendFloat(v.UV[u].Length > 1 ? v.UV[u][1] : 0f);
                             }
                         }
                     }
                     if (exportColors && mesh.hasColor)
                     {
-                        AppendFloat(v.Color.R);
-                        AppendFloat(v.Color.G);
-                        AppendFloat(v.Color.B);
-                        AppendFloat(v.Color.A);
+                        hashWriter.AppendFloat(v.Color.R);
+                        hashWriter.AppendFloat(v.Color.G);
+                        hashWriter.AppendFloat(v.Color.B);
+                        hashWriter.AppendFloat(v.Color.A);
                     }
                 }
             }
 
-            AppendInt(primitivePayloads.Count);
+            hashWriter.AppendInt(primitivePayloads.Count);
             for (int p = 0; p < primitivePayloads.Count; p++)
             {
                 var payload = primitivePayloads[p];
                 if (payload.Indices != null)
                 {
                     var idxList = payload.Indices;
-                    AppendInt(idxList.Count);
+                    hashWriter.AppendInt(idxList.Count);
                     for (int k = 0; k < idxList.Count; k++)
                     {
-                        AppendInt(idxList[k]);
+                        hashWriter.AppendInt(idxList[k]);
                     }
                 }
                 else
                 {
                     var span = payload.FlatIndices.Span;
-                    AppendInt(span.Length);
+                    hashWriter.AppendInt(span.Length);
                     for (int k = 0; k < span.Length; k++)
                     {
-                        AppendInt(span[k]);
+                        hashWriter.AppendInt(span[k]);
                     }
                 }
             }
 
+            hashWriter.Flush();
             return "hash:" + Convert.ToHexString(hasher.GetHashAndReset());
         }
 

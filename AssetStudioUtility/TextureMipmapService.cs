@@ -272,25 +272,30 @@ namespace AssetStudio
                 bitmap.Dispose();
                 bitmap = null;
 
-                var pixels = GC.AllocateUninitializedArray<byte>((int)outputSize, pinned: true);
-                if (!converter.DecodeTexture2D(pixels))
+                byte[]? pixels = null;
+                try
                 {
-                    return null;
-                }
+                    pixels = BigArrayPool<byte>.Shared.Rent((int)outputSize);
+                    var span = pixels.AsSpan(0, (int)outputSize);
+                    if (!converter.DecodeTexture2D(span))
+                    {
+                        return null;
+                    }
 
-                var span = pixels.AsSpan(0, (int)outputSize);
-                if (unpackNormalMap)
+                    if (unpackNormalMap)
+                    {
+                        Texture2DConverter.UnpackNormalMapBgra32(span, texture.m_TextureFormat, forceNormalMapUnpack);
+                    }
+
+                    return ImageExtensions.CreateBgraUnpremulBitmap(span, mipInfo.Width, mipInfo.Height, flipVertical: flip);
+                }
+                finally
                 {
-                    Texture2DConverter.UnpackNormalMapBgra32(span, texture.m_TextureFormat, forceNormalMapUnpack);
+                    if (pixels != null)
+                    {
+                        BigArrayPool<byte>.Shared.Return(pixels);
+                    }
                 }
-
-                if (flip)
-                {
-                    int rowBytes = checked(mipInfo.Width * 4);
-                    ImageExtensions.FlipVerticalInPlace(span, rowBytes, rowBytes, mipInfo.Height);
-                }
-
-                return ImageExtensions.WrapBgraUnpremulBitmap(pixels, mipInfo.Width, mipInfo.Height);
             }
             catch (OutOfMemoryException)
             {

@@ -1,8 +1,8 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
-using System.Text;
 
 namespace AssetStudio
 {
@@ -67,7 +67,11 @@ namespace AssetStudio
 
         public void Read(BinaryReader reader)
         {
-            ulong raw = reader.ReadUInt64();
+            Read(reader.ReadUInt64());
+        }
+
+        internal void Read(ulong raw)
+        {
             HasAnyChunks = (raw & 1) == 1;
             FrequencyId = (uint)Bits(raw, 1, 4);
             int chBits = (int)Bits(raw, 5, 2);
@@ -225,10 +229,7 @@ namespace AssetStudio
                 return null;
             }
 
-            byte[] sampleBytes = new byte[sampleSize];
-            Array.Copy(containerData, sampleOffset, sampleBytes, 0, sampleSize);
-
-            short[]? decodedPcm = null;
+            ReadOnlySpan<byte> sampleBytes = containerData.AsSpan(sampleOffset, sampleSize);
 
             if (codec == UnityAudioCodec.ImaAdpcm)
             {
@@ -237,18 +238,33 @@ namespace AssetStudio
                 if (activeSample.SampleCount == 0 || activeSample.SampleCount > int.MaxValue || totalSamples <= 0 || totalSamples > MaxPcmSamples || totalSamples > maxAllowedSamples)
                     return null;
 
+                if (!TryAllocateWavBuffer(totalSamples, activeSample.Frequency, activeSample.NumChannels, out var wavBytes))
+                    return null;
+
+                Span<byte> pcmBytes = wavBytes.AsSpan(44);
                 if (activeSample.NumChannels >= 2)
                 {
-                    decodedPcm = DecodeImaAdpcmInterleaved(sampleBytes, (int)activeSample.SampleCount, activeSample.NumChannels);
+                    DecodeImaAdpcmInterleaved(sampleBytes, (int)activeSample.SampleCount, activeSample.NumChannels, pcmBytes);
                 }
                 else
                 {
-                    decodedPcm = DecodeImaAdpcmMono(sampleBytes, (int)activeSample.SampleCount);
+                    DecodeImaAdpcmMono(sampleBytes, (int)activeSample.SampleCount, pcmBytes);
                 }
+
+                return wavBytes;
             }
             else if (codec == UnityAudioCodec.Fadpcm)
             {
-                decodedPcm = DecodeFadpcm(sampleBytes, activeSample.NumChannels);
+                if (activeSample.NumChannels <= 0 || activeSample.NumChannels > 16)
+                    return null;
+
+                int numBlocks = sampleBytes.Length / 140;
+                long totalSamples = (long)numBlocks * 256;
+                if (numBlocks <= 0 || !TryAllocateWavBuffer(totalSamples, activeSample.Frequency, activeSample.NumChannels, out var wavBytes))
+                    return null;
+
+                DecodeFadpcm(sampleBytes, numBlocks, activeSample.NumChannels, (int)totalSamples, wavBytes.AsSpan(44));
+                return wavBytes;
             }
             else if (codec == UnityAudioCodec.Gcadpcm)
             {
@@ -257,13 +273,16 @@ namespace AssetStudio
                 if (activeSample.SampleCount == 0 || activeSample.SampleCount > int.MaxValue || totalSamples <= 0 || totalSamples > MaxPcmSamples || totalSamples > maxAllowedSamples)
                     return null;
 
-                // Find DSPCOEFF chunk (type 7)
                 UnityAudioChunk? dspCoeffChunk = activeSample.Chunks.Find(c => c.ChunkType == 7);
-                if (dspCoeffChunk != null)
-                {
-                    var dspCoeffs = ParseDspCoefficients(dspCoeffChunk.Data, activeSample.NumChannels);
-                    decodedPcm = DecodeGcadpcm(sampleBytes, (int)activeSample.SampleCount, activeSample.NumChannels, dspCoeffs);
-                }
+                if (dspCoeffChunk == null)
+                    return null;
+
+                if (!TryAllocateWavBuffer(totalSamples, activeSample.Frequency, activeSample.NumChannels, out var wavBytes))
+                    return null;
+
+                var dspCoeffs = ParseDspCoefficients(dspCoeffChunk.Data, activeSample.NumChannels);
+                DecodeGcadpcm(sampleBytes, (int)activeSample.SampleCount, activeSample.NumChannels, dspCoeffs, wavBytes.AsSpan(44), (int)totalSamples);
+                return wavBytes;
             }
             else if (codec == UnityAudioCodec.Pcm8
                 || codec == UnityAudioCodec.Pcm16
@@ -285,54 +304,53 @@ namespace AssetStudio
                 if (sampleLength64 <= 0 || sampleLength64 > MaxPcmSamples || sampleLength64 > maxSamplesFromPayload)
                     return null;
 
+                if (!TryAllocateWavBuffer(sampleLength64, activeSample.Frequency, activeSample.NumChannels, out var wavBytes))
+                    return null;
+
+                Span<byte> pcmBytes = wavBytes.AsSpan(44);
                 int sampleLength = (int)sampleLength64;
-                decodedPcm = new short[sampleLength];
                 for (int i = 0; i < sampleLength; i++)
                 {
                     int srcOffset = i * bytesPerSample;
                     if (srcOffset + bytesPerSample <= sampleBytes.Length)
                     {
+                        short sample = 0;
                         if (codec == UnityAudioCodec.Pcm8)
                         {
-                            // Convert unsigned 8-bit to signed 16-bit
-                            decodedPcm[i] = (short)((sampleBytes[srcOffset] - 128) * 256);
+                            sample = (short)((sampleBytes[srcOffset] - 128) * 256);
                         }
                         else if (codec == UnityAudioCodec.Pcm16)
                         {
-                            decodedPcm[i] = ReadInt16LE(sampleBytes, srcOffset);
+                            sample = ReadInt16LE(sampleBytes, srcOffset);
                         }
                         else if (codec == UnityAudioCodec.Pcm24)
                         {
-                            // Signed 24-bit little-endian: top 16 bits map directly to signed 16-bit PCM
-                            decodedPcm[i] = (short)(sampleBytes[srcOffset + 1] | (sampleBytes[srcOffset + 2] << 8));
+                            sample = (short)(sampleBytes[srcOffset + 1] | (sampleBytes[srcOffset + 2] << 8));
                         }
                         else if (codec == UnityAudioCodec.Pcm32)
                         {
                             int val32 = (int)ReadUInt32LE(sampleBytes, srcOffset);
-                            decodedPcm[i] = (short)(val32 >> 16);
+                            sample = (short)(val32 >> 16);
                         }
                         else if (codec == UnityAudioCodec.PcmFloat)
                         {
                             float f = BitConverter.Int32BitsToSingle((int)ReadUInt32LE(sampleBytes, srcOffset));
-                            if (float.IsNaN(f))
-                            {
-                                decodedPcm[i] = 0;
-                            }
-                            else
+                            if (!float.IsNaN(f))
                             {
                                 float clamped = Math.Clamp(f, -1f, 1f);
                                 float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
-                                decodedPcm[i] = (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+                                sample = (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
                             }
                         }
+
+                        WritePcmSample(pcmBytes, i, sample);
                     }
                 }
+
+                return wavBytes;
             }
 
-            if (decodedPcm == null || decodedPcm.Length == 0)
-                return null;
-
-            return CreateWavFile(decodedPcm, activeSample.Frequency, activeSample.NumChannels);
+            return null;
         }
 
         private static bool TryExtractFsb5Sample(
@@ -351,21 +369,16 @@ namespace AssetStudio
             if (containerData == null || containerData.Length < 60 || subsoundIndex < 0)
                 return false;
 
-            using var stream = new MemoryStream(containerData);
-            using var reader = new BinaryReader(stream);
-
-            // Parse container header
-            var magicBytes = reader.ReadBytes(4);
-            string magic = Encoding.ASCII.GetString(magicBytes);
-            if (magic != "FSB5")
+            ReadOnlySpan<byte> data = containerData;
+            if (!data.Slice(0, 4).SequenceEqual("FSB5"u8))
                 return false;
 
-            uint version = reader.ReadUInt32();
-            uint numSamples = reader.ReadUInt32();
-            uint sizeOfSampleHeaders = reader.ReadUInt32();
-            uint sizeOfNameTable = reader.ReadUInt32();
-            uint sizeOfData = reader.ReadUInt32();
-            uint codecValue = reader.ReadUInt32();
+            uint version = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(4, 4));
+            uint numSamples = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
+            uint sizeOfSampleHeaders = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(12, 4));
+            uint sizeOfNameTable = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(16, 4));
+            uint sizeOfData = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(20, 4));
+            uint codecValue = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(24, 4));
             codec = (UnityAudioCodec)codecValue;
 
             uint headerSize = (version == 0) ? 64u : 60u;
@@ -381,42 +394,41 @@ namespace AssetStudio
                 return false;
             }
 
-            // Read sample headers and their immediately-following chunks in FSB5 wire order
-            stream.Position = headerSize;
+            int pos = (int)headerSize;
+            int sampleHeadersEndInt = (int)sampleHeadersEnd;
             var sampleMetadatas = new List<UnityAudioSampleMetadata>((int)numSamples);
             for (int i = 0; i < numSamples; i++)
             {
-                if (stream.Position + 8 > sampleHeadersEnd)
+                if (sampleHeadersEndInt - pos < 8)
                     return false;
                 var meta = new UnityAudioSampleMetadata();
-                meta.Read(reader);
+                meta.Read(BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8)));
+                pos += 8;
                 if (meta.HasAnyChunks)
                 {
                     bool moreChunks = true;
                     while (moreChunks)
                     {
-                        if (stream.Position + 4 > sampleHeadersEnd)
+                        if (sampleHeadersEndInt - pos < 4)
                             return false;
-                        uint rawChunk = reader.ReadUInt32();
+                        uint rawChunk = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4));
+                        pos += 4;
                         moreChunks = (rawChunk & 1) == 1;
                         uint chunkSize = (rawChunk >> 1) & 0xFFFFFF;
                         uint chunkType = (rawChunk >> 25) & 0x7F;
-                        if (chunkSize > sampleHeadersEnd - stream.Position)
+                        if (chunkSize > (uint)(sampleHeadersEndInt - pos))
                             return false;
-                        byte[] chunkData = reader.ReadBytes((int)chunkSize);
-                        if (chunkData.Length < chunkSize)
-                            return false;
-                        meta.Chunks.Add(new UnityAudioChunk(chunkType, chunkData));
+                        ReadOnlySpan<byte> chunkSpan = data.Slice(pos, (int)chunkSize);
+                        pos += (int)chunkSize;
+                        meta.Chunks.Add(new UnityAudioChunk(chunkType, chunkSpan.ToArray()));
 
-                        // Override frequency if FREQUENCY chunk (type 2)
-                        if (chunkType == 2 && chunkData.Length >= 4)
+                        if (chunkType == 2 && chunkSpan.Length >= 4)
                         {
-                            meta.FrequencyId = BitConverter.ToUInt32(chunkData, 0);
+                            meta.FrequencyId = BinaryPrimitives.ReadUInt32LittleEndian(chunkSpan);
                         }
-                        // Override channel count if CHANNELS chunk (type 1)
-                        else if (chunkType == 1 && chunkData.Length >= 1)
+                        else if (chunkType == 1 && chunkSpan.Length >= 1)
                         {
-                            meta.NumChannels = chunkData[0];
+                            meta.NumChannels = chunkSpan[0];
                             meta.IsStereo = meta.NumChannels == 2;
                         }
                     }
@@ -448,15 +460,17 @@ namespace AssetStudio
             return true;
         }
 
-        private static short[] DecodeImaAdpcmInterleaved(byte[] sampleBytes, int sampleCount, int channels)
+        private static void DecodeImaAdpcmInterleaved(ReadOnlySpan<byte> sampleBytes, int sampleCount, int channels, Span<byte> pcmBytes)
         {
-            short[] array = new short[sampleCount * channels];
+            int totalSamples = sampleCount * channels;
             int numFrames = (sampleCount + 63) / 64;
             int blockStride = 36 * channels;
             int headerBytes = 4 * channels;
 
-            int[] hist = new int[channels];
-            int[] stepIndex = new int[channels];
+            Span<int> hist = stackalloc int[channels];
+            Span<int> stepIndex = stackalloc int[channels];
+            hist.Clear();
+            stepIndex.Clear();
 
             for (int j = 0; j < numFrames; j++)
             {
@@ -466,7 +480,6 @@ namespace AssetStudio
 
                 int samplesInFrame = Math.Min(64, sampleCount - j * 64);
 
-                // Read headers for all channels
                 for (int i = 0; i < channels; i++)
                 {
                     int headerOffset = blockStart + 4 * i;
@@ -479,13 +492,12 @@ namespace AssetStudio
                     }
 
                     int outIdx = j * 64 * channels + i;
-                    if (outIdx < array.Length)
+                    if (outIdx < totalSamples)
                     {
-                        array[outIdx] = (short)hist[i];
+                        WritePcmSample(pcmBytes, outIdx, (short)hist[i]);
                     }
                 }
 
-                // Decode remaining samples in frame (trimmed to exact sampleCount on the final block)
                 for (int k = 1; k < samplesInFrame; k++)
                 {
                     int groupOffset = blockStart + headerBytes + headerBytes * ((k - 1) / 8);
@@ -517,20 +529,18 @@ namespace AssetStudio
                             if (stepIndex[i] > 88) stepIndex[i] = 88;
 
                             int outIdx = (j * 64 + k) * channels + i;
-                            if (outIdx < array.Length)
+                            if (outIdx < totalSamples)
                             {
-                                array[outIdx] = (short)hist[i];
+                                WritePcmSample(pcmBytes, outIdx, (short)hist[i]);
                             }
                         }
                     }
                 }
             }
-            return array;
         }
 
-        private static short[] DecodeImaAdpcmMono(byte[] sampleBytes, int sampleCount)
+        private static void DecodeImaAdpcmMono(ReadOnlySpan<byte> sampleBytes, int sampleCount, Span<byte> pcmBytes)
         {
-            short[] array = new short[sampleCount];
             int numFrames = (sampleCount + 63) / 64;
             int outIdx = 0;
 
@@ -546,9 +556,9 @@ namespace AssetStudio
                 if (stepIndex < 0) stepIndex = 0;
                 if (stepIndex > 88) stepIndex = 88;
 
-                if (outIdx < array.Length)
+                if (outIdx < sampleCount)
                 {
-                    array[outIdx++] = (short)hist;
+                    WritePcmSample(pcmBytes, outIdx++, (short)hist);
                 }
 
                 for (int j = 1; j < samplesInFrame; j++)
@@ -574,27 +584,21 @@ namespace AssetStudio
                         if (stepIndex < 0) stepIndex = 0;
                         if (stepIndex > 88) stepIndex = 88;
 
-                        if (outIdx < array.Length)
+                        if (outIdx < sampleCount)
                         {
-                            array[outIdx++] = (short)hist;
+                            WritePcmSample(pcmBytes, outIdx++, (short)hist);
                         }
                     }
                 }
             }
-            return array;
         }
 
-        private static short[]? DecodeFadpcm(byte[] sampleBytes, int channels)
+        private static void DecodeFadpcm(ReadOnlySpan<byte> sampleBytes, int numBlocks, int channels, int totalSamples, Span<byte> pcmBytes)
         {
-            if (channels <= 0 || channels > 16)
-                return null;
-            int numBlocks = sampleBytes.Length / 140;
-            long totalSamples = (long)numBlocks * 256;
-            if (numBlocks <= 0 || totalSamples > MaxPcmSamples)
-                return null;
-            short[] array = new short[totalSamples];
-            int[] prev1 = new int[channels];
-            int[] prev2 = new int[channels];
+            Span<int> prev1 = stackalloc int[channels];
+            Span<int> prev2 = stackalloc int[channels];
+            prev1.Clear();
+            prev2.Clear();
 
             for (int i = 0; i < numBlocks; i++)
             {
@@ -637,9 +641,9 @@ namespace AssetStudio
                             short finalSample = (short)predicted;
 
                             int outIdx = outBase + (j * 32 + k * 8 + l) * channels;
-                            if (outIdx < array.Length)
+                            if (outIdx < totalSamples)
                             {
-                                array[outIdx] = finalSample;
+                                WritePcmSample(pcmBytes, outIdx, finalSample);
                             }
 
                             prev2[ch] = prev1[ch];
@@ -648,7 +652,6 @@ namespace AssetStudio
                     }
                 }
             }
-            return array;
         }
 
         private static List<short>[] ParseDspCoefficients(byte[] chunkData, int channels)
@@ -666,24 +669,24 @@ namespace AssetStudio
                 {
                     if (offset + 2 <= chunkData.Length)
                     {
-                        // Big-endian coefficients
                         short val = (short)((chunkData[offset] << 8) | chunkData[offset + 1]);
                         list[i].Add(val);
                         offset += 2;
                     }
                 }
-                offset += 14; // Skip history and padding
+                offset += 14;
             }
             return list;
         }
 
-        private static short[] DecodeGcadpcm(byte[] sampleBytes, int sampleCount, int channels, List<short>[] dspCoeffs)
+        private static void DecodeGcadpcm(ReadOnlySpan<byte> sampleBytes, int sampleCount, int channels, List<short>[] dspCoeffs, Span<byte> pcmBytes, int totalSamples)
         {
-            short[] array = new short[sampleCount * channels];
             int framesPerChannel = (int)Math.Ceiling((double)sampleCount / 14.0);
 
-            short[] yn1 = new short[channels];
-            short[] yn2 = new short[channels];
+            Span<short> yn1 = stackalloc short[channels];
+            Span<short> yn2 = stackalloc short[channels];
+            yn1.Clear();
+            yn2.Clear();
 
             for (int f = 0; f < framesPerChannel; f++)
             {
@@ -725,14 +728,13 @@ namespace AssetStudio
                         yn1[c] = finalSample;
 
                         int outIdx = (f * 14 + s) * channels + c;
-                        if (outIdx < array.Length)
+                        if (outIdx < totalSamples)
                         {
-                            array[outIdx] = finalSample;
+                            WritePcmSample(pcmBytes, outIdx, finalSample);
                         }
                     }
                 }
             }
-            return array;
         }
 
         private static int GetHighNibbleSigned(byte value)
@@ -747,20 +749,14 @@ namespace AssetStudio
             return (nibble >= 8) ? (nibble - 16) : nibble;
         }
 
-        private static ushort ReadUInt16LE(byte[] data, int offset)
-        {
-            return (ushort)(data[offset] | (data[offset + 1] << 8));
-        }
+        private static ushort ReadUInt16LE(ReadOnlySpan<byte> data, int offset) =>
+            BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(offset, 2));
 
-        private static short ReadInt16LE(byte[] data, int offset)
-        {
-            return (short)(data[offset] | (data[offset + 1] << 8));
-        }
+        private static short ReadInt16LE(ReadOnlySpan<byte> data, int offset) =>
+            BinaryPrimitives.ReadInt16LittleEndian(data.Slice(offset, 2));
 
-        private static uint ReadUInt32LE(byte[] data, int offset)
-        {
-            return (uint)(data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24));
-        }
+        private static uint ReadUInt32LE(ReadOnlySpan<byte> data, int offset) =>
+            BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4));
 
         private static bool IsOggContainer(byte[]? data)
         {
@@ -856,22 +852,17 @@ namespace AssetStudio
 
             if (formatTag == 0x0011)
             {
-                var pcm = DecodeWavImaAdpcm(data, dataOffset, dataLength, channels, blockAlign, samplesPerBlock, factSampleLength);
-                if (pcm == null || pcm.Length == 0)
-                {
-                    return null;
-                }
-
-                return CreateWavFile(pcm, sampleRate, channels);
+                return DecodeWavImaAdpcmToWav(data, dataOffset, dataLength, sampleRate, channels, blockAlign, samplesPerBlock, factSampleLength);
             }
 
             return null;
         }
 
-        private static short[]? DecodeWavImaAdpcm(
-            byte[] data,
+        private static byte[]? DecodeWavImaAdpcmToWav(
+            ReadOnlySpan<byte> data,
             int dataOffset,
             int dataLength,
+            int sampleRate,
             int channels,
             int blockAlign,
             int declaredSamplesPerBlock,
@@ -906,14 +897,16 @@ namespace AssetStudio
             }
 
             long totalSamples = totalFrames * channels;
-            if (totalFrames <= 0 || totalSamples <= 0 || totalSamples > MaxPcmSamples)
+            if (totalFrames <= 0 || !TryAllocateWavBuffer(totalSamples, sampleRate, channels, out var wavBytes))
             {
                 return null;
             }
 
-            var pcm = new short[totalSamples];
-            var predictor = new int[channels];
-            var stepIndex = new int[channels];
+            Span<byte> pcmBytes = wavBytes.AsSpan(44);
+            Span<int> predictor = stackalloc int[channels];
+            Span<int> stepIndex = stackalloc int[channels];
+            predictor.Clear();
+            stepIndex.Clear();
             int dataEnd = dataOffset + dataLength;
             int targetFrames = (int)totalFrames;
 
@@ -938,7 +931,7 @@ namespace AssetStudio
                     int hOff = blockStart + ch * 4;
                     predictor[ch] = ReadInt16LE(data, hOff);
                     stepIndex[ch] = Math.Clamp((int)data[hOff + 2], 0, 88);
-                    pcm[frameBase * channels + ch] = (short)predictor[ch];
+                    WritePcmSample(pcmBytes, frameBase * channels + ch, (short)predictor[ch]);
                 }
 
                 int src = blockStart + headerBytes;
@@ -960,14 +953,14 @@ namespace AssetStudio
                             if (sampleInGroup0 < groupFrames)
                             {
                                 short s0 = StepImaAdpcm(packed & 0xF, ref predictor[ch], ref stepIndex[ch]);
-                                pcm[(frameBase + decodedFrames + sampleInGroup0) * channels + ch] = s0;
+                                WritePcmSample(pcmBytes, (frameBase + decodedFrames + sampleInGroup0) * channels + ch, s0);
                             }
 
                             int sampleInGroup1 = sampleInGroup0 + 1;
                             if (sampleInGroup1 < groupFrames)
                             {
                                 short s1 = StepImaAdpcm((packed >> 4) & 0xF, ref predictor[ch], ref stepIndex[ch]);
-                                pcm[(frameBase + decodedFrames + sampleInGroup1) * channels + ch] = s1;
+                                WritePcmSample(pcmBytes, (frameBase + decodedFrames + sampleInGroup1) * channels + ch, s1);
                             }
                         }
                     }
@@ -976,7 +969,7 @@ namespace AssetStudio
                 }
             }
 
-            return pcm;
+            return wavBytes;
         }
 
         private static short StepImaAdpcm(int nibble, ref int predictor, ref int stepIndex)
@@ -993,66 +986,42 @@ namespace AssetStudio
             return (short)predictor;
         }
 
-        private static byte[]? CreateWavFile(short[] pcmSamples, int sampleRate, int channels)
+        private static bool TryAllocateWavBuffer(long totalSamples, int sampleRate, int channels, out byte[] wavBytes)
         {
-            long dataLength64 = (long)pcmSamples.Length * 2;
+            wavBytes = Array.Empty<byte>();
+            if (totalSamples <= 0 || totalSamples > MaxPcmSamples)
+                return false;
+
+            long dataLength64 = totalSamples * 2L;
             if (dataLength64 <= 0 || dataLength64 > int.MaxValue - 44)
-                return null;
+                return false;
+
             int dataLength = (int)dataLength64;
-            byte[] wavBytes = new byte[44 + dataLength];
+            wavBytes = new byte[44 + dataLength];
+            WriteWavHeader(wavBytes, dataLength, sampleRate, channels);
+            return true;
+        }
 
+        private static void WritePcmSample(Span<byte> pcmBytes, int sampleIndex, short sample)
+        {
+            BinaryPrimitives.WriteInt16LittleEndian(pcmBytes.Slice(sampleIndex * 2, 2), sample);
+        }
+
+        private static void WriteWavHeader(Span<byte> wavBytes, int dataLength, int sampleRate, int channels)
+        {
             wavBytes[0] = (byte)'R'; wavBytes[1] = (byte)'I'; wavBytes[2] = (byte)'F'; wavBytes[3] = (byte)'F';
-
-            uint fileSize = (uint)(dataLength + 36);
-            wavBytes[4] = (byte)(fileSize & 0xFF);
-            wavBytes[5] = (byte)((fileSize >> 8) & 0xFF);
-            wavBytes[6] = (byte)((fileSize >> 16) & 0xFF);
-            wavBytes[7] = (byte)((fileSize >> 24) & 0xFF);
-
+            BinaryPrimitives.WriteUInt32LittleEndian(wavBytes.Slice(4, 4), (uint)(dataLength + 36));
             wavBytes[8] = (byte)'W'; wavBytes[9] = (byte)'A'; wavBytes[10] = (byte)'V'; wavBytes[11] = (byte)'E';
-
             wavBytes[12] = (byte)'f'; wavBytes[13] = (byte)'m'; wavBytes[14] = (byte)'t'; wavBytes[15] = (byte)' ';
-
-            wavBytes[16] = 16; wavBytes[17] = 0; wavBytes[18] = 0; wavBytes[19] = 0;
-
-            wavBytes[20] = 1; wavBytes[21] = 0;
-
-            wavBytes[22] = (byte)(channels & 0xFF);
-            wavBytes[23] = (byte)((channels >> 8) & 0xFF);
-
-            wavBytes[24] = (byte)(sampleRate & 0xFF);
-            wavBytes[25] = (byte)((sampleRate >> 8) & 0xFF);
-            wavBytes[26] = (byte)((sampleRate >> 16) & 0xFF);
-            wavBytes[27] = (byte)((sampleRate >> 24) & 0xFF);
-
-            int byteRate = sampleRate * channels * 2;
-            wavBytes[28] = (byte)(byteRate & 0xFF);
-            wavBytes[29] = (byte)((byteRate >> 8) & 0xFF);
-            wavBytes[30] = (byte)((byteRate >> 16) & 0xFF);
-            wavBytes[31] = (byte)((byteRate >> 24) & 0xFF);
-
-            int blockAlign = channels * 2;
-            wavBytes[32] = (byte)(blockAlign & 0xFF);
-            wavBytes[33] = (byte)((blockAlign >> 8) & 0xFF);
-
-            wavBytes[34] = 16; wavBytes[35] = 0;
-
+            BinaryPrimitives.WriteUInt32LittleEndian(wavBytes.Slice(16, 4), 16u);
+            BinaryPrimitives.WriteUInt16LittleEndian(wavBytes.Slice(20, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(wavBytes.Slice(22, 2), (ushort)channels);
+            BinaryPrimitives.WriteUInt32LittleEndian(wavBytes.Slice(24, 4), (uint)sampleRate);
+            BinaryPrimitives.WriteUInt32LittleEndian(wavBytes.Slice(28, 4), (uint)(sampleRate * channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(wavBytes.Slice(32, 2), (ushort)(channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(wavBytes.Slice(34, 2), 16);
             wavBytes[36] = (byte)'d'; wavBytes[37] = (byte)'a'; wavBytes[38] = (byte)'t'; wavBytes[39] = (byte)'a';
-
-            wavBytes[40] = (byte)(dataLength & 0xFF);
-            wavBytes[41] = (byte)((dataLength >> 8) & 0xFF);
-            wavBytes[42] = (byte)((dataLength >> 16) & 0xFF);
-            wavBytes[43] = (byte)((dataLength >> 24) & 0xFF);
-
-            int offset = 44;
-            for (int i = 0; i < pcmSamples.Length; i++)
-            {
-                short sample = pcmSamples[i];
-                wavBytes[offset++] = (byte)(sample & 0xFF);
-                wavBytes[offset++] = (byte)((sample >> 8) & 0xFF);
-            }
-
-            return wavBytes;
+            BinaryPrimitives.WriteUInt32LittleEndian(wavBytes.Slice(40, 4), (uint)dataLength);
         }
     }
 }

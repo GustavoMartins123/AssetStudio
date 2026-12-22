@@ -10,6 +10,8 @@ namespace AssetStudio.CLI
     public sealed class CliNdjsonWriter : IDisposable
     {
         private const int DefaultInitialCapacity = 4096;
+        private const int MaxRetainedByteBufferLength = 256 * 1024;
+        private const int MaxRetainedCharBufferLength = 64 * 1024;
 
         private readonly Stream? _stream;
         private readonly TextWriter? _textWriter;
@@ -225,16 +227,26 @@ namespace AssetStudio.CLI
                 {
                     _textWriter.Flush();
                 }
+
+                if (_charBuffer.Length > MaxRetainedCharBufferLength)
+                {
+                    ArrayPool<char>.Shared.Return(_charBuffer);
+                    _charBuffer = null;
+                }
             }
+
+            _bufferWriter.ClearAndTrim(MaxRetainedByteBufferLength);
         }
 
         private sealed class PooledByteBufferWriter : IBufferWriter<byte>, IDisposable
         {
+            private readonly int _initialCapacity;
             private byte[] _buffer;
             private int _written;
 
             public PooledByteBufferWriter(int initialCapacity)
             {
+                _initialCapacity = initialCapacity;
                 _buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
                 _written = 0;
             }
@@ -242,6 +254,18 @@ namespace AssetStudio.CLI
             public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _written);
 
             public void Clear() => _written = 0;
+
+            public void ClearAndTrim(int maxRetainedLength)
+            {
+                _written = 0;
+                if (_buffer.Length > maxRetainedLength && _buffer.Length > _initialCapacity)
+                {
+                    var replacement = ArrayPool<byte>.Shared.Rent(_initialCapacity);
+                    var previous = _buffer;
+                    _buffer = replacement;
+                    ArrayPool<byte>.Shared.Return(previous);
+                }
+            }
 
             public void Advance(int count)
             {

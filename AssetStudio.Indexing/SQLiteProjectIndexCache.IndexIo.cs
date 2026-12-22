@@ -1692,7 +1692,11 @@ namespace AssetStudio.Indexing
                 }
                 else if (signatureChanged)
                 {
-                    var allExistingSourceIds = existingSources.Select(static s => s.Id).ToList();
+                    var allExistingSourceIds = new List<long>(existingSources.Count);
+                    for (var i = 0; i < existingSources.Count; i++)
+                    {
+                        allExistingSourceIds.Add(existingSources[i].Id);
+                    }
                     DeleteDirtyPreviewCacheEntries(conn, transaction, projectId, allExistingSourceIds);
                 }
             }
@@ -2417,9 +2421,31 @@ namespace AssetStudio.Indexing
                 var assetRowIndex = 0;
                 // Insert in PRIMARY KEY order so the WITHOUT ROWID B-tree is filled by sequential appends
                 // instead of random page splits; reuse already-ordered list from sidecar staging when available.
-                IEnumerable<AssetHandle> orderedForInsert = isAlreadyOrderedByUniqueId
-                    ? handles
-                    : handles.OrderBy(h => h.UniqueID ?? string.Empty, StringComparer.Ordinal);
+                IEnumerable<AssetHandle> orderedForInsert;
+                if (isAlreadyOrderedByUniqueId)
+                {
+                    orderedForInsert = handles;
+                }
+                else
+                {
+                    var indexed = new List<(string UniqueId, AssetHandle Handle, int OriginalIndex)>(handles.Count);
+                    int idx = 0;
+                    foreach (var h in handles)
+                    {
+                        indexed.Add((h.UniqueID ?? string.Empty, h, idx++));
+                    }
+                    indexed.Sort(static (a, b) =>
+                    {
+                        int cmp = string.CompareOrdinal(a.UniqueId, b.UniqueId);
+                        return cmp != 0 ? cmp : a.OriginalIndex.CompareTo(b.OriginalIndex);
+                    });
+                    var sorted = new List<AssetHandle>(indexed.Count);
+                    for (int i = 0; i < indexed.Count; i++)
+                    {
+                        sorted.Add(indexed[i].Handle);
+                    }
+                    orderedForInsert = sorted;
+                }
 
                 string? lastSfn = null;
                 string? lastOrig = null;
@@ -2846,7 +2872,19 @@ namespace AssetStudio.Indexing
 
             try
             {
-                var replacementList = replacementHandles?.Where(static h => h != null).ToList() ?? new List<AssetHandle>();
+                var replacementList = replacementHandles is ICollection<AssetHandle> rc
+                    ? new List<AssetHandle>(rc.Count)
+                    : new List<AssetHandle>();
+                if (replacementHandles != null)
+                {
+                    foreach (var h in replacementHandles)
+                    {
+                        if (h != null)
+                        {
+                            replacementList.Add(h);
+                        }
+                    }
+                }
                 var allInvalidatedTargets = new HashSet<string>(_pathComparer);
                 if (invalidatedSourcePaths != null)
                 {

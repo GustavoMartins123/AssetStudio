@@ -35,9 +35,25 @@ namespace AssetStudio.Indexing
                 normalized = normalized.ToLowerInvariant();
             }
 
-            var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
-            var hex = Convert.ToHexStringLower(hashBytes);
-            return hex.Length > 16 ? hex.Substring(0, 16) : hex;
+            int maxUtf8Bytes = Encoding.UTF8.GetMaxByteCount(normalized.Length);
+            byte[]? rented = null;
+            Span<byte> utf8Buf = maxUtf8Bytes <= 512
+                ? stackalloc byte[512]
+                : (rented = ArrayPool<byte>.Shared.Rent(maxUtf8Bytes));
+            try
+            {
+                int written = Encoding.UTF8.GetBytes(normalized.AsSpan(), utf8Buf);
+                Span<byte> hashBytes = stackalloc byte[32];
+                SHA256.HashData(utf8Buf.Slice(0, written), hashBytes);
+                return Convert.ToHexStringLower(hashBytes.Slice(0, 8));
+            }
+            finally
+            {
+                if (rented != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
         }
 
         private const int WriteBusyTimeoutSeconds = 60;
@@ -1289,8 +1305,25 @@ namespace AssetStudio.Indexing
             }
 
             var normalized = NormalizeFolderPathKey(folderPath, caseSensitive);
-            var hashBytes = MD5.HashData(Encoding.UTF8.GetBytes(normalized));
-            return Convert.ToHexStringLower(hashBytes);
+            int maxUtf8Bytes = Encoding.UTF8.GetMaxByteCount(normalized.Length);
+            byte[]? rented = null;
+            Span<byte> utf8Buf = maxUtf8Bytes <= 512
+                ? stackalloc byte[512]
+                : (rented = ArrayPool<byte>.Shared.Rent(maxUtf8Bytes));
+            try
+            {
+                int written = Encoding.UTF8.GetBytes(normalized.AsSpan(), utf8Buf);
+                Span<byte> hashBytes = stackalloc byte[16];
+                MD5.HashData(utf8Buf.Slice(0, written), hashBytes);
+                return Convert.ToHexStringLower(hashBytes);
+            }
+            finally
+            {
+                if (rented != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
         }
 
         internal static string TrimTrailingDirectorySeparatorsPreservingRoot(string path)

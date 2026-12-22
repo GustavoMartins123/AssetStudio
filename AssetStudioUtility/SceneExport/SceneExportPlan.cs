@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 
 namespace AssetStudio;
 
@@ -48,8 +47,6 @@ internal sealed record SceneExportPlan(string Name, string ScenePath, SceneExpor
     }
 
     private const int DefaultMemoryLimitPercent = 90;
-    private const long MemoryPressureCollectIntervalMs = 5000;
-    private static long s_lastPressureCollectTickMs;
 
     internal static bool TryRelieveMemoryPressureIfNeeded()
     {
@@ -77,15 +74,7 @@ internal sealed record SceneExportPlan(string Name, string ScenePath, SceneExpor
             return false;
         }
 
-        long now = Environment.TickCount64;
-        long previous = Interlocked.Read(ref s_lastPressureCollectTickMs);
-        if (now - previous < MemoryPressureCollectIntervalMs
-            || Interlocked.CompareExchange(ref s_lastPressureCollectTickMs, now, previous) != previous)
-        {
-            return false;
-        }
-
-        GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
+        BigArrayPool<byte>.TrimLargeBuffers();
         return true;
     }
 

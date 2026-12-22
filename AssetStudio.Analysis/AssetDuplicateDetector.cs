@@ -1106,13 +1106,15 @@ namespace AssetStudio.Analysis
             }
         }
 
+        private static readonly SearchValues<char> CsvSpecialChars = SearchValues.Create(",\"\r\n");
+
         private static void AppendCsvRow(StringBuilder sb, params string[] fields)
         {
             for (int i = 0; i < fields.Length; i++)
             {
                 if (i > 0) sb.Append(',');
                 string text = fields[i] ?? string.Empty;
-                if (text.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0)
+                if (text.AsSpan().IndexOfAny(CsvSpecialChars) < 0)
                 {
                     sb.Append(text);
                 }

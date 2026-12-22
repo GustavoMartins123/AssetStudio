@@ -77,31 +77,32 @@ namespace AssetStudio
                 }
             }
 
-            byte[] pixels;
+            byte[]? pixels = null;
             try
             {
-                pixels = GC.AllocateUninitializedArray<byte>((int)outputSize, pinned: true);
+                pixels = BigArrayPool<byte>.Shared.Rent((int)outputSize);
+                var pixelSpan = pixels.AsSpan(0, (int)outputSize);
+                if (converter.DecodeTexture2D(pixelSpan))
+                {
+                    if (unpackNormalMap)
+                    {
+                        Texture2DConverter.UnpackNormalMapBgra32(pixelSpan, m_Texture2D.m_TextureFormat, forceNormalMapUnpack);
+                    }
+
+                    return ImageExtensions.CreateBgraUnpremulBitmap(pixelSpan, m_Texture2D.m_Width, m_Texture2D.m_Height, flipVertical: flip);
+                }
             }
             catch (OutOfMemoryException)
             {
                 Logger.Warning($"Out of memory allocating image buffer for {m_Texture2D.m_Name} ({m_Texture2D.m_Width}x{m_Texture2D.m_Height})");
                 return null;
             }
-
-            if (converter.DecodeTexture2D(pixels))
+            finally
             {
-                var pixelSpan = pixels.AsSpan(0, (int)outputSize);
-                if (unpackNormalMap)
+                if (pixels != null)
                 {
-                    Texture2DConverter.UnpackNormalMapBgra32(pixelSpan, m_Texture2D.m_TextureFormat, forceNormalMapUnpack);
+                    BigArrayPool<byte>.Shared.Return(pixels);
                 }
-                if (flip)
-                {
-                    int rowBytes = checked(m_Texture2D.m_Width * 4);
-                    ImageExtensions.FlipVerticalInPlace(pixelSpan, rowBytes, rowBytes, m_Texture2D.m_Height);
-                }
-
-                return ImageExtensions.WrapBgraUnpremulBitmap(pixels, m_Texture2D.m_Width, m_Texture2D.m_Height);
             }
 
             return m_Texture2D.ConvertEncodedImage(flip);

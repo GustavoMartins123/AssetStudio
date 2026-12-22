@@ -16,6 +16,21 @@ public class GameObjectNode : INotifyPropertyChanged
     private const byte FlagIsSceneLoading = 1 << 6;
 
     private static readonly IReadOnlyList<GameObjectNode> EmptyChildren = Array.Empty<GameObjectNode>();
+    private static readonly PropertyChangedEventArgs SubtitleChangedArgs = new(nameof(Subtitle));
+    private static readonly PropertyChangedEventArgs HasSubtitleChangedArgs = new(nameof(HasSubtitle));
+    private static readonly PropertyChangedEventArgs IsPlaceholderChangedArgs = new(nameof(IsPlaceholder));
+    private static readonly PropertyChangedEventArgs ShowCheckBoxChangedArgs = new(nameof(ShowCheckBox));
+    private static readonly PropertyChangedEventArgs NodeTextOpacityChangedArgs = new(nameof(NodeTextOpacity));
+    private static readonly PropertyChangedEventArgs IsLazySceneRootChangedArgs = new(nameof(IsLazySceneRoot));
+    private static readonly PropertyChangedEventArgs IsSceneLoadedChangedArgs = new(nameof(IsSceneLoaded));
+    private static readonly PropertyChangedEventArgs IsSceneLoadingChangedArgs = new(nameof(IsSceneLoading));
+    private static readonly PropertyChangedEventArgs IsCheckedChangedArgs = new(nameof(IsChecked));
+    private static readonly PropertyChangedEventArgs IsExpandedChangedArgs = new(nameof(IsExpanded));
+    private static readonly PropertyChangedEventArgs ExpandGlyphChangedArgs = new(nameof(ExpandGlyph));
+    private static readonly PropertyChangedEventArgs ChildrenChangedArgs = new(nameof(Children));
+    private static readonly PropertyChangedEventArgs ChildCountChangedArgs = new(nameof(ChildCount));
+    private static readonly PropertyChangedEventArgs HasExpandableChildrenChangedArgs = new(nameof(HasExpandableChildren));
+    private static readonly PropertyChangedEventArgs ShowExpanderSpacerChangedArgs = new(nameof(ShowExpanderSpacer));
     private List<GameObjectNode>? children;
     private BulkObservableCollection<GameObjectNode>? observableChildren;
     private string? subtitle;
@@ -71,8 +86,8 @@ public class GameObjectNode : INotifyPropertyChanged
             }
 
             subtitle = normalized.Length == 0 ? null : normalized;
-            OnPropertyChanged(nameof(Subtitle));
-            OnPropertyChanged(nameof(HasSubtitle));
+            OnPropertyChanged(SubtitleChangedArgs);
+            OnPropertyChanged(HasSubtitleChangedArgs);
         }
     }
 
@@ -85,9 +100,9 @@ public class GameObjectNode : INotifyPropertyChanged
         {
             if (SetFlag(FlagIsPlaceholder, value))
             {
-                OnPropertyChanged(nameof(IsPlaceholder));
-                OnPropertyChanged(nameof(ShowCheckBox));
-                OnPropertyChanged(nameof(NodeTextOpacity));
+                OnPropertyChanged(IsPlaceholderChangedArgs);
+                OnPropertyChanged(ShowCheckBoxChangedArgs);
+                OnPropertyChanged(NodeTextOpacityChangedArgs);
             }
         }
     }
@@ -105,7 +120,7 @@ public class GameObjectNode : INotifyPropertyChanged
         {
             if (SetFlag(FlagIsLazySceneRoot, value))
             {
-                OnPropertyChanged(nameof(IsLazySceneRoot));
+                OnPropertyChanged(IsLazySceneRootChangedArgs);
             }
         }
     }
@@ -117,7 +132,7 @@ public class GameObjectNode : INotifyPropertyChanged
         {
             if (SetFlag(FlagIsSceneLoaded, value))
             {
-                OnPropertyChanged(nameof(IsSceneLoaded));
+                OnPropertyChanged(IsSceneLoadedChangedArgs);
             }
         }
     }
@@ -129,7 +144,7 @@ public class GameObjectNode : INotifyPropertyChanged
         {
             if (SetFlag(FlagIsSceneLoading, value))
             {
-                OnPropertyChanged(nameof(IsSceneLoading));
+                OnPropertyChanged(IsSceneLoadingChangedArgs);
             }
         }
     }
@@ -140,7 +155,7 @@ public class GameObjectNode : INotifyPropertyChanged
         set
         {
             if (!SetFlag(FlagIsChecked, value)) return;
-            OnPropertyChanged(nameof(IsChecked));
+            OnPropertyChanged(IsCheckedChangedArgs);
 
             if ((flags & FlagUpdatingChildren) != 0) return;
             var currentChildren = Children;
@@ -161,8 +176,8 @@ public class GameObjectNode : INotifyPropertyChanged
         set
         {
             if (!SetFlag(FlagIsExpanded, value)) return;
-            OnPropertyChanged(nameof(IsExpanded));
-            OnPropertyChanged(nameof(ExpandGlyph));
+            OnPropertyChanged(IsExpandedChangedArgs);
+            OnPropertyChanged(ExpandGlyphChangedArgs);
             if (value)
             {
                 Expanded?.Invoke(this);
@@ -186,7 +201,7 @@ public class GameObjectNode : INotifyPropertyChanged
             ? new BulkObservableCollection<GameObjectNode>(children)
             : new BulkObservableCollection<GameObjectNode>();
         children = null;
-        OnPropertyChanged(nameof(Children));
+        OnPropertyChanged(ChildrenChangedArgs);
     }
 
     public void AddChild(GameObjectNode child)
@@ -196,7 +211,7 @@ public class GameObjectNode : INotifyPropertyChanged
         if (observableChildren != null)
         {
             observableChildren.Add(child);
-            OnPropertyChanged(nameof(ChildCount));
+            OnPropertyChanged(ChildCountChangedArgs);
             return;
         }
 
@@ -225,19 +240,19 @@ public class GameObjectNode : INotifyPropertyChanged
         if (observableChildren != null)
         {
             observableChildren.ReplaceAll(newChildren);
-            OnPropertyChanged(nameof(ChildCount));
-            OnPropertyChanged(nameof(HasExpandableChildren));
-            OnPropertyChanged(nameof(ShowExpanderSpacer));
+            OnPropertyChanged(ChildCountChangedArgs);
+            OnPropertyChanged(HasExpandableChildrenChangedArgs);
+            OnPropertyChanged(ShowExpanderSpacerChangedArgs);
             ChildrenChanged?.Invoke(this);
             return;
         }
 
         observableChildren = new BulkObservableCollection<GameObjectNode>(newChildren);
         children = null;
-        OnPropertyChanged(nameof(Children));
-        OnPropertyChanged(nameof(ChildCount));
-        OnPropertyChanged(nameof(HasExpandableChildren));
-        OnPropertyChanged(nameof(ShowExpanderSpacer));
+        OnPropertyChanged(ChildrenChangedArgs);
+        OnPropertyChanged(ChildCountChangedArgs);
+        OnPropertyChanged(HasExpandableChildrenChangedArgs);
+        OnPropertyChanged(ShowExpanderSpacerChangedArgs);
         ChildrenChanged?.Invoke(this);
     }
 
@@ -280,8 +295,8 @@ public class GameObjectNode : INotifyPropertyChanged
         return true;
     }
 
-    private void OnPropertyChanged(string propertyName)
+    private void OnPropertyChanged(PropertyChangedEventArgs args)
     {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        PropertyChanged?.Invoke(this, args);
     }
 }

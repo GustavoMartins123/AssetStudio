@@ -13,6 +13,11 @@ public sealed class AppSettings
         "AssetStudio",
         "avalonia-settings.json");
 
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
     public string LoadFolderPath { get; set; } = string.Empty;
     public string ExportFolderPath { get; set; } = string.Empty;
     public string ProjectRoot { get; set; } = string.Empty;
@@ -110,7 +115,7 @@ public sealed class AppSettings
                 Directory.CreateDirectory(directory);
             }
 
-            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+            var json = JsonSerializer.Serialize(this, IndentedJsonOptions);
             var tempPath = SettingsPath + $".{Guid.NewGuid():N}.tmp";
             try
             {
