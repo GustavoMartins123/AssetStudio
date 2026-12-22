@@ -1,15 +1,281 @@
 # AssetStudio Architecture Map
 
-This document describes the module boundaries, shared GUI/CLI pipelines, lifecycle and disposal contracts, and core pipeline partitions across the AssetStudio solution.
+This document describes the solution layout, dependency rules, composition root, lifecycle and ownership contracts, processing pipelines, recovery semantics, and extension model implemented in AssetStudio.
 
-## Scripting from .NET
+Every managed `.csproj` targets `.NET 11` (`net11.0`), while `Directory.Build.props` configures `LangVersion=latest`, `Features=$(Features);runtime-async=on`, and `TreatWarningsAsErrors=true`.
 
-Reference the `AssetStudio` project from a .NET 11 (`net11.0`, C# 15, Runtime Async)
-application and import `AssetStudio.Scripting.V1`. The built-in adapter opens one
-serialized file or Unity bundle (`UnityFS`, `UnityWeb`, or `UnityRaw`) per
-document. Object identity includes the serialized file name and PathID.
-Enumeration reads metadata. Inspection also decodes the embedded TypeTree when
-available.
+## 1. Project Responsibilities
+
+The solution ships 13 managed `.csproj` projects plus the native decoder project (`Texture2DDecoderNative.vcxproj`), alongside `AssetStudio.Tests` and the standalone fuzzing harness:
+
+| Project | Role |
+| --- | --- |
+| `AssetStudio` | Core Unity binary parsers (`AssetsManager`, `SerializedFile`, `BundleFile`, `WebFile`, `ResourceReader`, `TypeTreeHelper`, `TuanjieDetector`, `UnityHeaderProbe`), loading pipeline (`AssetStudio/Loading/`), lazy arenas (`AssetIndexArena`, `ProjectScanner`), stream/cache primitives (`SharedFileHandle`, `SubStream`, `DecompressedBundleCache`), Addressables resolution, versioned editing/repacking/WAL transactions (`AssetStudio/Editing/`), diagnostic classification, `AsyncTaskObserver`, and `AssetStudio.Scripting.V1`. Zero UI dependencies. |
+| `AssetStudio.Sdk` | Zero-dependency public extension contract package shared by external plugins, conformance tests, and the out-of-process worker host. |
+| `Texture2DDecoderWrapper` | Managed P/Invoke wrapper for native texture block decoders (`BC`, `ETC`, `ASTC`, `Crunch`). Zero project dependencies. |
+| `Texture2DDecoderNative` | Native C/C++ project (`Texture2DDecoderNative/Texture2DDecoderNative.vcxproj`) providing decoded pixel output consumed through `Texture2DDecoderWrapper`. |
+| `AssetStudioUtility` | Shared UI-free conversion, export, validation, lifecycle, and plugin-host layer used by both GUI and CLI. Houses `ModelConverter`, `GltfExporter`, `Gltf2StructuralValidator`, `FbxSharpieExporter`, `HdrTextureExporter`, `FFmpegAudioTranscoder`, `SceneExport/` (`SceneGlbExporter`, `UnityProjectExporterService`, `UnityPackageExporterService`, `UnityProjectGuidUtility`), `BatchExport/` (`BatchExportEngine`, `ExportPresetLibrary`), `ExportReport`, `OperationLifecycle`, `Extensions/`, and 51 `[assembly: TypeForwardedTo]` forwarders for `AssetStudio.Sdk`. |
+| `AssetStudio.Models` | View-agnostic shared models (`AssetItem`, `AssetClassItem`, `AssetListQuery`, `GameObjectNode`, `ExportOptionsState`, scene snapshot models). |
+| `AssetStudio.Indexing` | Persistent incremental SQLite index (`SQLiteProjectIndexCache`, `SqliteAtomicMigrationRunner`), `CacheLifecycleManager`, `FolderManifest`, `IndexingCheckpoint`, `MmapProjectIndexSidecar`, and reference-browser queries. |
+| `AssetStudio.Analysis` | Dependency/impact graphs, portable build snapshots, semantic build diffing, duplicate detection, provenance explanation, and SRP probing. |
+| `AssetStudio.Scripting` | Mono decompilation (`ICSharpCode.Decompiler`), IL2CPP metadata reading and audit, Assembly Explorer, C# `.sln`/`.csproj` export, and Ghidra symbol export. |
+| `AssetStudio.ProjectStorage` | Persistent user settings (`AppSettings`), `ProjectManagerStore`, `WorkspaceProductivityStore`, workspace layouts, keyboard shortcuts, and extended tab/session recovery models (`WorkspaceTabModels.cs`, `WorkspaceTabExtendedState.cs`). |
+| `AssetStudio.Modding` | Edited-copy orchestration (`EditedCopyEngine`), staged batch queue (`ModBatchQueueService`), `ProjectLoadingService`, `AssetExportService`, lazy asset resolution, and cross-file `SemanticGraphService`. |
+| `AssetStudio.UseCases` | Headless application orchestration shared by GUI and CLI (editing, transactional editing, modding packages, batch export, middleware, Live2D, TypeTree schemas, diagnostics, self-update). |
+| `AssetStudio.CLI` | Headless command-line host (`CliRunner`, `CliTransactionalEditCommands`, `CliPluginWorkerHost`, automation/analysis/modding/export commands) emitting deterministic structured outputs and `ExportReport` payloads. |
+| `AssetStudio.Avalonia` | Desktop GUI host (`OutputType=WinExe`, `AllowUnsafeBlocks=true`). Uses `MainWindow` split across 61 C# files (`MainWindow.axaml.cs` plus 60 `MainWindow.*.cs` feature partials), compiled bindings (`x:CompileBindings="True"` across windows, controls, and templates), and 0 `Click=` AXAML handlers. `ViewModels/` has zero `using Avalonia` imports, and `Services/` has zero `using Avalonia` imports except `AvaloniaDialogService.cs`. |
+| `AssetStudio.Tests` | xUnit verification suite referencing all 13 shipped managed projects, including architectural guards, lifecycle/ownership checks, and SDK conformance tests. |
+| `tools/AssetStudio.Fuzzing` | Standalone `net11.0` fuzzing harness intentionally excluded from `AssetStudio.sln`. References `AssetStudio`, `AssetStudioUtility`, and `AssetStudio.Scripting`, and compiles linked shader translator sources (`AssetStudio.Avalonia/Services/SpirV/*.cs` and `AssetStudio.Avalonia/Services/Dxil/**/*.cs`). |
+
+## 2. Dependency Direction
+
+Managed `.csproj` `<ProjectReference>` edges (solid arrows; 64 edges across the 15 managed projects) form a strict acyclic directed graph with zero circular dependencies, while the dashed arrow represents dynamic runtime P/Invoke loading (`NativeLibrary.SetDllImportResolver` / `[LibraryImport]`). Domain libraries never reference `AssetStudio.Avalonia` or `AssetStudio.CLI`, `AssetStudio.Sdk` has zero project dependencies, and `AssetStudio.Avalonia` never depends on CLI-exclusive internals.
+
+```mermaid
+flowchart TD
+    GUI["AssetStudio.Avalonia"]
+    CLI["AssetStudio.CLI"]
+    UC["AssetStudio.UseCases"]
+    MOD["AssetStudio.Modding"]
+    PS["AssetStudio.ProjectStorage"]
+    SCR["AssetStudio.Scripting"]
+    ANA["AssetStudio.Analysis"]
+    IDX["AssetStudio.Indexing"]
+    MDL["AssetStudio.Models"]
+    UTIL["AssetStudioUtility"]
+    SDK["AssetStudio.Sdk"]
+    CORE["AssetStudio"]
+    WRAP["Texture2DDecoderWrapper"]
+    NAT["Texture2DDecoderNative (native)"]
+    TESTS["AssetStudio.Tests"]
+    FUZZ["tools/AssetStudio.Fuzzing"]
+
+    WRAP -. "P/Invoke" .-> NAT
+    UTIL --> CORE
+    UTIL --> SDK
+    UTIL --> WRAP
+
+    MDL --> CORE
+    MDL --> UTIL
+
+    IDX --> CORE
+    IDX --> UTIL
+    IDX --> MDL
+
+    ANA --> CORE
+    ANA --> UTIL
+    ANA --> MDL
+    ANA --> IDX
+
+    SCR --> CORE
+    SCR --> UTIL
+    SCR --> MDL
+    SCR --> IDX
+    SCR --> ANA
+
+    PS --> CORE
+    PS --> UTIL
+    PS --> MDL
+    PS --> IDX
+    PS --> ANA
+
+    MOD --> CORE
+    MOD --> UTIL
+    MOD --> MDL
+    MOD --> IDX
+
+    UC --> CORE
+    UC --> UTIL
+    UC --> PS
+    UC --> MOD
+
+    CLI --> CORE
+    CLI --> SDK
+    CLI --> UTIL
+    CLI --> MDL
+    CLI --> ANA
+    CLI --> MOD
+    CLI --> UC
+
+    GUI --> CORE
+    GUI --> SDK
+    GUI --> WRAP
+    GUI --> UTIL
+    GUI --> MDL
+    GUI --> IDX
+    GUI --> ANA
+    GUI --> SCR
+    GUI --> PS
+    GUI --> MOD
+    GUI --> UC
+
+    TESTS --> CORE
+    TESTS --> SDK
+    TESTS --> WRAP
+    TESTS --> UTIL
+    TESTS --> MDL
+    TESTS --> IDX
+    TESTS --> ANA
+    TESTS --> SCR
+    TESTS --> PS
+    TESTS --> MOD
+    TESTS --> UC
+    TESTS --> CLI
+    TESTS --> GUI
+    FUZZ --> CORE
+    FUZZ --> UTIL
+    FUZZ --> SCR
+```
+
+Exact architectural edges are enforced automatically by `SolutionArchitectureAndSdkParityTests` (`SolutionProjects_FormAcyclicDag_WithRequiredLayerBoundaries`, `DomainLibraries_HaveNoUiReferences_AndSdkHasNoDependencies`), `ArchitecturalGovernanceAndLifecycleTests` (compiled IL and metadata inspection via `Mono.Cecil` for domain/CLI/GUI isolation, zero project cycles, zero namespace cycles in `AcyclicNonAvaloniaAssemblies`, bidirectional regression allowlists (`AllowedAssetStudioCyclicNamespaces`, `AllowedAssetStudioUtilityCyclicNamespaces`, `AllowedAvaloniaCyclicNamespaces`) preventing any new same-assembly namespace cycles in `AssetStudio`, `AssetStudioUtility`, and `AssetStudio.Avalonia`, mutable static-state allowlists, and `IDisposable` ownership), `CoreLayerBoundaryTests`, `MainWindowPureMvvmTests`, and reflection/source regex audits in `AnalysisAndBuildDiffTests`.
+
+## 3. Composition Root
+
+`AssetStudio.Avalonia/Composition/` isolates application wiring, scope hierarchies, platform abstractions, and stale-request validation from window code-behind:
+
+| File | Key Types |
+| --- | --- |
+| `ApplicationCompositionRoot.cs` | `ApplicationCompositionRoot`, `ApplicationCompositionOptions`, `SettingsService`, `ProjectSessionScopeFactory`, `RenderDeviceScopeFactory`. |
+| `CompositionScopes.cs` | `ICompositionScope`, `CompositionScopeBase`, `ApplicationScope`, `ProjectSessionScope` (plus state sub-objects `ProjectSelectionState`, `ProjectLoadState`, `ProjectExportState`, `ProjectRelationCaches`, `ProjectSceneHierarchyState`), `WorkspaceScope`, `WorkspaceTabScope`, `PreviewScope`, `RenderDeviceScope`, `OperationScope`, `WorkspaceTabStateSnapshot`, `TabLifecycleState`. |
+| `ExecutionContextToken.cs` | `ExecutionContextToken` (immutable `SessionId`, `SessionGeneration`, `TabId`, `TabGeneration`, `RequestGeneration`, `OperationId`), `ExecutionContextValidator`, `ScopedAsyncGate` (monotonic linked CTS generator that cancels/disposes superseded tokens outside its lock). |
+| `PlatformContracts.cs` | `IUiDispatcher` (`AvaloniaUiDispatcher`, `ImmediateUiDispatcher`), `IClipboardService`, `IProcessLauncher`, `IClock`, `IFileSystemService`, `INotificationService`, `IPlatformCapabilitiesService`, `IWindowInteractionHost`, `ITaskCenterService`, `ITaskCenterOperationService`, `TaskCenterServiceAdapter`, `ISessionLogStore`, `IUnexpectedErrorPresenter`. |
+| `SharedResourceLease.cs` | `RefCountedSharedResource<T>`, `SharedResourceLease<T>` (idempotent reference-counted lease wrapper), `ActiveSessionRegistry` (tracks live `ProjectSessionScope` instances per `ApplicationScope` and across the process via weak references so shared caches are cleared only when no other live session exists). |
+
+```mermaid
+flowchart TD
+    OPT["ApplicationCompositionOptions"] --> ROOT["ApplicationCompositionRoot"]
+    ROOT --> APP["ApplicationScope"]
+    APP --> PL["Platform Contracts (PlatformContracts.cs)"]
+    APP --> SET["SettingsService & ProjectManagerStore"]
+    APP --> ACT["ActiveSessionRegistry"]
+    APP --> LEASE["RefCountedSharedResource / SharedResourceLease"]
+    APP --> PSF["ProjectSessionScopeFactory"]
+    APP --> RDSF["RenderDeviceScopeFactory"]
+    PSF --> PS["ProjectSessionScope (+ 5 State Sub-Objects)"]
+    RDSF --> RDS["RenderDeviceScope"]
+    PS --> WS["WorkspaceScope"]
+    WS --> WTS["WorkspaceTabScope"]
+    WTS --> PVS["PreviewScope"]
+    PS --> OPS["OperationScope"]
+    APP --> OPS
+    WS --> VMS["ViewModels (zero Avalonia imports)"]
+    ROOT --> DLG["AvaloniaDialogService (UI boundary)"]
+    ROOT --> MW["MainWindow (61 partial files)"]
+```
+
+## 4. Lifecycles
+
+Each scope links its cancellation token to its parent scope, owns an `OwnedResourceScope`, tracks async cleanups, and disposes children in reverse order (`Dispose` and `DisposeAsync`).
+
+- **`ApplicationScope`**: Lives for the application process; owns `TaskCenter`, `MemoryBudgetTracker`, `ActiveSessionRegistry`, shared `RenderDeviceScope` lease management, and child scopes.
+- **`ProjectSessionScope`**: Owns per-project `AssetsManager`, `SQLiteProjectIndexCache`, `AssemblyLoader`, `AssetLoadingService`, `ProjectSessionCoordinatorService`, `PreviewResolutionCoordinatorService`, `AssetNavigationHistory`, `ModBatchQueueService`, `ShaderPreviewSceneCache`, and state sub-objects.
+- **`WorkspaceScope` / `WorkspaceTabScope`**: Track open tabs with explicit `TabLifecycleState` (`Active`, `Suspending`, `Suspended`, `Resuming`, `Disposed`), tab generation counters, local undo/redo history, and attached shared leases.
+- **`PreviewScope` / `RenderDeviceScope` / `OperationScope`**: Bound preview resources, GPU device epochs with deferred destruction queues, and Task Center tracked operations with owned temp-file cleanup.
+
+Two UI-free coordinators handle transitions without a `MainWindow` dependency:
+
+- `ProjectSessionCoordinatorService` (`AssetStudio.Avalonia/Services/ProjectSessionCoordinatorService.cs`) owns the active session's `GenerationCancellationGate` and `OwnedResourceScope`, ensuring rapid project switches or shutdowns immediately cancel superseded session work and release partial resources.
+- `PreviewResolutionCoordinatorService` (`AssetStudio.Avalonia/Services/PreviewResolutionCoordinatorService.cs`) owns the preview `GenerationCancellationGate` and active `OwnedResourceScope`, cancelling stale debouncing/resolution work when selection changes.
+
+`ResourceLifetimeCoordinator` (`AssetStudio.Avalonia/Services/Lifecycle/ResourceLifetimeCoordinator.cs`) executes deterministic, idempotent teardown in the exact 13-stage `TeardownStage` sequence:
+
+```mermaid
+flowchart TD
+    S1["BlockNewOperations"] --> S2["RequestCancellation"]
+    S2 --> S3["AwaitInFlightOperations"]
+    S3 --> S4["StopStreaming"]
+    S4 --> S5["SuspendRendering"]
+    S5 --> S6["SynchronizeGraphics"]
+    S6 --> S7["ReleasePreviews"]
+    S7 --> S8["UnregisterEvents"]
+    S8 --> S9["ReleaseNativeResources"]
+    S9 --> S10["ReleaseSessionCaches"]
+    S10 --> S11["CloseConnections"]
+    S11 --> S12["ReleaseFiles"]
+    S12 --> S13["DisposeProjectContext"]
+```
+
+When `ActiveSessionRegistry.HasOtherActiveSessions(...)` is `false`, `ReleaseSessionCaches` also clears process-wide static caches (bundle cache directory, sprite atlas cache, shader GUID cache, decoded bitmap caches, and temp artifacts), and `CloseConnections` clears SQLite pools and drains deferred plugin managers.
+
+## 5. Resource Ownership
+
+- **`OwnedResourceScope`** (`AssetStudioUtility/OperationLifecycle.cs`): Thread-safe ownership container disposing tracked `IDisposable` objects and cleanup delegates in strict LIFO order. Disposal is idempotent, releases internal locks before invoking `Dispose()`, and records cleanup faults without masking primary exceptions or halting remaining releases.
+- **`GenerationCancellationGate`** (`AssetStudioUtility/OperationLifecycle.cs`): Monotonic generation-numbered gate whose `BeginNext` cancels and disposes the prior `CancellationTokenSource` outside its lock while `IsCurrent` rejects stale completions.
+- **`SharedPreviewDevicePool` / `SharedPreviewDeviceKey`** (`AssetStudio.Avalonia/Services/Preview/Pipeline/SharedPreviewDeviceLease.cs`): Pools idle `IShaderPreviewDevice` instances keyed by preferred backend, adapter LUID, and single-threaded flag for reuse across preview sessions.
+- **`NativeMeshPresentationGate`** (`AssetStudio.Avalonia/NativeMeshPresentationGate.cs`): UI-owned `SemaphoreSlim` gate held from render acquisition through the final compositor callback so closing yields cleanly on the UI thread before releasing native presentation state.
+- **`SharedFileHandle` / `SubStream`** (`AssetStudio/SharedFileHandle.cs`, `AssetStudio/SubStream.cs`): Reference-counted shared OS file handles and bounded substream views preventing premature descriptor closure and duplicate opens.
+- **`DecompressedBundleCache`** (`AssetStudio/DecompressedBundleCache.cs`): Disk-backed cache for decompressed bundle payloads attached to the active session's `AssetsManager`.
+- **Pooled buffers & memory-mapped sidecars**: `MmapProjectIndexSidecar` (`AssetStudio.Indexing/MmapProjectIndexSidecar.cs`) uses `ArrayPool<byte>.Shared` for transient buffers and `MemoryMappedFile` / `MemoryMappedViewAccessor` for read-only indexed lookups.
+- **SQLite file-unlock discipline**: `SQLiteProjectIndexCache` opens read and write connections with `Pooling = false` by default and calls `ClearPooledConnectionsIfTracked` / `SqliteConnection.ClearPool` on close, deletion, or maintenance (alongside `ProjectManagerStore.CheckpointWalAndClearPoolForDb`) so Windows releases `.db`, `-wal`, and `-shm` handles immediately.
+- **Native and subsystem ownership boundaries**:
+  - **SkiaSharp**: Owned by CPU thumbnail/channel-packing scopes (`using var bitmap` / `SKCanvas`) and by 2D viewport controls (`UiCanvasPreviewControl`, `ParticlePreviewCanvasControl`) via transient `ISkiaSharpApiLeaseFeature` leases.
+  - **FFmpeg**: Native decode/transcode contexts stay inside `FFmpegAudioTranscoder` and video preview player lifecycles, disposed deterministically on preview clear or teardown.
+  - **OpenAL / OS audio**: `OpenAlContextManager` issues ref-counted `OpenAlContextLease` handles to `OpenAlPcmAudioPlayer` and `OpenAlStreamingAudioPlayer`; WinMM, PulseAudio, ALSA, and CoreAudio sinks dispose native handles deterministically when playback stops or switches.
+  - **Direct3D 11 / Vulkan / OpenGL**: Owned by `D3D11PreviewDevice`, `VulkanPreviewDevice` (with `VulkanResourceRetirement` and `VulkanZeroCopyHandleTracker`), and `OpenGlPreviewDevice` (`OpenGlOffscreenContext` / `OpenGlResourceTable`), leased through `RenderDeviceScope` or `SharedPreviewDevicePool`.
+  - **Plugin handles**: In-process collectible `PluginAssemblyLoadContext` instances are unloaded through `PluginAssemblyLoader` / `PluginRuntimeManager`; out-of-process worker handles are owned and terminated by `ProcessJsonRpcExtensionRunner` and drained only when no live session remains.
+
+## 6. Session Management
+
+- **`ProjectSessionRegistry` & `ManagedProjectSession`** (`AssetStudio.Avalonia/Services/Lifecycle/ProjectSessionRegistry.cs`): Registers, tracks, activates, switches, and tears down concurrent project sessions created through `ApplicationCompositionRoot`.
+- **`ProjectSessionCoordinator`** (`AssetStudio.Avalonia/Services/Lifecycle/ProjectSessionCoordinator.cs`): Coordinates active session state, user-interaction priority windows, lazy indexing IDs, and delegation to `ProjectSessionCoordinatorService` and `PreviewResolutionCoordinatorService`.
+- **`ProjectSessionMemoryReclaimer`** (`AssetStudio.Avalonia/Services/ProjectSessionMemoryReclaimer.cs`): Schedules cancellable post-close memory reclamation (cancelled immediately when a new `ProjectSessionScope` opens).
+- **`SessionRecoveryService` & `SessionRestorePlan`** (`AssetStudio.Avalonia/Services/SessionRecoveryService.cs`): Persists and reconstructs open session/tab restore state across unexpected exits or restarts.
+- **`ApplicationLifecycleCoordinator`** (`AssetStudio.Avalonia/Services/Lifecycle/ApplicationLifecycleCoordinator.cs`): Manages startup thread culture, GPU texture-preview capability detection, startup update scheduling, and return-to-Project-Manager transitions.
+- **`ActiveSessionRegistry`** (`AssetStudio.Avalonia/Composition/SharedResourceLease.cs`): Weak-reference guard coordinating process-wide shared cache clearing across multi-session lifetimes.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Opening
+    Opening --> Indexing : AssetLoadPipeline & SQLiteProjectIndexCache
+    Indexing --> Active : ManagedProjectSession registered
+    Active --> SwitchedOut : Switch active session
+    SwitchedOut --> Active : Reactivate session
+    Active --> Recovering : SessionRecoveryService / SessionRestorePlan
+    Recovering --> Active : Restored
+    Active --> Teardown : Close / Switch / Shutdown
+    SwitchedOut --> Teardown : Evict / Shutdown
+    Teardown --> Reclaimed : ResourceLifetimeCoordinator (13 stages)
+    Reclaimed --> [*] : ProjectSessionMemoryReclaimer
+```
+
+## 7. Tab Management
+
+- **`WorkspaceTabCoordinator`** (`AssetStudio.Avalonia/Services/Workspace/WorkspaceTabCoordinator.cs`): Coordinates tab creation, activation, switching, and closure against `IWorkspaceTabHost` and `WorkspaceScope`.
+- **`WorkspaceTabStateCapturer`** (`AssetStudio.Avalonia/Services/Workspace/WorkspaceTabStateCapturer.cs`): Captures and restores tab UI state, including deferred scroll restoration (`PendingDeferredScrollRestore`, `PendingPostLoadTabRestore`).
+- **`TabSuspensionCoordinator`** (`AssetStudio.Avalonia/Services/Workspace/TabSuspensionCoordinator.cs`): Snapshots and suspends inactive tabs via `ITabSuspensionTarget` / `TabSuspensionSnapshot`, pausing active preview loops and releasing transient resources until resumed.
+- **`WorkspaceProductivityStore`** (`AssetStudio.ProjectStorage/WorkspaceProductivityStore.cs`): Persists normalized project keys, tab contexts, layouts, and productivity metadata.
+
+`WorkspaceTabStateSnapshot` (`AssetStudio.Avalonia/Composition/CompositionScopes.cs`) stores exactly 13 fields:
+
+1. `TabId` (`string`)
+2. `SelectedAssetUniqueId` (`string?`)
+3. `SelectedAssetPathId` (`long`)
+4. `AssetListScrollOffset` (`double`)
+5. `SceneTreeScrollOffset` (`double`)
+6. `ContainerTreeScrollOffset` (`double`)
+7. `ExpandedHierarchyNodeIds` (`IReadOnlyList<string>`)
+8. `CameraState` (`WorkspaceTabCameraState`)
+9. `AnimationState` (`WorkspaceTabAnimationState`)
+10. `InspectorState` (`WorkspaceTabInspectorState`)
+11. `ActiveDockedEditorKind` (`string?`)
+12. `ActiveDockedEditorTargetId` (`string?`)
+13. `HasUnsavedDockedEditorChanges` (`bool`)
+
+Extended persisted per-tab state is modeled in `WorkspaceTabExtendedState` (`AssetStudio.ProjectStorage/WorkspaceTabExtendedState.cs`) across 8 sub-objects: `Scroll`, `OrbitCamera`, `Transform`, `Animation`, `Visualization`, `Inspector`, `Panels`, and `PreviewSpecific`.
+
+## 8. Loading Pipeline
+
+- **`AssetLoadPipeline`** (`AssetStudio/Loading/AssetLoadPipeline.cs`): Orchestrates container discovery (`AssetInputDiscovery`), streaming extraction (`ContainerStreamExtraction`), bundle/web/zip/serialized-file loaders, external resource resolution, and unity version detection (`UnityVersionResolver`, `PeVersionResource`).
+- **`IsolatedAssetIndexWorker`** (`AssetStudio/Loading/IsolatedAssetIndexWorker.cs`): Executes isolated indexing work with bounded error scope so malformed files produce diagnostics without aborting healthy containers.
+- **`ProjectScanner`** (`AssetStudio/ProjectScanner.cs`) & **`AssetIndexArena`** (`AssetStudio/AssetIndexArena.cs`): Scan project roots and store compact lazy metadata entries for on-demand materialization (`AssetHandleMaterializer`).
+- **`ProjectLoadingService`** (`AssetStudio.Modding/ProjectLoadingService.cs`) & **`ProjectLoadingCoordinator`** (`AssetStudio.Avalonia/Services/Lifecycle/ProjectLoadingCoordinator.cs`): Bridge core loading into GUI/CLI progress reporting, background lazy-connection passes, and project structure building.
+- **`SQLiteProjectIndexCache`** (`AssetStudio.Indexing/`, 14 partials): Persists incremental indexes per project in `project_index_<folderKey>.db` with WAL journaling (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA wal_autocheckpoint = 1000` managed with `CacheLifecycleManager`) and versioned schema updates through `SqliteAtomicMigrationRunner`.
+- **`MmapProjectIndexSidecar`** (`AssetStudio.Indexing/MmapProjectIndexSidecar.cs`): Memory-mapped read-only sidecar accelerating large index lookups using `MemoryMappedFile` and `ArrayPool<byte>.Shared`.
+- **`AddressablesCatalogDependencyResolver`** (`AssetStudio/AddressablesCatalogDependencyResolver.cs`): Resolves external Addressables catalog entries and cross-bundle dependencies.
+
+### Scripting from .NET
+
+Reference `AssetStudio` from a `.NET 11` (`net11.0`, C# 15, Runtime Async) application and import `AssetStudio.Scripting.V1`. The built-in adapter opens a single serialized file or Unity bundle (`UnityFS`, `UnityWeb`, or `UnityRaw`) per document. Object identity combines the serialized file name and PathID; enumeration reads metadata, while inspection also decodes embedded TypeTrees when available.
 
 ```csharp
 using AssetStudio.Scripting.V1;
@@ -21,217 +287,153 @@ foreach (var asset in document.List())
 }
 ```
 
-`document.Export(id, AssetExportFormat.SerializedBytes, destination)` streams
-the serialized object. Use `TextAssetContent` to extract the original text asset
-payload, including binary data. Both operations return the number of bytes
-written. The caller owns the destination stream and must discard partial output
-if writing fails or is cancelled. Dispose the document after enumeration and
-exports have finished.
+`document.Export(id, AssetExportFormat.SerializedBytes, destination)` streams serialized bytes, and `TextAssetContent` extracts the raw text asset payload including binary data; both return the bytes written, and the caller owns the destination stream. For custom formats, implement `IAssetFormatAdapter` (`AssetStudio/Scripting/AssetSource.cs`) and pass adapters to `AssetSource.Open(path, adapters)`. Probes receive at most 256 header bytes plus the full file length, exactly one adapter must match (pass `AssetSource.Unity` explicitly to include standard Unity formats), and adapters execute in-process and assume ownership of the source stream on open.
 
-For a custom format, implement `IAssetFormatAdapter` and pass the desired
-adapters to `AssetSource.Open(path, adapters)`. Each probe receives at most
-256 header bytes and the full file length. Exactly one adapter must match.
-Include `AssetSource.Unity` explicitly to allow standard Unity input in that
-set. Adapters execute in the calling process and own the source stream after
-successfully opening a document. Unknown formats and ambiguous matches raise
-exceptions. The built-in reader requires a recognized engine version and
-serialized file format. Tuanjie and Unity 7000.x have no built-in adapter.
+## 9. Preview Pipeline
 
-## Solution Layer Boundaries
+- **`PreviewPipelineRunner`** (`AssetStudio.Avalonia/Services/Preview/Pipeline/PreviewPipelineRunner.cs`): Runs preview resolution through `TotalPipelineSteps = 9` explicit stages:
+  1. `Resolving`
+  2. `VerifyingCapabilities`
+  3. `LoadingDependencies` (acquires shared read leases from `ResourceAccessCoordinator`)
+  4. `Decoding`
+  5. `PreparingData`
+  6. `BuildingPresentation`
+  7. `InitializingResources`
+  8. `Active` (or `DegradedFallback`, optionally transitioning to `Updating` for `IIncrementalPreviewProvider`)
+  9. `Completed`
+  When `request.AllowFallback` is `true` and fallback is permitted, failures attempt `TryRecoverAsync` on the active provider before moving to the next eligible candidate.
+- **`PreviewProviderRegistry`** (`AssetStudio.Avalonia/Services/Preview/Pipeline/PreviewProviderRegistry.cs`): Immutable-snapshot registry ordering candidates by pin state, descriptor priority, specificity, and `ProviderId`.
+- **`BuiltInPreviewProviderRegistration`** (`AssetStudio.Avalonia/Services/Preview/Providers/BuiltInPreviewProviderRegistration.cs`): Registers 30 built-in preview providers spanning textures/sprites/atlases, fonts/text/TMP, audio/video, structured assets/UI Toolkit/dump fallback, terrain/skinned mesh/3D mesh/hierarchy/animation/avatar, materials/shaders/compute shaders, interactive surfaces (UI Canvas, ParticleSystem, Live2D, Scene3D), and external middleware.
+- **`SdkExtensionPreviewProviderAdapter`** (`AssetStudio.Avalonia/Services/Preview/Providers/SdkExtensionPreviewProviderAdapter.cs`): Adapts SDK previewer extensions into `IPreviewProvider` entries under `sdk.previewer.` synchronized by `SdkExtensionPreviewRegistrySynchronizer`.
+- **`PreviewSession` & `PreviewSessionState`** (`AssetStudio.Avalonia/Services/Preview/Pipeline/PreviewSession.cs`, `PreviewContracts.cs`): Tracks 15 lifecycle states (`Idle`, `Resolving`, `VerifyingCapabilities`, `LoadingDependencies`, `Decoding`, `PreparingData`, `BuildingPresentation`, `InitializingResources`, `Active`, `Updating`, `Suspended`, `Cancelling`, `DegradedFallback`, `Failed`, `Disposed`), memory metrics, diagnostics, owned resources, and completion tasks.
+- **`PreviewSessionViewModel` & `PreviewSurfaceKind`** (`AssetStudio.Avalonia/ViewModels/PreviewSessionViewModel.cs`): Exposes 26 surface kinds: `None`, `Text`, `Texture`, `Sprite`, `Font`, `Mesh3D`, `Animation3D`, `Animation2D`, `Avatar`, `Material`, `Audio`, `Video`, `Shader`, `MonoBehaviour`, `AnimatorGraph`, `Prefab`, `UiCanvas`, `ParticleSystem`, `ComputeShader`, `SpriteAtlas`, `Terrain`, `UiToolkit`, `Live2D`, `Scene3D`, `ExternalMiddleware`, and `ExtensionPlugin`.
+- **`AsyncPreviewRequestCoordinator` & `PreviewLifecycleCoordinator`** (`AssetStudio.Avalonia/Services/Preview/PreviewLifecycleCoordinator.cs`): Delegate cancellation to `GenerationCancellationGate` and coalesce single-flight preview sessions by `PreviewAssetIdentity`.
+- **`PlatformAudioBackendFactory`** (`AssetStudio.Avalonia/Services/Audio/PlatformAudioBackendFactory.cs`): Selects OS-appropriate PCM and streaming audio backends with graceful null fallback in headless environments:
+  - Windows: `WinMM` -> `OpenAL`
+  - Linux: `OpenAL` -> `PulseAudio` (`PulseAudioPcmSink`, which also serves PipeWire desktops via `pipewire-pulse`) -> `ALSA` (`AlsaPcmSink`)
+  - macOS: `CoreAudio` (`CoreAudioPcmSink`) -> `OpenAL`
 
-All managed projects target `.NET 11` (`net11.0`, C# 15, Runtime Async enabled via `Directory.Build.props`). Dependencies flow strictly downward from hosts through shared use cases and domain services to conversion utilities, core Unity readers, and native decoders:
+```mermaid
+sequenceDiagram
+    participant Host as "Host / ViewModel"
+    participant Coord as "PreviewLifecycleCoordinator / GenerationCancellationGate"
+    participant Runner as "PreviewPipelineRunner (9 stages)"
+    participant Pool as "SharedPreviewDevicePool"
+    participant Sess as "PreviewSession"
+
+    Host->>Coord: Request preview (PreviewAssetIdentity)
+    Coord->>Sess: Cancel & dispose superseded session
+    Coord->>Sess: Begin or coalesce PreviewSession
+    Coord->>Runner: ExecuteAsync(request, capabilities, surfaceHost)
+    Runner->>Sess: Resolving .. BuildingPresentation
+    Runner->>Pool: Acquire shared device lease (if GPU)
+    Runner->>Sess: InitializingResources .. Active / Updating
+    Runner->>Sess: Completed (PreviewExecutionResult)
+    Host->>Coord: Supersede / Clear / Close
+    Coord->>Sess: Cancel, release device lease & dispose OwnedResourceScope
+```
+
+## 10. Rendering Pipeline
+
+- **Backend selection**: `ShaderPreviewRendererFactory` (`AssetStudio.Avalonia/Services/ShaderPreviewRendererFactory.cs`) honors `ASSETSTUDIO_SHADER_BACKEND` (`d3d11`, `vulkan`, `opengl`, `d3d12`, `metal`) and selects `IShaderPreviewDevice` (`ShaderPreviewGpuContracts.cs`) using `ShaderPreviewBackendSupport` (`Unavailable`, `Software`, `OffscreenOnly`, `HardwarePresentation`). `ShaderPreviewBackendKind` defines `Direct3D11`, `OpenGL`, `Vulkan`, `Direct3D12`, and `Metal`; the built-in registered backends are **Direct3D 11** (`D3D11PreviewDevice`), **Vulkan** (`VulkanPreviewDevice`), and **OpenGL Core** (`OpenGlPreviewDevice`), with partial extension hooks (`RegisterDirect3D12Backend`, `RegisterMetalBackend`) for future backends. Native SPIR-V programs require Vulkan. Default selection prefers hardware `Direct3D11 -> Vulkan -> Direct3D12 -> OpenGL` on Windows and `Vulkan -> Metal -> OpenGL` elsewhere, falling back to software `OpenGL` when available.
+- **Viewport host**: `MeshPreviewControl : OpenGlControlBase` (`AssetStudio.Avalonia/MeshPreviewControl*.cs`) renders meshes, native shader previews, Scene 3D overlays, gizmos, picking, and walk-mode character interaction.
+- **Scene assembly & rendering**: `Scene3DSceneBuilder` (`AssetStudio.Avalonia/Services/Scene3DPreviewService.cs`), `Scene3DStreamingSceneAssembler` (`AssetStudio.Avalonia/Services/Scene3DStreamingSceneAssembler.cs`), `SceneRenderingCoordinator` (`AssetStudio.Avalonia/Services/Scene3D/SceneRenderingCoordinator.cs`), and `SceneRendererBuiltinShaders` (`AssetStudio.Avalonia/Services/SceneRendererBuiltinShaders.cs`) assemble streaming geometry, materials, lighting, and queued shader uploads.
+- **RenderGraph**: `AssetStudio.Avalonia/Services/RenderGraph/` contains `RenderGraphPassAnalysis`, `RenderGraphBarrierPlanner`, and `RenderGraphResourcePool` for pass ordering, transition planning, and transient resource reuse.
+- **Walk Mode**: Controlled via `Scene3DPreviewViewModel.IsWalkModeEnabled` / `CanUseWalkMode`, `MeshPreviewControl.IsWalkModeActive`, and persisted camera toggle `WorkspaceTabScene3DState.IsThirdPersonWalkCamera` (`AssetStudio.ProjectStorage/WorkspaceTabModels.cs`).
+- **SRP providers** (`AssetStudio.Avalonia/Services/Pipelines/`): `IRenderPipelineProvider` implemented by `BuiltInRenderPipelineProvider`, `UrpRenderPipelineProvider`, `HdrpRenderPipelineProvider`, and `CustomSrpFallbackProvider` (plus deferred lighting, LTC LUT, frame/volume settings, and post-FX helpers).
+- **Shader translation & SPIR-V**: `DxbcToGlslTranslator` (`Services/Dxbc/`), `DxilToSpirVTranslator` (`Services/Dxil/`), `VulkanDxbcToSpirVTranslator`, `VulkanShaderTranslator` (`Services/Vulkan/`), and `Services/SpirV/` (`SpirVModuleBuilder`, `SpirVConstants`, `SpirVDescriptorBindings`, `SpirVBinaryValidator`, `SpirVExternalValidator`, `SpirVTranslationDiagnostics`).
+- **Zero-copy Vulkan & software/Skia paths**: On compatible OpenGL viewports, `MeshPreviewControl.VulkanInterop.cs` bridges Vulkan output via `VulkanGlZeroCopyInterop` (external memory and semaphore interop, falling back deterministically after `VulkanZeroCopyMaxConsecutiveFailures = 3`). Software GPU paths are supported by `OpenGlOffscreenContext` (`LIBGL_ALWAYS_SOFTWARE` / `ASSETSTUDIO_OPENGL_SOFTWARE`) and `VulkanPreviewDevice` (`forceSoftware` when probed as `Software`). Interactive 2D viewports (`UiCanvasPreviewControl`, `ParticlePreviewCanvasControl`) render directly with SkiaSharp via `ISkiaSharpApiLeaseFeature`, alongside CPU SkiaSharp thumbnail/channel-packing utilities.
+
+```mermaid
+flowchart LR
+    PREP["Scene3DSceneBuilder / StreamingSceneAssembler"] --> SRP["IRenderPipelineProvider (Built-In / URP / HDRP / CustomFallback)"]
+    SRP --> TRANS["Shader Translators (DXBC-GLSL / DXIL-SPIR-V / Vulkan)"]
+    TRANS --> RG["RenderGraph (PassAnalysis / BarrierPlanner / ResourcePool)"]
+    RG --> COORD["SceneRenderingCoordinator"]
+    COORD --> D3D["Direct3D 11"]
+    COORD --> VK["Vulkan (incl. VulkanGlZeroCopyInterop)"]
+    COORD --> GL["OpenGL Core (hardware / software)"]
+    PREP --> SKIA["SkiaSharp 2D Viewports & CPU Paths"]
+```
+
+## 11. Export Pipeline
+
+- **Orchestration**: `AssetExportService` (`AssetStudio.Modding/AssetExportService.cs`), `ExportCoordinator` (`AssetStudio.Avalonia/Services/Export/ExportCoordinator.cs`), `BatchExportEngine` & `ExportPresetLibrary` (`AssetStudioUtility/BatchExport/`), and `AssetStudio.CLI` (`CliRunner`, `CliAssetExporter`) share unified reporting via `ExportReport`, `IExportReportSummary`, `ExportOutcomeStatus`, `ExportItemOutcome`, and `ExportDiagnostic` (`AssetStudioUtility/ExportReport.cs`). Single-asset failures are isolated as diagnostics so batch exports continue exporting remaining items.
+- **`ModelConverter` (`AssetStudioUtility/`, 11 partials)**: `ModelConverter.cs`, `.Animations.cs`, `.MaterialInputs.cs`, `.MaterialParameters.cs`, `.Materials.cs`, `.MaterialSurface.cs`, `.MaterialTextureBindings.cs`, `.MeshCombining.cs`, `.SceneMeshPlan.cs`, `.Skeleton.cs`, and `.StaticMeshBuilder.cs`.
+- **`GltfExporter` (`AssetStudioUtility/`, 8 partials)**: `GltfExporter.cs`, `.Animations.cs`, `.Buffers.cs`, `.Materials.cs`, `.Meshes.cs`, `.Serialization.cs`, `.Skinning.cs`, and `.VertexAttributes.cs`. `GltfExporter` itself writes glTF 2.0 / GLB v2 output directly without calling validation internally, while `Gltf2StructuralValidator` (`AssetStudioUtility/Gltf2Validator.cs`) is invoked both in automated tests and post-export during runtime interchange/batch exports via `ModelOutputValidation.Inspect` (`ModelInterchangeExporter.Export` and `BatchExportEngine` when `ModelExportProfile.ValidateOutput` is `true`, the default).
+- **Other exporters**: `FbxSharpieExporter` (`AssetStudioUtility/FbxSharpieExporter.cs`), `HdrTextureExporter` (`AssetStudioUtility/HdrTextureExporter.cs`), and `FFmpegAudioTranscoder` (`AssetStudioUtility/FFmpegAudioTranscoder.cs`).
+- **Scene & Unity project export (`AssetStudioUtility/SceneExport/`)**:
+  - `SceneGlbExporter` (2 partials: `SceneGlbExporter.cs`, `SceneGlbExporter.Session.cs`).
+  - `UnityProjectExporterService` (11 partials: `.cs`, `.AdditiveAndTimeline.cs`, `.Animator.cs`, `.ComponentRegistration.cs`, `.ComputeShaders.cs`, `.PrefabsAndComponents.cs`, `.ProjectWriter.cs`, `.SrpMaterials.cs`, `.TerrainNative.cs`, `.UiAndParticles.cs`, `.Yaml.cs`, alongside `UnityProjectGuidUtility.cs`).
 
 ```mermaid
 flowchart TD
-    GUI["AssetStudio.Avalonia<br/>Pure-MVVM Views, ViewModels, UI Services"]
-    CLI["AssetStudio.CLI<br/>Headless Runner, Batch & Modding CLI"]
-    UC["AssetStudio.UseCases<br/>Shared GUI/CLI Use Cases & Self-Update"]
-    MOD["AssetStudio.Modding<br/>Edited Copies, Batch Queue, Project Load & Semantic Graph"]
-    PS["AssetStudio.ProjectStorage<br/>Settings, Project Manager & Workspace State"]
-    SCR["AssetStudio.Scripting<br/>Mono/IL2CPP Decompilation, Metadata Audit & Ghidra"]
-    ANA["AssetStudio.Analysis<br/>Dependency/Impact Graph, Snapshots & Semantic Diff"]
-    IDX["AssetStudio.Indexing<br/>SQLite Incremental Index, Checkpoints & Mmap Sidecar"]
-    MDL["AssetStudio.Models<br/>Shared View-Agnostic Models"]
-    UTIL["AssetStudioUtility<br/>Shared Converters, Exporters, Validators & Lifecycle"]
-    SDK["AssetStudio.Sdk<br/>Public Extension & Plugin Contracts"]
-    CORE["AssetStudio<br/>Core Unity Parsers, Versioned Editing & Repacking, Decryption"]
-    NATIVE["Texture2DDecoderWrapper / Native<br/>BC/ETC/ASTC/Crunch Texture Decoding"]
-
-    GUI --> UC
-    GUI --> UTIL
-    GUI --> CORE
-    CLI --> UC
-    CLI --> ANA
-    CLI --> UTIL
-    CLI --> CORE
-    UC --> MOD
-    UC --> PS
-    UC --> SCR
-    UC --> ANA
-    UC --> IDX
-    UC --> MDL
-    UC --> UTIL
-    UC --> CORE
-    MOD --> PS
-    MOD --> SCR
-    MOD --> ANA
-    MOD --> IDX
-    MOD --> MDL
-    MOD --> UTIL
-    MOD --> CORE
-    PS --> SCR
-    PS --> ANA
-    PS --> IDX
-    PS --> MDL
-    PS --> CORE
-    SCR --> ANA
-    SCR --> IDX
-    SCR --> MDL
-    SCR --> UTIL
-    SCR --> CORE
-    ANA --> IDX
-    ANA --> MDL
-    ANA --> UTIL
-    ANA --> CORE
-    IDX --> MDL
-    IDX --> UTIL
-    IDX --> CORE
-    MDL --> UTIL
-    MDL --> CORE
-    UTIL --> CORE
-    UTIL --> SDK
-    UTIL --> NATIVE
+    GUI["GUI (MainWindow.Export.cs / ExportCoordinator)"] --> ENGINE["BatchExportEngine & AssetExportService"]
+    CLI["CLI (CliRunner / CliAssetExporter)"] --> ENGINE
+    PRESET["ExportPresetLibrary"] --> ENGINE
+    ENGINE --> MC["ModelConverter (11 partials)"]
+    ENGINE --> OTHER["HdrTextureExporter / FFmpegAudioTranscoder"]
+    MC --> GLTF["GltfExporter (8 partials)"]
+    MC --> FBX["FbxSharpieExporter"]
+    MC --> SGLB["SceneGlbExporter (SceneExport/)"]
+    MC --> UPE["UnityProjectExporterService (11 partials, SceneExport/)"]
+    GLTF --> REP["ExportReport / IExportReportSummary + ExportDiagnostic"]
+    FBX --> REP
+    SGLB --> REP
+    UPE --> REP
+    OTHER --> REP
 ```
 
-### Layer Responsibilities
+## 12. Editing Pipeline
 
-1. **`AssetStudio` (Core Reader, Versioned Editing & Decryption Layer)**
-   - Binary Unity parsers (`AssetsManager`, `SerializedFile`, `BundleFile`, `WebFile`, `ResourceReader`, `TypeTreeHelper`, `TuanjieDetector`, `UnityHeaderProbe`).
-   - Lazy indexing arenas (`ProjectIndex`, `AssetIndexArena`, `AssetHandle`, `ProjectScanner`), disk decompression caching (`DecompressedBundleCache`, `UnityFsBlockStream`), stream ownership (`SharedFileHandle`, `SubStream`), Addressables catalog resolution (`AddressablesCatalogDependencyResolver`), decryption profiles & streaming reversible encryption, and the embedded `AssetStudio.Scripting.V1` document API.
-   - Centralized versioned editing, capability gating, repacking, verification, and WAL transaction engine (`AssetStudio/Editing/`).
-   - Zero UI dependencies.
+All legacy and modern container editing flows share a single version-preserving pipeline in `AssetStudio/Editing/`:
 
-2. **`AssetStudio.Sdk` (Public Extension Contract Package)**
-   - Standalone NuGet-facing contract layer (`ExtensionSdkContracts`, `ExtensionManifestContracts`) shared by external analyzer/exporter plugins and the out-of-process worker host.
-
-3. **`AssetStudioUtility` (Shared Conversion, Export, Validation & Lifecycle Layer)**
-   - Reusable across **both** `AssetStudio.Avalonia` and `AssetStudio.CLI`, with zero UI framework imports.
-   - Intermediate 3D graph conversion (`ModelConverter` partials, `TerrainMeshConverter`, `HumanoidMuscleDecoder`).
-   - Exporters and validators (`GltfExporter` partials, `Gltf2Validator`, `FbxSharpieExporter`, `ModelExporter`, `AssetExportHelper`, `Texture2DConverter`, `Texture2DArrayConverter`, `TextureMipmapService`, `HdrTextureExporter`, `AudioClipConverter`, `UnityAudioDecoder`, `Fsb5VorbisReconstructor`, `SpriteHelper`, `SpriteAtlasMetadataExporter`, `ShaderConverter`, `MonoBehaviourConverter`).
-   - Shared structured reporting and lifecycle contracts (`ExportReport`, `ExportOutcomeStatus`, `ExportDiagnostic`, `OperationLifecycle`).
-
-4. **`AssetStudio.Models` & `AssetStudio.Indexing` (View-Agnostic Models & Persistent SQLite Index)**
-   - **`AssetStudio.Models`**: shared data contracts (`AssetItem`, `AssetClassItem`, `AssetListQuery`, `GameObjectNode`, `ExportOptionsState`, `Scene3DSnapshotModels`) with zero UI dependencies.
-   - **`AssetStudio.Indexing`**: deterministic incremental SQLite index (`SQLiteProjectIndexCache` partials, `SqliteAtomicMigrationRunner`), `FolderManifest`, `IndexingCheckpoint`, `MmapProjectIndexSidecar`, `AssetReferenceBrowser`, and cache observability/lifecycle management.
-
-5. **`AssetStudio.Analysis`, `AssetStudio.Scripting` & `AssetStudio.ProjectStorage` (Domain Services)**
-   - **`AssetStudio.Analysis`**: dependency & impact graphs (`AssetDependencyGraph`, `AssetImpactAnalyzer`), portable build snapshots (`PortableBuildSnapshot`, `SnapshotBuildComparator`), 6-class semantic build diffing (`BuildDiffService`, `AssetSemanticDiffService`, `BuildDiffContentVerifier`), duplicate detection, provenance explanation, and SRP player probing.
-   - **`AssetStudio.Scripting`**: Mono decompilation (`MonoDecompilerService`), IL2CPP metadata reading & audit (`Il2CppMetadataReader`, `Il2CppBinaryReader`, `Il2CppMetadataAuditService`), Assembly Explorer, C# `.sln`/`.csproj` export (`CSharpProjectExporterService`), and Ghidra symbol/script export (`GhidraExportService`).
-   - **`AssetStudio.ProjectStorage`**: persistent user settings (`AppSettings`), Project Manager SQLite store (`ProjectManagerStore`), workspace layouts, keyboard shortcuts, and session recovery state.
-
-6. **`AssetStudio.Modding` & `AssetStudio.UseCases` (Modding & Shared Application Orchestration)**
-   - **`AssetStudio.Modding`**: edited-copy orchestration (`EditedCopyEngine`), staged batch queue (`ModBatchQueueService`), project loading (`ProjectLoadingService`), lazy asset resolution (`LazyAssetResolutionService`), semantic cross-file graph discovery (`SemanticGraphService` partials), and contextual export services.
-   - **`AssetStudio.UseCases`**: shared headless use cases consumed by both GUI and CLI (`AssetEditUseCases`, `TransactionalEditUseCases`, `ModPackageUseCases`, `BatchExportUseCases`, `ExternalMiddlewareUseCases`, `Live2DExportUseCases`, `TypeTreeSchemaUseCases`, `DiagnosticReportUseCases`, and `Updates/AppUpdateCoordinator`).
-
-7. **`AssetStudio.CLI` (Headless Host)**
-   - Command-line runner (`CliRunner`, `CliAssetExporter`, `CliTextEditing`, `CliAssetEditing`, `CliBatchEditing`, `CliModdingCommands`, `CliTransactionalEditCommands`, `CliAnalysisCommands`, `CliCaching`, `CliDecryption`, `CliKeyCapture`, `CliPluginWorkerHost`) consuming `AssetStudio.UseCases`, `AssetStudio.Analysis`, `AssetStudioUtility`, and `AssetStudio`.
-   - Emits deterministic structured JSON/NDJSON/CSV/text outputs and `ExportReport` artifacts with explicit `Completed`, `Partial`, `Failed`, and `Cancelled` outcomes.
-
-8. **`AssetStudio.Avalonia` (Desktop GUI Host — Pure MVVM)**
-   - **`Services/`**: Pure, UI-independent services with **zero `using Avalonia`** imports (except `AvaloniaDialogService`, which implements `IDialogService` as the thin UI dialog adapter). Includes Unity project/package export, scene GLB export, cross-platform audio output services (`Services/Audio/`: `IAudioOutputBackend`, `PlatformAudioBackendFactory`, WinMM, OpenAL, PulseAudio/PipeWire, ALSA, CoreAudio), backend-agnostic shader preview orchestration (`ShaderPreviewRenderer`, `ShaderPreviewRendererFactory`, `IShaderPreviewDevice` with Direct3D 11 on Windows, Vulkan SPIR-V/DXIL SM 6.x translation, and `Services/OpenGl/` native offscreen OpenGL Core 4.1+ backend on Linux/macOS), structured inspector provenance (`StructuredInspectorService`), video preview services, and session/preview lifecycle coordinators.
-   - **`ViewModels/`**: Headlessly testable ViewModels (`MainWindowViewModel`, `ProjectSessionViewModel`, `PreviewSessionViewModel`, `AssetListViewModel`, `SceneHierarchyViewModel`, `MeshPreviewViewModel`, `ExportViewModel`, `IndexingProgressViewModel`, `MediaPlaybackViewModel`, `WindowOptionsViewModel`, `StructuredEditWorkbenchViewModel`, `ModdingHubViewModel`, `BuildDiffDialogViewModel`) with **zero `using Avalonia`** imports.
-   - **`Views/` & `MainWindow.*.cs`**: Avalonia AXAML views using compiled bindings (`x:CompileBindings="True"`, zero `Click=` handlers) and thin code-behind partials delegating domain orchestration and lifecycle control to ViewModels and Services.
-
----
-
-## Centralized Versioned Editing & Repacking Architecture
-
-All legacy (`SerializedFile` formats `2, 3, 5..21`; `UnityWeb`/`UnityRaw` v1–v4 & v6; `UnityFS v6–v7`) and modern (`SerializedFile` formats `22, 23, 26, 28`; `UnityFS v8–v9`) editing flows pass through a single version-preserving pipeline in `AssetStudio/Editing/` shared by the GUI Workbench, Modding Hub, and CLI:
-
-| Component | Location | Responsibility |
+| Component | File | Responsibility |
 | --- | --- | --- |
-| `UnityFormatProfile` | `AssetStudio/Editing/UnityFormatProfile.cs` | Zero-allocation resolver for versioned `SerializedFile` container rules (16B/20B/48B headers, metadata-at-end `< 9`, 32-bit/64-bit offsets and PathIDs, recursive vs blob TypeTrees) and engine-version binary layouts across `TextAsset`, `Texture2D`, `AudioClip`, `Material`, `AnimationClip`, `Mesh`, and `GameObject` (`Unity 1.x–7000.0` & Tuanjie). |
-| `TypeTreeSerializer` | `AssetStudio/Editing/TypeTreeSerializer.cs` | Little-endian and big-endian reader and bit-exact writer for recursive legacy TypeTrees (formats `2, 3, 5..9, 11`) and flat blob TypeTrees (formats `10, 12..22`), preserving `CommonString` bit-31 references and local string buffers verbatim. |
-| `EditFormatCapabilities` | `AssetStudio/Editing/EditFormatCapabilities.cs` | Low-level container, serialized format, endianness, and engine-version compatibility gates (`UnityFS v6–v9`, `UnityWeb`/`UnityRaw` v1–v4 & v6, `SerializedFile` formats `2, 3, 5..23, 26, 28`, stripped `0.0.0`, Tuanjie). |
-| `AssetEditCapabilityRegistry` | `AssetStudio/Editing/StructuredEditModel.cs` | Centralized **11-dimension capability matrix** (`ContainerEditCapabilityMatrix`) evaluating Unity version, serialized format, container signature/version, platform, endianness, asset class, embedded TypeTree, external/learned schema, external resource availability/limits, source & supported output codecs, and per-operation `Supported`/`Experimental`/`ReadOnly` diagnostics before any byte is written. |
-| `SerializedFileObjectPatcher` | `AssetStudio/Editing/SerializedFileObjectPatcher*.cs` | Streaming and in-memory verified object splicer for formats `2, 3, 5..23, 26, 28` (LE & BE). Preserves leading or trailing metadata, alignment, TypeTrees/`tthm`/shared definitions, enforces checked 32-bit bounds for `< 22`, updates `m_FileSize` and offsets, and verifies byte-for-byte SHA-256 identity of every unaffected object. |
-| `BundleRepackDispatcher` | `AssetStudio/Editing/BundleRepackDispatcher.cs` | Unified repacking entry point preserving container signature, format version, and source codec by default (`ResolveDefaultCompression`), dispatching `UnityFS v6–v9` and v6 `UnityWeb`/`UnityRaw`/`TuanjieWeb` to `UnityFsBundleRepacker` and legacy `UnityWeb`/`UnityRaw` v1–v4 to `LegacyBundleRepacker`. |
-| `UnityFsBundleRepacker` | `AssetStudio/Editing/UnityFsBundleRepacker*.cs` | Streaming pooled-buffer repacker for `UnityFS v6–v9` (and v6 legacy signatures) supporting `None`, `LZMA`, `LZ4`, `LZ4HC`, and native `.NET 11` `Zstd` blocks, `> 4 GiB` 64-bit offsets, table placement/padding preservation, and streaming reversible re-encryption (`SymmetricBundleEncryptor.TryEncryptStream`). |
-| `LegacyBundleRepacker` | `AssetStudio/Editing/LegacyBundleRepacker.cs` | Streaming pooled-buffer repacker for single-level `UnityRaw` v1–v4 (`None`) and `UnityWeb` v1–v4 (`LZMA`-alone + v4 MD5/CRC32) with checked 32-bit bounds, fail-closed refusal on incompatible codecs or multi-level bundles (`levelCount > 1`), and full read-back verification. |
-| `EditRoundTripVerifier` | `AssetStudio/Editing/EditRoundTripVerifier.cs` | Independent post-write verifier opening original and written containers in brand-new isolated `AssetsManager` instances to verify container structure, untouched object SHA-256 identity, `PPtr` preservation, and edited object expectations. |
-| `AssetEditTransaction` | `AssetStudio/Editing/AssetEditTransaction.cs` | Crash-safe multi-file write-ahead transaction engine (`TransactionalWriteJournal`) providing sibling temp staging, independent pre-commit verification, optimistic SHA-256 concurrency checks, verified backups, atomic replacement, automatic rollback, and explicit recovery (`tx-recover`). |
+| `UnityFormatProfile` | `AssetStudio/Editing/UnityFormatProfile.cs` | Resolves versioned `SerializedFile` header/offset/PathID/TypeTree rules and asset binary layouts. |
+| `TypeTreeSerializer` | `AssetStudio/Editing/TypeTreeSerializer.cs` | Reads and bit-exact writes recursive legacy and flat blob TypeTrees (LE and BE). |
+| `EditFormatCapabilities` | `AssetStudio/Editing/EditFormatCapabilities.cs` | Low-level container signature, version, endianness, and format compatibility gates. |
+| `AssetEditCapabilityRegistry` / `ContainerEditCapabilityMatrix` | `AssetStudio/Editing/StructuredEditModel.cs` | Evaluates per-class read/write capability diagnostics prior to mutation. |
+| `SerializedFileObjectPatcher` | `AssetStudio/Editing/SerializedFileObjectPatcher*.cs` | Splices objects while preserving metadata placement, TypeTrees, alignment, and SHA-256 identity of unaffected objects. |
+| `BundleRepackDispatcher` | `AssetStudio/Editing/BundleRepackDispatcher.cs` | Preserves container signature, version, and compression codec across `UnityFsBundleRepacker` and `LegacyBundleRepacker`. |
+| `UnityFsBundleRepacker` | `AssetStudio/Editing/UnityFsBundleRepacker*.cs` | Streaming repacker for `UnityFS` (`v6-v9`) and `v6` `UnityWeb`/`UnityRaw`/`TuanjieWeb` signatures supporting `None`, `LZMA`, `LZ4`, `LZ4HC`, `Zstd`, 64-bit offsets (including explicit 64-bit block offsets), and reversible re-encryption. |
+| `LegacyBundleRepacker` | `AssetStudio/Editing/LegacyBundleRepacker.cs` | Streaming repacker for single-level `UnityRaw`/`UnityWeb` v1–v4 bundles with fail-closed validation on unsupported layouts. |
+| `EditRoundTripVerifier` | `AssetStudio/Editing/EditRoundTripVerifier.cs` | Reopens original and patched containers in fresh `AssetsManager` instances to verify integrity and untouched object identity. |
+| `AssetEditTransaction` / `TransactionalWriteJournal` | `AssetStudio/Editing/AssetEditTransaction.cs`, `TransactionalWriteJournal.cs` | Crash-safe multi-file write-ahead journal with sibling temp staging, pre-commit verification, optimistic SHA-256 checks, backups, atomic replacement, rollback, and recovery. |
+| `ModPatchManager` / `ModHistoryStore` | `AssetStudio/Editing/ModPatchManager.cs`, `ModHistoryStore.cs` | Patch package management and persistent editing history. |
 
----
+Higher-level orchestration lives in `EditedCopyEngine` (`AssetStudio.Modding/EditedCopyEngine.cs`), `ModBatchQueueService` (`AssetStudio.Modding/ModBatchQueueService.cs`), `SemanticGraphService` (`AssetStudio.Modding/`, 4 partials: `.cs`, `.Materials.cs`, `.Animations.cs`, `.AnimationHierarchy.cs`), `EditingCoordinator` (`AssetStudio.Avalonia/Services/Editing/EditingCoordinator.cs`), and `ModdingCoordinator` (`AssetStudio.Avalonia/Services/Editing/ModdingCoordinator.cs`).
 
-## Shared Lifecycle, Cancellation & Resource Ownership Contracts
+## 13. Async Operations Management
 
-Shared primitives live in `AssetStudioUtility/OperationLifecycle.cs` so GUI and CLI operations share uniform progress, outcome, cancellation, and disposal semantics:
+- **`TaskCenterService`** (`AssetStudio.Avalonia/Services/TaskCenterService.cs`): Tracks queued/running/terminal work using `TaskCenterCategory` (`Loading`, `Indexing`, `Preview`, `Export`, `Patching`, `Reconstruction`, `Analysis`, `General`), `TaskCenterState` (`Queued`, `Running`, `Cancelling`, `Completed`, `Cancelled`, `Failed`), `OperationCompletionStrategy` (`CommitIfCurrent`, `DiscardIfStale`, `LatestWinsSupersede`, `PreservePartialOnCancel`), `OperationOutcomeKind` (14 values from `None` through `RecoveryFailed`), and disposable `TaskCenterTaskHandle`.
+- **`OperationCoordinator`** (`AssetStudio.Avalonia/Services/Lifecycle/`, 6 partials: `.cs`, `.AnalysisAndAudit.cs`, `.Decryption.cs`, `.DiagnosticsReport.cs`, `.Plugins.cs`, `.ProjectAnalysis.cs`): Coordinates long-running GUI operations with Task Center handles and deferred plugin cleanup.
+- **`AsyncTaskObserver`** (`AssetStudio/AsyncTaskObserver.cs`): Observes fire-and-forget or timed-out tasks so exceptions are never silently dropped as unobserved faults.
+- **`GUILogger.SuppressInteractivePresentation()`** (`AssetStudio.Avalonia/GUILogger.cs`): Scoped `AsyncLocal<int>` guard suppressing interactive modal/toast presentation inside non-interactive background or test flows.
+- **Shared progress/result contracts** (`AssetStudioUtility/OperationLifecycle.cs`): `OperationProgressSnapshot`, `IOperationProgressSink`, and `OperationExecutionResult<T>`.
 
-| Type | Location | Contract |
-| --- | --- | --- |
-| `OperationProgressSnapshot` | `AssetStudioUtility/OperationLifecycle.cs` | Immutable progress value (`Completed`, `Total`, `Percent`, `Stage`, `Detail`, `ElapsedMs`) with clamped percentage calculation. |
-| `IOperationProgressSink` | `AssetStudioUtility/OperationLifecycle.cs` | UI-free progress callback abstraction with `NullOperationProgressSink` and `DelegateOperationProgressSink`. |
-| `OperationExecutionResult<T>` | `AssetStudioUtility/OperationLifecycle.cs` | Structured execution outcome explicitly distinguishing `ExportOutcomeStatus` (`Completed`, `Partial`, `Failed`, `Cancelled`), optional `Value`, `Diagnostics`, `Summary`, and `ElapsedMs`. |
-| `OwnedResourceScope` | `AssetStudioUtility/OperationLifecycle.cs` | Thread-safe deterministic ownership container for streams, file handles, native wrappers, `IDisposable` objects, and cleanup callbacks. Disposes in strict LIFO order, is idempotent, never holds locks during `Dispose()`, and captures disposal errors without masking primary exceptions or leaking remaining handles. |
-| `GenerationCancellationGate` | `AssetStudioUtility/OperationLifecycle.cs` | Thread-safe generation-numbered cancellation gate. `BeginNext(out long generation)` atomically advances the generation and cancels/disposes the prior `CancellationTokenSource` outside the lock; `IsCurrent(long)` rejects stale work; `CancelAll()` and `Dispose()` cleanly release active tokens. |
+## 14. Cancellation
 
-### Decoupled MainWindow Coordinators
+- **In-process cooperative cancellation**: `GenerationCancellationGate` (`AssetStudioUtility/OperationLifecycle.cs`) and `ScopedAsyncGate` / `ExecutionContextToken` (`AssetStudio.Avalonia/Composition/ExecutionContextToken.cs`) advance generations atomically, cancel and dispose previous `CancellationTokenSource` instances outside locks, and reject stale completions.
+- **Task Center cancellation**: Cancels individual tasks, active sessions (`CancelSessionTasks`), projects (`CancelProjectTasks`), or all active work (`CancelAllActive`), linking into `OperationScope.CancellationToken`.
+- **CLI cancellation & exit codes**: `Program.cs` hooks both `Console.CancelKeyPress` and `PosixSignal.SIGTERM` to cancel the shared `CancellationTokenSource` and return exit code `130`. Two exit-code schemes exist in `AssetStudio.CLI`:
+  - `CliRunner` export/editing constants (`AssetStudio.CLI/CliRunner.cs`): `0` (Success), `1` (RuntimeError), `2` (InvalidArguments), `3` (PartialFailure), `130` (Cancelled).
+  - `CliExitCode` structured automation commands (`AssetStudio.CLI/CliAutomationContracts.cs`): `0` (`Success`), `1` (`RuntimeError`), `2` (`InvalidArguments`), `3` (`InputNotFound`), `4` (`PartialFailure`), `5` (`OverwriteOrPolicyBlocked`), `130` (`Cancelled`). Note that exit code `3` carries different meanings between legacy `CliRunner` exports (`PartialFailure`) and structured commands (`InputNotFound`).
+- **Exception normalization**: `DiagnosticExceptionClassifier.IsCancellationException` (`AssetStudio/DiagnosticExceptionClassifier.cs`) identifies cancellation across wrapped exceptions, and `AsyncTaskObserver.HandleAggregateFault` (`AssetStudio/AsyncTaskObserver.cs`) separates cancellation/disposal noise from actionable aggregate faults.
 
-Two pure, Avalonia-free services in `AssetStudio.Avalonia/Services/` coordinate stateful transitions without requiring a `MainWindow` instance:
+## 15. Failure Recovery
 
-- **`ProjectSessionCoordinatorService`** (`AssetStudio.Avalonia/Services/ProjectSessionCoordinatorService.cs`)
-  - Owns the active project session's `GenerationCancellationGate` and per-session `OwnedResourceScope`.
-  - Rapid project switches, form resets, navigation back to Project Manager, and window shutdown cancel prior session tokens immediately and dispose all resources owned by the superseded session deterministically.
-  - Exposes `RunSessionLoadAsync<T>` for headless execution with structured progress snapshots and `OperationExecutionResult<T>` outcomes (`Completed`, `Cancelled`, `Failed`), tearing down partially acquired resources automatically on cancellation or failure.
+- **Classification & diagnostics** (`AssetStudio/OperationDiagnostics.cs`, `DiagnosticExceptionClassifier.cs`):
+  - **12 `AssetOutcomeKind` values**: `Succeeded`, `Partial`, `Canceled`, `Skipped`, `UnsupportedFormat`, `MissingDependency`, `UnavailableResource`, `InvalidData`, `ProcessingFailed`, `DeviceFailed`, `IoFailed`, `RecoveryFailed`.
+  - **27 `AS_*` `AssetDiagnosticCode` constants**: `AS_READ_TRUNCATED`, `AS_READ_FAILED`, `AS_DECOMPRESS_LIMIT_EXCEEDED`, `AS_DECOMPRESS_CORRUPT`, `AS_FORMAT_UNSUPPORTED`, `AS_VERSION_INCOMPATIBLE`, `AS_NESTING_DEPTH_EXCEEDED`, `AS_NESTED_VOLUME_EXCEEDED`, `AS_OBJECT_BOUNDS_EXCEEDED`, `AS_TYPETREE_DEPTH_EXCEEDED`, `AS_TYPETREE_MISSING`, `AS_REFERENCE_UNRESOLVED`, `AS_DECODE_FAILED`, `AS_OPERATION_CANCELED`, `AS_WRITE_FAILED`, `AS_LIMIT_EXCEEDED`, `AS_DISK_SPACE_INSUFFICIENT`, `AS_OPERATION_SKIPPED`, `AS_DEPENDENCY_MISSING`, `AS_RESOURCE_UNAVAILABLE`, `AS_PERMISSION_DENIED`, `AS_INVALID_DATA`, `AS_DEVICE_FAILED`, `AS_DEVICE_LOST`, `AS_RECOVERY_FAILED`, `AS_MEMORY_PRESSURE`, `AS_TIMED_OUT`.
+- **Failure isolation**: Missing assets, unreadable containers, or single-item conversion failures emit scoped diagnostics and skip/mark only the affected item rather than aborting batches or invalidating healthy project sessions.
+- **Session recovery**: `SessionRecoveryService` and `SessionRestorePlan` restore persisted project/tab state after crashes or restarts.
+- **Catalog backups**: `AddressablesCatalogUpdater` (`AssetStudio/Editing/AddressablesCatalogUpdater.cs`) creates `.bak` backups by default (`CreateBackup = true`) before overwriting catalogs and companion hashes.
+- **Transactional write recovery**: `TransactionBackupMode` (`Required`, `Optional`, `Disabled`) and `TransactionBackupPolicy` (`Default`, `OptionalDefault`, `DisabledTransientOnly`) govern backup retention while protecting backups referenced by incomplete or unreadable journals. `AssetEditTransaction.RecoverIncompleteTransactionsAsync` returns a `TransactionRecoveryReport` and is exposed directly via `AssetStudio.CLI tx-recover --journal-dir <dir> [--apply] [--format text|json]`.
 
-- **`PreviewResolutionCoordinatorService`** (`AssetStudio.Avalonia/Services/PreviewResolutionCoordinatorService.cs`)
-  - Owns the preview resolution `GenerationCancellationGate` and active preview `OwnedResourceScope`.
-  - Rapid asset selection changes cancel in-flight debouncing/resolution work immediately and dispose superseded preview resources as soon as a newer selection arrives or the preview is cleared.
-  - Wired into `MainWindow.PreviewRouting.cs` (replacing manual debounce CTS fields) and `MainWindow.WindowSettings.cs` / `MainWindow.axaml.cs` teardown paths.
-  - `AsyncPreviewRequestCoordinator` delegates directly to `GenerationCancellationGate`, eliminating duplicated CTS/lock management across preview, dump, references, inspector, and script tabs.
+## 16. Extensibility
 
----
-
-## Core Pipeline Modularization Map
-
-Large conversion, export, and graph-indexing engines are split into cohesive `partial class` modules along clear domain boundaries while preserving identical public/internal APIs:
-
-### 1. `GltfExporter` (`AssetStudioUtility`)
-Pure-C# glTF 2.0 / GLB v2 exporter consuming `IImported`:
-
-| File | Responsibility |
-| --- | --- |
-| `GltfExporter.cs` | `GltfExportStatistics`, exporter state, `Export()` pipeline entry, node hierarchy & coordinate transforms, math and filename sanitization helpers. |
-| `GltfExporter.Materials.cs` | PBR metallic-roughness material conversion, texture lookup/deduplication, and SkiaSharp channel packing (metallic/roughness/occlusion/normal/baseColor). |
-| `GltfExporter.Meshes.cs` | Mesh geometry, instancing/shared geometry deduplication, skinning/skeleton grouping, and morph target (blend shape) generation. |
-| `GltfExporter.Animations.cs` | Keyframed TRS tracks, shortest-arc quaternion normalization, and combined morph weight animation channels. |
-| `GltfExporter.Serialization.cs` | JSON serialization (`Utf8JsonWriter`), KHR extension emission, separate `.gltf` + `.bin` writer, and binary GLB v2 container writer. |
-| `GltfExporter.Buffers.cs` | Vertex color accessor helpers, internal glTF model records, and binary `BufferBuilder` (buffer views & accessors). |
-
-### 2. `ModelConverter` (`AssetStudioUtility`)
-Unity asset-to-`IImported` intermediate graph builder:
-
-| File | Responsibility |
-| --- | --- |
-| `ModelConverter.cs` | Conversion options/types (`SceneConversionOptions`, `LodGroupExclusionResult`), scene & hierarchy conversion, LOD group filtering, renderer/mesh conversion, terrain conversion, cameras/lights, and model-group/mesh factories. |
-| `ModelConverter.Materials.cs` | Material conversion (`ConvertMaterial`), parsed shader/keyword/tag inspection, auxiliary/shadow-only renderer visibility heuristics, and texture resolution & slot priority mapping. |
-| `ModelConverter.Animations.cs` | AnimationClip conversion, streamed/dense/constant curve decoding, bone path CRC hashing, optimized transform hierarchy reconstruction, avatar matching, and humanoid muscle decoding. |
-| `ModelConverter.MeshCombining.cs` | Multi-mesh combining (`CombineMeshes`, `CreateCombinedView`), combined morph merging, blendshape track remapping, and relative frame/matrix math. |
-
-### 3. `UnityProjectExporterService` (`AssetStudio.Avalonia/Services`)
-Openable Unity project (`.unity`, `.prefab`, `.mat`, `.fbx`, `.png`, `.meta`, `ProjectSettings`, manifest) exporter:
-
-| File | Responsibility |
-| --- | --- |
-| `UnityProjectExporterService.cs` | Export options, statistics, manifest & result models, deterministic GUID delegation, main scene/prefab entrypoints, Pass 1 scene graph collection, Pass 2 binary/asset writers (ProjectSettings, textures, meshes, materials, terrains), manifest & unified `ExportReport` building, and asset resolution helpers. |
-| `UnityProjectExporterService.Yaml.cs` | Streaming Unity YAML 1.1 scene and prefab writers, component YAML emitters, incremental MonoBehaviour TypeTree YAML serializer with depth/collection/byte-array bounds and truncation diagnostics, path confinement checks, and YAML scalar/dictionary conversion helpers. |
-
-### 4. `SemanticGraphService` (`AssetStudio.Modding`)
-Cross-file asset relationship discovery and lazy SQLite connection staging:
-
-| File | Responsibility |
-| --- | --- |
-| `SemanticGraphService.cs` | Core reference index orchestration, cross-file `PPtr` semantic origin resolution, model-group discovery and assembly, lazy connection pass & batched SQLite staging, and internal lookup/binding types. |
-| `SemanticGraphService.Materials.cs` | Renderer-to-material slot bindings, material texture slot scoring/selection, preview material matching, and container-based material heuristics. |
-| `SemanticGraphService.Animations.cs` | Animator/Avatar/Mesh/AnimationClip relationship extraction, rig & clip bone hash indexing, and animation candidate resolution. |
-| `SemanticGraphService.AnimationHierarchy.cs` | Transform hierarchy path resolution and animation clip bone-binding reconciliation. |
+- **`AssetStudio.Sdk` & type forwarding**: Defines public plugin contracts (`IAssetStudioExtension`, `IExtensionAnalyzer`, `IExtensionAssetExporter`, `IExtensionContainerReader`, manifest/permission/API version records, buffer/stream leases). `AssetStudioUtility` preserves binary compatibility with 51 `[assembly: TypeForwardedTo]` forwarders pointing to `AssetStudio.Sdk`.
+- **In-process loading & runtime management**: `PluginAssemblyLoader` and collectible `PluginAssemblyLoadContext` (`AssetStudioUtility/Extensions/PluginAssemblyLoader.cs`) share the host `AssetStudio.Sdk` identity across isolated contexts. `PluginRuntimeManager` (`AssetStudioUtility/Extensions/PluginRuntimeManager.cs`) and `ExtensionRegistry` (`AssetStudioUtility/Extensions/ExtensionHostAndRegistry.cs`) manage discovery, verification, lifecycle, and active registrations.
+- **Out-of-process JSON-RPC worker**: `ProcessJsonRpcExtensionRunner` (`AssetStudioUtility/Extensions/ExtensionHostAndRegistry.cs`) spawns `AssetStudio.CLI plugin-worker --jsonrpc-stdio` (`CliPluginWorkerHost`). Wire messages use the typed JSON-RPC 2.0 contract in `ExtensionWorkerProtocol` (`AssetStudioUtility/Extensions/ExtensionWorkerProtocol.cs`, `CurrentProtocolVersion = 1`, accepting omitted `protocolVersion` for backward compatibility and rejecting versions `< 1` or `> 1`).
+- **Preview & format adapters**: GUI previewer plugins register into `PreviewProviderRegistry` via `SdkExtensionPreviewProviderAdapter` (`sdk.previewer.` prefix). Host applications embedding `AssetStudio` can supply custom container/format adapters implementing `AssetStudio.Scripting.V1.IAssetFormatAdapter`.
