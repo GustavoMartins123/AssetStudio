@@ -7,11 +7,13 @@ using AssetStudio.Avalonia.Services;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
-    public sealed class SceneHierarchyViewModel : ViewModelBase
+    public sealed class SceneHierarchyViewModel : ViewModelBase, IDisposable
     {
         private readonly Action<Action> _dispatchToUi;
         private readonly SceneTreeSearchSession _searchSession;
+        private readonly bool _ownsSearchSession;
         private readonly object _stateLock = new();
+        private bool _disposed;
         private readonly HashSet<GameObjectNode> _observedVisibleNodes = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<ContainerTreeNode> _observedVisibleContainerNodes = new(ReferenceEqualityComparer.Instance);
         private bool _suppressVisibleRebuild;
@@ -55,6 +57,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SceneTreeSearchSession? searchSession)
         {
             _dispatchToUi = dispatchToUi ?? (static action => action());
+            _ownsSearchSession = searchSession == null;
             _searchSession = searchSession ?? new SceneTreeSearchSession();
             Nodes = new BulkObservableCollection<GameObjectNode>();
             VisibleNodes = new BulkObservableCollection<GameObjectNode>();
@@ -673,34 +676,41 @@ namespace AssetStudio.Avalonia.ViewModels
             long requestId;
             lock (_stateLock)
             {
+                if (_disposed)
+                {
+                    cts.Dispose();
+                    return new ContainerSearchResult();
+                }
                 _containerFilterCts = cts;
                 requestId = ++_containerFilterRequestId;
             }
 
-            _dispatchToUi(() =>
-            {
-                IsFilteringContainers = true;
-                SearchStatusText = $"Filtering containers for '{trimmed}'...";
-            });
-
             ContainerSearchResult result;
+            bool isCurrent = false;
             try
             {
                 var token = cts.Token;
+                _dispatchToUi(() =>
+                {
+                    IsFilteringContainers = true;
+                    SearchStatusText = $"Filtering containers for '{trimmed}'...";
+                });
+
                 result = await Task.Run(() => indexSnapshot.Search(trimmed, maxLeafMatches, token), token).ConfigureAwait(true);
             }
             catch (OperationCanceledException)
             {
                 return new ContainerSearchResult();
             }
-
-            bool isCurrent;
-            lock (_stateLock)
+            finally
             {
-                isCurrent = requestId == _containerFilterRequestId && ReferenceEquals(indexSnapshot, _containerIndex);
-                if (ReferenceEquals(_containerFilterCts, cts))
+                lock (_stateLock)
                 {
-                    _containerFilterCts = null;
+                    isCurrent = requestId == _containerFilterRequestId && ReferenceEquals(indexSnapshot, _containerIndex) && !_disposed;
+                    if (ReferenceEquals(_containerFilterCts, cts))
+                    {
+                        _containerFilterCts = null;
+                    }
                 }
                 cts.Dispose();
             }
@@ -853,6 +863,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
             lock (_stateLock)
             {
+                if (_disposed)
+                {
+                    return null;
+                }
                 _wasLastSearchSuperseded = false;
                 if (query != null)
                 {
@@ -1363,22 +1377,48 @@ namespace AssetStudio.Avalonia.ViewModels
                 : Task.CompletedTask;
         }
 
+        public void Dispose()
+        {
+            bool shouldDisposeSearchSession;
+            lock (_stateLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                CancelActiveContainerFilterLocked();
+                shouldDisposeSearchSession = _ownsSearchSession;
+            }
+
+            if (shouldDisposeSearchSession)
+            {
+                _searchSession.Dispose();
+            }
+        }
+
         private void CancelActiveContainerFilter()
         {
             lock (_stateLock)
             {
-                _containerFilterRequestId++;
-                var cts = _containerFilterCts;
-                _containerFilterCts = null;
-                if (cts != null)
+                CancelActiveContainerFilterLocked();
+            }
+        }
+
+        private void CancelActiveContainerFilterLocked()
+        {
+            _containerFilterRequestId++;
+            var cts = _containerFilterCts;
+            _containerFilterCts = null;
+            if (cts != null)
+            {
+                try
                 {
-                    try
-                    {
-                        cts.Cancel();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                    }
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
                 }
             }
         }

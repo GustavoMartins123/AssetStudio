@@ -10,7 +10,7 @@ using AssetStudio;
 
 namespace AssetStudio.Avalonia.Services
 {
-    public class AssetLoadingService
+    public class AssetLoadingService : IDisposable
     {
         public const int DefaultHandleFlushBatchSize = 5000;
         public const int DefaultProgressCheckpointBatchSize = 40;
@@ -21,6 +21,7 @@ namespace AssetStudio.Avalonia.Services
 
         private readonly object _indexingCtsLock = new();
         private CancellationTokenSource? _indexingCts;
+        private bool _disposed;
         private Task? _indexingTask;
         private volatile bool _isIndexingPaused;
         private readonly object _pendingQueueLock = new();
@@ -329,10 +330,13 @@ namespace AssetStudio.Avalonia.Services
             Action<string, ProjectScanResult, IReadOnlyList<AssetHandle>?>? saveReconciledCacheCallback = null)
         {
             CancellationTokenSource? previousCts;
-            var newCts = new CancellationTokenSource();
-            var token = newCts.Token;
+            CancellationTokenSource newCts;
+            CancellationToken token;
             lock (_indexingCtsLock)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                newCts = new CancellationTokenSource();
+                token = newCts.Token;
                 previousCts = _indexingCts;
                 _indexingCts = newCts;
             }
@@ -1011,6 +1015,39 @@ namespace AssetStudio.Avalonia.Services
                 catch (ObjectDisposedException)
                 {
                 }
+            }
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (!disposing)
+            {
+                return;
+            }
+
+            CancellationTokenSource? cts;
+            lock (_indexingCtsLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                cts = _indexingCts;
+                _indexingCts = null;
+            }
+
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
             }
         }
 

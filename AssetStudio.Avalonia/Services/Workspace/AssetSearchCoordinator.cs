@@ -218,10 +218,11 @@ namespace AssetStudio.Avalonia
     /// Tree generation = identity of the root list plus its root count (reload swaps the list,
     /// reset clears it in place). Callers on the UI thread; internally synchronized for tests.
     /// </summary>
-    internal sealed class SceneTreeSearchSession
+    internal sealed class SceneTreeSearchSession : IDisposable
     {
         private readonly object gate = new();
         private CancellationTokenSource? activeCts;
+        private bool _disposed;
         private Task<GameObjectNode[]?>? activeTask;
         private string? activeQuery;
         private IReadOnlyList<GameObjectNode>? activeRoots;
@@ -293,6 +294,11 @@ namespace AssetStudio.Avalonia
 
             lock (gate)
             {
+                if (_disposed)
+                {
+                    return Task.FromResult<GameObjectNode[]?>(null);
+                }
+
                 if (hasCache
                     && ReferenceEquals(roots, cachedRoots)
                     && roots.Count == cachedRootCount
@@ -378,13 +384,29 @@ namespace AssetStudio.Avalonia
                         activeRootCount = 0;
                     }
 
-                    // A cancelled source may still be inside Cancel() on another frame; it owns no
-                    // timer or wait handle, so only dispose sources that completed uncancelled.
-                    if (!token.IsCancellationRequested)
-                    {
-                        cts.Dispose();
-                    }
+                    // CancelActiveLocked cancels under gate and clears activeCts, so this
+                    // finally block is the sole owner that disposes the source after Task.Run finishes.
+                    cts.Dispose();
                 }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                CancelActiveLocked();
+                hasCache = false;
+                cachedQuery = null;
+                cachedRoots = null;
+                cachedRootCount = 0;
+                cachedMatches = Array.Empty<GameObjectNode>();
             }
         }
 

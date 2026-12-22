@@ -303,6 +303,9 @@ namespace AssetStudio.Avalonia.ViewModels
     {
         private readonly AssetLoadingService _loadingService;
         private readonly IDialogService _dialogService;
+        private readonly bool _ownsLoadingService;
+        private readonly bool _ownsAssetList;
+        private readonly bool _ownsSceneHierarchy;
         private readonly bool _ownsUpdateState;
         private readonly bool _ownsTaskCenterService;
         private TaskCenterTaskHandle? _activeIndexingTaskHandle;
@@ -411,6 +414,9 @@ namespace AssetStudio.Avalonia.ViewModels
             UnreadableFilesViewModel? unreadableFiles)
         {
             var effectiveDispatch = dispatchToUi ?? (static action => action());
+            _ownsLoadingService = loadingService == null;
+            _ownsAssetList = assetList == null;
+            _ownsSceneHierarchy = sceneHierarchy == null;
             _loadingService = loadingService ?? new AssetLoadingService();
             _dialogService = dialogService ?? MainWindowPresentationFormatters.HeadlessNoOpDialogService.Instance;
             _ownsUpdateState = updateState == null;
@@ -3207,6 +3213,10 @@ namespace AssetStudio.Avalonia.ViewModels
             CommandHandlers.Clear();
             SessionRecoveryService.FlushPendingCheckpoint();
             _loadingService.StopIndexing();
+            if (_ownsLoadingService)
+            {
+                _loadingService.Dispose();
+            }
             PreviewSession.Dispose();
             Export.Dispose();
             SessionRecovery.Dispose();
@@ -3218,6 +3228,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 TaskCenterService.Dispose();
             }
             AssetList.Reset();
+            if (_ownsAssetList)
+            {
+                AssetList.Dispose();
+            }
             IndexingProgress.Reset();
             MeshPreview.Reset();
             Scene3DPreview.ClearScene(clearProjectCameras: true);
@@ -3226,6 +3240,10 @@ namespace AssetStudio.Avalonia.ViewModels
             ParticleSystemPreview.Dispose();
             SceneHierarchy.ClearHandlers();
             SceneHierarchy.Reset();
+            if (_ownsSceneHierarchy)
+            {
+                SceneHierarchy.Dispose();
+            }
             ProjectSession.ResetSession();
             MediaPlayback.Reset();
             if (_ownsUpdateState)

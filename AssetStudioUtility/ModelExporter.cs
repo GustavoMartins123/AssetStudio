@@ -64,7 +64,7 @@ namespace AssetStudio
         {
             var exportSource = PrepareMeshView(imported, combineMeshes);
 
-            var exporter = new GltfExporter(binary, scaleFactor, skins, animation, blendShape, enableInstancing: enableInstancing)
+            using var exporter = new GltfExporter(binary, scaleFactor, skins, animation, blendShape, enableInstancing: enableInstancing)
             {
                 StageOutputPath = stageOutputPath
             };

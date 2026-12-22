@@ -1356,6 +1356,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         Resources.Dispose();
         DisposeSafely(PreviewCoordinator);
         DisposeSafely(SessionCoordinator);
+        DisposeSafely(AssetLoadingService);
         try
         {
             AssetsManager.Dispose(resetSharedState: canResetGlobalState);

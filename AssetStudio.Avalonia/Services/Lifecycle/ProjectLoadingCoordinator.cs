@@ -142,9 +142,11 @@ internal interface IProjectLoadingHost
     ProjectSessionScope? ProjectSessionScope => null;
 }
 
-internal sealed class ProjectLoadingCoordinator
+internal sealed class ProjectLoadingCoordinator : IDisposable
 {
+    private readonly object _progressiveScanGate = new();
     private CancellationTokenSource? _progressiveScanCts;
+    private bool _disposed;
     private long _lastConnectionDbWriteTicks;
     private long _loadGeneration;
 
@@ -193,7 +195,16 @@ internal sealed class ProjectLoadingCoordinator
 
     public void CancelProgressiveScan()
     {
-        var previous = Interlocked.Exchange(ref _progressiveScanCts, null);
+        lock (_progressiveScanGate)
+        {
+            CancelProgressiveScanLocked();
+        }
+    }
+
+    private void CancelProgressiveScanLocked()
+    {
+        var previous = _progressiveScanCts;
+        _progressiveScanCts = null;
         if (previous == null)
         {
             return;
@@ -203,11 +214,26 @@ internal sealed class ProjectLoadingCoordinator
         {
             previous.Cancel();
         }
+        catch (ObjectDisposedException)
+        {
+        }
         catch
         {
         }
+    }
 
-        previous.Dispose();
+    public void Dispose()
+    {
+        lock (_progressiveScanGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CancelProgressiveScanLocked();
+        }
     }
 
     public async Task LoadFileAsync(IProjectLoadingHost host)
@@ -564,31 +590,40 @@ internal sealed class ProjectLoadingCoordinator
     {
         ArgumentNullException.ThrowIfNull(host);
 
-        CancelProgressiveScan();
-        var scanCts = new CancellationTokenSource();
-        var previousCts = Interlocked.Exchange(ref _progressiveScanCts, scanCts);
-        previousCts?.Dispose();
-        var token = scanCts.Token;
-
-        host.StatusStripUpdate($"{statusPrefix}: scanning folder...");
-        var scanProgress = new Progress<ScanProgress>(p =>
+        CancellationTokenSource scanCts;
+        CancellationToken token;
+        lock (_progressiveScanGate)
         {
-            if (token.IsCancellationRequested || host.IsWindowClosingOrClosed)
+            if (_disposed)
             {
-                return;
+                return null;
             }
-            if (p.TotalFiles > 0)
-            {
-                host.StatusStripUpdate($"{statusPrefix}: scanning... {p.ScannedFiles:N0}/{p.TotalFiles:N0} files ({ApplicationLifecycleCoordinator.FormatBytes(p.ScannedBytes)})");
-            }
-            else
-            {
-                host.StatusStripUpdate($"{statusPrefix}: scanning... {p.ScannedFiles:N0} files ({ApplicationLifecycleCoordinator.FormatBytes(p.ScannedBytes)})");
-            }
-        });
+
+            CancelProgressiveScanLocked();
+            scanCts = new CancellationTokenSource();
+            _progressiveScanCts = scanCts;
+            token = scanCts.Token;
+        }
 
         try
         {
+            host.StatusStripUpdate($"{statusPrefix}: scanning folder...");
+            var scanProgress = new Progress<ScanProgress>(p =>
+            {
+                if (token.IsCancellationRequested || host.IsWindowClosingOrClosed)
+                {
+                    return;
+                }
+                if (p.TotalFiles > 0)
+                {
+                    host.StatusStripUpdate($"{statusPrefix}: scanning... {p.ScannedFiles:N0}/{p.TotalFiles:N0} files ({ApplicationLifecycleCoordinator.FormatBytes(p.ScannedBytes)})");
+                }
+                else
+                {
+                    host.StatusStripUpdate($"{statusPrefix}: scanning... {p.ScannedFiles:N0} files ({ApplicationLifecycleCoordinator.FormatBytes(p.ScannedBytes)})");
+                }
+            });
+
             var scanResult = await Task.Run(() => ProjectScanner.ScanFolder(folderPath, token, scanProgress), token);
             if (!token.IsCancellationRequested && !host.IsWindowClosingOrClosed)
             {
@@ -614,10 +649,14 @@ internal sealed class ProjectLoadingCoordinator
         }
         finally
         {
-            if (ReferenceEquals(Interlocked.CompareExchange(ref _progressiveScanCts, null, scanCts), scanCts))
+            lock (_progressiveScanGate)
             {
-                scanCts.Dispose();
+                if (ReferenceEquals(_progressiveScanCts, scanCts))
+                {
+                    _progressiveScanCts = null;
+                }
             }
+            scanCts.Dispose();
         }
     }
 

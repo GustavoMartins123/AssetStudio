@@ -8,8 +8,9 @@ namespace AssetStudio.Avalonia.Services.Viewport;
 /// <summary>Single-flight CPU jobs. Each producer owns its cancellation source and its
 /// prepared data until publication. The UI either takes ownership or cancels the generation.
 /// No dispatcher, UI state, or OpenGL work is involved in these jobs.</summary>
-internal sealed class WalkCollisionJobs
+internal sealed class WalkCollisionJobs : IDisposable
 {
+    private int _disposed;
     private readonly object _activeTasksLock = new();
     private readonly HashSet<System.Threading.Tasks.Task> _activeTasks = new();
     private readonly object colliderIndexAsyncLock = new();
@@ -121,6 +122,17 @@ internal sealed class WalkCollisionJobs
         return System.Threading.Tasks.Task.WhenAll(pending);
     }
 
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        CancelIndex();
+        CancelBubble();
+    }
+
     internal void CancelIndex()
     {
         System.Threading.CancellationTokenSource? ctsToCancel;
@@ -195,6 +207,10 @@ internal sealed class WalkCollisionJobs
         CancelIndex();
         lock (colliderIndexAsyncLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
             colliderIndexBuildInFlight = true;
             colliderIndexBuildSnapshot = snapshot;
             colliderIndexBuildWantFullFallback = wantFullFallback;
@@ -317,7 +333,7 @@ internal sealed class WalkCollisionJobs
         int buildGen;
         lock (visualBubbleAsyncLock)
         {
-            if (visualBubbleBuildInFlight)
+            if (visualBubbleBuildInFlight || Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }

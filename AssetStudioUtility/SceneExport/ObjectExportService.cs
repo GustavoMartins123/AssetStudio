@@ -629,7 +629,7 @@ public static class ObjectExportService
                 token.ThrowIfCancellationRequested();
                 model.IncludeSelectedAssets(materials, textures, token);
                 SceneGlbExporter.ReleaseProcessedSceneMeshes(roots, closure.AllLoadedFiles);
-                var gltfExporter = new GltfExporter(
+                using var gltfExporter = new GltfExporter(
                     binary: true,
                     scaleFactor: 1f,
                     exportSkins: true,

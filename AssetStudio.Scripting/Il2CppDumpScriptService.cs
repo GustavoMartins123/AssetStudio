@@ -608,7 +608,7 @@ public sealed class Il2CppDumpScriptService
         };
 
         using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, ReadChunkSize);
-        var lineReader = new ByteOffsetLineReader(stream);
+        using var lineReader = new ByteOffsetLineReader(stream);
 
         var currentNamespace = string.Empty;
         long pendingBlockStartOffset = -1;
@@ -1162,7 +1162,7 @@ public sealed class Il2CppDumpScriptService
         }
     }
 
-    private sealed class ByteOffsetLineReader
+    private sealed class ByteOffsetLineReader : IDisposable
     {
         private readonly Stream _stream;
         private readonly byte[] _buffer = new byte[ReadChunkSize];
@@ -1175,6 +1175,11 @@ public sealed class Il2CppDumpScriptService
         public ByteOffsetLineReader(Stream stream)
         {
             _stream = stream;
+        }
+
+        public void Dispose()
+        {
+            _lineBytes.Dispose();
         }
 
         public bool ReadLine(out string line, out long lineStartOffset, out long lineEndOffset)

@@ -9,6 +9,7 @@ using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -61,7 +62,7 @@ namespace AssetStudio
     /// consuming AssetStudio's <see cref="IImported"/> model graph (meshes, PBR materials,
     /// node hierarchy, skinning, morph targets / blend shapes, mesh instancing, and keyframed animations).
     /// </summary>
-    public sealed partial class GltfExporter
+    public sealed partial class GltfExporter : IDisposable
     {
         private const uint GlbMagic = 0x46546C67u;        // "glTF"
         private const uint GlbVersion = 2u;
@@ -95,6 +96,8 @@ namespace AssetStudio
         internal bool LastExportUsedDiskBackedBinBuffer { get; private set; }
 
         private readonly BufferBuilder _buffer = new BufferBuilder();
+        private int _disposed;
+        private int _bufferDisposed;
         private readonly List<GltfNode> _nodes = new List<GltfNode>();
         private readonly List<int> _sceneRootNodes = new List<int>();
         private readonly List<GltfMesh> _meshes = new List<GltfMesh>();
@@ -161,6 +164,7 @@ namespace AssetStudio
 
         public void Export(IImported imported, string exportPath)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (imported == null) throw new ArgumentNullException(nameof(imported));
             if (string.IsNullOrWhiteSpace(exportPath)) throw new ArgumentException("Export path cannot be empty.", nameof(exportPath));
 
@@ -172,6 +176,7 @@ namespace AssetStudio
                 System.Threading.Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
 
                 ResetState();
+                Interlocked.Exchange(ref _bufferDisposed, 0);
                 _buffer.BeginDiskBackedSession();
                 LastTempBinPathForTests = _buffer.TempFilePath;
                 LastExportUsedDiskBackedBinBuffer = _buffer.IsDiskBacked;
@@ -314,10 +319,30 @@ namespace AssetStudio
             }
             finally
             {
-                _buffer.Dispose();
+                DisposeBuffer();
                 System.Threading.Thread.CurrentThread.CurrentCulture = currentCulture;
                 System.Threading.Thread.CurrentThread.CurrentUICulture = currentUICulture;
             }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            DisposeBuffer();
+        }
+
+        private void DisposeBuffer()
+        {
+            if (Interlocked.Exchange(ref _bufferDisposed, 1) != 0)
+            {
+                return;
+            }
+
+            _buffer.Dispose();
         }
 
         private void ResetState()

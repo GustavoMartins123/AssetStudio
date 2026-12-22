@@ -1120,7 +1120,18 @@ namespace AssetStudio.Avalonia
             var lease = PickSession.Begin();
             var token = lease.Token;
 
-            _ = gpuPick(pickRequest, token).ContinueWith(task =>
+            System.Threading.Tasks.Task<Scene3DGpuPickOutcome?> pickTask;
+            try
+            {
+                pickTask = gpuPick(pickRequest, token);
+            }
+            catch
+            {
+                PickSession.Complete(lease);
+                throw;
+            }
+
+            _ = pickTask.ContinueWith(task =>
             {
                 if (task.IsFaulted && task.Exception != null)
                 {

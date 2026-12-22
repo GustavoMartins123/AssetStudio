@@ -211,7 +211,7 @@ namespace AssetStudio.Interchange
                 case ModelExportFormat.Gltf:
                 {
                     bool binary = profile.Format == ModelExportFormat.Glb;
-                    var exporter = new GltfExporter(
+                    using var exporter = new GltfExporter(
                         binary: binary,
                         scaleFactor: effectiveConvention.EffectivePositionScale,
                         exportSkins: profile.IncludeSkins,

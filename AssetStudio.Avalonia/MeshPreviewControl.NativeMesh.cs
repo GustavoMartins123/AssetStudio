@@ -414,9 +414,36 @@ public partial class MeshPreviewControl
             return Task.CompletedTask;
         }
 
-        return finalTeardown
-            ? nativeMeshRenderGate.CloseAsync(ReleaseNativeMeshRenderer)
-            : nativeMeshRenderGate.ResetAsync(ReleaseNativeMeshRenderer);
+        if (!finalTeardown)
+        {
+            return nativeMeshRenderGate.ResetAsync(ReleaseNativeMeshRenderer);
+        }
+
+        var closeTask = nativeMeshRenderGate.CloseAsync(ReleaseNativeMeshRenderer);
+        if (closeTask.IsCompleted)
+        {
+            nativeMeshRenderGate.Dispose();
+            return closeTask;
+        }
+        return DisposeNativeMeshGateAfterCloseAsync(closeTask);
+    }
+
+    private async Task DisposeNativeMeshGateAfterCloseAsync(Task closeTask)
+    {
+        try
+        {
+            await closeTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            nativeMeshRenderGate.Dispose();
+        }
+    }
+
+    internal void DisposeViewportCoordinators()
+    {
+        PickSession?.Dispose();
+        _walkJobs?.Dispose();
     }
 
     // Only called while holding the render gate, after the compositor callback.

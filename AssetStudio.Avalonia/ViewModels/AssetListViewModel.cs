@@ -14,7 +14,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool IsEmpty => HandleKey.IsEmpty && string.IsNullOrEmpty(FallbackUniqueId);
     }
 
-    public sealed class AssetListViewModel : ViewModelBase
+    public sealed class AssetListViewModel : ViewModelBase, IDisposable
     {
         public const int ArenaViewportLruCapacity = 512;
         public const int ArenaInlineSortedMergeThreshold = 8192;
@@ -67,6 +67,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private int _queryVersion;
         private CancellationTokenSource? _arenaCoalescedSortCts;
         private int _arenaCoalescedSortVersion;
+        private bool _disposed;
 
         public AssetListViewModel(Action<Action>? dispatchToUi = null)
         {
@@ -1335,6 +1336,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
             lock (_uiApplyLock)
             {
+                if (_disposed)
+                {
+                    return;
+                }
                 sortVersion = Interlocked.Increment(ref _arenaCoalescedSortVersion);
                 previousCts = _arenaCoalescedSortCts;
                 cts = new CancellationTokenSource();
@@ -1450,6 +1455,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
             lock (_uiApplyLock)
             {
+                if (_disposed)
+                {
+                    return false;
+                }
                 CancelPendingOperationsCore();
                 queryVersion = Volatile.Read(ref _queryVersion);
                 localCts = cancellationToken.CanBeCanceled
@@ -1640,6 +1649,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
             lock (_uiApplyLock)
             {
+                if (_disposed)
+                {
+                    return false;
+                }
                 CancelPendingOperationsCore();
                 queryVersion = Volatile.Read(ref _queryVersion);
                 localCts = cancellationToken.CanBeCanceled
@@ -2150,6 +2163,20 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusSummary = useFormattedThousands || _isArenaMode
                 ? $"Showing {visible:N0} assets"
                 : $"Showing {visible} assets";
+        }
+
+        public void Dispose()
+        {
+            lock (_uiApplyLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                CancelPendingOperationsCore();
+            }
         }
 
         public void CancelPendingOperations()

@@ -6,19 +6,22 @@ namespace AssetStudio.Avalonia.Services.Viewport;
 
 /// <summary>One outstanding pick per viewport. The lease, rather than the snapshot alone,
 /// distinguishes two clicks on the same scene after a tab, camera or backend transition.</summary>
-internal sealed class ScenePickSession
+internal sealed class ScenePickSession : IDisposable
 {
     private readonly object _sync = new();
     private CancellationTokenSource? _current;
+    private bool _disposed;
 
     internal readonly record struct Lease(CancellationTokenSource Source, CancellationToken Token);
 
     internal Lease Begin()
     {
-        var next = new CancellationTokenSource();
+        CancellationTokenSource next;
         CancellationTokenSource? previous;
         lock (_sync)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            next = new CancellationTokenSource();
             previous = _current;
             _current = next;
         }
@@ -46,6 +49,22 @@ internal sealed class ScenePickSession
         CancellationTokenSource? previous;
         lock (_sync)
         {
+            previous = _current;
+            _current = null;
+        }
+        SafeCancel(previous);
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? previous;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
             previous = _current;
             _current = null;
         }

@@ -1622,6 +1622,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         ((IResourceLifetimeTeardownHost)this).DisposeMediaAndAudioServices();
+        GLPreviewControl?.DisposeViewportCoordinators();
 
         Icon = null;
         var iconBitmap = _windowIconBitmap;
@@ -1677,6 +1678,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         _audioVideoPreviewCoordinator = null;
         _previewSurfaceHost = null;
         _previewControlsCoordinator = null;
+        Interlocked.Exchange(ref _loadingCoordinator, null)?.Dispose();
     }
 
     void IResourceLifetimeTeardownHost.CancelAdditionalTeardownWork()

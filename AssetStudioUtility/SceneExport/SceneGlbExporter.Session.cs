@@ -178,7 +178,7 @@ public partial class SceneGlbExporter
             cancellationToken.ThrowIfCancellationRequested();
             progressCallback?.Invoke(85, 100, $"Writing {Path.GetFileName(fullOutputPath)} with glTF instancing...");
 
-            var gltfExporter = new GltfExporter(
+            using var gltfExporter = new GltfExporter(
                 binary: options.Binary,
                 scaleFactor: options.ScaleFactor,
                 exportSkins: options.ExportSkins,
