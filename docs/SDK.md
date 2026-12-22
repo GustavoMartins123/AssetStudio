@@ -1,10 +1,10 @@
 # AssetStudio Extension SDK Guide
 
-This guide describes how to build, verify, package, and run external extensions against the public `AssetStudio.Sdk` contracts on .NET 10.
+This guide describes how to build, verify, package, and run external extensions against the public `AssetStudio.Sdk` contracts on .NET 11.
 
 ## Overview and Versioned Public Contracts
 
-`AssetStudio.Sdk` (`AssetStudio.Sdk/AssetStudio.Sdk.csproj`) is a standalone, zero-dependency .NET 10 library defining the public contracts in the `AssetStudio.Extensions` namespace. It carries no NuGet or project dependencies and ships complete XML documentation (`AssetStudio.Sdk.xml`) inside its NuGet package.
+`AssetStudio.Sdk` (`AssetStudio.Sdk/AssetStudio.Sdk.csproj`) is a standalone, zero-dependency .NET 11 library defining the public contracts in the `AssetStudio.Extensions` namespace. It carries no NuGet or project dependencies and ships complete XML documentation (`AssetStudio.Sdk.xml`) inside its NuGet package.
 
 ### Semantic Version Negotiation
 
@@ -158,15 +158,15 @@ Before distributing or loading a package with integrity checking enabled (`requi
 
 - Using the template conformance executable:
   ```bash
-  dotnet run --project tests/MyPlugin.Conformance -- --stamp-manifest bin/Release/net10.0/extension.json bin/Release/net10.0/MyPlugin.dll
+  dotnet run --project tests/MyPlugin.Conformance -- --stamp-manifest bin/Release/net11.0/extension.json bin/Release/net11.0/MyPlugin.dll
   ```
 - Using PowerShell:
   ```powershell
-  (Get-FileHash -Algorithm SHA256 .\bin\Release\net10.0\MyPlugin.dll).Hash.ToLowerInvariant()
+  (Get-FileHash -Algorithm SHA256 .\bin\Release\net11.0\MyPlugin.dll).Hash.ToLowerInvariant()
   ```
 - Using Linux/macOS:
   ```bash
-  sha256sum bin/Release/net10.0/MyPlugin.dll
+  sha256sum bin/Release/net11.0/MyPlugin.dll
   ```
 
 Both the host (`ExtensionPackageVerifier.VerifyManifest`) and the out-of-process worker (`CliPluginWorkerHost`) verify SHA-256 digests in constant time before loading any plugin bytes. Mutated binaries or companion files in `FileHashes` are rejected with `EXT_INTEGRITY_MISMATCH`.
@@ -182,7 +182,7 @@ Both the host (`ExtensionPackageVerifier.VerifyManifest`) and the out-of-process
 
 When `PluginRuntimeManager` or `ExtensionRegistry` invokes an `IsolatedOutOfProcess` plugin through `ProcessJsonRpcExtensionRunner`:
 
-1. The runner spawns `AssetStudio.CLI plugin-worker --jsonrpc-stdio` and transmits a JSON-RPC 2.0 envelope over stdio. Large binary payloads are transferred via temporary file-backed streaming paths rather than large in-memory Base64 strings, and temporary staging files are deleted automatically.
+1. The runner spawns `AssetStudio.CLI plugin-worker --jsonrpc-stdio` and transmits a versioned JSON-RPC 2.0 envelope defined by `ExtensionWorkerProtocol` (`CurrentProtocolVersion = 1`; the optional `protocolVersion` field is omitted-compatible for legacy envelopes and values `< 1` or `> CurrentProtocolVersion` are rejected via `ExtensionWorkerProtocol.TryValidateProtocolVersion`). Large binary payloads are transferred via temporary file-backed streaming paths rather than large in-memory Base64 strings, and temporary staging files are deleted automatically.
 2. Inside the worker, `CliPluginWorkerHost` re-reads `extension.json`, verifies schema, SemVer compatibility, package-wide SHA-256 digests, and manifest capability/permission allowlists before reading assembly bytes into a collectible `AssemblyLoadContext`.
 3. `ExtensionResourceBudget.Timeout` enforces a wall-clock deadline; hung workers are terminated via process-tree kill and return `ExtensionOperationStatus.TimedOut` (`EXT_OOP_TIMEOUT`).
 4. Non-zero worker exits (`EXT_OOP_NONZERO_EXIT`) and unhandled plugin exceptions (`EXT_OOP_WORKER_FAULT`) return `ExtensionOperationStatus.Faulted` while keeping the host process healthy.

@@ -100,11 +100,11 @@ Safe/Lazy Mode indexes files in batches and keeps lightweight entries in the pro
 
 There are two project-related caches:
 
-* **Index cache**: stored in SQLite at:
+* **Index cache**: stored per project folder in SQLite (with `-wal`/`-shm` and paired `.idx` mmap sidecars) at:
 
 ```text
-%LOCALAPPDATA%\AssetStudio\IndexCache\project_index.db
-~/.local/share/AssetStudio/IndexCache/project_index.db
+%LOCALAPPDATA%\AssetStudio\IndexCache\project_index_<folderKey>.db
+~/.local/share/AssetStudio/IndexCache/project_index_<folderKey>.db
 ```
 
   Stores the indexed asset list and asset relationships (materials, textures, model groups, animation targets, and references) keyed by folder path and folder signature so repeat opens skip full re-indexing.

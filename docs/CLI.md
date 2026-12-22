@@ -20,10 +20,9 @@ dotnet run --project AssetStudio.CLI -c Release -- --help
 
 ```bash
 dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release -p:RuntimeIdentifier=linux-x64 --self-contained true -o out/cli
-mkdir -p out/cli/x64 && cp Texture2DDecoderNative/build/libTexture2DDecoderNative.so out/cli/x64/
 ```
 
-On Windows, use `-p:RuntimeIdentifier=win-x64` and copy `Texture2DDecoderNative/bin/x64/Release/Texture2DDecoderNative.dll` into `out/cli/x64/`.
+Once `Texture2DDecoderNative` is built beforehand, `dotnet publish` copies the matching native decoder automatically with no manual copy step needed: `libTexture2DDecoderNative.so` into `out/cli/x64/` (and `out/cli/`) for `linux-x64`, `Texture2DDecoderNative.dll` into `out/cli/x64/` for `win-x64` (or `out/cli/x86/` for `win-x86`), and `libTexture2DDecoderNative.dylib` into `out/cli/arm64/` or `out/cli/x64/` (and `out/cli/`) for `osx-arm64` / `osx-x64`.
 
 ## Commands
 
@@ -333,13 +332,33 @@ AssetStudio.CLI update [--check | --apply] [--status] [--yes]
 
 ## Exit codes and stream separation
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Completed cleanly (no asset failures). |
-| `1` | Fatal runtime error (missing path, unreadable file) or a batch where all attempted exports failed (`status: "Failed"`). |
-| `2` | Invalid arguments: unknown command, option or type, or a missing value. |
-| `3` | Partial success: at least one asset exported while one or more failed (`status: "Partial"`). |
-| `130` | Cancelled by interrupt (`Ctrl+C` / `SIGINT`, `status: "Cancelled"`). |
+`AssetStudio.CLI` defines two exit-code tables depending on the command family. In both cases, interruption via `Ctrl+C` / `SIGINT` (`Console.CancelKeyPress`) or `SIGTERM` (`PosixSignal.SIGTERM`) cancels cooperatively and returns `130`. Note that exit code `3` has different meanings between the two tables.
+
+### Export, editing, and general commands (`CliRunner`)
+
+Used by all commands outside the structured `CliExitCode` group below — including `scan`, `list`, `inspect`, `export`, `batch-export`, `export-scene`, `export-object`, `extract-bundle`, `export-live2d`, `unity-roundtrip`, `compute`, `addressables-*`, `update-catalog`, `middleware-*`, `edit-*`, `mod-*`, `tx-*`, `diagnostics-report`, `plugins`, `plugin-worker`, `capture-keys`, and `update`:
+
+| Code | Constant | Meaning |
+| --- | --- | --- |
+| `0` | `ExitSuccess` | Completed cleanly (no asset failures). |
+| `1` | `ExitRuntimeError` | Fatal runtime error (missing path, unreadable file) or a batch where all attempted exports failed (`status: "Failed"`). |
+| `2` | `ExitInvalidArguments` | Invalid arguments: unknown command, option or type, or a missing value. |
+| `3` | `ExitPartialFailure` | Partial success: at least one asset exported while one or more failed (`status: "Partial"`). |
+| `130` | `ExitCancelled` | Cancelled by interrupt (`SIGINT` / `SIGTERM`, `status: "Cancelled"`). |
+
+### Structured automation and analysis commands (`CliExitCode`)
+
+Used by `deps`, `impact`, `snapshot`, `compare`/`diff`, `profiles`, and `recipe`:
+
+| Code | Enum value | Meaning |
+| --- | --- | --- |
+| `0` | `Success` | Completed cleanly. |
+| `1` | `RuntimeError` | Runtime error or unrecoverable failure. |
+| `2` | `InvalidArguments` | Invalid command-line arguments or options. |
+| `3` | `InputNotFound` | Required input file or directory was not found. |
+| `4` | `PartialFailure` | Completed with partial failures across inputs or recipe steps. |
+| `5` | `OverwriteOrPolicyBlocked` | Refused to overwrite an existing output without `--allow-overwrite` / `--force`, target is an existing directory, or blocked by policy. |
+| `130` | `Cancelled` | Cancelled by interrupt (`SIGINT` / `SIGTERM`). |
 
 ### Stream separation (`stdout` vs. `stderr`)
 

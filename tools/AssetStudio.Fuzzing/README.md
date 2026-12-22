@@ -1,7 +1,7 @@
 # AssetStudio.Fuzzing
 
 Continuous, structure-aware fuzzing harness for the AssetStudio parsers, TypeTrees and containers
-(`AssetStudio`, `AssetStudioUtility`, `AssetStudio.Modding`, `AssetStudio.Scripting`).
+(`AssetStudio`, `AssetStudioUtility`, `AssetStudio.Scripting`, plus compiled shader translator sources `AssetStudio.Avalonia/Services/SpirV/*.cs` and `AssetStudio.Avalonia/Services/Dxil/**/*.cs`).
 
 The project is **not** part of `AssetStudio.sln`. It has its own `packages.lock.json`, so solution-wide
 locked restores are unaffected.
@@ -23,6 +23,10 @@ dotnet build   tools/AssetStudio.Fuzzing -c Release
 | `serialized-file` | SerializedFile formats 5–23, little- and big-endian, header/metadata/type table/object table (incl. the bulk fast path and big IDs), externals, script types, reference types, `ObjectReader`, per-class object construction and deep processing. |
 | `typetrees` | Embedded TypeTrees (legacy recursive, blob, format-23 `tthm`), deep/multi-root/level-jumping trees, `TypeTreeHelper` read/dump/try-read/skip, `ManagedReferencesRegistry`, schema diff, script reconstruction, JSON schema round-trip, external `.tpk` (None/LZ4/Brotli) and JSON schemas applied to stripped objects. |
 | `assets` | `ASF1` envelope (class id + Unity version + platform + payload) driving Texture2D (+ native/managed decoders), Mesh, AudioClip, Shader, Sprite, Material, AnimationClip, VideoClip, Font… plus raw decoders: FSB5/audio, SMOL-V, SPIR-V, IL2CPP `global-metadata.dat`, TextAsset binary detection (RIFF/OggS/…), FMOD banks. |
+| `compute-shader` | `CSFZ` envelope (profile index + mode flags + payload) exercising `ComputeShaderInspector` across serialized formats `22`, `23`, `26`, `28`, legacy Unity 5.x/2018/2019.4/2020 and 6000.0 layouts, TypeTree fallback, `ComputeShaderExporter`, `SerializedComputeShaderPreview`, and WebGPU GWCS/WGSL, DXBC, DXIL, SPIR-V, SMOL-V, GLSL, and Metal MSL disassembly paths. |
+| `dxil-sm6` | DXIL Shader Model `6.0–6.6` container parser, LLVM 3.7 bitcode reader, program/reflection analysis, and SPIR-V translator (`DefaultVulkan11` and SM 6.6 bindless profiles). |
+| `external-middleware` | CRIWARE HCA (cipher + decoder), CPK (+ CRILAYLA + XOR UTF), and USM (inspect + cipher + demux); FMOD Bank/FSB5 (plain + XOR encrypted); and Wwise WEM, Opus, and XMA2 parsers and bounded decoders. |
+| `archive-security` | `SafePathGuard`, `ModPatchPackage` (`.asmod`), ZIP/APK/OBB/AAB container readers (`ArchiveContainerReader`, `ZipStoredEntryIndex`), Addressables v1 JSON / v2 binary catalogs, and `BundleExtractor` path containment against path traversal, symlinks/reparse points, zip-slip, mixed slashes, drive letters, UNC/device paths, NUL/control bytes, reserved device names, and zip-bomb compression ratios. |
 
 Inputs for `containers`, `serialized-file` and `typetrees` are raw files exactly as they appear on disk.
 `assets` uses an 8-byte envelope: `"ASF1" | u16 LE class id | u8 platform index | u8 version length | version | payload`
@@ -48,10 +52,7 @@ $F --target all --iterations 20000 --seconds 0 --seed 0x5EED0001     # determini
   12% of iterations use the targets' structure-aware generators (random formats, endianness, TypeTrees, bundles).
 * **Feedback** – each execution returns a behavioural trace (which parsers/branches/exception sites it reached);
   inputs producing a new trace join the in-memory corpus (and `--grow-corpus` on disk).
-* **Oracles** – an iteration is a *finding* when it throws anything other than the controlled malformed-input types
-  (`InvalidDataException`, `IOException`/`EndOfStreamException`, `FormatException`, `NotSupportedException`,
-  `JsonException`, `MemoryPressureException`), runs out of memory, exceeds `--timeout-ms` (watchdog), allocates more than
-  `max(--alloc-budget-mb, 4096 × input length)`, or kills the worker.
+* **Oracles** – an iteration is a *finding* when it throws anything other than the controlled malformed-input types accepted by `ExceptionPolicy.IsControlled` (`InvalidDataException`, `IOException` incl. `EndOfStreamException`, `FormatException`, `NotSupportedException`, `CryptographicException`, `UnauthorizedAccessException`, exact `ArgumentException` excluding subclasses such as `ArgumentOutOfRangeException`/`ArgumentNullException`, `JsonException`, `MemoryPressureException`, `OverflowException` strictly from `AssetStudio.BinaryReaderExtensions`/`AssetStudio.EndianSpanReader` `"Invalid array length"` guards, and `OperationCanceledException`), runs out of memory, exceeds `--timeout-ms` (watchdog), allocates more than `max(--alloc-budget-mb, 4096 × input length)`, or kills the worker.
 * **Artifacts** – deduplicated by exception type + top AssetStudio frames: `artifacts/<target>/<kind>-<bucket>.bin`,
   a `.json` sidecar (stack, seed, iteration, mutation) and an automatically minimized `.min.bin`.
   `summary.json` / `summary.md` describe the campaign (executions, throughput, behaviours, findings).
@@ -75,7 +76,7 @@ cat input | $F --exec typetrees -
 * Corpus layout: `Corpus/<target>/*.bin`, dictionaries in `Corpus/dictionaries/<target>.dict` (libFuzzer/AFL format).
 * `--exec <target> [file|-]` gives AFL (`afl-fuzz … -- AssetStudio.Fuzzing --exec containers @@`) and libFuzzer fork
   mode a process entrypoint with the standard crash contract.
-* `FuzzEntryPoints.Containers/SerializedFile/TypeTrees/Assets(ReadOnlySpan<byte>)` follow the libFuzzer
+* `FuzzEntryPoints.Containers/SerializedFile/TypeTrees/Assets/ComputeShader/DxilSm6/ExternalMiddleware/ArchiveSecurity(ReadOnlySpan<byte>)` follow the libFuzzer
   `void(ReadOnlySpan<byte>)` contract for in-process drivers.
 * SharpFuzz/libFuzzer: build with `-p:EnableSharpFuzz=true` (needs a network restore; not part of the locked CI build),
   instrument with `sharpfuzz AssetStudio.dll AssetStudioUtility.dll`, then

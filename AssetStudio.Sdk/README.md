@@ -1,6 +1,6 @@
 # AssetStudio.Sdk
 
-Zero-dependency public .NET 10 contracts and manifest verification APIs for building external AssetStudio extensions.
+Zero-dependency public .NET 11 contracts and manifest verification APIs for building external AssetStudio extensions.
 
 ## What Is Included
 

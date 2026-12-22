@@ -4,12 +4,12 @@ This guide explains how AssetStudio binaries are packaged, where native dependen
 
 ## 1. Self-Contained vs. Framework-Dependent Builds
 
-| Package type | .NET 10 Runtime required? | Native libraries included? | When to use |
+| Package type | .NET 11 Runtime required? | Native libraries included? | When to use |
 | --- | --- | --- | --- |
 | **Release archive / default publish script** (`self-contained`) | No | Yes (`x64/Texture2DDecoderNative.*`, plus Linux `x64/ffmpeg/`) | Recommended for end users and CI automation (`AssetStudio-*.zip`, `.tar.gz`, `.AppImage`, `.deb`, `AssetStudio.CLI-*`). |
-| **Framework-dependent build** (`-SelfContained $false` / `--self-contained false` / `dotnet run`) | Yes (`.NET 10 Desktop/Runtime`) | Must be built and placed in `x64/` next to the executable | Local development and debugging from source. |
+| **Framework-dependent build** (`-SelfContained $false` / `--self-contained false` / `dotnet run`) | Yes (`.NET 11 Desktop/Runtime`) | Must be built and placed in `x64/` next to the executable | Local development and debugging from source. |
 
-Always launch published binaries from the `publish/` folder (or extracted release archive), not from the raw `bin/Release/net10.0/<rid>/` build output folder which may not contain the bundled native libraries.
+Always launch published binaries from the `publish/` folder (or extracted release archive), not from the raw `bin/Release/net11.0/<rid>/` build output folder which may not contain the bundled native libraries.
 
 ## 2. Expected Native Dependency Layout
 

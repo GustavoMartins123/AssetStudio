@@ -5,10 +5,10 @@ Thank you for contributing to AssetStudio. This guide documents the minimum deve
 ## 1. Prerequisites
 
 - **Windows (x64):**
-  - [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+  - [.NET 11.0 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
   - Visual Studio 2022+ (with **Desktop development with C++** workload) to build `Texture2DDecoderNative`
 - **Linux (x64):**
-  - [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+  - [.NET 11.0 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
   - `cmake`, `g++`, `dpkg-dev`, `file`, `tar`, `xz-utils`
 
 ## 2. Building & Running Tests
@@ -42,11 +42,11 @@ dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-build
 
 - **CLI smoke test (Windows):**
   ```powershell
-  pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable AssetStudio.CLI/bin/Release/net10.0/AssetStudio.CLI.exe
+  pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable AssetStudio.CLI/bin/Release/net11.0/AssetStudio.CLI.exe
   ```
 - **CLI smoke test (Linux):**
   ```bash
-  bash scripts/smoke-test-cli.sh AssetStudio.CLI/bin/Release/net10.0/AssetStudio.CLI
+  bash scripts/smoke-test-cli.sh AssetStudio.CLI/bin/Release/net11.0/AssetStudio.CLI
   ```
 - **Synthetic benchmarks:** see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
@@ -61,7 +61,7 @@ Before opening a pull request, confirm all of the following:
    - Zero `Click=` event handlers in `.axaml` files — use `Command="{Binding ...}"`.
    - Always enable `x:CompileBindings="True"` with explicit `x:DataType`.
    - Verify with `MainWindowPureMvvmTests` and `ArchitectureLifecycleAndCoordinatorTests`.
-4. **Reuse shared pipelines:** place shared conversion, validation, export reporting, and lifecycle code in `AssetStudioUtility/` so both `AssetStudio.Avalonia` and `AssetStudio.CLI` share one implementation. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+4. **Reuse shared pipelines:** place shared code in the appropriate layered domain library (`AssetStudio.Models`, `AssetStudio.Indexing`, `AssetStudio.Analysis`, `AssetStudio.Scripting`, `AssetStudio.ProjectStorage`, `AssetStudio.Modding`, `AssetStudio.UseCases`, `AssetStudio.Sdk`) or `AssetStudioUtility/` so both `AssetStudio.Avalonia` and `AssetStudio.CLI` share one implementation. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 5. **100% synthetic, portable tests:**
    - Every new test must construct synthetic data in memory or temporary directories (`Path.GetTempPath()`).
    - Never hardcode local machine paths or reference proprietary/commercial game assets.
