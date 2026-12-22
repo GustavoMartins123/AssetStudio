@@ -332,7 +332,6 @@ public sealed class ArchitecturalGovernanceAndLifecycleTests
         "AssetStudio|AssetStudio.UnityFsEditLayout|_source:Stream",
         "AssetStudio|AssetStudio.UnityVersionResolver|<manager>P:AssetsManager",
         "AssetStudio|AssetStudio.ZipStoredEntryIndex|_source:Stream",
-        "AssetStudio|SevenZip.Compression.LZ.OutWindow|_stream:Stream",
         "AssetStudio|SevenZip.Compression.RangeCoder.Decoder|Stream:Stream"
     };
 
