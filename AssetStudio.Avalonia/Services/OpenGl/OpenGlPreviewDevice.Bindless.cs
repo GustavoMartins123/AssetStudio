@@ -12,7 +12,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice
         {
             var binding = uniform.Binding;
             var stage = MapFromDxbcStage(binding.Stage);
-            if (!_boundTextures.TryGetValue((stage, binding.TextureSlot), out var textureHandle))
+            if (!_boundTextures.TryGetValue((stage, binding.TextureSlot), out var textureHandle) || !textureHandle.IsValid)
                 throw new InvalidOperationException($"Missing OpenGL {stage} texture t{binding.TextureSlot} for {binding.GlslUniformName}.");
 
             GpuSamplerHandle samplerHandle = default;

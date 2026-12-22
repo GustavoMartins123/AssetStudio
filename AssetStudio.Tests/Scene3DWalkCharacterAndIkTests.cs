@@ -248,6 +248,10 @@ public sealed class Scene3DWalkCharacterAndIkTests
             Assert.True(MathF.Abs(ik.LeftGroundNormalLocal.X) > 0.35f, $"Expected sloped normal alignment, got {ik.LeftGroundNormalLocal}");
 
             // Hot-loop zero-allocation & performance benchmark (600 ticks = 10s @ 60 FPS)
+            // Flush this thread's open TLAB allocation quantum from setup allocations above so a
+            // concurrent GC triggered by parallel xUnit tests cannot fold the unused ~8 KiB TLAB tail
+            // into GC.GetAllocatedBytesForCurrentThread() during the zero-alloc measurement window.
+            GC.Collect(0, GCCollectionMode.Forced, blocking: true);
             long alloc0 = GC.GetAllocatedBytesForCurrentThread();
             long ts0 = Stopwatch.GetTimestamp();
             const int ticks = 600;

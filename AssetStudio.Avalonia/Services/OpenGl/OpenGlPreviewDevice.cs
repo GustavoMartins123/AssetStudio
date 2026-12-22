@@ -856,8 +856,15 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _activeGraphicsPipeline = null;
     }
 
-    public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
+    public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            _boundConstantBuffers.Remove((stage, slot));
+            return;
+        }
         _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, 0, 0);
+    }
 
     public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
     {
@@ -865,29 +872,83 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(byteOffset), "Constant buffer range offset and size must be non-negative.");
         }
+        if (!buffer.IsValid)
+        {
+            _boundConstantBuffers.Remove((stage, slot));
+            return;
+        }
         _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, byteOffset, byteSize);
     }
 
-    public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) =>
+    public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture)
+    {
+        if (!texture.IsValid)
+        {
+            _boundTextures.Remove((stage, slot));
+            return;
+        }
         _boundTextures[(stage, slot)] = texture;
+    }
 
-    public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler) =>
+    public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
+    {
+        if (!sampler.IsValid)
+        {
+            _boundSamplers.Remove((stage, slot));
+            return;
+        }
         _boundSamplers[(stage, slot)] = sampler;
+    }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            _boundStructuredBuffers.Remove((stage, slot));
+            return;
+        }
         _boundStructuredBuffers[(stage, slot)] = BoundStructuredSource.FromBuffer(buffer);
+    }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer) =>
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            _boundStructuredBuffers.Remove((stage, slot));
+            return;
+        }
         _boundStructuredBuffers[(stage, slot)] = BoundStructuredSource.FromComputeBuffer(buffer);
+    }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer) =>
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            _boundStructuredBuffers.Remove((stage, slot));
+            return;
+        }
         _boundStructuredBuffers[(stage, slot)] = BoundStructuredSource.FromAppendBuffer(buffer);
+    }
 
-    public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer) =>
+    public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            _boundComputeOutputBuffers.Remove(slot);
+            return;
+        }
         _boundComputeOutputBuffers[slot] = buffer;
+    }
 
-    public void SetComputeOutput(int slot, GpuTextureHandle texture) =>
+    public void SetComputeOutput(int slot, GpuTextureHandle texture)
+    {
+        if (!texture.IsValid)
+        {
+            _boundComputeOutputTextures.Remove(slot);
+            return;
+        }
         _boundComputeOutputTextures[slot] = texture;
+    }
 
     // Drawing & Compute Dispatch
 
@@ -1022,7 +1083,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         foreach (var img in variant.Translated.Images)
         {
-            if (!_boundComputeOutputTextures.TryGetValue(img.DxbcUavSlot, out var texHandle))
+            if (!_boundComputeOutputTextures.TryGetValue(img.DxbcUavSlot, out var texHandle) || !texHandle.IsValid)
             {
                 throw new InvalidDataException($"No writable texture bound at compute UAV slot u{img.DxbcUavSlot}.");
             }
@@ -1052,7 +1113,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var cbs = new Dictionary<int, byte[]>();
         foreach (var ((stage, slot), bound) in _boundConstantBuffers)
         {
-            if (stage == ShaderPreviewProgramKind.Compute)
+            if (stage == ShaderPreviewProgramKind.Compute && bound.Handle.IsValid)
             {
                 var buf = _resources.GetBuffer(bound.Handle);
                 byte[] full = ReadBufferBytes(buf);
@@ -1073,7 +1134,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var inTextures = new Dictionary<int, DxbcComputeTextureData>();
         foreach (var ((stage, slot), handle) in _boundTextures)
         {
-            if (stage == ShaderPreviewProgramKind.Compute)
+            if (stage == ShaderPreviewProgramKind.Compute && handle.IsValid)
             {
                 inTextures[slot] = ReadTextureForCompute(_resources.GetTexture(handle));
             }
@@ -1082,7 +1143,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var samplers = new Dictionary<int, DxbcComputeSamplerState>();
         foreach (var ((stage, slot), handle) in _boundSamplers)
         {
-            if (stage == ShaderPreviewProgramKind.Compute)
+            if (stage == ShaderPreviewProgramKind.Compute && handle.IsValid)
             {
                 var s = _resources.GetSampler(handle);
                 samplers[slot] = new DxbcComputeSamplerState(s.Desc.FilterMode, s.Desc.WrapMode);
@@ -1092,7 +1153,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var inBuffers = new Dictionary<int, DxbcComputeBufferData>();
         foreach (var ((stage, slot), source) in _boundStructuredBuffers)
         {
-            if (stage == ShaderPreviewProgramKind.Compute)
+            if (stage == ShaderPreviewProgramKind.Compute &&
+                (source.Buffer.IsValid || source.ComputeBuffer.IsValid || source.AppendBuffer.IsValid))
             {
                 inBuffers[slot] = ReadStructuredSourceForCompute(source);
             }
@@ -1101,6 +1163,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var outBuffers = new Dictionary<int, DxbcComputeBufferData>();
         foreach (var (slot, handle) in _boundComputeOutputBuffers)
         {
+            if (!handle.IsValid) continue;
             var buf = _resources.GetComputeBuffer(handle);
             outBuffers[slot] = new DxbcComputeBufferData(buf.ElementCount, buf.ElementStride, ReadGlBufferBytes(buf.GlBuffer, buf.ByteSize));
         }
@@ -1108,6 +1171,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var outTextures = new Dictionary<int, DxbcComputeTextureData>();
         foreach (var (slot, handle) in _boundComputeOutputTextures)
         {
+            if (!handle.IsValid) continue;
             outTextures[slot] = ReadTextureForCompute(_resources.GetTexture(handle));
         }
 
@@ -1126,6 +1190,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         // Upload modified outputs back to GL
         foreach (var (slot, handle) in _boundComputeOutputBuffers)
         {
+            if (!handle.IsValid) continue;
             var buf = _resources.GetComputeBuffer(handle);
             byte[] updated = outBuffers[slot].Data;
             uint target = _profile.SupportsShaderStorageBuffers ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER : GlDispatchTable.GL_TEXTURE_BUFFER;
@@ -1139,6 +1204,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         foreach (var (slot, handle) in _boundComputeOutputTextures)
         {
+            if (!handle.IsValid) continue;
             var tex = _resources.GetTexture(handle);
             byte[] updated = outTextures[slot].Pixels;
             _gl.BindTexture(tex.Target, tex.GlTexture);
@@ -1230,7 +1296,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         foreach (var ub in bindings)
         {
             var stage = MapFromDxbcStage(ub.Stage);
-            if (_boundConstantBuffers.TryGetValue((stage, ub.DxbcSlot), out var bound))
+            if (_boundConstantBuffers.TryGetValue((stage, ub.DxbcSlot), out var bound) && bound.Handle.IsValid)
             {
                 var buf = _resources.GetBuffer(bound.Handle);
                 if (bound.ByteOffset > 0 || bound.ByteSize > 0)
@@ -1255,7 +1321,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             if (cs.IsBindless) continue;
             var stage = MapFromDxbcStage(cs.Stage);
             _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)cs.TextureUnit);
-            if (_boundTextures.TryGetValue((stage, cs.TextureSlot), out var texHandle))
+            if (_boundTextures.TryGetValue((stage, cs.TextureSlot), out var texHandle) && texHandle.IsValid)
             {
                 var tex = _resources.GetTexture(texHandle);
                 if (cs.IsShadowComparison && tex.Desc.Format == PreviewTextureFormat.R32Float && tex.Target == GlDispatchTable.GL_TEXTURE_2D)
@@ -1268,7 +1334,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     _gl.BindTexture(tex.Target, tex.GlTexture);
                 }
             }
-            if (cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle))
+            if (cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle) && samplerHandle.IsValid)
             {
                 var sampler = _resources.GetSampler(samplerHandle);
                 _gl.BindSampler((uint)cs.TextureUnit, sampler.GlSampler);
@@ -1298,7 +1364,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
             if (sb.IsUnorderedAccess && stage == ShaderPreviewProgramKind.Compute)
             {
-                if (_boundComputeOutputBuffers.TryGetValue(sb.DxbcSlot, out var uavHandle))
+                if (_boundComputeOutputBuffers.TryGetValue(sb.DxbcSlot, out var uavHandle) && uavHandle.IsValid)
                 {
                     var buf = _resources.GetComputeBuffer(uavHandle);
                     _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, buf.GlBuffer);
@@ -1306,7 +1372,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 continue;
             }
 
-            if (_boundStructuredBuffers.TryGetValue((stage, sb.DxbcSlot), out var src))
+            if (_boundStructuredBuffers.TryGetValue((stage, sb.DxbcSlot), out var src) &&
+                (src.Buffer.IsValid || src.ComputeBuffer.IsValid || src.AppendBuffer.IsValid))
             {
                 ResolveStructuredGlIds(src, out uint glBuf, out uint tboTex);
                 if (sb.UsesTextureBuffer)
