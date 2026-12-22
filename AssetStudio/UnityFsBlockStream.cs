@@ -58,6 +58,8 @@ namespace AssetStudio
         private readonly long _sourceBaseOffset;
         private readonly long _totalUncompressedSize;
         private readonly CachedBlockSlot[] _cache;
+        private readonly int _uncompressedSegmentBytes;
+        private readonly int _directReadThresholdBytes;
 
         private SharedFileHandle? _sharedHandle;
         private Stream? _ownedSourceStream;
@@ -94,6 +96,7 @@ namespace AssetStudio
             _uncompressedOffsets = uncompressedOffsets ?? throw new ArgumentNullException(nameof(uncompressedOffsets));
             _totalUncompressedSize = totalUncompressedSize;
             _cache = CreateCacheSlots(maxCachedBlocks);
+            (_uncompressedSegmentBytes, _directReadThresholdBytes) = ResolveIoThresholds(sharedHandle.FilePath, blocksInfo);
         }
 
         internal UnityFsBlockStream(
@@ -114,6 +117,43 @@ namespace AssetStudio
             _uncompressedOffsets = uncompressedOffsets ?? throw new ArgumentNullException(nameof(uncompressedOffsets));
             _totalUncompressedSize = totalUncompressedSize;
             _cache = CreateCacheSlots(maxCachedBlocks);
+            (_uncompressedSegmentBytes, _directReadThresholdBytes) = ResolveIoThresholds(TryGetSourceFilePath(ownedSourceStream), blocksInfo);
+        }
+
+        internal static (int SegmentBytes, int DirectReadThresholdBytes) ResolveIoThresholds(
+            string? sourcePath,
+            BundleFile.StorageBlock[] blocksInfo)
+        {
+            if (string.IsNullOrEmpty(sourcePath))
+            {
+                return (UncompressedSegmentBytes, DirectZeroCopyReadThresholdBytes);
+            }
+
+            bool hasCompressed = false;
+            for (int i = 0; i < blocksInfo.Length; i++)
+            {
+                if (!IsUncompressed(blocksInfo[i]))
+                {
+                    hasCompressed = true;
+                    break;
+                }
+            }
+
+            StorageIoProfile profile = StorageVolumeProfiler.GetProfileForPath(sourcePath, isCompressed: hasCompressed);
+            return (Math.Max(32 * 1024, profile.RandomReadAheadBytes), Math.Max(4096, profile.DirectReadThresholdBytes));
+        }
+
+        internal static string? TryGetSourceFilePath(Stream stream)
+        {
+            return stream switch
+            {
+                IDirectHandleLeaseSource leaseSource when !string.IsNullOrEmpty(leaseSource.SourceFilePath) => leaseSource.SourceFilePath,
+                RandomAccessFileStream rafs => rafs.FilePath,
+                FileStream fs when !string.IsNullOrEmpty(fs.Name) => fs.Name,
+                SubStream ss when !string.IsNullOrEmpty(ss.FilePath) => ss.FilePath,
+                SubStream ss when ss.BaseStream != null => TryGetSourceFilePath(ss.BaseStream),
+                _ => null
+            };
         }
 
         private static CachedBlockSlot[] CreateCacheSlots(int maxCachedBlocks)
@@ -163,6 +203,13 @@ namespace AssetStudio
                 return 0;
             }
 
+            CentralFileHandlePool.HandleLease fastLease = default;
+            SharedFileHandle? fastPinnedRef = null;
+            long fastPhysicalOffset = 0;
+            int fastReadLength = 0;
+            long fastStartPos = 0;
+            bool useLockFreeDirectRead = false;
+
             int copied = 0;
             bool touchedCache = false;
             lock (_syncRoot)
@@ -176,68 +223,122 @@ namespace AssetStudio
 
                 int toRead = (int)Math.Min(buffer.Length, _totalUncompressedSize - pos);
 
-                while (copied < toRead)
+                int firstBlockIdx = FindBlockIndexLocked(pos);
+                while (firstBlockIdx < _blocksInfo.Length && _blocksInfo[firstBlockIdx].uncompressedSize == 0)
                 {
-                    int blockIdx = FindBlockIndexLocked(pos);
-                    if (blockIdx < 0 || blockIdx >= _blocksInfo.Length)
-                    {
-                        break;
-                    }
+                    firstBlockIdx++;
+                }
 
-                    long blockStart = _uncompressedOffsets[blockIdx];
-                    long blockLen = _blocksInfo[blockIdx].uncompressedSize;
-                    if (blockLen <= 0)
+                if ((uint)firstBlockIdx < (uint)_blocksInfo.Length && IsUncompressed(_blocksInfo[firstBlockIdx]))
+                {
+                    long firstStart = _uncompressedOffsets[firstBlockIdx];
+                    long firstLen = _blocksInfo[firstBlockIdx].uncompressedSize;
+                    long firstOffsetInBlock = pos - firstStart;
+                    if (firstOffsetInBlock >= 0 && firstOffsetInBlock < firstLen)
                     {
-                        blockIdx++;
-                        while (blockIdx < _blocksInfo.Length && _blocksInfo[blockIdx].uncompressedSize == 0)
+                        int firstRemaining = (int)Math.Min(toRead, firstLen - firstOffsetInBlock);
+                        if (firstRemaining >= _directReadThresholdBytes && firstRemaining == toRead)
                         {
-                            blockIdx++;
+                            long sourceOffset = checked(_sourceBaseOffset + _compressedOffsets[firstBlockIdx] + firstOffsetInBlock);
+                            if (TryAcquireDirectHandleLocked(sourceOffset, out fastLease, out fastPinnedRef, out fastPhysicalOffset))
+                            {
+                                fastReadLength = firstRemaining;
+                                fastStartPos = pos;
+                                useLockFreeDirectRead = true;
+                            }
                         }
-                        if (blockIdx >= _blocksInfo.Length)
+                    }
+                }
+
+                if (!useLockFreeDirectRead)
+                {
+                    while (copied < toRead)
+                    {
+                        int blockIdx = FindBlockIndexLocked(pos);
+                        if (blockIdx < 0 || blockIdx >= _blocksInfo.Length)
                         {
                             break;
                         }
-                        blockStart = _uncompressedOffsets[blockIdx];
-                        blockLen = _blocksInfo[blockIdx].uncompressedSize;
+
+                        long blockStart = _uncompressedOffsets[blockIdx];
+                        long blockLen = _blocksInfo[blockIdx].uncompressedSize;
+                        if (blockLen <= 0)
+                        {
+                            blockIdx++;
+                            while (blockIdx < _blocksInfo.Length && _blocksInfo[blockIdx].uncompressedSize == 0)
+                            {
+                                blockIdx++;
+                            }
+                            if (blockIdx >= _blocksInfo.Length)
+                            {
+                                break;
+                            }
+                            blockStart = _uncompressedOffsets[blockIdx];
+                            blockLen = _blocksInfo[blockIdx].uncompressedSize;
+                        }
+
+                        long offsetInBlock = pos - blockStart;
+                        if (offsetInBlock < 0 || offsetInBlock >= blockLen)
+                        {
+                            break;
+                        }
+
+                        int remainingInBlock = (int)Math.Min(toRead - copied, blockLen - offsetInBlock);
+                        if (IsUncompressed(_blocksInfo[blockIdx]) && remainingInBlock >= _directReadThresholdBytes)
+                        {
+                            // Zero-copy direct read into caller's span: avoids double-copying large uncompressed
+                            // payloads and prevents evicting hot compressed LRU blocks.
+                            long sourceOffset = checked(_sourceBaseOffset + _compressedOffsets[blockIdx] + offsetInBlock);
+                            ReadExactFromSourceLocked(buffer.Slice(copied, remainingInBlock), sourceOffset);
+                            Interlocked.Add(ref _directZeroCopyReadBytes, remainingInBlock);
+                            copied += remainingInBlock;
+                            pos += remainingInBlock;
+                            continue;
+                        }
+
+                        long segmentStart = IsUncompressed(_blocksInfo[blockIdx])
+                            ? offsetInBlock - (offsetInBlock % _uncompressedSegmentBytes)
+                            : 0;
+                        var segmentData = GetOrLoadSegmentLocked(blockIdx, segmentStart, out int segmentLength);
+                        touchedCache = true;
+                        int offsetInSegment = (int)(offsetInBlock - segmentStart);
+                        if (offsetInSegment >= segmentLength)
+                        {
+                            break;
+                        }
+
+                        int take = Math.Min(toRead - copied, segmentLength - offsetInSegment);
+                        segmentData.AsSpan(offsetInSegment, take).CopyTo(buffer.Slice(copied, take));
+                        copied += take;
+                        pos += take;
                     }
 
-                    long offsetInBlock = pos - blockStart;
-                    if (offsetInBlock < 0 || offsetInBlock >= blockLen)
-                    {
-                        break;
-                    }
+                    _position = pos;
+                }
+            }
 
-                    int remainingInBlock = (int)Math.Min(toRead - copied, blockLen - offsetInBlock);
-                    if (IsUncompressed(_blocksInfo[blockIdx]) && remainingInBlock >= DirectZeroCopyReadThresholdBytes)
-                    {
-                        // Zero-copy direct read into caller's span: avoids double-copying large uncompressed
-                        // payloads (e.g. .resS textures/meshes/audio) and prevents evicting hot LZ4 LRU blocks.
-                        long sourceOffset = _sourceBaseOffset + _compressedOffsets[blockIdx] + offsetInBlock;
-                        ReadExactFromSourceLocked(buffer.Slice(copied, remainingInBlock), sourceOffset);
-                        Interlocked.Add(ref _directZeroCopyReadBytes, remainingInBlock);
-                        copied += remainingInBlock;
-                        pos += remainingInBlock;
-                        continue;
-                    }
-
-                    long segmentStart = IsUncompressed(_blocksInfo[blockIdx])
-                        ? offsetInBlock - (offsetInBlock % UncompressedSegmentBytes)
-                        : 0;
-                    var segmentData = GetOrLoadSegmentLocked(blockIdx, segmentStart, out int segmentLength);
-                    touchedCache = true;
-                    int offsetInSegment = (int)(offsetInBlock - segmentStart);
-                    if (offsetInSegment >= segmentLength)
-                    {
-                        break;
-                    }
-
-                    int take = Math.Min(toRead - copied, segmentLength - offsetInSegment);
-                    segmentData.AsSpan(offsetInSegment, take).CopyTo(buffer.Slice(copied, take));
-                    copied += take;
-                    pos += take;
+            if (useLockFreeDirectRead)
+            {
+                try
+                {
+                    var directHandle = fastPinnedRef != null ? fastPinnedRef.SafeFileHandle : fastLease.Handle;
+                    ReadExactFromHandle(directHandle, buffer.Slice(0, fastReadLength), fastPhysicalOffset);
+                }
+                finally
+                {
+                    fastLease.Dispose();
+                    fastPinnedRef?.Release();
                 }
 
-                _position = pos;
+                Interlocked.Add(ref _directZeroCopyReadBytes, fastReadLength);
+                lock (_syncRoot)
+                {
+                    if (Volatile.Read(ref _disposed) == 0 && _position == fastStartPos)
+                    {
+                        _position = fastStartPos + fastReadLength;
+                    }
+                }
+                return fastReadLength;
             }
 
             if (touchedCache && Volatile.Read(ref s_globalCachedBytes) > Volatile.Read(ref s_globalMaxCachedBytes))
@@ -358,7 +459,7 @@ namespace AssetStudio
             var block = _blocksInfo[blockIndex];
             var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
             int uncompressedSize = compressionType == CompressionType.None
-                ? (int)Math.Min(UncompressedSegmentBytes, block.uncompressedSize - segmentStart)
+                ? (int)Math.Min(_uncompressedSegmentBytes, block.uncompressedSize - segmentStart)
                 : (int)block.uncompressedSize;
 
             byte[]? dstBuffer = _cache[slotIndex].Buffer;
@@ -495,6 +596,93 @@ namespace AssetStudio
             }
         }
 
+        private bool TryAcquireDirectHandleLocked(
+            long sourceOffset,
+            out CentralFileHandlePool.HandleLease lease,
+            out SharedFileHandle? pinnedUnpooledRef,
+            out long physicalOffset)
+        {
+            return TryAcquireDirectHandle(_sharedHandle, _ownedSourceStream, sourceOffset, out lease, out pinnedUnpooledRef, out physicalOffset);
+        }
+
+        internal static bool TryAcquireDirectHandle(
+            SharedFileHandle? sharedHandle,
+            Stream? ownedSourceStream,
+            long sourceOffset,
+            out CentralFileHandlePool.HandleLease lease,
+            out SharedFileHandle? pinnedUnpooledRef,
+            out long physicalOffset)
+        {
+            if (sharedHandle != null)
+            {
+                physicalOffset = sourceOffset;
+                if (sharedHandle.TryAcquireLease(out lease))
+                {
+                    pinnedUnpooledRef = null;
+                    return true;
+                }
+
+                pinnedUnpooledRef = sharedHandle.AddRef();
+                lease = default;
+                return true;
+            }
+
+            if (ownedSourceStream is IDirectHandleLeaseSource leaseSource)
+            {
+                pinnedUnpooledRef = null;
+                return leaseSource.TryAcquireDirectHandleLease(sourceOffset, out lease, out physicalOffset);
+            }
+
+            if (ownedSourceStream is SubStream subStream)
+            {
+                if (subStream.SharedHandle != null)
+                {
+                    long combined = checked(subStream.Offset + sourceOffset);
+                    physicalOffset = combined;
+                    if (subStream.SharedHandle.TryAcquireLease(out lease))
+                    {
+                        pinnedUnpooledRef = null;
+                        return true;
+                    }
+
+                    pinnedUnpooledRef = subStream.SharedHandle.AddRef();
+                    lease = default;
+                    return true;
+                }
+
+                if (subStream.BaseStream is IDirectHandleLeaseSource innerLeaseSource)
+                {
+                    pinnedUnpooledRef = null;
+                    return innerLeaseSource.TryAcquireDirectHandleLease(
+                        checked(subStream.Offset + sourceOffset),
+                        out lease,
+                        out physicalOffset);
+                }
+            }
+
+            lease = default;
+            pinnedUnpooledRef = null;
+            physicalOffset = 0;
+            return false;
+        }
+
+        internal static void ReadExactFromHandle(
+            Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+            Span<byte> destination,
+            long physicalOffset)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int read = RandomAccess.Read(handle, destination.Slice(total), physicalOffset + total);
+                if (read <= 0)
+                {
+                    throw new EndOfStreamException($"Unexpected end of UnityFS bundle stream at offset {physicalOffset + total}: expected {destination.Length} bytes, read {total}.");
+                }
+                total += read;
+            }
+        }
+
         private void ReadExactFromSourceLocked(Span<byte> destination, long sourceOffset)
         {
             if (destination.IsEmpty)
@@ -502,18 +690,17 @@ namespace AssetStudio
                 return;
             }
 
-            var handle = _sharedHandle;
-            if (handle != null)
+            if (TryAcquireDirectHandleLocked(sourceOffset, out var lease, out var pinnedRef, out long physicalOffset))
             {
-                int total = 0;
-                while (total < destination.Length)
+                try
                 {
-                    int read = RandomAccess.Read(handle.SafeFileHandle, destination.Slice(total), sourceOffset + total);
-                    if (read <= 0)
-                    {
-                        throw new EndOfStreamException($"Unexpected end of UnityFS bundle stream at offset {sourceOffset + total}: expected {destination.Length} bytes, read {total}.");
-                    }
-                    total += read;
+                    var handle = pinnedRef != null ? pinnedRef.SafeFileHandle : lease.Handle;
+                    ReadExactFromHandle(handle, destination, physicalOffset);
+                }
+                finally
+                {
+                    lease.Dispose();
+                    pinnedRef?.Release();
                 }
                 return;
             }
@@ -521,7 +708,10 @@ namespace AssetStudio
             var stream = _ownedSourceStream;
             if (stream != null)
             {
-                stream.Position = sourceOffset;
+                if (stream.Position != sourceOffset)
+                {
+                    stream.Position = sourceOffset;
+                }
                 int total = 0;
                 while (total < destination.Length)
                 {

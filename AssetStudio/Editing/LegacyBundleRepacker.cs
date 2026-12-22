@@ -65,7 +65,7 @@ public static class LegacyBundleRepacker
         string? verifiedTempContainer = null;
         UnityFsRepackResult? stagedResult = null;
         using (ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(ResourceAccessCoordinator.FileKey(sourcePath), cancellationToken))
-        using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, DefaultBufferSize, FileOptions.SequentialScan))
+        using (var source = new FileStream(sourcePath, StorageVolumeProfiler.CreateReadFileStreamOptions(sourcePath, FileAccessPattern.Sequential)))
         {
             long sourceLength = source.Length;
             using var plainReader = FileReader.OpenPlain(sourcePath, source);
@@ -618,7 +618,12 @@ public static class LegacyBundleRepacker
         uncompressedCrc.Update(dirTableBytes);
         uncompressedMd5.AppendData(dirTableBytes);
 
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
+        int bufferSize = sourcePayload is FileStream srcFs
+            ? Math.Max(DefaultBufferSize, StorageVolumeProfiler.GetProfileForPath(srcFs.Name).SequentialBufferBytes)
+            : destination is FileStream dstFs
+                ? Math.Max(DefaultBufferSize, StorageVolumeProfiler.GetProfileForPath(dstFs.Name).SequentialBufferBytes)
+                : DefaultBufferSize;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
         try
         {
             foreach (var segment in segments)
@@ -688,7 +693,7 @@ public static class LegacyBundleRepacker
         Dictionary<string, string> expectedNodeSha256,
         CancellationToken cancellationToken)
     {
-        using var checkFs = new FileStream(bundlePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultBufferSize, FileOptions.SequentialScan);
+        using var checkFs = new FileStream(bundlePath, StorageVolumeProfiler.CreateReadFileStreamOptions(bundlePath, FileAccessPattern.Sequential));
         if (checkFs.Length != expectedCompleteFileSize)
         {
             throw new InvalidDataException($"Repacked legacy {expectedLayout.Signature} file size mismatch: expected {expectedCompleteFileSize}, found {checkFs.Length}.");
@@ -776,7 +781,10 @@ public static class LegacyBundleRepacker
 
         var crc = new SevenZip.CRC();
         using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
+        int bufferSize = payloadStream is FileStream payloadFs
+            ? Math.Max(DefaultBufferSize, StorageVolumeProfiler.GetProfileForPath(payloadFs.Name).SequentialBufferBytes)
+            : DefaultBufferSize;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
         long pos = 0;
 
         try

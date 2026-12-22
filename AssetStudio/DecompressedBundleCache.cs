@@ -439,16 +439,34 @@ namespace AssetStudio
                 }
             }
 
-            var files = new StreamFile[nodes.Count];
-            for (int i = 0; i < nodes.Count; i++)
+            if (nodes.Count == 0)
             {
-                var node = nodes[i];
-                files[i] = new StreamFile
+                return Array.Empty<StreamFile>();
+            }
+
+            var files = new StreamFile[nodes.Count];
+            using var sharedHandleLease = SharedFileHandle.AcquireLease(cachedBlocksPath);
+            var sharedHandle = sharedHandleLease.Handle;
+            try
+            {
+                for (int i = 0; i < nodes.Count; i++)
                 {
-                    path = node.path,
-                    fileName = Path.GetFileName(node.path.Replace('\\', '/')),
-                    stream = new SubStream(cachedBlocksPath, node.offset, node.size)
-                };
+                    var node = nodes[i];
+                    files[i] = new StreamFile
+                    {
+                        path = node.path,
+                        fileName = Path.GetFileName(node.path.Replace('\\', '/')),
+                        stream = new SubStream(sharedHandle, node.offset, node.size)
+                    };
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < files.Length; i++)
+                {
+                    files[i]?.stream?.Dispose();
+                }
+                throw;
             }
 
             return files;
@@ -479,16 +497,34 @@ namespace AssetStudio
                 }
             }
 
-            var files = new StreamFile[nodes.Count];
-            for (int i = 0; i < nodes.Count; i++)
+            if (nodes.Count == 0)
             {
-                var node = nodes[i];
-                files[i] = new StreamFile
+                return Array.Empty<StreamFile>();
+            }
+
+            var files = new StreamFile[nodes.Count];
+            using var sharedHandleLease = SharedFileHandle.AcquireLease(cachedBlocksPath);
+            var sharedHandle = sharedHandleLease.Handle;
+            try
+            {
+                for (int i = 0; i < nodes.Count; i++)
                 {
-                    path = node.Path,
-                    fileName = Path.GetFileName(node.Path.Replace('\\', '/')),
-                    stream = new SubStream(cachedBlocksPath, node.Offset, node.Size)
-                };
+                    var node = nodes[i];
+                    files[i] = new StreamFile
+                    {
+                        path = node.Path,
+                        fileName = Path.GetFileName(node.Path.Replace('\\', '/')),
+                        stream = new SubStream(sharedHandle, node.Offset, node.Size)
+                    };
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < files.Length; i++)
+                {
+                    files[i]?.stream?.Dispose();
+                }
+                throw;
             }
 
             return files;

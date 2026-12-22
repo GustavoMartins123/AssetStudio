@@ -365,7 +365,7 @@ namespace AssetStudio
             try
             {
                 string fullPath = Path.GetFullPath(path);
-                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+                using var fs = new FileStream(fullPath, StorageVolumeProfiler.CreateReadFileStreamOptions(fullPath, FileAccessPattern.Sequential));
                 using var reader = FileReader.OpenPlain(fullPath, fs);
                 if (reader.FileType != FileType.BundleFile)
                 {
@@ -1416,7 +1416,7 @@ namespace AssetStudio
                 switch (compressionType)
                 {
                     case CompressionType.None:
-                        expectedStreamLength += block.compressedSize;
+                        checked { expectedStreamLength += block.compressedSize; }
                         truncatedMessage = $"Unexpected end of bundle stream while copying uncompressed block: {block.compressedSize} bytes requested, {remaining} bytes remaining.";
                         break;
                     case CompressionType.Lzma:
@@ -1424,13 +1424,13 @@ namespace AssetStudio
                         {
                             throw new InvalidDataException($"Invalid LZMA block sizes (compressed {block.compressedSize}, uncompressed {block.uncompressedSize}).");
                         }
-                        expectedStreamLength += block.uncompressedSize;
+                        checked { expectedStreamLength += block.uncompressedSize; }
                         truncatedMessage = $"Unexpected end of LZMA block stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
                         break;
                     case CompressionType.Lz4:
                     case CompressionType.Lz4HC:
                         ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
-                        expectedStreamLength += block.uncompressedSize;
+                        checked { expectedStreamLength += block.uncompressedSize; }
                         truncatedMessage = $"Unexpected end of bundle stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
                         break;
                     default:
@@ -1438,7 +1438,7 @@ namespace AssetStudio
                         {
                             throw new IOException($"Unsupported compression type {compressionType}");
                         }
-                        expectedStreamLength += block.uncompressedSize;
+                        checked { expectedStreamLength += block.uncompressedSize; }
                         truncatedMessage = $"Unexpected end of bundle stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
                         break;
                 }
@@ -1713,9 +1713,10 @@ namespace AssetStudio
         {
             var hash = FastHash64.Combine(PersistentCacheHashSeed, (ulong)sourceLength);
             var buffer = ArrayPool<byte>.Shared.Rent(PersistentCacheSampleBytes);
+            var ioProfile = StorageVolumeProfiler.GetProfileForPath(path);
             var fileOptions = sourceLength <= PersistentCacheFullSignatureThreshold
-                ? FileOptions.SequentialScan
-                : FileOptions.RandomAccess;
+                ? ioProfile.PreferredSequentialOptions
+                : ioProfile.PreferredRandomOptions;
             using var handle = File.OpenHandle(
                 path,
                 FileMode.Open,
@@ -2416,7 +2417,7 @@ namespace AssetStudio
                     ValidateLz4BlockBounds(neededBlock.compressedSize, neededBlock.uncompressedSize);
                 }
 
-                long blockFileOffset = baseCompressedOffset + compressedOffsets[b];
+                long blockFileOffset = checked(baseCompressedOffset + compressedOffsets[b]);
                 if (blockFileOffset < 0 || neededBlock.compressedSize > sourceLength - blockFileOffset)
                 {
                     long available = Math.Max(0L, sourceLength - blockFileOffset);
@@ -2431,133 +2432,249 @@ namespace AssetStudio
                 nodeBuffers[n] = size == 0 ? Array.Empty<byte>() : new byte[size];
             }
 
+            CentralFileHandlePool.HandleLease srcLease = default;
+            SharedFileHandle? srcPinnedRef = null;
+            SafeFileHandle? srcHandle = null;
+            long srcHandleBaseOffset = 0;
+            string? srcFilePath = null;
+            var sourceStream = reader.BaseStream;
+            if (sourceStream is FileStream partialFs)
+            {
+                srcHandle = partialFs.SafeFileHandle;
+                srcHandleBaseOffset = baseCompressedOffset;
+                srcFilePath = partialFs.Name;
+            }
+            else if (sourceStream is SubStream partialSs && partialSs.SharedHandle != null)
+            {
+                srcHandleBaseOffset = checked(partialSs.Offset + baseCompressedOffset);
+                srcFilePath = partialSs.FilePath;
+                if (partialSs.SharedHandle.TryAcquireLease(out srcLease))
+                {
+                    srcHandle = srcLease.Handle;
+                }
+                else
+                {
+                    srcPinnedRef = partialSs.SharedHandle.AddRef();
+                    srcHandle = srcPinnedRef.SafeFileHandle;
+                }
+            }
+            else if (sourceStream is IDirectHandleLeaseSource partialLeaseSource
+                && partialLeaseSource.TryAcquireDirectHandleLease(baseCompressedOffset, out srcLease, out long physicalBase))
+            {
+                srcHandle = srcLease.Handle;
+                srcHandleBaseOffset = physicalBase;
+                srcFilePath = UnityFsBlockStream.TryGetSourceFilePath(sourceStream);
+            }
+
             byte[]? compressedBuffer = null;
             byte[]? uncompressedBuffer = null;
+            byte[]? regionBuffer = null;
             try
             {
-                for (int b = 0; b < blockCount; b++)
+                if (srcHandle != null)
                 {
-                    if (!neededBlocks[b])
+                    var neededIndices = new List<int>(neededBlockCount);
+                    for (int b = 0; b < blockCount; b++)
                     {
-                        continue;
-                    }
-
-                    var blockInfo = m_BlocksInfo[b];
-                    int compressedSize = (int)blockInfo.compressedSize;
-                    int uncompressedSize = (int)blockInfo.uncompressedSize;
-                    if (uncompressedSize == 0)
-                    {
-                        continue;
-                    }
-
-                    long targetPos = baseCompressedOffset + compressedOffsets[b];
-                    if (reader.Position != targetPos)
-                    {
-                        reader.Position = targetPos;
-                    }
-
-                    if (uncompressedBuffer == null || uncompressedBuffer.Length < uncompressedSize)
-                    {
-                        if (uncompressedBuffer != null)
+                        if (neededBlocks[b] && m_BlocksInfo[b].uncompressedSize > 0)
                         {
-                            var oldBuf = uncompressedBuffer;
-                            uncompressedBuffer = null;
-                            BigArrayPool<byte>.Shared.Return(oldBuf);
+                            neededIndices.Add(b);
                         }
-                        uncompressedBuffer = BigArrayPool<byte>.Shared.Rent(uncompressedSize);
                     }
 
-                    var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
-                    switch (compressionType)
+                    neededIndices.Sort((a, b) =>
+                        checked(srcHandleBaseOffset + compressedOffsets[a])
+                            .CompareTo(checked(srcHandleBaseOffset + compressedOffsets[b])));
+
+                    StorageIoProfile ioProfile = StorageVolumeProfiler.GetProfileForPath(srcFilePath, isCompressed: true);
+                    int maxRegionBytes = ioProfile.MaxCoalescedRegionBytes;
+                    if (memoryBudget != null)
                     {
-                        case CompressionType.None:
-                            ReadExact(reader, uncompressedBuffer, uncompressedSize);
-                            if (encryptUncompressedBlocks)
-                            {
-                                blockTransform?.TransformInPlace(uncompressedBuffer.AsSpan(0, uncompressedSize), b);
-                            }
-                            break;
-                        case CompressionType.Lz4:
-                        case CompressionType.Lz4HC:
-                            if (compressedBuffer == null || compressedBuffer.Length < compressedSize)
-                            {
-                                if (compressedBuffer != null)
-                                {
-                                    var oldComp = compressedBuffer;
-                                    compressedBuffer = null;
-                                    BigArrayPool<byte>.Shared.Return(oldComp);
-                                }
-                                compressedBuffer = BigArrayPool<byte>.Shared.Rent(compressedSize);
-                            }
-
-                            ReadExact(reader, compressedBuffer, compressedSize);
-                            blockTransform?.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), b);
-                            DecompressCompressedBlock(
-                                (int)compressionType,
-                                compressionType,
-                                compressedBuffer.AsSpan(0, compressedSize),
-                                uncompressedBuffer.AsSpan(0, uncompressedSize));
-                            break;
-                        default:
-                            if (compressedSize <= 0)
-                            {
-                                return false;
-                            }
-                            if (compressedBuffer == null || compressedBuffer.Length < compressedSize)
-                            {
-                                if (compressedBuffer != null)
-                                {
-                                    var oldComp = compressedBuffer;
-                                    compressedBuffer = null;
-                                    BigArrayPool<byte>.Shared.Return(oldComp);
-                                }
-                                compressedBuffer = BigArrayPool<byte>.Shared.Rent(compressedSize);
-                            }
-
-                            ReadExact(reader, compressedBuffer, compressedSize);
-                            blockTransform?.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), b);
-                            DecompressCompressedBlock(
-                                (int)compressionType,
-                                compressionType,
-                                compressedBuffer.AsSpan(0, compressedSize),
-                                uncompressedBuffer.AsSpan(0, uncompressedSize));
-                            break;
+                        long budgetCap = memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+                        maxRegionBytes = (int)Math.Clamp(Math.Min(maxRegionBytes, budgetCap), 64L * 1024L, int.MaxValue);
                     }
 
-                    long blockStart = uncompressedOffsets[b];
-                    long blockEnd = blockStart + uncompressedSize;
-                    for (int n = 0; n < selectedNodes.Count; n++)
+                    int idx = 0;
+                    while (idx < neededIndices.Count)
                     {
-                        var node = selectedNodes[n];
-                        if (node.size == 0)
+                        int groupEnd = idx;
+                        long regionStart = checked(srcHandleBaseOffset + compressedOffsets[neededIndices[idx]]);
+                        long regionEnd = checked(regionStart + m_BlocksInfo[neededIndices[idx]].compressedSize);
+
+                        while (groupEnd + 1 < neededIndices.Count)
+                        {
+                            int nextBlock = neededIndices[groupEnd + 1];
+                            long nextStart = checked(srcHandleBaseOffset + compressedOffsets[nextBlock]);
+                            long nextEnd = checked(nextStart + m_BlocksInfo[nextBlock].compressedSize);
+                            long gap = nextStart - regionEnd;
+                            long span = nextEnd - regionStart;
+                            if (gap < 0 || gap > ioProfile.CoalesceGapBytes || span > maxRegionBytes || span > int.MaxValue)
+                            {
+                                break;
+                            }
+
+                            regionEnd = nextEnd;
+                            groupEnd++;
+                        }
+
+                        if (groupEnd > idx)
+                        {
+                            int regionLength = checked((int)(regionEnd - regionStart));
+                            EnsureBufferCapacity(ref regionBuffer, regionLength);
+                            ReadExactRandomAccess(srcHandle, regionBuffer!.AsSpan(0, regionLength), regionStart);
+
+                            for (int g = idx; g <= groupEnd; g++)
+                            {
+                                int b = neededIndices[g];
+                                var blockInfo = m_BlocksInfo[b];
+                                int compressedSize = (int)blockInfo.compressedSize;
+                                int uncompressedSize = (int)blockInfo.uncompressedSize;
+                                int offsetInRegion = checked((int)(checked(srcHandleBaseOffset + compressedOffsets[b]) - regionStart));
+                                var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+
+                                if (compressionType == CompressionType.None)
+                                {
+                                    Span<byte> rawSpan = regionBuffer.AsSpan(offsetInRegion, uncompressedSize);
+                                    if (encryptUncompressedBlocks)
+                                    {
+                                        blockTransform?.TransformInPlace(rawSpan, b);
+                                    }
+                                    ScatterBlockToSelectedNodes(uncompressedOffsets[b], uncompressedSize, rawSpan, selectedNodes, nodeBuffers);
+                                }
+                                else
+                                {
+                                    if (compressedSize <= 0)
+                                    {
+                                        return false;
+                                    }
+                                    Span<byte> compSpan = regionBuffer.AsSpan(offsetInRegion, compressedSize);
+                                    blockTransform?.TransformInPlace(compSpan, b);
+                                    EnsureBufferCapacity(ref uncompressedBuffer, uncompressedSize);
+                                    DecompressCompressedBlock(
+                                        (int)compressionType,
+                                        compressionType,
+                                        compSpan,
+                                        uncompressedBuffer!.AsSpan(0, uncompressedSize));
+                                    ScatterBlockToSelectedNodes(uncompressedOffsets[b], uncompressedSize, uncompressedBuffer.AsSpan(0, uncompressedSize), selectedNodes, nodeBuffers);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            int b = neededIndices[idx];
+                            var blockInfo = m_BlocksInfo[b];
+                            int compressedSize = (int)blockInfo.compressedSize;
+                            int uncompressedSize = (int)blockInfo.uncompressedSize;
+                            long physicalOffset = checked(srcHandleBaseOffset + compressedOffsets[b]);
+                            var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+
+                            if (compressionType == CompressionType.None)
+                            {
+                                EnsureBufferCapacity(ref uncompressedBuffer, uncompressedSize);
+                                Span<byte> rawSpan = uncompressedBuffer!.AsSpan(0, uncompressedSize);
+                                ReadExactRandomAccess(srcHandle, rawSpan, physicalOffset);
+                                if (encryptUncompressedBlocks)
+                                {
+                                    blockTransform?.TransformInPlace(rawSpan, b);
+                                }
+                                ScatterBlockToSelectedNodes(uncompressedOffsets[b], uncompressedSize, rawSpan, selectedNodes, nodeBuffers);
+                            }
+                            else
+                            {
+                                if (compressedSize <= 0)
+                                {
+                                    return false;
+                                }
+                                EnsureBufferCapacity(ref compressedBuffer, compressedSize);
+                                EnsureBufferCapacity(ref uncompressedBuffer, uncompressedSize);
+                                Span<byte> compSpan = compressedBuffer!.AsSpan(0, compressedSize);
+                                ReadExactRandomAccess(srcHandle, compSpan, physicalOffset);
+                                blockTransform?.TransformInPlace(compSpan, b);
+                                DecompressCompressedBlock(
+                                    (int)compressionType,
+                                    compressionType,
+                                    compSpan,
+                                    uncompressedBuffer!.AsSpan(0, uncompressedSize));
+                                ScatterBlockToSelectedNodes(uncompressedOffsets[b], uncompressedSize, uncompressedBuffer.AsSpan(0, uncompressedSize), selectedNodes, nodeBuffers);
+                            }
+                        }
+
+                        idx = groupEnd + 1;
+                    }
+                }
+                else
+                {
+                    for (int b = 0; b < blockCount; b++)
+                    {
+                        if (!neededBlocks[b])
                         {
                             continue;
                         }
 
-                        long nodeStart = node.offset;
-                        long nodeEnd = nodeStart + node.size;
-                        if (nodeEnd <= blockStart || nodeStart >= blockEnd)
+                        var blockInfo = m_BlocksInfo[b];
+                        int compressedSize = (int)blockInfo.compressedSize;
+                        int uncompressedSize = (int)blockInfo.uncompressedSize;
+                        if (uncompressedSize == 0)
                         {
                             continue;
                         }
 
-                        long overlapStart = Math.Max(blockStart, nodeStart);
-                        long overlapEnd = Math.Min(blockEnd, nodeEnd);
-                        int copyLen = (int)(overlapEnd - overlapStart);
-                        if (copyLen > 0)
+                        long targetPos = checked(baseCompressedOffset + compressedOffsets[b]);
+                        if (reader.Position != targetPos)
                         {
-                            Buffer.BlockCopy(
-                                uncompressedBuffer,
-                                (int)(overlapStart - blockStart),
-                                nodeBuffers[n],
-                                (int)(overlapStart - nodeStart),
-                                copyLen);
+                            reader.Position = targetPos;
                         }
+
+                        EnsureBufferCapacity(ref uncompressedBuffer, uncompressedSize);
+                        var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+                        switch (compressionType)
+                        {
+                            case CompressionType.None:
+                                ReadExact(reader, uncompressedBuffer!, uncompressedSize);
+                                if (encryptUncompressedBlocks)
+                                {
+                                    blockTransform?.TransformInPlace(uncompressedBuffer!.AsSpan(0, uncompressedSize), b);
+                                }
+                                break;
+                            case CompressionType.Lz4:
+                            case CompressionType.Lz4HC:
+                                EnsureBufferCapacity(ref compressedBuffer, compressedSize);
+                                ReadExact(reader, compressedBuffer!, compressedSize);
+                                blockTransform?.TransformInPlace(compressedBuffer!.AsSpan(0, compressedSize), b);
+                                DecompressCompressedBlock(
+                                    (int)compressionType,
+                                    compressionType,
+                                    compressedBuffer!.AsSpan(0, compressedSize),
+                                    uncompressedBuffer!.AsSpan(0, uncompressedSize));
+                                break;
+                            default:
+                                if (compressedSize <= 0)
+                                {
+                                    return false;
+                                }
+                                EnsureBufferCapacity(ref compressedBuffer, compressedSize);
+                                ReadExact(reader, compressedBuffer!, compressedSize);
+                                blockTransform?.TransformInPlace(compressedBuffer!.AsSpan(0, compressedSize), b);
+                                DecompressCompressedBlock(
+                                    (int)compressionType,
+                                    compressionType,
+                                    compressedBuffer!.AsSpan(0, compressedSize),
+                                    uncompressedBuffer!.AsSpan(0, uncompressedSize));
+                                break;
+                        }
+
+                        ScatterBlockToSelectedNodes(uncompressedOffsets[b], uncompressedSize, uncompressedBuffer!.AsSpan(0, uncompressedSize), selectedNodes, nodeBuffers);
                     }
                 }
             }
             finally
             {
+                srcLease.Dispose();
+                srcPinnedRef?.Release();
+                if (regionBuffer != null)
+                {
+                    BigArrayPool<byte>.Shared.Return(regionBuffer);
+                }
                 if (compressedBuffer != null)
                 {
                     BigArrayPool<byte>.Shared.Return(compressedBuffer);
@@ -2773,7 +2890,7 @@ namespace AssetStudio
                     {
                         regStream = new RegisteredCodecBlockStream(
                             sharedHandle,
-                            ssReg.Offset + baseCompressedOffset,
+                            checked(ssReg.Offset + baseCompressedOffset),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
@@ -2869,7 +2986,7 @@ namespace AssetStudio
                         var fsBlockStream = new UnityFsBlockStream(
                             pooledStream,
                             ownedDisposable: null,
-                            ss.Offset + baseCompressedOffset,
+                            checked(ss.Offset + baseCompressedOffset),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
@@ -2890,7 +3007,7 @@ namespace AssetStudio
                     {
                         var fsBlockStream = new UnityFsBlockStream(
                             sharedHandle,
-                            ss.Offset + baseCompressedOffset,
+                            checked(ss.Offset + baseCompressedOffset),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
@@ -3273,8 +3390,11 @@ namespace AssetStudio
                 }
             }
 
+            CentralFileHandlePool.HandleLease srcLease = default;
+            SharedFileHandle? srcPinnedRef = null;
             SafeFileHandle? srcHandle = null;
             long srcFileBaseOffset = 0;
+            string? srcFilePath = null;
             byte[]? srcBuffer = null;
             long srcBufferBaseOffset = 0;
             long srcBufferAvailable = 0;
@@ -3284,11 +3404,28 @@ namespace AssetStudio
             {
                 srcHandle = srcFileStream.SafeFileHandle;
                 srcFileBaseOffset = baseCompressedOffset;
+                srcFilePath = srcFileStream.Name;
             }
-            else if (sourceStream is SubStream srcSubStream && srcSubStream.SafeFileHandle is SafeFileHandle subHandle)
+            else if (sourceStream is SubStream srcSubStream && srcSubStream.SharedHandle != null)
             {
-                srcHandle = subHandle;
-                srcFileBaseOffset = srcSubStream.Offset + baseCompressedOffset;
+                srcFileBaseOffset = checked(srcSubStream.Offset + baseCompressedOffset);
+                srcFilePath = srcSubStream.FilePath;
+                if (srcSubStream.SharedHandle.TryAcquireLease(out srcLease))
+                {
+                    srcHandle = srcLease.Handle;
+                }
+                else
+                {
+                    srcPinnedRef = srcSubStream.SharedHandle.AddRef();
+                    srcHandle = srcPinnedRef.SafeFileHandle;
+                }
+            }
+            else if (sourceStream is IDirectHandleLeaseSource srcLeaseSource
+                && srcLeaseSource.TryAcquireDirectHandleLease(baseCompressedOffset, out srcLease, out long leasedBaseOffset))
+            {
+                srcHandle = srcLease.Handle;
+                srcFileBaseOffset = leasedBaseOffset;
+                srcFilePath = UnityFsBlockStream.TryGetSourceFilePath(sourceStream);
             }
             else if (sourceStream is MemoryStream srcMemStream)
             {
@@ -3372,6 +3509,13 @@ namespace AssetStudio
                 var blocksInfo = m_BlocksInfo;
                 var blockExceptions = new Exception?[blockCount];
                 int maxParallel = Math.Max(1, Math.Min(Environment.ProcessorCount, blockCount));
+                StorageIoProfile ioProfile = StorageVolumeProfiler.GetProfileForPath(srcFilePath, isCompressed: true);
+                if (srcHandle != null)
+                {
+                    maxParallel = Math.Max(1, Math.Min(maxParallel, ioProfile.MaxConcurrentReads));
+                }
+
+                int maxRegionBytes = ioProfile.MaxCoalescedRegionBytes;
                 MemoryLease? decompressionLease = null;
                 if (memoryBudget != null)
                 {
@@ -3393,6 +3537,9 @@ namespace AssetStudio
                         maxParallel = Math.Min(maxParallel, budgetParallel);
                     }
 
+                    long perWorkerRegionCap = Math.Max(64L * 1024L, effectiveCap / Math.Max(1, maxParallel));
+                    maxRegionBytes = (int)Math.Clamp(Math.Min(maxRegionBytes, perWorkerRegionCap), 64L * 1024L, int.MaxValue);
+
                     long leaseBytes = dstBuffer != null
                         ? Math.Min(totalUncompressedSize, effectiveCap)
                         : Math.Min(maxSingleBlockBytes * maxParallel, effectiveCap);
@@ -3402,6 +3549,113 @@ namespace AssetStudio
                     }
                 }
 
+                int[] sortedIndices = new int[blockCount];
+                CoalescedBlockRegion[] regions;
+                if (srcHandle != null)
+                {
+                    for (int i = 0; i < blockCount; i++)
+                    {
+                        sortedIndices[i] = i;
+                    }
+                    Array.Sort(sortedIndices, (a, b) => compressedOffsets[a].CompareTo(compressedOffsets[b]));
+
+                    var regionList = new List<CoalescedBlockRegion>(blockCount);
+                    int rIdx = 0;
+                    while (rIdx < blockCount)
+                    {
+                        int firstIdx = sortedIndices[rIdx];
+                        var firstBlock = blocksInfo[firstIdx];
+                        var firstType = (CompressionType)(firstBlock.flags & StorageBlockFlags.CompressionTypeMask);
+                        long regionStart = compressedOffsets[firstIdx];
+                        long regionEnd = checked(regionStart + firstBlock.compressedSize);
+                        int groupEnd = rIdx;
+                        bool directToDst = false;
+
+                        if (dstBuffer != null && firstType == CompressionType.None)
+                        {
+                            if (firstBlock.compressedSize > 0
+                                && firstBlock.compressedSize == firstBlock.uncompressedSize)
+                            {
+                                long regionUncompEnd = checked(uncompressedOffsets[firstIdx] + firstBlock.uncompressedSize);
+                                while (groupEnd + 1 < blockCount)
+                                {
+                                    int nextIdx = sortedIndices[groupEnd + 1];
+                                    var nextBlock = blocksInfo[nextIdx];
+                                    var nextType = (CompressionType)(nextBlock.flags & StorageBlockFlags.CompressionTypeMask);
+                                    if (nextType != CompressionType.None
+                                        || nextBlock.compressedSize == 0
+                                        || nextBlock.compressedSize != nextBlock.uncompressedSize)
+                                    {
+                                        break;
+                                    }
+
+                                    long nextStart = compressedOffsets[nextIdx];
+                                    long nextUncompStart = uncompressedOffsets[nextIdx];
+                                    long nextEnd = checked(nextStart + nextBlock.compressedSize);
+                                    long span = nextEnd - regionStart;
+                                    if (nextStart != regionEnd
+                                        || nextUncompStart != regionUncompEnd
+                                        || span > maxRegionBytes
+                                        || span > int.MaxValue)
+                                    {
+                                        break;
+                                    }
+
+                                    regionEnd = nextEnd;
+                                    regionUncompEnd = checked(nextUncompStart + nextBlock.uncompressedSize);
+                                    groupEnd++;
+                                }
+
+                                directToDst = groupEnd > rIdx;
+                            }
+                        }
+                        else
+                        {
+                            bool firstCoalescable = firstBlock.compressedSize > 0
+                                && (firstType != CompressionType.None || firstBlock.compressedSize <= maxRegionBytes);
+
+                            if (firstCoalescable)
+                            {
+                                while (groupEnd + 1 < blockCount)
+                                {
+                                    int nextIdx = sortedIndices[groupEnd + 1];
+                                    var nextBlock = blocksInfo[nextIdx];
+                                    var nextType = (CompressionType)(nextBlock.flags & StorageBlockFlags.CompressionTypeMask);
+                                    if (nextBlock.compressedSize == 0
+                                        || (nextType == CompressionType.None && (dstBuffer != null || nextBlock.compressedSize > maxRegionBytes)))
+                                    {
+                                        break;
+                                    }
+
+                                    long nextStart = compressedOffsets[nextIdx];
+                                    long nextEnd = checked(nextStart + nextBlock.compressedSize);
+                                    long gap = nextStart - regionEnd;
+                                    long span = nextEnd - regionStart;
+                                    if (gap < 0 || gap > ioProfile.CoalesceGapBytes || span > maxRegionBytes || span > int.MaxValue)
+                                    {
+                                        break;
+                                    }
+
+                                    regionEnd = nextEnd;
+                                    groupEnd++;
+                                }
+                            }
+                        }
+
+                        int count = groupEnd - rIdx + 1;
+                        int regionLen = count > 1 ? checked((int)(regionEnd - regionStart)) : 0;
+                        regionList.Add(new CoalescedBlockRegion(rIdx, count, regionStart, regionLen, directToDst));
+                        rIdx = groupEnd + 1;
+                    }
+
+                    regions = regionList.ToArray();
+                    maxParallel = Math.Max(1, Math.Min(maxParallel, regions.Length));
+                }
+                else
+                {
+                    regions = Array.Empty<CoalescedBlockRegion>();
+                }
+
                 var parallelOptions = new ParallelOptions
                 {
                     MaxDegreeOfParallelism = maxParallel
@@ -3409,170 +3663,295 @@ namespace AssetStudio
 
                 try
                 {
-                Parallel.For<ParallelBlockScratch>(
-                    0,
-                    blockCount,
-                    parallelOptions,
-                    () => new ParallelBlockScratch(),
-                    (i, loopState, scratch) =>
+                    if (srcHandle != null)
                     {
-                        try
-                        {
-                            var blockInfo = blocksInfo[i];
-                            var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
-                            int compressedSize = (int)blockInfo.compressedSize;
-                            int uncompressedSize = (int)blockInfo.uncompressedSize;
-                            long compOffset = compressedOffsets[i];
-                            long uncompOffset = uncompressedOffsets[i];
-
-                            if (compressionType == CompressionType.None)
+                        Parallel.For<ParallelBlockScratch>(
+                            0,
+                            regions.Length,
+                            parallelOptions,
+                            () => new ParallelBlockScratch(),
+                            (regionIdx, loopState, scratch) =>
                             {
-                                if (compressedSize == 0)
+                                var region = regions[regionIdx];
+                                int currentBlockIndex = sortedIndices[region.StartPos];
+                                try
                                 {
-                                    return scratch;
-                                }
-
-                                if (encryptUncompressedBlocks && blockTransform != null)
-                                {
-                                    if (dstBuffer != null)
+                                    if (region.Count > 1 && region.DirectToDst)
                                     {
-                                        Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                        if (srcBuffer != null)
+                                        long firstUncompOffset = uncompressedOffsets[currentBlockIndex];
+                                        Span<byte> destSpan = dstBuffer!.AsSpan(
+                                            checked(dstBufferBaseOffset + (int)firstUncompOffset),
+                                            region.Length);
+                                        ReadExactRandomAccessForCopy(
+                                            srcHandle,
+                                            destSpan,
+                                            checked(srcFileBaseOffset + region.OffsetFromBase));
+
+                                        if (encryptUncompressedBlocks && blockTransform != null)
                                         {
-                                            if (compOffset > srcBufferAvailable - compressedSize)
+                                            for (int offset = 0; offset < region.Count; offset++)
                                             {
-                                                int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
-                                                throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
+                                                int i = sortedIndices[region.StartPos + offset];
+                                                currentBlockIndex = i;
+                                                var blockInfo = blocksInfo[i];
+                                                Span<byte> blockSpan = dstBuffer.AsSpan(
+                                                    checked(dstBufferBaseOffset + (int)uncompressedOffsets[i]),
+                                                    (int)blockInfo.uncompressedSize);
+                                                blockTransform.TransformInPlace(blockSpan, i);
                                             }
-                                            srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(destSpan);
+                                        }
+                                    }
+                                    else if (region.Count > 1)
+                                    {
+                                        byte[] regionBuf = scratch.EnsureCompressedBuffer(region.Length);
+                                        ReadExactRandomAccess(srcHandle, regionBuf.AsSpan(0, region.Length), checked(srcFileBaseOffset + region.OffsetFromBase));
+
+                                        for (int offset = 0; offset < region.Count; offset++)
+                                        {
+                                            int i = sortedIndices[region.StartPos + offset];
+                                            currentBlockIndex = i;
+                                            var blockInfo = blocksInfo[i];
+                                            var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+                                            int compressedSize = (int)blockInfo.compressedSize;
+                                            int uncompressedSize = (int)blockInfo.uncompressedSize;
+                                            int sliceStart = checked((int)(compressedOffsets[i] - region.OffsetFromBase));
+                                            long uncompOffset = uncompressedOffsets[i];
+
+                                            Span<byte> compSpan = regionBuf.AsSpan(sliceStart, compressedSize);
+                                            if (compressionType == CompressionType.None)
+                                            {
+                                                if (compressedSize == 0)
+                                                {
+                                                    continue;
+                                                }
+                                                if (encryptUncompressedBlocks && blockTransform != null)
+                                                {
+                                                    blockTransform.TransformInPlace(compSpan, i);
+                                                }
+                                                if (dstBuffer != null)
+                                                {
+                                                    compSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
+                                                }
+                                                else
+                                                {
+                                                    RandomAccess.Write(dstHandle!, compSpan, uncompOffset);
+                                                }
+                                            }
+                                            else
+                                            {
+                                                blockTransform?.TransformInPlace(compSpan, i);
+                                                if (dstBuffer != null)
+                                                {
+                                                    Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                                    DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
+                                                }
+                                                else
+                                                {
+                                                    byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                                    Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                                    DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
+                                                    RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        int i = currentBlockIndex;
+                                        var blockInfo = blocksInfo[i];
+                                        var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+                                        int compressedSize = (int)blockInfo.compressedSize;
+                                        int uncompressedSize = (int)blockInfo.uncompressedSize;
+                                        long compOffset = compressedOffsets[i];
+                                        long uncompOffset = uncompressedOffsets[i];
+
+                                        if (compressionType == CompressionType.None)
+                                        {
+                                            if (compressedSize == 0)
+                                            {
+                                                return scratch;
+                                            }
+
+                                            if (encryptUncompressedBlocks && blockTransform != null)
+                                            {
+                                                if (dstBuffer != null)
+                                                {
+                                                    Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                                    ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                                    blockTransform.TransformInPlace(destSpan, i);
+                                                }
+                                                else
+                                                {
+                                                    byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                                    Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                                    ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                                    blockTransform.TransformInPlace(destSpan, i);
+                                                    RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                                }
+                                            }
+                                            else if (dstBuffer != null)
+                                            {
+                                                Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                                ReadExactRandomAccessForCopy(srcHandle, destSpan, checked(srcFileBaseOffset + compOffset));
+                                            }
+                                            else
+                                            {
+                                                int chunkSize = Math.Min(compressedSize, 1024 * 1024);
+                                                byte[] chunkBuf = scratch.EnsureCompressedBuffer(chunkSize);
+                                                int remaining = compressedSize;
+                                                long readOffset = checked(srcFileBaseOffset + compOffset);
+                                                long writeOffset = uncompOffset;
+                                                while (remaining > 0)
+                                                {
+                                                    int toRead = Math.Min(chunkBuf.Length, remaining);
+                                                    int read = RandomAccess.Read(srcHandle, chunkBuf.AsSpan(0, toRead), readOffset);
+                                                    if (read <= 0)
+                                                    {
+                                                        throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {remaining} bytes remaining.");
+                                                    }
+                                                    RandomAccess.Write(dstHandle!, chunkBuf.AsSpan(0, read), writeOffset);
+                                                    readOffset += read;
+                                                    writeOffset += read;
+                                                    remaining -= read;
+                                                }
+                                            }
                                         }
                                         else
                                         {
-                                            ReadExactRandomAccessForCopy(srcHandle!, destSpan, srcFileBaseOffset + compOffset);
-                                        }
-                                        blockTransform.TransformInPlace(destSpan, i);
-                                    }
-                                    else
-                                    {
-                                        byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
-                                        Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                        if (srcBuffer != null)
-                                        {
-                                            if (compOffset > srcBufferAvailable - compressedSize)
+                                            byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
+                                            Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
+                                            ReadExactRandomAccess(srcHandle, compSpan, checked(srcFileBaseOffset + compOffset));
+                                            blockTransform?.TransformInPlace(compSpan, i);
+
+                                            if (dstBuffer != null)
                                             {
-                                                int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
-                                                throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
+                                                Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                                DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
                                             }
-                                            srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(destSpan);
+                                            else
+                                            {
+                                                byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                                Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                                DecompressCompressedBlock((int)compressionType, compressionType, compSpan, destSpan);
+                                                RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                            }
+                                        }
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    blockExceptions[currentBlockIndex] = ex;
+                                    loopState.Break();
+                                }
+
+                                return scratch;
+                            },
+                            scratch => scratch.Dispose());
+                    }
+                    else
+                    {
+                        Parallel.For<ParallelBlockScratch>(
+                            0,
+                            blockCount,
+                            parallelOptions,
+                            () => new ParallelBlockScratch(),
+                            (i, loopState, scratch) =>
+                            {
+                                try
+                                {
+                                    var blockInfo = blocksInfo[i];
+                                    var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+                                    int compressedSize = (int)blockInfo.compressedSize;
+                                    int uncompressedSize = (int)blockInfo.uncompressedSize;
+                                    long compOffset = compressedOffsets[i];
+                                    long uncompOffset = uncompressedOffsets[i];
+
+                                    if (compressionType == CompressionType.None)
+                                    {
+                                        if (compressedSize == 0)
+                                        {
+                                            return scratch;
+                                        }
+
+                                        if (compOffset > srcBufferAvailable - compressedSize)
+                                        {
+                                            int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
+                                            throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
+                                        }
+
+                                        ReadOnlySpan<byte> srcSpan = srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
+                                        if (encryptUncompressedBlocks && blockTransform != null)
+                                        {
+                                            if (dstBuffer != null)
+                                            {
+                                                Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                                srcSpan.CopyTo(destSpan);
+                                                blockTransform.TransformInPlace(destSpan, i);
+                                            }
+                                            else
+                                            {
+                                                byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                                Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                                srcSpan.CopyTo(destSpan);
+                                                blockTransform.TransformInPlace(destSpan, i);
+                                                RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                            }
+                                        }
+                                        else if (dstBuffer != null)
+                                        {
+                                            srcSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
                                         }
                                         else
                                         {
-                                            ReadExactRandomAccessForCopy(srcHandle!, destSpan, srcFileBaseOffset + compOffset);
+                                            RandomAccess.Write(dstHandle!, srcSpan, uncompOffset);
                                         }
-                                        blockTransform.TransformInPlace(destSpan, i);
-                                        RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
-                                    }
-                                }
-                                else if (srcBuffer != null)
-                                {
-                                    if (compOffset > srcBufferAvailable - compressedSize)
-                                    {
-                                        int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
-                                        throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
-                                    }
-
-                                    ReadOnlySpan<byte> srcSpan = srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
-                                    if (dstBuffer != null)
-                                    {
-                                        srcSpan.CopyTo(dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize));
                                     }
                                     else
                                     {
-                                        RandomAccess.Write(dstHandle!, srcSpan, uncompOffset);
-                                    }
-                                }
-                                else if (dstBuffer != null)
-                                {
-                                    Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                    ReadExactRandomAccessForCopy(srcHandle!, destSpan, srcFileBaseOffset + compOffset);
-                                }
-                                else
-                                {
-                                    int chunkSize = Math.Min(compressedSize, 1024 * 1024);
-                                    byte[] chunkBuf = scratch.EnsureCompressedBuffer(chunkSize);
-                                    int remaining = compressedSize;
-                                    long readOffset = srcFileBaseOffset + compOffset;
-                                    long writeOffset = uncompOffset;
-                                    while (remaining > 0)
-                                    {
-                                        int toRead = Math.Min(chunkBuf.Length, remaining);
-                                        int read = RandomAccess.Read(srcHandle!, chunkBuf.AsSpan(0, toRead), readOffset);
-                                        if (read <= 0)
+                                        if (compOffset > srcBufferAvailable - compressedSize)
                                         {
-                                            throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {remaining} bytes remaining.");
+                                            int actualRead = (int)Math.Max(0L, srcBufferAvailable - compOffset);
+                                            throw new EndOfStreamException($"Unexpected end of bundle stream: expected {compressedSize} bytes, read {actualRead} bytes.");
                                         }
-                                        RandomAccess.Write(dstHandle!, chunkBuf.AsSpan(0, read), writeOffset);
-                                        readOffset += read;
-                                        writeOffset += read;
-                                        remaining -= read;
+
+                                        ReadOnlySpan<byte> compressedSpan;
+                                        if (blockTransform != null)
+                                        {
+                                            byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
+                                            Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
+                                            srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(compSpan);
+                                            blockTransform.TransformInPlace(compSpan, i);
+                                            compressedSpan = compSpan;
+                                        }
+                                        else
+                                        {
+                                            compressedSpan = srcBuffer!.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
+                                        }
+
+                                        if (dstBuffer != null)
+                                        {
+                                            Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                            DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
+                                        }
+                                        else
+                                        {
+                                            byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                            Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                            DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
+                                            RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                        }
                                     }
                                 }
-                            }
-                            else
-                            {
-                                ReadOnlySpan<byte> compressedSpan;
-                                if (srcBuffer != null)
+                                catch (Exception ex)
                                 {
-                                    if (compOffset > srcBufferAvailable - compressedSize)
-                                    {
-                                        int actualRead = (int)Math.Max(0L, srcBufferAvailable - compOffset);
-                                        throw new EndOfStreamException($"Unexpected end of bundle stream: expected {compressedSize} bytes, read {actualRead} bytes.");
-                                    }
-                                    if (blockTransform != null)
-                                    {
-                                        byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
-                                        Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
-                                        srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(compSpan);
-                                        blockTransform.TransformInPlace(compSpan, i);
-                                        compressedSpan = compSpan;
-                                    }
-                                    else
-                                    {
-                                        compressedSpan = srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
-                                    }
-                                }
-                                else
-                                {
-                                    byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
-                                    Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
-                                    ReadExactRandomAccess(srcHandle!, compSpan, srcFileBaseOffset + compOffset);
-                                    blockTransform?.TransformInPlace(compSpan, i);
-                                    compressedSpan = compSpan;
+                                    blockExceptions[i] = ex;
+                                    loopState.Break();
                                 }
 
-                                if (dstBuffer != null)
-                                {
-                                    Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                    DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
-                                }
-                                else
-                                {
-                                    byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
-                                    Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                    DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
-                                    RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            blockExceptions[i] = ex;
-                            loopState.Break();
-                        }
-
-                        return scratch;
-                    },
-                    scratch => scratch.Dispose());
+                                return scratch;
+                            },
+                            scratch => scratch.Dispose());
+                    }
                 }
                 finally
                 {
@@ -3588,15 +3967,67 @@ namespace AssetStudio
                     }
                 }
 
-                reader.Position = baseCompressedOffset + totalCompressedSize;
+                reader.Position = checked(baseCompressedOffset + totalCompressedSize);
                 blocksStream.Position = 0;
                 return true;
             }
             finally
             {
+                srcLease.Dispose();
+                srcPinnedRef?.Release();
                 if (rentedSrcBuffer != null)
                 {
                     BigArrayPool<byte>.Shared.Return(rentedSrcBuffer);
+                }
+            }
+        }
+
+        private readonly record struct CoalescedBlockRegion(int StartPos, int Count, long OffsetFromBase, int Length, bool DirectToDst = false);
+
+        private static void EnsureBufferCapacity(ref byte[]? buffer, int minSize)
+        {
+            if (buffer == null || buffer.Length < minSize)
+            {
+                if (buffer != null)
+                {
+                    var old = buffer;
+                    buffer = null;
+                    BigArrayPool<byte>.Shared.Return(old);
+                }
+                buffer = BigArrayPool<byte>.Shared.Rent(Math.Max(1, minSize));
+            }
+        }
+
+        private static void ScatterBlockToSelectedNodes(
+            long blockStart,
+            int uncompressedSize,
+            ReadOnlySpan<byte> blockData,
+            List<Node> selectedNodes,
+            byte[][] nodeBuffers)
+        {
+            long blockEnd = checked(blockStart + uncompressedSize);
+            for (int n = 0; n < selectedNodes.Count; n++)
+            {
+                var node = selectedNodes[n];
+                if (node.size == 0)
+                {
+                    continue;
+                }
+
+                long nodeStart = node.offset;
+                long nodeEnd = checked(nodeStart + node.size);
+                if (nodeEnd <= blockStart || nodeStart >= blockEnd)
+                {
+                    continue;
+                }
+
+                long overlapStart = Math.Max(blockStart, nodeStart);
+                long overlapEnd = Math.Min(blockEnd, nodeEnd);
+                int copyLen = (int)(overlapEnd - overlapStart);
+                if (copyLen > 0)
+                {
+                    blockData.Slice((int)(overlapStart - blockStart), copyLen)
+                        .CopyTo(nodeBuffers[n].AsSpan((int)(overlapStart - nodeStart), copyLen));
                 }
             }
         }
@@ -4087,368 +4518,79 @@ namespace AssetStudio
         }
 
         /// <summary>
-        /// Seekable read-only stream backed by a process-wide bounded LRU pool of OS <see cref="SafeFileHandle"/>s.
-        /// Allows thousands of lazy bundles to stay indexed without exhausting OS file descriptors; evicted handles
-        /// are reopened transparently on demand and closed immediately once all owners dispose.
+        /// Seekable read-only stream delegating to <see cref="CentralFileHandlePool.Default"/> so
+        /// lazy bundles share the process-wide adaptive FD budget with independent 64-bit positions
+        /// and lock-free direct <see cref="RandomAccess"/> handle leases.
         /// </summary>
-        private sealed class PooledFileHandleStream : Stream
+        private sealed class PooledFileHandleStream : Stream, IIndependentPositionStream, IDirectHandleLeaseSource
         {
-            private const int DefaultMaxOpenHandles = 192;
-
-            private sealed class PoolEntry
-            {
-                public readonly string Key;
-                public readonly string FilePath;
-                public SafeFileHandle? Handle;
-                public LinkedListNode<PoolEntry>? LruNode;
-                public int OwnerCount;
-                public int ActiveReads;
-
-                public PoolEntry(string key, string filePath)
-                {
-                    Key = key;
-                    FilePath = filePath;
-                }
-            }
-
-            private static readonly object PoolLock = new();
-            private static readonly Dictionary<string, PoolEntry> Entries = new(
-                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-            private static readonly LinkedList<PoolEntry> OpenLru = new();
-            private static int s_maxOpenHandles = DefaultMaxOpenHandles;
-            private static int s_openHandleCount;
-
             public static int MaxOpenHandles
             {
-                get => Volatile.Read(ref s_maxOpenHandles);
-                set => Volatile.Write(ref s_maxOpenHandles, Math.Max(4, value));
+                get => CentralFileHandlePool.Default.MaxOpenHandles;
+                set => CentralFileHandlePool.Default.SetMaxOpenHandles(value);
             }
 
-            public static int OpenHandleCount => Volatile.Read(ref s_openHandleCount);
+            public static int OpenHandleCount => CentralFileHandlePool.Default.ActiveOpenHandleCount;
 
-            private readonly PoolEntry _entry;
-            private long _knownLength;
-            private long _position;
-            private int _disposed;
+            private readonly RandomAccessFileStream _inner;
 
             public PooledFileHandleStream(string filePath, long knownLength = -1)
             {
-                if (string.IsNullOrWhiteSpace(filePath))
-                {
-                    throw new ArgumentException("File path must not be empty.", nameof(filePath));
-                }
-
-                string key = NormalizePathKey(filePath);
-                _knownLength = knownLength;
-                lock (PoolLock)
-                {
-                    if (!Entries.TryGetValue(key, out var existing))
-                    {
-                        existing = new PoolEntry(key, filePath);
-                        Entries[key] = existing;
-                    }
-                    existing.OwnerCount++;
-                    _entry = existing;
-                }
+                _inner = new RandomAccessFileStream(CentralFileHandlePool.Default, filePath, knownLength);
             }
 
-            public override bool CanRead => Volatile.Read(ref _disposed) == 0;
-            public override bool CanSeek => Volatile.Read(ref _disposed) == 0;
-            public override bool CanWrite => false;
-
-            public override long Length
+            private PooledFileHandleStream(RandomAccessFileStream inner)
             {
-                get
-                {
-                    ThrowIfDisposed();
-                    long len = Volatile.Read(ref _knownLength);
-                    if (len >= 0)
-                    {
-                        return len;
-                    }
-
-                    var handle = AcquireHandle();
-                    try
-                    {
-                        len = RandomAccess.GetLength(handle);
-                        Volatile.Write(ref _knownLength, len);
-                        return len;
-                    }
-                    finally
-                    {
-                        ReleaseRead();
-                    }
-                }
+                _inner = inner;
             }
+
+            public string FilePath => _inner.FilePath;
+            string? IDirectHandleLeaseSource.SourceFilePath => _inner.FilePath;
+            public override bool CanRead => _inner.CanRead;
+            public override bool CanSeek => _inner.CanSeek;
+            public override bool CanWrite => false;
+            public override long Length => _inner.Length;
 
             public override long Position
             {
-                get => Volatile.Read(ref _position);
-                set
-                {
-                    ThrowIfDisposed();
-                    if (value < 0)
-                    {
-                        throw new ArgumentOutOfRangeException(nameof(value));
-                    }
-                    Volatile.Write(ref _position, value);
-                }
+                get => _inner.Position;
+                set => _inner.Position = value;
             }
 
-            public override int Read(byte[] buffer, int offset, int count)
+            public bool TryAcquireDirectHandleLease(
+                long logicalOffset,
+                out CentralFileHandlePool.HandleLease lease,
+                out long physicalOffset)
             {
-                if (buffer == null) throw new ArgumentNullException(nameof(buffer));
-                if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
-                if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
-                if (buffer.Length - offset < count) throw new ArgumentException("Invalid offset and count for buffer length.");
-                return Read(buffer.AsSpan(offset, count));
+                physicalOffset = logicalOffset;
+                return _inner.TryAcquireDirectHandleLease(out lease);
             }
 
-            public override int Read(Span<byte> buffer)
+            public Stream CloneWithIndependentPosition()
             {
-                ThrowIfDisposed();
-                if (buffer.IsEmpty)
-                {
-                    return 0;
-                }
-
-                long pos = Volatile.Read(ref _position);
-                var handle = AcquireHandle();
-                try
-                {
-                    int read = RandomAccess.Read(handle, buffer, pos);
-                    if (read > 0)
-                    {
-                        Volatile.Write(ref _position, pos + read);
-                    }
-                    return read;
-                }
-                finally
-                {
-                    ReleaseRead();
-                }
+                return new PooledFileHandleStream((RandomAccessFileStream)_inner.CloneWithIndependentPosition());
             }
 
-            public override long Seek(long offset, SeekOrigin origin)
-            {
-                ThrowIfDisposed();
-                long target = origin switch
-                {
-                    SeekOrigin.Begin => offset,
-                    SeekOrigin.Current => Volatile.Read(ref _position) + offset,
-                    SeekOrigin.End => Length + offset,
-                    _ => throw new ArgumentOutOfRangeException(nameof(origin))
-                };
-                if (target < 0)
-                {
-                    throw new ArgumentOutOfRangeException(nameof(offset));
-                }
-                Volatile.Write(ref _position, target);
-                return target;
-            }
-
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+            public override int Read(Span<byte> buffer) => _inner.Read(buffer);
+            public override int ReadByte() => _inner.ReadByte();
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                => _inner.ReadAsync(buffer, cancellationToken);
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+                => _inner.ReadAsync(buffer, offset, count, cancellationToken);
+            public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
             public override void Flush() { }
             public override void SetLength(long value) => throw new NotSupportedException();
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
-            private SafeFileHandle AcquireHandle()
-            {
-                lock (PoolLock)
-                {
-                    ThrowIfDisposed();
-                    if (_entry.Handle != null && !_entry.Handle.IsClosed && !_entry.Handle.IsInvalid)
-                    {
-                        _entry.ActiveReads++;
-                        if (_entry.LruNode != null && _entry.LruNode.List == OpenLru && !ReferenceEquals(OpenLru.First, _entry.LruNode))
-                        {
-                            OpenLru.Remove(_entry.LruNode);
-                            OpenLru.AddFirst(_entry.LruNode);
-                        }
-                        return _entry.Handle;
-                    }
-                }
-
-                var opened = File.OpenHandle(
-                    _entry.FilePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    FileOptions.RandomAccess);
-
-                List<SafeFileHandle>? handlesToDispose = null;
-                SafeFileHandle? result = null;
-                bool disposedBeforeAssign = false;
-
-                lock (PoolLock)
-                {
-                    if (Volatile.Read(ref _disposed) != 0 || _entry.OwnerCount <= 0)
-                    {
-                        handlesToDispose = new List<SafeFileHandle>(1) { opened };
-                        disposedBeforeAssign = true;
-                    }
-                    else if (_entry.Handle != null && !_entry.Handle.IsClosed && !_entry.Handle.IsInvalid)
-                    {
-                        handlesToDispose = new List<SafeFileHandle>(1) { opened };
-                        _entry.ActiveReads++;
-                        if (_entry.LruNode != null && _entry.LruNode.List == OpenLru && !ReferenceEquals(OpenLru.First, _entry.LruNode))
-                        {
-                            OpenLru.Remove(_entry.LruNode);
-                            OpenLru.AddFirst(_entry.LruNode);
-                        }
-                        result = _entry.Handle;
-                    }
-                    else
-                    {
-                        if (_entry.LruNode != null && _entry.LruNode.List == OpenLru)
-                        {
-                            OpenLru.Remove(_entry.LruNode);
-                            _entry.LruNode = null;
-                            Interlocked.Decrement(ref s_openHandleCount);
-                        }
-                        if (_entry.Handle != null)
-                        {
-                            handlesToDispose ??= new List<SafeFileHandle>(1);
-                            handlesToDispose.Add(_entry.Handle);
-                        }
-
-                        _entry.Handle = opened;
-                        _entry.LruNode = OpenLru.AddFirst(_entry);
-                        Interlocked.Increment(ref s_openHandleCount);
-                        _entry.ActiveReads++;
-                        result = opened;
-
-                        int limit = Volatile.Read(ref s_maxOpenHandles);
-                        var node = OpenLru.Last;
-                        while (Volatile.Read(ref s_openHandleCount) > limit && node != null)
-                        {
-                            var prev = node.Previous;
-                            var candidate = node.Value;
-                            if (!ReferenceEquals(candidate, _entry) && candidate.ActiveReads == 0 && candidate.Handle != null)
-                            {
-                                OpenLru.Remove(node);
-                                candidate.LruNode = null;
-                                var evicted = candidate.Handle;
-                                candidate.Handle = null;
-                                Interlocked.Decrement(ref s_openHandleCount);
-                                handlesToDispose ??= new List<SafeFileHandle>(4);
-                                handlesToDispose.Add(evicted);
-                            }
-                            node = prev;
-                        }
-                    }
-                }
-
-                if (handlesToDispose != null)
-                {
-                    for (int i = 0; i < handlesToDispose.Count; i++)
-                    {
-                        try { handlesToDispose[i].Dispose(); } catch { }
-                    }
-                }
-
-                if (disposedBeforeAssign || result == null)
-                {
-                    throw new ObjectDisposedException(nameof(PooledFileHandleStream));
-                }
-
-                return result;
-            }
-
-            private void ReleaseRead()
-            {
-                SafeFileHandle? handleToDispose = null;
-                lock (PoolLock)
-                {
-                    if (_entry.ActiveReads > 0)
-                    {
-                        _entry.ActiveReads--;
-                    }
-
-                    if (_entry.ActiveReads == 0)
-                    {
-                        bool shouldClose = _entry.OwnerCount <= 0
-                            || Volatile.Read(ref s_openHandleCount) > Volatile.Read(ref s_maxOpenHandles);
-                        if (shouldClose && _entry.Handle != null)
-                        {
-                            handleToDispose = _entry.Handle;
-                            _entry.Handle = null;
-                            if (_entry.LruNode != null && _entry.LruNode.List == OpenLru)
-                            {
-                                OpenLru.Remove(_entry.LruNode);
-                            }
-                            _entry.LruNode = null;
-                            Interlocked.Decrement(ref s_openHandleCount);
-                        }
-
-                        if (_entry.OwnerCount <= 0
-                            && Entries.TryGetValue(_entry.Key, out var current)
-                            && ReferenceEquals(current, _entry))
-                        {
-                            Entries.Remove(_entry.Key);
-                        }
-                    }
-                }
-
-                handleToDispose?.Dispose();
-            }
-
-            private void ThrowIfDisposed()
-            {
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    throw new ObjectDisposedException(nameof(PooledFileHandleStream));
-                }
-            }
-
             protected override void Dispose(bool disposing)
             {
-                if (Interlocked.Exchange(ref _disposed, 1) == 0 && disposing)
+                if (disposing)
                 {
-                    SafeFileHandle? handleToDispose = null;
-                    lock (PoolLock)
-                    {
-                        if (_entry.OwnerCount > 0)
-                        {
-                            _entry.OwnerCount--;
-                        }
-
-                        if (_entry.OwnerCount <= 0 && _entry.ActiveReads == 0)
-                        {
-                            if (_entry.Handle != null)
-                            {
-                                handleToDispose = _entry.Handle;
-                                _entry.Handle = null;
-                                if (_entry.LruNode != null && _entry.LruNode.List == OpenLru)
-                                {
-                                    OpenLru.Remove(_entry.LruNode);
-                                }
-                                _entry.LruNode = null;
-                                Interlocked.Decrement(ref s_openHandleCount);
-                            }
-
-                            if (Entries.TryGetValue(_entry.Key, out var current) && ReferenceEquals(current, _entry))
-                            {
-                                Entries.Remove(_entry.Key);
-                            }
-                        }
-                    }
-
-                    handleToDispose?.Dispose();
+                    _inner.Dispose();
                 }
 
                 base.Dispose(disposing);
-            }
-
-            private static string NormalizePathKey(string path)
-            {
-                try
-                {
-                    return Path.GetFullPath(path);
-                }
-                catch
-                {
-                    return path;
-                }
             }
         }
     }

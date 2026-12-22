@@ -659,6 +659,14 @@ namespace AssetStudio
 
             try
             {
+                CentralFileHandlePool.Default.TrimIdleHandles();
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 AddressablesCatalogDependencyResolver.ClearCache();
             }
             catch
@@ -792,6 +800,14 @@ namespace AssetStudio
                 catch
                 {
                 }
+            }
+
+            try
+            {
+                CentralFileHandlePool.Default.TrimIdleHandles();
+            }
+            catch
+            {
             }
 
             if (resetSharedState)

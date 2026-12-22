@@ -107,7 +107,7 @@ public sealed class UnityFsStreamEntryMutation
         return new UnityFsStreamEntryMutation(
             entryPath,
             length,
-            () => new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan),
+            () => new FileStream(fullPath, StorageVolumeProfiler.CreateReadFileStreamOptions(fullPath, FileAccessPattern.Sequential)),
             flagsIfAdded);
     }
 
@@ -231,7 +231,7 @@ public static partial class UnityFsBundleRepacker
         string? verifiedTempContainer = null;
         UnityFsRepackResult? stagedResult = null;
         bool handledPlain = false;
-        using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, DefaultChunkSize, FileOptions.SequentialScan))
+        using (var source = new FileStream(sourcePath, StorageVolumeProfiler.CreateReadFileStreamOptions(sourcePath, FileAccessPattern.Sequential)))
         {
             sourceLength = source.Length;
             using var plainReader = FileReader.OpenPlain(sourcePath, source);
@@ -632,7 +632,7 @@ public static partial class UnityFsBundleRepacker
         UnityFsCompressionMode compression,
         CancellationToken cancellationToken)
     {
-        using var checkFs = new FileStream(bundlePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan);
+        using var checkFs = new FileStream(bundlePath, StorageVolumeProfiler.CreateReadFileStreamOptions(bundlePath, FileAccessPattern.Sequential));
         if (checkFs.Length != expectedFileSize)
         {
             throw new InvalidDataException($"Repacked UnityFS file size mismatch: expected {expectedFileSize}, found {checkFs.Length}.");
@@ -869,7 +869,7 @@ public static partial class UnityFsBundleRepacker
             List<PlannedNode> expectedNodes;
             Dictionary<string, string> expectedNodeSha;
             string expectedSignature;
-            using (var decFs = new FileStream(decryptedTempPath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan))
+            using (var decFs = new FileStream(decryptedTempPath, StorageVolumeProfiler.CreateReadFileStreamOptions(decryptedTempPath, FileAccessPattern.Sequential)))
             using (var decReader = FileReader.OpenPlain(sourcePath, decFs))
             {
                 if (decReader.FileType != FileType.BundleFile)
@@ -913,7 +913,7 @@ public static partial class UnityFsBundleRepacker
             uint encryptedFileCrc32;
             try
             {
-                using (var plainFs = new FileStream(repackedPlainTempPath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan))
+                using (var plainFs = new FileStream(repackedPlainTempPath, StorageVolumeProfiler.CreateReadFileStreamOptions(repackedPlainTempPath, FileAccessPattern.Sequential)))
                 using (var encFs = new FileStream(encTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, DefaultChunkSize, FileOptions.SequentialScan))
                 using (var crcStream = new Crc32WriteStream(encFs))
                 {
@@ -1010,7 +1010,7 @@ public static partial class UnityFsBundleRepacker
         var sourceKey = ResourceAccessCoordinator.FileKey(sourcePath);
         using var readLease = ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(sourceKey, cancellationToken);
         using var ownedScope = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(sourceKey);
-        using var encryptedStream = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var encryptedStream = new FileStream(sourcePath, StorageVolumeProfiler.CreateReadFileStreamOptions(sourcePath, FileAccessPattern.Sequential));
         encryptedStream.ReadExactly(originalEncryptedPrefix);
         encryptedStream.Position = 0;
 
@@ -1021,11 +1021,12 @@ public static partial class UnityFsBundleRepacker
                 $"Failed to decrypt bundle '{Path.GetFileName(sourcePath)}' using profile '{matchedProfile.Id}'.");
         }
 
+        int copyBufferSize = Math.Max(DefaultChunkSize, StorageVolumeProfiler.GetProfileForPath(sourcePath).SequentialBufferBytes);
         using (transformed)
-        using (var dst = new FileStream(decryptedTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, DefaultChunkSize, FileOptions.SequentialScan))
+        using (var dst = new FileStream(decryptedTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, copyBufferSize, FileOptions.SequentialScan))
         {
             transformed.Position = 0;
-            byte[] buf = ArrayPool<byte>.Shared.Rent(DefaultChunkSize);
+            byte[] buf = ArrayPool<byte>.Shared.Rent(copyBufferSize);
             try
             {
                 int read;
@@ -1049,7 +1050,7 @@ public static partial class UnityFsBundleRepacker
         out Dictionary<string, string> nodeSha256,
         CancellationToken cancellationToken)
     {
-        using var fs = new FileStream(plainBundlePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan);
+        using var fs = new FileStream(plainBundlePath, StorageVolumeProfiler.CreateReadFileStreamOptions(plainBundlePath, FileAccessPattern.Sequential));
         using var reader = FileReader.OpenPlain(plainBundlePath, fs);
         using var bundle = OpenStreamingBundle(reader, fs.Length);
         plannedNodes = new List<PlannedNode>(bundle.DirectoryNodes.Count);
@@ -1072,7 +1073,7 @@ public static partial class UnityFsBundleRepacker
         Dictionary<string, string> expectedNodeSha256,
         CancellationToken cancellationToken)
     {
-        using var fs = File.Open(encryptedFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var fs = new FileStream(encryptedFilePath, StorageVolumeProfiler.CreateReadFileStreamOptions(encryptedFilePath, FileAccessPattern.Sequential));
         Stream? decrypted = DecryptionHelper.CheckAndDecryptStream(fs, logicalOutputPath, out string? providerId, out _);
         if (decrypted == null || ReferenceEquals(decrypted, fs) || string.IsNullOrEmpty(providerId))
         {
@@ -1257,7 +1258,7 @@ public static partial class UnityFsBundleRepacker
     public static uint ComputeBundleUncompressedCrc32(string bundlePath)
     {
         bundlePath = Path.GetFullPath(bundlePath);
-        using (var fs = new FileStream(bundlePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan))
+        using (var fs = new FileStream(bundlePath, StorageVolumeProfiler.CreateReadFileStreamOptions(bundlePath, FileAccessPattern.Sequential)))
         using (var plainReader = FileReader.OpenPlain(bundlePath, fs))
         {
             if (plainReader.FileType == FileType.BundleFile)

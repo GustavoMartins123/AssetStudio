@@ -41,7 +41,11 @@ namespace AssetStudio
 
         private readonly object handleLock = new object();
         private readonly string? registryKey;
-        private SafeFileHandle? safeFileHandle;
+        private readonly CentralFileHandlePool? pool;
+        private CentralFileHandlePool.PoolEntry? poolEntry;
+        private SafeFileHandle? unpooledHandle;
+        private SafeFileHandle? pinnedHandle;
+        private bool hasPinnedLease;
         private int refCount;
         private int ownerDisposed;
 
@@ -51,19 +55,26 @@ namespace AssetStudio
 
         public bool IsDisposed => Volatile.Read(ref refCount) <= 0;
 
+        internal bool IsUnpooled => unpooledHandle != null;
+
         public bool IsHandleCreated
         {
             get
             {
-                var h = Volatile.Read(ref safeFileHandle);
-                return h != null && !h.IsClosed && !h.IsInvalid;
+                var h = Volatile.Read(ref unpooledHandle) ?? Volatile.Read(ref pinnedHandle);
+                if (h != null && !h.IsClosed && !h.IsInvalid)
+                {
+                    return true;
+                }
+
+                return pool != null && poolEntry != null && pool.IsEntryOpen(poolEntry);
             }
         }
 
         public SafeFileHandle SafeFileHandle => EnsureHandle();
 
         public SharedFileHandle(string filePath)
-            : this(filePath, NormalizePathKey(filePath), initialRefCount: 1, hasExplicitOwner: true)
+            : this(filePath, NormalizePathKey(filePath), initialRefCount: 1, hasExplicitOwner: true, CentralFileHandlePool.Default)
         {
             lock (RegistryLock)
             {
@@ -74,7 +85,12 @@ namespace AssetStudio
             }
         }
 
-        private SharedFileHandle(string filePath, string? registryKey, int initialRefCount, bool hasExplicitOwner)
+        private SharedFileHandle(
+            string filePath,
+            string? registryKey,
+            int initialRefCount,
+            bool hasExplicitOwner,
+            CentralFileHandlePool pool)
         {
             if (string.IsNullOrWhiteSpace(filePath))
             {
@@ -83,8 +99,33 @@ namespace AssetStudio
 
             FilePath = filePath;
             this.registryKey = registryKey;
+            this.pool = pool;
+            this.poolEntry = pool.AcquireEntry(filePath);
             refCount = initialRefCount;
             ownerDisposed = hasExplicitOwner ? 0 : 1;
+        }
+
+        private SharedFileHandle(SafeFileHandle safeFileHandle, string filePath)
+        {
+            ArgumentNullException.ThrowIfNull(safeFileHandle);
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                throw new ArgumentException("File path must not be empty.", nameof(filePath));
+            }
+
+            FilePath = filePath;
+            unpooledHandle = safeFileHandle;
+            refCount = 1;
+            ownerDisposed = 0;
+        }
+
+        /// <summary>
+        /// Wraps an already-opened handle directly outside the centralized handle pool so it stays
+        /// pinned until all references are released (for example, <c>DeleteOnClose</c> temporary files).
+        /// </summary>
+        public static SharedFileHandle CreateUnpooled(SafeFileHandle safeFileHandle, string filePath)
+        {
+            return new SharedFileHandle(safeFileHandle, filePath);
         }
 
         /// <summary>
@@ -106,7 +147,7 @@ namespace AssetStudio
                     return existing;
                 }
 
-                var created = new SharedFileHandle(filePath, key, initialRefCount: 1, hasExplicitOwner: false);
+                var created = new SharedFileHandle(filePath, key, initialRefCount: 1, hasExplicitOwner: false, CentralFileHandlePool.Default);
                 ActiveHandles[key] = created;
                 return created;
             }
@@ -116,6 +157,44 @@ namespace AssetStudio
         /// Acquires a shared reference wrapped in a single-use disposable <see cref="Lease"/>.
         /// </summary>
         public static Lease AcquireLease(string filePath) => new Lease(Acquire(filePath));
+
+        /// <summary>
+        /// Acquires a transient pool lease for lock-free, evictable <see cref="RandomAccess"/> reads.
+        /// Returns <c>false</c> for unpooled or disposed handles.
+        /// </summary>
+        internal bool TryAcquireLease(out CentralFileHandlePool.HandleLease lease)
+        {
+            if (Volatile.Read(ref refCount) <= 0 || unpooledHandle != null || pool == null)
+            {
+                lease = default;
+                return false;
+            }
+
+            CentralFileHandlePool.PoolEntry? entry = Volatile.Read(ref poolEntry);
+            if (entry == null)
+            {
+                lease = default;
+                return false;
+            }
+
+            try
+            {
+                lease = pool.AcquireLease(entry);
+                if (Volatile.Read(ref refCount) <= 0)
+                {
+                    lease.Dispose();
+                    lease = default;
+                    return false;
+                }
+
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                lease = default;
+                return false;
+            }
+        }
 
         /// <summary>
         /// Increments the reference count. Callers must pair each call with <see cref="Release"/>,
@@ -157,7 +236,17 @@ namespace AssetStudio
                 throw new ObjectDisposedException(nameof(SharedFileHandle));
             }
 
-            var existing = Volatile.Read(ref safeFileHandle);
+            var direct = Volatile.Read(ref unpooledHandle);
+            if (direct != null)
+            {
+                if (direct.IsClosed || direct.IsInvalid)
+                {
+                    throw new ObjectDisposedException(nameof(SharedFileHandle));
+                }
+                return direct;
+            }
+
+            var existing = Volatile.Read(ref pinnedHandle);
             if (existing != null && !existing.IsClosed && !existing.IsInvalid)
             {
                 return existing;
@@ -170,28 +259,32 @@ namespace AssetStudio
                     throw new ObjectDisposedException(nameof(SharedFileHandle));
                 }
 
-                existing = safeFileHandle;
+                existing = pinnedHandle;
                 if (existing != null && !existing.IsClosed && !existing.IsInvalid)
                 {
                     return existing;
                 }
 
-                var opened = File.OpenHandle(
-                    FilePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    FileOptions.RandomAccess);
+                var activePool = pool;
+                var activeEntry = Volatile.Read(ref poolEntry);
+                if (activePool == null || activeEntry == null)
+                {
+                    throw new ObjectDisposedException(nameof(SharedFileHandle));
+                }
+
+                var lease = activePool.AcquireLease(activeEntry);
+                var opened = lease.Handle;
 
                 lock (RegistryLock)
                 {
                     if (Volatile.Read(ref refCount) <= 0)
                     {
-                        opened.Dispose();
+                        lease.Dispose();
                         throw new ObjectDisposedException(nameof(SharedFileHandle));
                     }
 
-                    Volatile.Write(ref safeFileHandle, opened);
+                    hasPinnedLease = true;
+                    Volatile.Write(ref pinnedHandle, opened);
                     return opened;
                 }
             }
@@ -199,7 +292,10 @@ namespace AssetStudio
 
         public int Release()
         {
-            SafeFileHandle? handleToDispose = null;
+            SafeFileHandle? unpooledToDispose = null;
+            CentralFileHandlePool? poolToRelease = null;
+            CentralFileHandlePool.PoolEntry? entryToRelease = null;
+            bool releasePinnedLease = false;
             int remaining;
             lock (RegistryLock)
             {
@@ -219,12 +315,25 @@ namespace AssetStudio
                         ActiveHandles.Remove(registryKey);
                     }
 
-                    handleToDispose = Volatile.Read(ref safeFileHandle);
-                    Volatile.Write(ref safeFileHandle, null);
+                    unpooledToDispose = Interlocked.Exchange(ref unpooledHandle, null);
+                    Volatile.Write(ref pinnedHandle, null);
+                    releasePinnedLease = hasPinnedLease;
+                    hasPinnedLease = false;
+                    poolToRelease = pool;
+                    entryToRelease = Interlocked.Exchange(ref poolEntry, null);
                 }
             }
 
-            handleToDispose?.Dispose();
+            if (poolToRelease != null && entryToRelease != null)
+            {
+                if (releasePinnedLease)
+                {
+                    poolToRelease.ReleaseLease(entryToRelease);
+                }
+                poolToRelease.ReleaseEntry(entryToRelease);
+            }
+
+            unpooledToDispose?.Dispose();
             return remaining;
         }
 
