@@ -695,8 +695,9 @@ namespace AssetStudio.CLI
                             assetsManager.LoadFolder(fullInput, cancellationToken);
 
                             var newErrorDiags = CollectNewErrorDiagnostics(assetsManager, beforeDiagCount);
-                            var failedFilePaths = new HashSet<string>(
-                                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                            var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                            var failedFilePaths = new HashSet<string>(pathComparer);
+                            var failedRawPaths = new HashSet<string>(pathComparer);
 
                             foreach (var diag in newErrorDiags)
                             {
@@ -704,12 +705,18 @@ namespace AssetStudio.CLI
                                 string diagTarget = string.IsNullOrWhiteSpace(diag.FilePath) ? rawInput : diag.FilePath!;
                                 if (!string.IsNullOrWhiteSpace(diag.FilePath))
                                 {
+                                    string normalizedRaw = TrimLeadingCurrentDir(diag.FilePath.Replace('\\', '/'));
                                     try
                                     {
                                         failedFilePaths.Add(Path.GetFullPath(diag.FilePath));
                                     }
-                                    catch
+                                    catch (Exception ex) when (ex is not OperationCanceledException)
                                     {
+                                        failedRawPaths.Add(normalizedRaw);
+                                        stderr.WriteLine(CliDiagnosticFormatting.FormatError(
+                                            ex,
+                                            AssetOperationStage.Read,
+                                            $"Warning: failed to normalize diagnostic path '{diag.FilePath}'"));
                                     }
                                 }
                                 stderr.WriteLine($"Warning: [{diag.Code}] {diagTarget}: {diag.Message}");
@@ -739,7 +746,8 @@ namespace AssetStudio.CLI
 
                             foreach (var kvp in dirHashes.OrderBy(static e => e.Value.RelativePath, StringComparer.Ordinal))
                             {
-                                bool fileFailed = failedFilePaths.Contains(kvp.Key);
+                                bool fileFailed = failedFilePaths.Contains(kvp.Key)
+                                    || MatchesFailedRawPath(failedRawPaths, kvp.Key, kvp.Value.RelativePath);
                                 failedManifestInputs.Add(new CliManifestInputFile
                                 {
                                     InputArgument = rawInput,
@@ -750,6 +758,83 @@ namespace AssetStudio.CLI
                                     Status = fileFailed ? "Failed" : "Loaded",
                                     Error = fileFailed ? "Failed while loading directory input." : null
                                 });
+                            }
+
+                            static string TrimLeadingCurrentDir(string path)
+                            {
+                                while (path.StartsWith("./", StringComparison.Ordinal))
+                                {
+                                    path = path[2..];
+                                }
+
+                                return path;
+                            }
+
+                            static string TrimLeadingCurrentDirAndSlashes(string path)
+                            {
+                                while (true)
+                                {
+                                    if (path.StartsWith("./", StringComparison.Ordinal))
+                                    {
+                                        path = path[2..];
+                                    }
+                                    else if (path.StartsWith('/'))
+                                    {
+                                        path = path[1..];
+                                    }
+                                    else
+                                    {
+                                        return path;
+                                    }
+                                }
+                            }
+
+                            static bool MatchesFailedRawPath(
+                                HashSet<string> rawPaths,
+                                string fullPathKey,
+                                string relativePath)
+                            {
+                                if (rawPaths.Count == 0)
+                                {
+                                    return false;
+                                }
+
+                                var pathComparison = OperatingSystem.IsWindows()
+                                    ? StringComparison.OrdinalIgnoreCase
+                                    : StringComparison.Ordinal;
+                                string normalizedFull = fullPathKey.Replace('\\', '/');
+                                string normalizedRel = TrimLeadingCurrentDir(relativePath.Replace('\\', '/'));
+                                if (rawPaths.Contains(normalizedFull) || rawPaths.Contains(normalizedRel))
+                                {
+                                    return true;
+                                }
+
+                                foreach (string raw in rawPaths)
+                                {
+                                    string trimmedRaw = TrimLeadingCurrentDirAndSlashes(raw.Replace('\\', '/'));
+                                    if (trimmedRaw.Length == 0)
+                                    {
+                                        continue;
+                                    }
+
+                                    if (!trimmedRaw.Contains('/', StringComparison.Ordinal))
+                                    {
+                                        if (!normalizedRel.Contains('/', StringComparison.Ordinal)
+                                            && string.Equals(normalizedRel, trimmedRaw, pathComparison))
+                                        {
+                                            return true;
+                                        }
+
+                                        continue;
+                                    }
+
+                                    if (normalizedFull.EndsWith("/" + trimmedRaw, pathComparison))
+                                    {
+                                        return true;
+                                    }
+                                }
+
+                                return false;
                             }
                         }
                         catch (OperationCanceledException)

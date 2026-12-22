@@ -435,7 +435,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error scanning '{targetPath}': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, $"Error scanning '{targetPath}'"));
                 return ExitRuntimeError;
             }
         }
@@ -714,7 +714,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error listing '{targetPath}': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, $"Error listing '{targetPath}'"));
                 return ExitRuntimeError;
             }
         }
@@ -890,7 +890,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error inspecting '{targetPath}': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, $"Error inspecting '{targetPath}'"));
                 return ExitRuntimeError;
             }
         }
@@ -1245,7 +1245,7 @@ namespace AssetStudio.CLI
             catch (Exception ex)
             {
                 sw.Stop();
-                stderr.WriteLine($"Error exporting '{targetPath}': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Export, $"Error exporting '{targetPath}'"));
                 if (!string.IsNullOrWhiteSpace(reportPath) || structuredJsonStdout)
                 {
                     var failReport = CliExportAutomation.BuildFailureReport(

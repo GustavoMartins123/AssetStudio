@@ -614,6 +614,11 @@ public static class CliRecipeRunner
             recipeSha256 = CliWritePolicy.ComputeFileSha256(fullRecipePath, cancellationToken);
             recipe = CliRecipeDocument.LoadFromFile(fullRecipePath);
         }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Recipe loading cancelled.");
+            return (int)CliExitCode.Cancelled;
+        }
         catch (Exception ex)
         {
             stderr.WriteLine($"Error: failed to load recipe '{recipePath}': {ex.Message}");

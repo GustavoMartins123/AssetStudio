@@ -417,7 +417,7 @@ internal static class CliAddressablesCommands
             }
             else
             {
-                stderr.WriteLine($"Addressables verification failed: {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, "Addressables verification failed"));
             }
             return CliRunner.ExitRuntimeError;
         }
@@ -594,7 +594,7 @@ internal static class CliAddressablesCommands
             }
             else
             {
-                stderr.WriteLine($"Addressables update failed: {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Write, "Addressables update failed"));
             }
             return CliRunner.ExitRuntimeError;
         }

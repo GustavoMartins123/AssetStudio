@@ -559,7 +559,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error running 'deps': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, "Error running 'deps'"));
                 sw.Stop();
                 WriteFailureManifest(
                     manifestPath,
@@ -874,7 +874,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error running 'impact': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, "Error running 'impact'"));
                 sw.Stop();
                 WriteFailureManifest(
                     manifestPath,
@@ -1292,7 +1292,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error creating snapshot: {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Write, "Error creating snapshot"));
                 sw.Stop();
                 WriteFailureManifest(
                     manifestPath,
@@ -1588,7 +1588,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error verifying snapshot '{inputPath}': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, $"Error verifying snapshot '{inputPath}'"));
                 return (int)CliExitCode.RuntimeError;
             }
         }
@@ -1892,7 +1892,7 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
-                stderr.WriteLine($"Error comparing '{baselinePath}' and '{targetPath}': {ex.Message}");
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Read, $"Error comparing '{baselinePath}' and '{targetPath}'"));
                 sw.Stop();
                 WriteFailureManifest(
                     manifestPath,

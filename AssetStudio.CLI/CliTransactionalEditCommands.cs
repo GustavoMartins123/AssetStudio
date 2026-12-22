@@ -908,7 +908,7 @@ public static class CliTransactionalEditCommands
         }
         catch (Exception ex)
         {
-            stderr.WriteLine($"Error inspecting/recovering journals in '{journalDir}': {ex.Message}");
+            stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Write, $"Error inspecting/recovering journals in '{journalDir}'"));
             return CliRunner.ExitRuntimeError;
         }
     }
@@ -972,7 +972,7 @@ public static class CliTransactionalEditCommands
         }
         catch (Exception ex)
         {
-            stderr.WriteLine($"Error running '{commandName}': {ex.Message}");
+            stderr.WriteLine(CliDiagnosticFormatting.FormatError(ex, AssetOperationStage.Write, $"Error running '{commandName}'"));
             return CliRunner.ExitRuntimeError;
         }
     }

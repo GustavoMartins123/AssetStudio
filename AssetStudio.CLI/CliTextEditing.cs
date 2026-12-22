@@ -138,8 +138,12 @@ internal static class CliTextEditing
             {
                 DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(fullInput));
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(
+                    ex,
+                    AssetOperationStage.Read,
+                    "Warning: failed to load local decryption profiles/plugins"));
             }
 
             (long resolvedPathId, string? resolvedEntry, string? resolvedName) = ResolveTargetTextAsset(

@@ -163,7 +163,9 @@ namespace AssetStudio.CLI
                     break;
                 case AudioClip audio:
                     AddStreamError(audio.m_Source,
-                        resourceError == null ? "AudioClip contains no audio payload." : $"AudioClip payload could not be read: {resourceError.Message}",
+                        resourceError == null
+                            ? "AudioClip contains no audio payload."
+                            : CliDiagnosticFormatting.FormatError(resourceError, AssetOperationStage.Read, "AudioClip payload could not be read"),
                         "EmptyAsset");
                     break;
                 case VideoClip clip:

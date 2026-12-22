@@ -275,6 +275,7 @@ public static class CliComputeShaderCommands
             CliRunner.LoadPath(assetsManager, inputPath, cancellationToken);
 
             long inspectedCount = 0;
+            long succeededCount = 0;
             long failedCount = 0;
             int processed = 0;
 
@@ -326,7 +327,11 @@ public static class CliComputeShaderCommands
                         continue;
                     }
 
-                    if (!report.Success)
+                    if (report.Success)
+                    {
+                        succeededCount++;
+                    }
+                    else
                     {
                         failedCount++;
                     }
@@ -377,8 +382,8 @@ public static class CliComputeShaderCommands
             }
             else if (format == ComputeOutputFormat.Ndjson)
             {
-                int exit = failedCount == 0 ? CliRunner.ExitSuccess : (inspectedCount > failedCount ? CliRunner.ExitPartialFailure : CliRunner.ExitRuntimeError);
-                string status = failedCount == 0 ? "Completed" : (inspectedCount > failedCount ? "Partial" : "Failed");
+                int exit = failedCount == 0 ? CliRunner.ExitSuccess : (succeededCount > 0 ? CliRunner.ExitPartialFailure : CliRunner.ExitRuntimeError);
+                string status = failedCount == 0 ? "Completed" : (succeededCount > 0 ? "Partial" : "Failed");
                 ndjsonWriter!.WriteSummary(
                     new
                     {
@@ -403,7 +408,7 @@ public static class CliComputeShaderCommands
             {
                 return CliRunner.ExitSuccess;
             }
-            return inspectedCount > failedCount ? CliRunner.ExitPartialFailure : CliRunner.ExitRuntimeError;
+            return succeededCount > 0 ? CliRunner.ExitPartialFailure : CliRunner.ExitRuntimeError;
         }
         catch (OperationCanceledException)
         {

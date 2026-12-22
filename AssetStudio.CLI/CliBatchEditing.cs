@@ -83,8 +83,12 @@ internal static class CliBatchEditing
             {
                 DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(input));
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                stderr.WriteLine(CliDiagnosticFormatting.FormatError(
+                    ex,
+                    AssetOperationStage.Read,
+                    "Warning: failed to load local decryption profiles/plugins"));
             }
 
             var parsedItems = ParseBatchSpecFile(specPath, input);

@@ -407,6 +407,11 @@ internal static class CliModdingCommands
             stdout.WriteLine($"Created mod patch package '{manifest.Name}' ({manifest.Id} v{manifest.Version}): {manifest.Entries.Count} file(s) -> {Path.GetFullPath(outputPath)}");
             return CliRunner.ExitSuccess;
         }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mod pack cancelled.");
+            return CliRunner.ExitCancelled;
+        }
         catch (Exception ex)
         {
             stderr.WriteLine($"Mod pack failed: {ex.Message}");
@@ -452,6 +457,11 @@ internal static class CliModdingCommands
             }
             return report.IsCompatible || report.IsAlreadyApplied ? CliRunner.ExitSuccess : CliRunner.ExitPartialFailure;
         }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mod validate cancelled.");
+            return CliRunner.ExitCancelled;
+        }
         catch (Exception ex)
         {
             stderr.WriteLine($"Mod validate failed: {ex.Message}");
@@ -486,6 +496,11 @@ internal static class CliModdingCommands
             stdout.WriteLine($"Applied mod '{result.Manifest.ModName}' ({result.Manifest.ModId} v{result.Manifest.ModVersion}): {result.Manifest.Entries.Count} file(s). Restore manifest: {result.RestoreManifestPath}");
             return CliRunner.ExitSuccess;
         }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mod apply cancelled.");
+            return CliRunner.ExitCancelled;
+        }
         catch (Exception ex)
         {
             stderr.WriteLine($"Mod apply failed: {ex.Message}");
@@ -513,6 +528,11 @@ internal static class CliModdingCommands
             var result = ModPackageUseCases.RestoreModPatchPackage(restoreManifestPath, targetRoot, deleteBackup);
             stdout.WriteLine($"Restored {result.RestoredFileCount} overridden file(s) and removed {result.RemovedAddedFileCount} added file(s) using {result.RestoreManifestPath}");
             return CliRunner.ExitSuccess;
+        }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mod restore cancelled.");
+            return CliRunner.ExitCancelled;
         }
         catch (Exception ex)
         {
@@ -701,6 +721,11 @@ internal static class CliModdingCommands
                 }
             }
             return conflicts.Count == 0 ? CliRunner.ExitSuccess : CliRunner.ExitPartialFailure;
+        }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mod conflicts check cancelled.");
+            return CliRunner.ExitCancelled;
         }
         catch (Exception ex)
         {

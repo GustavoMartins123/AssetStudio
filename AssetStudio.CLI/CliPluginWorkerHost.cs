@@ -281,8 +281,9 @@ public static class CliPluginWorkerHost
         }
         catch (Exception ex)
         {
-            var diag = new ExtensionDiagnostic("EXT_OOP_WORKER_FAULT", ExtensionDiagnosticSeverity.Error, $"{ex.GetType().Name}: {ex.Message}", Detail: ex.StackTrace);
-            await WriteRpcErrorAsync(rpcStdout, responseJsonFile, hasId ? requestId : null, -32000, diag.Message, diag.Code, ExtensionOperationStatus.Faulted, new[] { diag }, null).ConfigureAwait(false);
+            string detail = DiagnosticExceptionClassifier.FormatExceptionDetails(ex);
+            var diag = new ExtensionDiagnostic("EXT_OOP_WORKER_FAULT", ExtensionDiagnosticSeverity.Error, $"{ex.GetType().Name}: {ex.Message}", Detail: detail);
+            await WriteRpcErrorAsync(rpcStdout, responseJsonFile, hasId ? requestId : null, -32000, diag.Message, diag.Code, ExtensionOperationStatus.Faulted, new[] { diag }, detail).ConfigureAwait(false);
             return CliRunner.ExitSuccess;
         }
     }
@@ -574,7 +575,7 @@ public static class CliPluginWorkerHost
             catch (TargetInvocationException tie) when (tie.InnerException is not null)
             {
                 Exception inner = tie.InnerException;
-                var diag = new ExtensionDiagnostic("EXT_OOP_WORKER_FAULT", ExtensionDiagnosticSeverity.Error, $"Plugin '{manifest.Id}' threw {inner.GetType().Name} in constructor: {inner.Message}", manifest.Id, inner.StackTrace);
+                var diag = new ExtensionDiagnostic("EXT_OOP_WORKER_FAULT", ExtensionDiagnosticSeverity.Error, $"Plugin '{manifest.Id}' threw {inner.GetType().Name} in constructor: {inner.Message}", manifest.Id, DiagnosticExceptionClassifier.FormatExceptionDetails(inner));
                 return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
             }
 
@@ -629,7 +630,7 @@ public static class CliPluginWorkerHost
                 ExtensionDiagnosticSeverity.Error,
                 $"Isolated plugin '{manifest.Id}' threw {ex.GetType().Name}: {ex.Message}",
                 manifest.Id,
-                ex.StackTrace);
+                DiagnosticExceptionClassifier.FormatExceptionDetails(ex));
             opContext.Diagnostics.Add(diag);
             return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, opContext.Diagnostics.Snapshot(), null);
         }
@@ -921,7 +922,7 @@ public static class CliPluginWorkerHost
                     return UnsupportedContract(manifest.Id, nameof(IExtensionAssetEditor));
                 }
 
-                ExtensionAssetDescriptor asset = EnrichEditorAssetMetadata(ParseAssetDescriptor(p), p, inputPayloadFile);
+                ExtensionAssetDescriptor asset = EnrichEditorAssetMetadata(ParseAssetDescriptor(p), p, inputPayloadFile, opContext.Diagnostics);
                 string operationKind = GetOptionalString(p, "operationKind") ?? string.Empty;
                 IReadOnlyDictionary<string, string>? arguments = ReadStringDictionary(p, "arguments");
                 using OwnedBufferLease inputLease = await LoadInputBufferLeaseAsync(p, inputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
@@ -1100,7 +1101,8 @@ public static class CliPluginWorkerHost
     private static ExtensionAssetDescriptor EnrichEditorAssetMetadata(
         ExtensionAssetDescriptor asset,
         JsonElement payload,
-        string? inputPayloadFile)
+        string? inputPayloadFile,
+        ExtensionDiagnosticSink? diagnostics = null)
     {
         var metadata = asset.Metadata != null
             ? new Dictionary<string, string>(asset.Metadata, StringComparer.Ordinal)
@@ -1187,8 +1189,18 @@ public static class CliPluginWorkerHost
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                ClassifiedExceptionDiagnostic classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
+                diagnostics?.Add(new ExtensionDiagnostic(
+                    classified.Code,
+                    ExtensionDiagnosticSeverity.Warning,
+                    CliDiagnosticFormatting.FormatError(
+                        ex,
+                        AssetOperationStage.Read,
+                        $"Warning: failed to enrich editor asset metadata for '{containerPath}'"),
+                    containerPath,
+                    DiagnosticExceptionClassifier.FormatExceptionDetails(ex)));
             }
         }
 
