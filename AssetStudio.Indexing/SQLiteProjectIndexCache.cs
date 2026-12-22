@@ -164,10 +164,21 @@ namespace AssetStudio.Indexing
                 Interlocked.Exchange(ref _innerLease, null)?.Dispose();
             }
         }
+
+        private struct PooledDbTrackingState
+        {
+            public long Generation;
+            public int ActiveOpens;
+            public bool HasPooledConnection;
+        }
+
         private static readonly ConcurrentDictionary<string, long> s_dbWriteGenerations =
             new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, int> s_dbActiveOwners =
             new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, PooledDbTrackingState> s_pooledDbStates =
+            new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+        private static long s_nextPooledDbGeneration;
         private static readonly object s_dbLifecycleLock = new();
         private readonly string _cacheDir;
         private readonly bool _caseSensitivePaths;
@@ -175,6 +186,7 @@ namespace AssetStudio.Indexing
         private readonly StringComparison _pathComparison;
         private readonly ConcurrentDictionary<string, byte> _initializedDbs;
         private readonly ConcurrentDictionary<string, byte> _ownedDbPaths;
+        private readonly ConcurrentDictionary<string, long> _mutatedDbPaths;
         private readonly object _initLock = new object();
         private readonly ConcurrentDictionary<string, long> _projectIdCache = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, CachedSemanticCacheStatus> _semanticStatusCache = new(StringComparer.Ordinal);
@@ -218,6 +230,7 @@ namespace AssetStudio.Indexing
             _pathComparison = _caseSensitivePaths ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
             _initializedDbs = new ConcurrentDictionary<string, byte>(_pathComparer);
             _ownedDbPaths = new ConcurrentDictionary<string, byte>(_pathComparer);
+            _mutatedDbPaths = new ConcurrentDictionary<string, long>(_pathComparer);
             _readConnectionPools = new ConcurrentDictionary<string, ReadConnectionPoolBucket>(_pathComparer);
             Directory.CreateDirectory(_cacheDir);
         }
@@ -1197,37 +1210,69 @@ namespace AssetStudio.Indexing
                 return;
             }
 
-            using (var writeConn = new SqliteConnection(BuildWriteConnectionString(dbPath, pooling: true)))
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            var hadTrackedEntry = false;
+            var capturedGeneration = 0L;
+            lock (s_dbLifecycleLock)
+            {
+                if (s_pooledDbStates.TryGetValue(normalizedDbPath, out var state))
+                {
+                    hadTrackedEntry = true;
+                    capturedGeneration = state.Generation;
+                }
+            }
+
+            using (var writeConn = new SqliteConnection(BuildWriteConnectionString(normalizedDbPath, pooling: true)))
             {
                 SqliteConnection.ClearPool(writeConn);
             }
             using (var rawDefaultConn = new SqliteConnection(new SqliteConnectionStringBuilder
             {
-                DataSource = dbPath
+                DataSource = normalizedDbPath
             }.ToString()))
             {
                 SqliteConnection.ClearPool(rawDefaultConn);
             }
             using (var defaultConn = new SqliteConnection(new SqliteConnectionStringBuilder
             {
-                DataSource = dbPath,
+                DataSource = normalizedDbPath,
                 Pooling = true
             }.ToString()))
             {
                 SqliteConnection.ClearPool(defaultConn);
             }
-            using (var readConn = new SqliteConnection(BuildReadConnectionString(dbPath, pooling: true)))
+            using (var readConn = new SqliteConnection(BuildReadConnectionString(normalizedDbPath, pooling: true)))
             {
                 SqliteConnection.ClearPool(readConn);
             }
             using (var rwConn = new SqliteConnection(new SqliteConnectionStringBuilder
             {
-                DataSource = dbPath,
+                DataSource = normalizedDbPath,
                 Mode = SqliteOpenMode.ReadWrite,
                 Pooling = true
             }.ToString()))
             {
                 SqliteConnection.ClearPool(rwConn);
+            }
+
+            if (hadTrackedEntry)
+            {
+                lock (s_dbLifecycleLock)
+                {
+                    if (s_pooledDbStates.TryGetValue(normalizedDbPath, out var state)
+                        && state.Generation == capturedGeneration)
+                    {
+                        if (state.ActiveOpens == 0)
+                        {
+                            s_pooledDbStates.Remove(normalizedDbPath);
+                        }
+                        else
+                        {
+                            state.HasPooledConnection = false;
+                            s_pooledDbStates[normalizedDbPath] = state;
+                        }
+                    }
+                }
             }
         }
 
@@ -1419,8 +1464,10 @@ namespace AssetStudio.Indexing
             var normalized = NormalizeDbPath(dbPath);
             lock (s_dbLifecycleLock)
             {
-                s_dbWriteGenerations.AddOrUpdate(normalized, 1L, static (_, current) => current + 1L);
+                var nextGeneration = s_dbWriteGenerations.AddOrUpdate(normalized, 1L, static (_, current) => current + 1L);
+                _mutatedDbPaths[normalized] = nextGeneration;
             }
+
             InvalidateSemanticStatusCacheForDb(dbPath);
         }
 
@@ -1563,16 +1610,65 @@ namespace AssetStudio.Indexing
                     TrackOwnedDbPath(dbPath);
                     return;
                 }
+            }
 
-                if (InitializeDatabaseByPath(dbPath))
+            using (AcquireDbWriteLock(dbPath))
+            {
+                lock (_initLock)
+                {
+                    if (_initializedDbs.ContainsKey(dbPath) && File.Exists(dbPath))
+                    {
+                        TrackOwnedDbPath(dbPath);
+                        return;
+                    }
+                }
+
+                var initialized = InitializeDatabaseByPathLocked(dbPath, keepConnectionOpen: false, out _);
+                UpdateInitializedDatabaseState(dbPath, initialized);
+            }
+        }
+
+        private SqliteConnection EnsureInitializedAndOpenWriteConnectionLocked(string dbPath)
+        {
+            bool alreadyInitialized;
+            lock (_initLock)
+            {
+                alreadyInitialized = _initializedDbs.ContainsKey(dbPath) && File.Exists(dbPath);
+            }
+
+            if (alreadyInitialized)
+            {
+                TrackOwnedDbPath(dbPath);
+                return CreateConnectionByDbPath(dbPath);
+            }
+
+            var initialized = InitializeDatabaseByPathLocked(dbPath, keepConnectionOpen: true, out var reusableConn);
+            UpdateInitializedDatabaseState(dbPath, initialized);
+            if (reusableConn != null)
+            {
+                return reusableConn;
+            }
+
+            return CreateConnectionByDbPath(dbPath);
+        }
+
+        private void UpdateInitializedDatabaseState(string dbPath, bool initialized)
+        {
+            lock (_initLock)
+            {
+                if (initialized)
                 {
                     _initializedDbs[dbPath] = 0;
-                    TrackOwnedDbPath(dbPath);
                 }
                 else
                 {
                     _initializedDbs.TryRemove(dbPath, out _);
                 }
+            }
+
+            if (initialized)
+            {
+                TrackOwnedDbPath(dbPath);
             }
         }
 
@@ -1632,14 +1728,77 @@ namespace AssetStudio.Indexing
             return CreateConnectionByDbPathCore(dbPath, initializePageSize: false, pooling: pooling);
         }
 
+        private static void BeginPooledOpen(string normalizedDbPath)
+        {
+            lock (s_dbLifecycleLock)
+            {
+                s_pooledDbStates.TryGetValue(normalizedDbPath, out var state);
+                state.Generation = ++s_nextPooledDbGeneration;
+                state.ActiveOpens++;
+                s_pooledDbStates[normalizedDbPath] = state;
+            }
+        }
+
+        private static void CompletePooledOpen(string normalizedDbPath, bool openSucceeded)
+        {
+            lock (s_dbLifecycleLock)
+            {
+                if (!s_pooledDbStates.TryGetValue(normalizedDbPath, out var state))
+                {
+                    if (openSucceeded)
+                    {
+                        s_pooledDbStates[normalizedDbPath] = new PooledDbTrackingState
+                        {
+                            Generation = ++s_nextPooledDbGeneration,
+                            HasPooledConnection = true
+                        };
+                    }
+
+                    return;
+                }
+
+                if (state.ActiveOpens > 0)
+                {
+                    state.ActiveOpens--;
+                }
+
+                if (openSucceeded)
+                {
+                    state.Generation = ++s_nextPooledDbGeneration;
+                    state.HasPooledConnection = true;
+                    s_pooledDbStates[normalizedDbPath] = state;
+                }
+                else if (state.ActiveOpens == 0 && !state.HasPooledConnection)
+                {
+                    s_pooledDbStates.Remove(normalizedDbPath);
+                }
+                else
+                {
+                    s_pooledDbStates[normalizedDbPath] = state;
+                }
+            }
+        }
+
         private static SqliteConnection CreateConnectionByDbPathCore(string dbPath, bool initializePageSize, bool pooling)
         {
-            var conn = new SqliteConnection(BuildWriteConnectionString(dbPath, pooling));
-            conn.DefaultTimeout = WriteBusyTimeoutSeconds;
-            conn.Open();
-            using var pragma = conn.CreateCommand();
-            pragma.CommandText = initializePageSize
-                ? $@"
+            string? pooledDbKey = null;
+            if (pooling)
+            {
+                pooledDbKey = NormalizeDbPath(dbPath);
+                BeginPooledOpen(pooledDbKey);
+            }
+
+            var openSucceeded = false;
+            SqliteConnection? conn = null;
+            try
+            {
+                conn = new SqliteConnection(BuildWriteConnectionString(pooledDbKey ?? dbPath, pooling));
+                conn.DefaultTimeout = WriteBusyTimeoutSeconds;
+                conn.Open();
+                openSucceeded = true;
+                using var pragma = conn.CreateCommand();
+                pragma.CommandText = initializePageSize
+                    ? $@"
                     PRAGMA page_size = {DefaultPageSizeBytes};
                     PRAGMA foreign_keys = ON;
                     PRAGMA busy_timeout = {WriteBusyTimeoutSeconds * 1000};
@@ -1647,15 +1806,32 @@ namespace AssetStudio.Indexing
                     PRAGMA temp_store = MEMORY;
                     PRAGMA cache_size = {ConnectionCacheSizeKiB};
                     PRAGMA mmap_size = {ConnectionMmapSizeBytes};"
-                : $@"
+                    : $@"
                     PRAGMA foreign_keys = ON;
                     PRAGMA busy_timeout = {WriteBusyTimeoutSeconds * 1000};
                     PRAGMA synchronous = NORMAL;
                     PRAGMA temp_store = MEMORY;
                     PRAGMA cache_size = {ConnectionCacheSizeKiB};
                     PRAGMA mmap_size = {ConnectionMmapSizeBytes};";
-            pragma.ExecuteNonQuery();
-            return conn;
+                pragma.ExecuteNonQuery();
+                return conn;
+            }
+            catch
+            {
+                if (conn != null)
+                {
+                    DisposeQuietly(conn);
+                }
+
+                throw;
+            }
+            finally
+            {
+                if (pooledDbKey != null)
+                {
+                    CompletePooledOpen(pooledDbKey, openSucceeded);
+                }
+            }
         }
 
         internal SqliteConnection CreateReadConnection(string folderPath)
@@ -1677,10 +1853,20 @@ namespace AssetStudio.Indexing
 
         private static SqliteConnection CreateReadConnectionCore(string dbPath, bool pooling)
         {
-            var conn = new SqliteConnection(BuildReadConnectionString(dbPath, pooling));
+            string? pooledDbKey = null;
+            if (pooling)
+            {
+                pooledDbKey = NormalizeDbPath(dbPath);
+                BeginPooledOpen(pooledDbKey);
+            }
+
+            var openSucceeded = false;
+            SqliteConnection? conn = null;
             try
             {
+                conn = new SqliteConnection(BuildReadConnectionString(pooledDbKey ?? dbPath, pooling));
                 conn.Open();
+                openSucceeded = true;
                 using var pragma = conn.CreateCommand();
                 pragma.CommandText = $@"
                     PRAGMA query_only = ON;
@@ -1693,8 +1879,19 @@ namespace AssetStudio.Indexing
             }
             catch
             {
-                DisposeQuietly(conn);
+                if (conn != null)
+                {
+                    DisposeQuietly(conn);
+                }
+
                 throw;
+            }
+            finally
+            {
+                if (pooledDbKey != null)
+                {
+                    CompletePooledOpen(pooledDbKey, openSucceeded);
+                }
             }
         }
 
@@ -1874,11 +2071,65 @@ namespace AssetStudio.Indexing
                     result.Add(NormalizeDbPath(path));
                 }
             }
+            foreach (var path in _mutatedDbPaths.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    result.Add(NormalizeDbPath(path));
+                }
+            }
 
             return result;
         }
 
-        private static void CheckpointWalAndClearOwnedPools(string dbPath, int busyTimeoutSeconds = 5)
+        private static bool HasPooledConnectionsForDb(string normalizedDbPath)
+        {
+            lock (s_dbLifecycleLock)
+            {
+                return s_pooledDbStates.ContainsKey(normalizedDbPath);
+            }
+        }
+
+        private void ClearPooledConnectionsIfTracked(string dbPath)
+        {
+            if (string.IsNullOrWhiteSpace(dbPath))
+            {
+                return;
+            }
+
+            var normalized = NormalizeDbPath(dbPath);
+            if (!HasPooledConnectionsForDb(normalized))
+            {
+                return;
+            }
+
+            ClearConnectionPoolsForDb(normalized);
+        }
+
+        private static bool HasNonEmptyWalFile(string fullPath)
+        {
+            try
+            {
+                var walInfo = new FileInfo(fullPath + "-wal");
+                return walInfo.Exists && walInfo.Length > 0;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool ShouldCheckpointWalOnClose(string fullPath, bool isMutated)
+        {
+            if (HasNonEmptyWalFile(fullPath))
+            {
+                return true;
+            }
+
+            return isMutated && File.Exists(fullPath + "-shm");
+        }
+
+        private void CheckpointWalAndClearOwnedPools(string dbPath, int busyTimeoutSeconds = 5)
         {
             if (string.IsNullOrWhiteSpace(dbPath))
             {
@@ -1886,7 +2137,10 @@ namespace AssetStudio.Indexing
             }
 
             var fullPath = NormalizeDbPath(dbPath);
-            if (File.Exists(fullPath))
+            var hasMutationEntry = _mutatedDbPaths.TryGetValue(fullPath, out var mutatedGeneration);
+            var needsCheckpoint = ShouldCheckpointWalOnClose(fullPath, hasMutationEntry);
+            var checkpointCleared = !needsCheckpoint;
+            if (needsCheckpoint && File.Exists(fullPath))
             {
                 try
                 {
@@ -1901,14 +2155,32 @@ namespace AssetStudio.Indexing
                     conn.Open();
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-                    cmd.ExecuteNonQuery();
+                    using var reader = cmd.ExecuteReader();
+                    var hasRow = reader.Read();
+                    var busy = hasRow && reader.FieldCount > 0 && !reader.IsDBNull(0) ? reader.GetInt32(0) : 0;
+                    var logFrames = hasRow && reader.FieldCount > 1 && !reader.IsDBNull(1) ? reader.GetInt32(1) : 0;
+                    var checkpointedFrames = hasRow && reader.FieldCount > 2 && !reader.IsDBNull(2) ? reader.GetInt32(2) : 0;
+
+                    checkpointCleared = hasRow
+                        && busy == 0
+                        && (logFrames <= 0 || checkpointedFrames >= logFrames)
+                        && !HasNonEmptyWalFile(fullPath);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    checkpointCleared = false;
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: fullPath);
+                    Logger.Warning(
+                        $"[{classified.Code}] SQLite WAL checkpoint on close failed for {fullPath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
-            ClearConnectionPoolsForDb(fullPath);
+            if (hasMutationEntry && checkpointCleared)
+            {
+                _mutatedDbPaths.TryRemove(new KeyValuePair<string, long>(fullPath, mutatedGeneration));
+            }
+
+            ClearPooledConnectionsIfTracked(fullPath);
         }
 
         private void StopAndDrainBackgroundWriter()
@@ -1986,7 +2258,7 @@ namespace AssetStudio.Indexing
 
                 foreach (var ownedDb in ownedDbs)
                 {
-                    ClearConnectionPoolsForDb(ownedDb);
+                    ClearPooledConnectionsIfTracked(ownedDb);
                 }
 
                 if (clearAllProcessPools)
@@ -2002,11 +2274,7 @@ namespace AssetStudio.Indexing
                     InvalidateBucket(bucket);
                 }
 
-                ClearConnectionPoolsForDb(normalizedDbPath);
-                if (!string.Equals(normalizedDbPath, dbPath, _pathComparison))
-                {
-                    ClearConnectionPoolsForDb(dbPath);
-                }
+                ClearPooledConnectionsIfTracked(normalizedDbPath);
             }
         }
 
@@ -2183,83 +2451,107 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private bool InitializeDatabaseByPath(string dbPath)
+        private bool InitializeDatabaseByPathLocked(string dbPath, bool keepConnectionOpen, out SqliteConnection? openConnection)
         {
+            openConnection = null;
             try
             {
-                using (AcquireDbWriteLock(dbPath))
+                for (var attempt = 0; attempt < 2; attempt++)
                 {
-                    for (var attempt = 0; attempt < 2; attempt++)
+                    SqliteConnection? conn = null;
+                    try
                     {
-                        try
+                        if (HasReadConnectionPoolBucket(dbPath))
                         {
-                            if (HasReadConnectionPoolBucket(dbPath))
-                            {
-                                InvalidateReadConnectionPool(dbPath);
-                            }
-
-                            if (File.Exists(dbPath) && !HasValidSqliteHeader(dbPath))
-                            {
-                                RecoverCorruptDatabaseLocked(dbPath, "SQLite database header is truncated or invalid.", cause: null);
-                            }
-
-                            var isNewOrEmptyDb = !File.Exists(dbPath) || new FileInfo(dbPath).Length == 0;
-                            var migrationResult = MigrateAndEnsureSchemaAtomically(
-                                dbPath,
-                                _cacheDir,
-                                _caseSensitivePaths,
-                                isNewOrEmptyDb ? DefaultPageSizeBytes : 0,
-                                WriteBusyTimeoutSeconds);
-
-                            if (migrationResult.Outcome is SqliteMigrationOutcome.Migrated
-                                or SqliteMigrationOutcome.RebuiltLegacy
-                                or SqliteMigrationOutcome.RebuiltFromFutureVersion)
-                            {
-                                InvalidateProjectIdCacheForDb(dbPath);
-                                NotifyDatabaseMutated(dbPath);
-                                InvalidateReadConnectionPool(dbPath);
-                                MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
-                            }
-
-                            using (var conn = CreateConnectionByDbPathCore(dbPath, initializePageSize: false, pooling: false))
-                            {
-                                using (var pragma = conn.CreateCommand())
-                                {
-                                    pragma.CommandText = @"
-                                        PRAGMA journal_mode = WAL;
-                                        PRAGMA synchronous = NORMAL;
-                                        PRAGMA wal_autocheckpoint = 1000;";
-                                    pragma.ExecuteNonQuery();
-                                }
-
-                                // Idempotent additive column/table guards for existing v16 caches.
-                                EnsureV16SceneTablesAndIndexes(conn, transaction: null);
-                                EnsureIndexingCheckpointTables(conn, transaction: null);
-                                EnsureReferenceLookupIndexes(conn, tx: null);
-
-                                TryOptimizeDatabase(conn, "database initialization");
-                            }
-
-                            return true;
+                            InvalidateReadConnectionPool(dbPath);
                         }
-                        catch (SqliteException ex) when (IsSqliteCorruptionException(ex) && attempt == 0)
+
+                        if (File.Exists(dbPath) && !HasValidSqliteHeader(dbPath))
                         {
-                            RecoverCorruptDatabaseLocked(
-                                dbPath,
-                                $"SQLite database corruption detected during initialization (code {ex.SqliteErrorCode}): {ex.Message}",
-                                ex);
+                            RecoverCorruptDatabaseLocked(dbPath, "SQLite database header is truncated or invalid.", cause: null);
                         }
-                        catch (SqliteAtomicMigrationException migrationEx) when (migrationEx.InnerException is SqliteException sqliteEx && IsSqliteCorruptionException(sqliteEx) && attempt == 0)
+
+                        var isNewOrEmptyDb = !File.Exists(dbPath) || new FileInfo(dbPath).Length == 0;
+                        var migrationResult = MigrateAndEnsureSchemaAtomically(
+                            dbPath,
+                            _cacheDir,
+                            _caseSensitivePaths,
+                            isNewOrEmptyDb ? DefaultPageSizeBytes : 0,
+                            WriteBusyTimeoutSeconds);
+
+                        if (migrationResult.Outcome is SqliteMigrationOutcome.Migrated
+                            or SqliteMigrationOutcome.RebuiltLegacy
+                            or SqliteMigrationOutcome.RebuiltFromFutureVersion)
                         {
-                            RecoverCorruptDatabaseLocked(
-                                dbPath,
-                                $"SQLite database corruption detected during schema migration (code {sqliteEx.SqliteErrorCode}): {sqliteEx.Message}",
-                                sqliteEx);
+                            InvalidateProjectIdCacheForDb(dbPath);
+                            NotifyDatabaseMutated(dbPath);
+                            InvalidateReadConnectionPool(dbPath);
+                            MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
+                        }
+
+                        conn = CreateConnectionByDbPathCore(dbPath, initializePageSize: false, pooling: false);
+                        using (var pragma = conn.CreateCommand())
+                        {
+                            pragma.CommandText = @"
+                                PRAGMA journal_mode = WAL;
+                                PRAGMA synchronous = NORMAL;
+                                PRAGMA wal_autocheckpoint = 1000;";
+                            pragma.ExecuteNonQuery();
+                        }
+
+                        // Idempotent additive column/table guards for existing v16 caches.
+                        EnsureV16SceneTablesAndIndexes(conn, transaction: null);
+                        EnsureIndexingCheckpointTables(conn, transaction: null);
+                        EnsureReferenceLookupIndexes(conn, tx: null);
+
+                        if (keepConnectionOpen)
+                        {
+                            openConnection = conn;
+                            conn = null;
+                        }
+                        else
+                        {
+                            TryOptimizeDatabase(conn, "database initialization");
+                        }
+
+                        return true;
+                    }
+                    catch (SqliteException ex) when (IsSqliteCorruptionException(ex) && attempt == 0)
+                    {
+                        if (conn != null)
+                        {
+                            DisposeQuietly(conn);
+                            conn = null;
+                        }
+
+                        RecoverCorruptDatabaseLocked(
+                            dbPath,
+                            $"SQLite database corruption detected during initialization (code {ex.SqliteErrorCode}): {ex.Message}",
+                            ex);
+                    }
+                    catch (SqliteAtomicMigrationException migrationEx) when (migrationEx.InnerException is SqliteException sqliteEx && IsSqliteCorruptionException(sqliteEx) && attempt == 0)
+                    {
+                        if (conn != null)
+                        {
+                            DisposeQuietly(conn);
+                            conn = null;
+                        }
+
+                        RecoverCorruptDatabaseLocked(
+                            dbPath,
+                            $"SQLite database corruption detected during schema migration (code {sqliteEx.SqliteErrorCode}): {sqliteEx.Message}",
+                            sqliteEx);
+                    }
+                    finally
+                    {
+                        if (conn != null)
+                        {
+                            DisposeQuietly(conn);
                         }
                     }
-
-                    return false;
                 }
+
+                return false;
             }
             catch (Exception ex)
             {
@@ -2356,6 +2648,75 @@ namespace AssetStudio.Indexing
         private static bool IsDatabaseBusy(SqliteException ex)
         {
             return ex.SqliteErrorCode == 5 || ex.SqliteErrorCode == 6;
+        }
+
+        private void TryCheckpointWalTruncateOrPassive(SqliteConnection conn, string dbPath, string context)
+        {
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            var generationBeforeCheckpoint = GetDatabaseWriteGeneration(normalizedDbPath);
+            var busyTimeoutReset = false;
+            var fallbackToPassive = false;
+            try
+            {
+                // Avoid stalling the write lock behind concurrent readers; fall back to PASSIVE immediately when busy.
+                using (var timeoutCmd = conn.CreateCommand())
+                {
+                    timeoutCmd.CommandText = "PRAGMA busy_timeout = 0;";
+                    timeoutCmd.ExecuteNonQuery();
+                    busyTimeoutReset = true;
+                }
+
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                using var reader = cmd.ExecuteReader();
+                var hasRow = reader.Read();
+                var busy = hasRow && reader.FieldCount > 0 && !reader.IsDBNull(0) ? reader.GetInt32(0) : 0;
+                var logFrames = hasRow && reader.FieldCount > 1 && !reader.IsDBNull(1) ? reader.GetInt32(1) : 0;
+                var checkpointedFrames = hasRow && reader.FieldCount > 2 && !reader.IsDBNull(2) ? reader.GetInt32(2) : 0;
+
+                if (hasRow
+                    && busy == 0
+                    && (logFrames <= 0 || checkpointedFrames >= logFrames)
+                    && !HasNonEmptyWalFile(normalizedDbPath))
+                {
+                    _mutatedDbPaths.TryRemove(new KeyValuePair<string, long>(normalizedDbPath, generationBeforeCheckpoint));
+                }
+                else
+                {
+                    fallbackToPassive = true;
+                }
+            }
+            catch (SqliteException ex) when (IsDatabaseBusy(ex))
+            {
+                fallbackToPassive = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"SQLite WAL truncate checkpoint for {context} failed: {ex.Message}");
+            }
+            finally
+            {
+                if (busyTimeoutReset && conn.State == ConnectionState.Open)
+                {
+                    try
+                    {
+                        using var restoreCmd = conn.CreateCommand();
+                        restoreCmd.CommandText = $"PRAGMA busy_timeout = {WriteBusyTimeoutSeconds * 1000};";
+                        restoreCmd.ExecuteNonQuery();
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: normalizedDbPath);
+                        Logger.Warning(
+                            $"[{classified.Code}] Failed to restore SQLite busy_timeout for {context}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    }
+                }
+            }
+
+            if (fallbackToPassive)
+            {
+                TryCheckpointWal(conn, context);
+            }
         }
 
         private static void TryCheckpointWal(SqliteConnection conn, string context)

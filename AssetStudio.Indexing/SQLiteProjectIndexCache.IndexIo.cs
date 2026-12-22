@@ -499,7 +499,6 @@ namespace AssetStudio.Indexing
             var stagedIdxPath = string.Empty;
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                EnsureInitialized(folderPath);
                 stagedIdxPath = string.Empty;
                 try
                 {
@@ -518,7 +517,7 @@ namespace AssetStudio.Indexing
                     using (AcquireDbWriteLock(dbPath))
                     {
                         reporter.Report("Opening SQLite connection", force: true);
-                        using (var conn = CreateConnectionByDbPath(dbPath))
+                        using (var conn = EnsureInitializedAndOpenWriteConnectionLocked(dbPath))
                         {
                             InvalidateProjectIdCacheForDb(dbPath);
                             long committedProjectId;
@@ -651,7 +650,7 @@ namespace AssetStudio.Indexing
                             reporter.Report("Analyzing SQLite statistics", force: true);
                             TryAnalyzeDatabase(conn, "index cache");
                             reporter.Report("Checkpointing SQLite WAL", force: true);
-                            TryCheckpointWal(conn, "index cache");
+                            TryCheckpointWalTruncateOrPassive(conn, dbPath, "index cache");
 
                             reporter.Report("Staging mmap .idx sidecar", force: true);
                             var stagedOk = MmapProjectIndexSidecar.TryStageSidecar(
