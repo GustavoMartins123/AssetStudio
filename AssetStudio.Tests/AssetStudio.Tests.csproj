@@ -33,6 +33,10 @@
     <ProjectReference Include="..\AssetStudio.CLI\AssetStudio.CLI.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="($([MSBuild]::IsOSPlatform('Linux')) or '$(RuntimeIdentifier)' == 'linux-x64') and Exists('$(MSBuildProjectDirectory)\..\AssetStudio.Avalonia\Libraries\x64\ffmpeg')">
+    <None Include="..\AssetStudio.Avalonia\Libraries\x64\ffmpeg\**\*" Link="x64\ffmpeg\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll" DestinationFolder="$(TargetDir)x86" Condition="Exists('$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll" DestinationFolder="$(TargetDir)x64" Condition="Exists('$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll')" />

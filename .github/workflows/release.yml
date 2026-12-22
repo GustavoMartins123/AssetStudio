@@ -28,7 +28,7 @@ jobs:
   build-windows-x64:
     name: Build Windows x64
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -159,12 +159,21 @@ jobs:
       - name: Set up Blender
         uses: ./.github/actions/setup-blender
 
-      - name: Run Tests
-        timeout-minutes: 15
+      - name: Set up SPIRV-Tools (spirv-val)
+        uses: ./.github/actions/setup-spirv-tools
+
+      - name: Build Tests
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
-        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+        run: dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+
+      - name: Run Tests
+        timeout-minutes: 25
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
 
       - name: Upload Test Results
         if: always()
@@ -241,7 +250,7 @@ jobs:
   build-linux-x64:
     name: Build Linux x64
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Check out source
@@ -367,12 +376,22 @@ jobs:
       - name: Set up Blender
         uses: ./.github/actions/setup-blender
 
-      - name: Run Tests
-        timeout-minutes: 15
+      - name: Set up SPIRV-Tools (spirv-val)
+        uses: ./.github/actions/setup-spirv-tools
+
+      - name: Build Tests
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
-        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+        run: dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+
+      - name: Run Tests
+        timeout-minutes: 25
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+          ASSETSTUDIO_FFMPEG_DIR: ${{ github.workspace }}/AssetStudio.Avalonia/Libraries/x64/ffmpeg
+        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
 
       - name: Upload Test Results
         if: always()

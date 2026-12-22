@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
 
     steps:
       - name: Check out source
@@ -60,6 +60,9 @@ jobs:
       - name: Set up Blender
         uses: ./.github/actions/setup-blender
 
+      - name: Set up SPIRV-Tools (spirv-val)
+        uses: ./.github/actions/setup-spirv-tools
+
       - name: Architectural Fitness Guards
         env:
           MSBUILDDISABLENODEREUSE: '1'
@@ -67,10 +70,11 @@ jobs:
         run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --filter "FullyQualifiedName~MainWindowPureMvvmTests|FullyQualifiedName~ArchitecturalGovernanceAndLifecycleTests|FullyQualifiedName~SolutionArchitectureAndSdkParityTests|FullyQualifiedName~CoreLayerBoundaryTests|FullyQualifiedName~MvvmAndCompositionRootTests"
 
       - name: Run Tests
-        timeout-minutes: 15
+        timeout-minutes: 25
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+          ASSETSTUDIO_FFMPEG_DIR: ${{ github.workspace }}/AssetStudio.Avalonia/Libraries/x64/ffmpeg
         run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
 
       - name: Architecture & Complexity Metrics (Advisory)

@@ -1,0 +1,91 @@
+name: Set up SPIRV-Tools
+description: Installs spirv-val (Khronos SPIRV-Tools) and adds it to PATH for DXBC and DXIL SPIR-V validation tests.
+
+runs:
+  using: composite
+  steps:
+    - name: Cache SPIRV-Tools (Windows)
+      id: spirv-cache
+      if: runner.os == 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/spirv-tools
+        key: spirv-val-1.4.370.0-${{ runner.os }}-x64
+
+    - name: Download and install SPIRV-Tools (Windows)
+      if: runner.os == 'Windows' && steps.spirv-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $ProgressPreference = "SilentlyContinue"
+        $installer = Join-Path $env:RUNNER_TEMP "vulkansdk-1.4.370.0.exe"
+        $sdkDir = Join-Path $env:RUNNER_TEMP "vulkan-sdk-tmp"
+        $toolsDir = Join-Path $env:RUNNER_TEMP "spirv-tools"
+        try {
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe" -OutFile $installer
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
+          if ($hash -ne "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102") {
+            throw "Vulkan SDK download hash $hash does not match expected SHA-256."
+          }
+          if (Test-Path -LiteralPath $sdkDir) {
+            Remove-Item -LiteralPath $sdkDir -Recurse -Force
+          }
+          $process = Start-Process -FilePath $installer -ArgumentList @("--root", "`"$sdkDir`"", "--accept-licenses", "--default-answer", "--confirm-command", "install") -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "Vulkan SDK silent install failed with exit code $($process.ExitCode)."
+          }
+          $binDir = Join-Path $sdkDir "Bin"
+          $exe = $null
+          if (Test-Path -LiteralPath $binDir) {
+            $exe = Get-ChildItem -LiteralPath $binDir -File -Filter "spirv-val.exe" | Select-Object -First 1
+          }
+          if ($null -eq $exe) {
+            $exe = Get-ChildItem -LiteralPath $sdkDir -Recurse -File -Filter "spirv-val.exe" |
+              Sort-Object { $_.FullName.Length } |
+              Select-Object -First 1
+          }
+          if ($null -eq $exe) {
+            throw "spirv-val.exe was not found after installing Vulkan SDK."
+          }
+          if (Test-Path -LiteralPath $toolsDir) {
+            Remove-Item -LiteralPath $toolsDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination $toolsDir -Force
+          Get-ChildItem -LiteralPath $exe.Directory.FullName -File -Filter "*.dll" | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $toolsDir -Force
+          }
+        }
+        finally {
+          if (Test-Path -LiteralPath $sdkDir) {
+            Remove-Item -LiteralPath $sdkDir -Recurse -Force
+          }
+          if (Test-Path -LiteralPath $installer) {
+            Remove-Item -LiteralPath $installer -Force
+          }
+        }
+
+    - name: Locate and verify SPIRV-Tools (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $toolsDir = Join-Path $env:RUNNER_TEMP "spirv-tools"
+        $exe = Join-Path $toolsDir "spirv-val.exe"
+        if (-not (Test-Path -LiteralPath $exe)) {
+          throw "spirv-val.exe was not found in '$toolsDir'."
+        }
+        & $exe --version
+        if ($LASTEXITCODE -ne 0) {
+          throw "spirv-val --version failed with exit code $LASTEXITCODE."
+        }
+        $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Install SPIRV-Tools (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends spirv-tools
+        spirv-val --version

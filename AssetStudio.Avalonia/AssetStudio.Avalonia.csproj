@@ -78,6 +78,10 @@
     <Content Include="Assets\WalkAvatar.glb" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup Condition="($([MSBuild]::IsOSPlatform('Linux')) or '$(RuntimeIdentifier)' == 'linux-x64') and Exists('$(MSBuildProjectDirectory)\Libraries\x64\ffmpeg')">
+    <None Include="Libraries\x64\ffmpeg\**\*" Link="x64\ffmpeg\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+  </ItemGroup>
+
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">
     <PropertyGroup>
       <_MacOsHostArch Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">arm64</_MacOsHostArch>

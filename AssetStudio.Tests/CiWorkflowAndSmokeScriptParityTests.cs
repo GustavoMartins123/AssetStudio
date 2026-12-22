@@ -400,4 +400,73 @@ public sealed class CiWorkflowAndSmokeScriptParityTests
             c.Condition.Contains("'$(_ShouldPublishMacOsX64)' == 'true'", StringComparison.Ordinal) &&
             c.Condition.Contains("'$(_PublishMacOsNativeArch)' == 'x64'", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void CiWorkflows_SetupSpirvTools_AndExposeFfmpegDirOnLinuxTestRuns()
+    {
+        var actionYaml = ReadRepoFile(".github", "actions", "setup-spirv-tools", "action.yml");
+        Assert.False(string.IsNullOrWhiteSpace(actionYaml), "setup-spirv-tools/action.yml is empty.");
+        var actionLines = actionYaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        for (int i = 0; i < actionLines.Length; i++)
+        {
+            var line = actionLines[i];
+            if (line.Length == 0 || line.TrimStart().StartsWith('#'))
+            {
+                continue;
+            }
+            int leadingWhitespace = line.Length - line.TrimStart().Length;
+            Assert.False(
+                line.Take(leadingWhitespace).Contains('\t'),
+                $"setup-spirv-tools/action.yml:{i + 1} uses tabs for YAML indentation.");
+        }
+
+        Assert.Contains("using: composite", actionYaml, StringComparison.Ordinal);
+        Assert.Contains("spirv-val --version", actionYaml, StringComparison.Ordinal);
+        Assert.Contains("05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102", actionYaml, StringComparison.Ordinal);
+        Assert.Contains("spirv-tools", ExtractSection(actionYaml, "runner.os == 'Linux'", null), StringComparison.Ordinal);
+
+        var buildYaml = ReadRepoFile(".github", "workflows", "build.yml");
+        var avaloniaYaml = ReadRepoFile(".github", "workflows", "avalonia.yml");
+        var releaseYaml = ReadRepoFile(".github", "workflows", "release.yml");
+        AssertBasicYamlIntegrity(buildYaml, "build.yml");
+        AssertBasicYamlIntegrity(avaloniaYaml, "avalonia.yml");
+        AssertBasicYamlIntegrity(releaseYaml, "release.yml");
+
+        var releaseWin = ExtractSection(releaseYaml, "\n  build-windows-x64:", "\n  build-linux-x64:");
+        var releaseLinux = ExtractSection(releaseYaml, "\n  build-linux-x64:", "\n  build-macos:");
+
+        foreach (var (name, section) in new[]
+        {
+            ("build.yml", buildYaml),
+            ("avalonia.yml", avaloniaYaml),
+            ("release.yml build-windows-x64", releaseWin),
+            ("release.yml build-linux-x64", releaseLinux)
+        })
+        {
+            int spirvIdx = section.IndexOf("uses: ./.github/actions/setup-spirv-tools", StringComparison.Ordinal);
+            int runTestsIdx = section.IndexOf("- name: Run Tests", StringComparison.Ordinal);
+            Assert.True(
+                spirvIdx >= 0 && runTestsIdx > spirvIdx,
+                $"{name} must invoke ./.github/actions/setup-spirv-tools before Run Tests.");
+        }
+
+        foreach (var (name, section) in new[]
+        {
+            ("avalonia.yml", avaloniaYaml),
+            ("release.yml build-linux-x64", releaseLinux)
+        })
+        {
+            int stageFfmpegIdx = section.IndexOf("--stage-ffmpeg-only", StringComparison.Ordinal);
+            int runTestsIdx = section.IndexOf("- name: Run Tests", StringComparison.Ordinal);
+            Assert.True(
+                stageFfmpegIdx >= 0 && runTestsIdx > stageFfmpegIdx,
+                $"{name} must run --stage-ffmpeg-only before Run Tests.");
+
+            var runTestsSection = ExtractSection(section, "- name: Run Tests", "\n      - name:");
+            Assert.Contains(
+                "ASSETSTUDIO_FFMPEG_DIR:",
+                runTestsSection,
+                StringComparison.Ordinal);
+        }
+    }
 }

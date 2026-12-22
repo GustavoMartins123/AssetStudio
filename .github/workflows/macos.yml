@@ -20,7 +20,7 @@ jobs:
           - { runner: macos-15, rid: osx-arm64, arch: arm64, macho_arch: arm64 }
           - { runner: macos-15-intel, rid: osx-x64, arch: x64, macho_arch: x86_64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Check out source
@@ -89,7 +89,7 @@ jobs:
           fi
 
       - name: Restore, build, and run macOS runtime and updater tests
-        timeout-minutes: 15
+        timeout-minutes: 25
         shell: bash
         env:
           MSBUILDDISABLENODEREUSE: '1'
