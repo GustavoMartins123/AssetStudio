@@ -110,6 +110,7 @@ public sealed class SavedFilterQueryEntry
 public sealed class WorkspaceProductivityStore
 {
     public const int MaxRecentAssetsPerProject = 50;
+    private const int CurrentSchemaVersion = 4;
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -979,34 +980,184 @@ public sealed class WorkspaceProductivityStore
 
     private void LoadCore()
     {
+        if (!File.Exists(_storePath))
+        {
+            _document = new WorkspaceProductivityDocument();
+            return;
+        }
+
+        string json;
         try
         {
-            if (!File.Exists(_storePath))
+            json = File.ReadAllText(_storePath, Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to read workspace productivity store '{_storePath}': {ex.Message}");
+            _document = new WorkspaceProductivityDocument();
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            _document = new WorkspaceProductivityDocument();
+            return;
+        }
+
+        WorkspaceProductivityDocument? loaded;
+        try
+        {
+            loaded = JsonSerializer.Deserialize<WorkspaceProductivityDocument>(json, SerializerOptions);
+        }
+        catch (Exception ex)
+        {
+            var backupPath = TryPreserveBackupFile(_storePath, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Failed to parse workspace productivity store '{_storePath}'; preserved backup at '{backupPath}' and recovered with empty state: {ex.Message}"
+                : $"Failed to parse workspace productivity store '{_storePath}'; failed to create backup and recovered with empty state: {ex.Message}");
+            _document = new WorkspaceProductivityDocument();
+            return;
+        }
+
+        if (loaded == null)
+        {
+            var backupPath = TryPreserveBackupFile(_storePath, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Workspace productivity store '{_storePath}' deserialized to null; preserved backup at '{backupPath}' and recovered with empty state."
+                : $"Workspace productivity store '{_storePath}' deserialized to null; failed to create backup and recovered with empty state.");
+            _document = new WorkspaceProductivityDocument();
+            return;
+        }
+
+        if (loaded.SchemaVersion > CurrentSchemaVersion)
+        {
+            var backupPath = TryPreserveBackupFile(_storePath, $"future-v{loaded.SchemaVersion}");
+            Logger.Warning(backupPath != null
+                ? $"Workspace productivity store '{_storePath}' uses unsupported future schemaVersion {loaded.SchemaVersion} (max supported {CurrentSchemaVersion}); preserved backup at '{backupPath}' and loaded empty state."
+                : $"Workspace productivity store '{_storePath}' uses unsupported future schemaVersion {loaded.SchemaVersion} (max supported {CurrentSchemaVersion}); failed to create backup and loaded empty state.");
+            _document = new WorkspaceProductivityDocument();
+            return;
+        }
+
+        _document = SanitizeDocument(loaded);
+    }
+
+    internal static string? TryPreserveBackupFile(string sourcePath, string reasonTag)
+    {
+        try
+        {
+            if (!File.Exists(sourcePath))
             {
-                _document = new WorkspaceProductivityDocument();
-                return;
+                return null;
             }
 
-            var json = File.ReadAllText(_storePath, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(json))
+            var primaryBackupPath = $"{sourcePath}.{reasonTag}.bak";
+            if (File.Exists(primaryBackupPath) && FilesHaveIdenticalContent(sourcePath, primaryBackupPath))
             {
-                _document = new WorkspaceProductivityDocument();
-                return;
+                return primaryBackupPath;
             }
 
-            var loaded = JsonSerializer.Deserialize<WorkspaceProductivityDocument>(json, SerializerOptions);
-            _document = SanitizeDocument(loaded);
+            if (!File.Exists(primaryBackupPath))
+            {
+                try
+                {
+                    File.Copy(sourcePath, primaryBackupPath, overwrite: false);
+                    return primaryBackupPath;
+                }
+                catch (IOException) when (File.Exists(primaryBackupPath))
+                {
+                    if (FilesHaveIdenticalContent(sourcePath, primaryBackupPath))
+                    {
+                        return primaryBackupPath;
+                    }
+                }
+            }
+
+            var fileName = Path.GetFileName(sourcePath);
+            var directory = Path.GetDirectoryName(sourcePath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                directory = ".";
+            }
+
+            var fallbackPattern = $"{fileName}.{reasonTag}-*.bak";
+            foreach (var candidatePath in Directory.EnumerateFiles(directory, fallbackPattern))
+            {
+                if (FilesHaveIdenticalContent(sourcePath, candidatePath))
+                {
+                    return candidatePath;
+                }
+            }
+
+            var fallbackPath = $"{sourcePath}.{reasonTag}-{DateTime.UtcNow.Ticks}.bak";
+            try
+            {
+                File.Copy(sourcePath, fallbackPath, overwrite: false);
+                return fallbackPath;
+            }
+            catch (IOException) when (File.Exists(fallbackPath))
+            {
+                if (FilesHaveIdenticalContent(sourcePath, fallbackPath))
+                {
+                    return fallbackPath;
+                }
+
+                var uniqueFallbackPath = $"{sourcePath}.{reasonTag}-{DateTime.UtcNow.Ticks}-{Guid.NewGuid():N}.bak";
+                File.Copy(sourcePath, uniqueFallbackPath, overwrite: false);
+                return uniqueFallbackPath;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to preserve backup copy for '{sourcePath}': {ex.Message}");
+            return null;
+        }
+    }
+
+    private static bool FilesHaveIdenticalContent(string leftPath, string rightPath)
+    {
+        try
+        {
+            using var left = new FileStream(leftPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var right = new FileStream(rightPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (left.Length != right.Length)
+            {
+                return false;
+            }
+
+            const int bufferSize = 8192;
+            var leftBuf = new byte[bufferSize];
+            var rightBuf = new byte[bufferSize];
+            while (true)
+            {
+                var leftRead = left.ReadAtLeast(leftBuf, bufferSize, throwOnEndOfStream: false);
+                var rightRead = right.ReadAtLeast(rightBuf, bufferSize, throwOnEndOfStream: false);
+                if (leftRead != rightRead)
+                {
+                    return false;
+                }
+
+                if (leftRead == 0)
+                {
+                    return true;
+                }
+
+                if (!leftBuf.AsSpan(0, leftRead).SequenceEqual(rightBuf.AsSpan(0, rightRead)))
+                {
+                    return false;
+                }
+            }
         }
         catch
         {
-            _document = new WorkspaceProductivityDocument();
+            return false;
         }
     }
 
     private static WorkspaceProductivityDocument SanitizeDocument(WorkspaceProductivityDocument? raw)
     {
         var sanitized = new WorkspaceProductivityDocument();
-        if (raw == null)
+        if (raw == null || raw.SchemaVersion > CurrentSchemaVersion)
         {
             return sanitized;
         }
@@ -1263,7 +1414,7 @@ public sealed class WorkspaceProductivityStore
 
     private sealed class WorkspaceProductivityDocument
     {
-        public int SchemaVersion { get; set; } = 4;
+        public int SchemaVersion { get; set; } = CurrentSchemaVersion;
         public List<AssetBookmarkEntry> Bookmarks { get; set; } = new();
         public List<RecentAssetEntry> RecentAssets { get; set; } = new();
         public List<SavedFilterQueryEntry> SavedFilterQueries { get; set; } = new();

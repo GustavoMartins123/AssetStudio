@@ -41,6 +41,8 @@ public sealed class SessionRestorePlan
 
 public sealed class SessionRecoveryService : IDisposable
 {
+    private const int CurrentSchemaVersion = 1;
+
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
@@ -123,7 +125,7 @@ public sealed class SessionRecoveryService : IDisposable
         {
             _activeSession = new SessionRecoveryState
             {
-                SchemaVersion = 1,
+                SchemaVersion = CurrentSchemaVersion,
                 SessionId = Guid.NewGuid().ToString("N"),
                 ProcessId = Environment.ProcessId,
                 ProjectKey = WorkspaceProductivityStore.NormalizeProjectKey(projectKey),
@@ -174,7 +176,7 @@ public sealed class SessionRecoveryService : IDisposable
 
             _activeSession ??= new SessionRecoveryState
             {
-                SchemaVersion = 1,
+                SchemaVersion = CurrentSchemaVersion,
                 SessionId = Guid.NewGuid().ToString("N"),
                 ProcessId = Environment.ProcessId,
                 StartedUtc = DateTime.UtcNow,
@@ -359,7 +361,7 @@ public sealed class SessionRecoveryService : IDisposable
         {
             _activeSession ??= new SessionRecoveryState
             {
-                SchemaVersion = 1,
+                SchemaVersion = CurrentSchemaVersion,
                 SessionId = Guid.NewGuid().ToString("N"),
                 ProcessId = Environment.ProcessId,
                 StartedUtc = DateTime.UtcNow,
@@ -559,26 +561,66 @@ public sealed class SessionRecoveryService : IDisposable
 
     private SessionRecoveryState? ReadStateUnsafe()
     {
-        try
-        {
-            if (!File.Exists(_checkpointPath))
-            {
-                return null;
-            }
-
-            var json = File.ReadAllText(_checkpointPath, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                return null;
-            }
-
-            var parsed = JsonSerializer.Deserialize<SessionRecoveryState>(json, SerializerOptions);
-            return parsed?.Clone();
-        }
-        catch
+        if (!File.Exists(_checkpointPath))
         {
             return null;
         }
+
+        string json;
+        try
+        {
+            json = File.ReadAllText(_checkpointPath, Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to read session recovery checkpoint '{_checkpointPath}': {ex.Message}");
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        SessionRecoveryState? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize<SessionRecoveryState>(json, SerializerOptions);
+        }
+        catch (Exception ex)
+        {
+            var backupPath = WorkspaceProductivityStore.TryPreserveBackupFile(_checkpointPath, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Failed to parse session recovery checkpoint '{_checkpointPath}'; preserved backup at '{backupPath}': {ex.Message}"
+                : $"Failed to parse session recovery checkpoint '{_checkpointPath}'; failed to create backup: {ex.Message}");
+            return null;
+        }
+
+        if (parsed == null)
+        {
+            var backupPath = WorkspaceProductivityStore.TryPreserveBackupFile(_checkpointPath, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Session recovery checkpoint '{_checkpointPath}' deserialized to null; preserved backup at '{backupPath}'."
+                : $"Session recovery checkpoint '{_checkpointPath}' deserialized to null; failed to create backup.");
+            return null;
+        }
+
+        if (parsed.SchemaVersion > CurrentSchemaVersion)
+        {
+            var backupPath = WorkspaceProductivityStore.TryPreserveBackupFile(_checkpointPath, $"future-v{parsed.SchemaVersion}");
+            Logger.Warning(backupPath != null
+                ? $"Session recovery checkpoint '{_checkpointPath}' uses unsupported future schemaVersion {parsed.SchemaVersion} (max supported {CurrentSchemaVersion}); preserved backup at '{backupPath}'."
+                : $"Session recovery checkpoint '{_checkpointPath}' uses unsupported future schemaVersion {parsed.SchemaVersion} (max supported {CurrentSchemaVersion}); failed to create backup.");
+            return null;
+        }
+
+        var clone = parsed.Clone();
+        if (clone.SchemaVersion <= 0)
+        {
+            clone.SchemaVersion = CurrentSchemaVersion;
+        }
+
+        return clone;
     }
 
     private void WriteStateAtomicallyUnsafe(SessionRecoveryState state)

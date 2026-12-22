@@ -149,6 +149,8 @@ namespace AssetStudio.ExternalMiddleware
 
     public sealed class ExternalMiddlewareKeyProfileSet
     {
+        private const int CurrentSchemaVersion = 1;
+
         public static ExternalMiddlewareKeyProfileSet Empty { get; } = new();
 
         private readonly CriwareHcaKeyProfile[] _criwareHcaKeys;
@@ -483,6 +485,22 @@ namespace AssetStudio.ExternalMiddleware
                     return false;
                 }
 
+                if (TryGetPropertyIgnoreCase(root, "schemaVersion", out var schemaVersionProp))
+                {
+                    if (schemaVersionProp.ValueKind != JsonValueKind.Number
+                        || !schemaVersionProp.TryGetInt32(out int schemaVersion))
+                    {
+                        error = $"Key profiles 'schemaVersion' must be an integer equal to {CurrentSchemaVersion}.";
+                        return false;
+                    }
+
+                    if (schemaVersion < 1 || schemaVersion > CurrentSchemaVersion)
+                    {
+                        error = $"Unsupported key profiles schemaVersion {schemaVersion}. Expected {CurrentSchemaVersion}.";
+                        return false;
+                    }
+                }
+
                 var criList = new List<CriwareHcaKeyProfile>();
                 var fmodList = new List<FmodFsbKeyProfile>();
                 var fnvList = new List<SeededFnvXorProfile>();
@@ -676,7 +694,7 @@ namespace AssetStudio.ExternalMiddleware
             using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = indented }))
             {
                 writer.WriteStartObject();
-                writer.WriteNumber("schemaVersion", 1);
+                writer.WriteNumber("schemaVersion", CurrentSchemaVersion);
 
                 writer.WriteStartArray("criwareHcaKeys");
                 foreach (var p in _criwareHcaKeys)

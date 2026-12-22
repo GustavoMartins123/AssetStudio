@@ -1217,7 +1217,9 @@ public sealed class SessionRecoveryEntry
 
 public sealed class MultiSessionRecoverySnapshot
 {
-    public int SchemaVersion { get; set; } = 1;
+    public const int CurrentSchemaVersion = 1;
+
+    public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public DateTime CapturedUtc { get; set; } = DateTime.UtcNow;
     public string ActiveSessionId { get; set; } = string.Empty;
     public bool IsCleanShutdown { get; set; }
@@ -1225,6 +1227,11 @@ public sealed class MultiSessionRecoverySnapshot
 
     [JsonIgnore]
     public bool HasMeaningfulData => Sessions != null && Sessions.Count > 0;
+
+    [JsonIgnore]
+    public bool IsFutureSchemaVersion => SchemaVersion > CurrentSchemaVersion;
+
+    public bool HasCompatibleSchemaVersion() => SchemaVersion <= CurrentSchemaVersion;
 
     public MultiSessionRecoverySnapshot Normalize()
     {
@@ -1289,9 +1296,15 @@ public sealed class MultiSessionRecoverySnapshot
             normalizedSessions[i].IsActive = i == activeIndex;
         }
 
+        var normalizedSchemaVersion = SchemaVersion > 0 ? SchemaVersion : CurrentSchemaVersion;
+        if (normalizedSchemaVersion > CurrentSchemaVersion)
+        {
+            Logger.Warning($"Multi-session recovery snapshot uses unsupported future schemaVersion {normalizedSchemaVersion} (max supported {CurrentSchemaVersion}).");
+        }
+
         return new MultiSessionRecoverySnapshot
         {
-            SchemaVersion = SchemaVersion > 0 ? SchemaVersion : 1,
+            SchemaVersion = normalizedSchemaVersion,
             CapturedUtc = WorkspaceTabContext.NormalizeUtc(CapturedUtc, DateTime.UtcNow),
             ActiveSessionId = activeIndex >= 0 ? normalizedSessions[activeIndex].SessionId : string.Empty,
             IsCleanShutdown = IsCleanShutdown,

@@ -105,6 +105,8 @@ public static class Sha256SumsParser
 /// </summary>
 public static class AppUpdatePackageManager
 {
+    private const int CurrentManifestSchemaVersion = 1;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -454,7 +456,7 @@ public static class AppUpdatePackageManager
 
             var manifest = new StagedUpdateManifest
             {
-                SchemaVersion = 1,
+                SchemaVersion = CurrentManifestSchemaVersion,
                 TargetVersion = release.Version.NormalizedString,
                 PreviousVersion = environment.CurrentVersion.NormalizedString,
                 InstallKind = environment.InstallKind,
@@ -500,8 +502,23 @@ public static class AppUpdatePackageManager
         {
             var json = File.ReadAllText(environment.PendingManifestPath);
             var manifest = JsonSerializer.Deserialize<StagedUpdateManifest>(json, JsonOptions);
-            if (manifest == null
-                || !SemanticVersion.TryParse(manifest.TargetVersion, out var targetVer)
+            if (manifest == null)
+            {
+                return null;
+            }
+
+            if (manifest.SchemaVersion > CurrentManifestSchemaVersion)
+            {
+                Logger.Warning($"Ignoring staged update manifest '{environment.PendingManifestPath}' with unsupported future schemaVersion {manifest.SchemaVersion} (max supported {CurrentManifestSchemaVersion}).");
+                return null;
+            }
+
+            if (manifest.SchemaVersion <= 0)
+            {
+                manifest.SchemaVersion = CurrentManifestSchemaVersion;
+            }
+
+            if (!SemanticVersion.TryParse(manifest.TargetVersion, out var targetVer)
                 || targetVer == null
                 || targetVer <= environment.CurrentVersion)
             {
@@ -559,8 +576,9 @@ public static class AppUpdatePackageManager
 
             return manifest;
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load staged update manifest '{environment.PendingManifestPath}': {ex.Message}");
             return null;
         }
     }

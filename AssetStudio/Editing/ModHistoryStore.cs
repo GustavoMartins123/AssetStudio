@@ -747,36 +747,205 @@ public sealed class ModHistoryStore
             return new ModHistoryDocument();
         }
 
+        byte[] bytes;
         try
         {
-            byte[] bytes = File.ReadAllBytes(path);
-            if (bytes.Length == 0)
-            {
-                return new ModHistoryDocument();
-            }
-
-            var doc = JsonSerializer.Deserialize<ModHistoryDocument>(bytes, JsonOptions);
-            if (doc == null)
-            {
-                return new ModHistoryDocument();
-            }
-
-            doc.SchemaVersion = doc.SchemaVersion <= 0 ? ModHistoryDocument.CurrentSchemaVersion : doc.SchemaVersion;
-            doc.AssetEdits ??= new List<ModAssetEditHistoryEntry>();
-            doc.ModInstalls ??= new List<ModInstallHistoryEntry>();
-            doc.AssetEdits.RemoveAll(static e => e == null);
-            doc.ModInstalls.RemoveAll(static e => e == null);
-            foreach (var install in doc.ModInstalls)
-            {
-                install.Files ??= new List<ModHistoryFileChange>();
-                install.Files.RemoveAll(static f => f == null);
-            }
-            return doc;
+            bytes = File.ReadAllBytes(path);
         }
         catch (Exception ex)
         {
             Logger.Warning($"Failed to read mod history store '{path}'; recovering with empty ledger: {ex.Message}");
             return new ModHistoryDocument();
+        }
+
+        if (IsEffectivelyEmptyUtf8(bytes))
+        {
+            return new ModHistoryDocument();
+        }
+
+        ModHistoryDocument? doc;
+        try
+        {
+            doc = JsonSerializer.Deserialize<ModHistoryDocument>(bytes, JsonOptions);
+        }
+        catch (Exception ex)
+        {
+            string? backupPath = TryPreserveBackupFile(path, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Failed to parse mod history store '{path}'; preserved backup at '{backupPath}' and recovered with empty ledger: {ex.Message}"
+                : $"Failed to parse mod history store '{path}'; failed to create backup and recovered with empty ledger: {ex.Message}");
+            return new ModHistoryDocument();
+        }
+
+        if (doc == null)
+        {
+            string? backupPath = TryPreserveBackupFile(path, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Mod history store '{path}' deserialized to null; preserved backup at '{backupPath}' and recovered with empty ledger."
+                : $"Mod history store '{path}' deserialized to null; failed to create backup and recovered with empty ledger.");
+            return new ModHistoryDocument();
+        }
+
+        if (doc.SchemaVersion > ModHistoryDocument.CurrentSchemaVersion)
+        {
+            string? backupPath = TryPreserveBackupFile(path, $"future-v{doc.SchemaVersion}");
+            Logger.Warning(backupPath != null
+                ? $"Mod history store '{path}' uses unsupported future schemaVersion {doc.SchemaVersion} (max supported {ModHistoryDocument.CurrentSchemaVersion}); preserved backup at '{backupPath}' and recovered with empty ledger."
+                : $"Mod history store '{path}' uses unsupported future schemaVersion {doc.SchemaVersion} (max supported {ModHistoryDocument.CurrentSchemaVersion}); failed to create backup and recovered with empty ledger.");
+            return new ModHistoryDocument();
+        }
+
+        doc.SchemaVersion = doc.SchemaVersion <= 0 ? ModHistoryDocument.CurrentSchemaVersion : doc.SchemaVersion;
+        doc.AssetEdits ??= new List<ModAssetEditHistoryEntry>();
+        doc.ModInstalls ??= new List<ModInstallHistoryEntry>();
+        doc.AssetEdits.RemoveAll(static e => e == null);
+        doc.ModInstalls.RemoveAll(static e => e == null);
+        foreach (var install in doc.ModInstalls)
+        {
+            install.Files ??= new List<ModHistoryFileChange>();
+            install.Files.RemoveAll(static f => f == null);
+        }
+        return doc;
+    }
+
+    private static bool IsEffectivelyEmptyUtf8(byte[] bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            return true;
+        }
+
+        ReadOnlySpan<byte> span = bytes;
+        if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+        {
+            span = span[3..];
+        }
+
+        if (span.Length == 0)
+        {
+            return true;
+        }
+
+        foreach (byte b in span)
+        {
+            if (b is not (byte)' ' and not (byte)'\t' and not (byte)'\r' and not (byte)'\n')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string? TryPreserveBackupFile(string sourcePath, string reasonTag)
+    {
+        try
+        {
+            if (!File.Exists(sourcePath))
+            {
+                return null;
+            }
+
+            string primaryBackupPath = $"{sourcePath}.{reasonTag}.bak";
+            if (File.Exists(primaryBackupPath) && FilesHaveIdenticalContent(sourcePath, primaryBackupPath))
+            {
+                return primaryBackupPath;
+            }
+
+            if (!File.Exists(primaryBackupPath))
+            {
+                try
+                {
+                    File.Copy(sourcePath, primaryBackupPath, overwrite: false);
+                    return primaryBackupPath;
+                }
+                catch (IOException) when (File.Exists(primaryBackupPath))
+                {
+                    if (FilesHaveIdenticalContent(sourcePath, primaryBackupPath))
+                    {
+                        return primaryBackupPath;
+                    }
+                }
+            }
+
+            string fileName = Path.GetFileName(sourcePath);
+            string directory = Path.GetDirectoryName(sourcePath) ?? string.Empty;
+            if (string.IsNullOrEmpty(directory))
+            {
+                directory = ".";
+            }
+
+            string fallbackPattern = $"{fileName}.{reasonTag}-*.bak";
+            foreach (string candidatePath in Directory.EnumerateFiles(directory, fallbackPattern))
+            {
+                if (FilesHaveIdenticalContent(sourcePath, candidatePath))
+                {
+                    return candidatePath;
+                }
+            }
+
+            string fallbackPath = $"{sourcePath}.{reasonTag}-{DateTime.UtcNow.Ticks}.bak";
+            try
+            {
+                File.Copy(sourcePath, fallbackPath, overwrite: false);
+                return fallbackPath;
+            }
+            catch (IOException) when (File.Exists(fallbackPath))
+            {
+                if (FilesHaveIdenticalContent(sourcePath, fallbackPath))
+                {
+                    return fallbackPath;
+                }
+
+                string uniqueFallbackPath = $"{sourcePath}.{reasonTag}-{DateTime.UtcNow.Ticks}-{Guid.NewGuid():N}.bak";
+                File.Copy(sourcePath, uniqueFallbackPath, overwrite: false);
+                return uniqueFallbackPath;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to preserve backup copy for '{sourcePath}': {ex.Message}");
+            return null;
+        }
+    }
+
+    private static bool FilesHaveIdenticalContent(string leftPath, string rightPath)
+    {
+        try
+        {
+            using var left = new FileStream(leftPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var right = new FileStream(rightPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (left.Length != right.Length)
+            {
+                return false;
+            }
+
+            const int bufferSize = 8192;
+            var leftBuf = new byte[bufferSize];
+            var rightBuf = new byte[bufferSize];
+            while (true)
+            {
+                int leftRead = left.ReadAtLeast(leftBuf, bufferSize, throwOnEndOfStream: false);
+                int rightRead = right.ReadAtLeast(rightBuf, bufferSize, throwOnEndOfStream: false);
+                if (leftRead != rightRead)
+                {
+                    return false;
+                }
+
+                if (leftRead == 0)
+                {
+                    return true;
+                }
+
+                if (!leftBuf.AsSpan(0, leftRead).SequenceEqual(rightBuf.AsSpan(0, rightRead)))
+                {
+                    return false;
+                }
+            }
+        }
+        catch
+        {
+            return false;
         }
     }
 

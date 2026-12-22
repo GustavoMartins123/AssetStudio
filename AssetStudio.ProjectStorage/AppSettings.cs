@@ -55,19 +55,49 @@ public sealed class AppSettings
 
     internal static AppSettings LoadLegacyJson()
     {
+        if (!File.Exists(SettingsPath))
+        {
+            return new AppSettings();
+        }
+
+        string json;
         try
         {
-            if (File.Exists(SettingsPath))
-            {
-                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath)) ?? new AppSettings();
-            }
+            json = File.ReadAllText(SettingsPath);
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to load legacy app settings from '{SettingsPath}': {ex.Message}");
+            Logger.Warning($"Failed to read legacy app settings from '{SettingsPath}': {ex.Message}");
+            return new AppSettings();
         }
 
-        return new AppSettings();
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new AppSettings();
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<AppSettings>(json);
+            if (parsed != null)
+            {
+                return parsed;
+            }
+
+            var backupPath = WorkspaceProductivityStore.TryPreserveBackupFile(SettingsPath, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Legacy app settings file '{SettingsPath}' deserialized to null; preserved backup at '{backupPath}' and returned defaults."
+                : $"Legacy app settings file '{SettingsPath}' deserialized to null; failed to create backup and returned defaults.");
+            return new AppSettings();
+        }
+        catch (Exception ex)
+        {
+            var backupPath = WorkspaceProductivityStore.TryPreserveBackupFile(SettingsPath, "corrupt");
+            Logger.Warning(backupPath != null
+                ? $"Failed to load legacy app settings from '{SettingsPath}'; preserved backup at '{backupPath}' and returned defaults: {ex.Message}"
+                : $"Failed to load legacy app settings from '{SettingsPath}'; failed to create backup and returned defaults: {ex.Message}");
+            return new AppSettings();
+        }
     }
 
     public void Save()
