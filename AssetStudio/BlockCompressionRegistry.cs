@@ -360,6 +360,21 @@ namespace AssetStudio
             return dstOffset;
         }
 
+        internal static void TrimDecoderPool()
+        {
+            while (DecoderPool.TryTake(out var decoder))
+            {
+                Interlocked.Decrement(ref s_pooledDecoderCount);
+                try
+                {
+                    decoder.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
         private static ZstandardDecoder RentDecoder()
         {
             if (DecoderPool.TryTake(out var decoder))
@@ -400,23 +415,6 @@ namespace AssetStudio
 
         public delegate int CustomOodleDecompressor(ReadOnlySpan<byte> compressed, Span<byte> destination, int codecId);
 
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate nint OodleLzDecompressDelegate(
-            IntPtr compBuf,
-            nint compBufSize,
-            IntPtr rawBuf,
-            nint rawLen,
-            int fuzzSafe,
-            int checkCrc,
-            int verbosity,
-            IntPtr decBufBase,
-            nint decBufSize,
-            IntPtr fpCallback,
-            IntPtr callbackUserData,
-            IntPtr decoderMemory,
-            nint decoderMemorySize,
-            int threadMode);
-
         private sealed class SafeNativeLibraryHandle : SafeHandleZeroOrMinusOneIsInvalid
         {
             public SafeNativeLibraryHandle(IntPtr existingHandle, bool ownsHandle = true)
@@ -432,13 +430,32 @@ namespace AssetStudio
             }
         }
 
-        private sealed class NativeOodleBinding
+        private sealed unsafe class NativeOodleBinding
         {
             public SafeNativeLibraryHandle LibraryHandle { get; }
             public string LibraryPath { get; }
-            public OodleLzDecompressDelegate Decompress { get; }
+            public delegate* unmanaged[Cdecl]<
+                byte*, nint,
+                byte*, nint,
+                int, int, int,
+                IntPtr, nint,
+                IntPtr, IntPtr,
+                IntPtr, nint,
+                int,
+                nint> Decompress { get; }
 
-            public NativeOodleBinding(SafeNativeLibraryHandle libraryHandle, string libraryPath, OodleLzDecompressDelegate decompress)
+            public NativeOodleBinding(
+                SafeNativeLibraryHandle libraryHandle,
+                string libraryPath,
+                delegate* unmanaged[Cdecl]<
+                    byte*, nint,
+                    byte*, nint,
+                    int, int, int,
+                    IntPtr, nint,
+                    IntPtr, IntPtr,
+                    IntPtr, nint,
+                    int,
+                    nint> decompress)
             {
                 LibraryHandle = libraryHandle;
                 LibraryPath = libraryPath;
@@ -550,7 +567,7 @@ namespace AssetStudio
             return codecId > (int)CompressionType.Lzham && IsOodleFrame(compressedHeader);
         }
 
-        public int Decompress(ReadOnlySpan<byte> compressed, Span<byte> destination, int codecId)
+        public unsafe int Decompress(ReadOnlySpan<byte> compressed, Span<byte> destination, int codecId)
         {
             if (_customDecoder != null)
             {
@@ -572,50 +589,101 @@ namespace AssetStudio
                     ?? $"No native Oodle library was found. Set {LibraryPathEnvironmentVariable} to a user-supplied oo2core_* library or register a custom IBlockCompressionProvider.");
             }
 
-            byte[] srcArray = BigArrayPool<byte>.Shared.Rent(Math.Max(1, compressed.Length));
-            byte[] dstArray = BigArrayPool<byte>.Shared.Rent(Math.Max(1, destination.Length));
-            GCHandle srcPin = default;
-            GCHandle dstPin = default;
             bool addedLibraryRef = false;
             try
             {
                 native.LibraryHandle.DangerousAddRef(ref addedLibraryRef);
-                compressed.CopyTo(srcArray);
-                srcPin = GCHandle.Alloc(srcArray, GCHandleType.Pinned);
-                dstPin = GCHandle.Alloc(dstArray, GCHandleType.Pinned);
+                return InvokeNativeDecompress(native.Decompress, compressed, destination);
+            }
+            finally
+            {
+                if (addedLibraryRef) native.LibraryHandle.DangerousRelease();
+            }
+        }
 
-                nint result = native.Decompress(
-                    srcPin.AddrOfPinnedObject(),
+        internal static unsafe int InvokeNativeDecompress(
+            delegate* unmanaged[Cdecl]<
+                byte*, nint,
+                byte*, nint,
+                int, int, int,
+                IntPtr, nint,
+                IntPtr, IntPtr,
+                IntPtr, nint,
+                int,
+                nint> decompressFn,
+            ReadOnlySpan<byte> compressed,
+            Span<byte> destination)
+        {
+            byte emptySrc = 0;
+            byte emptyDst = 0;
+            fixed (byte* rawSrc = compressed)
+            fixed (byte* rawDst = destination)
+            {
+                byte* srcPtr = compressed.IsEmpty ? &emptySrc : rawSrc;
+                byte* dstPtr = destination.IsEmpty ? &emptyDst : rawDst;
+
+                nint result = decompressFn(
+                    srcPtr,
                     compressed.Length,
-                    dstPin.AddrOfPinnedObject(),
+                    dstPtr,
                     destination.Length,
-                    fuzzSafe: 1,
-                    checkCrc: 0,
-                    verbosity: 0,
-                    decBufBase: IntPtr.Zero,
-                    decBufSize: 0,
-                    fpCallback: IntPtr.Zero,
-                    callbackUserData: IntPtr.Zero,
-                    decoderMemory: IntPtr.Zero,
-                    decoderMemorySize: 0,
-                    threadMode: 0);
+                    1,
+                    0,
+                    0,
+                    IntPtr.Zero,
+                    0,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    0,
+                    0);
 
                 if (result != destination.Length)
                 {
                     throw new IOException($"Oodle native decompression failed (returned {result}, expected {destination.Length} bytes).");
                 }
 
-                dstArray.AsSpan(0, destination.Length).CopyTo(destination);
                 return destination.Length;
             }
-            finally
+        }
+
+        internal static unsafe int InvokeNativeDecompress(
+            IntPtr decompressFunctionPointer,
+            ReadOnlySpan<byte> compressed,
+            Span<byte> destination)
+        {
+            if (decompressFunctionPointer == IntPtr.Zero)
             {
-                if (dstPin.IsAllocated) dstPin.Free();
-                if (srcPin.IsAllocated) srcPin.Free();
-                if (addedLibraryRef) native.LibraryHandle.DangerousRelease();
-                BigArrayPool<byte>.Shared.Return(dstArray);
-                BigArrayPool<byte>.Shared.Return(srcArray);
+                throw new ArgumentException("Native Oodle function pointer cannot be zero.", nameof(decompressFunctionPointer));
             }
+
+            var fn = (delegate* unmanaged[Cdecl]<
+                byte*, nint,
+                byte*, nint,
+                int, int, int,
+                IntPtr, nint,
+                IntPtr, IntPtr,
+                IntPtr, nint,
+                int,
+                nint>)decompressFunctionPointer;
+            return InvokeNativeDecompress(fn, compressed, destination);
+        }
+
+        private static unsafe NativeOodleBinding CreateNativeBinding(
+            SafeNativeLibraryHandle libraryHandle,
+            string libraryPath,
+            IntPtr symbolPointer)
+        {
+            var fn = (delegate* unmanaged[Cdecl]<
+                byte*, nint,
+                byte*, nint,
+                int, int, int,
+                IntPtr, nint,
+                IntPtr, IntPtr,
+                IntPtr, nint,
+                int,
+                nint>)symbolPointer;
+            return new NativeOodleBinding(libraryHandle, libraryPath, fn);
         }
 
         private static NativeOodleBinding? GetNativeBinding()
@@ -655,10 +723,7 @@ namespace AssetStudio
                     if (NativeLibrary.TryGetExport(handle, "OodleLZ_Decompress", out IntPtr symPtr))
                     {
                         var safeHandle = new SafeNativeLibraryHandle(handle, ownsHandle: true);
-                        var binding = new NativeOodleBinding(
-                            safeHandle,
-                            candidate,
-                            Marshal.GetDelegateForFunctionPointer<OodleLzDecompressDelegate>(symPtr));
+                        var binding = CreateNativeBinding(safeHandle, candidate, symPtr);
                         s_bindingsByPath[cacheKey] = binding;
                         s_nativeBinding = binding;
                         s_nativeProbeDiagnostic = null;

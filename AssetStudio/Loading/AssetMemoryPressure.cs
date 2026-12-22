@@ -21,7 +21,7 @@ internal static class AssetMemoryPressure
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-    private class MEMORYSTATUSEX
+    private struct MEMORYSTATUSEX
     {
         public uint dwLength;
         public uint dwMemoryLoad;
@@ -32,15 +32,11 @@ internal static class AssetMemoryPressure
         public ulong ullTotalVirtual;
         public ulong ullAvailVirtual;
         public ulong ullAvailExtendedVirtual;
-        public MEMORYSTATUSEX()
-        {
-            dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-        }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
     private static bool TryGetLinuxAvailableMemory(out ulong availableBytes)
     {
@@ -53,13 +49,13 @@ internal static class AssetMemoryPressure
                 ulong swapFree = 0;
                 foreach (var line in File.ReadLines("/proc/meminfo"))
                 {
-                    if (line.StartsWith("MemAvailable:"))
+                    if (line.StartsWith("MemAvailable:", StringComparison.Ordinal))
                     {
-                        memAvailable = ParseMeminfoValue(line);
+                        memAvailable = ParseMeminfoValue(line.AsSpan());
                     }
-                    else if (line.StartsWith("SwapFree:"))
+                    else if (line.StartsWith("SwapFree:", StringComparison.Ordinal))
                     {
-                        swapFree = ParseMeminfoValue(line);
+                        swapFree = ParseMeminfoValue(line.AsSpan());
                     }
                 }
                 availableBytes = memAvailable + swapFree;
@@ -73,14 +69,58 @@ internal static class AssetMemoryPressure
         return false;
     }
 
-    private static ulong ParseMeminfoValue(string line)
+    private static ulong ParseMeminfoValue(ReadOnlySpan<char> line)
     {
-        var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length >= 2 && ulong.TryParse(parts[1], out var kb))
+        int i = 0;
+        while (i < line.Length && line[i] != ' ' && line[i] != '\t')
         {
-            return kb * 1024;
+            i++;
+        }
+        while (i < line.Length && (line[i] == ' ' || line[i] == '\t'))
+        {
+            i++;
+        }
+        int numStart = i;
+        while (i < line.Length && line[i] != ' ' && line[i] != '\t')
+        {
+            i++;
+        }
+        if (i > numStart
+            && ulong.TryParse(
+                line.Slice(numStart, i - numStart),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var kb))
+        {
+            return kb * 1024UL;
         }
         return 0;
+    }
+
+    private static bool IsRealOsMemoryPressure()
+    {
+        const ulong minAvailableCommitBytes = 1536UL * 1024UL * 1024UL; // 1.5 GB
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            var memStatus = new MEMORYSTATUSEX
+            {
+                dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>()
+            };
+            if (GlobalMemoryStatusEx(ref memStatus) && memStatus.ullAvailPageFile >= minAvailableCommitBytes)
+            {
+                return false;
+            }
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            if (TryGetLinuxAvailableMemory(out var availableBytes) && availableBytes >= minAvailableCommitBytes)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     internal static void Check(
@@ -111,6 +151,7 @@ internal static class AssetMemoryPressure
             return;
         }
 
+        bool isRealPressure = IsRealOsMemoryPressure();
         var currentTime = Environment.TickCount64;
         var prevTime = System.Threading.Interlocked.Read(ref lastGCCollectTime);
         if (currentTime - prevTime >= 5000 &&
@@ -119,54 +160,36 @@ internal static class AssetMemoryPressure
             EvictLruCachesAcrossAllManagers(150);
             UnityFsBlockStream.TrimGlobalCache(0);
             BigArrayPool<byte>.TrimLargeBuffers();
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        }
-
-        if (TryGetMemoryLoadPercent(out memoryLoadPercent) && memoryLoadPercent >= limitPercent)
-        {
-            bool isRealPressure = true;
-            const ulong minAvailableCommitBytes = 1536UL * 1024UL * 1024UL; // 1.5 GB
-
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                var memStatus = new MEMORYSTATUSEX();
-                if (GlobalMemoryStatusEx(memStatus))
-                {
-                    if (memStatus.ullAvailPageFile >= minAvailableCommitBytes)
-                    {
-                        isRealPressure = false;
-                    }
-                }
-            }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            {
-                if (TryGetLinuxAvailableMemory(out var availableBytes))
-                {
-                    if (availableBytes >= minAvailableCommitBytes)
-                    {
-                        isRealPressure = false;
-                    }
-                }
-            }
+            BigArrayPool<uint>.TrimLargeBuffers();
 
             if (isRealPressure)
             {
-                if (callback != null)
-                {
-                    var result = callback(operation, memoryLoadPercent, limitPercent);
-                    if (result == MemoryPressureResult.Continue)
-                    {
-                        onContinue();
-                        return;
-                    }
-                    else if (result == MemoryPressureResult.StopAndKeep)
-                    {
-                        onStopAndKeep();
-                        return;
-                    }
-                }
-                throw new MemoryPressureException(operation, memoryLoadPercent, limitPercent);
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             }
+        }
+
+        if (!isRealPressure)
+        {
+            return;
+        }
+
+        if (TryGetMemoryLoadPercent(out memoryLoadPercent) && memoryLoadPercent >= limitPercent && IsRealOsMemoryPressure())
+        {
+            if (callback != null)
+            {
+                var result = callback(operation, memoryLoadPercent, limitPercent);
+                if (result == MemoryPressureResult.Continue)
+                {
+                    onContinue();
+                    return;
+                }
+                else if (result == MemoryPressureResult.StopAndKeep)
+                {
+                    onStopAndKeep();
+                    return;
+                }
+            }
+            throw new MemoryPressureException(operation, memoryLoadPercent, limitPercent);
         }
     }
 

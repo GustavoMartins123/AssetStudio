@@ -67,7 +67,10 @@ namespace AssetStudio
         {
             Position = 0;
             var headerLength = (int)System.Math.Min(FileTypeHeaderBytes, BaseStream.Length);
-            var header = ReadBytes(headerLength);
+            Span<byte> headerBuffer = stackalloc byte[FileTypeHeaderBytes];
+            var header = headerBuffer.Slice(0, headerLength);
+            int read = BaseStream.ReadAtLeast(header, headerLength, throwOnEndOfStream: false);
+            header = header.Slice(0, read);
             Position = 0;
 
             var signature = UnityHeaderProbe.ReadNullTerminatedAscii(header, 0, 20, out _);
@@ -331,6 +334,11 @@ namespace AssetStudio
             return false;
         }
 
+        internal static void TrimPooledStreams()
+        {
+            PooledReadOnlyMemoryStream.TrimPool();
+        }
+
         private sealed class PooledReadOnlyMemoryStream : Stream
         {
             private static readonly ConcurrentBag<PooledReadOnlyMemoryStream> Pool = new ConcurrentBag<PooledReadOnlyMemoryStream>();
@@ -339,6 +347,13 @@ namespace AssetStudio
             private int length;
             private int position;
             private bool isOpen;
+
+            public static void TrimPool()
+            {
+                while (Pool.TryTake(out _))
+                {
+                }
+            }
 
             public bool TryGetBuffer(out byte[] buf, out int offset, out int count)
             {

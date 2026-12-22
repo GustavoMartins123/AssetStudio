@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
 using static AssetStudio.AssetsManager;
 
@@ -17,6 +16,7 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
 
         public void Dispose()
         {
+            Names.Dispose();
             MetadataReader?.Dispose();
             MetadataReader = null;
         }
@@ -61,128 +61,181 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
         BuildSettings? parsedBuildSettings = null;
         bool hasGameObjects = false;
         var scratch = new ObjectInfo();
+        ObjectReader? reusableObjectReader = null;
 
-        for (int objectIndex = 0; objectIndex < assetsFile.m_Objects.Count; objectIndex++)
+        try
         {
-            if ((objectIndex & 0x3f) == 0)
+            for (int objectIndex = 0; objectIndex < assetsFile.m_Objects.Count; objectIndex++)
             {
-                await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken).ConfigureAwait(false);
-                manager.ThrowIfCanceledOrSuperseded(context);
-            }
-
-            if (manager.EffectiveShouldStopLoading)
-            {
-                break;
-            }
-
-            if ((objectIndex & 0xff) == 0)
-            {
-                manager.ThrowIfMemoryPressureTooHighForInstance("reading assets (lazy)");
-            }
-
-            if (manager.EffectiveShouldStopLoading)
-            {
-                break;
-            }
-
-            var objectInfo = assetsFile.m_Objects.ReadForIndex(objectIndex, scratch);
-            var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);
-            var type = ClassIDTypeHelper.FromClassId(objectInfo.classID);
-            if (type == ClassIDType.GameObject || type == ClassIDType.SceneAsset)
-            {
-                hasGameObjects = true;
-            }
-
-            string? name = null;
-            if (type == ClassIDType.AssetBundle || type == ClassIDType.ResourceManager)
-            {
-                try
+                if ((objectIndex & 0x3f) == 0)
                 {
-                    var obj = CreateObjectFromReader(objectReader);
-                    if (obj is AssetBundle bundle)
+                    await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken).ConfigureAwait(false);
+                    manager.ThrowIfCanceledOrSuperseded(context);
+                }
+
+                if (manager.EffectiveShouldStopLoading)
+                {
+                    break;
+                }
+
+                if ((objectIndex & 0xff) == 0)
+                {
+                    manager.ThrowIfMemoryPressureTooHighForInstance("reading assets (lazy)");
+                }
+
+                if (manager.EffectiveShouldStopLoading)
+                {
+                    break;
+                }
+
+                var objectInfo = assetsFile.m_Objects.ReadForIndex(objectIndex, scratch);
+                var type = ClassIDTypeHelper.FromClassId(objectInfo.classID);
+                if (type == ClassIDType.GameObject || type == ClassIDType.SceneAsset)
+                {
+                    hasGameObjects = true;
+                }
+
+                if (type == ClassIDType.AssetBundle || type == ClassIDType.ResourceManager)
+                {
+                    string? name = null;
+                    var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);
+                    try
                     {
-                        if (collectMetadata)
-                            parsedAssetBundle = bundle;
-                        name = bundle.m_Name;
+                        var obj = CreateObjectFromReader(objectReader);
+                        if (obj is AssetBundle bundle)
+                        {
+                            if (collectMetadata)
+                                parsedAssetBundle = bundle;
+                            name = bundle.m_Name;
+                        }
+                        else if (obj is ResourceManager)
+                        {
+                            name = "ResourceManager";
+                        }
+                        localContainers ??= new List<AssetContainerReference>();
+                        localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
                     }
-                    else if (obj is ResourceManager)
+                    catch
                     {
-                        name = "ResourceManager";
+                        // The object header is still indexable if its optional name cannot be read.
                     }
-                    localContainers ??= new List<AssetContainerReference>();
-                    localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
+                    names.Append(name.AsSpan());
                 }
-                catch
+                else if (type == ClassIDType.BuildSettings && collectMetadata)
                 {
-                    // The object header is still indexable if its optional name cannot be read.
+                    var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);
+                    try
+                    {
+                        parsedBuildSettings = new BuildSettings(objectReader);
+                    }
+                    catch
+                    {
+                        // Ignore malformed BuildSettings during lazy indexing
+                    }
+                    names.AppendUtf8(ReadOnlySpan<byte>.Empty);
                 }
-            }
-            else if (type == ClassIDType.BuildSettings && collectMetadata)
-            {
-                try
+                else
                 {
-                    parsedBuildSettings = new BuildSettings(objectReader);
+                    if (reusableObjectReader == null)
+                    {
+                        reusableObjectReader = new ObjectReader(localReader, assetsFile, objectInfo);
+                    }
+                    else
+                    {
+                        reusableObjectReader.Reset(localReader, assetsFile, objectInfo);
+                    }
+
+                    if (!AssetHandle.TryReadObjectNameUtf8(reusableObjectReader, names))
+                    {
+                        names.AppendUtf8(ReadOnlySpan<byte>.Empty);
+                    }
                 }
-                catch
-                {
-                    // Ignore malformed BuildSettings during lazy indexing
-                }
-            }
-            else
-            {
-                name = AssetHandle.TryReadObjectName(objectReader);
+
+                progress?.Invoke();
+                context.CancellationToken.ThrowIfCancellationRequested();
             }
 
-            names.Append(name.AsSpan());
-            progress?.Invoke();
-            context.CancellationToken.ThrowIfCancellationRequested();
+            return new Batch(assetsFile, keepFile, names, localContainers, parsedAssetBundle,
+                parsedBuildSettings, hasGameObjects);
         }
-        return new Batch(assetsFile, keepFile, names, localContainers, parsedAssetBundle,
-            parsedBuildSettings, hasGameObjects);
+        catch
+        {
+            names.Dispose();
+            throw;
+        }
     }
 
     internal void Publish(IReadOnlyList<Batch?> batches, LoadContext context)
     {
-        // Cancellation and session changes can occur while waiting for either lock.
-        // Accept the batch only after acquiring both, immediately before the first write.
-        lock (manager.loadLock)
+        try
         {
-            manager.ThrowIfCanceledOrSuperseded(context);
-            manager.ProjectIndex.Arena.PublishBatch(() =>
+            // Cancellation and session changes can occur while waiting for either lock.
+            // Accept the batch only after acquiring both, immediately before the first write.
+            lock (manager.loadLock)
             {
                 manager.ThrowIfCanceledOrSuperseded(context);
-                var scratch = new ObjectInfo();
-                foreach (var batch in batches)
+                manager.ProjectIndex.Arena.PublishBatch(() =>
                 {
-                    if (batch == null)
-                        continue;
-                    var origin = AssetHandleOrigin.Intern(batch.File);
-                    int count = batch.Names.Count;
-                    manager.ProjectIndex.Arena.ReserveSourceRows(count);
-                    for (int i = 0; i < count; i++)
+                    manager.ThrowIfCanceledOrSuperseded(context);
+                    var scratch = new ObjectInfo();
+                    foreach (var batch in batches)
                     {
-                        var info = batch.File.m_Objects.ReadForIndex(i, scratch);
-                        manager.ProjectIndex.Arena.AddCanonicalRecord(
-                            origin, info.m_PathID, ClassIDTypeHelper.FromClassId(info.classID),
-                            info.byteStart, info.byteSize, batch.Names.Take(), batch.Attach ? batch.File : null);
+                        if (batch == null)
+                            continue;
+                        var origin = AssetHandleOrigin.Intern(batch.File);
+                        int count = batch.Names.Count;
+                        manager.ProjectIndex.Arena.ReserveSourceRows(count);
+                        for (int i = 0; i < count; i++)
+                        {
+                            var info = batch.File.m_Objects.ReadForIndex(i, scratch);
+                            manager.ProjectIndex.Arena.AddCanonicalRecord(
+                                origin, info.m_PathID, ClassIDTypeHelper.FromClassId(info.classID),
+                                info.byteStart, info.byteSize, batch.Names.Take(), batch.Attach ? batch.File : null);
+                        }
                     }
-                }
 
-                // Local names take precedence. External PPtrs may refer to a later member of the same bundle.
-                foreach (var batch in batches)
-                {
-                    if (batch?.Containers is { Count: > 0 } references)
+                    // Local names take precedence. External PPtrs may refer to a later member of the same bundle.
+                    List<AssetContainerReference>? localRefs = null;
+                    foreach (var batch in batches)
                     {
-                        manager.ApplyIndexedAssetContainers(references.Where(static r => r.Pointer.m_FileID == 0));
-                        references.RemoveAll(static r => r.Pointer.m_FileID == 0);
+                        if (batch?.Containers is { Count: > 0 } references)
+                        {
+                            localRefs ??= new List<AssetContainerReference>();
+                            localRefs.Clear();
+                            int write = 0;
+                            for (int i = 0; i < references.Count; i++)
+                            {
+                                var r = references[i];
+                                if (r.Pointer.m_FileID == 0)
+                                {
+                                    localRefs.Add(r);
+                                }
+                                else
+                                {
+                                    references[write++] = r;
+                                }
+                            }
+                            if (localRefs.Count > 0)
+                            {
+                                manager.ApplyIndexedAssetContainers(localRefs);
+                                references.RemoveRange(write, references.Count - write);
+                            }
+                        }
                     }
-                }
-                foreach (var batch in batches)
-                {
-                    if (batch?.Containers is { Count: > 0 } references)
-                        manager.ApplyIndexedAssetContainers(references);
-                }
-            });
+                    foreach (var batch in batches)
+                    {
+                        if (batch?.Containers is { Count: > 0 } references)
+                            manager.ApplyIndexedAssetContainers(references);
+                    }
+                });
+            }
+        }
+        finally
+        {
+            foreach (var batch in batches)
+            {
+                batch?.Names.Dispose();
+            }
         }
     }
 }

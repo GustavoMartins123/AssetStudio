@@ -16,7 +16,7 @@ namespace AssetStudio
         public SerializedType? serializedType;
         public BuildTarget platform;
         public SerializedFileFormatVersion m_Version;
-        private readonly int[]? mappedVersion;
+        private int[]? mappedVersion;
 
         public int[] version => mappedVersion ?? assetsFile.version;
         public BuildType? buildType => assetsFile.buildType;
@@ -68,6 +68,30 @@ namespace AssetStudio
             platform = metadataSource.platform;
             m_Version = metadataSource.m_Version;
             mappedVersion = metadataSource.mappedVersion;
+        }
+
+        internal void Reset(EndianBinaryReader reader, SerializedFile assetsFile, ObjectInfo objectInfo)
+        {
+            if (!ReferenceEquals(BaseStream, reader.BaseStream))
+            {
+                throw new ArgumentException("ObjectReader.Reset requires a reader backed by the same BaseStream.", nameof(reader));
+            }
+            bool sameFile = ReferenceEquals(this.assetsFile, assetsFile);
+            this.assetsFile = assetsFile;
+            Endian = reader.Endian;
+            m_PathID = objectInfo.m_PathID;
+            byteStart = objectInfo.byteStart;
+            byteSize = objectInfo.byteSize;
+            type = ClassIDTypeHelper.FromClassId(objectInfo.classID);
+            serializedType = objectInfo.serializedType;
+            platform = assetsFile.m_TargetPlatform;
+            m_Version = assetsFile.header.m_Version;
+            if (!sameFile)
+            {
+                mappedVersion = assetsFile.IsTuanjie && assetsFile.version is [1, ..]
+                    ? TuanjieDetector.MapToUnityBaseVersion(assetsFile.unityVersion, assetsFile.version)
+                    : null;
+            }
         }
 
         public void Reset()

@@ -627,6 +627,38 @@ namespace AssetStudio
 
             try
             {
+                BigArrayPool<byte>.TrimLargeBuffers();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                BigArrayPool<uint>.TrimLargeBuffers();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                ZstdBlockCompressionProvider.TrimDecoderPool();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                FileReader.TrimPooledStreams();
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 AddressablesCatalogDependencyResolver.ClearCache();
             }
             catch

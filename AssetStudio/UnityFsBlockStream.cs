@@ -1,6 +1,7 @@
 #nullable enable
 using K4os.Compression.LZ4;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -448,8 +449,50 @@ namespace AssetStudio
             Interlocked.Increment(ref _decompressedBlockReadCount);
             Interlocked.Add(ref _totalDecompressedBytes, uncompressedSize);
 
+            long globalLimit = Volatile.Read(ref s_globalMaxCachedBytes);
+            if (_residentBytes > globalLimit)
+            {
+                TrimSelfExcessLocked(slotIndex, globalLimit);
+            }
+
             segmentLength = uncompressedSize;
             return dstBuffer;
+        }
+
+        private void TrimSelfExcessLocked(int protectedSlotIndex, long targetMaxBytes)
+        {
+            while (_residentBytes > targetMaxBytes)
+            {
+                int evictIndex = -1;
+                long oldestTick = long.MaxValue;
+                for (int i = 0; i < _cache.Length; i++)
+                {
+                    if (i == protectedSlotIndex || _cache[i].BlockIndex < 0 || _cache[i].Buffer == null)
+                    {
+                        continue;
+                    }
+                    if (_cache[i].LastUsedTick < oldestTick)
+                    {
+                        oldestTick = _cache[i].LastUsedTick;
+                        evictIndex = i;
+                    }
+                }
+
+                if (evictIndex < 0)
+                {
+                    break;
+                }
+
+                var evicted = _cache[evictIndex].Buffer!;
+                long oldLength = evicted.Length;
+                _cache[evictIndex].Buffer = null;
+                _cache[evictIndex].BlockIndex = -1;
+                _cache[evictIndex].SegmentStart = 0;
+                _cache[evictIndex].Length = 0;
+                _cache[evictIndex].LastUsedTick = 0;
+                BigArrayPool<byte>.Shared.Return(evicted);
+                AdjustResidentBytesLocked(-oldLength);
+            }
         }
 
         private void ReadExactFromSourceLocked(Span<byte> destination, long sourceOffset)
@@ -668,52 +711,55 @@ namespace AssetStudio
             }
 
             long totalFreed = 0;
-            var victims = new IGlobalBlockCacheOwner[32];
-            while (Volatile.Read(ref s_globalCachedBytes) > limit)
+            var victims = ArrayPool<IGlobalBlockCacheOwner>.Shared.Rent(32);
+            try
             {
-                int count = 0;
-                lock (s_globalCacheLock)
+                while (Volatile.Read(ref s_globalCachedBytes) > limit)
                 {
-                    var node = s_globalLru.Last;
-                    while (node != null && count < victims.Length)
+                    int count = 0;
+                    lock (s_globalCacheLock)
                     {
-                        var candidate = node.Value;
-                        node = node.Previous;
-                        if (exclude != null && ReferenceEquals(candidate, exclude))
+                        var node = s_globalLru.Last;
+                        while (node != null && count < victims.Length)
                         {
-                            continue;
+                            var candidate = node.Value;
+                            node = node.Previous;
+                            if (exclude != null && ReferenceEquals(candidate, exclude))
+                            {
+                                continue;
+                            }
+                            victims[count++] = candidate;
                         }
-                        victims[count++] = candidate;
+                    }
+
+                    if (count == 0)
+                    {
+                        break;
+                    }
+
+                    long freedThisPass = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var victim = victims[i];
+                        victims[i] = null!;
+                        long freed = victim.TryEvictCachedBlocks();
+                        freedThisPass += freed;
+                        totalFreed += freed;
+                        if (Volatile.Read(ref s_globalCachedBytes) <= limit)
+                        {
+                            return totalFreed;
+                        }
+                    }
+
+                    if (freedThisPass == 0)
+                    {
+                        break;
                     }
                 }
-
-                if (count == 0)
-                {
-                    break;
-                }
-
-                long freedThisPass = 0;
-                for (int i = 0; i < count; i++)
-                {
-                    var victim = victims[i];
-                    victims[i] = null!;
-                    long freed = victim.TryEvictCachedBlocks();
-                    freedThisPass += freed;
-                    totalFreed += freed;
-                    if (Volatile.Read(ref s_globalCachedBytes) <= limit)
-                    {
-                        for (int j = i + 1; j < count; j++)
-                        {
-                            victims[j] = null!;
-                        }
-                        return totalFreed;
-                    }
-                }
-
-                if (freedThisPass == 0)
-                {
-                    break;
-                }
+            }
+            finally
+            {
+                ArrayPool<IGlobalBlockCacheOwner>.Shared.Return(victims, clearArray: true);
             }
 
             return totalFreed;

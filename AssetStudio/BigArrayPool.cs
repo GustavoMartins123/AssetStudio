@@ -31,6 +31,7 @@ namespace AssetStudio
         {
             private static readonly int ElementSize = Math.Max(1, Unsafe.SizeOf<T>());
             private static readonly int SmallMaxLength = Math.Min(1024 * 1024, Math.Max(1, SmallBufferMaxBytes / ElementSize));
+            private static readonly bool NeedsClear = RuntimeHelpers.IsReferenceOrContainsReferences<T>();
 
             private readonly object _gate = new object();
             private readonly List<WeakReference<T[]>> _largeBuffers = new List<WeakReference<T[]>>(LargeBufferMaxRetainedCount);
@@ -88,7 +89,7 @@ namespace AssetStudio
                     }
                 }
 
-                return new T[minimumLength];
+                return NeedsClear ? new T[minimumLength] : GC.AllocateUninitializedArray<T>(minimumLength);
             }
 
             public override void Return(T[] array, bool clearArray = false)
@@ -103,13 +104,14 @@ namespace AssetStudio
                     return;
                 }
 
+                bool effectiveClear = clearArray || NeedsClear;
                 if (array.Length <= SmallMaxLength)
                 {
-                    ArrayPool<T>.Shared.Return(array, clearArray);
+                    ArrayPool<T>.Shared.Return(array, effectiveClear);
                     return;
                 }
 
-                if (clearArray)
+                if (effectiveClear)
                 {
                     Array.Clear(array, 0, array.Length);
                 }

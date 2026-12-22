@@ -6,7 +6,7 @@ namespace SevenZip.Compression.LZMA
 {
 	using RangeCoder;
 
-	public class Decoder : ICoder, ISetDecoderProperties // ,System.IO.Stream
+	public class Decoder : ICoder, ISetDecoderProperties, IDisposable // ,System.IO.Stream
 	{
 		class LenDecoder
 		{
@@ -132,7 +132,7 @@ namespace SevenZip.Compression.LZMA
 			{ return m_Coders[GetState(pos, prevByte)].DecodeWithMatchByte(rangeDecoder, matchByte); }
 		};
 
-		LZ.OutWindow m_OutWindow = new LZ.OutWindow();
+		readonly LZ.OutWindow m_OutWindow;
 		RangeCoder.Decoder m_RangeDecoder = new RangeCoder.Decoder();
 
 		BitDecoder[] m_IsMatchDecoders = new BitDecoder[Base.kNumStates << Base.kNumPosStatesBitsMax];
@@ -159,7 +159,13 @@ namespace SevenZip.Compression.LZMA
 		uint m_PosStateMask;
 
 		public Decoder()
+			: this(null)
 		{
+		}
+
+		public Decoder(System.Buffers.ArrayPool<byte>? windowBufferPool)
+		{
+			m_OutWindow = new LZ.OutWindow(windowBufferPool);
 			m_DictionarySize = 0xFFFFFFFF;
 			for (int i = 0; i < Base.kNumLenToPosStates; i++)
 				m_PosSlotDecoder[i] = new BitTreeDecoder(Base.kNumPosSlotBits);
@@ -350,6 +356,12 @@ namespace SevenZip.Compression.LZMA
 
 		public void SetDecoderProperties(byte[] properties)
 		{
+			ArgumentNullException.ThrowIfNull(properties);
+			SetDecoderProperties(properties.AsSpan());
+		}
+
+		public void SetDecoderProperties(ReadOnlySpan<byte> properties)
+		{
 			if (properties.Length < 5)
 				throw new InvalidParamException();
 			int lc = properties[0] % 9;
@@ -370,6 +382,13 @@ namespace SevenZip.Compression.LZMA
 		{
 			_solid = true;
 			return m_OutWindow.Train(stream);
+		}
+
+		public void Dispose()
+		{
+			_solid = false;
+			m_RangeDecoder.ReleaseStream();
+			m_OutWindow.Dispose();
 		}
 
 		/*

@@ -48,9 +48,7 @@ internal sealed class SerializedFileLoader(AssetsManager manager)
             if (embedded && context.LazyBlockDecompression
                 && file.reader?.BaseStream is SubStream { BaseStream: UnityFsBlockStream or RegisteredCodecBlockStream })
             {
-                var coldReader = file.reader.Clone();
-                file.reader.Dispose();
-                file.reader = coldReader;
+                file.reader.Position = 0;
             }
 
             manager.Files.Publish(file, context);

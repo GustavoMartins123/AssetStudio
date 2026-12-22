@@ -233,7 +233,23 @@ internal sealed class AssetObjectReader(AssetsManager manager)
             }
         }
 
-        await Task.WhenAll(Enumerable.Range(0, files.Count).Select(ReadFile)).ConfigureAwait(false);
-        lazy.Publish(pending, context);
+        var tasks = new Task[files.Count];
+        try
+        {
+            for (int i = 0; i < files.Count; i++)
+            {
+                tasks[i] = ReadFile(i);
+            }
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+            lazy.Publish(pending, context);
+        }
+        finally
+        {
+            for (int i = 0; i < pending.Length; i++)
+            {
+                pending[i]?.Dispose();
+                pending[i] = null;
+            }
+        }
     }
 }

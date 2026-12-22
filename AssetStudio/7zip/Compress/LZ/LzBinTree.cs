@@ -15,6 +15,7 @@ namespace SevenZip.Compression.LZ
         private const uint kMinMatchCheck = 4;
         private const uint kStartMaxLen = 1;
 
+        private readonly ArrayPool<uint> _sonPool;
         private uint _cyclicBufferPos;
         private uint _cyclicBufferSize;
         private uint _matchMaxLen;
@@ -27,6 +28,11 @@ namespace SevenZip.Compression.LZ
         private uint _cutValue = 32;
         private uint _hashMask;
         private uint _hashSizeSum;
+
+        public BinTree(ArrayPool<uint>? sonPool = null)
+        {
+            _sonPool = sonPool ?? ArrayPool<uint>.Shared;
+        }
 
         public void SetCutValue(uint cutValue)
         {
@@ -75,7 +81,7 @@ namespace SevenZip.Compression.LZ
                 ReleaseMatchBuffers();
                 _cyclicBufferSize = cyclicBufferSize;
                 int sonLength = checked((int)(_cyclicBufferSize * 2u));
-                _son = ArrayPool<uint>.Shared.Rent(sonLength);
+                _son = _sonPool.Rent(sonLength);
                 _rentedSon = true;
 
                 uint hs = historySize - 1u;
@@ -92,7 +98,7 @@ namespace SevenZip.Compression.LZ
                 _hashMask = hs;
                 hs++;
                 _hashSizeSum = checked(hs + kFix4HashSize);
-                _hash = ArrayPool<uint>.Shared.Rent(checked((int)_hashSizeSum));
+                _hash = _sonPool.Rent(checked((int)_hashSizeSum));
                 _rentedHash = true;
             }
         }
@@ -355,14 +361,14 @@ namespace SevenZip.Compression.LZ
                 var arr = _son;
                 _son = Array.Empty<uint>();
                 _rentedSon = false;
-                ArrayPool<uint>.Shared.Return(arr);
+                _sonPool.Return(arr);
             }
             if (_rentedHash && _hash.Length > 0)
             {
                 var arr = _hash;
                 _hash = Array.Empty<uint>();
                 _rentedHash = false;
-                ArrayPool<uint>.Shared.Return(arr);
+                _sonPool.Return(arr);
             }
             _cyclicBufferSize = 0;
         }

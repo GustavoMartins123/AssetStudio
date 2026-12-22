@@ -6,17 +6,18 @@ namespace AssetStudio;
 
 // A scan writes names in object order and publication consumes them once in that same order.
 // Keep the bytes private until commit, without retaining a string or an offset per object.
-internal sealed class StagedAssetNames
+internal sealed class StagedAssetNames : IDisposable
 {
     private sealed class Page(int capacity)
     {
-        internal readonly byte[] Bytes = new byte[capacity];
+        internal byte[] Bytes = BigArrayPool<byte>.Shared.Rent(capacity);
         internal int Written;
         internal Page? Next;
     }
 
     private Page? first;
     private Page? last;
+    private Page? pendingReturn;
     private int readOffset;
     private int nextPageSize = 128;
 
@@ -25,6 +26,24 @@ internal sealed class StagedAssetNames
     internal void Append(ReadOnlySpan<char> name)
     {
         int length = Encoding.UTF8.GetByteCount(name);
+        Span<byte> record = ReserveRecord(length);
+        Encoding.UTF8.GetBytes(name, record[^length..]);
+        Count++;
+    }
+
+    internal void AppendUtf8(ReadOnlySpan<byte> utf8Bytes)
+    {
+        int length = utf8Bytes.Length;
+        Span<byte> record = ReserveRecord(length);
+        if (length > 0)
+        {
+            utf8Bytes.CopyTo(record[^length..]);
+        }
+        Count++;
+    }
+
+    private Span<byte> ReserveRecord(int length)
+    {
         int size = checked(length + (length < byte.MaxValue ? 1 : 1 + sizeof(int)));
         if (last == null || size > last.Bytes.Length - last.Written)
         {
@@ -46,9 +65,8 @@ internal sealed class StagedAssetNames
             record[0] = byte.MaxValue;
             BinaryPrimitives.WriteInt32LittleEndian(record[1..], length);
         }
-        Encoding.UTF8.GetBytes(name, record[^length..]);
         last.Written += size;
-        Count++;
+        return record;
     }
 
     internal ReadOnlySpan<byte> Take()
@@ -69,7 +87,45 @@ internal sealed class StagedAssetNames
             if (first == null)
                 last = null;
             readOffset = 0;
+
+            // Keep the page backing the returned span alive until the next Take() or Dispose().
+            ReturnPage(pendingReturn);
+            pendingReturn = page;
         }
         return name;
+    }
+
+    public void Dispose()
+    {
+        ReturnPage(pendingReturn);
+        pendingReturn = null;
+
+        var node = first;
+        first = null;
+        last = null;
+        readOffset = 0;
+        Count = 0;
+        while (node != null)
+        {
+            var next = node.Next;
+            node.Next = null;
+            ReturnPage(node);
+            node = next;
+        }
+    }
+
+    private static void ReturnPage(Page? page)
+    {
+        if (page == null)
+        {
+            return;
+        }
+
+        var bytes = page.Bytes;
+        page.Bytes = Array.Empty<byte>();
+        if (bytes.Length > 0)
+        {
+            BigArrayPool<byte>.Shared.Return(bytes);
+        }
     }
 }

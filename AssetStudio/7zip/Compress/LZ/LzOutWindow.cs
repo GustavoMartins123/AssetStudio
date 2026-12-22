@@ -2,46 +2,63 @@
 
 namespace SevenZip.Compression.LZ
 {
-	public class OutWindow
+	public class OutWindow : System.IDisposable
 	{
 		private const uint InitialBufferSize = 4 * 1024;
 
+		private readonly System.Buffers.ArrayPool<byte> _bufferPool;
 		byte[] _buffer = System.Array.Empty<byte>();
 		uint _pos;
 		uint _windowSize = 0;
 		uint _streamPos;
 		bool _wrapped;
+		bool _solid;
 		System.IO.Stream? _stream;
 
 		public uint TrainSize = 0;
+
+		public OutWindow(System.Buffers.ArrayPool<byte>? bufferPool = null)
+		{
+			_bufferPool = bufferPool ?? System.Buffers.ArrayPool<byte>.Shared;
+		}
 
 		public void Create(uint windowSize)
 		{
 			if (_windowSize != windowSize)
 			{
-				// Allocate lazily on demand as decoded bytes are actually written so declaring a
-				// huge dictionary never eagerly allocates gigabytes up front.
 				if ((uint)_buffer.Length > windowSize || windowSize == 0)
 				{
-					_buffer = System.Array.Empty<byte>();
+					ReleaseBuffer();
 				}
 			}
 			_windowSize = windowSize;
 			_pos = 0;
 			_streamPos = 0;
 			_wrapped = false;
+			_solid = false;
 		}
 
 		public void Init(System.IO.Stream stream, bool solid)
 		{
-			ReleaseStream();
+			Flush();
 			_stream = stream;
+			_solid = solid;
 			if (!solid)
 			{
 				_streamPos = 0;
 				_pos = 0;
 				_wrapped = false;
 				TrainSize = 0;
+			}
+		}
+
+		private void ReleaseBuffer()
+		{
+			var buf = _buffer;
+			if (buf.Length > 0)
+			{
+				_buffer = System.Array.Empty<byte>();
+				_bufferPool.Return(buf);
 			}
 		}
 
@@ -78,16 +95,25 @@ namespace SevenZip.Compression.LZ
 				}
 			}
 
-			var grown = new byte[(int)newSize];
-			if (_buffer.Length > 0)
+			var oldBuffer = _buffer;
+			var grown = _bufferPool.Rent((int)newSize);
+			if (oldBuffer.Length > 0)
 			{
-				System.Buffer.BlockCopy(_buffer, 0, grown, 0, _buffer.Length);
+				int copyCount = _wrapped
+					? (int)System.Math.Min((uint)oldBuffer.Length, _windowSize)
+					: (int)System.Math.Min(_pos, (uint)oldBuffer.Length);
+				if (copyCount > 0)
+				{
+					System.Buffer.BlockCopy(oldBuffer, 0, grown, 0, copyCount);
+				}
+				_bufferPool.Return(oldBuffer);
 			}
 			_buffer = grown;
 		}
 
 		public bool Train(System.IO.Stream stream)
 		{
+			_solid = true;
 			long len = stream.Length;
 			uint size = (len < _windowSize) ? (uint)len : _windowSize;
 			TrainSize = size;
@@ -120,8 +146,29 @@ namespace SevenZip.Compression.LZ
 
 		public void ReleaseStream()
 		{
-			Flush();
+			try
+			{
+				Flush();
+			}
+			finally
+			{
+				_stream = null;
+				if (!_solid)
+				{
+					ReleaseBuffer();
+				}
+			}
+		}
+
+		public void Dispose()
+		{
+			_solid = false;
 			_stream = null;
+			ReleaseBuffer();
+			_pos = 0;
+			_streamPos = 0;
+			_wrapped = false;
+			TrainSize = 0;
 		}
 
 		public void Flush()

@@ -11,6 +11,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Security;
 
 namespace AssetStudio
 {
@@ -477,7 +478,7 @@ namespace AssetStudio
                         {
                             ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
                             ValidateLegacyEditContainerBounds(reader);
-                            long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
+                            long size = SumUncompressedSizes();
                             if (size > editSizeLimit.Value)
                             {
                                 throw new NotSupportedException("Decompressed bundle exceeds the requested editing size limit.");
@@ -502,7 +503,7 @@ namespace AssetStudio
                             && !string.IsNullOrEmpty(reader.FullPath)
                             && File.Exists(reader.FullPath))
                         {
-                            var uncompressedSizeSum = m_BlocksInfo.Sum(x => (long)x.uncompressedSize);
+                            var uncompressedSizeSum = SumUncompressedSizes();
                             var cacheEntry = decompressionCache.GetOrExtractBlocks(
                                 reader.FullPath,
                                 uncompressedSizeSum,
@@ -629,7 +630,7 @@ namespace AssetStudio
                         if (editSizeLimit.HasValue)
                         {
                             ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
-                            long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
+                            long size = SumUncompressedSizes();
                             if (size > editSizeLimit.Value)
                                 throw new NotSupportedException("Decompressed bundle exceeds the requested editing size limit.");
                             var data = new MemoryStream((int)size);
@@ -686,7 +687,7 @@ namespace AssetStudio
                 && !string.IsNullOrEmpty(reader.FullPath)
                 && File.Exists(reader.FullPath))
             {
-                var uncompressedSizeSum = m_BlocksInfo.Sum(x => (long)x.uncompressedSize);
+                var uncompressedSizeSum = SumUncompressedSizes();
                 var cachedNodes = BuildCachedNodes(m_DirectoryInfo);
                 string? fingerprint = string.IsNullOrEmpty(ObfuscatedProfileId)
                     ? reader.DecryptionFingerprint
@@ -1134,7 +1135,7 @@ namespace AssetStudio
             isCached = false;
             tempCachePath = null;
             targetCachePath = null;
-            var uncompressedSizeSum = m_BlocksInfo.Sum(x => (long)x.uncompressedSize);
+            var uncompressedSizeSum = SumUncompressedSizes();
             var effectiveCacheDir = ResolveEffectiveCacheDirectory();
             // Virtual paths (e.g. the second bundle stored inside one file) have no on-disk identity to key a cache entry on.
             if (!string.IsNullOrEmpty(effectiveCacheDir) && !string.IsNullOrEmpty(path) && File.Exists(path))
@@ -1192,16 +1193,139 @@ namespace AssetStudio
             }
             else
             {
-                long compressedSizeSum = m_BlocksInfo.Sum(x => (long)x.compressedSize);
+                long compressedSizeSum = SumCompressedSizes();
                 long availableSource = reader.BaseStream.CanSeek
                     ? Math.Max(0L, reader.BaseStream.Length - reader.Position)
                     : compressedSizeSum;
                 long effectiveCompressed = Math.Min(compressedSizeSum, availableSource);
-                long boundedInitial = Math.Max(Math.Min(effectiveCompressed, int.MaxValue / 4) * 4L, 64L * 1024L);
-                int initialCapacity = (int)Math.Min(Math.Max(0L, uncompressedSizeSum), boundedInitial);
+                int initialCapacity;
+                long exactPreallocCeiling = LowMemoryMode
+                    ? (lowMemoryThresholdOverride ?? LowMemoryThreshold)
+                    : Math.Min(readerLimits.MaxBundleTotalDecompressedBytes, LowMemoryThreshold);
+                if (uncompressedSizeSum > 0
+                    && uncompressedSizeSum <= int.MaxValue
+                    && uncompressedSizeSum <= exactPreallocCeiling
+                    && uncompressedSizeSum <= readerLimits.MaxBundleTotalDecompressedBytes
+                    && effectiveCompressed > 0
+                    && compressedSizeSum <= availableSource
+                    && AreBlocksSafeForExactPreallocation(effectiveCompressed, uncompressedSizeSum))
+                {
+                    initialCapacity = (int)uncompressedSizeSum;
+                }
+                else
+                {
+                    long boundedInitial = Math.Max(Math.Min(effectiveCompressed, int.MaxValue / 4) * 4L, 64L * 1024L);
+                    initialCapacity = (int)Math.Min(Math.Max(0L, uncompressedSizeSum), boundedInitial);
+                }
                 blocksStream = new MemoryStream(initialCapacity);
             }
             return blocksStream;
+        }
+
+        private long SumUncompressedSizes()
+        {
+            long sum = 0;
+            var blocks = m_BlocksInfo;
+            for (int i = 0; i < blocks.Length; i++)
+            {
+                checked { sum += blocks[i].uncompressedSize; }
+            }
+            return sum;
+        }
+
+        private long SumCompressedSizes()
+        {
+            long sum = 0;
+            var blocks = m_BlocksInfo;
+            for (int i = 0; i < blocks.Length; i++)
+            {
+                checked { sum += blocks[i].compressedSize; }
+            }
+            return sum;
+        }
+
+        private bool AreBlocksSafeForExactPreallocation(long effectiveCompressed, long uncompressedSizeSum)
+        {
+            if (m_BlocksInfo == null || m_BlocksInfo.Length == 0)
+            {
+                return false;
+            }
+
+            if (string.Equals(m_Header.signature, "UnityFS", StringComparison.Ordinal))
+            {
+                for (int i = 0; i < m_BlocksInfo.Length; i++)
+                {
+                    var block = m_BlocksInfo[i];
+                    var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+                    if (compressionType == CompressionType.None)
+                    {
+                        if (block.uncompressedSize != block.compressedSize)
+                        {
+                            return false;
+                        }
+                    }
+                    else if (compressionType == CompressionType.Lz4 || compressionType == CompressionType.Lz4HC)
+                    {
+                        if (block.uncompressedSize > readerLimits.MaxBlockDecompressedBytes)
+                        {
+                            return false;
+                        }
+                        if (block.uncompressedSize > 0 && block.compressedSize == 0)
+                        {
+                            return false;
+                        }
+                        if (block.uncompressedSize > (long)block.compressedSize * 256L + 64L)
+                        {
+                            return false;
+                        }
+                    }
+                    else if (!SafePathGuard.TryValidateDecompressionBudget(
+                        block.compressedSize,
+                        block.uncompressedSize,
+                        readerLimits.MaxBlockDecompressedBytes,
+                        maxCompressionRatio: 256.0,
+                        out _,
+                        out _))
+                    {
+                        return false;
+                    }
+                }
+            }
+            else if (string.Equals(m_Header.signature, "UnityRaw", StringComparison.Ordinal))
+            {
+                for (int i = 0; i < m_BlocksInfo.Length; i++)
+                {
+                    if (m_BlocksInfo[i].uncompressedSize != m_BlocksInfo[i].compressedSize)
+                    {
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < m_BlocksInfo.Length; i++)
+                {
+                    var block = m_BlocksInfo[i];
+                    if (!SafePathGuard.TryValidateDecompressionBudget(
+                        block.compressedSize,
+                        block.uncompressedSize,
+                        readerLimits.MaxBlockDecompressedBytes,
+                        maxCompressionRatio: 256.0,
+                        out _,
+                        out _))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return SafePathGuard.TryValidateDecompressionBudget(
+                effectiveCompressed,
+                uncompressedSizeSum,
+                readerLimits.MaxBundleTotalDecompressedBytes,
+                maxCompressionRatio: 256.0,
+                out _,
+                out _);
         }
 
         private void ReadDirectoryInfoOnly(Stream blocksStream)

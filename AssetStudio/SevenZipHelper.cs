@@ -40,7 +40,7 @@ namespace AssetStudio
             int effectiveDictionarySize = ResolveEffectiveDictionarySize(dictionarySize, sizeHint);
             bool writeEndMarker = inSize < 0;
 
-            using var encoder = new Encoder();
+            using var encoder = new Encoder(BigArrayPool<uint>.Shared);
             encoder.Configure(
                 dictionarySize: effectiveDictionarySize,
                 lc: 3,
@@ -89,7 +89,7 @@ namespace AssetStudio
 
             int effectiveDictionarySize = ResolveEffectiveDictionarySize(dictionarySize, inSize);
 
-            using var encoder = new Encoder();
+            using var encoder = new Encoder(BigArrayPool<uint>.Shared);
             encoder.Configure(
                 dictionarySize: effectiveDictionarySize,
                 lc: 3,
@@ -140,7 +140,7 @@ namespace AssetStudio
                 }
             }
 
-            var properties = new byte[5];
+            Span<byte> properties = stackalloc byte[5];
             if (compressedStream.ReadAtLeast(properties, 5, throwOnEndOfStream: false) != 5)
             {
                 throw new EndOfStreamException("Input LZMA-alone stream is too short for properties header.");
@@ -169,7 +169,7 @@ namespace AssetStudio
                 throw new InvalidDataException($"LZMA-alone uncompressed size {outSize} does not match expected size {expectedUncompressedSize}.");
             }
 
-            var decoder = new Decoder();
+            using var decoder = new Decoder(BigArrayPool<byte>.Shared);
             try
             {
                 decoder.SetDecoderProperties(properties);
@@ -225,12 +225,12 @@ namespace AssetStudio
 
         public static MemoryStream StreamDecompress(MemoryStream inStream)
         {
-            var decoder = new Decoder();
+            using var decoder = new Decoder(BigArrayPool<byte>.Shared);
 
             inStream.Seek(0, SeekOrigin.Begin);
             
-            var properties = new byte[5];
-            if (inStream.Read(properties, 0, 5) != 5)
+            Span<byte> properties = stackalloc byte[5];
+            if (inStream.ReadAtLeast(properties, 5, throwOnEndOfStream: false) != 5)
                 throw new EndOfStreamException("Input LZMA stream is too short for properties header.");
             long outSize = 0;
             for (var i = 0; i < 8; i++)
@@ -298,9 +298,9 @@ namespace AssetStudio
                     throw new EndOfStreamException($"Unexpected end of LZMA block stream: expected {compressedSize} bytes, only {available} bytes remain.");
                 }
             }
-            var decoder = new Decoder();
-            var properties = new byte[5];
-            if (compressedStream.Read(properties, 0, 5) != 5)
+            using var decoder = new Decoder(BigArrayPool<byte>.Shared);
+            Span<byte> properties = stackalloc byte[5];
+            if (compressedStream.ReadAtLeast(properties, 5, throwOnEndOfStream: false) != 5)
                 throw new EndOfStreamException("input .lzma is too short");
             try
             {

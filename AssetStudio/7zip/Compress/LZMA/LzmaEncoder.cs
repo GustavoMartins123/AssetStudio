@@ -339,6 +339,7 @@ namespace SevenZip.Compression.LZMA
         private readonly uint[] _repDistances = new uint[Base.kNumRepDistances];
 
         private readonly Optimal[] _optimum = new Optimal[kNumOpts];
+        private readonly System.Buffers.ArrayPool<uint>? _matchFinderSonPool;
         private LZ.BinTree? _matchFinder;
         private readonly RangeCoder.Encoder _rangeEncoder = new();
 
@@ -395,7 +396,13 @@ namespace SevenZip.Compression.LZMA
         public long EncodedBytesWritten => _rangeEncoder.BytesWritten;
 
         public Encoder()
+            : this(null)
         {
+        }
+
+        public Encoder(System.Buffers.ArrayPool<uint>? matchFinderSonPool)
+        {
+            _matchFinderSonPool = matchFinderSonPool;
             for (int i = 0; i < Base.kNumLenToPosStates; i++)
             {
                 _posSlotEncoder[i] = new BitTreeEncoder(Base.kNumPosSlotBits);
@@ -505,7 +512,7 @@ namespace SevenZip.Compression.LZMA
 
         private void Create()
         {
-            _matchFinder ??= new LZ.BinTree();
+            _matchFinder ??= new LZ.BinTree(_matchFinderSonPool);
             _literalEncoder.Create(_numLiteralPosStateBits, _numLiteralContextBits);
 
             if (_dictionarySize == _dictionarySizePrev && _numFastBytesPrev == _numFastBytes)

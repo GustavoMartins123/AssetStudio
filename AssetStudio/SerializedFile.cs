@@ -175,7 +175,18 @@ namespace AssetStudio
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_9)
             {
                 header.m_Endianess = reader.ReadByte();
-                header.m_Reserved = reader.ReadBytes(3);
+                Span<byte> reserved = stackalloc byte[3];
+                int reservedRead = reader.BaseStream.ReadAtLeast(reserved, 3, throwOnEndOfStream: false);
+                bool hasNonZeroReserved = false;
+                for (int i = 0; i < reservedRead; i++)
+                {
+                    if (reserved[i] != 0)
+                    {
+                        hasNonZeroReserved = true;
+                        break;
+                    }
+                }
+                header.m_Reserved = hasNonZeroReserved ? reserved.Slice(0, reservedRead).ToArray() : Array.Empty<byte>();
                 m_FileEndianess = header.m_Endianess;
             }
             else
@@ -643,38 +654,71 @@ namespace AssetStudio
             stringVersion = SanitizeUnityVersion(stringVersion);
             // Match exact behavior of Regex.Replace(stringVersion, @"\d", "").Split(".", RemoveEmptyEntries)[0]
             string firstBuildToken = string.Empty;
-            var tokenChars = new List<char>(8);
-            bool foundBuildToken = false;
-            for (int i = 0; i < stringVersion.Length; i++)
+            char[]? rentedTokenChars = null;
+            Span<char> tokenChars = stringVersion.Length <= 64
+                ? stackalloc char[64]
+                : (rentedTokenChars = ArrayPool<char>.Shared.Rent(stringVersion.Length));
+            int tokenLength = 0;
+            try
             {
-                char ch = stringVersion[i];
-                if (ch is >= '0' and <= '9')
+                bool foundBuildToken = false;
+                for (int i = 0; i < stringVersion.Length; i++)
                 {
-                    continue;
-                }
-
-                if (ch == '.')
-                {
-                    if (tokenChars.Count > 0)
+                    char ch = stringVersion[i];
+                    if (ch is >= '0' and <= '9')
                     {
-                        firstBuildToken = new string(tokenChars.ToArray());
-                        foundBuildToken = true;
-                        break;
+                        continue;
                     }
-                    continue;
+
+                    if (ch == '.')
+                    {
+                        if (tokenLength > 0)
+                        {
+                            firstBuildToken = new string(tokenChars.Slice(0, tokenLength));
+                            foundBuildToken = true;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    tokenChars[tokenLength++] = ch;
                 }
 
-                tokenChars.Add(ch);
+                if (!foundBuildToken && tokenLength > 0)
+                {
+                    firstBuildToken = new string(tokenChars.Slice(0, tokenLength));
+                }
             }
-
-            if (!foundBuildToken && tokenChars.Count > 0)
+            finally
             {
-                firstBuildToken = new string(tokenChars.ToArray());
+                if (rentedTokenChars != null)
+                {
+                    ArrayPool<char>.Shared.Return(rentedTokenChars);
+                }
             }
 
             // Match exact behavior of Regex.Replace(stringVersion, @"\D", ".").Split(".", RemoveEmptyEntries)
-            var numericParts = new List<int>(6);
+            int partCount = 0;
             int idx = 0;
+            while (idx < stringVersion.Length)
+            {
+                if (stringVersion[idx] is < '0' or > '9')
+                {
+                    idx++;
+                    continue;
+                }
+
+                while (idx < stringVersion.Length && stringVersion[idx] is >= '0' and <= '9')
+                {
+                    idx++;
+                }
+
+                partCount++;
+            }
+
+            var parsedVersion = new int[Math.Max(4, partCount)];
+            int outIndex = 0;
+            idx = 0;
             while (idx < stringVersion.Length)
             {
                 if (stringVersion[idx] is < '0' or > '9')
@@ -689,14 +733,7 @@ namespace AssetStudio
                     idx++;
                 }
 
-                int.TryParse(stringVersion.AsSpan(start, idx - start), NumberStyles.None, CultureInfo.InvariantCulture, out int partVal);
-                numericParts.Add(partVal);
-            }
-
-            var parsedVersion = new int[Math.Max(4, numericParts.Count)];
-            for (int i = 0; i < numericParts.Count; i++)
-            {
-                parsedVersion[i] = numericParts[i];
+                int.TryParse(stringVersion.AsSpan(start, idx - start), NumberStyles.None, CultureInfo.InvariantCulture, out parsedVersion[outIndex++]);
             }
 
             return new ParsedUnityVersionInfo(

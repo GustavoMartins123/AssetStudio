@@ -249,8 +249,7 @@ internal static class BundleContainerLoader
         if (context.LazyBlockDecompression
             && subReader.BaseStream is SubStream { BaseStream: UnityFsBlockStream or RegisteredCodecBlockStream })
         {
-            using var warmReader = subReader;
-            subReader = warmReader.Clone();
+            subReader.Position = 0;
         }
         manager.RegisterResourceFileReader(subReader, context, effectivePath, file.fileName, file.path, subReader.FullPath);
         return true;

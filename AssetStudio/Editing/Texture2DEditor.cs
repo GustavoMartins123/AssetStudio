@@ -88,37 +88,60 @@ public sealed class Texture2DReplacementSpec
             throw new ArgumentException($"Expected {expectedBaseSize} bytes for {width}x{height} RGBA32, got {rgba32Pixels.Length}.", nameof(rgba32Pixels));
         }
 
-        byte[] level0 = new byte[expectedBaseSize];
+        if (!generateMipmaps)
+        {
+            byte[] level0 = new byte[expectedBaseSize];
+            int singleRowBytes = checked(width * 4);
+            if (flipVerticalForUnity)
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    rgba32Pixels.Slice((height - 1 - y) * singleRowBytes, singleRowBytes).CopyTo(level0.AsSpan(y * singleRowBytes, singleRowBytes));
+                }
+            }
+            else
+            {
+                rgba32Pixels.CopyTo(level0);
+            }
+            return new Texture2DReplacementSpec(width, height, TextureFormat.RGBA32, level0, 1, writeToStreamedResS, resSFileName);
+        }
+
+        long totalBytes = expectedBaseSize;
+        int mipCount = 1;
+        int cw = width;
+        int ch = height;
+        while (cw > 1 || ch > 1)
+        {
+            cw = Math.Max(1, cw >> 1);
+            ch = Math.Max(1, ch >> 1);
+            totalBytes = checked(totalBytes + (long)cw * ch * 4L);
+            mipCount++;
+        }
+
+        byte[] mipChain = new byte[checked((int)totalBytes)];
         int rowBytes = checked(width * 4);
         if (flipVerticalForUnity)
         {
             for (int y = 0; y < height; y++)
             {
-                rgba32Pixels.Slice((height - 1 - y) * rowBytes, rowBytes).CopyTo(level0.AsSpan(y * rowBytes, rowBytes));
+                rgba32Pixels.Slice((height - 1 - y) * rowBytes, rowBytes).CopyTo(mipChain.AsSpan(y * rowBytes, rowBytes));
             }
         }
         else
         {
-            rgba32Pixels.CopyTo(level0);
+            rgba32Pixels.CopyTo(mipChain.AsSpan(0, expectedBaseSize));
         }
 
-        if (!generateMipmaps)
-        {
-            return new Texture2DReplacementSpec(width, height, TextureFormat.RGBA32, level0, 1, writeToStreamedResS, resSFileName);
-        }
-
-        using var ms = new MemoryStream();
-        ms.Write(level0);
-        int mipCount = 1;
+        int prevOffset = 0;
+        int dstOffset = expectedBaseSize;
         int curW = width;
         int curH = height;
-        byte[] prev = level0;
 
         while (curW > 1 || curH > 1)
         {
             int nextW = Math.Max(1, curW >> 1);
             int nextH = Math.Max(1, curH >> 1);
-            byte[] next = new byte[checked(nextW * nextH * 4)];
+            int nextSize = checked(nextW * nextH * 4);
 
             for (int y = 0; y < nextH; y++)
             {
@@ -129,27 +152,26 @@ public sealed class Texture2DReplacementSpec
                     int sx0 = Math.Min(curW - 1, x * 2);
                     int sx1 = Math.Min(curW - 1, sx0 + 1);
 
-                    int o00 = (sy0 * curW + sx0) * 4;
-                    int o10 = (sy0 * curW + sx1) * 4;
-                    int o01 = (sy1 * curW + sx0) * 4;
-                    int o11 = (sy1 * curW + sx1) * 4;
-                    int dst = (y * nextW + x) * 4;
+                    int o00 = prevOffset + (sy0 * curW + sx0) * 4;
+                    int o10 = prevOffset + (sy0 * curW + sx1) * 4;
+                    int o01 = prevOffset + (sy1 * curW + sx0) * 4;
+                    int o11 = prevOffset + (sy1 * curW + sx1) * 4;
+                    int dst = dstOffset + (y * nextW + x) * 4;
 
                     for (int c = 0; c < 4; c++)
                     {
-                        next[dst + c] = (byte)((prev[o00 + c] + prev[o10 + c] + prev[o01 + c] + prev[o11 + c] + 2) >> 2);
+                        mipChain[dst + c] = (byte)((mipChain[o00 + c] + mipChain[o10 + c] + mipChain[o01 + c] + mipChain[o11 + c] + 2) >> 2);
                     }
                 }
             }
 
-            ms.Write(next);
-            prev = next;
+            prevOffset = dstOffset;
+            dstOffset += nextSize;
             curW = nextW;
             curH = nextH;
-            mipCount++;
         }
 
-        return new Texture2DReplacementSpec(width, height, TextureFormat.RGBA32, ms.ToArray(), mipCount, writeToStreamedResS, resSFileName);
+        return new Texture2DReplacementSpec(width, height, TextureFormat.RGBA32, mipChain, mipCount, writeToStreamedResS, resSFileName);
     }
 }
 

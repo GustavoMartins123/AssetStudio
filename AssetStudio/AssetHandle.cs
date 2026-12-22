@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Unicode;
 using System.Threading;
 
 namespace AssetStudio
@@ -920,113 +921,201 @@ namespace AssetStudio
             if (reader == null) return null;
             try
             {
-                reader.Reset();
-                // 1. Simula leitura do Object base
-                if (reader.platform == BuildTarget.NoTarget)
+                if (!TrySeekToObjectName(reader))
                 {
-                    reader.ReadUInt32(); // m_ObjectHideFlags
+                    return null;
                 }
 
-                // Dependendo do tipo, o layout varia:
-                switch (reader.type)
-                {
-                    case ClassIDType.GameObject:
-                        {
-                            // EditorExtension base
-                            if (reader.platform == BuildTarget.NoTarget)
-                            {
-                                SkipPPtr(reader); // m_PrefabParentObject
-                                SkipPPtr(reader); // m_PrefabInternal
-                            }
-                            int componentsSize = reader.ReadInt32();
-                            reader.CheckArrayLength(componentsSize);
-                            for (int i = 0; i < componentsSize; i++)
-                            {
-                                if ((reader.version[0] == 5 && reader.version[1] < 5) || reader.version[0] < 5)
-                                {
-                                    reader.ReadInt32(); // first
-                                }
-                                SkipPPtr(reader); // component PPtr
-                            }
-                            reader.ReadInt32(); // m_Layer
-                            return reader.ReadAlignedString();
-                        }
-                    case ClassIDType.MonoBehaviour:
-                        {
-                            // Behaviour -> Component -> EditorExtension
-                            if (reader.platform == BuildTarget.NoTarget)
-                            {
-                                SkipPPtr(reader); // m_PrefabParentObject
-                                SkipPPtr(reader); // m_PrefabInternal
-                            }
-                            SkipPPtr(reader); // Component m_GameObject
-                            reader.ReadByte(); // Behaviour m_Enabled
-                            reader.AlignStream();
-                            SkipPPtr(reader); // MonoBehaviour m_Script
-                            return reader.ReadAlignedString();
-                        }
-                    case ClassIDType.MonoScript:
-                    case ClassIDType.AnimationClip:
-                    case ClassIDType.AnimatorController:
-                    case ClassIDType.AnimatorOverrideController:
-                    case ClassIDType.AssetBundle:
-                    case ClassIDType.AudioClip:
-                    case ClassIDType.AudioMixer:
-                    case ClassIDType.AudioMixerController:
-                    case ClassIDType.AudioMixerGroup:
-                    case ClassIDType.AudioMixerGroupController:
-                    case ClassIDType.AudioMixerSnapshot:
-                    case ClassIDType.AudioMixerSnapshotController:
-                    case ClassIDType.Avatar:
-                    case ClassIDType.AvatarMask:
-                    case ClassIDType.ComputeShader:
-                    case ClassIDType.Cubemap:
-                    case ClassIDType.Flare:
-                    case ClassIDType.Font:
-                    case ClassIDType.LightProbes:
-                    case ClassIDType.LightingDataAsset:
-                    case ClassIDType.LightingSettings:
-                    case ClassIDType.Material:
-                    case ClassIDType.Mesh:
-                    case ClassIDType.MovieTexture:
-                    case ClassIDType.NamedObject:
-                    case ClassIDType.NavMeshData:
-                    case ClassIDType.PhysicMaterial:
-                    case ClassIDType.PhysicsMaterial2D:
-                    case ClassIDType.RayTracingShader:
-                    case ClassIDType.RenderTexture:
-                    case ClassIDType.RuntimeAnimatorController:
-                    case ClassIDType.Shader:
-                    case ClassIDType.ShaderVariantCollection:
-                    case ClassIDType.SpeedTreeWindAsset:
-                    case ClassIDType.Sprite:
-                    case ClassIDType.SpriteAtlas:
-                    case ClassIDType.SubstanceArchive:
-                    case ClassIDType.TerrainData:
-                    case ClassIDType.TerrainLayer:
-                    case ClassIDType.TextAsset:
-                    case ClassIDType.Texture:
-                    case ClassIDType.Texture2D:
-                    case ClassIDType.Texture2DArray:
-                    case ClassIDType.Texture3D:
-                    case ClassIDType.VideoClip:
-                        {
-                            // NamedObject : EditorExtension : Object
-                            if (reader.platform == BuildTarget.NoTarget)
-                            {
-                                SkipPPtr(reader); // m_PrefabParentObject
-                                SkipPPtr(reader); // m_PrefabInternal
-                            }
-                            return reader.ReadAlignedString();
-                        }
-                    default:
-                        return null;
-                }
+                return reader.ReadAlignedString();
             }
             catch
             {
-                // Fallback silencioso
                 return null;
+            }
+        }
+
+        internal static bool TryReadObjectNameUtf8(ObjectReader reader, StagedAssetNames target)
+        {
+            if (reader == null) return false;
+            try
+            {
+                if (!TrySeekToObjectName(reader))
+                {
+                    return false;
+                }
+
+                int length = reader.ReadInt32();
+                var stream = reader.BaseStream;
+                if (length <= 0 || (stream.CanSeek && length > stream.Length - stream.Position))
+                {
+                    target.AppendUtf8(ReadOnlySpan<byte>.Empty);
+                    return true;
+                }
+
+                long remainingObj = reader.RemainingBytes;
+                if (length > remainingObj)
+                {
+                    return false;
+                }
+
+                if (stream is MemoryStream memStream && memStream.TryGetBuffer(out var segment))
+                {
+                    long pos = memStream.Position;
+                    ReadOnlySpan<byte> raw = segment.AsSpan((int)pos, length);
+                    memStream.Position = pos + length;
+                    reader.AlignStream(4);
+                    if (Utf8.IsValid(raw))
+                    {
+                        target.AppendUtf8(raw);
+                    }
+                    else
+                    {
+                        target.Append(Encoding.UTF8.GetString(raw).AsSpan());
+                    }
+                }
+                else if (length <= 512)
+                {
+                    Span<byte> stackData = stackalloc byte[length];
+                    EndianBinaryReader.ReadStreamExactly(stream, stackData);
+                    reader.AlignStream(4);
+                    if (Utf8.IsValid(stackData))
+                    {
+                        target.AppendUtf8(stackData);
+                    }
+                    else
+                    {
+                        target.Append(Encoding.UTF8.GetString(stackData).AsSpan());
+                    }
+                }
+                else
+                {
+                    byte[] rented = BigArrayPool<byte>.Shared.Rent(length);
+                    try
+                    {
+                        var span = rented.AsSpan(0, length);
+                        EndianBinaryReader.ReadStreamExactly(stream, span);
+                        reader.AlignStream(4);
+                        if (Utf8.IsValid(span))
+                        {
+                            target.AppendUtf8(span);
+                        }
+                        else
+                        {
+                            target.Append(Encoding.UTF8.GetString(span).AsSpan());
+                        }
+                    }
+                    finally
+                    {
+                        BigArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TrySeekToObjectName(ObjectReader reader)
+        {
+            reader.Reset();
+            if (reader.platform == BuildTarget.NoTarget)
+            {
+                reader.ReadUInt32();
+            }
+
+            switch (reader.type)
+            {
+                case ClassIDType.GameObject:
+                    {
+                        if (reader.platform == BuildTarget.NoTarget)
+                        {
+                            SkipPPtr(reader);
+                            SkipPPtr(reader);
+                        }
+                        int componentsSize = reader.ReadInt32();
+                        reader.CheckArrayLength(componentsSize);
+                        for (int i = 0; i < componentsSize; i++)
+                        {
+                            if ((reader.version[0] == 5 && reader.version[1] < 5) || reader.version[0] < 5)
+                            {
+                                reader.ReadInt32();
+                            }
+                            SkipPPtr(reader);
+                        }
+                        reader.ReadInt32();
+                        return true;
+                    }
+                case ClassIDType.MonoBehaviour:
+                    {
+                        if (reader.platform == BuildTarget.NoTarget)
+                        {
+                            SkipPPtr(reader);
+                            SkipPPtr(reader);
+                        }
+                        SkipPPtr(reader);
+                        reader.ReadByte();
+                        reader.AlignStream();
+                        SkipPPtr(reader);
+                        return true;
+                    }
+                case ClassIDType.MonoScript:
+                case ClassIDType.AnimationClip:
+                case ClassIDType.AnimatorController:
+                case ClassIDType.AnimatorOverrideController:
+                case ClassIDType.AssetBundle:
+                case ClassIDType.AudioClip:
+                case ClassIDType.AudioMixer:
+                case ClassIDType.AudioMixerController:
+                case ClassIDType.AudioMixerGroup:
+                case ClassIDType.AudioMixerGroupController:
+                case ClassIDType.AudioMixerSnapshot:
+                case ClassIDType.AudioMixerSnapshotController:
+                case ClassIDType.Avatar:
+                case ClassIDType.AvatarMask:
+                case ClassIDType.ComputeShader:
+                case ClassIDType.Cubemap:
+                case ClassIDType.Flare:
+                case ClassIDType.Font:
+                case ClassIDType.LightProbes:
+                case ClassIDType.LightingDataAsset:
+                case ClassIDType.LightingSettings:
+                case ClassIDType.Material:
+                case ClassIDType.Mesh:
+                case ClassIDType.MovieTexture:
+                case ClassIDType.NamedObject:
+                case ClassIDType.NavMeshData:
+                case ClassIDType.PhysicMaterial:
+                case ClassIDType.PhysicsMaterial2D:
+                case ClassIDType.RayTracingShader:
+                case ClassIDType.RenderTexture:
+                case ClassIDType.RuntimeAnimatorController:
+                case ClassIDType.Shader:
+                case ClassIDType.ShaderVariantCollection:
+                case ClassIDType.SpeedTreeWindAsset:
+                case ClassIDType.Sprite:
+                case ClassIDType.SpriteAtlas:
+                case ClassIDType.SubstanceArchive:
+                case ClassIDType.TerrainData:
+                case ClassIDType.TerrainLayer:
+                case ClassIDType.TextAsset:
+                case ClassIDType.Texture:
+                case ClassIDType.Texture2D:
+                case ClassIDType.Texture2DArray:
+                case ClassIDType.Texture3D:
+                case ClassIDType.VideoClip:
+                    {
+                        if (reader.platform == BuildTarget.NoTarget)
+                        {
+                            SkipPPtr(reader);
+                            SkipPPtr(reader);
+                        }
+                        return true;
+                    }
+                default:
+                    return false;
             }
         }
 

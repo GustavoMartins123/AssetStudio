@@ -18,6 +18,7 @@ namespace AssetStudio
         private Stream? baseStream;
         private readonly object? streamLock;
         private readonly bool leaveStreamOpen;
+        private readonly bool bypassReadAheadBuffer;
         private long position;
         private int disposed;
         private byte[]? readBuffer;
@@ -107,6 +108,7 @@ namespace AssetStudio
             this.baseStream = baseStream;
             this.streamLock = syncRoot ?? baseStream;
             this.leaveStreamOpen = leaveOpen;
+            this.bypassReadAheadBuffer = baseStream is UnityFsBlockStream or RegisteredCodecBlockStream;
         }
 
         public override bool CanRead => Volatile.Read(ref disposed) == 0;
@@ -183,7 +185,7 @@ namespace AssetStudio
                 }
 
                 // 2) Bypass read-ahead buffer for large reads to avoid an extra copy.
-                if (need >= DefaultReadBufferSize)
+                if (bypassReadAheadBuffer || need >= DefaultReadBufferSize)
                 {
                     int directRead = ReadUncached(buffer.Slice(totalCopied, need), position);
                     if (directRead <= 0)
