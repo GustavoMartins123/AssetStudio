@@ -68,12 +68,48 @@ jobs:
       - name: Set up Blender
         uses: ./.github/actions/setup-blender
 
+      - name: Architectural Fitness Guards
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --filter "FullyQualifiedName~MainWindowPureMvvmTests|FullyQualifiedName~ArchitecturalGovernanceAndLifecycleTests|FullyQualifiedName~SolutionArchitectureAndSdkParityTests|FullyQualifiedName~CoreLayerBoundaryTests|FullyQualifiedName~MvvmAndCompositionRootTests"
+
       - name: Run Tests
         timeout-minutes: 15
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
-        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+        run: dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore --no-build --verbosity normal --blame-hang-timeout 10m --blame-hang-dump-type none --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+
+      - name: Architecture & Complexity Metrics (Advisory)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          ASSETSTUDIO_ARCH_METRICS_DIR: ${{ github.workspace }}/architecture-metrics
+        run: |
+          $testExit = 0
+          try {
+            dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-build --filter "FullyQualifiedName=AssetStudio.Tests.ComplexityMetricsAndBaselineTests.LiveBaselineComplexityReport_ComputesAcrossAllShippedAssembliesAndMeetsNonRegressionGuards"
+            if ($null -ne $LASTEXITCODE) { $testExit = $LASTEXITCODE }
+          } catch {
+            Write-Warning "Complexity metrics command threw: $_"
+            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $testExit = $LASTEXITCODE } else { $testExit = 1 }
+          }
+          $summaryFile = Join-Path $env:ASSETSTUDIO_ARCH_METRICS_DIR "architecture-metrics.md"
+          if ($env:GITHUB_STEP_SUMMARY -and (Test-Path -LiteralPath $summaryFile)) {
+            Get-Content -LiteralPath $summaryFile -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          exit $testExit
+
+      - name: Upload Architecture & Complexity Metrics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: architecture-metrics-windows
+          path: architecture-metrics
+          if-no-files-found: ignore
 
       - name: Upload Test Results
         if: always()
