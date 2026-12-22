@@ -14,6 +14,8 @@ using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using AssetStudio.ExternalMiddleware;
 using AssetStudio.ProjectStorage;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
 using Xunit;
 
 namespace AssetStudio.Tests
@@ -489,6 +491,125 @@ namespace AssetStudio.Tests
             }
 
             Assert.Empty(violations);
+        }
+
+        [Fact]
+        public void AllViewModels_CompiledTypesAndIl_HaveZeroAvaloniaOrMainWindowReferences()
+        {
+            var assemblyPath = Path.Combine(AppContext.BaseDirectory, "AssetStudio.Avalonia.dll");
+            Assert.True(File.Exists(assemblyPath), $"Compiled assembly not found: '{assemblyPath}'.");
+
+            using var assembly = AssemblyDefinition.ReadAssembly(assemblyPath, new ReaderParameters { ReadSymbols = false });
+            var inspectedTypes = 0;
+            var violations = new List<string>();
+
+            foreach (var topType in assembly.MainModule.Types)
+            {
+                if (!IsInNamespaceOrChild(topType.Namespace, "AssetStudio.Avalonia.ViewModels"))
+                {
+                    continue;
+                }
+
+                foreach (var type in EnumerateTypeAndNestedTypes(topType))
+                {
+                    inspectedTypes++;
+                    foreach (var reference in CollectCompiledTypeReferences(type))
+                    {
+                        if (IsAvaloniaTypeFullName(reference))
+                        {
+                            violations.Add($"{type.FullName} -> {reference} (forbidden Avalonia reference)");
+                            break;
+                        }
+
+                        if (IsMainWindowTypeFullName(reference))
+                        {
+                            violations.Add($"{type.FullName} -> {reference} (forbidden MainWindow reference)");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Assert.True(inspectedTypes >= 20, $"Expected at least 20 compiled ViewModel types, inspected {inspectedTypes}.");
+            Assert.True(
+                violations.Count == 0,
+                $"ViewModel compiled metadata/IL must not reference Avalonia or MainWindow:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+        }
+
+        [Fact]
+        public void AllPureServicesAndPresentation_CompiledTypesAndIl_HaveZeroForbiddenUiOrMainWindowReferences()
+        {
+            var assemblyPath = Path.Combine(AppContext.BaseDirectory, "AssetStudio.Avalonia.dll");
+            Assert.True(File.Exists(assemblyPath), $"Compiled assembly not found: '{assemblyPath}'.");
+
+            var allowedAvaloniaServiceRoots = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "AssetStudio.Avalonia.Services.AvaloniaDialogService"
+            };
+            var matchedAllowlistRoots = new HashSet<string>(StringComparer.Ordinal);
+
+            using var assembly = AssemblyDefinition.ReadAssembly(assemblyPath, new ReaderParameters { ReadSymbols = false });
+            var serviceTypesInspected = 0;
+            var presentationTypesInspected = 0;
+            var violations = new List<string>();
+
+            foreach (var topType in assembly.MainModule.Types)
+            {
+                var inServices = IsInNamespaceOrChild(topType.Namespace, "AssetStudio.Avalonia.Services");
+                var inPresentation = IsInNamespaceOrChild(topType.Namespace, "AssetStudio.Avalonia.Presentation");
+                if (!inServices && !inPresentation)
+                {
+                    continue;
+                }
+
+                foreach (var type in EnumerateTypeAndNestedTypes(topType))
+                {
+                    if (inServices)
+                    {
+                        serviceTypesInspected++;
+                    }
+                    else
+                    {
+                        presentationTypesInspected++;
+                    }
+
+                    foreach (var reference in CollectCompiledTypeReferences(type))
+                    {
+                        if (IsMainWindowTypeFullName(reference))
+                        {
+                            violations.Add($"{type.FullName} -> {reference} (forbidden MainWindow reference)");
+                            break;
+                        }
+
+                        if (inServices && IsAvaloniaTypeFullName(reference))
+                        {
+                            if (allowedAvaloniaServiceRoots.Contains(topType.FullName))
+                            {
+                                matchedAllowlistRoots.Add(topType.FullName);
+                            }
+                            else
+                            {
+                                violations.Add($"{type.FullName} -> {reference} (forbidden Avalonia reference in Services)");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Assert.True(serviceTypesInspected >= 50, $"Expected at least 50 compiled Service types, inspected {serviceTypesInspected}.");
+            Assert.True(presentationTypesInspected >= 1, $"Expected compiled Presentation types, inspected {presentationTypesInspected}.");
+            Assert.True(
+                violations.Count == 0,
+                $"Services/Presentation compiled metadata/IL violated UI isolation:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+
+            var staleAllowlistEntries = allowedAvaloniaServiceRoots
+                .Except(matchedAllowlistRoots, StringComparer.Ordinal)
+                .OrderBy(static x => x, StringComparer.Ordinal)
+                .ToArray();
+            Assert.True(
+                staleAllowlistEntries.Length == 0,
+                $"Stale Avalonia service allowlist entries (no longer reference Avalonia): {string.Join(", ", staleAllowlistEntries)}");
         }
 
         [Fact]
@@ -1186,6 +1307,212 @@ namespace AssetStudio.Tests
                 {
                     AssertNotAvaloniaType(arg, memberName);
                 }
+            }
+        }
+
+        private static bool IsInNamespaceOrChild(string? ns, string rootNamespace)
+            => !string.IsNullOrEmpty(ns)
+               && (string.Equals(ns, rootNamespace, StringComparison.Ordinal)
+                   || ns.StartsWith(rootNamespace + ".", StringComparison.Ordinal));
+
+        private static bool IsAvaloniaTypeFullName(string fullName)
+            => string.Equals(fullName, "Avalonia", StringComparison.Ordinal)
+               || fullName.StartsWith("Avalonia.", StringComparison.Ordinal);
+
+        private static bool IsMainWindowTypeFullName(string fullName)
+            => string.Equals(fullName, "AssetStudio.Avalonia.MainWindow", StringComparison.Ordinal)
+               || fullName.StartsWith("AssetStudio.Avalonia.MainWindow/", StringComparison.Ordinal);
+
+        private static IEnumerable<TypeDefinition> EnumerateTypeAndNestedTypes(TypeDefinition root)
+        {
+            var stack = new Stack<TypeDefinition>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                yield return current;
+                foreach (var nested in current.NestedTypes)
+                {
+                    stack.Push(nested);
+                }
+            }
+        }
+
+        private static List<string> CollectCompiledTypeReferences(TypeDefinition type)
+        {
+            var references = new List<string>();
+
+            CollectTypeRefNames(type.BaseType, references);
+            foreach (var iface in type.Interfaces)
+            {
+                CollectTypeRefNames(iface.InterfaceType, references);
+            }
+
+            CollectCustomAttributeTypeNames(type.CustomAttributes, references);
+            foreach (var genericParam in type.GenericParameters)
+            {
+                CollectCustomAttributeTypeNames(genericParam.CustomAttributes, references);
+                foreach (var constraint in genericParam.Constraints)
+                {
+                    CollectTypeRefNames(constraint.ConstraintType, references);
+                }
+            }
+
+            foreach (var field in type.Fields)
+            {
+                CollectTypeRefNames(field.FieldType, references);
+                CollectCustomAttributeTypeNames(field.CustomAttributes, references);
+            }
+
+            foreach (var prop in type.Properties)
+            {
+                CollectTypeRefNames(prop.PropertyType, references);
+                CollectCustomAttributeTypeNames(prop.CustomAttributes, references);
+            }
+
+            foreach (var evt in type.Events)
+            {
+                CollectTypeRefNames(evt.EventType, references);
+                CollectCustomAttributeTypeNames(evt.CustomAttributes, references);
+            }
+
+            foreach (var method in type.Methods)
+            {
+                CollectTypeRefNames(method.ReturnType, references);
+                CollectCustomAttributeTypeNames(method.CustomAttributes, references);
+                foreach (var param in method.Parameters)
+                {
+                    CollectTypeRefNames(param.ParameterType, references);
+                    CollectCustomAttributeTypeNames(param.CustomAttributes, references);
+                }
+
+                foreach (var genericParam in method.GenericParameters)
+                {
+                    CollectCustomAttributeTypeNames(genericParam.CustomAttributes, references);
+                    foreach (var constraint in genericParam.Constraints)
+                    {
+                        CollectTypeRefNames(constraint.ConstraintType, references);
+                    }
+                }
+
+                if (!method.HasBody)
+                {
+                    continue;
+                }
+
+                foreach (var variable in method.Body.Variables)
+                {
+                    CollectTypeRefNames(variable.VariableType, references);
+                }
+
+                foreach (var handler in method.Body.ExceptionHandlers)
+                {
+                    CollectTypeRefNames(handler.CatchType, references);
+                }
+
+                foreach (var instruction in method.Body.Instructions)
+                {
+                    switch (instruction.Operand)
+                    {
+                        case TypeReference typeRef:
+                            CollectTypeRefNames(typeRef, references);
+                            break;
+                        case FieldReference fieldRef:
+                            CollectTypeRefNames(fieldRef.DeclaringType, references);
+                            CollectTypeRefNames(fieldRef.FieldType, references);
+                            break;
+                        case MethodReference methodRef:
+                            CollectTypeRefNames(methodRef.DeclaringType, references);
+                            CollectTypeRefNames(methodRef.ReturnType, references);
+                            foreach (var param in methodRef.Parameters)
+                            {
+                                CollectTypeRefNames(param.ParameterType, references);
+                            }
+
+                            if (methodRef is GenericInstanceMethod genericMethod)
+                            {
+                                foreach (var arg in genericMethod.GenericArguments)
+                                {
+                                    CollectTypeRefNames(arg, references);
+                                }
+                            }
+
+                            break;
+                    }
+                }
+            }
+
+            return references;
+        }
+
+        private static void CollectCustomAttributeTypeNames(IEnumerable<CustomAttribute> attributes, List<string> target)
+        {
+            foreach (var attribute in attributes)
+            {
+                CollectTypeRefNames(attribute.AttributeType, target);
+                foreach (var arg in attribute.ConstructorArguments)
+                {
+                    CollectAttributeArgumentTypeNames(arg, target);
+                }
+
+                foreach (var namedArg in attribute.Fields)
+                {
+                    CollectAttributeArgumentTypeNames(namedArg.Argument, target);
+                }
+
+                foreach (var namedArg in attribute.Properties)
+                {
+                    CollectAttributeArgumentTypeNames(namedArg.Argument, target);
+                }
+            }
+        }
+
+        private static void CollectAttributeArgumentTypeNames(CustomAttributeArgument argument, List<string> target)
+        {
+            CollectTypeRefNames(argument.Type, target);
+            if (argument.Value is TypeReference typeRef)
+            {
+                CollectTypeRefNames(typeRef, target);
+            }
+            else if (argument.Value is CustomAttributeArgument[] nestedArgs)
+            {
+                foreach (var nested in nestedArgs)
+                {
+                    CollectAttributeArgumentTypeNames(nested, target);
+                }
+            }
+        }
+
+        private static void CollectTypeRefNames(TypeReference? typeRef, List<string> target)
+        {
+            if (typeRef == null)
+            {
+                return;
+            }
+
+            if (typeRef is GenericInstanceType genericType)
+            {
+                CollectTypeRefNames(genericType.ElementType, target);
+                foreach (var arg in genericType.GenericArguments)
+                {
+                    CollectTypeRefNames(arg, target);
+                }
+            }
+            else if (typeRef is TypeSpecification spec)
+            {
+                CollectTypeRefNames(spec.ElementType, target);
+            }
+            else if (typeRef is FunctionPointerType fnPtr)
+            {
+                CollectTypeRefNames(fnPtr.ReturnType, target);
+                foreach (var param in fnPtr.Parameters)
+                {
+                    CollectTypeRefNames(param.ParameterType, target);
+                }
+            }
+            else if (!string.IsNullOrEmpty(typeRef.FullName))
+            {
+                target.Add(typeRef.FullName);
             }
         }
 
