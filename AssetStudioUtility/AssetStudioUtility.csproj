@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
-    <Copyright>Copyright © Perfare 2018-2022</Copyright>
+    <Copyright>Copyright © Perfare 2018-2022; Copyright © 2026 GustavoMartins123</Copyright>
     <DebugType>embedded</DebugType>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>

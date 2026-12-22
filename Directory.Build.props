@@ -3,6 +3,7 @@
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Features>$(Features);runtime-async=on</Features>
+    <Copyright>Copyright © 2026 GustavoMartins123</Copyright>
 
     <!--
       Keep <Version> pinned to the baseline ProjectReference version recorded in
