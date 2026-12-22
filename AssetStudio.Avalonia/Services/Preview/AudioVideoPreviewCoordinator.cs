@@ -99,11 +99,43 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
     private bool _isAudioDragging;
     private long _audioDragSeekGeneration;
 
+    private sealed class SessionCtsHolder
+    {
+        public readonly CancellationTokenSource Cts = new();
+        private int _refs = 1;
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref _refs);
+                if (current <= 0 || Cts.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _refs, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refs) == 0)
+            {
+                DisposeVideoCtsQuietly(Cts);
+            }
+        }
+    }
+
     private ActiveVideoPreviewSource? _currentVideoPreviewSource;
     private string? _currentTempVideoPath;
     private string? _currentTempVideoAssetId;
     private bool _currentTempVideoIsOwned;
-    private CancellationTokenSource? _videoSessionCts;
+    private SessionCtsHolder? _videoSessionCtsHolder;
+    private readonly Dictionary<CancellationTokenSource, SessionCtsHolder> _linkedCtsParents = new(ReferenceEqualityComparer.Instance);
     private CancellationTokenSource? _videoPreviewLoadCts;
     private CancellationTokenSource? _videoThumbnailDelayCts;
     private CancellationTokenSource? _videoLoopReopenCts;
@@ -788,13 +820,13 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
     private long BeginNextVideoSession(string? assetIdKey = null)
     {
-        CancellationTokenSource? prevSessionCts;
+        SessionCtsHolder? prevSessionHolder;
         CancellationTokenSource? prevThumbCts;
         CancellationTokenSource? prevLoopCts;
         lock (_videoSessionCtsLock)
         {
-            prevSessionCts = _videoSessionCts;
-            _videoSessionCts = new CancellationTokenSource();
+            prevSessionHolder = _videoSessionCtsHolder;
+            _videoSessionCtsHolder = new SessionCtsHolder();
             prevThumbCts = _videoThumbnailDelayCts;
             _videoThumbnailDelayCts = null;
             prevLoopCts = _videoLoopReopenCts;
@@ -803,7 +835,11 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
         CancelVideoCtsOnly(prevThumbCts);
         CancelVideoCtsOnly(prevLoopCts);
-        CancelVideoCtsOnly(prevSessionCts);
+        if (prevSessionHolder != null)
+        {
+            CancelVideoCtsOnly(prevSessionHolder.Cts);
+            prevSessionHolder.Release();
+        }
 
         var nextSession = _videoPreviewCoordinator.BeginSession(assetIdKey);
         Interlocked.Exchange(ref _videoSessionCounter, nextSession);
@@ -846,15 +882,26 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
     {
         CancellationTokenSource? prevSlot = null;
         CancellationTokenSource? linked = null;
+        SessionCtsHolder? sessionHolder = null;
         lock (_videoSessionCtsLock)
         {
-            var sessionCts = _videoSessionCts;
-            if (sessionCts == null || sessionCts.IsCancellationRequested)
+            sessionHolder = _videoSessionCtsHolder;
+            if (sessionHolder == null || !sessionHolder.TryAddRef())
             {
                 return null;
             }
 
-            linked = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+            try
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(sessionHolder.Cts.Token);
+            }
+            catch
+            {
+                sessionHolder.Release();
+                throw;
+            }
+
+            _linkedCtsParents[linked] = sessionHolder;
             if (forLoopReopen)
             {
                 prevSlot = _videoLoopReopenCts;
@@ -878,6 +925,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             return;
         }
 
+        SessionCtsHolder? parentHolder = null;
         lock (_videoSessionCtsLock)
         {
             if (forLoopReopen)
@@ -891,15 +939,15 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             {
                 _videoThumbnailDelayCts = null;
             }
+
+            if (_linkedCtsParents.Remove(cts, out var trackedParent))
+            {
+                parentHolder = trackedParent;
+            }
         }
 
-        try
-        {
-            cts.Dispose();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
+        DisposeVideoCtsQuietly(cts);
+        parentHolder?.Release();
     }
 
     public bool IsVideoPreparationInFlight()
@@ -1089,7 +1137,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
     public void VideoReset(bool clearTempCache = false)
     {
         CancelVideoPreviewLoad();
-        BeginNextVideoSession();
+        var resetSessionId = BeginNextVideoSession();
         _currentVideoPreviewSource = null;
         _host.CurrentPreviewVideoClip = null;
         _activeVideoLoadTask = null;
@@ -1106,10 +1154,18 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         _host.MediaPlayback.ResetIfActive(ActiveMediaKind.Video);
         _host.SetVideoProgressBarPermille(0);
 
-        void ReleaseTempFile() => _videoPreviewCoordinator.NotifyPlayerReleasedFile(
-            assetIdToRelease,
-            pathToRelease,
-            deleteImmediately: clearTempCache);
+        void ReleaseTempFile()
+        {
+            _videoPreviewCoordinator.NotifyPlayerReleasedFile(
+                assetIdToRelease,
+                pathToRelease,
+                deleteImmediately: clearTempCache);
+
+            if (clearTempCache && Volatile.Read(ref _videoSessionCounter) == resetSessionId)
+            {
+                _videoPreviewCoordinator.ResetAndClearCache();
+            }
+        }
 
         if (_host.HasVideoPlayer)
         {
@@ -1125,11 +1181,6 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         else
         {
             ReleaseTempFile();
-        }
-
-        if (clearTempCache)
-        {
-            _videoPreviewCoordinator.ResetAndClearCache();
         }
     }
 
@@ -1596,25 +1647,41 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 return false;
             }
 
-            SwapActiveTempVideoPath(source.AssetIdKey, prepared.FilePath, prepared.IsOwnedTempFile);
-
-            bool opened = await _host.OpenVideoPlayerAsync(prepared.FilePath, token);
-            if (token.IsCancellationRequested
-                || !IsVideoSourceCurrent(source, sessionId)
-                || !IsCapturedContextCurrent(capturedContext, token))
+            bool ownershipTransferred = false;
+            try
             {
-                return false;
-            }
+                bool opened = await _host.OpenVideoPlayerAsync(prepared.FilePath, token);
+                if (token.IsCancellationRequested
+                    || !IsVideoSourceCurrent(source, sessionId)
+                    || !IsCapturedContextCurrent(capturedContext, token))
+                {
+                    return false;
+                }
 
-            if (!opened || !_host.VideoPlayerHasMediaLoaded)
+                if (!opened || !_host.VideoPlayerHasMediaLoaded)
+                {
+                    _host.MediaPlayback.SetError($"FFmpeg could not open this {source.KindDisplayName}.", "Unsupported");
+                    _host.StatusStripUpdate($"Video preview could not open this {source.KindDisplayName}.");
+                    return false;
+                }
+
+                SwapActiveTempVideoPath(source.AssetIdKey, prepared.FilePath, prepared.IsOwnedTempFile);
+                ownershipTransferred = true;
+                ApplyOpenedVideoState(source, sessionId, isThumbnailLoad);
+                return true;
+            }
+            finally
             {
-                _host.MediaPlayback.SetError($"FFmpeg could not open this {source.KindDisplayName}.", "Unsupported");
-                _host.StatusStripUpdate($"Video preview could not open this {source.KindDisplayName}.");
-                return false;
+                if (!ownershipTransferred
+                    && prepared.IsOwnedTempFile
+                    && !string.Equals(_currentTempVideoPath, prepared.FilePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _videoPreviewCoordinator.NotifyPlayerReleasedFile(
+                        source.AssetIdKey,
+                        prepared.FilePath,
+                        deleteImmediately: false);
+                }
             }
-
-            ApplyOpenedVideoState(source, sessionId, isThumbnailLoad);
-            return true;
         }
         catch (OperationCanceledException)
         {
@@ -2099,13 +2166,13 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
         ClearVideoAutoPlaySession();
 
-        CancellationTokenSource? sessionCts;
+        SessionCtsHolder? sessionHolder;
         CancellationTokenSource? thumbCts;
         CancellationTokenSource? loopCts;
         lock (_videoSessionCtsLock)
         {
-            sessionCts = _videoSessionCts;
-            _videoSessionCts = null;
+            sessionHolder = _videoSessionCtsHolder;
+            _videoSessionCtsHolder = null;
             thumbCts = _videoThumbnailDelayCts;
             _videoThumbnailDelayCts = null;
             loopCts = _videoLoopReopenCts;
@@ -2116,8 +2183,25 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         CancelVideoCtsOnly(loadCts);
         CancelVideoCtsOnly(thumbCts);
         CancelVideoCtsOnly(loopCts);
-        CancelVideoCtsOnly(sessionCts);
+        if (sessionHolder != null)
+        {
+            CancelVideoCtsOnly(sessionHolder.Cts);
+            sessionHolder.Release();
+        }
 
+        _currentAudioClip = null;
+        _directAudioPreviewSource = null;
+        _directAudioAssetId = null;
+        _directAudioTitle = null;
+        _currentVideoPreviewSource = null;
+        _currentTempVideoPath = null;
+        _currentTempVideoAssetId = null;
+        _currentTempVideoIsOwned = false;
+        _activeVideoLoadTask = null;
+        _activeVideoLoadSessionId = -1;
+        _videoLengthMs = 0;
+
+        try { _host.CurrentPreviewVideoClip = null; } catch { }
         try { AudioReset(recreateAudioPlayer: false); } catch { }
 
         try

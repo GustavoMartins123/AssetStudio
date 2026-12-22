@@ -387,7 +387,7 @@ public static class UiCanvasPreviewBuilder
 
         string diagnosticNotice = ctx.BuildDiagnosticNotice();
 
-        return new UiPreviewDocument
+        var document = new UiPreviewDocument
         {
             Title = title,
             SourceFileName = rootGo.assetsFile?.fileName ?? string.Empty,
@@ -405,6 +405,8 @@ public static class UiCanvasPreviewBuilder
             ResolvedSpriteCount = ctx.Resources.BitmapCount,
             ResolvedFontCount = ctx.Resources.TotalFontCount
         };
+        ctx.MarkResourcesTransferred();
+        return document;
     }
 
     /// <summary>
@@ -537,12 +539,15 @@ public static class UiCanvasPreviewBuilder
         private readonly Dictionary<(SerializedFile Source, int FileId, long PathId), AssetStudio.Object?> _fallbackPPtrCache = new();
         private readonly Dictionary<(SerializedFile? Source, int FileId, long PathId), MonoScriptIdentity> _monoScriptIdentityCache = new();
         private readonly Dictionary<SerializedFile, AssemblyLoader?> _localAutoAssemblyLoaders = new(ReferenceEqualityComparer.Instance);
+        private bool _resourcesTransferred;
 
         public BuildContext(UiAssetResolver resolver, CancellationToken cancellationToken)
         {
             Resolver = resolver;
             CancellationToken = cancellationToken;
         }
+
+        public void MarkResourcesTransferred() => _resourcesTransferred = true;
 
         public UiAssetResolver Resolver { get; }
         public CancellationToken CancellationToken { get; }
@@ -690,6 +695,16 @@ public static class UiCanvasPreviewBuilder
                 }
             }
             _localAutoAssemblyLoaders.Clear();
+            if (!_resourcesTransferred)
+            {
+                try
+                {
+                    Resources.Dispose();
+                }
+                catch
+                {
+                }
+            }
         }
     }
 

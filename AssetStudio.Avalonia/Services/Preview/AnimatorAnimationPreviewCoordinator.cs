@@ -649,26 +649,75 @@ internal sealed class AnimatorAnimationPreviewCoordinator
                     logWarning,
                     cancellationToken);
 
-                dispatchToUi(() =>
+                int ownershipClaimed = 0;
+                CancellationTokenRegistration cancelRegistration = default;
+
+                void DisposePreparedBitmapsOnce()
                 {
-                    if (!isCurrent())
+                    if (Interlocked.Exchange(ref ownershipClaimed, 1) != 0)
                     {
-                        foreach (var bmp in prepared.Bitmaps.Values.Distinct())
+                        return;
+                    }
+
+                    cancelRegistration.Dispose();
+                    foreach (var bmp in prepared.Bitmaps.Values.Distinct())
+                    {
+                        try
                         {
                             disposeBitmap(bmp);
                         }
-
-                        return;
+                        catch
+                        {
+                        }
                     }
+                }
 
-                    if (!prepared.Success)
+                if (prepared.Success && prepared.Bitmaps.Count > 0)
+                {
+                    if (cancellationToken.IsCancellationRequested || !isCurrent())
                     {
-                        statusUpdate(prepared.FailureStatus ?? "AnimationClip: 2D preview unavailable.");
+                        DisposePreparedBitmapsOnce();
                         return;
                     }
 
-                    applyPreparedOnUi(prepared);
-                });
+                    cancelRegistration = cancellationToken.Register(DisposePreparedBitmapsOnce);
+                }
+
+                try
+                {
+                    dispatchToUi(() =>
+                    {
+                        if (!prepared.Success)
+                        {
+                            cancelRegistration.Dispose();
+                            if (isCurrent() && !cancellationToken.IsCancellationRequested)
+                            {
+                                statusUpdate(prepared.FailureStatus ?? "AnimationClip: 2D preview unavailable.");
+                            }
+                            return;
+                        }
+
+                        if (!isCurrent() || cancellationToken.IsCancellationRequested)
+                        {
+                            DisposePreparedBitmapsOnce();
+                            return;
+                        }
+
+                        if (Interlocked.CompareExchange(ref ownershipClaimed, 1, 0) != 0)
+                        {
+                            cancelRegistration.Dispose();
+                            return;
+                        }
+
+                        cancelRegistration.Dispose();
+                        applyPreparedOnUi(prepared);
+                    });
+                }
+                catch
+                {
+                    DisposePreparedBitmapsOnce();
+                    throw;
+                }
             }
             catch (OperationCanceledException)
             {

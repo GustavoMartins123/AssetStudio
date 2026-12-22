@@ -112,6 +112,18 @@ public sealed partial class ExternalMiddlewareWindow : Window
             _videoTimer = null;
         }
 
+        if (AudioSeekSlider != null)
+        {
+            AudioSeekSlider.RemoveHandler(Thumb.DragStartedEvent, AudioSeekSlider_DragStarted);
+            AudioSeekSlider.RemoveHandler(Thumb.DragCompletedEvent, AudioSeekSlider_DragCompleted);
+        }
+
+        if (VideoSeekSlider != null)
+        {
+            VideoSeekSlider.RemoveHandler(Thumb.DragStartedEvent, VideoSeekSlider_DragStarted);
+            VideoSeekSlider.RemoveHandler(Thumb.DragCompletedEvent, VideoSeekSlider_DragCompleted);
+        }
+
         if (ExternalVideoPlayer != null)
         {
             ExternalVideoPlayer.MediaEnded -= ExternalVideoPlayer_MediaEnded;

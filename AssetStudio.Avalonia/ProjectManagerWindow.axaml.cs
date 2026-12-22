@@ -1,7 +1,8 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
@@ -21,6 +22,9 @@ public partial class ProjectManagerWindow : Window
     private readonly ApplicationCompositionRoot? _compositionRoot;
     private readonly Action? _onOpenedStartupUpdateCheck;
     private readonly Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? _navigateToMainWindow;
+    private Bitmap? _windowIconBitmap;
+    private CancellationTokenSource? _refreshCts;
+    private bool _isClosed;
     private bool _isLaunchingMainWindow;
 
     public ProjectManagerWindow()
@@ -79,10 +83,13 @@ public partial class ProjectManagerWindow : Window
         try
         {
             using var iconStream = AssetLoader.Open(new Uri("avares://AssetStudio.Avalonia/Assets/as.png"));
-            Icon = new WindowIcon(new Bitmap(iconStream));
+            _windowIconBitmap = new Bitmap(iconStream);
+            Icon = new WindowIcon(_windowIconBitmap);
         }
         catch
         {
+            _windowIconBitmap?.Dispose();
+            _windowIconBitmap = null;
         }
 
         ViewModel.EditProjectAsync ??= ShowProjectEditorAsync;
@@ -103,7 +110,43 @@ public partial class ProjectManagerWindow : Window
 
     public void BeginRefreshProjects(string? selectProjectId = null)
     {
-        _ = ViewModel.RefreshProjectsAsync(selectProjectId);
+        if (_isClosed)
+        {
+            return;
+        }
+
+        var nextCts = new CancellationTokenSource();
+        var previousCts = Interlocked.Exchange(ref _refreshCts, nextCts);
+        if (previousCts != null)
+        {
+            try
+            {
+                previousCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        AsyncTaskObserver.Observe(RunRefreshProjectsAsync(selectProjectId, nextCts), "ProjectManagerWindow.RefreshProjects");
+    }
+
+    private async Task RunRefreshProjectsAsync(string? selectProjectId, CancellationTokenSource cts)
+    {
+        try
+        {
+            if (_isClosed || cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await ViewModel.RefreshProjectsAsync(selectProjectId);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _refreshCts, null, cts);
+            cts.Dispose();
+        }
     }
 
     protected override void OnOpened(EventArgs e)
@@ -136,6 +179,19 @@ public partial class ProjectManagerWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosed = true;
+        var refreshCts = Interlocked.Exchange(ref _refreshCts, null);
+        if (refreshCts != null)
+        {
+            try
+            {
+                refreshCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
         ViewModel.RequestClose -= OnRequestClose;
         ViewModel.EditProjectAsync = null;
         ViewModel.ConfirmDeleteAsync = null;
@@ -144,6 +200,10 @@ public partial class ProjectManagerWindow : Window
         ViewModel.LaunchProject = null;
         ViewModel.Dispose();
         DataContext = null;
+        Icon = null;
+        _windowIconBitmap?.Dispose();
+        _windowIconBitmap = null;
+        ProjectIconPathToBitmapConverter.ClearCache();
         base.OnClosed(e);
     }
 
@@ -256,8 +316,14 @@ public partial class ProjectManagerWindow : Window
 
 public sealed class ProjectIconPathToBitmapConverter : IValueConverter
 {
+    private const int MaxCachedIcons = 64;
+    private readonly record struct IconCacheKey(string Path, long Ticks);
+    private readonly record struct IconCacheEntry(IconCacheKey Key, Bitmap? Bitmap);
+
     private static readonly Lazy<Bitmap?> DefaultIcon = new(LoadDefaultIcon);
-    private static readonly ConcurrentDictionary<(string Path, long Ticks), Bitmap?> Cache = new();
+    private static readonly object CacheLock = new();
+    private static readonly Dictionary<IconCacheKey, LinkedListNode<IconCacheEntry>> CacheMap = new();
+    private static readonly LinkedList<IconCacheEntry> CacheOrder = new();
 
     public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {
@@ -269,13 +335,75 @@ public sealed class ProjectIconPathToBitmapConverter : IValueConverter
 
         try
         {
-            var ticks = File.GetLastWriteTimeUtc(path).Ticks;
-            var bitmap = Cache.GetOrAdd((path, ticks), static key => LoadBitmap(key.Path));
-            return bitmap ?? DefaultIcon.Value;
+            var key = new IconCacheKey(path, File.GetLastWriteTimeUtc(path).Ticks);
+            lock (CacheLock)
+            {
+                if (CacheMap.TryGetValue(key, out var existingNode))
+                {
+                    CacheOrder.Remove(existingNode);
+                    CacheOrder.AddFirst(existingNode);
+                    return existingNode.Value.Bitmap ?? DefaultIcon.Value;
+                }
+            }
+
+            var loaded = LoadBitmap(path);
+            lock (CacheLock)
+            {
+                if (CacheMap.TryGetValue(key, out var existingNode))
+                {
+                    loaded?.Dispose();
+                    CacheOrder.Remove(existingNode);
+                    CacheOrder.AddFirst(existingNode);
+                    return existingNode.Value.Bitmap ?? DefaultIcon.Value;
+                }
+
+                while (CacheMap.Count >= MaxCachedIcons && CacheOrder.Last != null)
+                {
+                    var victim = CacheOrder.Last;
+                    CacheOrder.RemoveLast();
+                    CacheMap.Remove(victim.Value.Key);
+                }
+
+                var newNode = new LinkedListNode<IconCacheEntry>(new IconCacheEntry(key, loaded));
+                CacheOrder.AddFirst(newNode);
+                CacheMap[key] = newNode;
+            }
+
+            return loaded ?? DefaultIcon.Value;
         }
         catch
         {
             return DefaultIcon.Value;
+        }
+    }
+
+    internal static void ClearCache()
+    {
+        List<Bitmap>? toDispose = null;
+        lock (CacheLock)
+        {
+            if (CacheOrder.Count > 0)
+            {
+                toDispose = new List<Bitmap>(CacheOrder.Count);
+                foreach (var entry in CacheOrder)
+                {
+                    if (entry.Bitmap != null)
+                    {
+                        toDispose.Add(entry.Bitmap);
+                    }
+                }
+            }
+
+            CacheMap.Clear();
+            CacheOrder.Clear();
+        }
+
+        if (toDispose != null)
+        {
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                toDispose[i].Dispose();
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -18,8 +18,12 @@ namespace AssetStudio.Avalonia.Controls;
 public sealed partial class MaterialEditorPanel : UserControl
 {
     private const int ReplacementThumbnailMaxDimension = 72;
+    private const int MaxCachedThumbnails = 128;
 
-    private static readonly ConditionalWeakTable<byte[], Bitmap?> DecodedThumbnailCache = new();
+    private readonly record struct ThumbnailCacheEntry(byte[] Key, Bitmap? Bitmap);
+    private static readonly object ThumbnailCacheLock = new();
+    private static readonly Dictionary<byte[], LinkedListNode<ThumbnailCacheEntry>> ThumbnailCacheMap = new(ReferenceEqualityComparer.Instance);
+    private static readonly LinkedList<ThumbnailCacheEntry> ThumbnailCacheOrder = new();
 
     private MaterialEditorViewModel? _boundViewModel;
 
@@ -35,9 +39,14 @@ public sealed partial class MaterialEditorPanel : UserControl
                 return null;
             }
 
-            if (DecodedThumbnailCache.TryGetValue(bytes, out var cached))
+            lock (ThumbnailCacheLock)
             {
-                return cached;
+                if (ThumbnailCacheMap.TryGetValue(bytes, out var existingNode))
+                {
+                    ThumbnailCacheOrder.Remove(existingNode);
+                    ThumbnailCacheOrder.AddFirst(existingNode);
+                    return existingNode.Value.Bitmap;
+                }
             }
 
             Bitmap? decoded = null;
@@ -48,12 +57,64 @@ public sealed partial class MaterialEditorPanel : UserControl
             }
             catch
             {
+                decoded?.Dispose();
                 decoded = null;
             }
 
-            DecodedThumbnailCache.AddOrUpdate(bytes, decoded);
+            lock (ThumbnailCacheLock)
+            {
+                if (ThumbnailCacheMap.TryGetValue(bytes, out var existingNode))
+                {
+                    decoded?.Dispose();
+                    ThumbnailCacheOrder.Remove(existingNode);
+                    ThumbnailCacheOrder.AddFirst(existingNode);
+                    return existingNode.Value.Bitmap;
+                }
+
+                while (ThumbnailCacheMap.Count >= MaxCachedThumbnails && ThumbnailCacheOrder.Last != null)
+                {
+                    var victim = ThumbnailCacheOrder.Last;
+                    ThumbnailCacheOrder.RemoveLast();
+                    ThumbnailCacheMap.Remove(victim.Value.Key);
+                }
+
+                var newNode = new LinkedListNode<ThumbnailCacheEntry>(new ThumbnailCacheEntry(bytes, decoded));
+                ThumbnailCacheOrder.AddFirst(newNode);
+                ThumbnailCacheMap[bytes] = newNode;
+            }
+
             return decoded;
         });
+
+    public static void ClearDecodedThumbnailCache()
+    {
+        List<Bitmap>? toDispose = null;
+        lock (ThumbnailCacheLock)
+        {
+            if (ThumbnailCacheOrder.Count > 0)
+            {
+                toDispose = new List<Bitmap>(ThumbnailCacheOrder.Count);
+                foreach (var entry in ThumbnailCacheOrder)
+                {
+                    if (entry.Bitmap != null)
+                    {
+                        toDispose.Add(entry.Bitmap);
+                    }
+                }
+            }
+
+            ThumbnailCacheMap.Clear();
+            ThumbnailCacheOrder.Clear();
+        }
+
+        if (toDispose != null)
+        {
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                toDispose[i].Dispose();
+            }
+        }
+    }
 
     public IDialogService? DialogService { get; set; }
 

@@ -15,15 +15,19 @@ namespace AssetStudio.Avalonia.Controls;
 
 /// <summary>
 /// View-layer converter that decodes immutable PNG byte arrays into Avalonia <see cref="Bitmap"/> instances
-/// cached in a <see cref="ConditionalWeakTable{TKey,TValue}"/> keyed by the byte array reference.
-/// While a materialized card or bounded thumbnail cache keeps the byte array alive, the corresponding
-/// bitmap is never prematurely disposed; once the byte array is released, GC collects the entry safely.
+/// cached in a bounded LRU cache keyed by the byte array reference.
+/// Eviction removes entries without force-disposing instances that may still be bound by active controls;
+/// call <see cref="ClearDecodedBitmapCache"/> after gallery teardown to dispose all cached bitmaps deterministically.
 /// </summary>
 public sealed class PngBytesToBitmapConverter : IValueConverter
 {
     public static readonly PngBytesToBitmapConverter Instance = new();
 
-    private static readonly ConditionalWeakTable<byte[], Bitmap?> DecodedBitmapCache = new();
+    private const int MaxCachedBitmaps = 256;
+    private readonly record struct BitmapCacheEntry(byte[] Key, Bitmap? Bitmap);
+    private static readonly object CacheLock = new();
+    private static readonly Dictionary<byte[], LinkedListNode<BitmapCacheEntry>> CacheMap = new(ReferenceEqualityComparer.Instance);
+    private static readonly LinkedList<BitmapCacheEntry> CacheOrder = new();
 
     public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {
@@ -32,9 +36,14 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
             return null;
         }
 
-        if (DecodedBitmapCache.TryGetValue(bytes, out var cached))
+        lock (CacheLock)
         {
-            return cached;
+            if (CacheMap.TryGetValue(bytes, out var existingNode))
+            {
+                CacheOrder.Remove(existingNode);
+                CacheOrder.AddFirst(existingNode);
+                return existingNode.Value.Bitmap;
+            }
         }
 
         Bitmap? decoded = null;
@@ -49,13 +58,59 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
             decoded = null;
         }
 
-        if (!DecodedBitmapCache.TryAdd(bytes, decoded))
+        lock (CacheLock)
         {
-            decoded?.Dispose();
-            return DecodedBitmapCache.TryGetValue(bytes, out var existing) ? existing : null;
+            if (CacheMap.TryGetValue(bytes, out var existingNode))
+            {
+                decoded?.Dispose();
+                CacheOrder.Remove(existingNode);
+                CacheOrder.AddFirst(existingNode);
+                return existingNode.Value.Bitmap;
+            }
+
+            while (CacheMap.Count >= MaxCachedBitmaps && CacheOrder.Last != null)
+            {
+                var victim = CacheOrder.Last;
+                CacheOrder.RemoveLast();
+                CacheMap.Remove(victim.Value.Key);
+            }
+
+            var newNode = new LinkedListNode<BitmapCacheEntry>(new BitmapCacheEntry(bytes, decoded));
+            CacheOrder.AddFirst(newNode);
+            CacheMap[bytes] = newNode;
         }
 
         return decoded;
+    }
+
+    public static void ClearDecodedBitmapCache()
+    {
+        List<Bitmap>? toDispose = null;
+        lock (CacheLock)
+        {
+            if (CacheOrder.Count > 0)
+            {
+                toDispose = new List<Bitmap>(CacheOrder.Count);
+                foreach (var entry in CacheOrder)
+                {
+                    if (entry.Bitmap != null)
+                    {
+                        toDispose.Add(entry.Bitmap);
+                    }
+                }
+            }
+
+            CacheMap.Clear();
+            CacheOrder.Clear();
+        }
+
+        if (toDispose != null)
+        {
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                toDispose[i].Dispose();
+            }
+        }
     }
 
     public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)

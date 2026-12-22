@@ -78,9 +78,23 @@ public sealed record NonMeshPreviewPreparationResult(
     public static NonMeshPreviewPreparationResult Empty { get; } = new(null, null, null, null);
 }
 
-public sealed class UiAndParticlePreviewCoordinator
+public sealed class UiAndParticlePreviewCoordinator : IDisposable
 {
     private readonly UiAndParticlePreviewHost? _host;
+
+    private UiCanvasPreviewViewModel? _attachedUiVm;
+    private ParticleSystemPreviewViewModel? _attachedParticleVm;
+    private Action? _uiFrameInvalidatedHandler;
+    private Action? _uiCloseRequestedHandler;
+    private Action? _uiExportPngRequestedHandler;
+    private Action? _uiExportUnityRequestedHandler;
+    private Action<UiPreviewTargetOption>? _uiTargetOptionSelectedHandler;
+    private Action? _particleFrameInvalidatedHandler;
+    private Action? _particleCloseRequestedHandler;
+    private Action? _particleExportPngRequestedHandler;
+    private Action? _particleExportUnityRequestedHandler;
+    private Action<ParticlePreviewTargetOption>? _particleTargetOptionSelectedHandler;
+    private int _disposed;
 
     private GameObject? _activeUiRootGameObject;
     private string _activeUiExportName = "UI_Canvas";
@@ -124,27 +138,149 @@ public sealed class UiAndParticlePreviewCoordinator
         Action stopParticleLoop,
         Action onParticleClosed)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        DetachViewModelHooks();
+
         var host = RequireHost();
         var uiVm = host.GetUiCanvasPreview();
-        uiVm.FrameInvalidated += renderUiFrame;
-        uiVm.CloseRequested += () =>
+        _attachedUiVm = uiVm;
+        _uiFrameInvalidatedHandler = renderUiFrame;
+        _uiCloseRequestedHandler = () =>
         {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
             CloseUiPreview(onUiClosed);
         };
-        uiVm.ExportPngRequested += () => _ = ExportUiCanvasPreviewPngAsync();
-        uiVm.ExportUnityRequested += () => _ = ExportActiveUiCanvasToUnityAsync();
-        uiVm.TargetOptionSelected += option => _ = SwitchUiPreviewTargetAsync(option);
+        _uiExportPngRequestedHandler = () =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            AsyncTaskObserver.Observe(ExportUiCanvasPreviewPngAsync(), "UiAndParticlePreviewCoordinator.ExportUiCanvasPreviewPng");
+        };
+        _uiExportUnityRequestedHandler = () =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            AsyncTaskObserver.Observe(ExportActiveUiCanvasToUnityAsync(), "UiAndParticlePreviewCoordinator.ExportActiveUiCanvasToUnity");
+        };
+        _uiTargetOptionSelectedHandler = option =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            AsyncTaskObserver.Observe(SwitchUiPreviewTargetAsync(option), "UiAndParticlePreviewCoordinator.SwitchUiPreviewTarget");
+        };
+
+        uiVm.FrameInvalidated += _uiFrameInvalidatedHandler;
+        uiVm.CloseRequested += _uiCloseRequestedHandler;
+        uiVm.ExportPngRequested += _uiExportPngRequestedHandler;
+        uiVm.ExportUnityRequested += _uiExportUnityRequestedHandler;
+        uiVm.TargetOptionSelected += _uiTargetOptionSelectedHandler;
 
         var particleVm = host.GetParticleSystemPreview();
-        particleVm.FrameInvalidated += renderParticleFrame;
-        particleVm.CloseRequested += () =>
+        _attachedParticleVm = particleVm;
+        _particleFrameInvalidatedHandler = renderParticleFrame;
+        _particleCloseRequestedHandler = () =>
         {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
             stopParticleLoop();
             CloseParticlePreview(onParticleClosed);
         };
-        particleVm.ExportPngRequested += () => _ = ExportParticlePreviewPngAsync();
-        particleVm.ExportUnityRequested += () => _ = ExportActiveParticleSystemToUnityAsync();
-        particleVm.TargetOptionSelected += option => _ = SwitchParticlePreviewTargetAsync(option);
+        _particleExportPngRequestedHandler = () =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            AsyncTaskObserver.Observe(ExportParticlePreviewPngAsync(), "UiAndParticlePreviewCoordinator.ExportParticlePreviewPng");
+        };
+        _particleExportUnityRequestedHandler = () =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            AsyncTaskObserver.Observe(ExportActiveParticleSystemToUnityAsync(), "UiAndParticlePreviewCoordinator.ExportActiveParticleSystemToUnity");
+        };
+        _particleTargetOptionSelectedHandler = option =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || host.IsClosingOrClosed())
+            {
+                return;
+            }
+            AsyncTaskObserver.Observe(SwitchParticlePreviewTargetAsync(option), "UiAndParticlePreviewCoordinator.SwitchParticlePreviewTarget");
+        };
+
+        particleVm.FrameInvalidated += _particleFrameInvalidatedHandler;
+        particleVm.CloseRequested += _particleCloseRequestedHandler;
+        particleVm.ExportPngRequested += _particleExportPngRequestedHandler;
+        particleVm.ExportUnityRequested += _particleExportUnityRequestedHandler;
+        particleVm.TargetOptionSelected += _particleTargetOptionSelectedHandler;
+    }
+
+    private void DetachViewModelHooks()
+    {
+        var uiVm = _attachedUiVm;
+        _attachedUiVm = null;
+        if (uiVm != null)
+        {
+            if (_uiFrameInvalidatedHandler != null) uiVm.FrameInvalidated -= _uiFrameInvalidatedHandler;
+            if (_uiCloseRequestedHandler != null) uiVm.CloseRequested -= _uiCloseRequestedHandler;
+            if (_uiExportPngRequestedHandler != null) uiVm.ExportPngRequested -= _uiExportPngRequestedHandler;
+            if (_uiExportUnityRequestedHandler != null) uiVm.ExportUnityRequested -= _uiExportUnityRequestedHandler;
+            if (_uiTargetOptionSelectedHandler != null) uiVm.TargetOptionSelected -= _uiTargetOptionSelectedHandler;
+        }
+        _uiFrameInvalidatedHandler = null;
+        _uiCloseRequestedHandler = null;
+        _uiExportPngRequestedHandler = null;
+        _uiExportUnityRequestedHandler = null;
+        _uiTargetOptionSelectedHandler = null;
+
+        var particleVm = _attachedParticleVm;
+        _attachedParticleVm = null;
+        if (particleVm != null)
+        {
+            if (_particleFrameInvalidatedHandler != null) particleVm.FrameInvalidated -= _particleFrameInvalidatedHandler;
+            if (_particleCloseRequestedHandler != null) particleVm.CloseRequested -= _particleCloseRequestedHandler;
+            if (_particleExportPngRequestedHandler != null) particleVm.ExportPngRequested -= _particleExportPngRequestedHandler;
+            if (_particleExportUnityRequestedHandler != null) particleVm.ExportUnityRequested -= _particleExportUnityRequestedHandler;
+            if (_particleTargetOptionSelectedHandler != null) particleVm.TargetOptionSelected -= _particleTargetOptionSelectedHandler;
+        }
+        _particleFrameInvalidatedHandler = null;
+        _particleCloseRequestedHandler = null;
+        _particleExportPngRequestedHandler = null;
+        _particleExportUnityRequestedHandler = null;
+        _particleTargetOptionSelectedHandler = null;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        StopParticleRafLoop();
+        DetachViewModelHooks();
+        _activeUiRootGameObject = null;
+        _activeUiTargets.Clear();
+        _activeParticleRootGameObject = null;
+        _activeParticleTargets.Clear();
+        _missingUiParticleExternalPaths.Clear();
     }
 
     public void CloseUiPreview(Action? onClosedSurfaceUpdate = null)

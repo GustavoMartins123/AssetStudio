@@ -112,10 +112,11 @@ namespace AssetStudio.Avalonia
         }
 
         private const int MaxQueuedStreamingBuffers = 256;
+        private static readonly TimeSpan PlaybackThreadJoinTimeout = TimeSpan.FromMilliseconds(500);
         private readonly object _lock = new();
         private readonly object _waveOutLock = new();
         private readonly System.Collections.Generic.Queue<StreamingWaveBuffer> _streamingBuffers = new();
-        private bool _isDisposed;
+        private volatile bool _isDisposed;
 
         // Streaming (FFmpeg) mode fields
         private IntPtr _hWaveOut;
@@ -155,7 +156,16 @@ namespace AssetStudio.Avalonia
                 }
             }
         }
-        public long DurationMs => _byteRate > 0 ? (long)(_pcmData.Length * 1000.0 / _byteRate) : 0;
+        public long DurationMs
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _byteRate > 0 ? (long)(_pcmData.Length * 1000.0 / _byteRate) : 0;
+                }
+            }
+        }
         public bool IsPlaying => _isPlaying && !_isPaused && !_isCompleted;
         public bool IsPaused => _isPaused;
         public bool IsCompleted => _isCompleted;
@@ -448,23 +458,26 @@ namespace AssetStudio.Avalonia
         {
             StopWav();
 
-            if (waveData == null || !waveData.Format.IsValid || waveData.PcmBytes.Length == 0)
+            lock (_lock)
             {
-                return false;
+                if (_isDisposed || waveData == null || !waveData.Format.IsValid || waveData.PcmBytes.Length == 0)
+                {
+                    return false;
+                }
+
+                _wavSampleRate = waveData.Format.SampleRate;
+                _wavChannels = (short)waveData.Format.Channels;
+                _bitsPerSample = (short)waveData.Format.BitsPerSample;
+                _blockAlign = (short)waveData.Format.BlockAlign;
+                _byteRate = waveData.Format.ByteRate;
+                _pcmData = waveData.PcmBytes;
+
+                _startByte = 0;
+                _isCompleted = false;
+                _isPaused = false;
+                _isPlaying = false;
+                return _pcmData.Length > 0;
             }
-
-            _wavSampleRate = waveData.Format.SampleRate;
-            _wavChannels = (short)waveData.Format.Channels;
-            _bitsPerSample = (short)waveData.Format.BitsPerSample;
-            _blockAlign = (short)waveData.Format.BlockAlign;
-            _byteRate = waveData.Format.ByteRate;
-            _pcmData = waveData.PcmBytes;
-
-            _startByte = 0;
-            _isCompleted = false;
-            _isPaused = false;
-            _isPlaying = false;
-            return _pcmData.Length > 0;
         }
 
         void IPcmAudioPlayer.Pause() => PauseWav();
@@ -480,9 +493,28 @@ namespace AssetStudio.Avalonia
                 throw new PlatformNotSupportedException("WinMmAudioPlayer playback is only supported on Windows.");
             }
 
+            Thread? priorThread;
+            int reservedSerial;
             lock (_lock)
             {
-                StopWavLocked();
+                if (_isDisposed)
+                {
+                    return;
+                }
+
+                StopWavLocked(out priorThread);
+                reservedSerial = _playbackSerial;
+            }
+
+            JoinPlaybackThread(priorThread);
+
+            lock (_lock)
+            {
+                if (_isDisposed || reservedSerial != _playbackSerial)
+                {
+                    return;
+                }
+
                 _startByte = AlignBytePosition((long)(positionMs * _byteRate / 1000.0));
                 var cancellation = new WavPlaybackCancellation();
                 _activeWavCancellation = cancellation;
@@ -547,32 +579,43 @@ namespace AssetStudio.Avalonia
 
         public void StopWav()
         {
+            Thread? threadToJoin;
             lock (_lock)
             {
-                StopWavLocked();
+                StopWavLocked(out threadToJoin);
             }
+
+            JoinPlaybackThread(threadToJoin);
         }
 
         public void Seek(long positionMs)
         {
-            var shouldPlay = _isPlaying || _isPaused;
-            if (shouldPlay)
+            bool shouldPlay;
+            lock (_lock)
             {
-                Play(positionMs);
+                if (_isDisposed)
+                {
+                    return;
+                }
+
+                shouldPlay = _isPlaying || _isPaused;
+                if (!shouldPlay)
+                {
+                    _startByte = AlignBytePosition((long)(positionMs * _byteRate / 1000.0));
+                    _isCompleted = false;
+                    return;
+                }
             }
-            else
-            {
-                _startByte = AlignBytePosition((long)(positionMs * _byteRate / 1000.0));
-                _isCompleted = false;
-            }
+
+            Play(positionMs);
         }
 
         public long GetPositionMs()
         {
-            var bytes = _startByte;
-            if (OperatingSystem.IsWindows())
+            lock (_lock)
             {
-                lock (_lock)
+                var bytes = _startByte;
+                if (OperatingSystem.IsWindows())
                 {
                     var handle = _waveOut;
                     if (handle != IntPtr.Zero)
@@ -584,15 +627,15 @@ namespace AssetStudio.Avalonia
                         }
                     }
                 }
-            }
 
-            if (_byteRate <= 0)
-            {
-                return 0;
-            }
+                if (_byteRate <= 0)
+                {
+                    return 0;
+                }
 
-            bytes = Math.Clamp(bytes, 0, _pcmData.Length);
-            return (long)(bytes * 1000.0 / _byteRate);
+                bytes = Math.Clamp(bytes, 0, _pcmData.Length);
+                return (long)(bytes * 1000.0 / _byteRate);
+            }
         }
 
         public void SetVolume(int volume)
@@ -613,7 +656,7 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private void StopWavLocked()
+        private void StopWavLocked(out Thread? threadToJoin)
         {
             _activeWavCancellation.RequestStop();
             _playbackSerial++;
@@ -628,9 +671,24 @@ namespace AssetStudio.Avalonia
                 catch {}
             }
 
+            threadToJoin = _playThread;
             _playThread = null;
             _isPlaying = false;
             _isPaused = false;
+        }
+
+        private static void JoinPlaybackThread(Thread? thread)
+        {
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                try
+                {
+                    thread.Join(PlaybackThreadJoinTimeout);
+                }
+                catch
+                {
+                }
+            }
         }
 
         private void PlaybackLoop(PlaybackState state)
@@ -662,7 +720,7 @@ namespace AssetStudio.Avalonia
 
             lock (_lock)
             {
-                if (state.Serial != _playbackSerial || state.Cancellation.IsStopRequested)
+                if (_isDisposed || state.Serial != _playbackSerial || state.Cancellation.IsStopRequested)
                 {
                     waveOutClose(handle);
                     return;
@@ -815,11 +873,22 @@ namespace AssetStudio.Avalonia
         #region IDisposable Implementation
         public void Dispose()
         {
+            Thread? threadToJoin;
             lock (_lock)
             {
                 if (_isDisposed) return;
                 _isDisposed = true;
-                StopWavLocked();
+                StopWavLocked(out threadToJoin);
+            }
+
+            JoinPlaybackThread(threadToJoin);
+
+            lock (_lock)
+            {
+                _pcmData = Array.Empty<byte>();
+                _startByte = 0;
+                _byteRate = 0;
+                _isCompleted = false;
             }
 
             // Stop and clean up streaming mode resources under _waveOutLock

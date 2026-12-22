@@ -492,6 +492,10 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         lock (_renderSync)
         {
             previous = _document;
+            if (previous != null && !ReferenceEquals(previous, doc))
+            {
+                _renderer.ClearTextureCache();
+            }
             _document = doc;
             simulator = new ParticleSystemSimulator(doc)
             {
@@ -732,6 +736,7 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         ParticleEffectDocument? prev;
         lock (_renderSync)
         {
+            _renderer.ClearTextureCache();
             _simulator = null;
             prev = _document;
             _document = null;

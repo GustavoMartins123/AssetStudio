@@ -489,46 +489,70 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return false;
                 }
 
-                var ok = OpenAlContextManager.Execute(() =>
+                var oldBuffer = _buffer;
+                var loadOutcome = OpenAlContextManager.Execute(() =>
                 {
                     _ = AL.GetError();
-                    AL.SourceStop(_source);
-                    AL.Source(_source, ALSourcei.Buffer, 0);
-
-                    if (_buffer != 0)
-                    {
-                        AL.DeleteBuffer(_buffer);
-                        _buffer = 0;
-                    }
-
                     var newBuffer = AL.GenBuffer();
                     if (newBuffer == 0)
                     {
-                        return false;
+                        return 0;
                     }
 
                     AL.BufferData(newBuffer, alFormat.Value, (ReadOnlySpan<byte>)waveData.PcmBytes, waveData.Format.SampleRate);
                     if (AL.GetError() != ALError.NoError)
                     {
                         AL.DeleteBuffer(newBuffer);
-                        return false;
+                        return 0;
                     }
 
+                    AL.SourceStop(_source);
+                    AL.Source(_source, ALSourcei.Buffer, 0);
                     AL.Source(_source, ALSourcei.Buffer, newBuffer);
                     AL.Source(_source, ALSourcef.Gain, _volume / 100f);
                     if (AL.GetError() != ALError.NoError)
                     {
                         AL.Source(_source, ALSourcei.Buffer, 0);
                         AL.DeleteBuffer(newBuffer);
-                        return false;
+                        if (oldBuffer != 0)
+                        {
+                            AL.Source(_source, ALSourcei.Buffer, oldBuffer);
+                            if (AL.GetError() == ALError.NoError)
+                            {
+                                return 0;
+                            }
+
+                            AL.Source(_source, ALSourcei.Buffer, 0);
+                            AL.DeleteBuffer(oldBuffer);
+                            _buffer = 0;
+                            return -1;
+                        }
+
+                        return -1;
+                    }
+
+                    if (oldBuffer != 0)
+                    {
+                        AL.DeleteBuffer(oldBuffer);
                     }
 
                     _buffer = newBuffer;
-                    return true;
+                    return 1;
                 });
 
-                if (!ok)
+                if (loadOutcome != 1)
                 {
+                    if (loadOutcome < 0)
+                    {
+                        _format = default;
+                        _pcmData = Array.Empty<byte>();
+                        _durationMs = 0;
+                        _anchorByte = 0;
+                        _hasStarted = false;
+                        _isPaused = false;
+                        _isCompleted = false;
+                    }
+
                     return false;
                 }
 
@@ -744,6 +768,11 @@ namespace AssetStudio.Avalonia.Services.Audio
                 _disposed = true;
                 _hasStarted = false;
                 _isPaused = false;
+                _isCompleted = false;
+                _format = default;
+                _pcmData = Array.Empty<byte>();
+                _durationMs = 0;
+                _anchorByte = 0;
                 var source = _source;
                 var buffer = _buffer;
                 _source = 0;

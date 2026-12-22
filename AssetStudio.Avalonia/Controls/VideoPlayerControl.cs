@@ -21,6 +21,9 @@ namespace AssetStudio.Avalonia.Controls
     {
         internal static readonly VideoPlayerTeardownQueue SharedTeardownQueue = new();
 
+        public static Task ShutdownSharedTeardownQueueAsync(CancellationToken cancellationToken = default)
+            => SharedTeardownQueue.DrainAndDisposeAsync(cancellationToken);
+
         private sealed class PlayerHandle
         {
             public PlayerHandle(FFmpegMediaPlayer player, long generation)

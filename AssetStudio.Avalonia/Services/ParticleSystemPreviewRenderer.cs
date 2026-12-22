@@ -1705,7 +1705,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         return _fallbackGlowEntry;
     }
 
-    private void ClearTextureCache()
+    public void ClearTextureCache()
     {
         foreach (var kv in _textureCache)
         {

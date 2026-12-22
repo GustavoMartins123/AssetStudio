@@ -151,6 +151,9 @@ namespace AssetStudio.Avalonia.Services.Middleware
         private IExternalMiddlewarePlaybackHost? _playbackHost;
         private ExternalMiddlewareViewModel? _attachedViewModel;
         private readonly SemaphoreSlim _pcmLoadGate = new(1, 1);
+        private readonly object _pcmGateLifecycleLock = new();
+        private int _audioOpsInFlight;
+        private bool _pcmGateDisposed;
         private AudioPlaybackService? _audioPlaybackService;
         private IPcmAudioPlayer? _pcmWavePreviewPlayer;
         private CancellationTokenSource? _audioLoadCts;
@@ -1823,15 +1826,64 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 _tempFileToDirectory.Clear();
             }
 
+            int tempDirsDeleted = 0;
+            CancellationTokenSource? fallbackDeleteCts = null;
             void DeleteAllTempDirs()
             {
+                if (Interlocked.Exchange(ref tempDirsDeleted, 1) != 0)
+                {
+                    return;
+                }
+
+                if (fallbackDeleteCts != null)
+                {
+                    try
+                    {
+                        fallbackDeleteCts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+
                 foreach (var dir in dirsToDelete)
                 {
                     TryDeleteDirectoryQuietly(dir);
                 }
             }
 
-            if (host != null && host.HasVideoPlayer)
+            if (host != null && host.HasVideoPlayer && dirsToDelete.Count > 0)
+            {
+                fallbackDeleteCts = new CancellationTokenSource();
+                var localFallbackCts = fallbackDeleteCts;
+                AsyncTaskObserver.Observe(
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(5), localFallbackCts.Token).ConfigureAwait(false);
+                            DeleteAllTempDirs();
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        finally
+                        {
+                            localFallbackCts.Dispose();
+                        }
+                    }),
+                    "ExternalMiddlewareSessionService.TempDirFallbackCleanup");
+
+                try
+                {
+                    host.ResetVideoMedia(DeleteAllTempDirs);
+                }
+                catch
+                {
+                    DeleteAllTempDirs();
+                }
+            }
+            else if (host != null && host.HasVideoPlayer)
             {
                 try
                 {
@@ -1856,6 +1908,31 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
 
             CleanupPlaybackAndTempFiles();
+            TryDisposePcmLoadGateIfIdle();
+        }
+
+        private void TryDisposePcmLoadGateIfIdle()
+        {
+            bool shouldDispose = false;
+            lock (_pcmGateLifecycleLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 && _audioOpsInFlight == 0 && !_pcmGateDisposed)
+                {
+                    _pcmGateDisposed = true;
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                try
+                {
+                    _pcmLoadGate.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
         }
 
         public static string BuildSummaryBadge(ExternalDiscoveryReport report, int shownCount)
@@ -2031,6 +2108,16 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 return;
             }
 
+            lock (_pcmGateLifecycleLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _pcmGateDisposed)
+                {
+                    return;
+                }
+
+                _audioOpsInFlight++;
+            }
+
             long gen = Interlocked.Increment(ref _audioGeneration);
             var loadCts = ReplaceCts(ref _audioLoadCts, out var token);
 
@@ -2132,6 +2219,28 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 if (!host.IsClosed && gen == Volatile.Read(ref _audioGeneration))
                 {
                     viewModel.IsAudioLoading = false;
+                }
+
+                bool shouldDisposeGate = false;
+                lock (_pcmGateLifecycleLock)
+                {
+                    _audioOpsInFlight--;
+                    if (Volatile.Read(ref _disposed) != 0 && _audioOpsInFlight == 0 && !_pcmGateDisposed)
+                    {
+                        _pcmGateDisposed = true;
+                        shouldDisposeGate = true;
+                    }
+                }
+
+                if (shouldDisposeGate)
+                {
+                    try
+                    {
+                        _pcmLoadGate.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
                 }
             }
         }

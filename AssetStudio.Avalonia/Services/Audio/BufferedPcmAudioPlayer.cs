@@ -37,7 +37,9 @@ namespace AssetStudio.Avalonia.Services.Audio
         private volatile bool _isCompleted;
         private IPcmStreamSink? _activeSink;
         private Thread? _playThread;
-        private bool _disposed;
+        private int _activePlayThreads;
+        private bool _pauseGateReleased;
+        private volatile bool _disposed;
 
         public BufferedPcmAudioPlayer(string backendName, Func<PcmWaveFormat, IPcmStreamSink?> sinkFactory)
         {
@@ -145,7 +147,18 @@ namespace AssetStudio.Avalonia.Services.Audio
                         Name = $"PCM Preview ({_backendName})"
                     };
                     _playThread = threadToStart;
-                    threadToStart.Start();
+                    _activePlayThreads++;
+                    try
+                    {
+                        threadToStart.Start();
+                    }
+                    catch
+                    {
+                        _activePlayThreads--;
+                        _playThread = null;
+                        _isPlaying = false;
+                        throw;
+                    }
                 }
             }
         }
@@ -300,6 +313,11 @@ namespace AssetStudio.Avalonia.Services.Audio
 
                 _disposed = true;
                 sinkToFlush = CancelPlaybackLocked(out playThread);
+                _pcmData = Array.Empty<byte>();
+                _durationMs = 0;
+                _startByte = 0;
+                _writtenBytes = 0;
+                _pausedByte = 0;
             }
 
             FlushQuietly(sinkToFlush);
@@ -309,7 +327,20 @@ namespace AssetStudio.Avalonia.Services.Audio
                 try { playThread.Join(TimeSpan.FromMilliseconds(500)); } catch { }
             }
 
-            try { _pauseGate.Dispose(); } catch (ObjectDisposedException) { }
+            bool disposePauseGate = false;
+            lock (_gate)
+            {
+                if (_activePlayThreads == 0 && !_pauseGateReleased)
+                {
+                    _pauseGateReleased = true;
+                    disposePauseGate = true;
+                }
+            }
+
+            if (disposePauseGate)
+            {
+                try { _pauseGate.Dispose(); } catch (ObjectDisposedException) { }
+            }
         }
 
         private void SetPauseGateQuietly(bool set)
@@ -551,6 +582,7 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
             finally
             {
+                bool disposePauseGate = false;
                 lock (_gate)
                 {
                     if (request.Serial == _playbackSerial)
@@ -563,11 +595,23 @@ namespace AssetStudio.Avalonia.Services.Audio
                         _isPlaying = false;
                         _isPaused = false;
                     }
+
+                    _activePlayThreads--;
+                    if (_disposed && _activePlayThreads == 0 && !_pauseGateReleased)
+                    {
+                        _pauseGateReleased = true;
+                        disposePauseGate = true;
+                    }
                 }
 
                 if (sink != null)
                 {
                     try { sink.Dispose(); } catch { }
+                }
+
+                if (disposePauseGate)
+                {
+                    try { _pauseGate.Dispose(); } catch (ObjectDisposedException) { }
                 }
             }
         }
@@ -609,8 +653,9 @@ namespace AssetStudio.Avalonia.Services.Audio
         private float _volume = 1f;
         private long _writtenFrames;
         private int _streamGeneration;
+        private int _sinkReleaseRefs = 2;
         private bool _isPaused;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public SinkStreamingAudioPlayer(int sampleRate, int channels, IPcmStreamSink sink)
         {
@@ -814,7 +859,15 @@ namespace AssetStudio.Avalonia.Services.Audio
                 try { _writerThread.Join(TimeSpan.FromMilliseconds(500)); } catch { }
             }
 
-            try { _sink.Dispose(); } catch { }
+            ReleaseSinkRef();
+        }
+
+        private void ReleaseSinkRef()
+        {
+            if (Interlocked.Decrement(ref _sinkReleaseRefs) == 0)
+            {
+                try { _sink.Dispose(); } catch { }
+            }
         }
 
         private void EnqueueChunk(byte[] pcmBytes)
@@ -838,66 +891,73 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         private void WriterLoop()
         {
-            var frameBytes = Math.Max(2, _outputChannels * 2);
-            byte[] scaledBuffer = Array.Empty<byte>();
-
-            while (true)
+            try
             {
-                byte[] chunk;
-                float volume;
-                int generation;
+                var frameBytes = Math.Max(2, _outputChannels * 2);
+                byte[] scaledBuffer = Array.Empty<byte>();
 
-                lock (_queueLock)
+                while (true)
                 {
-                    while (!_disposed && (_isPaused || _queue.Count == 0))
-                    {
-                        Monitor.Wait(_queueLock, 50);
-                    }
+                    byte[] chunk;
+                    float volume;
+                    int generation;
 
-                    if (_disposed)
-                    {
-                        return;
-                    }
-
-                    chunk = _queue.Dequeue();
-                    volume = _volume;
-                    generation = _streamGeneration;
-                }
-
-                var alignedLen = chunk.Length / frameBytes * frameBytes;
-                if (alignedLen <= 0)
-                {
-                    continue;
-                }
-
-                bool wrote;
-                if (_sink.SupportsNativeVolume || volume >= 0.9999f)
-                {
-                    try { wrote = _sink.Write(chunk.AsSpan(0, alignedLen)); }
-                    catch (ObjectDisposedException) { return; }
-                }
-                else
-                {
-                    if (scaledBuffer.Length < alignedLen)
-                    {
-                        scaledBuffer = new byte[alignedLen];
-                    }
-
-                    PcmSampleConverter.ApplyGain(chunk.AsSpan(0, alignedLen), scaledBuffer.AsSpan(0, alignedLen), 16, volume);
-                    try { wrote = _sink.Write(scaledBuffer.AsSpan(0, alignedLen)); }
-                    catch (ObjectDisposedException) { return; }
-                }
-
-                if (wrote)
-                {
                     lock (_queueLock)
                     {
-                        if (!_disposed && generation == _streamGeneration)
+                        while (!_disposed && (_isPaused || _queue.Count == 0))
                         {
-                            Interlocked.Add(ref _writtenFrames, alignedLen / frameBytes);
+                            Monitor.Wait(_queueLock, 50);
+                        }
+
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        chunk = _queue.Dequeue();
+                        volume = _volume;
+                        generation = _streamGeneration;
+                    }
+
+                    var alignedLen = chunk.Length / frameBytes * frameBytes;
+                    if (alignedLen <= 0)
+                    {
+                        continue;
+                    }
+
+                    bool wrote;
+                    if (_sink.SupportsNativeVolume || volume >= 0.9999f)
+                    {
+                        try { wrote = _sink.Write(chunk.AsSpan(0, alignedLen)); }
+                        catch (ObjectDisposedException) { return; }
+                    }
+                    else
+                    {
+                        if (scaledBuffer.Length < alignedLen)
+                        {
+                            scaledBuffer = new byte[alignedLen];
+                        }
+
+                        PcmSampleConverter.ApplyGain(chunk.AsSpan(0, alignedLen), scaledBuffer.AsSpan(0, alignedLen), 16, volume);
+                        try { wrote = _sink.Write(scaledBuffer.AsSpan(0, alignedLen)); }
+                        catch (ObjectDisposedException) { return; }
+                    }
+
+                    if (wrote)
+                    {
+                        lock (_queueLock)
+                        {
+                            if (!_disposed && generation == _streamGeneration)
+                            {
+                                Interlocked.Add(ref _writtenFrames, alignedLen / frameBytes);
+                            }
                         }
                     }
                 }
+            }
+            finally
+            {
+                ReleaseSinkRef();
             }
         }
     }

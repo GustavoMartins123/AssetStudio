@@ -377,67 +377,82 @@ public static class ParticleSystemPreviewBuilder
 
         var textures = new Dictionary<string, SKBitmap>(StringComparer.Ordinal);
         var meshCache = new Dictionary<string, ParticleMeshWireframe?>(StringComparer.Ordinal);
+        bool texturesTransferred = false;
 
-        string name = $"ParticleSystem_{particleSystemObj.m_PathID}";
-        long goPathId = 0;
-        NumVec3 localPos = NumVec3.Zero;
-        NumQuat localRot = NumQuat.Identity;
-        NumVec3 localScale = NumVec3.One;
-        NumMat4 worldMatrix = NumMat4.Identity;
-        bool isActive = true;
-
-        var ownerGo = TryResolveOwnerGameObject(particleSystemObj, resolver);
-        if (ownerGo != null)
+        try
         {
-            if (!string.IsNullOrWhiteSpace(ownerGo.m_Name))
-            {
-                name = ownerGo.m_Name;
-            }
-            goPathId = ownerGo.m_PathID;
-            isActive = ownerGo.m_IsActive;
+            string name = $"ParticleSystem_{particleSystemObj.m_PathID}";
+            long goPathId = 0;
+            NumVec3 localPos = NumVec3.Zero;
+            NumQuat localRot = NumQuat.Identity;
+            NumVec3 localScale = NumVec3.One;
+            NumMat4 worldMatrix = NumMat4.Identity;
+            bool isActive = true;
 
-            if (rendererObj == null)
+            var ownerGo = TryResolveOwnerGameObject(particleSystemObj, resolver);
+            if (ownerGo != null)
             {
-                FindGameObjectParticleComponents(ownerGo, resolver, out _, out rendererObj, out var tr);
-                if (tr != null)
+                if (!string.IsNullOrWhiteSpace(ownerGo.m_Name))
+                {
+                    name = ownerGo.m_Name;
+                }
+                goPathId = ownerGo.m_PathID;
+                isActive = ownerGo.m_IsActive;
+
+                if (rendererObj == null)
+                {
+                    FindGameObjectParticleComponents(ownerGo, resolver, out _, out rendererObj, out var tr);
+                    if (tr != null)
+                    {
+                        ExtractTransform(tr, out localPos, out localRot, out localScale);
+                        var previewScale = SanitizeRootPreviewScale(localScale);
+                        worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, previewScale);
+                    }
+                }
+                else if (TryFindTransform(ownerGo, resolver, out var tr) && tr != null)
                 {
                     ExtractTransform(tr, out localPos, out localRot, out localScale);
                     var previewScale = SanitizeRootPreviewScale(localScale);
                     worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, previewScale);
                 }
             }
-            else if (TryFindTransform(ownerGo, resolver, out var tr) && tr != null)
-            {
-                ExtractTransform(tr, out localPos, out localRot, out localScale);
-                var previewScale = SanitizeRootPreviewScale(localScale);
-                worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, previewScale);
-            }
+
+            var spec = BuildEmitterSpec(
+                name,
+                goPathId,
+                particleSystemObj,
+                rendererObj,
+                isActive,
+                localPos,
+                localRot,
+                localScale,
+                worldMatrix,
+                textures,
+                meshCache,
+                resolver,
+                ownerGo);
+
+            var emitters = new List<ParticleEmitterSpec> { spec };
+            var emitterSourceFiles = new List<SerializedFile?> { particleSystemObj.assetsFile };
+            CollectReferencedSubEmitters(emitters, emitterSourceFiles, textures, meshCache, resolver);
+            ResolveSubEmitterLinks(emitters, emitterSourceFiles, resolver);
+            var doc = FinalizeDocument(
+                title: name,
+                sourceFileName: particleSystemObj.assetsFile?.fileName ?? string.Empty,
+                emitters: emitters,
+                textures: textures);
+            texturesTransferred = true;
+            return doc;
         }
+        catch
+        {
+            if (!texturesTransferred)
+            {
+                DisposeTextures(textures);
+            }
 
-        var spec = BuildEmitterSpec(
-            name,
-            goPathId,
-            particleSystemObj,
-            rendererObj,
-            isActive,
-            localPos,
-            localRot,
-            localScale,
-            worldMatrix,
-            textures,
-            meshCache,
-            resolver,
-            ownerGo);
-
-        var emitters = new List<ParticleEmitterSpec> { spec };
-        var emitterSourceFiles = new List<SerializedFile?> { particleSystemObj.assetsFile };
-        CollectReferencedSubEmitters(emitters, emitterSourceFiles, textures, meshCache, resolver);
-        ResolveSubEmitterLinks(emitters, emitterSourceFiles, resolver);
-        return FinalizeDocument(
-            title: name,
-            sourceFileName: particleSystemObj.assetsFile?.fileName ?? string.Empty,
-            emitters: emitters,
-            textures: textures);
+            throw;
+        }
     }
 
     private static ParticleEffectDocument BuildOrphanRendererDocument(
@@ -446,28 +461,44 @@ public static class ParticleSystemPreviewBuilder
     {
         var textures = new Dictionary<string, SKBitmap>(StringComparer.Ordinal);
         var meshCache = new Dictionary<string, ParticleMeshWireframe?>(StringComparer.Ordinal);
-        var rInfo = ExtractRendererInfo(rendererObj, textures, meshCache, resolver);
-        string name = !string.IsNullOrWhiteSpace(rInfo.MaterialName)
-            ? rInfo.MaterialName
-            : $"ParticleSystemRenderer_{rendererObj.m_PathID}";
+        bool texturesTransferred = false;
 
-        var spec = BuildFallbackEmitterSpec(
-            name: name,
-            goPathId: 0,
-            psPathId: rendererObj.m_PathID,
-            isActiveInHierarchy: true,
-            localPos: NumVec3.Zero,
-            localRot: NumQuat.Identity,
-            localScale: NumVec3.One,
-            worldMatrix: NumMat4.Identity,
-            duration: 5f,
-            rendererInfo: rInfo);
+        try
+        {
+            var rInfo = ExtractRendererInfo(rendererObj, textures, meshCache, resolver);
+            string name = !string.IsNullOrWhiteSpace(rInfo.MaterialName)
+                ? rInfo.MaterialName
+                : $"ParticleSystemRenderer_{rendererObj.m_PathID}";
 
-        return FinalizeDocument(
-            title: name,
-            sourceFileName: rendererObj.assetsFile?.fileName ?? string.Empty,
-            emitters: new[] { spec },
-            textures: textures);
+            var spec = BuildFallbackEmitterSpec(
+                name: name,
+                goPathId: 0,
+                psPathId: rendererObj.m_PathID,
+                isActiveInHierarchy: true,
+                localPos: NumVec3.Zero,
+                localRot: NumQuat.Identity,
+                localScale: NumVec3.One,
+                worldMatrix: NumMat4.Identity,
+                duration: 5f,
+                rendererInfo: rInfo);
+
+            var doc = FinalizeDocument(
+                title: name,
+                sourceFileName: rendererObj.assetsFile?.fileName ?? string.Empty,
+                emitters: new[] { spec },
+                textures: textures);
+            texturesTransferred = true;
+            return doc;
+        }
+        catch
+        {
+            if (!texturesTransferred)
+            {
+                DisposeTextures(textures);
+            }
+
+            throw;
+        }
     }
 
     private static ParticleEffectDocument BuildFromGameObjectHierarchy(
@@ -480,112 +511,136 @@ public static class ParticleSystemPreviewBuilder
         var emitters = new List<ParticleEmitterSpec>();
         var emitterSourceFiles = new List<SerializedFile?>();
         var visited = new HashSet<(SerializedFile?, long)>();
+        bool texturesTransferred = false;
 
-        var queue = new Queue<(GameObject Go, NumMat4 ParentWorld, bool ParentActive, bool IsRoot)>();
-        queue.Enqueue((rootGo, NumMat4.Identity, true, true));
-
-        while (queue.Count > 0)
+        try
         {
-            var (go, parentWorld, parentActive, isRoot) = queue.Dequeue();
-            if (!visited.Add((go.assetsFile, go.m_PathID)))
+            var queue = new Queue<(GameObject Go, NumMat4 ParentWorld, bool ParentActive, bool IsRoot)>();
+            queue.Enqueue((rootGo, NumMat4.Identity, true, true));
+
+            while (queue.Count > 0)
             {
-                continue;
-            }
-
-            FindGameObjectParticleComponents(go, resolver, out var psObj, out var psrObj, out var transform);
-
-            NumVec3 localPos = NumVec3.Zero;
-            NumQuat localRot = NumQuat.Identity;
-            NumVec3 localScale = NumVec3.One;
-            if (transform != null)
-            {
-                ExtractTransform(transform, out localPos, out localRot, out localScale);
-            }
-
-            // Center root at origin so scene-placed VFX appear right on the preview grid,
-            // while preserving root rotation/scale and all child relative offsets.
-            // If a scene-placed VFX root is authored at zero scale (animated up at runtime),
-            // promote the root preview scale to unit scale so particles remain inspectable.
-            NumMat4 worldMatrix = isRoot
-                ? BuildLocalMatrix(NumVec3.Zero, localRot, SanitizeRootPreviewScale(localScale))
-                : BuildLocalMatrix(localPos, localRot, localScale) * parentWorld;
-
-            bool isActive = parentActive && go.m_IsActive;
-
-            if (psObj != null)
-            {
-                string emitterName = !string.IsNullOrWhiteSpace(go.m_Name)
-                    ? go.m_Name
-                    : $"ParticleSystem_{psObj.m_PathID}";
-
-                var spec = BuildEmitterSpec(
-                    emitterName,
-                    go.m_PathID,
-                    psObj,
-                    psrObj,
-                    isActive,
-                    localPos,
-                    localRot,
-                    localScale,
-                    worldMatrix,
-                    textures,
-                    meshCache,
-                    resolver,
-                    go);
-                emitters.Add(spec);
-                emitterSourceFiles.Add(psObj.assetsFile);
-            }
-            else if (psrObj != null && isRoot)
-            {
-                var rInfo = ExtractRendererInfo(psrObj, textures, meshCache, resolver, go);
-                string emitterName = !string.IsNullOrWhiteSpace(go.m_Name)
-                    ? go.m_Name
-                    : $"ParticleSystemRenderer_{psrObj.m_PathID}";
-                emitters.Add(BuildFallbackEmitterSpec(
-                    emitterName,
-                    go.m_PathID,
-                    psrObj.m_PathID,
-                    isActive,
-                    localPos,
-                    localRot,
-                    localScale,
-                    worldMatrix,
-                    duration: 5f,
-                    rendererInfo: rInfo));
-                emitterSourceFiles.Add(psrObj.assetsFile);
-            }
-
-            if (transform?.m_Children != null)
-            {
-                for (int i = 0; i < transform.m_Children.Length; i++)
+                var (go, parentWorld, parentActive, isRoot) = queue.Dequeue();
+                if (!visited.Add((go.assetsFile, go.m_PathID)))
                 {
-                    var childTrPtr = transform.m_Children[i];
-                    if (childTrPtr == null || childTrPtr.IsNull)
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    var childTrObj = ResolvePPtr(go.assetsFile, childTrPtr.m_FileID, childTrPtr.m_PathID, resolver);
-                    if (childTrObj is Transform childTr && childTr.m_GameObject is { IsNull: false } childGoPtr)
+                FindGameObjectParticleComponents(go, resolver, out var psObj, out var psrObj, out var transform);
+
+                NumVec3 localPos = NumVec3.Zero;
+                NumQuat localRot = NumQuat.Identity;
+                NumVec3 localScale = NumVec3.One;
+                if (transform != null)
+                {
+                    ExtractTransform(transform, out localPos, out localRot, out localScale);
+                }
+
+                // Center root at origin so scene-placed VFX appear right on the preview grid,
+                // while preserving root rotation/scale and all child relative offsets.
+                // If a scene-placed VFX root is authored at zero scale (animated up at runtime),
+                // promote the root preview scale to unit scale so particles remain inspectable.
+                NumMat4 worldMatrix = isRoot
+                    ? BuildLocalMatrix(NumVec3.Zero, localRot, SanitizeRootPreviewScale(localScale))
+                    : BuildLocalMatrix(localPos, localRot, localScale) * parentWorld;
+
+                bool isActive = parentActive && go.m_IsActive;
+
+                if (psObj != null)
+                {
+                    string emitterName = !string.IsNullOrWhiteSpace(go.m_Name)
+                        ? go.m_Name
+                        : $"ParticleSystem_{psObj.m_PathID}";
+
+                    var spec = BuildEmitterSpec(
+                        emitterName,
+                        go.m_PathID,
+                        psObj,
+                        psrObj,
+                        isActive,
+                        localPos,
+                        localRot,
+                        localScale,
+                        worldMatrix,
+                        textures,
+                        meshCache,
+                        resolver,
+                        go);
+                    emitters.Add(spec);
+                    emitterSourceFiles.Add(psObj.assetsFile);
+                }
+                else if (psrObj != null && isRoot)
+                {
+                    var rInfo = ExtractRendererInfo(psrObj, textures, meshCache, resolver, go);
+                    string emitterName = !string.IsNullOrWhiteSpace(go.m_Name)
+                        ? go.m_Name
+                        : $"ParticleSystemRenderer_{psrObj.m_PathID}";
+                    emitters.Add(BuildFallbackEmitterSpec(
+                        emitterName,
+                        go.m_PathID,
+                        psrObj.m_PathID,
+                        isActive,
+                        localPos,
+                        localRot,
+                        localScale,
+                        worldMatrix,
+                        duration: 5f,
+                        rendererInfo: rInfo));
+                    emitterSourceFiles.Add(psrObj.assetsFile);
+                }
+
+                if (transform?.m_Children != null)
+                {
+                    for (int i = 0; i < transform.m_Children.Length; i++)
                     {
-                        var childGoObj = ResolvePPtr(childTr.assetsFile, childGoPtr.m_FileID, childGoPtr.m_PathID, resolver);
-                        if (childGoObj is GameObject childGo)
+                        var childTrPtr = transform.m_Children[i];
+                        if (childTrPtr == null || childTrPtr.IsNull)
                         {
-                            queue.Enqueue((childGo, worldMatrix, isActive, false));
+                            continue;
+                        }
+
+                        var childTrObj = ResolvePPtr(go.assetsFile, childTrPtr.m_FileID, childTrPtr.m_PathID, resolver);
+                        if (childTrObj is Transform childTr && childTr.m_GameObject is { IsNull: false } childGoPtr)
+                        {
+                            var childGoObj = ResolvePPtr(childTr.assetsFile, childGoPtr.m_FileID, childGoPtr.m_PathID, resolver);
+                            if (childGoObj is GameObject childGo)
+                            {
+                                queue.Enqueue((childGo, worldMatrix, isActive, false));
+                            }
                         }
                     }
                 }
             }
+
+            CollectReferencedSubEmitters(emitters, emitterSourceFiles, textures, meshCache, resolver);
+            ResolveSubEmitterLinks(emitters, emitterSourceFiles, resolver);
+
+            string title = !string.IsNullOrWhiteSpace(rootGo.m_Name)
+                ? rootGo.m_Name
+                : emitters.Count > 0 ? emitters[0].Name : $"GameObject_{rootGo.m_PathID}";
+
+            var doc = FinalizeDocument(title, sourceFileName, emitters, textures);
+            texturesTransferred = true;
+            return doc;
         }
+        catch
+        {
+            if (!texturesTransferred)
+            {
+                DisposeTextures(textures);
+            }
 
-        CollectReferencedSubEmitters(emitters, emitterSourceFiles, textures, meshCache, resolver);
-        ResolveSubEmitterLinks(emitters, emitterSourceFiles, resolver);
+            throw;
+        }
+    }
 
-        string title = !string.IsNullOrWhiteSpace(rootGo.m_Name)
-            ? rootGo.m_Name
-            : emitters.Count > 0 ? emitters[0].Name : $"GameObject_{rootGo.m_PathID}";
-
-        return FinalizeDocument(title, sourceFileName, emitters, textures);
+    private static void DisposeTextures(Dictionary<string, SKBitmap> textures)
+    {
+        foreach (var bmp in textures.Values)
+        {
+            bmp?.Dispose();
+        }
+        textures.Clear();
     }
 
     private static ParticleEmitterSpec BuildEmitterSpec(

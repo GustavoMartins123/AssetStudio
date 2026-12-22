@@ -702,11 +702,10 @@ namespace AssetStudio.Avalonia.Services
             _timeline.Reset(0L);
             TryCancel(loadCts);
             TryCancel(playCts);
-            DisposeBackend(backend);
-            if (ownsTempPath)
-            {
-                MediaTempFiles.DeleteInBackground(tempPath, TempDeleteAttempts, TempDeleteRetryDelayMs);
-            }
+            Action? onTeardownCompleted = ownsTempPath && !string.IsNullOrEmpty(tempPath)
+                ? () => MediaTempFiles.DeleteInBackground(tempPath, TempDeleteAttempts, TempDeleteRetryDelayMs)
+                : null;
+            DisposeBackend(backend, onTeardownCompleted);
         }
 
         /// <summary>
@@ -762,6 +761,20 @@ namespace AssetStudio.Avalonia.Services
             var token = loadCts.Token;
             var tempDirectory = _tempDirectory;
             string? orphanTempPath = null;
+            string? deferredOrphanTempPath = null;
+            int pendingOrphanCleanups = 1;
+            void ReleaseOrphanCleanup()
+            {
+                if (Interlocked.Decrement(ref pendingOrphanCleanups) == 0)
+                {
+                    var pathToDelete = Volatile.Read(ref deferredOrphanTempPath);
+                    if (!string.IsNullOrEmpty(pathToDelete))
+                    {
+                        MediaTempFiles.DeleteInBackground(pathToDelete, TempDeleteAttempts, TempDeleteRetryDelayMs);
+                    }
+                }
+            }
+
             IAudioPreviewBackend? candidate = null;
             try
             {
@@ -903,8 +916,17 @@ namespace AssetStudio.Avalonia.Services
 
                     if (!loaded)
                     {
-                        DisposeBackend(candidate);
+                        var failedCandidate = candidate;
                         candidate = null;
+                        if (failedCandidate is FFmpegAudioPreviewBackend)
+                        {
+                            Interlocked.Increment(ref pendingOrphanCleanups);
+                            DisposeBackend(failedCandidate, ReleaseOrphanCleanup);
+                        }
+                        else
+                        {
+                            DisposeBackend(failedCandidate);
+                        }
                         continue;
                     }
 
@@ -918,11 +940,12 @@ namespace AssetStudio.Avalonia.Services
                             return AudioPreviewResult.Cancelled;
                         }
 
+                        adopted.EndReached += OnBackendEndReached;
                         _backend = adopted;
                     }
 
                     candidate = null;
-                    adopted.EndReached += OnBackendEndReached;
+                    orphanTempPath = null;
                     adopted.SetVolume(Volume);
                     _timeline.Reset(media.DurationMs);
                     _timeline.OnMediaOpened(media.DurationMs);
@@ -955,8 +978,18 @@ namespace AssetStudio.Avalonia.Services
             }
             finally
             {
-                DisposeBackend(candidate);
-                _ = MediaTempFiles.DeleteInBackground(orphanTempPath, TempDeleteAttempts, TempDeleteRetryDelayMs);
+                Volatile.Write(ref deferredOrphanTempPath, orphanTempPath);
+                var remainingCandidate = candidate;
+                candidate = null;
+                if (remainingCandidate != null)
+                {
+                    DisposeBackend(remainingCandidate, ReleaseOrphanCleanup);
+                }
+                else
+                {
+                    ReleaseOrphanCleanup();
+                }
+
                 lock (_gate)
                 {
                     if (ReferenceEquals(_loadCts, loadCts))
@@ -1235,21 +1268,31 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        private void DisposeBackend(IAudioPreviewBackend? backend)
+        private void DisposeBackend(IAudioPreviewBackend? backend, Action? onTeardownCompleted = null)
         {
             if (backend == null)
             {
+                onTeardownCompleted?.Invoke();
                 return;
             }
 
             backend.EndReached -= OnBackendEndReached;
             try
             {
-                backend.Dispose();
+                if (backend is FFmpegAudioPreviewBackend ffmpegBackend)
+                {
+                    ffmpegBackend.DisposeWithCleanup(onTeardownCompleted);
+                }
+                else
+                {
+                    backend.Dispose();
+                    onTeardownCompleted?.Invoke();
+                }
             }
             catch (Exception ex)
             {
                 _log?.Invoke($"Audio preview backend '{backend.BackendName}' failed to dispose: {ex.Message}");
+                onTeardownCompleted?.Invoke();
             }
         }
 
@@ -1528,22 +1571,37 @@ namespace AssetStudio.Avalonia.Services
         {
             // 0 = opening, 1 = open, 2 = release requested / disposed
             public int State;
+            public int ReleaseClaimed;
             public readonly FFmpegMediaPlayer Player;
+            private Action? _onCleanup;
 
             public PlayerHandle(FFmpegMediaPlayer player)
             {
                 Player = player;
             }
+
+            public void AttachCleanup(Action onCleanup)
+            {
+                Volatile.Write(ref _onCleanup, onCleanup);
+            }
+
+            public void CompleteCleanup()
+            {
+                Interlocked.Exchange(ref _onCleanup, null)?.Invoke();
+            }
         }
 
         private readonly Func<FFmpegMediaPlayer?> _createPlayer;
         private readonly AudioPreviewClock _clock = new();
+        private readonly object _cleanupGate = new();
         private volatile PlayerHandle? _handle;
         private string? _path;
         private long _durationMs;
         private volatile int _volume = 80;
+        private int _pendingReleases;
+        private Action? _finalCleanup;
         private bool _hasStarted;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public FFmpegAudioPreviewBackend(Func<FFmpegMediaPlayer?> createPlayer)
         {
@@ -1701,16 +1759,40 @@ namespace AssetStudio.Avalonia.Services
 
         public void Dispose()
         {
-            if (_disposed)
+            DisposeWithCleanup(onTeardownCompleted: null);
+        }
+
+        internal void DisposeWithCleanup(Action? onTeardownCompleted)
+        {
+            lock (_cleanupGate)
             {
-                return;
+                if (onTeardownCompleted != null)
+                {
+                    _finalCleanup += onTeardownCompleted;
+                }
+
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    _hasStarted = false;
+                    _clock.Reset();
+                }
             }
 
-            _disposed = true;
-            _hasStarted = false;
-            _clock.Reset();
             var handle = Interlocked.Exchange(ref _handle, null);
             ReleaseHandle(handle);
+
+            Action? immediateCallback = null;
+            lock (_cleanupGate)
+            {
+                if (_pendingReleases == 0 && _finalCleanup != null)
+                {
+                    immediateCallback = _finalCleanup;
+                    _finalCleanup = null;
+                }
+            }
+
+            immediateCallback?.Invoke();
         }
 
         private async Task<bool> OpenNewPlayerAsync(CancellationToken cancellationToken)
@@ -1737,6 +1819,22 @@ namespace AssetStudio.Avalonia.Services
             var handle = new PlayerHandle(player);
             player.EndReached += OnPlayerEndReached;
             _handle = handle;
+            if (_disposed)
+            {
+                Interlocked.CompareExchange(ref _handle, null, handle);
+                if (Interlocked.CompareExchange(ref handle.State, 1, 0) == 0)
+                {
+                    ReleaseHandle(handle);
+                }
+                else
+                {
+                    player.EndReached -= OnPlayerEndReached;
+                    _ = DisposePlayerInBackground(player, handle.CompleteCleanup);
+                }
+
+                return false;
+            }
+
             var volume = _volume;
             var opened = await Task.Run(() =>
             {
@@ -1762,7 +1860,14 @@ namespace AssetStudio.Avalonia.Services
                 if (Interlocked.CompareExchange(ref handle.State, 1, 0) != 0)
                 {
                     player.EndReached -= OnPlayerEndReached;
-                    DisposePlayerQuietly(player);
+                    try
+                    {
+                        DisposePlayerQuietly(player);
+                    }
+                    finally
+                    {
+                        handle.CompleteCleanup();
+                    }
                     return false;
                 }
 
@@ -1771,11 +1876,7 @@ namespace AssetStudio.Avalonia.Services
 
             if (!opened || _disposed || cancellationToken.IsCancellationRequested || !ReferenceEquals(_handle, handle))
             {
-                if (ReferenceEquals(_handle, handle))
-                {
-                    _handle = null;
-                }
-
+                Interlocked.CompareExchange(ref _handle, null, handle);
                 ReleaseHandle(handle);
                 return false;
             }
@@ -1799,37 +1900,61 @@ namespace AssetStudio.Avalonia.Services
 
         private void ReleaseHandle(PlayerHandle? handle)
         {
-            if (handle == null)
+            if (handle == null || Interlocked.Exchange(ref handle.ReleaseClaimed, 1) != 0)
             {
                 return;
             }
 
             handle.Player.EndReached -= OnPlayerEndReached;
+            lock (_cleanupGate)
+            {
+                _pendingReleases++;
+            }
+
+            handle.AttachCleanup(OnSingleHandleReleased);
             var previousState = Interlocked.Exchange(ref handle.State, 2);
             if (previousState == 1)
             {
-                DisposePlayerInBackground(handle.Player);
+                _ = DisposePlayerInBackground(handle.Player, handle.CompleteCleanup);
             }
+            else if (previousState == 2)
+            {
+                handle.CompleteCleanup();
+            }
+        }
+
+        private void OnSingleHandleReleased()
+        {
+            Action? callback = null;
+            lock (_cleanupGate)
+            {
+                _pendingReleases--;
+                if (_disposed && _pendingReleases == 0 && _finalCleanup != null)
+                {
+                    callback = _finalCleanup;
+                    _finalCleanup = null;
+                }
+            }
+
+            callback?.Invoke();
         }
 
         internal static void DisposePlayerInBackground(FFmpegMediaPlayer? player)
         {
+            _ = DisposePlayerInBackground(player, onCompleted: null);
+        }
+
+        internal static Task DisposePlayerInBackground(FFmpegMediaPlayer? player, Action? onCompleted)
+        {
             if (player == null)
             {
-                return;
+                onCompleted?.Invoke();
+                return Task.CompletedTask;
             }
 
-            ThreadPool.QueueUserWorkItem(static state =>
-            {
-                try
-                {
-                    DisposePlayerQuietly((FFmpegMediaPlayer)state!);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Unexpected fault during background FFmpeg audio disposal: {ex.Message}");
-                }
-            }, player);
+            return Controls.VideoPlayerControl.SharedTeardownQueue.EnqueueTeardownAsync(
+                () => DisposePlayerQuietly(player),
+                onCompleted);
         }
 
         private static void DisposePlayerQuietly(FFmpegMediaPlayer player)
@@ -1968,6 +2093,8 @@ namespace AssetStudio.Avalonia.Services
 
             _disposed = true;
             KillProcess();
+            _path = null;
+            _durationMs = 0;
             _clock.Reset();
         }
 
@@ -2067,9 +2194,10 @@ namespace AssetStudio.Avalonia.Services
 
             try
             {
-                if (!process.HasExited)
+                if (!HasExited(process))
                 {
-                    process.Kill();
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(500);
                 }
             }
             catch
@@ -2101,6 +2229,11 @@ namespace AssetStudio.Avalonia.Services
         {
             try
             {
+                if (HasExited(process))
+                {
+                    return false;
+                }
+
                 using var kill = Process.Start(new ProcessStartInfo
                 {
                     FileName = "kill",
@@ -2108,8 +2241,25 @@ namespace AssetStudio.Avalonia.Services
                     CreateNoWindow = true,
                     UseShellExecute = false
                 });
-                kill?.WaitForExit();
-                return true;
+                if (kill == null)
+                {
+                    return false;
+                }
+
+                if (!kill.WaitForExit(500))
+                {
+                    try
+                    {
+                        kill.Kill(entireProcessTree: true);
+                    }
+                    catch
+                    {
+                    }
+
+                    return false;
+                }
+
+                return kill.ExitCode == 0;
             }
             catch
             {

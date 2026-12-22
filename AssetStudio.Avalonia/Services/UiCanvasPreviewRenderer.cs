@@ -184,7 +184,11 @@ public static class UiCanvasPreviewRenderer
 {
     private static readonly SKSamplingOptions LinearSampling = new(SKFilterMode.Linear, SKMipmapMode.Linear);
     private static readonly SKSamplingOptions NearestSampling = new(SKFilterMode.Nearest, SKMipmapMode.None);
-    private static readonly ConcurrentDictionary<string, SKTypeface?> SystemTypefaceCache = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxSystemTypefaceCacheEntries = 64;
+    private readonly record struct SystemTypefaceCacheEntry(string Key, SKTypeface? Typeface);
+    private static readonly object SystemTypefaceCacheLock = new();
+    private static readonly Dictionary<string, LinkedListNode<SystemTypefaceCacheEntry>> SystemTypefaceCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LinkedList<SystemTypefaceCacheEntry> SystemTypefaceCacheOrder = new();
     private static readonly Lazy<SKShader> CheckerBackdropShader = new(CreateCheckerBackdropShader);
 
     private static readonly Dictionary<string, SKColor> NamedRichTextColors = new(StringComparer.OrdinalIgnoreCase)
@@ -4060,23 +4064,33 @@ public static class UiCanvasPreviewRenderer
         string styleKey = (bold ? "B" : "") + (italic ? "I" : "");
         string cacheKey = $"{preferredFamily ?? string.Empty}|{styleKey}";
 
-        var cached = SystemTypefaceCache.GetOrAdd(cacheKey, _ =>
+        lock (SystemTypefaceCacheLock)
         {
-            var style = (bold, italic) switch
+            if (SystemTypefaceCacheMap.TryGetValue(cacheKey, out var existingNode))
             {
-                (true, true) => SKFontStyle.BoldItalic,
-                (true, false) => SKFontStyle.Bold,
-                (false, true) => SKFontStyle.Italic,
-                _ => SKFontStyle.Normal
-            };
-
-            var fm = SKFontManager.Default;
-            if (!string.IsNullOrWhiteSpace(preferredFamily))
-            {
-                var exact = fm.MatchFamily(preferredFamily.Trim(), style);
-                if (exact != null) return exact;
+                SystemTypefaceCacheOrder.Remove(existingNode);
+                SystemTypefaceCacheOrder.AddFirst(existingNode);
+                return existingNode.Value.Typeface ?? SKTypeface.Default;
             }
+        }
 
+        var style = (bold, italic) switch
+        {
+            (true, true) => SKFontStyle.BoldItalic,
+            (true, false) => SKFontStyle.Bold,
+            (false, true) => SKFontStyle.Italic,
+            _ => SKFontStyle.Normal
+        };
+
+        var fm = SKFontManager.Default;
+        SKTypeface? resolved = null;
+        if (!string.IsNullOrWhiteSpace(preferredFamily))
+        {
+            resolved = fm.MatchFamily(preferredFamily.Trim(), style);
+        }
+
+        if (resolved == null)
+        {
             string[] fallbacks =
             {
                 "Segoe UI",
@@ -4092,13 +4106,44 @@ public static class UiCanvasPreviewRenderer
             for (int i = 0; i < fallbacks.Length; i++)
             {
                 var matched = fm.MatchFamily(fallbacks[i], style);
-                if (matched != null) return matched;
+                if (matched != null)
+                {
+                    resolved = matched;
+                    break;
+                }
+            }
+        }
+
+        var cachedValue = resolved != null && !ReferenceEquals(resolved, SKTypeface.Default)
+            ? resolved
+            : null;
+
+        lock (SystemTypefaceCacheLock)
+        {
+            if (SystemTypefaceCacheMap.TryGetValue(cacheKey, out var existingNode))
+            {
+                if (cachedValue != null && !ReferenceEquals(cachedValue, existingNode.Value.Typeface))
+                {
+                    cachedValue.Dispose();
+                }
+                SystemTypefaceCacheOrder.Remove(existingNode);
+                SystemTypefaceCacheOrder.AddFirst(existingNode);
+                return existingNode.Value.Typeface ?? SKTypeface.Default;
             }
 
-            return SKTypeface.Default;
-        });
+            while (SystemTypefaceCacheMap.Count >= MaxSystemTypefaceCacheEntries && SystemTypefaceCacheOrder.Last != null)
+            {
+                var victim = SystemTypefaceCacheOrder.Last;
+                SystemTypefaceCacheOrder.RemoveLast();
+                SystemTypefaceCacheMap.Remove(victim.Value.Key);
+            }
 
-        return cached ?? SKTypeface.Default;
+            var newNode = new LinkedListNode<SystemTypefaceCacheEntry>(new SystemTypefaceCacheEntry(cacheKey, cachedValue));
+            SystemTypefaceCacheOrder.AddFirst(newNode);
+            SystemTypefaceCacheMap[cacheKey] = newNode;
+        }
+
+        return cachedValue ?? SKTypeface.Default;
     }
 
     private static SKColor ToSkColor(Color c, float alphaMultiplier)

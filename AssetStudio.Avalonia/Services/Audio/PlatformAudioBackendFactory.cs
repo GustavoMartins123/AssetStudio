@@ -277,7 +277,15 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return false;
             }
 
-            player = new SinkStreamingAudioPlayer(sampleRate, channels, sink);
+            try
+            {
+                player = new SinkStreamingAudioPlayer(sampleRate, channels, sink);
+            }
+            catch
+            {
+                sink.Dispose();
+                throw;
+            }
             error = null;
             return true;
         }
@@ -307,7 +315,15 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return false;
             }
 
-            player = new SinkStreamingAudioPlayer(sampleRate, channels, sink);
+            try
+            {
+                player = new SinkStreamingAudioPlayer(sampleRate, channels, sink);
+            }
+            catch
+            {
+                sink.Dispose();
+                throw;
+            }
             error = null;
             return true;
         }
@@ -337,7 +353,15 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return false;
             }
 
-            player = new SinkStreamingAudioPlayer(sampleRate, channels, sink);
+            try
+            {
+                player = new SinkStreamingAudioPlayer(sampleRate, channels, sink);
+            }
+            catch
+            {
+                sink.Dispose();
+                throw;
+            }
             error = null;
             return true;
         }

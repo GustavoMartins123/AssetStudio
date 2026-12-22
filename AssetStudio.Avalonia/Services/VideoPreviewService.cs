@@ -221,12 +221,16 @@ namespace AssetStudio.Avalonia.Services
         private readonly BlockingCollection<Action> _queue = new(new ConcurrentQueue<Action>());
         private readonly ConcurrentQueue<PostDisposeWorkItem> _postDisposeQueue = new();
         private readonly object _executorLock = new();
+        private readonly object _postDisposeLock = new();
+        private readonly TaskCompletionSource _workerExitedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Thread _workerThread;
         private ReusableTeardownExecutor? _executor;
+        private Task? _postDisposePumpTask;
         private int _postDisposePumpRunning;
         private int _pendingCount;
         private int _completedCount;
         private int _disposed;
+        private int _queueDisposed;
 
         public VideoPlayerTeardownQueue(string workerName = "AssetStudio.VideoPlayerTeardown")
         {
@@ -249,7 +253,7 @@ namespace AssetStudio.Avalonia.Services
             ArgumentNullException.ThrowIfNull(teardownAction);
 
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (Volatile.Read(ref _disposed) != 0 || _queue.IsAddingCompleted)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 SchedulePostDisposeFallback(teardownAction, onCompleted, timeoutMs, tcs);
                 return tcs.Task;
@@ -258,6 +262,13 @@ namespace AssetStudio.Avalonia.Services
             Interlocked.Increment(ref _pendingCount);
             try
             {
+                if (_queue.IsAddingCompleted)
+                {
+                    Interlocked.Decrement(ref _pendingCount);
+                    SchedulePostDisposeFallback(teardownAction, onCompleted, timeoutMs, tcs);
+                    return tcs.Task;
+                }
+
                 _queue.Add(() =>
                 {
                     try
@@ -271,7 +282,7 @@ namespace AssetStudio.Avalonia.Services
                     }
                 });
             }
-            catch (InvalidOperationException)
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
             {
                 Interlocked.Decrement(ref _pendingCount);
                 SchedulePostDisposeFallback(teardownAction, onCompleted, timeoutMs, tcs);
@@ -287,11 +298,15 @@ namespace AssetStudio.Avalonia.Services
             TaskCompletionSource tcs)
         {
             _postDisposeQueue.Enqueue(new PostDisposeWorkItem(teardownAction, onCompleted, timeoutMs, tcs));
-            if (Interlocked.CompareExchange(ref _postDisposePumpRunning, 1, 0) == 0)
+            lock (_postDisposeLock)
             {
-                AsyncTaskObserver.Observe(
-                    Task.Run(DrainPostDisposeQueueAsync),
-                    "VideoPlayerTeardownQueue.PostDisposeTeardown");
+                if (_postDisposePumpRunning == 0)
+                {
+                    _postDisposePumpRunning = 1;
+                    var pumpTask = Task.Run(DrainPostDisposeQueueAsync);
+                    _postDisposePumpTask = pumpTask;
+                    AsyncTaskObserver.Observe(pumpTask, "VideoPlayerTeardownQueue.PostDisposeTeardown");
+                }
             }
         }
 
@@ -306,21 +321,32 @@ namespace AssetStudio.Avalonia.Services
                         await ExecutePostDisposeIsolatedAsync(item).ConfigureAwait(false);
                     }
 
-                    Interlocked.Exchange(ref _postDisposePumpRunning, 0);
-                    if (_postDisposeQueue.IsEmpty || Interlocked.CompareExchange(ref _postDisposePumpRunning, 1, 0) != 0)
+                    lock (_postDisposeLock)
                     {
-                        return;
+                        if (_postDisposeQueue.IsEmpty)
+                        {
+                            _postDisposePumpRunning = 0;
+                            _postDisposePumpTask = null;
+                            return;
+                        }
                     }
                 }
             }
             catch
             {
-                Interlocked.Exchange(ref _postDisposePumpRunning, 0);
-                if (!_postDisposeQueue.IsEmpty && Interlocked.CompareExchange(ref _postDisposePumpRunning, 1, 0) == 0)
+                lock (_postDisposeLock)
                 {
-                    AsyncTaskObserver.Observe(
-                        Task.Run(DrainPostDisposeQueueAsync),
-                        "VideoPlayerTeardownQueue.PostDisposeTeardown");
+                    if (_postDisposeQueue.IsEmpty)
+                    {
+                        _postDisposePumpRunning = 0;
+                        _postDisposePumpTask = null;
+                    }
+                    else
+                    {
+                        var pumpTask = Task.Run(DrainPostDisposeQueueAsync);
+                        _postDisposePumpTask = pumpTask;
+                        AsyncTaskObserver.Observe(pumpTask, "VideoPlayerTeardownQueue.PostDisposeTeardown");
+                    }
                 }
 
                 throw;
@@ -468,6 +494,39 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 executor?.Abandon();
+                if (Volatile.Read(ref _disposed) != 0 && Interlocked.Exchange(ref _queueDisposed, 1) == 0)
+                {
+                    try
+                    {
+                        _queue.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+
+                _workerExitedTcs.TrySetResult();
+            }
+        }
+
+        public async Task DrainAndDisposeAsync(CancellationToken cancellationToken = default)
+        {
+            Dispose();
+            await _workerExitedTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                Task? pumpTask;
+                lock (_postDisposeLock)
+                {
+                    pumpTask = _postDisposePumpTask;
+                }
+
+                if (pumpTask == null)
+                {
+                    break;
+                }
+
+                await pumpTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -484,6 +543,17 @@ namespace AssetStudio.Avalonia.Services
             }
             catch (ObjectDisposedException)
             {
+            }
+
+            if (_workerExitedTcs.Task.IsCompleted && Interlocked.Exchange(ref _queueDisposed, 1) == 0)
+            {
+                try
+                {
+                    _queue.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
     }

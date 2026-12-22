@@ -50,8 +50,10 @@ public static class Live2DPreviewDiscoveryService
         var pathHashLookup = BuildTransformPathHashLookup(allObjects);
         var results = new List<Live2DLoadedModelBundle>();
 
-        foreach (var obj in allObjects)
+        try
         {
+            foreach (var obj in allObjects)
+            {
             byte[]? mocBytes = null;
             string modelName = string.Empty;
 
@@ -98,84 +100,110 @@ public static class Live2DPreviewDiscoveryService
                     && c.StartsWith(groupPrefix, StringComparison.OrdinalIgnoreCase);
             }
 
-            // Decode textures
             var textures = new List<SKBitmap>();
-            foreach (var tex in allObjects.OfType<Texture2D>().Where(BelongsToModel).OrderBy(t => t.m_Name, StringComparer.OrdinalIgnoreCase))
+            bool bundleAdded = false;
+            try
             {
-                var bmp = tex.ConvertToImage(flip: true);
-                if (bmp != null)
+                foreach (var tex in allObjects.OfType<Texture2D>().Where(BelongsToModel).OrderBy(t => t.m_Name, StringComparer.OrdinalIgnoreCase))
                 {
-                    textures.Add(bmp);
+                    var bmp = tex.ConvertToImage(flip: true);
+                    if (bmp != null)
+                    {
+                        textures.Add(bmp);
+                    }
                 }
-            }
 
-            // Collect expressions
-            var expressions = new List<Live2DExpressionData>();
-            foreach (var expTa in allObjects.OfType<TextAsset>().Where(BelongsToModel))
-            {
-                string c = containers.GetValueOrDefault(expTa, expTa.m_Name);
-                if (c.EndsWith(".exp3.json", StringComparison.OrdinalIgnoreCase)
-                    || expTa.m_Name.EndsWith(".exp3", StringComparison.OrdinalIgnoreCase)
-                    || expTa.m_Name.EndsWith(".exp3.json", StringComparison.OrdinalIgnoreCase))
+                // Collect expressions
+                var expressions = new List<Live2DExpressionData>();
+                foreach (var expTa in allObjects.OfType<TextAsset>().Where(BelongsToModel))
                 {
-                    if (CubismPhysicsAndExpressionConverter.TryValidateRawCubismJson(expTa.m_Script, out var rawJson)
-                        && Live2DInteractiveEvaluator.TryParseExpressionJson(StripSuffix(expTa.m_Name, ".exp3"), rawJson, out var exp)
+                    string c = containers.GetValueOrDefault(expTa, expTa.m_Name);
+                    if (c.EndsWith(".exp3.json", StringComparison.OrdinalIgnoreCase)
+                        || expTa.m_Name.EndsWith(".exp3", StringComparison.OrdinalIgnoreCase)
+                        || expTa.m_Name.EndsWith(".exp3.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (CubismPhysicsAndExpressionConverter.TryValidateRawCubismJson(expTa.m_Script, out var rawJson)
+                            && Live2DInteractiveEvaluator.TryParseExpressionJson(StripSuffix(expTa.m_Name, ".exp3"), rawJson, out var exp)
+                            && exp != null)
+                        {
+                            expressions.Add(exp);
+                        }
+                    }
+                }
+                foreach (var expMb in allObjects.OfType<MonoBehaviour>().Where(BelongsToModel))
+                {
+                    if (CubismPhysicsAndExpressionConverter.TryConvertExpression(expMb, out var expJson, out _)
+                        && Live2DInteractiveEvaluator.TryParseExpressionJson(StripSuffix(expMb.m_Name, ".exp3"), expJson, out var exp)
                         && exp != null)
                     {
                         expressions.Add(exp);
                     }
                 }
-            }
-            foreach (var expMb in allObjects.OfType<MonoBehaviour>().Where(BelongsToModel))
-            {
-                if (CubismPhysicsAndExpressionConverter.TryConvertExpression(expMb, out var expJson, out _)
-                    && Live2DInteractiveEvaluator.TryParseExpressionJson(StripSuffix(expMb.m_Name, ".exp3"), expJson, out var exp)
-                    && exp != null)
-                {
-                    expressions.Add(exp);
-                }
-            }
 
-            // Collect motions
-            var motions = new List<Live2DMotionData>();
-            foreach (var motTa in allObjects.OfType<TextAsset>().Where(BelongsToModel))
-            {
-                string c = containers.GetValueOrDefault(motTa, motTa.m_Name);
-                if (c.EndsWith(".motion3.json", StringComparison.OrdinalIgnoreCase)
-                    || motTa.m_Name.EndsWith(".motion3", StringComparison.OrdinalIgnoreCase)
-                    || motTa.m_Name.EndsWith(".motion3.json", StringComparison.OrdinalIgnoreCase))
+                // Collect motions
+                var motions = new List<Live2DMotionData>();
+                foreach (var motTa in allObjects.OfType<TextAsset>().Where(BelongsToModel))
                 {
-                    if (CubismPhysicsAndExpressionConverter.TryValidateRawCubismJson(motTa.m_Script, out var rawJson)
-                        && Live2DInteractiveEvaluator.TryParseMotionJson(StripSuffix(motTa.m_Name, ".motion3"), rawJson, out var motion)
+                    string c = containers.GetValueOrDefault(motTa, motTa.m_Name);
+                    if (c.EndsWith(".motion3.json", StringComparison.OrdinalIgnoreCase)
+                        || motTa.m_Name.EndsWith(".motion3", StringComparison.OrdinalIgnoreCase)
+                        || motTa.m_Name.EndsWith(".motion3.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (CubismPhysicsAndExpressionConverter.TryValidateRawCubismJson(motTa.m_Script, out var rawJson)
+                            && Live2DInteractiveEvaluator.TryParseMotionJson(StripSuffix(motTa.m_Name, ".motion3"), rawJson, out var motion)
+                            && motion != null)
+                        {
+                            motions.Add(motion);
+                        }
+                    }
+                }
+                foreach (var clip in allObjects.OfType<AnimationClip>().Where(BelongsToModel))
+                {
+                    if (CubismMotion3Converter.TryConvertAnimationClip(clip, pathHashLookup, out var motionJson, out _)
+                        && Live2DInteractiveEvaluator.TryParseMotionJson(string.IsNullOrWhiteSpace(clip.m_Name) ? $"motion_{clip.m_PathID}" : clip.m_Name, motionJson, out var motion)
                         && motion != null)
                     {
                         motions.Add(motion);
                     }
                 }
-            }
-            foreach (var clip in allObjects.OfType<AnimationClip>().Where(BelongsToModel))
-            {
-                if (CubismMotion3Converter.TryConvertAnimationClip(clip, pathHashLookup, out var motionJson, out _)
-                    && Live2DInteractiveEvaluator.TryParseMotionJson(string.IsNullOrWhiteSpace(clip.m_Name) ? $"motion_{clip.m_PathID}" : clip.m_Name, motionJson, out var motion)
-                    && motion != null)
+
+                results.Add(new Live2DLoadedModelBundle
                 {
-                    motions.Add(motion);
+                    ModelName = modelName,
+                    SourceFile = obj.assetsFile?.fileName ?? string.Empty,
+                    MocPathId = obj.m_PathID,
+                    Model = modelData,
+                    Textures = textures,
+                    Expressions = expressions,
+                    Motions = motions
+                });
+                bundleAdded = true;
+            }
+            catch
+            {
+                if (!bundleAdded)
+                {
+                    for (int i = 0; i < textures.Count; i++)
+                    {
+                        textures[i]?.Dispose();
+                    }
                 }
+
+                throw;
+            }
             }
 
-            results.Add(new Live2DLoadedModelBundle
-            {
-                ModelName = modelName,
-                SourceFile = obj.assetsFile?.fileName ?? string.Empty,
-                MocPathId = obj.m_PathID,
-                Model = modelData,
-                Textures = textures,
-                Expressions = expressions,
-                Motions = motions
-            });
+            return results;
         }
+        catch
+        {
+            for (int i = 0; i < results.Count; i++)
+            {
+                results[i].Dispose();
+            }
 
-        return results;
+            throw;
+        }
     }
 
     private static Dictionary<Object, string> BuildContainerMap(IReadOnlyList<SerializedFile> assetsFiles)
