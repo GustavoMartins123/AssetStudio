@@ -134,15 +134,25 @@ internal static class VulkanExternalShaderCompiler
             {
                 if (!process.WaitForExit(30000))
                 {
-                    process.Kill(entireProcessTree: true);
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                    catch (Win32Exception)
+                    {
+                    }
                     process.WaitForExit();
                     throw new TimeoutException($"{Path.GetFileName(compilerExecutable)} exceeded 30 seconds.");
                 }
+                process.WaitForExit();
+                string stderr = errors.GetAwaiter().GetResult();
+                string stdout = messages.GetAwaiter().GetResult();
+                outputsAwaited = true;
                 if (process.ExitCode != 0 || !File.Exists(output))
                 {
-                    string stderr = errors.GetAwaiter().GetResult();
-                    string stdout = messages.GetAwaiter().GetResult();
-                    outputsAwaited = true;
                     throw new InvalidDataException($"{Path.GetFileName(compilerExecutable)} failed for {stage}: {stderr} {stdout}");
                 }
                 byte[] bytes = File.ReadAllBytes(output);
@@ -156,8 +166,22 @@ internal static class VulkanExternalShaderCompiler
             {
                 if (!outputsAwaited)
                 {
-                    AsyncTaskObserver.Observe(errors, "CompileExternal.stderr");
-                    AsyncTaskObserver.Observe(messages, "CompileExternal.stdout");
+                    try
+                    {
+                        _ = errors.GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Vulkan external shader compiler stderr drain failed: {ex.Message}");
+                    }
+                    try
+                    {
+                        _ = messages.GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Vulkan external shader compiler stdout drain failed: {ex.Message}");
+                    }
                 }
             }
         }
@@ -167,7 +191,14 @@ internal static class VulkanExternalShaderCompiler
         }
         finally
         {
-            directory.Delete(recursive: true);
+            try
+            {
+                directory.Delete(recursive: true);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to delete temporary shader compiler directory '{directory.FullName}': {ex.Message}");
+            }
         }
     }
 }

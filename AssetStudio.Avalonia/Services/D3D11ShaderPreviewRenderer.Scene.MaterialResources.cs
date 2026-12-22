@@ -468,6 +468,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 targetFormats = null;
             }
 
+            bool materialCommitted = false;
             try
             {
                 using (_device.EnterContextScope())
@@ -803,7 +804,76 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
-                    if (TryGetMaterial(key, out var previousMaterial))
+                    bool hadPreviousMaterial = TryGetMaterial(key, out var previousMaterial);
+                    // Detect cutout fallback metadata for built-in shadow caster if ShadowCasterPass is unavailable.
+                    bool hasAlphaTest = draws.Any(static d =>
+                        d.Pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal));
+                    ShaderPreviewRenderer.GpuTexture alphaTestTex = default;
+                    var alphaTestUvSt = new NumericsVector4(1f, 1f, 0f, 0f);
+                    float alphaTestCutoff = 0.5f;
+                    float alphaTestAlphaScale = 1f;
+                    if (hasAlphaTest)
+                    {
+                        if (materialTextures.TryGetValue("_BaseMap", out var baseMapTex))
+                        {
+                            alphaTestTex = baseMapTex;
+                            if (scene.Values.TryGetValue("_BaseMap_ST", out var st)) alphaTestUvSt = st;
+                        }
+                        else if (materialTextures.TryGetValue("_MainTex", out var mainTex))
+                        {
+                            alphaTestTex = mainTex;
+                            if (scene.Values.TryGetValue("_MainTex_ST", out var st)) alphaTestUvSt = st;
+                        }
+                        if (scene.Values.TryGetValue("_Cutoff", out var cut)) alphaTestCutoff = Math.Clamp(cut.X, 0f, 1f);
+                        if (scene.Values.TryGetValue("_BaseColor", out var bc) && bc.W > 0f) alphaTestAlphaScale = bc.W;
+                        else if (scene.Values.TryGetValue("_Color", out var c) && c.W > 0f) alphaTestAlphaScale = c.W;
+                    }
+
+                    var strippedScene = StripUploadedTexturePixels(scene);
+                    bool requiresHdrpDepthPrepass = strippedScene.PipelineKind == RenderPipelineKind.Hdrp
+                        && compiledPasses.Any(static p => p.Operation.Pass.State.ZTest == ShaderPreviewDepth.Equal);
+                    var material = new SceneMaterial(
+                        strippedScene,
+                        compiledPasses,
+                        shadowCasterPass,
+                        shadowCasterFrameValues,
+                        forwardAddPass,
+                        transparent,
+                        isLinear,
+                        isDeferredGBuffer,
+                        usesScreenSpaceShadow,
+                        hasAlphaTest,
+                        alphaTestTex,
+                        alphaTestUvSt,
+                        alphaTestCutoff,
+                        alphaTestAlphaScale,
+                        grabTextures,
+                        sharedFrameValues,
+                        ownedConstantBuffers)
+                    {
+                        HdrpDepthPass = hdrpDepthPass,
+                        HdrpDecalBufferDepthPass = hdrpDecalBufferDepthPass,
+                        HdrpDecalEmissivePass = hdrpDecalEmissivePass,
+                        HdrpDistortionPass = hdrpDistortionPass,
+                        UrpDepthNormalsPass = urpDepthNormalsPass,
+                        UrpDepthNormalsWritesRenderingLayers = urpDepthNormalsWritesRenderingLayers,
+                        UrpDecalEmissivePass = urpDecalEmissivePass,
+                        CanUseSinglePassHdrpGBuffer = ComputeCanUseSinglePassHdrpGBuffer(
+                            isDeferredGBuffer,
+                            requiresHdrpDepthPrepass,
+                            compiledPasses,
+                            hdrpDepthPass)
+                    };
+                    foreach (var kv in materialTextures)
+                    {
+                        material.Textures.Add(kv.Key, kv.Value);
+                    }
+
+                    SetMaterialEntry(key, material);
+                    materialCommitted = true;
+                    _linearMaterials |= isLinear;
+
+                    if (hadPreviousMaterial)
                     {
                         foreach (var oldCb in previousMaterial.OwnedConstantBuffers)
                         {
@@ -814,82 +884,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             catch
             {
-                using (_device.EnterContextScope())
+                if (!materialCommitted)
                 {
-                    foreach (var cb in ownedConstantBuffers)
+                    using (_device.EnterContextScope())
                     {
-                        ReleaseBuffer(cb);
+                        foreach (var cb in ownedConstantBuffers)
+                        {
+                            ReleaseBuffer(cb);
+                        }
                     }
                 }
                 throw;
             }
-
-            // Detect cutout fallback metadata for built-in shadow caster if ShadowCasterPass is unavailable.
-            bool hasAlphaTest = draws.Any(static d =>
-                d.Pass.Keywords.Contains("_ALPHATEST_ON", StringComparer.Ordinal));
-            ShaderPreviewRenderer.GpuTexture alphaTestTex = default;
-            var alphaTestUvSt = new NumericsVector4(1f, 1f, 0f, 0f);
-            float alphaTestCutoff = 0.5f;
-            float alphaTestAlphaScale = 1f;
-            if (hasAlphaTest)
-            {
-                if (materialTextures.TryGetValue("_BaseMap", out var baseMapTex))
-                {
-                    alphaTestTex = baseMapTex;
-                    if (scene.Values.TryGetValue("_BaseMap_ST", out var st)) alphaTestUvSt = st;
-                }
-                else if (materialTextures.TryGetValue("_MainTex", out var mainTex))
-                {
-                    alphaTestTex = mainTex;
-                    if (scene.Values.TryGetValue("_MainTex_ST", out var st)) alphaTestUvSt = st;
-                }
-                if (scene.Values.TryGetValue("_Cutoff", out var cut)) alphaTestCutoff = Math.Clamp(cut.X, 0f, 1f);
-                if (scene.Values.TryGetValue("_BaseColor", out var bc) && bc.W > 0f) alphaTestAlphaScale = bc.W;
-                else if (scene.Values.TryGetValue("_Color", out var c) && c.W > 0f) alphaTestAlphaScale = c.W;
-            }
-
-            var strippedScene = StripUploadedTexturePixels(scene);
-            bool requiresHdrpDepthPrepass = strippedScene.PipelineKind == RenderPipelineKind.Hdrp
-                && compiledPasses.Any(static p => p.Operation.Pass.State.ZTest == ShaderPreviewDepth.Equal);
-            var material = new SceneMaterial(
-                strippedScene,
-                compiledPasses,
-                shadowCasterPass,
-                shadowCasterFrameValues,
-                forwardAddPass,
-                transparent,
-                isLinear,
-                isDeferredGBuffer,
-                usesScreenSpaceShadow,
-                hasAlphaTest,
-                alphaTestTex,
-                alphaTestUvSt,
-                alphaTestCutoff,
-                alphaTestAlphaScale,
-                grabTextures,
-                sharedFrameValues,
-                ownedConstantBuffers)
-            {
-                HdrpDepthPass = hdrpDepthPass,
-                HdrpDecalBufferDepthPass = hdrpDecalBufferDepthPass,
-                HdrpDecalEmissivePass = hdrpDecalEmissivePass,
-                HdrpDistortionPass = hdrpDistortionPass,
-                UrpDepthNormalsPass = urpDepthNormalsPass,
-                UrpDepthNormalsWritesRenderingLayers = urpDepthNormalsWritesRenderingLayers,
-                UrpDecalEmissivePass = urpDecalEmissivePass,
-                CanUseSinglePassHdrpGBuffer = ComputeCanUseSinglePassHdrpGBuffer(
-                    isDeferredGBuffer,
-                    requiresHdrpDepthPrepass,
-                    compiledPasses,
-                    hdrpDepthPass)
-            };
-            foreach (var kv in materialTextures)
-            {
-                material.Textures.Add(kv.Key, kv.Value);
-            }
-
-            SetMaterialEntry(key, material);
-            _linearMaterials |= isLinear;
         }
 
         private static bool ComputeCanUseSinglePassHdrpGBuffer(

@@ -94,6 +94,8 @@ internal sealed class VulkanShaderTranslator
         Interlocked.Exchange(ref _cacheHitCount, 0);
     }
 
+    internal void ClearCache() => _cache.Clear();
+
     internal VulkanShaderTranslator(VulkanShaderTargetProfile defaultProfile)
     {
         _defaultProfile = defaultProfile;

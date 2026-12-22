@@ -200,35 +200,60 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
         }
 
-        private void DisposeHdrpPostFxResources()
+        private void ReleaseHdrpPostFxTargets()
         {
-            DisposeHdrpSubsurface();
+            ReleaseSubsurfaceTargets();
+            ReleaseLitSsrTargets();
             ReleaseTexture(_hdrpDistortionTexture);
-            ReleaseBuffer(_hdrpDistortionApplyCb);
             _hdrpDistortionTexture = default;
             _hdrpDistortionWidth = 0;
             _hdrpDistortionHeight = 0;
+            ReleaseTexture(_hdrpAoScratch);
+            ReleaseTexture(_hdrpAoTexture);
+            ReleaseTexture(_urpAoTexture);
+            _hdrpAoScratch = default;
+            _hdrpAoTexture = default;
+            _urpAoTexture = default;
+            _hdrpAoWidth = 0;
+            _hdrpAoHeight = 0;
+            _urpAoWidth = 0;
+            _urpAoHeight = 0;
+            ReleaseHdrpBloomPyramid();
+            ReleaseTexture(_advPostFxLdrScratch);
+            _advPostFxLdrScratch = default;
+            _advPostFxLdrWidth = 0;
+            _advPostFxLdrHeight = 0;
+            ReleaseTexture(_planarReflColor);
+            ReleaseTexture(_planarReflDepth);
+            _planarReflColor = default;
+            _planarReflDepth = default;
+            _planarReflSize = 0;
+            _planarHasMips = false;
+            ReleaseTexture(_volumetricFogFroxel3D);
+            _volumetricFogFroxel3D = default;
+        }
+
+        private void DisposeHdrpPostFxResources()
+        {
+            DisposeHdrpSubsurface();
+            ReleaseHdrpPostFxTargets();
+            ReleaseBuffer(_hdrpDistortionApplyCb);
+            ReleaseGraphicsPipeline(_hdrpApplyDistortionPipeline);
             _hdrpApplyDistortionPipeline = default;
             _hdrpDistortionApplyCb = default;
             _hdrpDistortionPipelineInitialized = false;
             _hdrpDistortionScratch.Clear();
 
-            ReleaseTexture(_hdrpAoScratch);
-            ReleaseTexture(_hdrpAoTexture);
-            ReleaseTexture(_urpAoTexture);
             ReleaseBuffer(_hdrpSsaoCb);
             ReleaseBuffer(_hdrpLitScreenCb);
             ReleaseBuffer(_hdrpLitDepthCb);
             _hdrpLitScreenCb = default;
             _hdrpLitDepthCb = default;
-            _hdrpAoScratch = default;
-            _hdrpAoTexture = default;
-            _urpAoTexture = default;
             _hdrpBlack2DArray = default;
-            _hdrpAoWidth = 0;
-            _hdrpAoHeight = 0;
-            _urpAoWidth = 0;
-            _urpAoHeight = 0;
+            ReleaseGraphicsPipeline(_hdrpSsaoPipeline);
+            ReleaseGraphicsPipeline(_hdrpSsaoBlurPipeline);
+            ReleaseGraphicsPipeline(_urpSsaoPipeline);
+            ReleaseGraphicsPipeline(_urpSsaoBlurPipeline);
             _hdrpSsaoPipeline = default;
             _hdrpSsaoBlurPipeline = default;
             _urpSsaoPipeline = default;
@@ -253,6 +278,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _expMeter32 = default;
             _expMeter8 = default;
             _hdrpNeutralAutoExpTex = default;
+            ReleaseGraphicsPipeline(_hdrpAutoExpDown128Pipeline);
+            ReleaseGraphicsPipeline(_hdrpAutoExpReducePipeline);
+            ReleaseGraphicsPipeline(_hdrpAutoExpResolvePipeline);
             _hdrpAutoExpDown128Pipeline = default;
             _hdrpAutoExpReducePipeline = default;
             _hdrpAutoExpResolvePipeline = default;
@@ -261,8 +289,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpAutoExpResolveCb = default;
             _hdrpAutoExpResourcesInitialized = false;
 
-            ReleaseHdrpBloomPyramid();
             ReleaseBuffer(_hdrpBloomCb);
+            ReleaseGraphicsPipeline(_hdrpBloomPrefilterPipeline);
+            ReleaseGraphicsPipeline(_hdrpBloomDownsamplePipeline);
+            ReleaseGraphicsPipeline(_hdrpBloomFilterPipeline);
+            ReleaseGraphicsPipeline(_hdrpBloomUpsamplePipeline);
             _hdrpBloomPrefilterPipeline = default;
             _hdrpBloomDownsamplePipeline = default;
             _hdrpBloomFilterPipeline = default;
@@ -336,23 +367,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void DisposeAdvancedPostFxAndEffectsResources()
         {
             ReleaseBuffer(_advDofCb);
+            ReleaseGraphicsPipeline(_advDofPipeline);
             _advDofPipeline = default;
             _advDofCb = default;
             _advDofInitialized = false;
 
             ReleaseBuffer(_advMotionBlurCb);
+            ReleaseGraphicsPipeline(_advMotionBlurPipeline);
             _advMotionBlurPipeline = default;
             _advMotionBlurCb = default;
             _advMotionBlurInitialized = false;
             _hasPrevFrameViewProj = false;
 
             ReleaseBuffer(_advSplitToningCb);
+            ReleaseGraphicsPipeline(_advSplitToningPipeline);
             _advSplitToningPipeline = default;
             _advSplitToningCb = default;
             _advSplitToningInitialized = false;
 
             ReleaseTexture(_advPostFxLdrScratch);
             ReleaseBuffer(_advFinalPostFxCb);
+            ReleaseGraphicsPipeline(_advFinalPostFxPipeline);
             _advFinalPostFxPipeline = default;
             _advFinalPostFxCb = default;
             _advPostFxLdrScratch = default;
@@ -362,6 +397,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ReleaseBuffer(_advSsrCb);
             DisposeLitSsr();
+            ReleaseGraphicsPipeline(_advSsrPipeline);
             _advSsrPipeline = default;
             _advSsrCb = default;
             _advSsrInitialized = false;
@@ -373,6 +409,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _planarReflDepth = default;
             _planarReflSize = 0;
             _planarHasMips = false;
+            ReleaseGraphicsPipeline(_planarDepthPipeline);
+            ReleaseGraphicsPipeline(_advPlanarCompositePipeline);
             _planarDepthPipeline = default;
             _advPlanarCompositePipeline = default;
             _advPlanarCompositeCb = default;
@@ -384,10 +422,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_volumetricFogFroxel3D);
             ReleaseBuffer(_volumetricFogCb);
             _volumetricFogFroxel3D = default;
+            ReleaseComputePipeline(_volumetricFogInjectPipeline);
+            ReleaseComputePipeline(_hdrpFogInjectPipeline);
             _volumetricFogInjectPipeline = default;
             _hdrpFogInjectPipeline = default;
             ReleaseBuffer(_hdrpFogCascades);
             _hdrpFogCascades = default;
+            ReleaseGraphicsPipeline(_volumetricFogApplyPipeline);
+            ReleaseGraphicsPipeline(_volumetricFogRaymarchPipeline);
             _volumetricFogApplyPipeline = default;
             _volumetricFogRaymarchPipeline = default;
             _volumetricFogCb = default;
@@ -401,6 +443,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_advApvApplyCb);
             ReleaseBuffer(_hdrpLitApvCb);
             _hdrpLitApvCb = default;
+            ReleaseGraphicsPipeline(_advApvApplyPipeline);
             _advApvApplyPipeline = default;
             _advApvApplyCb = default;
             _apvShL0Tex = default;

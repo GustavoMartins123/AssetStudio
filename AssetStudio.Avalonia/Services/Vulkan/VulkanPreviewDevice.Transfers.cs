@@ -51,39 +51,53 @@ internal sealed unsafe partial class VulkanPreviewDevice
             // Format/size mismatch during MSAA resolve: resolve to temp 1x image of src format, then blit to dst.
             var tempDesc = new PreviewTextureDesc(src.Desc.Width, src.Desc.Height, src.Desc.Format, PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination);
             var temp = CreateTextureResourceInternal(tempDesc, default, default);
-            var resolve2 = new VkImageResolve
+            try
             {
-                SrcSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
-                DstSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
-                Extent = new VkExtent3D { Width = (uint)src.Desc.Width, Height = (uint)src.Desc.Height, Depth = 1 }
-            };
-            var blit = new VkImageBlit
-            {
-                SrcSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
-                SrcOffsets1 = new VkOffset3D { X = src.Desc.Width, Y = src.Desc.Height, Z = 1 },
-                DstSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
-                DstOffsets1 = new VkOffset3D { X = dst.Desc.Width, Y = dst.Desc.Height, Z = 1 }
-            };
+                var resolve2 = new VkImageResolve
+                {
+                    SrcSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
+                    DstSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
+                    Extent = new VkExtent3D { Width = (uint)src.Desc.Width, Height = (uint)src.Desc.Height, Depth = 1 }
+                };
+                var blit = new VkImageBlit
+                {
+                    SrcSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
+                    SrcOffsets1 = new VkOffset3D { X = src.Desc.Width, Y = src.Desc.Height, Z = 1 },
+                    DstSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
+                    DstOffsets1 = new VkOffset3D { X = dst.Desc.Width, Y = dst.Desc.Height, Z = 1 }
+                };
 
-            nint cmd2 = EnsureBatchRecording();
-            EndActiveRenderPass();
-            _context.TransitionImageLayout(cmd2, src.Image, src.Format.AspectMask, src.CurrentLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)src.Desc.MipLevels, src.ArrayLayers);
-            _context.TransitionImageLayout(cmd2, temp.Image, temp.Format.AspectMask, temp.CurrentLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, 1);
-            _dev.CmdResolveImage(cmd2, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                temp.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &resolve2);
-            _context.TransitionImageLayout(cmd2, temp.Image, temp.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, 1);
-            _context.TransitionImageLayout(cmd2, dst.Image, dst.Format.AspectMask, dst.CurrentLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)dst.Desc.MipLevels, dst.ArrayLayers);
-            _dev.CmdBlitImage(cmd2, temp.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dst.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-            src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            dst.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            src.LastUsedInBatchSeq = _batch.Sequence;
-            dst.LastUsedInBatchSeq = _batch.Sequence;
-            _deferredDestroyTextures.Add(temp);
+                nint cmd2 = EnsureBatchRecording();
+                EndActiveRenderPass();
+                _context.TransitionImageLayout(cmd2, src.Image, src.Format.AspectMask, src.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)src.Desc.MipLevels, src.ArrayLayers);
+                _context.TransitionImageLayout(cmd2, temp.Image, temp.Format.AspectMask, temp.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, 1);
+                temp.LastUsedInBatchSeq = _batch.Sequence;
+                _dev.CmdResolveImage(cmd2, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    temp.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &resolve2);
+                _context.TransitionImageLayout(cmd2, temp.Image, temp.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, 1);
+                _context.TransitionImageLayout(cmd2, dst.Image, dst.Format.AspectMask, dst.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)dst.Desc.MipLevels, dst.ArrayLayers);
+                _dev.CmdBlitImage(cmd2, temp.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                dst.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                src.LastUsedInBatchSeq = _batch.Sequence;
+                dst.LastUsedInBatchSeq = _batch.Sequence;
+                _deferredDestroyTextures.Add(temp);
+            }
+            catch
+            {
+                _retirement.Enqueue(new DeferredDestroyEntry
+                {
+                    Kind = DeferredDestroyKind.Texture,
+                    LastUsedBatchSeq = temp.LastUsedInBatchSeq,
+                    Texture = temp
+                });
+                throw;
+            }
             return;
         }
 
@@ -281,6 +295,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
                 _context.TransitionImageLayout(cmdResolve, tempResolved.Image, tempResolved.Format.AspectMask, tempResolved.CurrentLayout,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, 1);
+                tempResolved.LastUsedInBatchSeq = _batch.Sequence;
                 _dev.CmdResolveImage(cmdResolve, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     tempResolved.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &resolve);
                 tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -372,6 +387,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)readSource.Desc.MipLevels, readSource.ArrayLayers);
             _context.TransitionImageLayout(cmdBlit, tempBlit.Image, VK_IMAGE_ASPECT_COLOR_BIT, tempBlit.CurrentLayout,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, 1);
+            tempBlit.LastUsedInBatchSeq = _batch.Sequence;
             _dev.CmdBlitImage(cmdBlit, readSource.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 tempBlit.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
             readSource.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -382,8 +398,24 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
         finally
         {
-            if (tempBlit != null) _retirement.DestroyTextureResource(tempBlit);
-            if (tempResolved != null) _retirement.DestroyTextureResource(tempResolved);
+            if (tempBlit != null)
+            {
+                _retirement.Enqueue(new DeferredDestroyEntry
+                {
+                    Kind = DeferredDestroyKind.Texture,
+                    LastUsedBatchSeq = tempBlit.LastUsedInBatchSeq,
+                    Texture = tempBlit
+                });
+            }
+            if (tempResolved != null)
+            {
+                _retirement.Enqueue(new DeferredDestroyEntry
+                {
+                    Kind = DeferredDestroyKind.Texture,
+                    LastUsedBatchSeq = tempResolved.LastUsedInBatchSeq,
+                    Texture = tempResolved
+                });
+            }
         }
     }
 

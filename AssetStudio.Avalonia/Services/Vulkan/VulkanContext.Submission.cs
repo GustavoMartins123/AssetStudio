@@ -43,6 +43,15 @@ internal sealed unsafe partial class VulkanContext
         {
             WaitSlotFenceIfInFlight(i);
         }
+        bool waitQueue;
+        lock (_sync)
+        {
+            waitQueue = _hasPendingUnfencedWait;
+        }
+        if (waitQueue)
+        {
+            WaitQueueIdle();
+        }
     }
 
     internal void WaitQueueIdle()
@@ -50,6 +59,10 @@ internal sealed unsafe partial class VulkanContext
         if (_queue != 0 && _dev.QueueWaitIdle != null)
         {
             CheckSubmissionResult(_dev.QueueWaitIdle(_queue), "vkQueueWaitIdle");
+            lock (_sync)
+            {
+                _hasPendingUnfencedWait = false;
+            }
         }
     }
 
@@ -166,7 +179,15 @@ internal sealed unsafe partial class VulkanContext
             PWaitSemaphores = &semaphore,
             PWaitDstStageMask = &stage
         };
+        lock (_sync)
+        {
+            _idleForDisposal = false;
+        }
         CheckSubmissionResult(_dev.QueueSubmit(_queue, 1, &submit, 0), "vkQueueSubmit(presentation wait)");
+        lock (_sync)
+        {
+            _hasPendingUnfencedWait = true;
+        }
         _submissionCount++;
     }
 
@@ -210,6 +231,10 @@ internal sealed unsafe partial class VulkanContext
             SignalSemaphoreCount = localSignalSem != 0 ? 1u : 0u,
             PSignalSemaphores = localSignalSem != 0 ? &localSignalSem : null
         };
+        lock (_sync)
+        {
+            _idleForDisposal = false;
+        }
         CheckResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
         _submissionCount++;
 

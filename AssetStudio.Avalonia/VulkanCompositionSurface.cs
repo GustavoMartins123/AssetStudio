@@ -22,6 +22,9 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
     private IVulkanCompositionBackend? _backend;
     private readonly VulkanCompositionImports _imports = new();
     private readonly SemaphoreSlim _presentGate = new(1, 1);
+    private readonly object _gateSync = new();
+    private int _gateUsers;
+    private bool _gateDisposed;
     private Task? _disposal;
     private Task? _initialization;
     private bool _disposed;
@@ -210,10 +213,13 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         long startEpoch = _visibilityEpoch;
         bool signaled = false;
         bool entered = false;
+        bool gateAcquired = false;
         List<VulkanCompositionImports.SlotImportCache>? detachedStale = null;
         try
         {
             if (IsStale(startEpoch, isCurrent, isSuperseded)) return false;
+            if (!TryAcquireGateUser()) return false;
+            gateAcquired = true;
             await _presentGate.WaitAsync().ConfigureAwait(true);
             entered = true;
             if (IsStale(startEpoch, isCurrent, isSuperseded)) return false;
@@ -272,6 +278,7 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                 finally
                 {
                     if (entered) _presentGate.Release();
+                    if (gateAcquired) ReleaseGateUser();
                 }
             }
         }
@@ -316,9 +323,15 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
     internal async Task ResetAsync()
     {
         InvalidatePendingPresents();
-        await _presentGate.WaitAsync().ConfigureAwait(true);
+        if (!TryAcquireGateUser())
+        {
+            return;
+        }
+        bool entered = false;
         try
         {
+            await _presentGate.WaitAsync().ConfigureAwait(true);
+            entered = true;
             _presentedPixelWidth = 0;
             _presentedPixelHeight = 0;
             _presentedSettledWidth = 0;
@@ -327,7 +340,8 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         }
         finally
         {
-            _presentGate.Release();
+            if (entered) _presentGate.Release();
+            ReleaseGateUser();
         }
     }
 
@@ -338,7 +352,26 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         _disposed = true;
         try
         {
-            await ResetAsync().ConfigureAwait(true);
+            InvalidatePendingPresents();
+            if (TryAcquireGateUser(allowDisposed: true))
+            {
+                bool entered = false;
+                try
+                {
+                    await _presentGate.WaitAsync().ConfigureAwait(true);
+                    entered = true;
+                    _presentedPixelWidth = 0;
+                    _presentedPixelHeight = 0;
+                    _presentedSettledWidth = 0;
+                    _presentedSettledHeight = 0;
+                    await _imports.ReleaseAllImportedSlotsAsync().ConfigureAwait(true);
+                }
+                finally
+                {
+                    if (entered) _presentGate.Release();
+                    ReleaseGateUser();
+                }
+            }
         }
         finally
         {
@@ -347,6 +380,55 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             if (_initialization is { IsCompleted: false } initializing)
                 await initializing.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
             DetachBackend();
+            TryDisposeGate();
+        }
+    }
+
+    private bool TryAcquireGateUser(bool allowDisposed = false)
+    {
+        lock (_gateSync)
+        {
+            if (_gateDisposed || (!allowDisposed && _disposed))
+            {
+                return false;
+            }
+            _gateUsers++;
+            return true;
+        }
+    }
+
+    private void ReleaseGateUser()
+    {
+        bool disposeNow = false;
+        lock (_gateSync)
+        {
+            _gateUsers--;
+            if (_disposed && !_gateDisposed && _gateUsers == 0)
+            {
+                _gateDisposed = true;
+                disposeNow = true;
+            }
+        }
+        if (disposeNow)
+        {
+            _presentGate.Dispose();
+        }
+    }
+
+    private void TryDisposeGate()
+    {
+        bool disposeNow = false;
+        lock (_gateSync)
+        {
+            if (_disposed && !_gateDisposed && _gateUsers == 0)
+            {
+                _gateDisposed = true;
+                disposeNow = true;
+            }
+        }
+        if (disposeNow)
+        {
+            _presentGate.Dispose();
         }
     }
 

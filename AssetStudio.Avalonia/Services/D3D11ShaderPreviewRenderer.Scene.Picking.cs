@@ -319,14 +319,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return pipeline;
         }
 
-        private void DisposePickResources()
+        private void ReleasePickTargets()
         {
-            _pickPipelines.Clear();
             ReleaseTexture(_pickColorTarget);
             _pickColorTarget = default;
             ReleaseTexture(_pickDepthTarget);
             _pickDepthTarget = default;
             _pickTargetsAllocated = false;
+        }
+
+        private void DisposePickResources()
+        {
+            foreach (var pipeline in _pickPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
+            _pickPipelines.Clear();
+            ReleasePickTargets();
         }
     }
 }

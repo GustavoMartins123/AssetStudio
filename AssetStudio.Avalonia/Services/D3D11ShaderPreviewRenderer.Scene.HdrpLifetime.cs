@@ -50,6 +50,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpActiveProbeCubeArray = default;
             _hdrpActiveProbesBuffer = default;
             _hdrpActiveProbesBufferBytes = 0;
+            ReleaseGraphicsPipeline(_hdrpProbeFilterPipeline);
             _hdrpProbeFilterPipeline = default;
             _hdrpProbeFilterCb = default;
             _hdrpMultiProbeInitialized = false;
@@ -66,6 +67,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpStudioSh = default;
             _hdrpStudioBaked = false;
             _hdrpSkyStripTarget = default;
+            ReleaseGraphicsPipeline(_hdrpSkyCopyPipeline);
+            ReleaseGraphicsPipeline(_hdrpSkyStripPipeline);
+            ReleaseGraphicsPipeline(_hdrpSkyBackdropPipeline);
+            ReleaseGraphicsPipeline(_hdrpSkyBackdropDepthPipeline);
             _hdrpSkyCopyPipeline = default;
             _hdrpSkyStripPipeline = default;
             _hdrpSkyBackdropPipeline = default;
@@ -76,6 +81,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpSkyResourcesInitialized = false;
             _hdrpSkyBaked = false;
             _hdrpSkyCpuFaceScratch = null;
+            ReleaseGraphicsPipeline(_hdrpTonemapResolvePipeline);
             _hdrpTonemapResolvePipeline = default;
             _hdrpCameraColorBuffer = default;
             _hdrpTonemapInitialized = false;
@@ -124,7 +130,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpPunctualSphereIndices[i].Clear();
             }
             _hdrpPunctualFaceIndices.Clear();
+            foreach (var entry in _hdrpShadowCasterPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(entry.Pipeline);
+            }
             _hdrpShadowCasterPipelines.Clear();
+            foreach (var entry in _hdrpDepthPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(entry.Pipeline);
+            }
             _hdrpDepthPipelines.Clear();
             _sharedHdrpShadowCasterFrameValues.Clear();
             _hdrpPunctualCandidatesScratch.Clear();
@@ -141,19 +155,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _anyVisibleUrpScreenSpaceProjector = false;
             _anyVisibleUrpEmissiveProjector = false;
             _urpDBufferDirty = false;
+            ReleaseHdrpAndUrpDecalTargets();
         }
 
-        private void DisposeHdrpShadowAndDecalProjectorResources()
+        private void ReleaseHdrpAndUrpDecalTargets()
         {
-            ReleaseSampler(_hdrpShadowComparisonSampler);
-            ReleaseTexture(_hdrpShadowDummyDepth);
-            ReleaseTexture(_hdrpCascadeShadowAtlas);
-            ReleaseTexture(_hdrpPunctualShadowAtlas);
-            ReleaseBuffer(_hdrpDirectionalShadowDataBuffer);
-            ReleaseBuffer(_hdrpDirectionalShadowDataBuffer104);
-            ReleaseBuffer(_hdrpShadowDatasBuffer);
-            ReleaseBuffer(_hdrpShadowDatasBuffer240);
             ReleaseTexture(_hdrpDecalPrepassTexture);
+            _hdrpDecalPrepassTexture = default;
+            _hdrpDecalPrepassWidth = 0;
+            _hdrpDecalPrepassHeight = 0;
             for (int i = 0; i < _urpDBuffer.Length; i++)
             {
                 ReleaseTexture(_urpDBuffer[i]);
@@ -172,6 +182,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _urpRenderingLayersTexture = default;
             _urpRenderingLayersWidth = 0;
             _urpRenderingLayersHeight = 0;
+        }
+
+        private void DisposeHdrpShadowAndDecalProjectorResources()
+        {
+            ReleaseSampler(_hdrpShadowComparisonSampler);
+            ReleaseTexture(_hdrpShadowDummyDepth);
+            ReleaseTexture(_hdrpCascadeShadowAtlas);
+            ReleaseTexture(_hdrpPunctualShadowAtlas);
+            ReleaseBuffer(_hdrpDirectionalShadowDataBuffer);
+            ReleaseBuffer(_hdrpDirectionalShadowDataBuffer104);
+            ReleaseBuffer(_hdrpShadowDatasBuffer);
+            ReleaseBuffer(_hdrpShadowDatasBuffer240);
+            ReleaseHdrpAndUrpDecalTargets();
             _urpDecalProjectors = [];
             _visibleUrpProjectorsScratch.Clear();
             _urpDepthNormalsIndicesScratch.Clear();
@@ -187,6 +210,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             _hdrpShadowComparisonSampler = default;
             _hdrpShadowDummyDepth = default;
+            ReleaseGraphicsPipeline(_hdrpShadowTileClearPipeline);
             _hdrpShadowTileClearPipeline = default;
             _hdrpCascadeShadowAtlas = default;
             _hdrpCascadeAtlasWidth = 0;
@@ -219,14 +243,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpPunctualSphereIndices[i].Clear();
             }
             _hdrpPunctualFaceIndices.Clear();
+            foreach (var entry in _hdrpShadowCasterPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(entry.Pipeline);
+            }
             _hdrpShadowCasterPipelines.Clear();
+            foreach (var entry in _hdrpDepthPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(entry.Pipeline);
+            }
             _hdrpDepthPipelines.Clear();
             _sharedHdrpShadowCasterFrameValues.Clear();
             _hdrpPunctualCandidatesScratch.Clear();
             _hdrpAllocatedPunctualScratch.Clear();
-            _hdrpDecalPrepassTexture = default;
-            _hdrpDecalPrepassWidth = 0;
-            _hdrpDecalPrepassHeight = 0;
             _hdrpDecalProjectors = [];
             _visibleHdrpProjectorsScratch.Clear();
             _anyVisibleHdrpEmissiveProjector = false;

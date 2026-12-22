@@ -553,6 +553,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void ResetShadowSceneState()
         {
+            ReleaseTexture(_screenSpaceShadowTarget);
+            _screenSpaceShadowTarget = default;
+            _screenSpaceShadowWidth = 0;
+            _screenSpaceShadowHeight = 0;
             _staticShadowMapValid = false;
             _shadowMapContainsWalkAvatar = false;
             _lastWalkAvatarShadowKey = 0;
@@ -563,6 +567,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _dirShadowLbvhCount = 0;
             _dirShadowLbvhHash = 0;
             _dirShadowCached = false;
+            foreach (var pipeline in _realShadowCasterPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _realShadowCasterPipelines.Clear();
         }
 
@@ -598,6 +606,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _screenSpaceShadowHeight = 0;
             _shadowResourcesInitialized = false;
             _screenSpaceShadowPipelineInitialized = false;
+            ReleaseGraphicsPipeline(_screenSpaceShadowPipeline);
+            _screenSpaceShadowPipeline = default;
             _shadowCastersScratch.Clear();
             _dirShadowCulledIndices.Clear();
             _dirShadowMinsScratch = Array.Empty<NumericsVector3>();
@@ -605,8 +615,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _dirShadowLbvhCount = 0;
             _dirShadowLbvhHash = 0;
             _dirShadowCached = false;
+            foreach (var pipeline in _realShadowCasterPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _realShadowCasterPipelines.Clear();
+            foreach (var pipeline in _fallbackShadowCasterPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _fallbackShadowCasterPipelines.Clear();
+            foreach (var pipeline in _fallbackShadowCasterInstancedPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _fallbackShadowCasterInstancedPipelines.Clear();
         }
     }

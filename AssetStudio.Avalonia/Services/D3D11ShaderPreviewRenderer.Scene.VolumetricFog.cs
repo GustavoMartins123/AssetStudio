@@ -47,19 +47,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _volumetricFogInjectPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
                         SceneRendererBuiltinShaders.CreateComputeKernel("VolumetricFogInjectCs",
                             AdvancedPostFxShaders.VolumetricFogInjectCsBytecode, 8, 8, 1)));
+                if (!_volumetricFogFroxel3D.IsValid)
+                {
+                    _volumetricFogFroxel3D = _device.CreateTexture(new PreviewTextureDesc(
+                        Width: VolumetricFogGridW,
+                        Height: VolumetricFogGridH,
+                        Format: PreviewTextureFormat.Rgba16Float,
+                        Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.UnorderedAccess,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Dimension: ShaderPreviewTextureDimension.Texture3D,
+                        Depth: VolumetricFogGridD));
+                }
                 if (_volumetricFogComputeInitialized)
                 {
                     return;
                 }
-                _volumetricFogFroxel3D = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: VolumetricFogGridW,
-                    Height: VolumetricFogGridH,
-                    Format: PreviewTextureFormat.Rgba16Float,
-                    Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.UnorderedAccess,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Dimension: ShaderPreviewTextureDimension.Texture3D,
-                    Depth: VolumetricFogGridD));
                 _volumetricFogApplyPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.VolumetricFogApplyPsBytecode);
                 _volumetricFogComputeInitialized = true;
             }

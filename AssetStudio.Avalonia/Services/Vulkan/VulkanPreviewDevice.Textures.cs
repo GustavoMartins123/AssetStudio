@@ -657,7 +657,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         return new GpuSamplerHandle(id);
     }
 
-    private void DetachTextureFromActiveState(VkTextureResource resource)
+    private void DetachTextureFromActiveState(GpuTextureHandle handle, VkTextureResource resource)
     {
         if (resource.HasPendingColorClear || resource.HasPendingDepthClear)
         {
@@ -666,10 +666,46 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _texturesWithPendingClear.Remove(resource);
         }
 
-        // If this texture is attached to the currently open render pass, close it before retiring its framebuffers.
-        if (_inRenderPass && resource.LastUsedInBatchSeq == _batch.Sequence)
+        bool usedInActivePass = _activeRenderPass.DepthTarget == handle;
+        if (!usedInActivePass)
+        {
+            Span<GpuTextureHandle> activeColors = stackalloc GpuTextureHandle[8];
+            int colorCount = _activeRenderPass.CopyColorTargets(activeColors);
+            for (int i = 0; i < colorCount; i++)
+            {
+                if (activeColors[i] == handle)
+                {
+                    usedInActivePass = true;
+                    break;
+                }
+            }
+        }
+        if (usedInActivePass)
         {
             EndActiveRenderPass();
+            _activeRenderPass = default;
+        }
+        else if (_inRenderPass && resource.LastUsedInBatchSeq == _batch.Sequence)
+        {
+            // If this texture is attached to the currently open render pass, close it before retiring its framebuffers.
+            EndActiveRenderPass();
+        }
+
+        foreach (var (key, value) in _boundTextures)
+        {
+            if (value == handle)
+            {
+                _boundTextures.Remove(key);
+                _boundTextureMips.Remove(key);
+            }
+        }
+        foreach (var (slot, value) in _boundComputeOutputTextures)
+        {
+            if (value == handle)
+            {
+                _boundComputeOutputTextures.Remove(slot);
+                _boundComputeOutputMips.Remove(slot);
+            }
         }
 
         ulong retireSeq = resource.LastUsedInBatchSeq;
@@ -700,7 +736,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
-        DetachTextureFromActiveState(resource);
+        DetachTextureFromActiveState(handle, resource);
         ulong externalWait = resource.ExportedImage?.ExternalWaitBatch ?? 0;
         if (queuedFenceLessWait || externalWait == _batch.Sequence)
         {
@@ -729,7 +765,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
-        DetachTextureFromActiveState(resource);
+        DetachTextureFromActiveState(handle, resource);
         ulong retireSeq = resource.LastUsedInBatchSeq;
 
         // A standalone semaphore wait has no fence of its own. If no subsequent batch
@@ -766,6 +802,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
+        foreach (var (key, value) in _boundSamplers)
+        {
+            if (value == handle) _boundSamplers.Remove(key);
+        }
         foreach (var gp in _resources.GraphicsPipelines.Values)
         {
             foreach (var pbs in gp.PersistentBindlessSets) pbs?.InvalidateSampler(resource.Sampler);

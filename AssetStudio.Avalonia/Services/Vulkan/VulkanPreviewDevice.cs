@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -40,6 +41,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanPipelineLibrary _pipelines;
     private readonly VulkanUploadRing _uploads;
     private bool _disposed;
+
+    internal bool IsDisposed => _disposed;
 
     public string BackendName { get; }
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Vulkan;
@@ -247,38 +250,92 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
         _disposed = true;
 
+        List<Exception>? failures = null;
+        void RunCleanup(Action step)
+        {
+            try
+            {
+                step();
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
+        }
+
+        GpuFrameProfiler? activeProfiler = null;
         try
         {
-            using (_context.EnterScope())
+            IDisposable? scope = null;
+            try
             {
-                EndActiveRenderPass();
-                _batch.Abandon();
+                scope = _context.EnterScope();
+                RunCleanup(_batch.Abandon);
                 _context.OnSlotCompleted = null;
+                activeProfiler = _context.ActiveProfiler;
                 _context.ActiveProfiler = null;
-                _context.WaitIdleForDisposal();
-                _compute.ReleaseAfterDeviceIdle();
-                ReleaseReadback();
-                foreach (var slot in _asyncReadbacks) ReleaseReadbackSlot(slot);
+                RunCleanup(_context.WaitIdleForDisposal);
+                if (activeProfiler is VulkanFrameProfiler vkProfiler)
+                {
+                    RunCleanup(vkProfiler.ReleaseBeforeDeviceDispose);
+                }
+                RunCleanup(_compute.ReleaseAfterDeviceIdle);
+                RunCleanup(ReleaseReadback);
+                RunCleanup(_targets.ReleaseFramebuffers);
+                foreach (var slot in _asyncReadbacks)
+                {
+                    var currentSlot = slot;
+                    RunCleanup(() => ReleaseReadbackSlot(currentSlot));
+                }
                 foreach (var recorders in _recordersBySlot)
-                    if (recorders != null)
-                        foreach (var recorder in recorders) recorder.ReleaseAfterDeviceIdle();
-
-                _retirement.Drain(forceAll: true);
+                {
+                    if (recorders == null) continue;
+                    foreach (var recorder in recorders)
+                    {
+                        var currentRecorder = recorder;
+                        RunCleanup(currentRecorder.ReleaseAfterDeviceIdle);
+                    }
+                }
+                RunCleanup(() => _retirement.Drain(forceAll: true));
                 _texturesWithPendingClear.Clear();
-                _uploads.Release();
-                _targets.ReleaseFramebuffers();
-
-                foreach (var texture in _deferredDestroyTextures) _retirement.DestroyTextureResource(texture);
+                RunCleanup(_uploads.Release);
+                foreach (var texture in _deferredDestroyTextures)
+                {
+                    var currentTexture = texture;
+                    RunCleanup(() => _retirement.DestroyTextureResource(currentTexture));
+                }
                 _deferredDestroyTextures.Clear();
-                _resources.ReleasePipelines(_retirement);
-                _targets.ReleaseRenderPasses();
-                _resources.ReleaseImagesAndBuffers(_context, _retirement);
+                RunCleanup(() => _resources.ReleasePipelines(_retirement));
+                RunCleanup(_targets.ReleaseRenderPasses);
+                RunCleanup(() => _resources.ReleaseImagesAndBuffers(_context, _retirement));
             }
+            finally
+            {
+                scope?.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            (failures ??= []).Add(ex);
         }
         finally
         {
             _context.OnSlotCompleted = null;
-            _context.Dispose();
+            _context.ActiveProfiler = null;
+            _translator.ClearCache();
+            try
+            {
+                _context.Dispose();
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
+        }
+
+        if (failures != null)
+        {
+            throw new AggregateException(failures);
         }
     }
 }

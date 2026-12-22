@@ -14,11 +14,13 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private sealed class D3D11FrameProfiler : GpuFrameProfiler
     {
         private const uint Timestamp = 2, TimestampDisjoint = 3;
+        private readonly D3D11PreviewDevice _owner;
         private readonly nint _immediate;
         private readonly nint _ownerDevice;
         private readonly nint[] _timestamps = new nint[5];
         private nint _disjoint;
         private bool _open;
+        private bool _disposed;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct ClockData
@@ -29,13 +31,15 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
         internal D3D11FrameProfiler(D3D11PreviewDevice device) : base(device)
         {
+            ObjectDisposedException.ThrowIf(device._disposed, device);
+            _owner = device;
             _immediate = device._context;
             _ownerDevice = device._device;
             try
             {
-                _disjoint = CreateQuery(device._device, TimestampDisjoint);
+                _disjoint = CreateQuery(device, TimestampDisjoint);
                 for (int i = 0; i < _timestamps.Length; i++)
-                    _timestamps[i] = CreateQuery(device._device, Timestamp);
+                    _timestamps[i] = CreateQuery(device, Timestamp);
             }
             catch
             {
@@ -44,20 +48,27 @@ internal sealed unsafe partial class D3D11PreviewDevice
             }
         }
 
-        private static nint CreateQuery(nint device, uint type)
+        private static nint CreateQuery(D3D11PreviewDevice device, uint type)
         {
             uint* desc = stackalloc uint[2] { type, 0 };
             nint query = 0;
-            D3D11Native.Check(((delegate* unmanaged[Stdcall]<nint, uint*, nint*, int>)Slot(device, 24))(
-                device, desc, &query), "create a GPU timer", device);
-            return query;
+            int hr = ((delegate* unmanaged[Stdcall]<nint, uint*, nint*, int>)Slot(device._device, 24))(
+                device._device, desc, &query);
+            return device.Keep(hr, query, "create a GPU timer");
         }
 
-        private void EndQuery(nint query) =>
+        private void EndQuery(nint query)
+        {
+            if (_owner._disposed || _disposed || query == 0)
+            {
+                return;
+            }
             ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_immediate, 28))(_immediate, query);
+        }
 
         protected override void WriteTimestamp(int index)
         {
+            ObjectDisposedException.ThrowIf(_owner._disposed || _disposed, this);
             if (index == 0)
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_immediate, 27))(_immediate, _disjoint);
@@ -73,6 +84,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
         private T ReadQuery<T>(nint query) where T : unmanaged
         {
+            ObjectDisposedException.ThrowIf(_owner._disposed || _disposed, this);
             long start = Stopwatch.GetTimestamp();
             var spin = new SpinWait();
             T result = default;
@@ -101,20 +113,35 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
         public override void Cancel()
         {
-            if (_open) EndQuery(_disjoint);
+            if (_open && !_owner._disposed && !_disposed)
+            {
+                EndQuery(_disjoint);
+            }
             _open = false;
         }
 
         public override void Dispose()
         {
-            Cancel();
-            Release(_disjoint);
-            _disjoint = 0;
-            for (int i = 0; i < _timestamps.Length; ++i)
+            if (_disposed)
             {
-                Release(_timestamps[i]);
-                _timestamps[i] = 0;
+                return;
             }
+            if (!_owner._disposed)
+            {
+                Cancel();
+            }
+            _disposed = true;
+            _open = false;
+            if (!_owner._disposed)
+            {
+                _owner._lifetime.ReleaseTracked(_disjoint);
+                for (int i = 0; i < _timestamps.Length; ++i)
+                {
+                    _owner._lifetime.ReleaseTracked(_timestamps[i]);
+                }
+            }
+            _disjoint = 0;
+            Array.Clear(_timestamps);
         }
     }
 }

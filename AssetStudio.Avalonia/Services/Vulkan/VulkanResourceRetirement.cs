@@ -114,22 +114,62 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
 
     internal void DestroyGraphicsPipelineResources(VkGraphicsPipelineResource gp)
     {
-        foreach (var pbs in gp.PersistentBindlessSets)
+        for (int i = 0; i < gp.PersistentBindlessSets.Length; i++)
         {
-            if (pbs != null) context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+            var pbs = gp.PersistentBindlessSets[i];
+            if (pbs != null)
+            {
+                gp.PersistentBindlessSets[i] = null;
+                context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+            }
         }
         foreach (ulong pipe in gp.CompiledVariants.Values)
         {
             if (pipe != 0) context.Api.DestroyPipeline(context.Device, pipe, null);
         }
-        if (gp.PipelineLayout != 0) context.Api.DestroyPipelineLayout(context.Device, gp.PipelineLayout, null);
-        foreach (ulong dsl in gp.SetLayouts)
+        gp.CompiledVariants.Clear();
+        if (gp.PipelineLayout != 0)
         {
-            if (dsl != 0) context.Api.DestroyDescriptorSetLayout(context.Device, dsl, null);
+            context.Api.DestroyPipelineLayout(context.Device, gp.PipelineLayout, null);
+            gp.PipelineLayout = 0;
         }
-        foreach (var st in gp.Stages)
+        for (int i = 0; i < gp.SetLayouts.Length; i++)
         {
-            if (st.Module != 0) context.Api.DestroyShaderModule(context.Device, st.Module, null);
+            if (gp.SetLayouts[i] != 0)
+            {
+                context.Api.DestroyDescriptorSetLayout(context.Device, gp.SetLayouts[i], null);
+                gp.SetLayouts[i] = 0;
+            }
+        }
+        if (gp.Stages is CompiledSpirVStage[] stageArray)
+        {
+            for (int i = 0; i < stageArray.Length; i++)
+            {
+                if (stageArray[i].Module != 0)
+                {
+                    context.Api.DestroyShaderModule(context.Device, stageArray[i].Module, null);
+                    stageArray[i] = stageArray[i] with { Module = 0 };
+                }
+            }
+        }
+        else if (gp.Stages is List<CompiledSpirVStage> stageList)
+        {
+            for (int i = 0; i < stageList.Count; i++)
+            {
+                if (stageList[i].Module != 0)
+                {
+                    context.Api.DestroyShaderModule(context.Device, stageList[i].Module, null);
+                    stageList[i] = stageList[i] with { Module = 0 };
+                }
+            }
+            stageList.Clear();
+        }
+        else
+        {
+            foreach (var st in gp.Stages)
+            {
+                if (st.Module != 0) context.Api.DestroyShaderModule(context.Device, st.Module, null);
+            }
         }
     }
 
@@ -161,41 +201,67 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
         {
             context.Api.DestroyImageView(context.Device, tex.AttachmentView, null);
         }
+        tex.AttachmentView = 0;
         if (tex.SampledView != 0)
         {
             context.Api.DestroyImageView(context.Device, tex.SampledView, null);
+            tex.SampledView = 0;
         }
         tex.ExportedImage?.DestroySyncObjects(context);
         if (tex.Image != 0)
         {
             context.Api.DestroyImage(context.Device, tex.Image, null);
+            tex.Image = 0;
         }
+        var allocation = tex.Allocation;
+        tex.Allocation = default;
         if (tex.ExportedImage != null)
         {
-            if (tex.Allocation.Memory != 0)
+            if (allocation.Memory != 0)
             {
-                context.Api.FreeMemory(context.Device, tex.Allocation.Memory, null);
+                context.Api.FreeMemory(context.Device, allocation.Memory, null);
             }
         }
-        else if (tex.Allocation.IsValid)
+        else if (allocation.IsValid)
         {
-            context.FreeSuballocation(tex.Allocation);
+            context.FreeSuballocation(allocation);
         }
     }
 
     internal void DestroyComputePipelineResources(VkComputePipelineResource cp)
     {
-        foreach (var pbs in cp.PersistentBindlessSets)
+        for (int i = 0; i < cp.PersistentBindlessSets.Length; i++)
         {
-            if (pbs != null) context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+            var pbs = cp.PersistentBindlessSets[i];
+            if (pbs != null)
+            {
+                cp.PersistentBindlessSets[i] = null;
+                context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+            }
         }
-        if (cp.Pipeline != 0) context.Api.DestroyPipeline(context.Device, cp.Pipeline, null);
-        if (cp.PipelineLayout != 0) context.Api.DestroyPipelineLayout(context.Device, cp.PipelineLayout, null);
-        foreach (ulong dsl in cp.SetLayouts)
+        if (cp.Pipeline != 0)
         {
-            if (dsl != 0) context.Api.DestroyDescriptorSetLayout(context.Device, dsl, null);
+            context.Api.DestroyPipeline(context.Device, cp.Pipeline, null);
+            cp.Pipeline = 0;
         }
-        if (cp.Stage.Module != 0) context.Api.DestroyShaderModule(context.Device, cp.Stage.Module, null);
+        if (cp.PipelineLayout != 0)
+        {
+            context.Api.DestroyPipelineLayout(context.Device, cp.PipelineLayout, null);
+            cp.PipelineLayout = 0;
+        }
+        for (int i = 0; i < cp.SetLayouts.Length; i++)
+        {
+            if (cp.SetLayouts[i] != 0)
+            {
+                context.Api.DestroyDescriptorSetLayout(context.Device, cp.SetLayouts[i], null);
+                cp.SetLayouts[i] = 0;
+            }
+        }
+        if (cp.Stage.Module != 0)
+        {
+            context.Api.DestroyShaderModule(context.Device, cp.Stage.Module, null);
+            cp.Stage = cp.Stage with { Module = 0 };
+        }
     }
 
     internal void DestroyBuffer(ulong buffer, VulkanMemoryAllocation allocation)

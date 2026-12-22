@@ -41,7 +41,7 @@ internal sealed class VkGraphicsPipelineResource(
     internal (string Key, ulong Hash) Specialization { get; } = VulkanPipelineLibrary.BuildCanonicalPipelineSpecializationKey(stages);
     public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
     public ulong[] SetLayouts { get; } = setLayouts;
-    public ulong PipelineLayout { get; } = pipelineLayout;
+    public ulong PipelineLayout { get; internal set; } = pipelineLayout;
     public MergedDescriptorSet?[] SetsByIndex { get; } = setsByIndex;
     public int[] EntriesPerSet { get; } = entriesPerSet;
     public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
@@ -68,15 +68,15 @@ internal sealed class VkComputePipelineResource(
     ulong pipeline)
 {
     public PreviewComputePipelineDesc Desc { get; } = desc;
-    public CompiledSpirVStage Stage { get; } = stage;
+    public CompiledSpirVStage Stage { get; internal set; } = stage;
     public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
     public ulong[] SetLayouts { get; } = setLayouts;
-    public ulong PipelineLayout { get; } = pipelineLayout;
+    public ulong PipelineLayout { get; internal set; } = pipelineLayout;
     public MergedDescriptorSet?[] SetsByIndex { get; } = setsByIndex;
     public int[] EntriesPerSet { get; } = entriesPerSet;
     public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
     public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
     public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
     public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
-    public ulong Pipeline { get; } = pipeline;
+    public ulong Pipeline { get; internal set; } = pipeline;
 }

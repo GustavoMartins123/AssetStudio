@@ -136,11 +136,24 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         {
             return;
         }
-        _disposed = true;
+        System.Collections.Generic.List<Exception>? failures = null;
+        var profiler = ActiveProfiler;
         ActiveProfiler = null;
-        _hardware.ClearState();
         try
         {
+            profiler?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            (failures ??= []).Add(ex);
+        }
+        finally
+        {
+            _disposed = true;
+        }
+        try
+        {
+            _hardware.ClearState();
             _lifetime.ReleaseAll();
             _buffers.Clear();
             _computeBuffers.Clear();
@@ -159,9 +172,28 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             _liveIndirectBufferCount = 0;
             ResetShadowState();
         }
+        catch (Exception ex)
+        {
+            (failures ??= []).Add(ex);
+        }
         finally
         {
-            _hardware.Dispose();
+            try
+            {
+                _hardware.Dispose();
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
+        }
+        if (failures != null)
+        {
+            if (failures.Count == 1)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            }
+            throw new AggregateException(failures);
         }
     }
 

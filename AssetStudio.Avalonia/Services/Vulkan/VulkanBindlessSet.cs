@@ -4,7 +4,7 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
-internal readonly record struct PersistentDescriptorSlot(bool Valid, bool IsBuffer, ulong HandleA, ulong HandleB, ulong Extra);
+internal readonly record struct PersistentDescriptorSlot(bool Valid, bool IsBuffer, ulong HandleA, ulong HandleB, ulong Extra, bool HadPriorBinding = false);
 
 internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount, bool usesUpdateAfterBind, bool hasBuffers)
 {
@@ -25,7 +25,7 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
         {
             if (Slots[i].Valid && !Slots[i].IsBuffer && Slots[i].HandleA == imageView)
             {
-                Slots[i] = default;
+                Slots[i] = new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true);
                 changed = true;
             }
         }
@@ -44,7 +44,7 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
         {
             if (Slots[i].Valid && Slots[i].IsBuffer && Slots[i].HandleA == buffer)
             {
-                Slots[i] = default;
+                Slots[i] = new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true);
                 changed = true;
             }
         }
@@ -63,7 +63,7 @@ internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount
         {
             if (Slots[i].Valid && !Slots[i].IsBuffer && Slots[i].HandleB == sampler)
             {
-                Slots[i] = default;
+                Slots[i] = new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true);
                 changed = true;
             }
         }

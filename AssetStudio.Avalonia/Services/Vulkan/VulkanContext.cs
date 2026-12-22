@@ -31,6 +31,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     private int _activeCommandSlot;
     private bool _submissionFailed;
     private bool _idleForDisposal;
+    private bool _hasPendingUnfencedWait;
 
     private readonly ulong _pipelineCache;
     private nuint _loadedPipelineCacheSize;
@@ -199,14 +200,18 @@ internal sealed unsafe partial class VulkanContext : IDisposable
 
     internal void WaitIdleForDisposal()
     {
-        if (_idleForDisposal) return;
-        int result = _dev.DeviceWaitIdle(_device);
-        if (result != VK_SUCCESS)
+        lock (_sync)
         {
-            _submissionFailed = true;
-            Logger.Warning($"Vulkan vkDeviceWaitIdle(disposal) returned {FormatResult(result)} ({result}); continuing teardown of child handles.");
+            if (_disposed || _idleForDisposal) return;
+            int result = _dev.DeviceWaitIdle(_device);
+            if (result != VK_SUCCESS)
+            {
+                _submissionFailed = true;
+                Logger.Warning($"Vulkan vkDeviceWaitIdle(disposal) returned {FormatResult(result)} ({result}); continuing teardown of child handles.");
+            }
+            _idleForDisposal = true;
+            _hasPendingUnfencedWait = false;
         }
-        _idleForDisposal = true;
     }
 
     public void Dispose()

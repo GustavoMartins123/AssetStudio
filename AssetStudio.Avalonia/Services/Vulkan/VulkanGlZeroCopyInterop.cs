@@ -133,6 +133,8 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
     private readonly delegate* unmanaged<nint, nint, int> _eglDestroyImageKHR;
     private readonly delegate* unmanaged<uint, nint, void> _glEGLImageTargetTexture2DOES;
 
+    private readonly delegate* unmanaged<nint> _getCurrentContext;
+    private readonly nint _ownerContext;
     private bool _disposed;
 
     internal bool IsAvailable { get; }
@@ -171,6 +173,8 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
         _glFenceSync = (delegate* unmanaged<uint, uint, nint>)getProcAddress("glFenceSync");
         _glClientWaitSync = (delegate* unmanaged<nint, uint, ulong, uint>)getProcAddress("glClientWaitSync");
         _glDeleteSync = (delegate* unmanaged<nint, void>)getProcAddress("glDeleteSync");
+        _getCurrentContext = ResolveCurrentContextProc(getProcAddress);
+        _ownerContext = _getCurrentContext != null ? _getCurrentContext() : 0;
 
         if (_glGetError == null || glGetString == null || glGetIntegerv == null ||
             _glGenTextures == null || _glDeleteTextures == null || _glBindTexture == null ||
@@ -531,6 +535,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
                         uint cErr = _glGetError();
                         if (rErr != GL_NO_ERROR || cErr != GL_NO_ERROR)
                         {
+                            LastGlError = rErr != GL_NO_ERROR ? rErr : cErr;
                             _glDeleteSemaphoresEXT(2, sems);
                             readySem = completeSem = 0;
                         }
@@ -550,12 +555,14 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
                             }
                             else
                             {
+                                LastGlError = cErr;
                                 _glDeleteSemaphoresEXT(2, sems);
                                 readySem = completeSem = 0;
                             }
                         }
                         else
                         {
+                            LastGlError = rErr;
                             _glDeleteSemaphoresEXT(2, sems);
                             readySem = completeSem = 0;
                         }
@@ -849,6 +856,20 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             return;
         }
 
+        if (_getCurrentContext == null || _ownerContext == 0)
+        {
+            Logger.Warning("VulkanGlZeroCopyInterop.ReleaseAllSurfaces cannot verify its owning OpenGL context; skipping GL deletes to avoid cross-context corruption.");
+            _surfaces.Clear();
+            return;
+        }
+        nint current = _getCurrentContext();
+        if (current == 0 || current != _ownerContext)
+        {
+            Logger.Warning("VulkanGlZeroCopyInterop.ReleaseAllSurfaces called without its owning OpenGL context current; skipping GL deletes to avoid cross-context corruption.");
+            _surfaces.Clear();
+            return;
+        }
+
         if (_glFinish != null)
         {
             _glFinish();
@@ -858,6 +879,24 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             DestroySurfaceResources(surf);
         }
         _surfaces.Clear();
+    }
+
+    private static delegate* unmanaged<nint> ResolveCurrentContextProc(Func<string, nint> getProcAddress)
+    {
+        nint proc = getProcAddress("eglGetCurrentContext");
+        if (proc == 0)
+        {
+            proc = getProcAddress("glXGetCurrentContext");
+        }
+        if (proc == 0 && OperatingSystem.IsWindows())
+        {
+            if (NativeLibrary.TryLoad("opengl32.dll", out nint opengl32) &&
+                NativeLibrary.TryGetExport(opengl32, "wglGetCurrentContext", out nint wglProc))
+            {
+                proc = wglProc;
+            }
+        }
+        return (delegate* unmanaged<nint>)proc;
     }
 
     private void DestroySurfaceResources(VulkanGlImportedSurface surf)

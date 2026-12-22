@@ -384,6 +384,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             foreach (var texture in _hdrpDBuffer) ReleaseTexture(texture);
             Array.Clear(_hdrpDBuffer);
             _hdrpDecalExtra = [];
+            _decalWidth = 0;
+            _decalHeight = 0;
             _decalFormats = [];
         }
 

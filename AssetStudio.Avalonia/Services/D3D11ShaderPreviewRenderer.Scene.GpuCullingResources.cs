@@ -220,6 +220,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _frameUsePrevHiZ = false;
             _frameDirtyDepthSinceHiZ = false;
 
+            ReleaseTexture(_prevHiZTexture);
+            ReleaseTexture(_currHiZTexture);
+            _prevHiZTexture = default;
+            _currHiZTexture = default;
+            _hiZFullWidth = 0;
+            _hiZFullHeight = 0;
+            _hiZMip0Width = 0;
+            _hiZMip0Height = 0;
+            _hiZMipCount = 0;
+
             ReleaseBuffer(_cullInstancesBuffer);
             ReleaseBuffer(_cullBatchesBuffer);
             if (_cullIndirectArgsBuffer.IsValid)
@@ -336,6 +346,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             DisposeVulkanMdiResources();
 
+            ReleaseComputePipeline(_hiZBuildPipeline);
+            ReleaseComputePipeline(_frustumHiZCullPipeline);
+            ReleaseComputePipeline(_compactUnityCbPipeline);
+            ReleaseComputePipeline(_vkCompactMdiPipeline);
             _hiZBuildPipeline = default;
             _frustumHiZCullPipeline = default;
             _compactUnityCbPipeline = default;

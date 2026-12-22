@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
@@ -141,6 +142,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             if (shader != 0 && _boundCompute == shader && IsLastCachedShaderReference(shader))
             {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 69))(_context, 0, null, 0);
                 _boundCompute = 0;
             }
             ReleaseCachedShader(shader);
@@ -153,43 +155,63 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             return 0;
         }
-        var elements = stackalloc InputElement[attributes.Count];
-        byte* names = stackalloc byte[attributes.Count * 32];
-        for (int i = 0; i < attributes.Count; i++)
+        const int StackAttributeThreshold = 32;
+        bool heapAllocated = attributes.Count > StackAttributeThreshold;
+        InputElement* stackElements = stackalloc InputElement[StackAttributeThreshold];
+        byte* stackNames = stackalloc byte[StackAttributeThreshold * 32];
+        InputElement* elements = heapAllocated ? null : stackElements;
+        byte* names = heapAllocated ? null : stackNames;
+        try
         {
-            var attribute = attributes[i];
-            uint format = (attribute.Format, attribute.ComponentCount) switch
+            if (heapAllocated)
             {
-                (PreviewVertexAttributeFormat.Unorm8, _) => 28u, // DXGI_FORMAT_R8G8B8A8_UNORM
-                (PreviewVertexAttributeFormat.UInt32, 1) => 42u, // DXGI_FORMAT_R32_UINT
-                (PreviewVertexAttributeFormat.UInt32, 2) => 17u, // DXGI_FORMAT_R32G32_UINT
-                (PreviewVertexAttributeFormat.UInt32, 3) => 7u,  // DXGI_FORMAT_R32G32B32_UINT
-                (PreviewVertexAttributeFormat.UInt32, 4) => 3u,  // DXGI_FORMAT_R32G32B32A32_UINT
-                (_, 1) => 41u,
-                (_, 2) => 16u,
-                (_, 3) => 6u,
-                (_, 4) => 2u,
-                _ => throw new NotSupportedException($"Unsupported vertex attribute component count {attribute.ComponentCount} for '{attribute.SemanticName}'.")
-            };
-            byte* semantic = names + i * 32;
-            int length = Encoding.ASCII.GetBytes(attribute.SemanticName, new Span<byte>(semantic, 31));
-            semantic[length] = 0;
-            elements[i] = new InputElement
+                elements = (InputElement*)NativeMemory.Alloc((nuint)attributes.Count, (nuint)sizeof(InputElement));
+                names = (byte*)NativeMemory.Alloc(checked((nuint)attributes.Count * 32u));
+            }
+            for (int i = 0; i < attributes.Count; i++)
             {
-                Semantic = semantic,
-                SemanticIndex = checked((uint)attribute.SemanticIndex),
-                InputSlot = checked((uint)attribute.InputSlot),
-                Offset = checked((uint)attribute.ByteOffset),
-                Format = format
-            };
-        }
+                var attribute = attributes[i];
+                uint format = (attribute.Format, attribute.ComponentCount) switch
+                {
+                    (PreviewVertexAttributeFormat.Unorm8, _) => 28u, // DXGI_FORMAT_R8G8B8A8_UNORM
+                    (PreviewVertexAttributeFormat.UInt32, 1) => 42u, // DXGI_FORMAT_R32_UINT
+                    (PreviewVertexAttributeFormat.UInt32, 2) => 17u, // DXGI_FORMAT_R32G32_UINT
+                    (PreviewVertexAttributeFormat.UInt32, 3) => 7u,  // DXGI_FORMAT_R32G32B32_UINT
+                    (PreviewVertexAttributeFormat.UInt32, 4) => 3u,  // DXGI_FORMAT_R32G32B32A32_UINT
+                    (_, 1) => 41u,
+                    (_, 2) => 16u,
+                    (_, 3) => 6u,
+                    (_, 4) => 2u,
+                    _ => throw new NotSupportedException($"Unsupported vertex attribute component count {attribute.ComponentCount} for '{attribute.SemanticName}'.")
+                };
+                byte* semantic = names + i * 32;
+                int length = Encoding.ASCII.GetBytes(attribute.SemanticName, new Span<byte>(semantic, 31));
+                semantic[length] = 0;
+                elements[i] = new InputElement
+                {
+                    Semantic = semantic,
+                    SemanticIndex = checked((uint)attribute.SemanticIndex),
+                    InputSlot = checked((uint)attribute.InputSlot),
+                    Offset = checked((uint)attribute.ByteOffset),
+                    Format = format
+                };
+            }
 
-        nint layout = 0;
-        var create = (delegate* unmanaged[Stdcall]<nint, InputElement*, uint, void*, nuint, nint*, int>)Slot(_device, 11);
-        fixed (byte* code = vertexBytecode)
+            nint layout = 0;
+            var create = (delegate* unmanaged[Stdcall]<nint, InputElement*, uint, void*, nuint, nint*, int>)Slot(_device, 11);
+            fixed (byte* code = vertexBytecode)
+            {
+                return Keep(create(_device, elements, (uint)attributes.Count, code, (nuint)vertexBytecode.Length, &layout),
+                    layout, "create the vertex input layout");
+            }
+        }
+        finally
         {
-            return Keep(create(_device, elements, (uint)attributes.Count, code, (nuint)vertexBytecode.Length, &layout),
-                layout, "create the vertex input layout");
+            if (heapAllocated)
+            {
+                if (elements != null) NativeMemory.Free(elements);
+                if (names != null) NativeMemory.Free(names);
+            }
         }
     }
 
@@ -441,7 +463,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 if (_boundSamplers[i] == sampler)
                 {
+                    int stage = i / SamplerSlots;
+                    int slot = i % SamplerSlots;
                     _boundSamplers[i] = 0;
+                    Bind(0, slot, GetSamplerMethodSlot((ShaderPreviewProgramKind)stage));
                 }
             }
             _lifetime.ReleaseTracked(sampler);
@@ -452,33 +477,64 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (handle.IsValid && _graphicsPipelines.Remove(handle.Id, out var pipeline))
         {
-            if (_boundGraphicsPipelineId == handle.Id)
+            bool isBoundPipeline = _boundGraphicsPipelineId == handle.Id;
+            if (isBoundPipeline)
             {
                 _boundGraphicsPipelineId = 0;
-            }
-            if (pipeline.Blend != 0 && _boundBlend == pipeline.Blend)
-            {
-                _boundBlend = 0;
-                _hasBoundBlend = false;
-            }
-            if (pipeline.Depth != 0 && _boundDepthState == pipeline.Depth)
-            {
-                _boundDepthState = 0;
-                _hasBoundDepthState = false;
-            }
-            if (pipeline.Rasterizer != 0 && _boundRasterizer == pipeline.Rasterizer)
-            {
-                _boundRasterizer = 0;
+                if (pipeline.Blend != 0 && _boundBlend == pipeline.Blend)
+                {
+                    ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, 0, null, uint.MaxValue);
+                    _boundBlend = 0;
+                    _hasBoundBlend = false;
+                }
+                if (pipeline.Depth != 0 && _boundDepthState == pipeline.Depth)
+                {
+                    ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 36))(_context, 0, 0);
+                    _boundDepthState = 0;
+                    _hasBoundDepthState = false;
+                }
+                if (pipeline.Rasterizer != 0 && _boundRasterizer == pipeline.Rasterizer)
+                {
+                    ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 43))(_context, 0);
+                    _boundRasterizer = 0;
+                }
             }
             if (pipeline.Layout != 0 && _boundInputLayout == pipeline.Layout && IsLastCachedInputLayoutReference(pipeline.Layout))
             {
+                ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 17))(_context, 0);
                 _boundInputLayout = 0;
+                _boundGraphicsPipelineId = 0;
             }
-            if (pipeline.Vertex != 0 && _boundVs == pipeline.Vertex && IsLastCachedShaderReference(pipeline.Vertex)) _boundVs = 0;
-            if (pipeline.Pixel != 0 && _boundPs == pipeline.Pixel && IsLastCachedShaderReference(pipeline.Pixel)) _boundPs = 0;
-            if (pipeline.Hull != 0 && _boundHull == pipeline.Hull && IsLastCachedShaderReference(pipeline.Hull)) _boundHull = 0;
-            if (pipeline.Domain != 0 && _boundDomain == pipeline.Domain && IsLastCachedShaderReference(pipeline.Domain)) _boundDomain = 0;
-            if (pipeline.Geometry != 0 && _boundGeometry == pipeline.Geometry && IsLastCachedShaderReference(pipeline.Geometry)) _boundGeometry = 0;
+            if (pipeline.Vertex != 0 && _boundVs == pipeline.Vertex && IsLastCachedShaderReference(pipeline.Vertex))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 11))(_context, 0, null, 0);
+                _boundVs = 0;
+                _boundGraphicsPipelineId = 0;
+            }
+            if (pipeline.Pixel != 0 && _boundPs == pipeline.Pixel && IsLastCachedShaderReference(pipeline.Pixel))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 9))(_context, 0, null, 0);
+                _boundPs = 0;
+                _boundGraphicsPipelineId = 0;
+            }
+            if (pipeline.Hull != 0 && _boundHull == pipeline.Hull && IsLastCachedShaderReference(pipeline.Hull))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 60))(_context, 0, null, 0);
+                _boundHull = 0;
+                _boundGraphicsPipelineId = 0;
+            }
+            if (pipeline.Domain != 0 && _boundDomain == pipeline.Domain && IsLastCachedShaderReference(pipeline.Domain))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 64))(_context, 0, null, 0);
+                _boundDomain = 0;
+                _boundGraphicsPipelineId = 0;
+            }
+            if (pipeline.Geometry != 0 && _boundGeometry == pipeline.Geometry && IsLastCachedShaderReference(pipeline.Geometry))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 23))(_context, 0, null, 0);
+                _boundGeometry = 0;
+                _boundGraphicsPipelineId = 0;
+            }
 
             ReleasePipelineReferences(pipeline);
         }

@@ -85,6 +85,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSubsurfaceTargets();
             ReleaseBuffer(_subsurfaceCamera);
             _subsurfaceCamera = default;
+            ReleaseGraphicsPipeline(_subsurfacePipeline);
             _subsurfacePipeline = default;
         }
     }

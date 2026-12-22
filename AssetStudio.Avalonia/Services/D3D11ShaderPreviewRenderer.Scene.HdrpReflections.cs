@@ -166,6 +166,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseLitSsrTargets();
             ReleaseBuffer(_litSsrCb);
             _litSsrCb = default;
+            ReleaseGraphicsPipeline(_litSsrPipeline);
+            ReleaseGraphicsPipeline(_ssrDepthPipeline);
             _litSsrPipeline = _ssrDepthPipeline = default;
         }
     }

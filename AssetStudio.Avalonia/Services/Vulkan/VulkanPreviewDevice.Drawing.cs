@@ -98,10 +98,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
             out var stageAlloc,
             preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         uint count;
+        bool completed = false;
+        ulong stageLastUse = 0;
         try
         {
             nint cmd = EnsureBatchRecording();
             EndActiveRenderPass();
+            stageLastUse = _batch.Sequence;
             var pre = new VkBufferMemoryBarrier
             {
                 SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -133,12 +136,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                 0, 0, null, 1, &post, 0, null);
             FlushPendingCommands();
+            completed = true;
             count = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(stageAlloc.MappedPtr, sizeof(uint)));
         }
         finally
         {
-            _dev.DestroyBuffer(_context.Device, stageBuf, null);
-            _context.FreeSuballocation(stageAlloc);
+            if (completed)
+            {
+                _retirement.DestroyBuffer(stageBuf, stageAlloc);
+            }
+            else
+            {
+                _retirement.RetireBuffer(stageBuf, stageAlloc, stageLastUse);
+            }
         }
 
         int drawCount = (int)Math.Min(count, (uint)append.Capacity);

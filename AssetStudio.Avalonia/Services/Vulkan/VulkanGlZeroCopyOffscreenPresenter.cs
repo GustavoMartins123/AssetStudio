@@ -59,21 +59,33 @@ internal sealed unsafe class VulkanGlZeroCopyOffscreenPresenter : IDisposable
         _gl = ctx.Gl;
         using (_ctx.EnterScope())
         {
-            uint vs = _gl.CompileShaderStage(GlDispatchTable.GL_VERTEX_SHADER, BlitVertexShaderGlsl);
-            uint fs = _gl.CompileShaderStage(GlDispatchTable.GL_FRAGMENT_SHADER, BlitFragmentShaderGlsl);
+            uint vs = 0;
+            uint fs = 0;
             try
             {
-                Span<uint> stages = stackalloc uint[] { vs, fs };
-                _program = _gl.LinkProgramStages(stages);
+                try
+                {
+                    vs = _gl.CompileShaderStage(GlDispatchTable.GL_VERTEX_SHADER, BlitVertexShaderGlsl);
+                    fs = _gl.CompileShaderStage(GlDispatchTable.GL_FRAGMENT_SHADER, BlitFragmentShaderGlsl);
+                    Span<uint> stages = stackalloc uint[] { vs, fs };
+                    _program = _gl.LinkProgramStages(stages);
+                }
+                finally
+                {
+                    if (vs != 0) _gl.DeleteShader(vs);
+                    if (fs != 0) _gl.DeleteShader(fs);
+                }
+                _uColorLoc = _gl.GetUniformLocationUtf8(_program, "uColor");
+                _vao = _gl.GenVertexArray();
+                _fbo = _gl.GenFramebuffer();
             }
-            finally
+            catch
             {
-                _gl.DeleteShader(vs);
-                _gl.DeleteShader(fs);
+                if (_fbo != 0) { _gl.DeleteFramebuffer(_fbo); _fbo = 0; }
+                if (_vao != 0) { _gl.DeleteVertexArray(_vao); _vao = 0; }
+                if (_program != 0) { _gl.DeleteProgram(_program); _program = 0; }
+                throw;
             }
-            _uColorLoc = _gl.GetUniformLocationUtf8(_program, "uColor");
-            _vao = _gl.GenVertexArray();
-            _fbo = _gl.GenFramebuffer();
         }
     }
 
@@ -197,17 +209,32 @@ internal sealed unsafe class VulkanGlZeroCopyOffscreenPresenter : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
-        using (_ctx.EnterScope())
+        IDisposable scope;
+        try
         {
+            scope = _ctx.EnterScope();
+        }
+        catch (ObjectDisposedException)
+        {
+            _uploadTex = 0;
+            _fboColorTex = 0;
+            _fbo = 0;
+            _vao = 0;
+            _program = 0;
+            _disposed = true;
+            return;
+        }
+        using (scope)
+        {
+            _disposed = true;
             _gl.BindFramebuffer(GlDispatchTable.GL_FRAMEBUFFER, 0);
             _gl.BindVertexArray(0);
             _gl.UseProgram(0);
-            if (_uploadTex != 0) _gl.DeleteTexture(_uploadTex);
-            if (_fboColorTex != 0) _gl.DeleteTexture(_fboColorTex);
-            if (_fbo != 0) _gl.DeleteFramebuffer(_fbo);
-            if (_vao != 0) _gl.DeleteVertexArray(_vao);
-            if (_program != 0) _gl.DeleteProgram(_program);
+            if (_uploadTex != 0) { _gl.DeleteTexture(_uploadTex); _uploadTex = 0; }
+            if (_fboColorTex != 0) { _gl.DeleteTexture(_fboColorTex); _fboColorTex = 0; }
+            if (_fbo != 0) { _gl.DeleteFramebuffer(_fbo); _fbo = 0; }
+            if (_vao != 0) { _gl.DeleteVertexArray(_vao); _vao = 0; }
+            if (_program != 0) { _gl.DeleteProgram(_program); _program = 0; }
         }
     }
 }

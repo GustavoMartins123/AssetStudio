@@ -465,6 +465,11 @@ internal static unsafe class VulkanDeviceFactory
                     };
                     if (dev.CreatePipelineCache(device, &cacheInfo, null, &pipelineCache) != VK_SUCCESS || pipelineCache == 0)
                     {
+                        if (pipelineCache != 0)
+                        {
+                            dev.DestroyPipelineCache(device, pipelineCache, null);
+                            pipelineCache = 0;
+                        }
                         var emptyInfo = new VkPipelineCacheCreateInfo
                         {
                             SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO

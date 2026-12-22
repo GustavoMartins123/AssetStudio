@@ -249,11 +249,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             if (resource.ShaderView != 0)
             {
-                ClearBoundSrvByView(resource.ShaderView);
+                UnbindBoundSrvByView(resource.ShaderView);
             }
             if (resource.UnorderedView != 0)
             {
-                ClearBoundCsUavByView(resource.UnorderedView);
+                UnbindBoundCsUavByView(resource.UnorderedView);
             }
             _lifetime.ReleaseTracked(resource.UnorderedView);
             _lifetime.ReleaseTracked(resource.ShaderView);
@@ -313,11 +313,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         ClearConflictingSrvs(resource.Buffer, -1, alsoUnbindRuntime: true);
         if (resource.ShaderView != 0)
         {
-            ClearBoundSrvByView(resource.ShaderView);
+            UnbindBoundSrvByView(resource.ShaderView);
         }
         if (resource.AppendView != 0)
         {
-            ClearBoundCsUavByView(resource.AppendView);
+            UnbindBoundCsUavByView(resource.AppendView);
         }
 
         // D3D11 keeps the underlying memory alive for commands already queued.
@@ -477,11 +477,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             if (resource.ShaderView != 0)
             {
-                ClearBoundSrvByView(resource.ShaderView);
+                UnbindBoundSrvByView(resource.ShaderView);
             }
             if (resource.UnorderedView != 0)
             {
-                ClearBoundCsUavByView(resource.UnorderedView);
+                UnbindBoundCsUavByView(resource.UnorderedView);
             }
             _lifetime.ReleaseTracked(resource.UnorderedView);
             _lifetime.ReleaseTracked(resource.ShaderView);
@@ -538,10 +538,14 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (handle.IsValid && _buffers.Remove(handle.Id, out var resource))
         {
+            nint nullPtr = 0;
+            uint zero = 0u;
             for (int i = 0; i < MaxShadowVertexStreams; i++)
             {
                 if (_boundVbIds[i] == handle.Id)
                 {
+                    ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, uint*, void>)Slot(_context, 18))(
+                        _context, (uint)i, 1, &nullPtr, &zero, &zero);
                     _boundVbIds[i] = 0;
                     _boundVbStrides[i] = 0;
                     _boundVbOffsets[i] = 0;
@@ -549,6 +553,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             }
             if (_boundIbId == handle.Id)
             {
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, void>)Slot(_context, 19))(_context, 0, 0, 0);
                 _boundIbId = 0;
                 _boundIbOffset = 0;
                 _boundIbFormat = 0;
@@ -557,12 +562,24 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 if (_boundCbs[i].Buffer == resource.Buffer)
                 {
+                    int stage = i / ConstantBufferSlots;
+                    int slot = i % ConstantBufferSlots;
                     _boundCbs[i] = default;
+                    Bind(0, slot, ((ShaderPreviewProgramKind)stage) switch
+                    {
+                        ShaderPreviewProgramKind.Vertex => 7,
+                        ShaderPreviewProgramKind.Geometry => 22,
+                        ShaderPreviewProgramKind.Pixel => 16,
+                        ShaderPreviewProgramKind.Compute => 71,
+                        ShaderPreviewProgramKind.Hull => 62,
+                        ShaderPreviewProgramKind.Domain => 66,
+                        _ => throw new ArgumentOutOfRangeException(nameof(stage))
+                    });
                 }
             }
             if (resource.ShaderView != 0)
             {
-                ClearBoundSrvByView(resource.ShaderView);
+                UnbindBoundSrvByView(resource.ShaderView);
             }
             _lifetime.ReleaseTracked(resource.ShaderView);
             _lifetime.ReleaseTracked(resource.Buffer);

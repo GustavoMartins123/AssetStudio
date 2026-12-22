@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
@@ -360,6 +361,16 @@ internal sealed unsafe partial class D3D11PreviewDevice
             }
             if (invalidateTargets)
             {
+                if (_hasBoundOmAppendUav)
+                {
+                    ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
+                        _context, 0, null, 0, 0, 0, null, null);
+                }
+                else
+                {
+                    ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
+                        _context, 0, null, 0);
+                }
                 _hasBoundTargets = false;
                 _hasBoundOmAppendUav = false;
                 _boundOmAppendResource = 0;
@@ -373,11 +384,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             }
             if (resource.ShaderView != 0)
             {
-                ClearBoundSrvByView(resource.ShaderView);
+                UnbindBoundSrvByView(resource.ShaderView);
             }
             if (resource.UnorderedView != 0)
             {
-                ClearBoundCsUavByView(resource.UnorderedView);
+                UnbindBoundCsUavByView(resource.UnorderedView);
             }
             if (resource.PerMipShaderViews != null)
             {
@@ -385,7 +396,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 {
                     if (mipSrv != 0)
                     {
-                        ClearBoundSrvByView(mipSrv);
+                        UnbindBoundSrvByView(mipSrv);
                         _lifetime.ReleaseTracked(mipSrv);
                     }
                 }
@@ -397,7 +408,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 {
                     if (mipUav != 0)
                     {
-                        ClearBoundCsUavByView(mipUav);
+                        UnbindBoundCsUavByView(mipUav);
                         _lifetime.ReleaseTracked(mipUav);
                     }
                 }
@@ -418,6 +429,60 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _lifetime.ReleaseTracked(resource.ShaderView);
             _lifetime.ReleaseTracked(resource.Image);
             _lifetime.UntrackTexture(resource.EstimatedBytes);
+        }
+    }
+
+    private void UnbindBoundSrvByView(nint view)
+    {
+        if (view == 0)
+        {
+            return;
+        }
+        for (int stage = 0; stage < StageCount; stage++)
+        {
+            uint mask = _boundSrvStageMask[stage];
+            if (mask == 0)
+            {
+                continue;
+            }
+            int stageBase = stage * ShaderResourceSlots;
+            int method = GetShaderResourceMethodSlot((ShaderPreviewProgramKind)stage);
+            while (mask != 0)
+            {
+                int slot = BitOperations.TrailingZeroCount(mask);
+                mask &= mask - 1;
+                int idx = stageBase + slot;
+                if (_boundSrvs[idx].View == view)
+                {
+                    _boundSrvs[idx] = default;
+                    _boundSrvStageMask[stage] &= ~(1u << slot);
+                    Bind(0, slot, method);
+                }
+            }
+        }
+    }
+
+    private void UnbindBoundCsUavByView(nint view)
+    {
+        if (view == 0 || _boundCsUavMask == 0)
+        {
+            return;
+        }
+        ulong mask = _boundCsUavMask;
+        nint nullUav = 0;
+        while (mask != 0)
+        {
+            int slot = BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            if (_boundCsUavs[slot] == view)
+            {
+                _boundCsUavs[slot] = 0;
+                _boundCsUavResources[slot] = 0;
+                _boundCsUavMips[slot] = -1;
+                _boundCsUavMask &= ~(1UL << slot);
+                ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
+                    _context, (uint)slot, 1, &nullUav, null);
+            }
         }
     }
 

@@ -24,7 +24,6 @@ internal sealed unsafe class VulkanReadbackBuffer
             CheckResult(context.Api.MapMemory(context.Device, memory, 0, Math.Max(4UL, (ulong)bytes), 0, &mapped), operation);
             if (mapped == null)
             {
-                context.Api.UnmapMemory(context.Device, memory);
                 throw new InvalidOperationException($"Vulkan {operation} returned a null pointer.");
             }
         }

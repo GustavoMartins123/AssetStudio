@@ -857,22 +857,43 @@ internal sealed class RenderGraphResourcePool(
             _transientBufferPool[i] = slot;
         }
 
-        foreach (var entry in _persistentTextures.Values)
+        _pruneScratch.Clear();
+        foreach (var kv in _persistentTextures)
         {
-            if (!entry.Handle.IsValid) continue;
+            var entry = kv.Value;
+            if (!entry.Handle.IsValid)
+            {
+                _pruneScratch.Add(kv.Key);
+                continue;
+            }
             try
             {
                 _device.DestroyTexture(entry.Handle);
                 entry.Handle = default;
+                _pruneScratch.Add(kv.Key);
             }
             catch (Exception ex) { (failures ??= []).Add(ex); }
         }
-
-        foreach (var entry in _persistentBuffers.Values)
+        for (int i = 0; i < _pruneScratch.Count; i++)
         {
-            try { DestroyPersistentBufferEntry(entry); }
+            _persistentTextures.Remove(_pruneScratch[i]);
+        }
+        _pruneScratch.Clear();
+
+        foreach (var kv in _persistentBuffers)
+        {
+            try
+            {
+                DestroyPersistentBufferEntry(kv.Value);
+                _pruneScratch.Add(kv.Key);
+            }
             catch (Exception ex) { (failures ??= []).Add(ex); }
         }
+        for (int i = 0; i < _pruneScratch.Count; i++)
+        {
+            _persistentBuffers.Remove(_pruneScratch[i]);
+        }
+        _pruneScratch.Clear();
 
         if (_failedTextureRollbacks is { } textures)
         {
@@ -898,11 +919,14 @@ internal sealed class RenderGraphResourcePool(
                 catch (Exception ex) { (failures ??= []).Add(ex); }
             }
         }
+
         if (failures != null) throw new AggregateException(failures);
         _transientPool.Clear();
         _transientBufferPool.Clear();
         _persistentTextures.Clear();
         _persistentBuffers.Clear();
+        _failedTextureRollbacks?.Clear();
+        _failedBufferRollbacks?.Clear();
         _disposed = true;
     }
 }

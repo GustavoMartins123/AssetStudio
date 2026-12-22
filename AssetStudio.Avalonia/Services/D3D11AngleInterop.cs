@@ -59,6 +59,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
     private readonly delegate* unmanaged[Stdcall]<nint, nint, int, int> _releaseTexImage;
     private readonly delegate* unmanaged[Stdcall]<nint, nint, int> _destroySurface;
     private readonly delegate* unmanaged[Stdcall]<int> _getError;
+    private readonly delegate* unmanaged[Stdcall]<nint> _getCurrentContext;
     private readonly delegate* unmanaged[Stdcall]<void> _glFlush;
 
     private int _activeAcquiredSurfaceCount;
@@ -171,6 +172,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         _releaseTexImage = releaseTexImage;
         _destroySurface = destroySurface;
         _getError = getError;
+        _getCurrentContext = (delegate* unmanaged[Stdcall]<nint>)ResolveEglProc(lib, getProcAddress, "GetCurrentContext");
         _glFlush = (delegate* unmanaged[Stdcall]<void>)ResolveGlProc(lib, getProcAddress, "glFlush");
         _supportsD3dTextureClientBuffer = supportsD3dTextureClientBuffer;
         _supportsD3dShareHandleClientBuffer = supportsD3dShareHandleClientBuffer;
@@ -417,12 +419,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         }
         if (_trackedSurfaces.Remove(eglSurface, out var syncState))
         {
-            if (syncState.KeyedMutex != 0 && syncState.IsAcquired)
-            {
-                _ = ((delegate* unmanaged[Stdcall]<nint, ulong, int>)Slot(syncState.KeyedMutex, 9))(syncState.KeyedMutex, 0UL);
-                syncState.IsAcquired = false;
-                Interlocked.Decrement(ref _activeAcquiredSurfaceCount);
-            }
+            ReleaseAcquiredSurface(eglSurface, syncState, decrementCounter: true);
             _ = _destroySurface(_display, eglSurface);
             ReleaseCom(syncState.KeyedMutex);
             ReleaseCom(syncState.AngleTexture);
@@ -441,14 +438,15 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         {
             foreach (var (surface, syncState) in _trackedSurfaces)
             {
-                if (syncState.KeyedMutex != 0 && syncState.IsAcquired)
+                if (surface != 0)
+                {
+                    ReleaseAcquiredSurface(surface, syncState, decrementCounter: false);
+                    _ = _destroySurface(_display, surface);
+                }
+                else if (syncState.KeyedMutex != 0 && syncState.IsAcquired)
                 {
                     _ = ((delegate* unmanaged[Stdcall]<nint, ulong, int>)Slot(syncState.KeyedMutex, 9))(syncState.KeyedMutex, 0UL);
                     syncState.IsAcquired = false;
-                }
-                if (surface != 0)
-                {
-                    _ = _destroySurface(_display, surface);
                 }
                 ReleaseCom(syncState.KeyedMutex);
                 ReleaseCom(syncState.AngleTexture);
@@ -456,6 +454,36 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         }
         Volatile.Write(ref _activeAcquiredSurfaceCount, 0);
         _trackedSurfaces.Clear();
+    }
+
+    private void ReleaseAcquiredSurface(nint eglSurface, SurfaceSyncState syncState, bool decrementCounter)
+    {
+        if (syncState.KeyedMutex == 0 || !syncState.IsAcquired)
+        {
+            return;
+        }
+
+        // Flush pending GLES draws and unbind the client buffer while the keyed mutex is still held,
+        // whenever an EGL context is current on this thread.
+        bool canIssueGlCalls = _getCurrentContext != null && _getCurrentContext() != 0;
+        if (canIssueGlCalls)
+        {
+            if (_glFlush != null)
+            {
+                _glFlush();
+            }
+            if (_releaseTexImage != null && _releaseTexImage(_display, eglSurface, EglBackBuffer) == EglFalse)
+            {
+                LastEglError = _getError != null ? _getError() : EglSuccess;
+            }
+        }
+
+        _ = ((delegate* unmanaged[Stdcall]<nint, ulong, int>)Slot(syncState.KeyedMutex, 9))(syncState.KeyedMutex, 0UL);
+        syncState.IsAcquired = false;
+        if (decrementCounter)
+        {
+            Interlocked.Decrement(ref _activeAcquiredSurfaceCount);
+        }
     }
 
     private bool TryOpenSharedTextureOnAngleDevice(nint shareHandle, out nint angleTexture, out nint angleKeyedMutex)
@@ -491,7 +519,11 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
 
         Guid mutexIid = IidDxgiKeyedMutex;
         nint mutex = 0;
-        _ = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(tex, 0))(tex, &mutexIid, &mutex);
+        int mutexHr = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(tex, 0))(tex, &mutexIid, &mutex);
+        if (mutexHr < 0)
+        {
+            mutex = 0;
+        }
 
         angleTexture = tex;
         angleKeyedMutex = mutex;

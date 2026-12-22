@@ -57,6 +57,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
     private readonly ulong _slabSize;
     private readonly ulong _oversizedThreshold;
     private readonly Dictionary<uint, List<MemorySlab>> _slabsByType = new();
+    private readonly Dictionary<ulong, bool> _dedicatedAllocations = new();
     private bool _disposed;
 
     internal int SlabCount
@@ -144,25 +145,30 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
     private VulkanMemoryAllocation AllocateDedicated(ulong size, uint memoryTypeIndex, bool hostVisible)
     {
-        var allocInfo = new VkMemoryAllocateInfo
+        lock (_lock)
         {
-            SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            AllocationSize = size,
-            MemoryTypeIndex = memoryTypeIndex
-        };
-        ulong mem = 0;
-        CheckResult(_dev.AllocateMemory(_device, &allocInfo, null, &mem), "vkAllocateMemory(Dedicated)");
-        void* mapped = null;
-        if (hostVisible)
-        {
-            int mapRes = _dev.MapMemory(_device, mem, 0, size, 0, &mapped);
-            if (mapRes != VK_SUCCESS || mapped == null)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var allocInfo = new VkMemoryAllocateInfo
             {
-                _dev.FreeMemory(_device, mem, null);
-                CheckResult(mapRes == VK_SUCCESS ? -1 : mapRes, "vkMapMemory(Dedicated)");
+                SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                AllocationSize = size,
+                MemoryTypeIndex = memoryTypeIndex
+            };
+            ulong mem = 0;
+            CheckResult(_dev.AllocateMemory(_device, &allocInfo, null, &mem), "vkAllocateMemory(Dedicated)");
+            void* mapped = null;
+            if (hostVisible)
+            {
+                int mapRes = _dev.MapMemory(_device, mem, 0, size, 0, &mapped);
+                if (mapRes != VK_SUCCESS || mapped == null)
+                {
+                    _dev.FreeMemory(_device, mem, null);
+                    CheckResult(mapRes == VK_SUCCESS ? -1 : mapRes, "vkMapMemory(Dedicated)");
+                }
             }
+            _dedicatedAllocations.Add(mem, mapped != null);
+            return new VulkanMemoryAllocation(mem, 0UL, size, memoryTypeIndex, mapped, null, isDedicated: true);
         }
-        return new VulkanMemoryAllocation(mem, 0UL, size, memoryTypeIndex, mapped, null, isDedicated: true);
     }
 
     private static bool TryAllocateFromSlab(MemorySlab slab, ulong size, ulong alignment, out VulkanMemoryAllocation allocation)
@@ -210,9 +216,17 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
         if (allocation.IsDedicated || allocation.Block is not MemorySlab slab)
         {
-            if (_device != 0)
+            lock (_lock)
             {
-                if (allocation.MappedPtr != null)
+                if (_disposed || _device == 0)
+                {
+                    return;
+                }
+                if (!_dedicatedAllocations.Remove(allocation.Memory, out bool isMapped))
+                {
+                    return;
+                }
+                if (isMapped)
                 {
                     _dev.UnmapMemory(_device, allocation.Memory);
                 }
@@ -340,6 +354,19 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                 list.Clear();
             }
             _slabsByType.Clear();
+
+            if (_device != 0)
+            {
+                foreach (var (mem, isMapped) in _dedicatedAllocations)
+                {
+                    if (isMapped)
+                    {
+                        _dev.UnmapMemory(_device, mem);
+                    }
+                    _dev.FreeMemory(_device, mem, null);
+                }
+            }
+            _dedicatedAllocations.Clear();
         }
     }
 }

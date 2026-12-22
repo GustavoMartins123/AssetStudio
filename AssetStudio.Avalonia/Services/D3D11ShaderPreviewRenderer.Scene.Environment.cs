@@ -1468,7 +1468,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSampler(_cubemapLinearClampSampler);
             ReleaseBuffer(_cubemapPrefilterCb);
 
+            ReleaseGraphicsPipeline(_probeAtlasPipeline);
             _probeAtlasPipeline = default;
+            ReleaseGraphicsPipeline(_cubemapPrefilterPipeline);
+            _cubemapPrefilterPipeline = default;
             _probeAtlasSampler = default;
             _probeBlitConstants = default;
             _skyboxCubeVertices = default;
@@ -1486,6 +1489,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _bakedSkyboxGeneration = -1;
             _customEnvReflection = null;
             _defaultEnvSpecCube = default;
+            foreach (var pipeline in _skyboxPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _skyboxPipelines.Clear();
             _reflectionProbes.Clear();
             _planarReflectionProbes.Clear();

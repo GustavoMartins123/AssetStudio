@@ -401,29 +401,52 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
                 }
-                var vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
-                var vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
-                var vb2 = isExtended && stream2 != null
-                    ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2, PreviewBufferKind.Vertex)
-                    : default;
-                var ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
-                return new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, min, max, StartIndex: 0, IsIndex16: isIndex16);
+                GpuBufferHandle vb0 = default, vb1 = default, vb2 = default, ib = default;
+                try
+                {
+                    vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                    vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                    vb2 = isExtended && stream2 != null
+                        ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2, PreviewBufferKind.Vertex)
+                        : default;
+                    ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
+                    return new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, min, max, StartIndex: 0, IsIndex16: isIndex16);
+                }
+                catch
+                {
+                    ReleaseBuffer(ib);
+                    ReleaseBuffer(vb2);
+                    ReleaseBuffer(vb1);
+                    ReleaseBuffer(vb0);
+                    throw;
+                }
             }
 
-            var monoIb = CreateIndexBuffer(indices, vertices.Length, out bool monoIsIndex16);
-            return new SceneMesh(
-                Stream0: default,
-                Stream1: default,
-                Stream2: default,
-                MonolithicVertices: _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex),
-                IsExtended: false,
-                HasUv0Zw: false,
-                Indices: monoIb,
-                Count: indices.Length,
-                LocalMin: min,
-                LocalMax: max,
-                StartIndex: 0,
-                IsIndex16: monoIsIndex16);
+            GpuBufferHandle monoVb = default, monoIb = default;
+            try
+            {
+                monoIb = CreateIndexBuffer(indices, vertices.Length, out bool monoIsIndex16);
+                monoVb = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
+                return new SceneMesh(
+                    Stream0: default,
+                    Stream1: default,
+                    Stream2: default,
+                    MonolithicVertices: monoVb,
+                    IsExtended: false,
+                    HasUv0Zw: false,
+                    Indices: monoIb,
+                    Count: indices.Length,
+                    LocalMin: min,
+                    LocalMax: max,
+                    StartIndex: 0,
+                    IsIndex16: monoIsIndex16);
+            }
+            catch
+            {
+                ReleaseBuffer(monoVb);
+                ReleaseBuffer(monoIb);
+                throw;
+            }
         }
 
         private void ReleaseSceneMesh(in SceneMesh mesh)
@@ -582,13 +605,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                         }
                     }
-                    var vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
-                    var vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
-                    var vb2 = isExtended
-                        ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2!, PreviewBufferKind.Vertex)
-                        : default;
-                    var ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
-                    mesh = new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, localMin, localMax, StartIndex: 0, IsIndex16: isIndex16);
+                    GpuBufferHandle vb0 = default, vb1 = default, vb2 = default, ib = default;
+                    try
+                    {
+                        vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                        vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                        vb2 = isExtended
+                            ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2!, PreviewBufferKind.Vertex)
+                            : default;
+                        ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
+                        mesh = new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, localMin, localMax, StartIndex: 0, IsIndex16: isIndex16);
+                    }
+                    catch
+                    {
+                        ReleaseBuffer(ib);
+                        ReleaseBuffer(vb2);
+                        ReleaseBuffer(vb1);
+                        ReleaseBuffer(vb0);
+                        throw;
+                    }
                 }
                 else
                 {
@@ -663,113 +698,152 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 GpuBufferHandle vb1 = default;
                 GpuBufferHandle vb2 = default;
                 GpuBufferHandle monolithicVb = default;
+                GpuBufferHandle sharedIb = default;
+                GpuBufferHandle uncommittedSliceIb = default;
+                SharedGpuMeshBuffers? sharedGroup = null;
+                int committedSlices = 0;
                 bool isExtended = false;
                 bool hasUv0Zw = false;
 
-                if (UsesSplitVertexStreams)
+                try
                 {
-                    isExtended = hasStream2;
-                    if (isExtended)
+                    if (UsesSplitVertexStreams)
                     {
-                        for (int i = 0; i < stream2.Length; i++)
+                        isExtended = hasStream2;
+                        if (isExtended)
                         {
-                            var uv = stream2[i].Uv0Ext;
-                            if (uv.Z != 0f || uv.W != 0f)
+                            for (int i = 0; i < stream2.Length; i++)
                             {
-                                hasUv0Zw = true;
-                                break;
-                            }
-                        }
-                    }
-                    vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
-                    vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
-                    vb2 = isExtended
-                        ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2, PreviewBufferKind.Vertex)
-                        : default;
-                }
-                else
-                {
-                    var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
-                    monolithicVb = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
-                }
-
-                bool canShareIndexBuffer = _deviceSupportsIndexBufferOffset || !_deviceSupportsIndirectDrawing;
-                GpuBufferHandle sharedIb = default;
-                bool sharedIsIndex16 = false;
-                if (canShareIndexBuffer)
-                {
-                    sharedIb = CreateIndexBuffer(combinedIndices, stream0.Length, out sharedIsIndex16);
-                }
-
-                var sharedGroup = new SharedGpuMeshBuffers(vb0, vb1, vb2, monolithicVb, sharedIb, initialRefCount: slices.Count);
-
-                for (int i = 0; i < slices.Count; i++)
-                {
-                    var slice = slices[i];
-                    var localMin = slice.LocalMin;
-                    var localMax = slice.LocalMax;
-                    if (!float.IsFinite(localMin.X) || !float.IsFinite(localMin.Y) || !float.IsFinite(localMin.Z)
-                        || !float.IsFinite(localMax.X) || !float.IsFinite(localMax.Y) || !float.IsFinite(localMax.Z))
-                    {
-                        localMin = new NumericsVector3(float.PositiveInfinity);
-                        localMax = new NumericsVector3(float.NegativeInfinity);
-                        int end = slice.StartIndex + slice.IndexCount;
-                        for (int idx = slice.StartIndex; idx < end; idx++)
-                        {
-                            uint vi = combinedIndices[idx];
-                            if (vi < (uint)stream0.Length)
-                            {
-                                var p = stream0[(int)vi].Position;
-                                if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                                var uv = stream2[i].Uv0Ext;
+                                if (uv.Z != 0f || uv.W != 0f)
                                 {
-                                    localMin = NumericsVector3.Min(localMin, p);
-                                    localMax = NumericsVector3.Max(localMax, p);
+                                    hasUv0Zw = true;
+                                    break;
                                 }
                             }
                         }
-                        if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
-                        {
-                            localMin = new NumericsVector3(-0.5f);
-                            localMax = new NumericsVector3(0.5f);
-                        }
-                    }
-
-                    GpuBufferHandle sliceIb;
-                    int sliceStart;
-                    bool sliceIsIndex16;
-                    if (canShareIndexBuffer)
-                    {
-                        sliceIb = sharedIb;
-                        sliceStart = slice.StartIndex;
-                        sliceIsIndex16 = sharedIsIndex16;
+                        vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                        vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                        vb2 = isExtended
+                            ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2, PreviewBufferKind.Vertex)
+                            : default;
                     }
                     else
                     {
-                        sliceIb = CreateIndexBuffer(combinedIndices.Slice(slice.StartIndex, slice.IndexCount), stream0.Length, out sliceIsIndex16);
-                        sliceStart = 0;
+                        var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
+                        monolithicVb = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
                     }
 
-                    var mesh = new SceneMesh(
-                        Stream0: vb0,
-                        Stream1: vb1,
-                        Stream2: vb2,
-                        MonolithicVertices: monolithicVb,
-                        IsExtended: isExtended,
-                        HasUv0Zw: hasUv0Zw,
-                        Indices: sliceIb,
-                        Count: slice.IndexCount,
-                        LocalMin: localMin,
-                        LocalMax: localMax,
-                        StartIndex: sliceStart,
-                        IsIndex16: sliceIsIndex16,
-                        SharedBuffers: sharedGroup);
-
-                    bool replacing = TryGetMesh(slice.MeshKey, out var previous);
-                    SetMeshEntry(slice.MeshKey, in mesh);
-                    if (replacing)
+                    bool canShareIndexBuffer = _deviceSupportsIndexBufferOffset || !_deviceSupportsIndirectDrawing;
+                    bool sharedIsIndex16 = false;
+                    if (canShareIndexBuffer)
                     {
-                        ReleaseSceneMesh(in previous);
+                        sharedIb = CreateIndexBuffer(combinedIndices, stream0.Length, out sharedIsIndex16);
                     }
+
+                    sharedGroup = new SharedGpuMeshBuffers(vb0, vb1, vb2, monolithicVb, sharedIb, initialRefCount: slices.Count);
+
+                    for (int i = 0; i < slices.Count; i++)
+                    {
+                        var slice = slices[i];
+                        var localMin = slice.LocalMin;
+                        var localMax = slice.LocalMax;
+                        if (!float.IsFinite(localMin.X) || !float.IsFinite(localMin.Y) || !float.IsFinite(localMin.Z)
+                            || !float.IsFinite(localMax.X) || !float.IsFinite(localMax.Y) || !float.IsFinite(localMax.Z))
+                        {
+                            localMin = new NumericsVector3(float.PositiveInfinity);
+                            localMax = new NumericsVector3(float.NegativeInfinity);
+                            int end = slice.StartIndex + slice.IndexCount;
+                            for (int idx = slice.StartIndex; idx < end; idx++)
+                            {
+                                uint vi = combinedIndices[idx];
+                                if (vi < (uint)stream0.Length)
+                                {
+                                    var p = stream0[(int)vi].Position;
+                                    if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                                    {
+                                        localMin = NumericsVector3.Min(localMin, p);
+                                        localMax = NumericsVector3.Max(localMax, p);
+                                    }
+                                }
+                            }
+                            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+                            {
+                                localMin = new NumericsVector3(-0.5f);
+                                localMax = new NumericsVector3(0.5f);
+                            }
+                        }
+
+                        GpuBufferHandle sliceIb;
+                        int sliceStart;
+                        bool sliceIsIndex16;
+                        if (canShareIndexBuffer)
+                        {
+                            sliceIb = sharedIb;
+                            sliceStart = slice.StartIndex;
+                            sliceIsIndex16 = sharedIsIndex16;
+                        }
+                        else
+                        {
+                            sliceIb = CreateIndexBuffer(combinedIndices.Slice(slice.StartIndex, slice.IndexCount), stream0.Length, out sliceIsIndex16);
+                            uncommittedSliceIb = sliceIb;
+                            sliceStart = 0;
+                        }
+
+                        var mesh = new SceneMesh(
+                            Stream0: vb0,
+                            Stream1: vb1,
+                            Stream2: vb2,
+                            MonolithicVertices: monolithicVb,
+                            IsExtended: isExtended,
+                            HasUv0Zw: hasUv0Zw,
+                            Indices: sliceIb,
+                            Count: slice.IndexCount,
+                            LocalMin: localMin,
+                            LocalMax: localMax,
+                            StartIndex: sliceStart,
+                            IsIndex16: sliceIsIndex16,
+                            SharedBuffers: sharedGroup);
+
+                        bool replacing = TryGetMesh(slice.MeshKey, out var previous);
+                        SetMeshEntry(slice.MeshKey, in mesh);
+                        uncommittedSliceIb = default;
+                        committedSlices++;
+                        if (replacing)
+                        {
+                            ReleaseSceneMesh(in previous);
+                        }
+                    }
+                }
+                catch
+                {
+                    if (uncommittedSliceIb.IsValid && uncommittedSliceIb != sharedIb)
+                    {
+                        ReleaseBuffer(uncommittedSliceIb);
+                    }
+                    if (sharedGroup == null)
+                    {
+                        ReleaseBuffer(sharedIb);
+                        ReleaseBuffer(monolithicVb);
+                        ReleaseBuffer(vb2);
+                        ReleaseBuffer(vb1);
+                        ReleaseBuffer(vb0);
+                    }
+                    else
+                    {
+                        for (int r = committedSlices; r < slices.Count; r++)
+                        {
+                            if (sharedGroup.ReleaseRef())
+                            {
+                                ReleaseBuffer(sharedGroup.Stream0);
+                                ReleaseBuffer(sharedGroup.Stream1);
+                                ReleaseBuffer(sharedGroup.Stream2);
+                                ReleaseBuffer(sharedGroup.MonolithicVertices);
+                                ReleaseBuffer(sharedGroup.SharedIndices);
+                            }
+                        }
+                    }
+                    throw;
                 }
             }
             InvalidateGpuOcclusionHistory();

@@ -18,10 +18,10 @@ internal sealed class VkTextureResource(
     uint usage,
     VulkanExportedImageResource? exportedImage = null)
 {
-    public ulong Image { get; } = image;
-    public VulkanMemoryAllocation Allocation { get; } = allocation;
-    public ulong SampledView { get; } = sampledView;
-    public ulong AttachmentView { get; } = attachmentView;
+    public ulong Image { get; internal set; } = image;
+    public VulkanMemoryAllocation Allocation { get; internal set; } = allocation;
+    public ulong SampledView { get; internal set; } = sampledView;
+    public ulong AttachmentView { get; internal set; } = attachmentView;
     public PreviewTextureDesc Desc { get; } = desc;
     public ResolvedVkFormat Format { get; } = format;
     public uint ArrayLayers { get; } = arrayLayers;

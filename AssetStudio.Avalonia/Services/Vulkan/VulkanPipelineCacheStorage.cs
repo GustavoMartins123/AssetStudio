@@ -16,6 +16,7 @@ internal static class VulkanPipelineCacheStorage
 
     internal static bool WriteAtomically(byte[] data, string targetPath)
     {
+        string? tempPath = null;
         try
         {
             lock (WriteLock)
@@ -25,14 +26,28 @@ internal static class VulkanPipelineCacheStorage
                 {
                     Directory.CreateDirectory(dir);
                 }
-                string tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
                 File.WriteAllBytes(tempPath, data);
                 File.Move(tempPath, targetPath, overwrite: true);
+                tempPath = null;
                 return true;
             }
         }
         catch
         {
+            if (!string.IsNullOrEmpty(tempPath))
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                }
+            }
             return false;
         }
     }

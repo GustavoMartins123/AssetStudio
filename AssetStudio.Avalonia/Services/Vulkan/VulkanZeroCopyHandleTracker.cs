@@ -140,8 +140,11 @@ internal static class VulkanZeroCopyHandleTracker
             closed = OperatingSystem.IsWindows() && Win32CloseHandle(handle);
         }
 
-        Interlocked.Increment(ref _totalClosed);
-        Interlocked.Decrement(ref _activeUnclosed);
+        if (closed)
+        {
+            Interlocked.Increment(ref _totalClosed);
+            Interlocked.Decrement(ref _activeUnclosed);
+        }
         return closed;
     }
 

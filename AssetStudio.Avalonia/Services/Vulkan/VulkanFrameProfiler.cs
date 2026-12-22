@@ -63,6 +63,10 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
 
     protected override void ReadTimestamps(Span<double> milliseconds)
     {
+        if (milliseconds.Length < TimestampCount)
+        {
+            throw new ArgumentException($"Destination span ({milliseconds.Length}) must hold at least {TimestampCount} timestamps.", nameof(milliseconds));
+        }
         // ReadPixelsInto has already waited for the fence of the final transfer.
         ulong* ticks = stackalloc ulong[TimestampCount];
         CheckResult(_context.Api.GetQueryPoolResults(_context.Device, _pool, 0, TimestampCount,
@@ -78,15 +82,43 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
     public override void Cancel()
     {
         if (!_pending) return;
+        if (_device.IsDisposed)
+        {
+            _pending = false;
+            return;
+        }
         _device.Flush();
         _pending = false;
     }
 
+    internal void ReleaseBeforeDeviceDispose()
+    {
+        ulong pool = _pool;
+        if (pool == 0) return;
+        _pool = 0;
+        _pending = false;
+        _context.Api.DestroyQueryPool(_context.Device, pool, null);
+    }
+
     public override void Dispose()
     {
-        if (_pool == 0) return;
-        Cancel();
-        _context.Api.DestroyQueryPool(_context.Device, _pool, null);
+        ulong pool = _pool;
+        if (pool == 0) return;
         _pool = 0;
+        try
+        {
+            if (!_device.IsDisposed)
+            {
+                Cancel();
+            }
+        }
+        finally
+        {
+            _pending = false;
+            if (!_device.IsDisposed)
+            {
+                _context.Api.DestroyQueryPool(_context.Device, pool, null);
+            }
+        }
     }
 }

@@ -9,7 +9,7 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D11PreviewDevice
 {
-    private readonly Dictionary<(int Width, int Height, int Format), nint> _stagingTextures = new();
+    private readonly Dictionary<(int Width, int Height, int Format), (nint Texture, long Bytes)> _stagingTextures = new();
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
         ReadPixelsCore(source, width, height, format, default, 0, allocate: true)!;
@@ -60,8 +60,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         // Distinct heights keep both regions in separate entries of the staging texture cache.
         bool split = !allocate && fullRgba && totalBytes >= 1024 * 1024 && height >= 3;
         int firstRows = split ? (height - 1) / 2 : height;
-        nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat, format);
-        nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat, format) : 0;
+        nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat, format, pinnedStaging: 0);
+        nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat, format, pinnedStaging: staging) : 0;
         var profiler = ActiveProfiler is { IsFinalCopy: true } current ? current : null;
         profiler?.BeginTransfer(totalBytes);
         if (split)
@@ -164,18 +164,47 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     internal void ReleaseReadback()
     {
-        foreach (var staging in _stagingTextures.Values)
-            _lifetime.ReleaseTracked(staging);
+        foreach (var entry in _stagingTextures.Values)
+            _lifetime.ReleaseTracked(entry.Texture);
         _stagingTextures.Clear();
         _lifetime.ClearStaging();
     }
 
-    private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat, PreviewTextureFormat format)
+    private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat, PreviewTextureFormat format, nint pinnedStaging)
     {
         var key = (width, height, dxgiFormat);
-        if (!_stagingTextures.TryGetValue(key, out nint staging))
+        if (!_stagingTextures.TryGetValue(key, out var entry))
         {
-            staging = CreateTexture2DRaw(new TextureDesc
+            List<(int Width, int Height, int Format)>? evictKeys = null;
+            foreach (var kv in _stagingTextures)
+            {
+                if (kv.Key.Format == dxgiFormat && kv.Value.Texture != pinnedStaging)
+                {
+                    (evictKeys ??= []).Add(kv.Key);
+                }
+            }
+            if (evictKeys != null)
+            {
+                for (int i = 0; i < evictKeys.Count; i++)
+                {
+                    if (_stagingTextures.Remove(evictKeys[i], out var stale))
+                    {
+                        _lifetime.ReleaseTracked(stale.Texture);
+                    }
+                }
+                _lifetime.ClearStaging();
+                long remainingBytes = 0;
+                foreach (var remaining in _stagingTextures.Values)
+                {
+                    remainingBytes += remaining.Bytes;
+                }
+                if (remainingBytes > 0)
+                {
+                    _lifetime.TrackStaging(remainingBytes);
+                }
+            }
+
+            nint staging = CreateTexture2DRaw(new TextureDesc
             {
                 Width = checked((uint)width),
                 Height = checked((uint)height),
@@ -186,11 +215,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 Usage = 3, // staging
                 CpuAccess = 0x20000 // read
             });
-            _stagingTextures.Add(key, staging);
             long bytes = PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
                 width, height, format, PreviewTextureUsage.CopyDestination, IncludeStencil: dxgiFormat == DxgiR32G8X24Typeless));
+            _stagingTextures.Add(key, (staging, bytes));
             _lifetime.TrackStaging(bytes);
+            return staging;
         }
-        return staging;
+        return entry.Texture;
     }
 }

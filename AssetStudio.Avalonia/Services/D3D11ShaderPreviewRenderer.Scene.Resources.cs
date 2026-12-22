@@ -81,6 +81,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void ReleaseGraphicsPipeline(GpuGraphicsPipelineHandle handle)
+        {
+            if (handle.IsValid)
+            {
+                _device.DestroyGraphicsPipeline(handle);
+            }
+        }
+
+        private void ReleaseComputePipeline(GpuComputePipelineHandle handle)
+        {
+            if (handle.IsValid)
+            {
+                _device.DestroyComputePipeline(handle);
+            }
+        }
+
         /// <summary>
         /// Releases 100% of scene-scoped GPU and CPU-mirror resources (meshes, materials, textures,
         /// terrain layers, lightmaps, reflection probes, skybox, decal projectors, scene-compiled
@@ -174,6 +190,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _bakedSkyboxGeneration = -1;
                 _customEnvReflection = null;
                 _defaultEnvSpecCube = default;
+                foreach (var pipeline in _skyboxPipelines.Values)
+                {
+                    ReleaseGraphicsPipeline(pipeline);
+                }
                 _skyboxPipelines.Clear();
                 _reflectionProbes.Clear();
                 _planarReflectionProbes.Clear();
@@ -187,8 +207,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ResetWalkAvatarSceneState();
                 ResetShadowSceneState();
                 ResetGpuCullingSceneBuffers();
+                ReleasePickTargets();
+                ReleaseHdrpDBuffer();
                 ResetHdrpSceneState();
                 ResetHdrpPostFxSceneState();
+                ReleaseHdrpPostFxTargets();
+                DisposeTemporalAndEffectsResources();
+                _readback.Clear();
+                if (_device is D3D11PreviewDevice d3d11Readback)
+                {
+                    d3d11Readback.ReleaseReadback();
+                }
+                else if (_device is VulkanPreviewDevice vkReadback)
+                {
+                    vkReadback.ReleaseReadback();
+                }
 
                 foreach (var entry in _dynamicAdditionalLightsByStride.Values)
                 {
@@ -347,6 +380,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _hdrpFgdLutImage = default;
                     ReleaseSampler(_gbufferResolveSampler);
                     ReleaseSampler(_urpGbufferResolveSampler);
+                    foreach (var pipeline in _pipelines.Values)
+                        ReleaseGraphicsPipeline(pipeline);
+                    foreach (var pipeline in _opaquePipelines.Values)
+                        ReleaseGraphicsPipeline(pipeline);
+                    foreach (var pipeline in _singlePassHdrpGBufferPipelines.Values)
+                        ReleaseGraphicsPipeline(pipeline);
+                    foreach (var pipeline in _transparentPipelines.Values)
+                        ReleaseGraphicsPipeline(pipeline);
+                    foreach (var pipeline in _depthOnlyPipelines.Values)
+                        ReleaseGraphicsPipeline(pipeline);
+                    foreach (var pipeline in _forwardAddPipelines.Values)
+                        ReleaseGraphicsPipeline(pipeline);
+                    ReleaseGraphicsPipeline(_skyPipeline);
+                    ReleaseGraphicsPipeline(_skyDepthPipeline);
+                    ReleaseGraphicsPipeline(_gbufferResolvePipeline);
+                    ReleaseGraphicsPipeline(_builtinGbufferResolvePipeline);
+                    ReleaseGraphicsPipeline(_urpGbufferResolvePipeline);
+                    ReleaseGraphicsPipeline(_hdrpResolvePipeline);
 
                     foreach (var entry in _dynamicAdditionalLightsByStride.Values)
                     {
@@ -494,6 +545,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _opaqueGammaScratch.Clear();
                 _dynamicAdditionalLightsByStride.Clear();
                 _gbufferResolveCb = default;
+                _gbufferResolvePipeline = default;
+                _hdrpResolvePipeline = default;
+                _skyPipeline = default;
+                _skyDepthPipeline = default;
                 _urpGbufferResolveCb = default;
                 _urpGbufferResolvePipeline = default;
                 _urpGbufferResolveSampler = default;

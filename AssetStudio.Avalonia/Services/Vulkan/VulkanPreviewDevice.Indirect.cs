@@ -16,31 +16,41 @@ internal sealed unsafe partial class VulkanPreviewDevice
             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong buffer, out var alloc);
 
-        nint cmd = EnsureBatchRecording();
-        EndActiveRenderPass();
-        _dev.CmdFillBuffer(cmd, buffer, 0, byteSize, 0u);
-        var barrier = new VkBufferMemoryBarrier
+        ulong lastUse = 0;
+        try
         {
-            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            Buffer = buffer,
-            Offset = 0,
-            Size = byteSize
-        };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 0, null, 1, &barrier, 0, null);
+            nint cmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            lastUse = _batch.Sequence;
+            _dev.CmdFillBuffer(cmd, buffer, 0, byteSize, 0u);
+            var barrier = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = buffer,
+                Offset = 0,
+                Size = byteSize
+            };
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 0, null, 1, &barrier, 0, null);
 
-        int id = _resources.NextHandleId++;
-        var res = new IndirectBuffer(buffer, alloc, drawCount)
+            int id = _resources.NextHandleId++;
+            var res = new IndirectBuffer(buffer, alloc, drawCount)
+            {
+                LastUsedInBatchSeq = lastUse
+            };
+            _resources.IndirectBuffers.Add(id, res);
+            return new GpuIndirectBufferHandle(id);
+        }
+        catch
         {
-            LastUsedInBatchSeq = _batch.Sequence
-        };
-        _resources.IndirectBuffers.Add(id, res);
-        return new GpuIndirectBufferHandle(id);
+            _retirement.RetireBuffer(buffer, alloc, lastUse);
+            throw;
+        }
     }
 
     public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data)

@@ -514,6 +514,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _builtinGammaHeight = 0;
             _fallbackResourcesInitialized = false;
             _postPipelinesInitialized = false;
+            ReleaseGraphicsPipeline(_acesTonemapResolvePipeline);
+            ReleaseGraphicsPipeline(_builtinGammaMergePipeline);
+            ReleaseGraphicsPipeline(_builtinGammaTransparentMergePipeline);
+            _acesTonemapResolvePipeline = default;
+            _builtinGammaMergePipeline = default;
+            _builtinGammaTransparentMergePipeline = default;
             Array.Clear(_denseFallbackMaterials, 0, _fallbackSlotHighWater);
             Array.Fill(_fallbackPosDirectSlots, -1);
             Array.Fill(_fallbackNegDirectSlots, -1);
@@ -522,8 +528,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _fallbackSlotHighWater = 0;
             _fallbackMaterialCount = 0;
             _fallbackSceneTextures.Clear();
+            foreach (var pipeline in _fallbackPbrPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _fallbackPbrPipelines.Clear();
+            foreach (var pipeline in _fallbackPbrInstancedPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _fallbackPbrInstancedPipelines.Clear();
+            foreach (var pipeline in _fallbackPbrInstancedIndirectPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _fallbackPbrInstancedIndirectPipelines.Clear();
         }
     }

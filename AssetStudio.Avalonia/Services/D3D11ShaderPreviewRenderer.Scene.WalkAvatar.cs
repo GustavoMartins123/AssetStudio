@@ -1078,9 +1078,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _walkAvatarLinearWrapSampler = default;
             _walkAvatarWhiteTex = default;
             _walkAvatarNormalTex = default;
+            foreach (var pipeline in _walkAvatarMainPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _walkAvatarMainPipelines.Clear();
+            foreach (var pipeline in _walkAvatarOutlinePipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _walkAvatarOutlinePipelines.Clear();
+            foreach (var pipeline in _walkAvatarShadowPipelines.Values)
+            {
+                ReleaseGraphicsPipeline(pipeline);
+            }
             _walkAvatarShadowPipelines.Clear();
+            ReleaseGraphicsPipeline(_walkAvatarContactShadowPipeline);
             _walkAvatarContactShadowPipeline = default;
             _walkAvatarCommonInitialized = false;
             _walkAvatarSkinIdentityUploaded = false;

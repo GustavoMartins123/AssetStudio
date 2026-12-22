@@ -29,21 +29,31 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 out ulong devBuffer,
                 out var devAlloc);
-            var stage = _uploads.Allocate(allocSize, 16UL);
-            initialData.CopyTo(new Span<byte>(stage.MappedPtr, initialData.Length));
-            nint cmd = EnsureBatchRecording();
-            EndActiveRenderPass();
-            var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = allocSize };
-            _dev.CmdCopyBuffer(cmd, stage.Buffer, devBuffer, 1, &region);
-            EmitBufferUploadPostBarrier(cmd, devBuffer, 0, allocSize, kind);
-
-            int devId = _resources.NextHandleId++;
-            var devRes = new VkBufferResource(devBuffer, devAlloc, kind, initialData.Length, allocSize, structureStride, mutable, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+            ulong devLastUse = 0;
+            try
             {
-                LastUsedInBatchSeq = _batch.Sequence
-            };
-            _resources.Buffers.Add(devId, devRes);
-            return new GpuBufferHandle(devId);
+                var stage = _uploads.Allocate(allocSize, 16UL);
+                initialData.CopyTo(new Span<byte>(stage.MappedPtr, initialData.Length));
+                nint cmd = EnsureBatchRecording();
+                EndActiveRenderPass();
+                devLastUse = _batch.Sequence;
+                var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = allocSize };
+                _dev.CmdCopyBuffer(cmd, stage.Buffer, devBuffer, 1, &region);
+                EmitBufferUploadPostBarrier(cmd, devBuffer, 0, allocSize, kind);
+
+                int devId = _resources.NextHandleId++;
+                var devRes = new VkBufferResource(devBuffer, devAlloc, kind, initialData.Length, allocSize, structureStride, mutable, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                {
+                    LastUsedInBatchSeq = devLastUse
+                };
+                _resources.Buffers.Add(devId, devRes);
+                return new GpuBufferHandle(devId);
+            }
+            catch
+            {
+                _retirement.RetireBuffer(devBuffer, devAlloc, devLastUse);
+                throw;
+            }
         }
 
         _context.CreateBufferSuballocated(
@@ -52,11 +62,18 @@ internal sealed unsafe partial class VulkanPreviewDevice
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out ulong buffer,
             out var alloc);
-        initialData.CopyTo(new Span<byte>(alloc.MappedPtr, initialData.Length));
-
-        int id = _resources.NextHandleId++;
-        _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, kind, initialData.Length, allocSize, structureStride, mutable, usage));
-        return new GpuBufferHandle(id);
+        try
+        {
+            initialData.CopyTo(new Span<byte>(alloc.MappedPtr, initialData.Length));
+            int id = _resources.NextHandleId++;
+            _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, kind, initialData.Length, allocSize, structureStride, mutable, usage));
+            return new GpuBufferHandle(id);
+        }
+        catch
+        {
+            _retirement.DestroyBuffer(buffer, alloc);
+            throw;
+        }
     }
 
     private void EmitBufferUploadPostBarrier(nint cmd, ulong buffer, ulong offset, ulong size, PreviewBufferKind kind)
@@ -348,9 +365,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int alignedSize = (byteSize + 255) & ~255;
         uint usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         _context.CreateBufferSuballocated((ulong)alignedSize, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong buffer, out var alloc);
-        int id = _resources.NextHandleId++;
-        _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage));
-        return new GpuBufferHandle(id);
+        try
+        {
+            int id = _resources.NextHandleId++;
+            _resources.Buffers.Add(id, new VkBufferResource(buffer, alloc, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage));
+            return new GpuBufferHandle(id);
+        }
+        catch
+        {
+            _retirement.DestroyBuffer(buffer, alloc);
+            throw;
+        }
     }
 
     public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride)
@@ -368,31 +393,41 @@ internal sealed unsafe partial class VulkanPreviewDevice
             out ulong buffer,
             out var alloc);
 
-        nint cmd = EnsureBatchRecording();
-        EndActiveRenderPass();
-        _dev.CmdFillBuffer(cmd, buffer, 0, (ulong)byteSize, 0u);
-        var barrier = new VkBufferMemoryBarrier
+        ulong lastUse = 0;
+        try
         {
-            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            Buffer = buffer,
-            Offset = 0,
-            Size = (ulong)byteSize
-        };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0, 0, null, 1, &barrier, 0, null);
+            nint cmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            lastUse = _batch.Sequence;
+            _dev.CmdFillBuffer(cmd, buffer, 0, (ulong)byteSize, 0u);
+            var barrier = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = buffer,
+                Offset = 0,
+                Size = (ulong)byteSize
+            };
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, null, 1, &barrier, 0, null);
 
-        int id = _resources.NextHandleId++;
-        var res = new VkComputeBufferResource(buffer, alloc, elementCount, elementStride, byteSize)
+            int id = _resources.NextHandleId++;
+            var res = new VkComputeBufferResource(buffer, alloc, elementCount, elementStride, byteSize)
+            {
+                LastUsedInBatchSeq = lastUse
+            };
+            _resources.ComputeBuffers.Add(id, res);
+            return new GpuComputeBufferHandle(id);
+        }
+        catch
         {
-            LastUsedInBatchSeq = _batch.Sequence
-        };
-        _resources.ComputeBuffers.Add(id, res);
-        return new GpuComputeBufferHandle(id);
+            _retirement.RetireBuffer(buffer, alloc, lastUse);
+            throw;
+        }
     }
 
     public void DestroyComputeBuffer(GpuComputeBufferHandle handle)
@@ -537,10 +572,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
             out ulong stageBuf,
             out var stageAlloc,
             preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        bool completed = false;
+        ulong stageLastUse = 0;
         try
         {
             nint cmd = EnsureBatchRecording();
             EndActiveRenderPass();
+            stageLastUse = _batch.Sequence;
             var pre = new VkBufferMemoryBarrier
             {
                 SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -572,14 +610,21 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                 0, 0, null, 1, &post, 0, null);
             FlushPendingCommands();
+            completed = true;
             var bytes = new byte[res.ByteSize];
             new ReadOnlySpan<byte>(stageAlloc.MappedPtr, res.ByteSize).CopyTo(bytes);
             return bytes;
         }
         finally
         {
-            _dev.DestroyBuffer(_context.Device, stageBuf, null);
-            _context.FreeSuballocation(stageAlloc);
+            if (completed)
+            {
+                _retirement.DestroyBuffer(stageBuf, stageAlloc);
+            }
+            else
+            {
+                _retirement.RetireBuffer(stageBuf, stageAlloc, stageLastUse);
+            }
         }
     }
 
@@ -602,6 +647,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             _boundIndexBuffer = null;
             _boundIndexByteOffset = 0;
+        }
+        foreach (var (key, value) in _boundConstantBuffers)
+        {
+            if (value.Handle == handle) _boundConstantBuffers.Remove(key);
+        }
+        foreach (var (key, value) in _boundStructuredBuffers)
+        {
+            if (value.Buffer == handle) _boundStructuredBuffers.Remove(key);
         }
 
         RetireBufferBackings(resource);

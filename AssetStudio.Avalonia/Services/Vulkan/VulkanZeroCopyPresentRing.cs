@@ -410,6 +410,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
 
     private void ReleaseAllSlotsOnDispose()
     {
+        List<Exception>? errors = null;
         bool destroyedAnyExported = false;
         for (int i = 0; i < _slotCount; i++)
         {
@@ -422,17 +423,24 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
                 continue;
             }
 
-            bool waited = false;
-            if (_isZeroCopyMode)
+            try
             {
-                if (pendingSeq != 0)
+                bool waited = false;
+                if (_isZeroCopyMode)
                 {
-                    waited |= _device.DiscardSharedTexturePresentationAndCheckWait(tex);
+                    destroyedAnyExported = true;
+                    if (pendingSeq != 0)
+                    {
+                        waited |= _device.DiscardSharedTexturePresentationAndCheckWait(tex);
+                    }
+                    waited |= _device.WaitForSharedTextureConsumerIfNeeded(tex);
                 }
-                waited |= _device.WaitForSharedTextureConsumerIfNeeded(tex);
-                destroyedAnyExported = true;
+                _device.DestroyExportedTextureDeferred(tex, waited);
             }
-            _device.DestroyExportedTextureDeferred(tex, waited);
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
         }
 
         for (int i = 0; i < _retiredSlots.Count; i++)
@@ -443,17 +451,24 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
                 continue;
             }
 
-            bool waited = false;
-            if (entry.IsZeroCopyMode)
+            try
             {
-                if (entry.FrameSequence != 0)
+                bool waited = false;
+                if (entry.IsZeroCopyMode)
                 {
-                    waited |= _device.DiscardSharedTexturePresentationAndCheckWait(entry.Texture);
+                    destroyedAnyExported = true;
+                    if (entry.FrameSequence != 0)
+                    {
+                        waited |= _device.DiscardSharedTexturePresentationAndCheckWait(entry.Texture);
+                    }
+                    waited |= _device.WaitForSharedTextureConsumerIfNeeded(entry.Texture);
                 }
-                waited |= _device.WaitForSharedTextureConsumerIfNeeded(entry.Texture);
-                destroyedAnyExported = true;
+                _device.DestroyExportedTextureDeferred(entry.Texture, waited);
             }
-            _device.DestroyExportedTextureDeferred(entry.Texture, waited);
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
         }
         _retiredSlots.Clear();
         _width = 0;
@@ -461,7 +476,19 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
 
         if (destroyedAnyExported)
         {
-            _device.Flush();
+            try
+            {
+                _device.Flush();
+            }
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
+        }
+
+        if (errors != null)
+        {
+            throw new AggregateException(errors);
         }
     }
 
@@ -472,7 +499,13 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             return;
         }
         _disposed = true;
-        ReleaseAllSlotsOnDispose();
-        Array.Clear(_fallbackBuffers);
+        try
+        {
+            ReleaseAllSlotsOnDispose();
+        }
+        finally
+        {
+            Array.Clear(_fallbackBuffers);
+        }
     }
 }

@@ -60,173 +60,48 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int writeCount = 0;
         int flatSlot = 0;
         bool overwrittenPreviouslyBound = false;
+        List<(int Index, PersistentDescriptorSlot Slot)>? pendingSlots = null;
 
-        fixed (VkDescriptorBufferInfo* pBufInfos = _descriptors.ScratchBufInfos)
-        fixed (VkDescriptorImageInfo* pImgInfos = _descriptors.ScratchImgInfos)
+        try
         {
-            for (int i = 0; i < mergedSet.Bindings.Length; i++)
+            fixed (VkDescriptorBufferInfo* pBufInfos = _descriptors.ScratchBufInfos)
+            fixed (VkDescriptorImageInfo* pImgInfos = _descriptors.ScratchImgInfos)
             {
-                var binding = mergedSet.Bindings[i];
-                int count = Math.Max(1, binding.DescriptorCount);
-
-                if (binding.IsRuntimeArray &&
-                    binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                for (int i = 0; i < mergedSet.Bindings.Length; i++)
                 {
-                    bool allowPartial = _caps.SupportsPartiallyBoundDescriptors;
-                    int boundInArray = 0;
-                    for (int arr = 0; arr < count; arr++, flatSlot++)
-                    {
-                        int slot = binding.SourceSlot + arr;
-                        if (!TryResolveStrictSampledTexture(binding, slot, out var tex))
-                        {
-                            if (!allowPartial)
-                            {
-                                throw new InvalidOperationException($"Missing GpuTextureHandle at bindless set {binding.Set}, slot {slot} (partially-bound descriptors unavailable).");
-                            }
-                            continue;
-                        }
-                        boundInArray++;
-                        sampledTextures.Add(tex);
-                        uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                        ulong sampler = binding.DescriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                            ? ResolveSamplerForCombinedBindless(binding, arr, allowPartial)
-                            : 0UL;
+                    var binding = mergedSet.Bindings[i];
+                    int count = Math.Max(1, binding.DescriptorCount);
 
-                        ref var cur = ref persistent.Slots[flatSlot];
-                        if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
-                        {
-                            if (cur.Valid) overwrittenPreviouslyBound = true;
-                            cur = new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout);
-                            int imgIdx = imgCursor++;
-                            _descriptors.ScratchImgInfos[imgIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
-                            _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
-                            {
-                                SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                DstSet = persistent.Set,
-                                DstBinding = (uint)binding.Binding,
-                                DstArrayElement = (uint)arr,
-                                DescriptorCount = 1u,
-                                DescriptorType = binding.DescriptorType,
-                                PImageInfo = pImgInfos + imgIdx
-                            };
-                        }
-                    }
-
-                    if (boundInArray == 0)
+                    if (binding.IsRuntimeArray &&
+                        binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     {
-                        throw new InvalidOperationException($"Bindless descriptor array at set {binding.Set}, binding {binding.Binding} has zero bound textures.");
-                    }
-                    continue;
-                }
-
-                // Non-runtime bindings sharing the same set as a bindless array
-                for (int arr = 0; arr < count; arr++, flatSlot++)
-                {
-                    ref var cur = ref persistent.Slots[flatSlot];
-                    switch (binding.DescriptorType)
-                    {
-                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                        bool allowPartial = _caps.SupportsPartiallyBoundDescriptors;
+                        int boundInArray = 0;
+                        for (int arr = 0; arr < count; arr++, flatSlot++)
                         {
-                            ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range);
-                            if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
+                            int slot = binding.SourceSlot + arr;
+                            if (!TryResolveStrictSampledTexture(binding, slot, out var tex))
                             {
-                                if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, true, buf, offset, range);
-                                int bIdx = bufCursor++;
-                                _descriptors.ScratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
-                                _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                if (!allowPartial)
                                 {
-                                    SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                    DstSet = persistent.Set,
-                                    DstBinding = (uint)binding.Binding,
-                                    DstArrayElement = (uint)arr,
-                                    DescriptorCount = 1u,
-                                    DescriptorType = binding.DescriptorType,
-                                    PBufferInfo = pBufInfos + bIdx
-                                };
+                                    throw new InvalidOperationException($"Missing GpuTextureHandle at bindless set {binding.Set}, slot {slot} (partially-bound descriptors unavailable).");
+                                }
+                                continue;
                             }
-                            break;
-                        }
-                        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-                        {
-                            ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range);
-                            if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
-                            {
-                                if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, true, buf, offset, range);
-                                int bIdx = bufCursor++;
-                                _descriptors.ScratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
-                                _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
-                                {
-                                    SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                    DstSet = persistent.Set,
-                                    DstBinding = (uint)binding.Binding,
-                                    DstArrayElement = (uint)arr,
-                                    DescriptorCount = 1u,
-                                    DescriptorType = binding.DescriptorType,
-                                    PBufferInfo = pBufInfos + bIdx
-                                };
-                            }
-                            break;
-                        }
-                        case VK_DESCRIPTOR_TYPE_SAMPLER:
-                        {
-                            ulong sampler = ResolveSampler(binding, arr);
-                            if (!cur.Valid || cur.IsBuffer || cur.HandleB != sampler)
-                            {
-                                if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, false, 0, sampler, 0);
-                                int iIdx = imgCursor++;
-                                _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { Sampler = sampler };
-                                _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
-                                {
-                                    SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                    DstSet = persistent.Set,
-                                    DstBinding = (uint)binding.Binding,
-                                    DstArrayElement = (uint)arr,
-                                    DescriptorCount = 1u,
-                                    DescriptorType = binding.DescriptorType,
-                                    PImageInfo = pImgInfos + iIdx
-                                };
-                            }
-                            break;
-                        }
-                        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-                        {
-                            var tex = ResolveSampledTexture(binding, arr);
+                            boundInArray++;
                             sampledTextures.Add(tex);
                             uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                            if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.Extra != layout)
-                            {
-                                if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, false, tex.SampledView, 0, layout);
-                                int iIdx = imgCursor++;
-                                _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { ImageView = tex.SampledView, ImageLayout = layout };
-                                _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
-                                {
-                                    SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                    DstSet = persistent.Set,
-                                    DstBinding = (uint)binding.Binding,
-                                    DstArrayElement = (uint)arr,
-                                    DescriptorCount = 1u,
-                                    DescriptorType = binding.DescriptorType,
-                                    PImageInfo = pImgInfos + iIdx
-                                };
-                            }
-                            break;
-                        }
-                        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-                        {
-                            var tex = ResolveSampledTexture(binding, arr);
-                            ulong sampler = ResolveSamplerForCombined(binding, arr);
-                            sampledTextures.Add(tex);
-                            uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            ulong sampler = binding.DescriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                ? ResolveSamplerForCombinedBindless(binding, arr, allowPartial)
+                                : 0UL;
+
+                            ref readonly var cur = ref persistent.Slots[flatSlot];
                             if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
                             {
-                                if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout);
-                                int iIdx = imgCursor++;
-                                _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
+                                if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
+                                int imgIdx = imgCursor++;
+                                _descriptors.ScratchImgInfos[imgIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
                                 _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
                                 {
                                     SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -235,50 +110,201 @@ internal sealed unsafe partial class VulkanPreviewDevice
                                     DstArrayElement = (uint)arr,
                                     DescriptorCount = 1u,
                                     DescriptorType = binding.DescriptorType,
-                                    PImageInfo = pImgInfos + iIdx
+                                    PImageInfo = pImgInfos + imgIdx
                                 };
                             }
-                            break;
                         }
-                        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+
+                        if (boundInArray == 0)
                         {
-                            var tex = ResolveStorageTexture(binding, arr, isCompute);
-                            storageTextures.Add(tex);
-                            if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.AttachmentView)
+                            throw new InvalidOperationException($"Bindless descriptor array at set {binding.Set}, binding {binding.Binding} has zero bound textures.");
+                        }
+                        continue;
+                    }
+
+                    // Non-runtime bindings sharing the same set as a bindless array
+                    for (int arr = 0; arr < count; arr++, flatSlot++)
+                    {
+                        ref readonly var cur = ref persistent.Slots[flatSlot];
+                        switch (binding.DescriptorType)
+                        {
+                            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
                             {
-                                if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, false, tex.AttachmentView, 0, VK_IMAGE_LAYOUT_GENERAL);
-                                int iIdx = imgCursor++;
-                                _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { ImageView = tex.AttachmentView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
-                                _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range);
+                                if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
                                 {
-                                    SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                    DstSet = persistent.Set,
-                                    DstBinding = (uint)binding.Binding,
-                                    DstArrayElement = (uint)arr,
-                                    DescriptorCount = 1u,
-                                    DescriptorType = binding.DescriptorType,
-                                    PImageInfo = pImgInfos + iIdx
-                                };
+                                    if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, true, buf, offset, range, HadPriorBinding: true)));
+                                    int bIdx = bufCursor++;
+                                    _descriptors.ScratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
+                                    _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                    {
+                                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        DstSet = persistent.Set,
+                                        DstBinding = (uint)binding.Binding,
+                                        DstArrayElement = (uint)arr,
+                                        DescriptorCount = 1u,
+                                        DescriptorType = binding.DescriptorType,
+                                        PBufferInfo = pBufInfos + bIdx
+                                    };
+                                }
+                                break;
                             }
-                            break;
+                            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                            {
+                                ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range);
+                                if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
+                                {
+                                    if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, true, buf, offset, range, HadPriorBinding: true)));
+                                    int bIdx = bufCursor++;
+                                    _descriptors.ScratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
+                                    _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                    {
+                                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        DstSet = persistent.Set,
+                                        DstBinding = (uint)binding.Binding,
+                                        DstArrayElement = (uint)arr,
+                                        DescriptorCount = 1u,
+                                        DescriptorType = binding.DescriptorType,
+                                        PBufferInfo = pBufInfos + bIdx
+                                    };
+                                }
+                                break;
+                            }
+                            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                            {
+                                ulong sampler = ResolveSampler(binding, arr);
+                                if (!cur.Valid || cur.IsBuffer || cur.HandleB != sampler)
+                                {
+                                    if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, 0, sampler, 0, HadPriorBinding: true)));
+                                    int iIdx = imgCursor++;
+                                    _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { Sampler = sampler };
+                                    _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                    {
+                                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        DstSet = persistent.Set,
+                                        DstBinding = (uint)binding.Binding,
+                                        DstArrayElement = (uint)arr,
+                                        DescriptorCount = 1u,
+                                        DescriptorType = binding.DescriptorType,
+                                        PImageInfo = pImgInfos + iIdx
+                                    };
+                                }
+                                break;
+                            }
+                            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                            {
+                                var tex = ResolveSampledTexture(binding, arr);
+                                sampledTextures.Add(tex);
+                                uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.Extra != layout)
+                                {
+                                    if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, 0, layout, HadPriorBinding: true)));
+                                    int iIdx = imgCursor++;
+                                    _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { ImageView = tex.SampledView, ImageLayout = layout };
+                                    _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                    {
+                                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        DstSet = persistent.Set,
+                                        DstBinding = (uint)binding.Binding,
+                                        DstArrayElement = (uint)arr,
+                                        DescriptorCount = 1u,
+                                        DescriptorType = binding.DescriptorType,
+                                        PImageInfo = pImgInfos + iIdx
+                                    };
+                                }
+                                break;
+                            }
+                            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                            {
+                                var tex = ResolveSampledTexture(binding, arr);
+                                ulong sampler = ResolveSamplerForCombined(binding, arr);
+                                sampledTextures.Add(tex);
+                                uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
+                                {
+                                    if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.SampledView, sampler, layout, HadPriorBinding: true)));
+                                    int iIdx = imgCursor++;
+                                    _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
+                                    _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                    {
+                                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        DstSet = persistent.Set,
+                                        DstBinding = (uint)binding.Binding,
+                                        DstArrayElement = (uint)arr,
+                                        DescriptorCount = 1u,
+                                        DescriptorType = binding.DescriptorType,
+                                        PImageInfo = pImgInfos + iIdx
+                                    };
+                                }
+                                break;
+                            }
+                            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                            {
+                                var tex = ResolveStorageTexture(binding, arr, isCompute);
+                                storageTextures.Add(tex);
+                                if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.AttachmentView)
+                                {
+                                    if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
+                                    (pendingSlots ??= []).Add((flatSlot, new PersistentDescriptorSlot(true, false, tex.AttachmentView, 0, VK_IMAGE_LAYOUT_GENERAL, HadPriorBinding: true)));
+                                    int iIdx = imgCursor++;
+                                    _descriptors.ScratchImgInfos[iIdx] = new VkDescriptorImageInfo { ImageView = tex.AttachmentView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                                    _descriptors.ScratchWrites[writeCount++] = new VkWriteDescriptorSet
+                                    {
+                                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        DstSet = persistent.Set,
+                                        DstBinding = (uint)binding.Binding,
+                                        DstArrayElement = (uint)arr,
+                                        DescriptorCount = 1u,
+                                        DescriptorType = binding.DescriptorType,
+                                        PImageInfo = pImgInfos + iIdx
+                                    };
+                                }
+                                break;
+                            }
                         }
                     }
                 }
+
+                if (writeCount > 0)
+                {
+                    bool openBatchUsesSet = _batch.IsOpen && persistent.LastUsedInBatchSeq == _batch.Sequence;
+                    bool inFlightBatchUsesSet = _context.IsBatchSeqInFlight(persistent.LastUsedInBatchSeq);
+                    if ((openBatchUsesSet || inFlightBatchUsesSet) && (!usesUpdateAfterBind || overwrittenPreviouslyBound))
+                    {
+                        if (openBatchUsesSet)
+                        {
+                            FlushPendingCommands();
+                        }
+                        _context.WaitForBatchSeqIfInFlight(persistent.LastUsedInBatchSeq);
+                    }
+                    fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
+                    {
+                        _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
+                    }
+                    _bindlessDescriptorUpdates += writeCount;
+                }
             }
 
-            if (writeCount > 0)
+            if (pendingSlots != null)
             {
-                if (_batch.IsOpen && persistent.LastUsedInBatchSeq == _batch.Sequence && (!usesUpdateAfterBind || overwrittenPreviouslyBound))
+                for (int p = 0; p < pendingSlots.Count; p++)
                 {
-                    FlushPendingCommands();
+                    var (idx, value) = pendingSlots[p];
+                    persistent.Slots[idx] = value;
                 }
-                fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
-                {
-                    _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
-                }
-                _bindlessDescriptorUpdates += writeCount;
             }
+        }
+        catch
+        {
+            persistent.ValidatedGeneration = 0;
+            persistent.CachedSampledTextures.Clear();
+            persistent.CachedStorageTextures.Clear();
+            throw;
         }
 
         persistent.CachedSampledTextures.Clear();
