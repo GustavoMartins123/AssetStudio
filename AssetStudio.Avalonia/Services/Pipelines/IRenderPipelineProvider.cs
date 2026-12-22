@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -514,17 +515,17 @@ internal sealed class RenderPipelineRegistry
 
 internal static class RenderPipelineKeywordMatcher
 {
-    internal static readonly HashSet<string> StructuralSurfaceKeywords = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> StructuralSurfaceKeywords = new[]
     {
         "_ALPHATEST_ON",
         "_SURFACE_TYPE_TRANSPARENT",
         "_ALPHAPREMULTIPLY_ON",
         "_ALPHAMODULATE_ON",
         "_ALPHABLEND_ON"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
     // Genuinely unsupported scene keywords that cannot be bound safely; penalized strictly above StructuralSurfaceKeywords (50,000 vs 10,000).
-    internal static readonly HashSet<string> SevereIncompatibleKeywords = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> SevereIncompatibleKeywords = new[]
     {
         "PROCEDURAL_INSTANCING_ON",
         "DOTS_INSTANCING_ON",
@@ -533,26 +534,26 @@ internal static class RenderPipelineKeywordMatcher
         "UNITY_SINGLE_PASS_STEREO",
         "DEBUG_DISPLAY",
         "EDITOR_VISUALIZATION"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
     // Instancing / Adaptive Probe Volume keywords: slightly disfavored (prefer non-instanced/non-APV when available)
     // yet scored strictly below StructuralSurfaceKeywords so foliage shaders shipping only _ALPHATEST_ON + INSTANCING_ON
     // or _ALPHATEST_ON + PROBE_VOLUMES_L1 still preserve cutout alpha clipping.
-    internal static readonly HashSet<string> SoftInstancingOrProbeKeywords = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> SoftInstancingOrProbeKeywords = new[]
     {
         "INSTANCING_ON",
         "PROBE_VOLUMES_L1",
         "PROBE_VOLUMES_L2"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
-    internal static readonly HashSet<string> LightmapKeywords = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> LightmapKeywords = new[]
     {
         "LIGHTMAP_ON",
         "DYNAMICLIGHTMAP_ON",
         "DIRLIGHTMAP_COMBINED"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
-    internal static readonly HashSet<string> EmulatedRuntimeKeywords = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> EmulatedRuntimeKeywords = new[]
     {
         "FOG_LINEAR",
         "FOG_EXP",
@@ -595,7 +596,7 @@ internal static class RenderPipelineKeywordMatcher
         "_REFLECTION_PROBE_BLENDING",
         "_REFLECTION_PROBE_BOX_PROJECTION",
         "_REFLECTION_PROBE_ATLAS"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
     internal static bool IsDisfavoredRuntimeKeyword(string keyword) =>
         SevereIncompatibleKeywords.Contains(keyword)

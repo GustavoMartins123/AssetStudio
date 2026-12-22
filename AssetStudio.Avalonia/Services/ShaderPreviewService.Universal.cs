@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
@@ -17,7 +18,7 @@ internal static partial class ShaderPreviewService
     internal const string CameraColorTexture = UrpPipelineRules.CameraColorTexture;
     internal const string CameraDepthTexture = UrpPipelineRules.CameraDepthTexture;
 
-    internal static readonly HashSet<string> UnsupportedUniversalKeywordSet = UrpPipelineRules.UnsupportedUniversalKeywordSet;
+    internal static readonly FrozenSet<string> UnsupportedUniversalKeywordSet = UrpPipelineRules.UnsupportedUniversalKeywordSet;
 
     internal static bool IsCameraDepthInput(string name) =>
         UrpPipelineRules.IsCameraDepthInput(name);

@@ -247,12 +247,6 @@ public partial class MainWindow
             ClearPreviewInfoOverlay(); StatusStripUpdate(statusText);
         });
 
-    public static global::Avalonia.Media.Imaging.WriteableBitmap CreateWriteableBitmapFromSKBitmap(SKBitmap image)
-    {
-        using var converted = MediaPreviewCoordinator.ConvertToBgra8888IfNeeded(image, out var source);
-        var alpha = source.AlphaType switch { SKAlphaType.Opaque => global::Avalonia.Platform.AlphaFormat.Opaque, SKAlphaType.Premul => global::Avalonia.Platform.AlphaFormat.Premul, _ => global::Avalonia.Platform.AlphaFormat.Unpremul };
-        var wb = new global::Avalonia.Media.Imaging.WriteableBitmap(new global::Avalonia.PixelSize(source.Width, source.Height), new global::Avalonia.Vector(96, 96), global::Avalonia.Platform.PixelFormat.Bgra8888, alpha);
-        try { using var fb = wb.Lock(); CopyBgraBitmapToFramebuffer(source, fb.Address, fb.RowBytes); return wb; }
-        catch { wb.Dispose(); throw; }
-    }
+    public static global::Avalonia.Media.Imaging.WriteableBitmap CreateWriteableBitmapFromSKBitmap(SKBitmap image) =>
+        Presentation.PreviewBitmapConversion.CreateWriteableBitmapFromSKBitmap(image);
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using AssetStudio.Avalonia.Services.Pipelines;
 
@@ -22,14 +23,14 @@ internal static class UrpPipelineRules
         "UniversalForwardOnly"
     ];
 
-    internal static readonly HashSet<string> SevereUnsupportedUniversalKeywordSet = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> SevereUnsupportedUniversalKeywordSet = new[]
     {
         "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
         "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "UNITY_SINGLE_PASS_STEREO",
         "DEBUG_DISPLAY", "EDITOR_VISUALIZATION"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
-    internal static readonly HashSet<string> UnsupportedUniversalKeywordSet = new(StringComparer.Ordinal)
+    internal static readonly FrozenSet<string> UnsupportedUniversalKeywordSet = new[]
     {
         "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
         "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "UNITY_SINGLE_PASS_STEREO",
@@ -49,7 +50,7 @@ internal static class UrpPipelineRules
         "_GBUFFER_NORMALS_OCT",
         "REFLECTION_PROBE_ROTATION", "REFLECTION_PROBE_BLENDING", "REFLECTION_PROBE_BOX_PROJECTION",
         "_REFLECTION_PROBE_BLENDING", "_REFLECTION_PROBE_BOX_PROJECTION", "_REFLECTION_PROBE_ATLAS"
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
     internal static bool IsSevereUnsupportedUniversalKeyword(string keyword) =>
         SevereUnsupportedUniversalKeywordSet.Contains(keyword);

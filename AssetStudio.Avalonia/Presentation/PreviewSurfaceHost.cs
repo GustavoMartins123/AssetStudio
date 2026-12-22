@@ -1562,7 +1562,7 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
         WriteableBitmap? bitmap = null;
         try
         {
-            bitmap = MainWindow.CreateWriteableBitmapFromSKBitmap(skBitmap);
+            bitmap = PreviewBitmapConversion.CreateWriteableBitmapFromSKBitmap(skBitmap);
             HideAllVisualSurfaces(hideTextureGl: true, hideGlControl: true, clearImageBitmap: false);
             previewSession.ActivateSurface(surfaceKind, assetItem, title: title, metadataSummary: metadataSummary, isLoading: false);
             previewSession.PreviewSubtitle = subtitle;

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -383,10 +384,10 @@ namespace AssetStudio
             "_PaletteMap", "_SectionMap", "_DistortionMap", "_DistortMap", "_NoiseMap", "_NoiseTex"
         };
 
-        internal static readonly HashSet<string> FoliageLeafTextureSlots = new(StringComparer.OrdinalIgnoreCase)
+        internal static readonly FrozenSet<string> FoliageLeafTextureSlots = new[]
         {
             "_LeafTex", "_LeavesMap", "_LeavesTex", "_FoliageTex", "_FoliageMap"
-        };
+        }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
         private static readonly HashSet<string> SurfaceIndicatorPropertyNames = new(StringComparer.OrdinalIgnoreCase)
         {

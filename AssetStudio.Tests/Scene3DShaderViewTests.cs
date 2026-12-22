@@ -1013,8 +1013,8 @@ public sealed class Scene3DShaderViewTests
         Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(dotsPass));
 
         // _GBUFFER_NORMALS_OCT is disfavored in both URP keyword sets so non-octahedral GBuffer variants are preferred.
-        Assert.Contains("_GBUFFER_NORMALS_OCT", ShaderPreviewService.UnsupportedUniversalKeywordSet);
-        Assert.Contains("_GBUFFER_NORMALS_OCT", RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords);
+        Assert.Contains("_GBUFFER_NORMALS_OCT", (IReadOnlySet<string>)ShaderPreviewService.UnsupportedUniversalKeywordSet);
+        Assert.Contains("_GBUFFER_NORMALS_OCT", (IReadOnlySet<string>)RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords);
     }
 
     [Fact]
