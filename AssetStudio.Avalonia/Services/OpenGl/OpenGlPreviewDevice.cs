@@ -18,6 +18,15 @@ namespace AssetStudio.Avalonia.Services.OpenGl;
 internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 {
     private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    private const uint GL_BYTE = 0x1400;
+    private const uint GL_TEXTURE_1D = 0x0DE0;
+    private const uint GL_TEXTURE_1D_ARRAY = 0x8C18;
+    private const uint GL_TEXTURE_2D_MULTISAMPLE_ARRAY = 0x9102;
+    private const uint GL_RGBA_INTEGER = 0x8D99;
+    private const uint GL_RGBA8UI = 0x8D7C;
+    private const uint GL_RGBA8I = 0x8D8E;
+    private const int ZeroFallbackBufferBytes = 65536;
+
     private readonly OpenGlOffscreenContext _context;
     private readonly GlDispatchTable _gl;
     private readonly OpenGlContextCapabilities _caps;
@@ -40,7 +49,14 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly delegate* unmanaged<uint, byte, byte, byte, byte, void> _glColorMaski;
     private readonly delegate* unmanaged<uint, uint, uint, uint, uint, void> _glBlendFuncSeparatei;
     private readonly delegate* unmanaged<uint, uint, uint, void> _glBlendEquationSeparatei;
+    private readonly delegate* unmanaged<uint, int, int, int, int, uint, uint, void*, void> _glTexImage1D;
+    private readonly delegate* unmanaged<uint, int, uint, int, int, int, byte, void> _glTexImage3DMultisample;
     private readonly bool _supportsPerTargetBlend;
+
+    private uint _zeroFallbackBuffer;
+    private uint _zeroFallbackUavBuffer;
+    private uint _zeroFallbackTbo;
+    private readonly Dictionary<ZeroFallbackTextureKey, uint> _zeroFallbackTextures = new();
 
     // Active pipeline & binding state
     private GlGraphicsPipelineResource? _activeGraphicsPipeline;
@@ -159,6 +175,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 _glColorMaski = (delegate* unmanaged<uint, byte, byte, byte, byte, void>)_context.GetProcAddress("glColorMaski");
                 _glBlendFuncSeparatei = (delegate* unmanaged<uint, uint, uint, uint, uint, void>)_context.GetProcAddress("glBlendFuncSeparatei");
                 _glBlendEquationSeparatei = (delegate* unmanaged<uint, uint, uint, void>)_context.GetProcAddress("glBlendEquationSeparatei");
+                _glTexImage1D = (delegate* unmanaged<uint, int, int, int, int, uint, uint, void*, void>)_context.GetProcAddress("glTexImage1D");
+                _glTexImage3DMultisample = (delegate* unmanaged<uint, int, uint, int, int, int, byte, void>)_context.GetProcAddress("glTexImage3DMultisample");
                 _supportsPerTargetBlend = _glEnablei != null && _glDisablei != null && _glColorMaski != null &&
                     _glBlendFuncSeparatei != null && _glBlendEquationSeparatei != null;
 
@@ -1311,6 +1329,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     _gl.BindBufferBase(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer);
                 }
             }
+            else
+            {
+                long requestedBytes = Math.Max(16L, (long)ub.Vec4Count * 16L);
+                nint size = (nint)Math.Min(requestedBytes, ZeroFallbackBufferBytes);
+                _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, EnsureZeroFallbackBuffer(), 0, size);
+            }
         }
     }
 
@@ -1320,11 +1344,19 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             if (cs.IsBindless) continue;
             var stage = MapFromDxbcStage(cs.Stage);
+            uint expectedTarget = MapSamplerTarget(cs.Dimension, cs.IsMultisampled);
+            bool boundFallback = false;
             _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)cs.TextureUnit);
             if (_boundTextures.TryGetValue((stage, cs.TextureSlot), out var texHandle) && texHandle.IsValid)
             {
                 var tex = _resources.GetTexture(texHandle);
-                if (cs.IsShadowComparison && tex.Desc.Format == PreviewTextureFormat.R32Float && tex.Target == GlDispatchTable.GL_TEXTURE_2D)
+                if (tex.Target != expectedTarget)
+                {
+                    uint fallbackTex = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
+                    _gl.BindTexture(expectedTarget, fallbackTex);
+                    boundFallback = true;
+                }
+                else if (cs.IsShadowComparison && tex.Desc.Format == PreviewTextureFormat.R32Float && tex.Target == GlDispatchTable.GL_TEXTURE_2D)
                 {
                     uint shadowTex = _textureUploader.EnsureShadowDepthMirror(tex);
                     _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, shadowTex);
@@ -1334,7 +1366,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     _gl.BindTexture(tex.Target, tex.GlTexture);
                 }
             }
-            if (cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle) && samplerHandle.IsValid)
+            else
+            {
+                uint fallbackTex = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
+                _gl.BindTexture(expectedTarget, fallbackTex);
+                boundFallback = true;
+            }
+            if (!boundFallback && cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle) && samplerHandle.IsValid)
             {
                 var sampler = _resources.GetSampler(samplerHandle);
                 _gl.BindSampler((uint)cs.TextureUnit, sampler.GlSampler);
@@ -1351,13 +1389,25 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         foreach (var sb in bindings)
         {
             var stage = MapFromDxbcStage(sb.Stage);
-            if (sb.IsAppendBuffer && _activeAppendTarget.IsValid)
+            if (sb.IsAppendBuffer)
             {
-                var append = _resources.GetAppendBuffer(_activeAppendTarget);
-                _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, append.DataBuffer);
-                if (sb.CounterBindingPoint >= 0)
+                if (_activeAppendTarget.IsValid)
                 {
-                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.CounterBindingPoint, append.CounterBuffer);
+                    var append = _resources.GetAppendBuffer(_activeAppendTarget);
+                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, append.DataBuffer);
+                    if (sb.CounterBindingPoint >= 0)
+                    {
+                        _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.CounterBindingPoint, append.CounterBuffer);
+                    }
+                }
+                else
+                {
+                    uint sink = EnsureZeroFallbackUavBuffer();
+                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, sink);
+                    if (sb.CounterBindingPoint >= 0)
+                    {
+                        _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.CounterBindingPoint, sink);
+                    }
                 }
                 continue;
             }
@@ -1368,6 +1418,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 {
                     var buf = _resources.GetComputeBuffer(uavHandle);
                     _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, buf.GlBuffer);
+                }
+                else
+                {
+                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, EnsureZeroFallbackUavBuffer());
                 }
                 continue;
             }
@@ -1391,8 +1445,231 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, glBuf);
                 }
             }
+            else if (sb.UsesTextureBuffer)
+            {
+                _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)sb.TextureUnit);
+                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, EnsureZeroFallbackTbo());
+                _gl.BindSampler((uint)sb.TextureUnit, 0);
+            }
+            else
+            {
+                _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, EnsureZeroFallbackBuffer());
+            }
         }
     }
+
+    private uint EnsureZeroFallbackBuffer()
+    {
+        if (_zeroFallbackBuffer != 0)
+        {
+            return _zeroFallbackBuffer;
+        }
+        _zeroFallbackBuffer = AllocateZeroBuffer(GlDispatchTable.GL_UNIFORM_BUFFER, GlDispatchTable.GL_STATIC_DRAW, "EnsureZeroFallbackBuffer");
+        return _zeroFallbackBuffer;
+    }
+
+    private uint EnsureZeroFallbackUavBuffer()
+    {
+        if (_zeroFallbackUavBuffer != 0)
+        {
+            return _zeroFallbackUavBuffer;
+        }
+        _zeroFallbackUavBuffer = AllocateZeroBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, GlDispatchTable.GL_DYNAMIC_COPY, "EnsureZeroFallbackUavBuffer");
+        return _zeroFallbackUavBuffer;
+    }
+
+    private uint AllocateZeroBuffer(uint target, uint usage, string label)
+    {
+        uint buffer = _gl.GenBuffer();
+        try
+        {
+            var zeros = new byte[ZeroFallbackBufferBytes];
+            _gl.BindBuffer(target, buffer);
+            try
+            {
+                fixed (byte* ptr = zeros)
+                {
+                    _gl.BufferData(target, ZeroFallbackBufferBytes, ptr, usage);
+                }
+            }
+            finally
+            {
+                _gl.BindBuffer(target, 0);
+            }
+            _gl.CheckError(label);
+            return buffer;
+        }
+        catch
+        {
+            _gl.DeleteBuffer(buffer);
+            throw;
+        }
+    }
+
+    private uint EnsureZeroFallbackTbo()
+    {
+        if (_zeroFallbackTbo != 0)
+        {
+            return _zeroFallbackTbo;
+        }
+        _zeroFallbackTbo = _bufferAllocator.CreateBufferTexture(EnsureZeroFallbackBuffer());
+        return _zeroFallbackTbo;
+    }
+
+    private uint EnsureZeroFallbackTexture(uint target, bool isShadowComparison, DxbcReturnType returnType)
+    {
+        bool isShadow = isShadowComparison && target is
+            GL_TEXTURE_1D or
+            GlDispatchTable.GL_TEXTURE_2D or
+            GlDispatchTable.GL_TEXTURE_CUBE_MAP or
+            GL_TEXTURE_1D_ARRAY or
+            GlDispatchTable.GL_TEXTURE_2D_ARRAY or
+            GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY;
+        var returnKind = isShadow ? ZeroFallbackReturnKind.Float : MapFallbackReturnKind(returnType);
+        var key = new ZeroFallbackTextureKey(target, isShadow, returnKind);
+        if (_zeroFallbackTextures.TryGetValue(key, out uint existing))
+        {
+            return existing;
+        }
+
+        int internalFormat;
+        uint pixelFormat;
+        uint pixelType;
+        if (isShadow)
+        {
+            internalFormat = (int)GlDispatchTable.GL_DEPTH_COMPONENT32F;
+            pixelFormat = GlDispatchTable.GL_DEPTH_COMPONENT;
+            pixelType = GlDispatchTable.GL_FLOAT;
+        }
+        else if (returnKind == ZeroFallbackReturnKind.UInt)
+        {
+            internalFormat = (int)GL_RGBA8UI;
+            pixelFormat = GL_RGBA_INTEGER;
+            pixelType = GlDispatchTable.GL_UNSIGNED_BYTE;
+        }
+        else if (returnKind == ZeroFallbackReturnKind.SInt)
+        {
+            internalFormat = (int)GL_RGBA8I;
+            pixelFormat = GL_RGBA_INTEGER;
+            pixelType = GL_BYTE;
+        }
+        else
+        {
+            internalFormat = (int)GlDispatchTable.GL_RGBA8;
+            pixelFormat = GlDispatchTable.GL_RGBA;
+            pixelType = GlDispatchTable.GL_UNSIGNED_BYTE;
+        }
+
+        uint texture = _gl.GenTexture();
+        _gl.BindTexture(target, texture);
+        try
+        {
+            if (target == GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE)
+            {
+                _gl.TexImage2DMultisample(target, 1, (uint)internalFormat, 1, 1, 1);
+            }
+            else if (target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+            {
+                if (_glTexImage3DMultisample == null)
+                {
+                    throw new NotSupportedException("OpenGL context does not expose glTexImage3DMultisample for multisample array fallback texture.");
+                }
+                _glTexImage3DMultisample(target, 1, (uint)internalFormat, 1, 1, 1, 1);
+            }
+            else
+            {
+                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                if (target != GL_TEXTURE_1D)
+                {
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                }
+                if (target is GlDispatchTable.GL_TEXTURE_3D or GlDispatchTable.GL_TEXTURE_CUBE_MAP or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+                {
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                }
+                if (isShadow)
+                {
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_COMPARE_MODE, (int)GlDispatchTable.GL_COMPARE_REF_TO_TEXTURE);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)GlDispatchTable.GL_LEQUAL);
+                }
+
+                byte* zeroPtr = stackalloc byte[24];
+                new Span<byte>(zeroPtr, 24).Clear();
+                switch (target)
+                {
+                    case GL_TEXTURE_1D:
+                        if (_glTexImage1D == null)
+                        {
+                            throw new NotSupportedException("OpenGL context does not expose glTexImage1D for 1D fallback texture.");
+                        }
+                        _glTexImage1D(GL_TEXTURE_1D, 0, internalFormat, 1, 0, pixelFormat, pixelType, zeroPtr);
+                        break;
+                    case GlDispatchTable.GL_TEXTURE_2D:
+                        _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                        break;
+                    case GlDispatchTable.GL_TEXTURE_3D:
+                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_3D, 0, internalFormat, 1, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                        break;
+                    case GlDispatchTable.GL_TEXTURE_CUBE_MAP:
+                        for (uint face = 0; face < 6; face++)
+                        {
+                            _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                        }
+                        break;
+                    case GL_TEXTURE_1D_ARRAY:
+                        _gl.TexImage2D(GL_TEXTURE_1D_ARRAY, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                        break;
+                    case GlDispatchTable.GL_TEXTURE_2D_ARRAY:
+                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, 0, internalFormat, 1, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                        break;
+                    case GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY:
+                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY, 0, internalFormat, 1, 1, 6, 0, pixelFormat, pixelType, zeroPtr);
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(target), $"Unsupported zero fallback texture target 0x{target:X4}.");
+                }
+            }
+
+            _gl.CheckError($"EnsureZeroFallbackTexture(0x{target:X4}, shadow={isShadow}, kind={returnKind})");
+            _zeroFallbackTextures.Add(key, texture);
+            return texture;
+        }
+        catch
+        {
+            _gl.DeleteTexture(texture);
+            throw;
+        }
+        finally
+        {
+            _gl.BindTexture(target, 0);
+        }
+    }
+
+    private static uint MapSamplerTarget(DxbcResourceDimension dimension, bool isMultisampled) => dimension switch
+    {
+        DxbcResourceDimension.Texture1D => GL_TEXTURE_1D,
+        DxbcResourceDimension.Texture2D => isMultisampled ? GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE : GlDispatchTable.GL_TEXTURE_2D,
+        DxbcResourceDimension.Texture2DMultisample => GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE,
+        DxbcResourceDimension.Texture3D => GlDispatchTable.GL_TEXTURE_3D,
+        DxbcResourceDimension.TextureCube => GlDispatchTable.GL_TEXTURE_CUBE_MAP,
+        DxbcResourceDimension.Texture1DArray => GL_TEXTURE_1D_ARRAY,
+        DxbcResourceDimension.Texture2DArray => isMultisampled ? GL_TEXTURE_2D_MULTISAMPLE_ARRAY : GlDispatchTable.GL_TEXTURE_2D_ARRAY,
+        DxbcResourceDimension.Texture2DMultisampleArray => GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+        DxbcResourceDimension.TextureCubeArray => GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY,
+        _ => GlDispatchTable.GL_TEXTURE_2D
+    };
+
+    private static ZeroFallbackReturnKind MapFallbackReturnKind(DxbcReturnType returnType) => returnType switch
+    {
+        DxbcReturnType.UInt => ZeroFallbackReturnKind.UInt,
+        DxbcReturnType.SInt => ZeroFallbackReturnKind.SInt,
+        _ => ZeroFallbackReturnKind.Float
+    };
 
     private void ResolveStructuredGlIds(BoundStructuredSource src, out uint glBuffer, out uint tboTexture)
     {
@@ -1801,6 +2078,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlReadback dispose failed: {ex.Message}"); }
                 try { _resources.Dispose(); }
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlResourceTable dispose failed: {ex.Message}"); }
+                if (_zeroFallbackTbo != 0) try { _gl.DeleteTexture(_zeroFallbackTbo); } catch { }
+                foreach (uint fallbackTex in _zeroFallbackTextures.Values)
+                {
+                    if (fallbackTex != 0) try { _gl.DeleteTexture(fallbackTex); } catch { }
+                }
+                if (_zeroFallbackBuffer != 0) try { _gl.DeleteBuffer(_zeroFallbackBuffer); } catch { }
+                if (_zeroFallbackUavBuffer != 0) try { _gl.DeleteBuffer(_zeroFallbackUavBuffer); } catch { }
                 if (_emptyVao != 0) try { _gl.DeleteVertexArray(_emptyVao); } catch { }
                 if (_drawFbo != 0) try { _gl.DeleteFramebuffer(_drawFbo); } catch { }
                 if (_readFbo != 0) try { _gl.DeleteFramebuffer(_readFbo); } catch { }
@@ -1824,6 +2108,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _boundStructuredBuffers.Clear();
             _boundComputeOutputBuffers.Clear();
             _boundComputeOutputTextures.Clear();
+            _zeroFallbackTbo = 0;
+            _zeroFallbackTextures.Clear();
+            _zeroFallbackBuffer = 0;
+            _zeroFallbackUavBuffer = 0;
             _activeGraphicsPipeline = null;
             _activeComputePipeline = null;
             _activeAppendTarget = default;
@@ -2031,6 +2319,18 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
         }
     }
+
+    private enum ZeroFallbackReturnKind : byte
+    {
+        Float,
+        UInt,
+        SInt
+    }
+
+    private readonly record struct ZeroFallbackTextureKey(
+        uint Target,
+        bool IsShadowComparison,
+        ZeroFallbackReturnKind ReturnKind);
 
     private readonly record struct BoundVertexStream(GlBufferResource? Buffer, int Stride, int Offset);
     private readonly record struct BoundConstantBuffer(GpuBufferHandle Handle, int ByteOffset, int ByteSize);

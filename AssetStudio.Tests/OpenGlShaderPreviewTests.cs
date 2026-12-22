@@ -1410,6 +1410,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
 
         var input = device.CreateBuffer(new byte[128], PreviewBufferKind.StructuredShaderResource, structureStride: 4);
         var output = device.CreateComputeBuffer(4, 4);
+        var baselineMetrics = device.CaptureMemoryMetrics();
         var extraBuffer = device.CreateBuffer(PackVec4(1f, 1f, 1f, 1f), PreviewBufferKind.Constant, mutable: false);
         var extraTex = device.CreateTexture(
             new PreviewTextureDesc(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource),
@@ -1494,14 +1495,27 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.Equal(0, histPixels[2]);
         Assert.Equal(255, histPixels[3]);
 
+        device.ClearColor(rt, new NumericsVector4(1f, 0f, 1f, 1f));
         device.SetRenderPass(new PreviewRenderPassDesc(rt, default, cbPipeline, 0, 0, size, size));
         device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, extraBuffer);
         device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, default);
         device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, extraBuffer, 0, 16);
         device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 0, default, 0, 0);
         device.DestroyBuffer(extraBuffer);
+        var metricsBeforeCbFallback = device.CaptureMemoryMetrics();
         device.DrawIndexed(6);
+        Assert.Equal(metricsBeforeCbFallback, device.CaptureMemoryMetrics());
+        byte[] unboundCbPixels = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(size * size * 4, unboundCbPixels.Length);
+        for (int i = 0; i < unboundCbPixels.Length; i += 4)
+        {
+            Assert.Equal(0, unboundCbPixels[i]);
+            Assert.Equal(0, unboundCbPixels[i + 1]);
+            Assert.Equal(0, unboundCbPixels[i + 2]);
+            Assert.Equal(0, unboundCbPixels[i + 3]);
+        }
 
+        device.ClearColor(rt, new NumericsVector4(1f, 0f, 1f, 1f));
         device.SetRenderPass(new PreviewRenderPassDesc(rt, default, texPipeline, 0, 0, size, size));
         device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, extraTex);
         device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, extraSampler);
@@ -1509,17 +1523,52 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, default);
         device.DestroyTexture(extraTex);
         device.DestroySampler(extraSampler);
+        var metricsBeforeTexFallback = device.CaptureMemoryMetrics();
         device.DrawIndexed(6);
+        Assert.Equal(metricsBeforeTexFallback, device.CaptureMemoryMetrics());
+        byte[] unboundTexPixels = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(size * size * 4, unboundTexPixels.Length);
+        for (int i = 0; i < unboundTexPixels.Length; i += 4)
+        {
+            Assert.Equal(0, unboundTexPixels[i]);
+            Assert.Equal(0, unboundTexPixels[i + 1]);
+            Assert.Equal(255, unboundTexPixels[i + 2]);
+            Assert.InRange(unboundTexPixels[i + 3], 127, 128);
+        }
 
+        device.ClearColor(rt, new NumericsVector4(1f, 0f, 1f, 1f));
         device.SetRenderPass(new PreviewRenderPassDesc(rt, default, sbPipeline, 0, 0, size, size));
         device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 0, input);
         device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 0, default(GpuBufferHandle));
+        var metricsBeforeSbFallback = device.CaptureMemoryMetrics();
         device.DrawIndexed(6);
+        Assert.Equal(metricsBeforeSbFallback, device.CaptureMemoryMetrics());
+        byte[] unboundSbPixels = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(size * size * 4, unboundSbPixels.Length);
+        for (int i = 0; i < unboundSbPixels.Length; i += 4)
+        {
+            Assert.Equal(0, unboundSbPixels[i]);
+            Assert.Equal(0, unboundSbPixels[i + 1]);
+            Assert.Equal(0, unboundSbPixels[i + 2]);
+            Assert.Equal(255, unboundSbPixels[i + 3]);
+        }
 
+        device.ClearColor(rt, new NumericsVector4(1f, 0f, 1f, 1f));
+        device.SetRenderPass(new PreviewRenderPassDesc(rt, default, sbPipeline, 0, 0, size, size));
         device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 0, output);
         device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 0, default(GpuComputeBufferHandle));
         device.DrawIndexed(6);
+        byte[] unboundComputeSbPixels = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
+        for (int i = 0; i < unboundComputeSbPixels.Length; i += 4)
+        {
+            Assert.Equal(0, unboundComputeSbPixels[i]);
+            Assert.Equal(0, unboundComputeSbPixels[i + 1]);
+            Assert.Equal(0, unboundComputeSbPixels[i + 2]);
+            Assert.Equal(255, unboundComputeSbPixels[i + 3]);
+        }
 
+        device.ClearColor(rt, new NumericsVector4(1f, 0f, 1f, 1f));
+        device.SetRenderPass(new PreviewRenderPassDesc(rt, default, sbPipeline, 0, 0, size, size));
         if (extraAppend.IsValid)
         {
             device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 0, extraAppend);
@@ -1531,6 +1580,14 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         }
         device.DestroyTexture(extraOutTex);
         device.DrawIndexed(6);
+        byte[] unboundAppendSbPixels = device.ReadPixels(rt, size, size, PreviewTextureFormat.Rgba8Unorm);
+        for (int i = 0; i < unboundAppendSbPixels.Length; i += 4)
+        {
+            Assert.Equal(0, unboundAppendSbPixels[i]);
+            Assert.Equal(0, unboundAppendSbPixels[i + 1]);
+            Assert.Equal(0, unboundAppendSbPixels[i + 2]);
+            Assert.Equal(255, unboundAppendSbPixels[i + 3]);
+        }
 
         var greenCb = device.CreateBuffer(PackVec4(0f, 1f, 0f, 1f), PreviewBufferKind.Constant, mutable: false);
         device.ClearColor(rt, NumericsVector4.Zero);
@@ -1546,6 +1603,12 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
             Assert.Equal(0, finalPixels[i + 2]);
             Assert.Equal(255, finalPixels[i + 3]);
         }
+
+        device.DestroyBuffer(greenCb);
+        device.DestroyBuffer(vb);
+        device.DestroyBuffer(ib);
+        device.DestroyTexture(rt);
+        Assert.Equal(baselineMetrics, device.CaptureMemoryMetrics());
     }
 
     private static byte[] RunTgsmHistogramComputeAndSampleOnDevice(bool forceGl41Profile)
