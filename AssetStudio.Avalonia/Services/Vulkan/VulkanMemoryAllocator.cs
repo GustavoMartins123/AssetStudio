@@ -57,8 +57,20 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
     private readonly ulong _slabSize;
     private readonly ulong _oversizedThreshold;
     private readonly Dictionary<uint, List<MemorySlab>> _slabsByType = new();
-    private readonly Dictionary<ulong, bool> _dedicatedAllocations = new();
+    private readonly Dictionary<ulong, (bool IsMapped, ulong Size)> _dedicatedAllocations = new();
+    private ulong _totalAllocatedBytes;
     private bool _disposed;
+
+    internal long TotalAllocatedBytes
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return (long)Math.Min(_totalAllocatedBytes, (ulong)long.MaxValue);
+            }
+        }
+    }
 
     internal int SlabCount
     {
@@ -135,6 +147,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
             var slab = new MemorySlab(memoryTypeIndex, mem, newSlabSize, mapped);
             slabs.Add(slab);
+            _totalAllocatedBytes = SaturatingAdd(_totalAllocatedBytes, newSlabSize);
             if (!TryAllocateFromSlab(slab, reqSize, reqAlign, out var freshAlloc))
             {
                 throw new InvalidOperationException("Failed to suballocate from newly created Vulkan memory slab.");
@@ -166,7 +179,8 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                     CheckResult(mapRes == VK_SUCCESS ? -1 : mapRes, "vkMapMemory(Dedicated)");
                 }
             }
-            _dedicatedAllocations.Add(mem, mapped != null);
+            _dedicatedAllocations.Add(mem, (mapped != null, size));
+            _totalAllocatedBytes = SaturatingAdd(_totalAllocatedBytes, size);
             return new VulkanMemoryAllocation(mem, 0UL, size, memoryTypeIndex, mapped, null, isDedicated: true);
         }
     }
@@ -222,15 +236,16 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                 {
                     return;
                 }
-                if (!_dedicatedAllocations.Remove(allocation.Memory, out bool isMapped))
+                if (!_dedicatedAllocations.Remove(allocation.Memory, out var entry))
                 {
                     return;
                 }
-                if (isMapped)
+                if (entry.IsMapped)
                 {
                     _dev.UnmapMemory(_device, allocation.Memory);
                 }
                 _dev.FreeMemory(_device, allocation.Memory, null);
+                _totalAllocatedBytes = _totalAllocatedBytes > entry.Size ? _totalAllocatedBytes - entry.Size : 0UL;
             }
             return;
         }
@@ -300,7 +315,12 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
             }
             _dev.FreeMemory(_device, slab.Memory, null);
         }
+
+        _totalAllocatedBytes = _totalAllocatedBytes > slab.Size ? _totalAllocatedBytes - slab.Size : 0UL;
     }
+
+    private static ulong SaturatingAdd(ulong current, ulong delta) =>
+        ulong.MaxValue - current < delta ? ulong.MaxValue : current + delta;
 
     internal int TrimEmptySlabs()
     {
@@ -357,9 +377,9 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
 
             if (_device != 0)
             {
-                foreach (var (mem, isMapped) in _dedicatedAllocations)
+                foreach (var (mem, entry) in _dedicatedAllocations)
                 {
-                    if (isMapped)
+                    if (entry.IsMapped)
                     {
                         _dev.UnmapMemory(_device, mem);
                     }
@@ -367,6 +387,7 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
                 }
             }
             _dedicatedAllocations.Clear();
+            _totalAllocatedBytes = 0UL;
         }
     }
 }

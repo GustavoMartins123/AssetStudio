@@ -288,6 +288,8 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             ?? BuiltInPreviewProviderRegistration.CreateDefaultRegistry(externalMiddleware);
         _ownsSharedPreviewDevicePool = opt.SharedPreviewDevicePool == null;
         SharedPreviewDevicePool = opt.SharedPreviewDevicePool ?? new SharedPreviewDevicePool();
+        SharedPreviewDevicePool.AttachMemoryLedger(Scope.AdaptiveMemory.Ledger);
+        Scope.AttachSharedPreviewDevicePool(SharedPreviewDevicePool);
         ProjectSessionRegistry = new ProjectSessionRegistry(
             applicationScope: Scope,
             projectSessionFactory: CreateProjectSessionScope,
@@ -324,6 +326,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     public SharedPreviewDevicePool SharedPreviewDevicePool { get; }
     public ActiveSessionRegistry ActiveSessionRegistry => Scope.ActiveSessionRegistry;
     public MemoryBudgetTracker MemoryBudget => Scope.MemoryBudget;
+    public AdaptiveMemoryCoordinator AdaptiveMemory => Scope.AdaptiveMemory;
     public ResourceAccessCoordinator ResourceAccess => Scope.ResourceAccess;
     public ProjectSessionRegistry ProjectSessionRegistry { get; }
 
@@ -751,6 +754,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     {
         if (!_ownsSharedPreviewDevicePool)
         {
+            try { SharedPreviewDevicePool.AttachMemoryLedger(null); } catch { }
             return;
         }
 

@@ -65,7 +65,8 @@ public partial class MainWindow
                 ShowOriginalFile = item => ShowOriginalFile(item),
                 CaptureExecutionContextToken = () => CaptureCurrentExecutionToken(),
                 GetProjectSelectionState = () => _projectSessionScope?.Selection,
-                GetMemoryBudgetTracker = () => CompositionRoot?.Scope.MemoryBudget
+                GetMemoryBudgetTracker = () => CompositionRoot?.Scope.MemoryBudget,
+                GetAdaptiveMemoryCoordinator = () => CompositionRoot?.Scope.AdaptiveMemory
             },
             CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
     }

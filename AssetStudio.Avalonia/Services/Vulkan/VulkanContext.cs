@@ -60,6 +60,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal bool IsPipelineCacheDirty => Volatile.Read(ref _pipelineCacheDirty) != 0;
     internal void MarkPipelineCacheDirty() => Volatile.Write(ref _pipelineCacheDirty, 1);
     internal int TrimEmptyMemorySlabs() => _memoryAllocator.TrimEmptySlabs();
+    internal long AllocatedMemoryBytes => _memoryAllocator.TotalAllocatedBytes;
     internal int ActiveCommandSlot => _activeCommandSlot;
     internal VulkanMemoryAllocator MemoryAllocator => _memoryAllocator;
     internal InstanceDispatch InstanceApi => _inst;

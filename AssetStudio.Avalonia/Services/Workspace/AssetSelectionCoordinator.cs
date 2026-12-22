@@ -86,6 +86,7 @@ public sealed class AssetSelectionHostContext
     public Func<ExecutionContextToken>? CaptureExecutionContextToken { get; init; }
     public Func<ProjectSelectionState?>? GetProjectSelectionState { get; init; }
     public Func<MemoryBudgetTracker?>? GetMemoryBudgetTracker { get; init; }
+    public Func<AdaptiveMemoryCoordinator?>? GetAdaptiveMemoryCoordinator { get; init; }
 }
 
 public sealed class AssetSelectionCoordinator : IDisposable
@@ -98,6 +99,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
     private readonly AssetSelectionHostContext _host;
     private readonly IUiDispatcher _uiDispatcher;
     private readonly AssetGalleryThumbnailCache _galleryThumbnailCache = new();
+    private IDisposable? _thumbnailRecoveryRegistration;
     private readonly SemaphoreSlim _galleryDecodeSemaphore;
     private readonly ConcurrentDictionary<string, long> _galleryInFlightKeys = new(StringComparer.Ordinal);
     private readonly object _gallerySessionLock = new();
@@ -124,6 +126,12 @@ public sealed class AssetSelectionCoordinator : IDisposable
         _uiDispatcher = uiDispatcher ?? ImmediateUiDispatcher.Instance;
         var decodeConcurrency = Math.Max(2, Environment.ProcessorCount / 2);
         _galleryDecodeSemaphore = new SemaphoreSlim(decodeConcurrency, decodeConcurrency);
+        var adaptiveCoordinator = _host.GetAdaptiveMemoryCoordinator?.Invoke();
+        if (adaptiveCoordinator != null)
+        {
+            _thumbnailRecoveryRegistration = adaptiveCoordinator.RegisterRecoveryParticipant(
+                _galleryThumbnailCache.CreateRecoveryParticipant());
+        }
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -674,6 +682,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
         }
 
         CancelAndDisposeSearchDebounce();
+        Interlocked.Exchange(ref _thumbnailRecoveryRegistration, null)?.Dispose();
 
         try { _galleryDecodeSemaphore.Dispose(); } catch (ObjectDisposedException) { }
     }

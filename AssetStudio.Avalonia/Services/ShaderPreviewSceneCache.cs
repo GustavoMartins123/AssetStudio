@@ -775,6 +775,80 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
+    internal bool HasInFlightDecodes => !_state.InFlightReaders.IsEmpty || !_state.InFlightTextures.IsEmpty;
+
+    public long TrimToFraction(double retentionFactor) =>
+        TrimToFraction(retentionFactor, out _);
+
+    internal long TrimToFraction(double retentionFactor, out int itemsEvicted)
+    {
+        if (!double.IsFinite(retentionFactor))
+        {
+            throw new ArgumentOutOfRangeException(nameof(retentionFactor), retentionFactor, "Retention factor must be finite.");
+        }
+
+        double clamped = Math.Clamp(retentionFactor, 0.0, 1.0);
+        itemsEvicted = 0;
+        if (clamped >= 1.0)
+        {
+            return 0L;
+        }
+
+        long reclaimedBytes = 0L;
+        int evictedCount = 0;
+
+        lock (_state.ReaderLock)
+        {
+            int targetCount = clamped <= 0.0 ? 0 : (int)Math.Floor(_state.Readers.Count * clamped);
+            long targetBytes = clamped <= 0.0 ? 0L : (long)Math.Floor(Math.Max(0L, _state.ReaderBytes) * clamped);
+            while (_state.ReaderLru.Last is { } oldest
+                && (clamped <= 0.0 || _state.Readers.Count > targetCount || _state.ReaderBytes > targetBytes))
+            {
+                _state.ReaderLru.RemoveLast();
+                _state.Readers.Remove(oldest.Value.Key);
+                long entryBytes = Math.Max(0L, oldest.Value.ByteSize);
+                _state.ReaderBytes = Math.Max(0L, _state.ReaderBytes - entryBytes);
+                reclaimedBytes = SaturatingAdd(reclaimedBytes, entryBytes);
+                evictedCount++;
+            }
+
+            if (clamped <= 0.0)
+            {
+                _state.Readers.TrimExcess();
+                Interlocked.Increment(ref _state.ReaderClearGeneration);
+            }
+        }
+
+        lock (_state.TextureLock)
+        {
+            int targetCount = clamped <= 0.0 ? 0 : (int)Math.Floor(_state.Textures.Count * clamped);
+            long targetBytes = clamped <= 0.0 ? 0L : (long)Math.Floor(Math.Max(0L, _state.TextureBytes) * clamped);
+            while (_state.TextureLru.Last is { } oldest
+                && (clamped <= 0.0 || _state.Textures.Count > targetCount || _state.TextureBytes > targetBytes))
+            {
+                _state.TextureLru.RemoveLast();
+                _state.Textures.Remove(oldest.Value.Key);
+                long entryBytes = Math.Max(0L, oldest.Value.StoredByteSize);
+                RemoveTextureEntryStatsLocked(oldest.Value);
+                reclaimedBytes = SaturatingAdd(reclaimedBytes, entryBytes);
+                evictedCount++;
+            }
+
+            if (clamped <= 0.0)
+            {
+                _state.Textures.TrimExcess();
+                Interlocked.Increment(ref _state.TextureClearGeneration);
+                PruneDeadLiveTexturesLocked();
+            }
+        }
+
+        itemsEvicted = evictedCount;
+        return reclaimedBytes;
+    }
+
+    private static long SaturatingAdd(long current, long delta) =>
+        delta <= 0L ? current : (current > long.MaxValue - delta ? long.MaxValue : current + delta);
+
     private void StoreReader(ReaderCacheKey key, ShaderPreviewReader reader, long expectedGeneration)
     {
         long byteSize = EstimateReaderMemoryBytes(reader);

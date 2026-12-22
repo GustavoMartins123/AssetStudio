@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Analysis;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using AssetStudio.ExternalMiddleware;
@@ -427,11 +428,26 @@ public sealed class ApplicationScope : CompositionScopeBase
             taskCenterService.BudgetTracker = MemoryBudget;
         }
 
+        AdaptiveMemory = new AdaptiveMemoryCoordinator(
+            MemoryBudget,
+            sensor: new SystemMemorySensor(),
+            ownsTracker: false);
+        AdaptiveMemoryBridge = new AvaloniaAdaptiveMemoryBridge(
+            AdaptiveMemory,
+            MemoryBudget,
+            sharedDevicePool: null,
+            activeManagersProvider: () => ActiveSessionRegistry.GetSnapshot()
+                .Where(static s => !s.IsTearingDownOrDisposed)
+                .Select(static s => s.AssetsManager));
+
         TrackResource(taskCenter);
         if (ownsMemoryBudget)
         {
             TrackResource(MemoryBudget);
         }
+
+        TrackResource(AdaptiveMemory);
+        TrackResource(AdaptiveMemoryBridge);
     }
 
     public IClock Clock { get; }
@@ -454,7 +470,12 @@ public sealed class ApplicationScope : CompositionScopeBase
     public INotificationService Notifications { get; }
     public ActiveSessionRegistry ActiveSessionRegistry { get; }
     public MemoryBudgetTracker MemoryBudget { get; }
+    public AdaptiveMemoryCoordinator AdaptiveMemory { get; }
+    internal AvaloniaAdaptiveMemoryBridge AdaptiveMemoryBridge { get; }
     public ResourceAccessCoordinator ResourceAccess { get; }
+
+    internal void AttachSharedPreviewDevicePool(SharedPreviewDevicePool? sharedDevicePool) =>
+        AdaptiveMemoryBridge.AttachSharedDevicePool(sharedDevicePool);
 
     public RefCountedSharedResource<RenderDeviceScope>? SharedRenderDevice
     {
@@ -788,6 +809,8 @@ public sealed class ProjectSessionScope : CompositionScopeBase
     private List<WorkspaceScope>? _pendingTeardownWorkspaces;
     private List<Task>? _pendingTeardownTasks;
     private Task? _teardownTask;
+    private IDisposable? _adaptiveProjectRegistration;
+    private IDisposable? _shaderCacheRecoveryRegistration;
 
     public ProjectSessionScope(
         ApplicationScope applicationScope,
@@ -844,9 +867,37 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         _onAfterTeardown = onAfterTeardown;
         _teardownAwaitTimeout = teardownAwaitTimeout ?? TimeSpan.FromSeconds(5);
 
-        _applicationScope.RegisterChildScope(this);
-        _applicationScope.ActiveSessionRegistry.Register(this);
-        ProjectSessionMemoryReclaimer.CancelPendingReclaim();
+        var childScopeRegistered = false;
+        var sessionRegistered = false;
+        try
+        {
+            _applicationScope.RegisterChildScope(this);
+            childScopeRegistered = true;
+            _applicationScope.ActiveSessionRegistry.Register(this);
+            sessionRegistered = true;
+            _adaptiveProjectRegistration = _applicationScope.AdaptiveMemory.RegisterActiveProject();
+            _shaderCacheRecoveryRegistration = _applicationScope.AdaptiveMemory.RegisterRecoveryParticipant(
+                AvaloniaAdaptiveMemoryBridge.CreateShaderSceneCacheParticipant(
+                    $"ShaderPreviewSceneCache.{ScopeId}",
+                    ShaderSceneCache));
+            ProjectSessionMemoryReclaimer.CancelPendingReclaim();
+        }
+        catch
+        {
+            try { ReleaseShaderCacheRecoveryRegistration(); } catch { }
+            try { ReleaseAdaptiveProjectRegistration(); } catch { }
+            if (sessionRegistered)
+            {
+                try { _applicationScope.ActiveSessionRegistry.Unregister(this); } catch { }
+            }
+
+            if (childScopeRegistered)
+            {
+                try { _applicationScope.UnregisterChildScope(this); } catch { }
+            }
+
+            throw;
+        }
     }
 
     public string SessionId => ScopeId;
@@ -1319,6 +1370,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         SceneHierarchyState.Reset();
         NavigationHistory.Clear();
         var canResetGlobalState = !ActiveSessionRegistry.HasOtherActiveSessions(this);
+        ReleaseShaderCacheRecoveryRegistration();
         try { ShaderSceneCache.Clear(clearSharedSegmentCache: canResetGlobalState); } catch (Exception ex) { ReportDisposalError(ex); }
         lock (AssemblyLoader)
         {
@@ -1334,6 +1386,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         }
 
         _applicationScope.ActiveSessionRegistry.Unregister(this);
+        ReleaseAdaptiveProjectRegistration();
         DisposeSafely(SqliteIndexCache);
         if (!ActiveSessionRegistry.HasActiveSessions)
         {
@@ -1392,12 +1445,20 @@ public sealed class ProjectSessionScope : CompositionScopeBase
 
     protected override void OnAfterDispose()
     {
+        ReleaseShaderCacheRecoveryRegistration();
+        ReleaseAdaptiveProjectRegistration();
         _applicationScope.ActiveSessionRegistry.Unregister(this);
         if (!ActiveSessionRegistry.HasActiveSessions)
         {
             try { AssetStudio.Avalonia.Services.Lifecycle.OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions(); } catch (Exception ex) { ReportDisposalError(ex); }
         }
     }
+
+    private void ReleaseAdaptiveProjectRegistration() =>
+        Interlocked.Exchange(ref _adaptiveProjectRegistration, null)?.Dispose();
+
+    private void ReleaseShaderCacheRecoveryRegistration() =>
+        Interlocked.Exchange(ref _shaderCacheRecoveryRegistration, null)?.Dispose();
 
     private void ThrowIfBlockingNewWork()
     {

@@ -33,6 +33,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     internal void SubmitOffscreenFrame() => SubmitPendingCommands(waitForCompletion: false);
 
+    internal long AllocatedMemoryBytes => _disposed ? 0L : _context.AllocatedMemoryBytes;
+
     internal int TrimUnusedMemory()
     {
         if (_disposed)

@@ -282,7 +282,6 @@ public static class ProjectSessionMemoryReclaimer
     {
         TryExecute(static () => AssetsManager.TrimGlobalCaches());
         TryExecute(static () => AddressablesCatalogDependencyResolver.ClearCache());
-        TryExecute(static () => SerializedShaderPreview.ClearSharedSegmentCache());
         TryExecute(static () => ShaderPreviewSceneCache.Shared.Clear());
         TryExecute(static () => SpriteHelper.ClearAtlasCache());
         TryExecute(static () => AssetExportHelper.ClearShaderGuidCache());

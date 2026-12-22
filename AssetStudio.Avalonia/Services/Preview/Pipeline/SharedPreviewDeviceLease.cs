@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services.Preview.Pipeline
@@ -33,14 +34,34 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             public IShaderPreviewDevice Device { get; }
         }
 
+        private sealed class TrimmingDeviceEntry
+        {
+            public TrimmingDeviceEntry(PooledDeviceEntry entry, long invalidationEpoch)
+            {
+                Entry = entry;
+                InvalidationEpoch = invalidationEpoch;
+            }
+
+            public PooledDeviceEntry Entry { get; }
+            public long InvalidationEpoch { get; }
+            public bool Invalidated { get; set; }
+        }
+
         private readonly object _poolLock = new();
         private readonly Dictionary<SharedPreviewDeviceKey, Stack<PooledDeviceEntry>> _idleDevices = new();
+        private readonly Dictionary<long, TrimmingDeviceEntry> _trimmingDevices = new();
+        private readonly Dictionary<long, IShaderPreviewDevice> _activeLeasedDevices = new();
+        private readonly Dictionary<long, int> _activeDeviceRefCounts = new();
+        private readonly Dictionary<long, TrackedResourceHandle> _deviceLedgerHandles = new();
+        private readonly Dictionary<long, ResourcePinLease> _activeDevicePins = new();
         private readonly Func<SharedPreviewDeviceKey, IShaderPreviewDevice> _deviceFactory;
         private readonly Func<bool> _isAvailableProbe;
         private readonly Func<ShaderPreviewBackendKind?> _preferredBackendProbe;
         private readonly Func<string?> _preferredBackendNameProbe;
+        private ConsolidatedMemoryLedger? _memoryLedger;
 
         private long _nextDeviceInstanceId;
+        private long _invalidationEpoch;
         private long _deviceCreationCount;
         private long _leaseAcquireCount;
         private long _leaseReuseCount;
@@ -107,6 +128,239 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         internal ShaderPreviewBackendKind? PreferredBackend => _preferredBackendProbe();
         internal string? PreferredBackendName => _preferredBackendNameProbe();
 
+        public void AttachMemoryLedger(ConsolidatedMemoryLedger? ledger)
+        {
+            List<ResourcePinLease> pinsToDispose;
+            List<TrackedResourceHandle> handlesToDispose;
+            lock (_poolLock)
+            {
+                if (ReferenceEquals(_memoryLedger, ledger))
+                {
+                    return;
+                }
+
+                pinsToDispose = new List<ResourcePinLease>(_activeDevicePins.Values);
+                handlesToDispose = new List<TrackedResourceHandle>(_deviceLedgerHandles.Values);
+                _activeDevicePins.Clear();
+                _deviceLedgerHandles.Clear();
+                _memoryLedger = ledger;
+
+                if (ledger != null && !IsDisposed)
+                {
+                    foreach (var stack in _idleDevices.Values)
+                    {
+                        foreach (var entry in stack)
+                        {
+                            var handle = ledger.Track(
+                                CreateDeviceAccountingKey(entry.InstanceId),
+                                MemoryBudgetCategory.GraphicsResources,
+                                ResourcePriority.VisibleScene,
+                                EstimateDeviceVramBytes(entry.Device),
+                                startPinned: false);
+                            _deviceLedgerHandles[entry.InstanceId] = handle;
+                        }
+                    }
+
+                    foreach (var trimming in _trimmingDevices.Values)
+                    {
+                        if (trimming.Invalidated || trimming.InvalidationEpoch != _invalidationEpoch)
+                        {
+                            continue;
+                        }
+
+                        var handle = ledger.Track(
+                            CreateDeviceAccountingKey(trimming.Entry.InstanceId),
+                            MemoryBudgetCategory.GraphicsResources,
+                            ResourcePriority.VisibleScene,
+                            EstimateDeviceVramBytes(trimming.Entry.Device),
+                            startPinned: false);
+                        _deviceLedgerHandles[trimming.Entry.InstanceId] = handle;
+                    }
+
+                    foreach (var (instanceId, device) in _activeLeasedDevices)
+                    {
+                        var handle = ledger.Track(
+                            CreateDeviceAccountingKey(instanceId),
+                            MemoryBudgetCategory.GraphicsResources,
+                            ResourcePriority.VisibleScene,
+                            EstimateDeviceVramBytes(device),
+                            startPinned: false);
+                        _deviceLedgerHandles[instanceId] = handle;
+                        if (_activeDeviceRefCounts.TryGetValue(instanceId, out int refCount) && refCount > 0)
+                        {
+                            _activeDevicePins[instanceId] = handle.Pin();
+                        }
+                    }
+                }
+            }
+
+            DisposePinsAndHandles(pinsToDispose, handlesToDispose);
+        }
+
+        public MemoryRecoveryResult TrimIdleUnreferencedResources(bool aggressive)
+        {
+            var entriesToEvict = new List<(PooledDeviceEntry Entry, TrackedResourceHandle? Handle)>();
+            var vulkanToTrim = new List<TrimmingDeviceEntry>();
+            int skippedPinned = 0;
+
+            lock (_poolLock)
+            {
+                if (IsDisposed)
+                {
+                    return new MemoryRecoveryResult(0L, 0, 0, SpilledToDisk: false);
+                }
+
+                long capturedEpoch = _invalidationEpoch;
+                var emptyKeys = new List<SharedPreviewDeviceKey>();
+                foreach (var kvp in _idleDevices)
+                {
+                    var retained = new Stack<PooledDeviceEntry>();
+                    while (kvp.Value.Count > 0)
+                    {
+                        var entry = kvp.Value.Pop();
+                        if (IsEntryInUseOrPinnedLocked(entry.InstanceId))
+                        {
+                            skippedPinned++;
+                            retained.Push(entry);
+                            continue;
+                        }
+
+                        if (aggressive)
+                        {
+                            _deviceLedgerHandles.TryGetValue(entry.InstanceId, out var handle);
+                            _deviceLedgerHandles.Remove(entry.InstanceId);
+                            entriesToEvict.Add((entry, handle));
+                        }
+                        else if (entry.Device is VulkanPreviewDevice)
+                        {
+                            var trimming = new TrimmingDeviceEntry(entry, capturedEpoch);
+                            _trimmingDevices[entry.InstanceId] = trimming;
+                            vulkanToTrim.Add(trimming);
+                        }
+                        else
+                        {
+                            retained.Push(entry);
+                        }
+                    }
+
+                    while (retained.Count > 0)
+                    {
+                        kvp.Value.Push(retained.Pop());
+                    }
+
+                    if (kvp.Value.Count == 0)
+                    {
+                        emptyKeys.Add(kvp.Key);
+                    }
+                }
+
+                for (int i = 0; i < emptyKeys.Count; i++)
+                {
+                    _idleDevices.Remove(emptyKeys[i]);
+                }
+            }
+
+            long reclaimedBytes = 0L;
+            int itemsEvicted = 0;
+
+            for (int i = 0; i < entriesToEvict.Count; i++)
+            {
+                var (entry, handle) = entriesToEvict[i];
+                long bytesBefore = EstimateDeviceVramBytes(entry.Device);
+                if (entry.Device is VulkanPreviewDevice vk)
+                {
+                    try { vk.TrimUnusedMemory(); } catch { }
+                }
+
+                handle?.Dispose();
+                Interlocked.Increment(ref _deviceDiscardCount);
+                DisposeDeviceSafely(entry.Device);
+                reclaimedBytes = SaturatingAdd(reclaimedBytes, bytesBefore);
+                itemsEvicted++;
+            }
+
+            for (int i = 0; i < vulkanToTrim.Count; i++)
+            {
+                var trimming = vulkanToTrim[i];
+                var entry = trimming.Entry;
+                var vk = (VulkanPreviewDevice)entry.Device;
+                long beforeBytes = 0L;
+                long afterBytes = 0L;
+                int slabsFreed = 0;
+                bool trimCompleted = false;
+                bool disposeNow = false;
+                TrackedResourceHandle? handleToDispose = null;
+
+                try
+                {
+                    beforeBytes = EstimateDeviceVramBytes(vk);
+                    if (!IsDisposed)
+                    {
+                        try
+                        {
+                            slabsFreed = vk.TrimUnusedMemory();
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    afterBytes = EstimateDeviceVramBytes(vk);
+                    trimCompleted = true;
+                }
+                finally
+                {
+                    lock (_poolLock)
+                    {
+                        _trimmingDevices.Remove(entry.InstanceId);
+                        if (IsDisposed || trimming.Invalidated || trimming.InvalidationEpoch != _invalidationEpoch)
+                        {
+                            disposeNow = true;
+                            if (_deviceLedgerHandles.Remove(entry.InstanceId, out var currentHandle))
+                            {
+                                handleToDispose = currentHandle;
+                            }
+                        }
+                        else
+                        {
+                            if (trimCompleted && _deviceLedgerHandles.TryGetValue(entry.InstanceId, out var currentHandle))
+                            {
+                                currentHandle.UpdateBytes(afterBytes);
+                            }
+
+                            if (!_idleDevices.TryGetValue(entry.Key, out var stack))
+                            {
+                                stack = new Stack<PooledDeviceEntry>();
+                                _idleDevices[entry.Key] = stack;
+                            }
+
+                            stack.Push(entry);
+                        }
+                    }
+                }
+
+                if (disposeNow)
+                {
+                    handleToDispose?.Dispose();
+                    Interlocked.Increment(ref _deviceDiscardCount);
+                    DisposeDeviceSafely(entry.Device);
+                    reclaimedBytes = SaturatingAdd(reclaimedBytes, beforeBytes);
+                    itemsEvicted++;
+                }
+                else
+                {
+                    long delta = Math.Max(0L, beforeBytes - afterBytes);
+                    reclaimedBytes = SaturatingAdd(reclaimedBytes, delta);
+                    if (slabsFreed > 0)
+                    {
+                        itemsEvicted += slabsFreed;
+                    }
+                }
+            }
+
+            return new MemoryRecoveryResult(reclaimedBytes, itemsEvicted, skippedPinned, SpilledToDisk: false);
+        }
+
         public SharedPreviewDeviceLease AcquireLease(SharedPreviewDeviceKey key = default)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -118,6 +372,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 if (_idleDevices.TryGetValue(key, out var stack) && stack.Count > 0)
                 {
                     reused = stack.Pop();
+                    MarkDeviceLeasedLocked(reused.InstanceId, reused.Device);
                 }
             }
 
@@ -132,6 +387,17 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             var createdDevice = _deviceFactory(key)
                 ?? throw new InvalidOperationException("SharedPreviewDevicePool device factory returned null.");
             var instanceId = Interlocked.Increment(ref _nextDeviceInstanceId);
+            lock (_poolLock)
+            {
+                if (IsDisposed)
+                {
+                    DisposeDeviceSafely(createdDevice);
+                    throw new ObjectDisposedException(nameof(SharedPreviewDevicePool));
+                }
+
+                MarkDeviceLeasedLocked(instanceId, createdDevice);
+            }
+
             Interlocked.Increment(ref _deviceCreationCount);
             Interlocked.Increment(ref _leaseAcquireCount);
             Interlocked.Increment(ref _activeLeaseCount);
@@ -145,11 +411,16 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         public void InvalidateAll()
         {
             List<PooledDeviceEntry> toDispose;
+            List<TrackedResourceHandle> handlesToDispose;
+            List<ResourcePinLease> pinsToDispose;
             lock (_poolLock)
             {
+                _invalidationEpoch++;
                 toDispose = DrainAllIdleLocked();
+                (pinsToDispose, handlesToDispose) = DetachLedgerTrackingForEntriesLocked(toDispose);
             }
 
+            DisposePinsAndHandles(pinsToDispose, handlesToDispose);
             for (int i = 0; i < toDispose.Count; i++)
             {
                 Interlocked.Increment(ref _deviceDiscardCount);
@@ -160,6 +431,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         public void InvalidateBackend(ShaderPreviewBackendKind backendKind)
         {
             var toDispose = new List<PooledDeviceEntry>();
+            List<TrackedResourceHandle> handlesToDispose;
+            List<ResourcePinLease> pinsToDispose;
             lock (_poolLock)
             {
                 var remainingKeys = new List<SharedPreviewDeviceKey>();
@@ -194,8 +467,19 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 {
                     _idleDevices.Remove(remainingKeys[i]);
                 }
+
+                foreach (var trimming in _trimmingDevices.Values)
+                {
+                    if (trimming.Entry.Device.BackendKind == backendKind)
+                    {
+                        trimming.Invalidated = true;
+                    }
+                }
+
+                (pinsToDispose, handlesToDispose) = DetachLedgerTrackingForEntriesLocked(toDispose);
             }
 
+            DisposePinsAndHandles(pinsToDispose, handlesToDispose);
             for (int i = 0; i < toDispose.Count; i++)
             {
                 Interlocked.Increment(ref _deviceDiscardCount);
@@ -211,31 +495,56 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         {
             Interlocked.Decrement(ref _activeLeaseCount);
 
-            if (faulted || IsDisposed)
-            {
-                Interlocked.Increment(ref _deviceDiscardCount);
-                DisposeDeviceSafely(device);
-                return;
-            }
+            ResourcePinLease? pinToDispose = null;
+            TrackedResourceHandle? handleToDispose = null;
+            bool disposeNow = faulted || IsDisposed;
 
-            bool disposeNow = false;
             lock (_poolLock)
             {
-                if (IsDisposed)
+                int remainingRefCount = DecrementDeviceRefCountLocked(instanceId);
+                if (disposeNow || IsDisposed)
                 {
                     disposeNow = true;
+                    _activeLeasedDevices.Remove(instanceId);
+                    _activeDeviceRefCounts.Remove(instanceId);
+                    if (_activeDevicePins.Remove(instanceId, out var activePin))
+                    {
+                        pinToDispose = activePin;
+                    }
+
+                    if (_deviceLedgerHandles.Remove(instanceId, out var handle))
+                    {
+                        handleToDispose = handle;
+                    }
                 }
                 else
                 {
-                    if (!_idleDevices.TryGetValue(key, out var stack))
+                    if (remainingRefCount == 0)
                     {
-                        stack = new Stack<PooledDeviceEntry>();
-                        _idleDevices[key] = stack;
-                    }
+                        _activeLeasedDevices.Remove(instanceId);
+                        if (_activeDevicePins.Remove(instanceId, out var activePin))
+                        {
+                            pinToDispose = activePin;
+                        }
 
-                    stack.Push(new PooledDeviceEntry(instanceId, key, device));
+                        if (_deviceLedgerHandles.TryGetValue(instanceId, out var handle))
+                        {
+                            handle.UpdateBytes(EstimateDeviceVramBytes(device));
+                        }
+
+                        if (!_idleDevices.TryGetValue(key, out var stack))
+                        {
+                            stack = new Stack<PooledDeviceEntry>();
+                            _idleDevices[key] = stack;
+                        }
+
+                        stack.Push(new PooledDeviceEntry(instanceId, key, device));
+                    }
                 }
             }
+
+            pinToDispose?.Dispose();
+            handleToDispose?.Dispose();
 
             if (disposeNow)
             {
@@ -252,14 +561,128 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
 
             List<PooledDeviceEntry> toDispose;
+            List<ResourcePinLease> pinsToDispose;
+            List<TrackedResourceHandle> handlesToDispose;
             lock (_poolLock)
             {
                 toDispose = DrainAllIdleLocked();
+                pinsToDispose = new List<ResourcePinLease>(_activeDevicePins.Values);
+                handlesToDispose = new List<TrackedResourceHandle>(_deviceLedgerHandles.Values);
+                _activeDevicePins.Clear();
+                _deviceLedgerHandles.Clear();
+                _activeLeasedDevices.Clear();
+                _activeDeviceRefCounts.Clear();
+                _trimmingDevices.Clear();
+                _memoryLedger = null;
             }
 
+            DisposePinsAndHandles(pinsToDispose, handlesToDispose);
             for (int i = 0; i < toDispose.Count; i++)
             {
                 DisposeDeviceSafely(toDispose[i].Device);
+            }
+        }
+
+        private static ResourceAccountingKey CreateDeviceAccountingKey(long instanceId) =>
+            new("gpu-device", $"pool-{instanceId}");
+
+        private static long EstimateDeviceVramBytes(IShaderPreviewDevice device) =>
+            device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+
+        private static long SaturatingAdd(long current, long delta) =>
+            delta <= 0L ? current : (current > long.MaxValue - delta ? long.MaxValue : current + delta);
+
+        private bool IsEntryInUseOrPinnedLocked(long instanceId)
+        {
+            if (_activeDeviceRefCounts.TryGetValue(instanceId, out int refCount) && refCount > 0)
+            {
+                return true;
+            }
+
+            return _memoryLedger != null && _memoryLedger.IsPinned(CreateDeviceAccountingKey(instanceId));
+        }
+
+        private void MarkDeviceLeasedLocked(long instanceId, IShaderPreviewDevice device)
+        {
+            _activeLeasedDevices[instanceId] = device;
+            _activeDeviceRefCounts.TryGetValue(instanceId, out int currentCount);
+            _activeDeviceRefCounts[instanceId] = currentCount + 1;
+
+            if (_memoryLedger == null)
+            {
+                return;
+            }
+
+            long vramBytes = EstimateDeviceVramBytes(device);
+            if (!_deviceLedgerHandles.TryGetValue(instanceId, out var handle))
+            {
+                handle = _memoryLedger.Track(
+                    CreateDeviceAccountingKey(instanceId),
+                    MemoryBudgetCategory.GraphicsResources,
+                    ResourcePriority.VisibleScene,
+                    vramBytes,
+                    startPinned: false);
+                _deviceLedgerHandles[instanceId] = handle;
+            }
+            else
+            {
+                handle.Touch();
+                handle.UpdateBytes(vramBytes);
+            }
+
+            if (!_activeDevicePins.ContainsKey(instanceId))
+            {
+                _activeDevicePins[instanceId] = handle.Pin();
+            }
+        }
+
+        private int DecrementDeviceRefCountLocked(long instanceId)
+        {
+            if (!_activeDeviceRefCounts.TryGetValue(instanceId, out int currentCount) || currentCount <= 1)
+            {
+                _activeDeviceRefCounts.Remove(instanceId);
+                return 0;
+            }
+
+            int updated = currentCount - 1;
+            _activeDeviceRefCounts[instanceId] = updated;
+            return updated;
+        }
+
+        private (List<ResourcePinLease> Pins, List<TrackedResourceHandle> Handles) DetachLedgerTrackingForEntriesLocked(
+            List<PooledDeviceEntry> entries)
+        {
+            var pins = new List<ResourcePinLease>();
+            var handles = new List<TrackedResourceHandle>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                long id = entries[i].InstanceId;
+                if (_activeDevicePins.Remove(id, out var pin))
+                {
+                    pins.Add(pin);
+                }
+
+                if (_deviceLedgerHandles.Remove(id, out var handle))
+                {
+                    handles.Add(handle);
+                }
+            }
+
+            return (pins, handles);
+        }
+
+        private static void DisposePinsAndHandles(
+            List<ResourcePinLease> pins,
+            List<TrackedResourceHandle> handles)
+        {
+            for (int i = 0; i < pins.Count; i++)
+            {
+                pins[i].Dispose();
+            }
+
+            for (int i = 0; i < handles.Count; i++)
+            {
+                handles[i].Dispose();
             }
         }
 

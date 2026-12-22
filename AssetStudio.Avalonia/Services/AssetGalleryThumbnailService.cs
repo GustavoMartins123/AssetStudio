@@ -113,6 +113,149 @@ public sealed class AssetGalleryThumbnailCache
         }
     }
 
+    public int TrimToCount(int maxEntries) =>
+        TrimToCountCore(maxEntries).EvictedCount;
+
+    public int TrimToFraction(double retentionFactor) =>
+        TrimToFractionCore(retentionFactor).EvictedCount;
+
+    public int ClearAll() =>
+        ClearAllCore().EvictedCount;
+
+    public IMemoryRecoveryParticipant CreateRecoveryParticipant(string name = "AssetGalleryThumbnailCache")
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return new ThumbnailCacheRecoveryParticipant(this, name);
+    }
+
+    private (int EvictedCount, long ReclaimedBytes) TrimToCountCore(int maxEntries)
+    {
+        if (maxEntries < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntries), maxEntries, "Maximum thumbnail entry count cannot be negative.");
+        }
+
+        (int evicted, long reclaimedBytes) result;
+        lock (_gate)
+        {
+            result = TrimToCountLocked(maxEntries);
+        }
+
+        if (result.evicted > 0)
+        {
+            Interlocked.Add(ref _evictions, result.evicted);
+        }
+
+        return result;
+    }
+
+    private (int EvictedCount, long ReclaimedBytes) TrimToFractionCore(double retentionFactor)
+    {
+        if (!double.IsFinite(retentionFactor))
+        {
+            throw new ArgumentOutOfRangeException(nameof(retentionFactor), retentionFactor, "Retention factor must be finite.");
+        }
+
+        double clamped = Math.Clamp(retentionFactor, 0.0, 1.0);
+        if (clamped >= 1.0)
+        {
+            return (0, 0L);
+        }
+
+        (int evicted, long reclaimedBytes) result;
+        lock (_gate)
+        {
+            int targetCount = clamped <= 0.0 ? 0 : (int)Math.Floor(_map.Count * clamped);
+            result = TrimToCountLocked(targetCount);
+        }
+
+        if (result.evicted > 0)
+        {
+            Interlocked.Add(ref _evictions, result.evicted);
+        }
+
+        return result;
+    }
+
+    private (int EvictedCount, long ReclaimedBytes) TrimToCountLocked(int maxEntries)
+    {
+        int evicted = 0;
+        long reclaimedBytes = 0L;
+        while (_map.Count > maxEntries && _lru.Last != null)
+        {
+            var victim = _lru.Last;
+            _lru.RemoveLast();
+            _map.Remove(victim.Value.Key);
+            reclaimedBytes = SaturatingAdd(reclaimedBytes, EstimateEntryBytes(victim.Value.Value));
+            evicted++;
+        }
+
+        return (evicted, reclaimedBytes);
+    }
+
+    private (int EvictedCount, long ReclaimedBytes) ClearAllCore()
+    {
+        int evicted = 0;
+        long reclaimedBytes = 0L;
+        lock (_gate)
+        {
+            for (var node = _lru.First; node != null; node = node.Next)
+            {
+                reclaimedBytes = SaturatingAdd(reclaimedBytes, EstimateEntryBytes(node.Value.Value));
+                evicted++;
+            }
+
+            _map.Clear();
+            _lru.Clear();
+        }
+
+        if (evicted > 0)
+        {
+            Interlocked.Add(ref _evictions, evicted);
+        }
+
+        return (evicted, reclaimedBytes);
+    }
+
+    private static long EstimateEntryBytes(AssetGalleryThumbnailResult value) =>
+        value.PngBytes?.LongLength ?? 0L;
+
+    private static long SaturatingAdd(long current, long delta) =>
+        delta <= 0L ? current : (current > long.MaxValue - delta ? long.MaxValue : current + delta);
+
+    private sealed class ThumbnailCacheRecoveryParticipant : IMemoryRecoveryParticipant
+    {
+        private readonly AssetGalleryThumbnailCache _cache;
+
+        public ThumbnailCacheRecoveryParticipant(AssetGalleryThumbnailCache cache, string name)
+        {
+            _cache = cache;
+            Name = name;
+        }
+
+        public string Name { get; }
+        public MemoryBudgetCategory Category => MemoryBudgetCategory.Thumbnails;
+        public ResourcePriority Priority => ResourcePriority.Prefetch;
+        public MemoryRecoveryAction SupportedActions =>
+            MemoryRecoveryAction.ReleaseOffViewportThumbnails | MemoryRecoveryAction.ShrinkUnusedCaches;
+
+        public MemoryRecoveryResult ExecuteRecovery(MemoryRecoveryContext context)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+            if (context.PressureLevel == MemoryPressureLevel.Critical && context.CacheRetentionFactor <= 0.0)
+            {
+                var (clearedCount, clearedBytes) = _cache.ClearAllCore();
+                return new MemoryRecoveryResult(clearedBytes, clearedCount, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            double factor = double.IsFinite(context.CacheRetentionFactor)
+                ? Math.Clamp(context.CacheRetentionFactor, 0.0, 1.0)
+                : 1.0;
+            var (evicted, reclaimed) = _cache.TrimToFractionCore(factor);
+            return new MemoryRecoveryResult(reclaimed, evicted, SkippedPinnedItems: 0, SpilledToDisk: false);
+        }
+    }
+
     public static bool SupportsVisualThumbnail(ClassIDType type) =>
         type is ClassIDType.Texture2D or ClassIDType.Sprite or ClassIDType.Material;
 
