@@ -40,11 +40,21 @@ namespace AssetStudio.Tests
         public double MedianMs { get; init; }
         public double MeanMs { get; init; }
         public double P95Ms { get; init; }
+        public double P99Ms { get; init; }
         public double MaxMs { get; init; }
         public double IqrMs { get; init; }
+        public long? AllocatedBytesPerOperation { get; init; }
+        public long? AllocatedBytesMean { get; init; }
         public double[] SamplesMs { get; init; } = Array.Empty<double>();
+        public long[]? AllocatedBytesSamples { get; init; }
 
-        public static BenchmarkMetricStats Compute(string name, IReadOnlyList<double> samplesMs)
+        public static BenchmarkMetricStats Compute(string name, IReadOnlyList<double> samplesMs) =>
+            Compute(name, samplesMs, allocatedBytesSamples: null);
+
+        public static BenchmarkMetricStats Compute(
+            string name,
+            IReadOnlyList<double> samplesMs,
+            IReadOnlyList<long>? allocatedBytesSamples)
         {
             if (samplesMs == null || samplesMs.Count == 0)
             {
@@ -56,7 +66,19 @@ namespace AssetStudio.Tests
             var q1 = Percentile(sorted, 0.25);
             var q3 = Percentile(sorted, 0.75);
             var p95 = Percentile(sorted, 0.95);
+            var p99 = Percentile(sorted, 0.99);
             var mean = sorted.Average();
+
+            long? allocPerOp = null;
+            long? allocMean = null;
+            long[]? allocArray = null;
+            if (allocatedBytesSamples != null && allocatedBytesSamples.Count > 0)
+            {
+                allocArray = allocatedBytesSamples.Select(static a => Math.Max(0L, a)).ToArray();
+                var sortedAlloc = allocArray.OrderBy(static a => a).ToArray();
+                allocPerOp = (long)Math.Round(PercentileLong(sortedAlloc, 0.50));
+                allocMean = (long)Math.Round(sortedAlloc.Average());
+            }
 
             return new BenchmarkMetricStats
             {
@@ -66,13 +88,36 @@ namespace AssetStudio.Tests
                 MedianMs = Math.Round(median, 3),
                 MeanMs = Math.Round(mean, 3),
                 P95Ms = Math.Round(p95, 3),
+                P99Ms = Math.Round(p99, 3),
                 MaxMs = Math.Round(sorted[^1], 3),
                 IqrMs = Math.Round(Math.Max(0.0, q3 - q1), 3),
-                SamplesMs = samplesMs.Select(static s => Math.Round(s, 3)).ToArray()
+                AllocatedBytesPerOperation = allocPerOp,
+                AllocatedBytesMean = allocMean,
+                SamplesMs = samplesMs.Select(static s => Math.Round(s, 3)).ToArray(),
+                AllocatedBytesSamples = allocArray
             };
         }
 
         private static double Percentile(double[] sorted, double p)
+        {
+            if (sorted.Length == 1)
+            {
+                return sorted[0];
+            }
+
+            var rank = p * (sorted.Length - 1);
+            var lower = (int)Math.Floor(rank);
+            var upper = (int)Math.Ceiling(rank);
+            if (lower == upper)
+            {
+                return sorted[lower];
+            }
+
+            var weight = rank - lower;
+            return sorted[lower] + ((sorted[upper] - sorted[lower]) * weight);
+        }
+
+        private static double PercentileLong(long[] sorted, double p)
         {
             if (sorted.Length == 1)
             {
@@ -118,13 +163,35 @@ namespace AssetStudio.Tests
         public int MeasuredIterations { get; init; }
     }
 
+    public sealed class BenchmarkMemoryTelemetrySnapshot
+    {
+        public long WorkingSetBytes { get; init; }
+        public long PrivateMemoryBytes { get; init; }
+        public long PeakWorkingSetBytes { get; init; }
+        public long ManagedHeapBytes { get; init; }
+        public long LargeObjectHeapBytes { get; init; }
+        public long LargeObjectHeapFragmentationBytes { get; init; }
+        public int ProcessHandleCount { get; init; }
+        public long? VideoMemoryUsageBytes { get; init; }
+        public long? VideoMemoryBudgetBytes { get; init; }
+        public string? VideoMemoryAdapterName { get; init; }
+        public bool? VideoMemoryIsSoftwareAdapter { get; init; }
+    }
+
     public sealed class BenchmarkResourceUsage
     {
         public long PeakWorkingSetBytes { get; init; }
         public long MaxObservedWorkingSetBytes { get; init; }
+        public long PrivateMemoryBytes { get; init; }
         public long ManagedHeapBytesBeforeWarmOpen { get; init; }
         public long ManagedHeapBytesAfterWarmOpen { get; init; }
         public long ManagedHeapDeltaBytes { get; init; }
+        public long LargeObjectHeapBytes { get; init; }
+        public long LargeObjectHeapFragmentationBytes { get; init; }
+        public int ProcessHandleCount { get; init; }
+        public long AllocatedBytesPerOperation { get; init; }
+        public long? VideoMemoryUsageBytes { get; init; }
+        public long? VideoMemoryBudgetBytes { get; init; }
         public long SqliteDatabaseBytes { get; init; }
         public long MmapSidecarBytes { get; init; }
         public long TotalCacheBytes { get; init; }
@@ -206,8 +273,8 @@ namespace AssetStudio.Tests
             sb.AppendLine();
             sb.AppendLine("## Latency Summary (ms)");
             sb.AppendLine();
-            sb.AppendLine("| Stage | Median (ms) | Min (ms) | P95 (ms) | Max (ms) | IQR (ms) |");
-            sb.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: |");
+            sb.AppendLine("| Stage | Median (ms) | Min (ms) | P95 (ms) | P99 (ms) | Max (ms) | IQR (ms) | Alloc/op |");
+            sb.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
             AppendMetricRow(sb, ColdScanAndIndex);
             AppendMetricRow(sb, WarmReopenEndToEnd);
             AppendMetricRow(sb, WarmCacheLoadOnly);
@@ -227,7 +294,14 @@ namespace AssetStudio.Tests
             sb.AppendLine("| Metric | Value |");
             sb.AppendLine("| --- | ---: |");
             sb.AppendLine($"| Peak working set | {CacheObservabilityService.FormatBytes(Resources.PeakWorkingSetBytes)} |");
+            sb.AppendLine($"| Private memory | {CacheObservabilityService.FormatBytes(Resources.PrivateMemoryBytes)} |");
             sb.AppendLine($"| Managed heap delta (warm open) | {CacheObservabilityService.FormatBytes(Resources.ManagedHeapDeltaBytes)} |");
+            sb.AppendLine($"| Large object heap (LOH) | {CacheObservabilityService.FormatBytes(Resources.LargeObjectHeapBytes)} |");
+            sb.AppendLine($"| LOH fragmentation | {CacheObservabilityService.FormatBytes(Resources.LargeObjectHeapFragmentationBytes)} |");
+            sb.AppendLine($"| Process handle count | {Resources.ProcessHandleCount.ToString(CultureInfo.InvariantCulture)} |");
+            sb.AppendLine($"| Allocated bytes / op (round median) | {CacheObservabilityService.FormatBytes(Resources.AllocatedBytesPerOperation)} |");
+            sb.AppendLine($"| OS VRAM usage | {(Resources.VideoMemoryUsageBytes.HasValue ? CacheObservabilityService.FormatBytes(Resources.VideoMemoryUsageBytes.Value) : "N/A")} |");
+            sb.AppendLine($"| OS VRAM budget | {(Resources.VideoMemoryBudgetBytes.HasValue ? CacheObservabilityService.FormatBytes(Resources.VideoMemoryBudgetBytes.Value) : "N/A")} |");
             sb.AppendLine($"| SQLite index DB bytes | {CacheObservabilityService.FormatBytes(Resources.SqliteDatabaseBytes)} |");
             sb.AppendLine($"| Mmap .idx sidecar bytes | {CacheObservabilityService.FormatBytes(Resources.MmapSidecarBytes)} |");
             sb.AppendLine($"| Total cache bytes | {CacheObservabilityService.FormatBytes(Resources.TotalCacheBytes)} |");
@@ -261,9 +335,12 @@ namespace AssetStudio.Tests
 
         private static void AppendMetricRow(StringBuilder sb, BenchmarkMetricStats metric)
         {
+            var allocText = metric.AllocatedBytesPerOperation.HasValue
+                ? CacheObservabilityService.FormatBytes(metric.AllocatedBytesPerOperation.Value)
+                : "N/A";
             sb.AppendLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"| {metric.Name} | {metric.MedianMs:0.###} | {metric.MinMs:0.###} | {metric.P95Ms:0.###} | {metric.MaxMs:0.###} | {metric.IqrMs:0.###} |"));
+                $"| {metric.Name} | {metric.MedianMs:0.###} | {metric.MinMs:0.###} | {metric.P95Ms:0.###} | {metric.P99Ms:0.###} | {metric.MaxMs:0.###} | {metric.IqrMs:0.###} | {allocText} |"));
         }
     }
 
@@ -336,10 +413,16 @@ namespace AssetStudio.Tests
                 var trianglesPerMesh = syntheticMeshes[0].m_Indices.Count / 3;
 
                 var coldSamples = new List<double>(measuredIterations);
+                var coldAllocSamples = new List<long>(measuredIterations);
                 var warmEndToEndSamples = new List<double>(measuredIterations);
+                var warmEndToEndAllocSamples = new List<long>(measuredIterations);
                 var warmCacheOnlySamples = new List<double>(measuredIterations);
+                var warmCacheOnlyAllocSamples = new List<long>(measuredIterations);
                 var previewSamples = new List<double>(measuredIterations);
+                var previewAllocSamples = new List<long>(measuredIterations);
                 var exportSamples = opts.IncludeBatchExport ? new List<double>(measuredIterations) : null;
+                var exportAllocSamples = opts.IncludeBatchExport ? new List<long>(measuredIterations) : null;
+                var roundTotalAllocSamples = new List<long>(measuredIterations);
 
                 var coldIndexedAssets = 0;
                 var warmReopenedAssets = 0;
@@ -369,6 +452,7 @@ namespace AssetStudio.Tests
                     SqliteConnection.ClearAllPools();
                     observability.SafeClearCache(clearIndexCache: true, clearPreviewCache: true, clearDecompressedCache: true);
 
+                    long allocColdBefore = GC.GetAllocatedBytesForCurrentThread();
                     var swCold = Stopwatch.StartNew();
                     var coldScan = ProjectScanner.ScanFolder(datasetDir);
                     int coldCount;
@@ -394,6 +478,7 @@ namespace AssetStudio.Tests
                         }
                     }
                     swCold.Stop();
+                    long allocColdDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocColdBefore);
 
                     coldIndexedAssets = coldCount;
                     if (coldCount != expectedTotalAssets)
@@ -401,9 +486,11 @@ namespace AssetStudio.Tests
                         integrityFailure ??= $"Cold indexed asset count mismatch: expected {expectedTotalAssets}, got {coldCount}.";
                     }
 
+                    long roundAllocTotal = allocColdDelta;
                     if (isMeasured)
                     {
                         coldSamples.Add(swCold.Elapsed.TotalMilliseconds);
+                        coldAllocSamples.Add(allocColdDelta);
                     }
 
                     // Capture cache disk usage after cold save
@@ -423,19 +510,23 @@ namespace AssetStudio.Tests
                         managedBeforeWarm = GC.GetTotalMemory(forceFullCollection: true);
                     }
 
+                    long allocWarmE2eBefore = GC.GetAllocatedBytesForCurrentThread();
                     var swWarmEndToEnd = Stopwatch.StartNew();
                     var warmScan = ProjectScanner.ScanFolder(datasetDir);
                     int warmCount;
                     double warmLoadOnlyMs;
+                    long allocWarmLoadOnlyDelta;
                     ProjectIndex? retainedWarmIndex = null;
                     using (var warmCache = new SQLiteProjectIndexCache(cacheDir))
                     {
                         var warmSig = warmCache.GetFolderSignature(warmScan);
                         var targetIndex = new ProjectIndex();
 
+                        long allocWarmLoadOnlyBefore = GC.GetAllocatedBytesForCurrentThread();
                         var swWarmLoadOnly = Stopwatch.StartNew();
                         var loaded = warmCache.LoadIndexCacheIntoProjectIndex(datasetDir, warmSig, targetIndex, out var loadedSources);
                         swWarmLoadOnly.Stop();
+                        allocWarmLoadOnlyDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocWarmLoadOnlyBefore);
                         warmLoadOnlyMs = swWarmLoadOnly.Elapsed.TotalMilliseconds;
 
                         warmCount = targetIndex.Count;
@@ -447,6 +538,7 @@ namespace AssetStudio.Tests
                         retainedWarmIndex = targetIndex;
                     }
                     swWarmEndToEnd.Stop();
+                    long allocWarmE2eDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocWarmE2eBefore);
 
                     if (round == totalRounds - 1)
                     {
@@ -463,13 +555,17 @@ namespace AssetStudio.Tests
                         integrityFailure ??= $"Warm reopened asset count mismatch: expected {expectedTotalAssets}, got {warmCount}.";
                     }
 
+                    roundAllocTotal += allocWarmE2eDelta;
                     if (isMeasured)
                     {
                         warmEndToEndSamples.Add(swWarmEndToEnd.Elapsed.TotalMilliseconds);
+                        warmEndToEndAllocSamples.Add(allocWarmE2eDelta);
                         warmCacheOnlySamples.Add(warmLoadOnlyMs);
+                        warmCacheOnlyAllocSamples.Add(allocWarmLoadOnlyDelta);
                     }
 
                     // --- Stage 3: First preview geometry extraction + geometry cache round-trip ---
+                    long allocPreviewBefore = GC.GetAllocatedBytesForCurrentThread();
                     var swPreview = Stopwatch.StartNew();
                     var previewOkCount = 0;
                     for (var m = 0; m < syntheticMeshes.Length; m++)
@@ -495,6 +591,7 @@ namespace AssetStudio.Tests
                         }
                     }
                     swPreview.Stop();
+                    long allocPreviewDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocPreviewBefore);
 
                     verifiedPreviewMeshes = previewOkCount;
                     if (previewOkCount != syntheticMeshes.Length)
@@ -502,9 +599,11 @@ namespace AssetStudio.Tests
                         integrityFailure ??= $"Preview geometry extraction verified {previewOkCount}/{syntheticMeshes.Length} synthetic meshes.";
                     }
 
+                    roundAllocTotal += allocPreviewDelta;
                     if (isMeasured)
                     {
                         previewSamples.Add(swPreview.Elapsed.TotalMilliseconds);
+                        previewAllocSamples.Add(allocPreviewDelta);
                     }
 
                     // --- Stage 4: Batch export via AssetStudio.CLI export --report + byte-exact verification ---
@@ -513,6 +612,7 @@ namespace AssetStudio.Tests
                         var exportOutDir = Path.Combine(tempRoot, $"ExportOut_{round}");
                         var reportPath = Path.Combine(tempRoot, $"ExportReport_{round}.json");
 
+                        long allocExportBefore = GC.GetAllocatedBytesForCurrentThread();
                         var swExport = Stopwatch.StartNew();
                         int exitCode;
                         string stderrText;
@@ -538,10 +638,13 @@ namespace AssetStudio.Tests
                             stderrText = stderrWriter.ToString();
                         }
                         swExport.Stop();
+                        long allocExportDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocExportBefore);
 
+                        roundAllocTotal += allocExportDelta;
                         if (isMeasured)
                         {
                             exportSamples!.Add(swExport.Elapsed.TotalMilliseconds);
+                            exportAllocSamples!.Add(allocExportDelta);
                         }
 
                         VerifyBatchExportOutputs(
@@ -569,6 +672,11 @@ namespace AssetStudio.Tests
                         TryDeleteFile(reportPath);
                     }
 
+                    if (isMeasured)
+                    {
+                        roundTotalAllocSamples.Add(roundAllocTotal);
+                    }
+
                     using (var proc = Process.GetCurrentProcess())
                     {
                         proc.Refresh();
@@ -579,21 +687,24 @@ namespace AssetStudio.Tests
                     }
                 }
 
-                long peakWorkingSetBytes;
-                using (var proc = Process.GetCurrentProcess())
-                {
-                    proc.Refresh();
-                    peakWorkingSetBytes = Math.Max(proc.PeakWorkingSet64, maxObservedWorkingSet);
-                }
+                var finalTelemetry = CaptureMemoryTelemetry();
+                long peakWorkingSetBytes = Math.Max(finalTelemetry.PeakWorkingSetBytes, maxObservedWorkingSet);
 
                 var identity = ExportBuildIdentity.Resolve(typeof(AppVersionInfo).Assembly);
-                var coldStats = BenchmarkMetricStats.Compute("Cold scan + index + cache write", coldSamples);
-                var warmE2eStats = BenchmarkMetricStats.Compute("Warm reopen (scan + cache load)", warmEndToEndSamples);
-                var warmOnlyStats = BenchmarkMetricStats.Compute("Warm cache load only (SQLite + .idx)", warmCacheOnlySamples);
-                var previewStats = BenchmarkMetricStats.Compute("First preview geometry extraction", previewSamples);
+                var coldStats = BenchmarkMetricStats.Compute("Cold scan + index + cache write", coldSamples, coldAllocSamples);
+                var warmE2eStats = BenchmarkMetricStats.Compute("Warm reopen (scan + cache load)", warmEndToEndSamples, warmEndToEndAllocSamples);
+                var warmOnlyStats = BenchmarkMetricStats.Compute("Warm cache load only (SQLite + .idx)", warmCacheOnlySamples, warmCacheOnlyAllocSamples);
+                var previewStats = BenchmarkMetricStats.Compute("First preview geometry extraction", previewSamples, previewAllocSamples);
                 var exportStats = exportSamples != null
-                    ? BenchmarkMetricStats.Compute("Batch export (CLI export --report)", exportSamples)
+                    ? BenchmarkMetricStats.Compute("Batch export (CLI export --report)", exportSamples, exportAllocSamples)
                     : null;
+
+                long medianRoundAllocBytes = 0;
+                if (roundTotalAllocSamples.Count > 0)
+                {
+                    var sortedRoundAllocs = roundTotalAllocSamples.OrderBy(static a => a).ToArray();
+                    medianRoundAllocBytes = sortedRoundAllocs[sortedRoundAllocs.Length / 2];
+                }
 
                 var speedup = warmE2eStats.MedianMs > 0.0001
                     ? Math.Round(coldStats.MedianMs / warmE2eStats.MedianMs, 2)
@@ -646,9 +757,16 @@ namespace AssetStudio.Tests
                     {
                         PeakWorkingSetBytes = peakWorkingSetBytes,
                         MaxObservedWorkingSetBytes = maxObservedWorkingSet,
+                        PrivateMemoryBytes = finalTelemetry.PrivateMemoryBytes,
                         ManagedHeapBytesBeforeWarmOpen = managedBeforeWarm,
                         ManagedHeapBytesAfterWarmOpen = managedAfterWarm,
                         ManagedHeapDeltaBytes = managedDeltaBytes,
+                        LargeObjectHeapBytes = finalTelemetry.LargeObjectHeapBytes,
+                        LargeObjectHeapFragmentationBytes = finalTelemetry.LargeObjectHeapFragmentationBytes,
+                        ProcessHandleCount = finalTelemetry.ProcessHandleCount,
+                        AllocatedBytesPerOperation = medianRoundAllocBytes,
+                        VideoMemoryUsageBytes = finalTelemetry.VideoMemoryUsageBytes,
+                        VideoMemoryBudgetBytes = finalTelemetry.VideoMemoryBudgetBytes,
                         SqliteDatabaseBytes = sqliteDbBytes,
                         MmapSidecarBytes = sidecarBytes,
                         TotalCacheBytes = totalCacheBytes,
@@ -837,6 +955,273 @@ namespace AssetStudio.Tests
             mesh.m_Indices = indices;
             mesh.m_SubMeshes = new[] { subMesh };
             return mesh;
+        }
+
+        public static BenchmarkMemoryTelemetrySnapshot CaptureMemoryTelemetry(bool forceFullGcForManagedHeap = false)
+        {
+            if (forceFullGcForManagedHeap)
+            {
+                ForceFullGc();
+            }
+
+            long managedHeapBytes = GC.GetTotalMemory(forceFullCollection: forceFullGcForManagedHeap);
+            var gcInfo = GC.GetGCMemoryInfo();
+            long lohBytes = 0;
+            long lohFragmentationBytes = 0;
+            if (gcInfo.GenerationInfo.Length > 3)
+            {
+                var lohInfo = gcInfo.GenerationInfo[3];
+                lohBytes = Math.Max(0L, lohInfo.SizeAfterBytes);
+                lohFragmentationBytes = Math.Max(0L, lohInfo.FragmentationAfterBytes);
+            }
+
+            long workingSetBytes;
+            long privateMemoryBytes;
+            long peakWorkingSetBytes;
+            int handleCount;
+            using (var proc = Process.GetCurrentProcess())
+            {
+                proc.Refresh();
+                workingSetBytes = Math.Max(0L, proc.WorkingSet64);
+                privateMemoryBytes = Math.Max(0L, proc.PrivateMemorySize64);
+                peakWorkingSetBytes = Math.Max(0L, proc.PeakWorkingSet64);
+                handleCount = Math.Max(0, proc.HandleCount);
+            }
+
+            long? vramUsageBytes = null;
+            long? vramBudgetBytes = null;
+            string? adapterName = null;
+            bool? isSoftwareAdapter = null;
+            if (TryQueryWindowsVideoMemory(out var usage, out var budget, out var queriedAdapter, out var queriedSoftware))
+            {
+                vramUsageBytes = usage;
+                vramBudgetBytes = budget;
+                adapterName = queriedAdapter;
+                isSoftwareAdapter = queriedSoftware;
+            }
+
+            return new BenchmarkMemoryTelemetrySnapshot
+            {
+                WorkingSetBytes = workingSetBytes,
+                PrivateMemoryBytes = privateMemoryBytes,
+                PeakWorkingSetBytes = peakWorkingSetBytes,
+                ManagedHeapBytes = Math.Max(0L, managedHeapBytes),
+                LargeObjectHeapBytes = lohBytes,
+                LargeObjectHeapFragmentationBytes = lohFragmentationBytes,
+                ProcessHandleCount = handleCount,
+                VideoMemoryUsageBytes = vramUsageBytes,
+                VideoMemoryBudgetBytes = vramBudgetBytes,
+                VideoMemoryAdapterName = adapterName,
+                VideoMemoryIsSoftwareAdapter = isSoftwareAdapter
+            };
+        }
+
+        public static bool TryQueryWindowsVideoMemory(
+            out long usageBytes,
+            out long budgetBytes,
+            out string? adapterName,
+            out bool isSoftwareAdapter)
+        {
+            usageBytes = 0;
+            budgetBytes = 0;
+            adapterName = null;
+            isSoftwareAdapter = false;
+
+            if (!OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+
+            return DxgiVideoMemoryProbe.TryQuery(out usageBytes, out budgetBytes, out adapterName, out isSoftwareAdapter);
+        }
+
+        private static class DxgiVideoMemoryProbe
+        {
+            private const int DxgiErrorNotFound = unchecked((int)0x887A0002);
+            private const uint DxgiAdapterFlagSoftware = 0x2u;
+            private const uint DxgiMemorySegmentGroupLocal = 0u;
+            private const int AdapterDescBufferSize = 512;
+            private const int QueryInterfaceSlot = 0;
+            private const int ReleaseSlot = 2;
+            private const int AdapterGetDesc1Slot = 10;
+            private const int FactoryEnumAdapters1Slot = 12;
+            private const int Adapter3QueryVideoMemoryInfoSlot = 14;
+
+            private static readonly Guid IidDxgiFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
+            private static readonly Guid IidDxgiAdapter3 = new("645967a4-1392-4310-a798-8053ce3e93fd");
+            private static readonly byte[] ZeroBuffer = new byte[AdapterDescBufferSize];
+
+            [DllImport("dxgi.dll", ExactSpelling = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            private static extern int CreateDXGIFactory1(ref Guid riid, out nint factory);
+
+            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+            private delegate int QueryInterfaceDelegate(nint thisPtr, ref Guid riid, out nint ppvObject);
+
+            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+            private delegate uint ReleaseDelegate(nint thisPtr);
+
+            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+            private delegate int EnumAdapters1Delegate(nint thisPtr, uint adapterIndex, out nint ppAdapter);
+
+            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+            private delegate int GetDesc1Delegate(nint thisPtr, nint pDesc);
+
+            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+            private delegate int QueryVideoMemoryInfoDelegate(
+                nint thisPtr,
+                uint nodeIndex,
+                uint memorySegmentGroup,
+                out DxgiQueryVideoMemoryInfo pVideoMemoryInfo);
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct DxgiQueryVideoMemoryInfo
+            {
+                public ulong Budget;
+                public ulong CurrentUsage;
+                public ulong AvailableForReservation;
+                public ulong CurrentReservation;
+            }
+
+            public static bool TryQuery(
+                out long usageBytes,
+                out long budgetBytes,
+                out string? adapterName,
+                out bool isSoftwareAdapter)
+            {
+                usageBytes = 0;
+                budgetBytes = 0;
+                adapterName = null;
+                isSoftwareAdapter = false;
+
+                nint factory = 0;
+                nint descBuffer = 0;
+                try
+                {
+                    var factoryIid = IidDxgiFactory1;
+                    if (CreateDXGIFactory1(ref factoryIid, out factory) < 0 || factory == 0)
+                    {
+                        return false;
+                    }
+
+                    descBuffer = Marshal.AllocHGlobal(AdapterDescBufferSize);
+                    var enumAdapters = GetVtableDelegate<EnumAdapters1Delegate>(factory, FactoryEnumAdapters1Slot);
+                    var flagsOffset = 256 + 16 + (3 * nint.Size) + 8;
+
+                    bool hasFallbackSoftware = false;
+                    long fallbackUsage = 0;
+                    long fallbackBudget = 0;
+                    string? fallbackName = null;
+
+                    for (uint index = 0; ; index++)
+                    {
+                        nint adapter = 0;
+                        int enumHr = enumAdapters(factory, index, out adapter);
+                        if (enumHr == DxgiErrorNotFound || enumHr < 0 || adapter == 0)
+                        {
+                            ReleaseCom(adapter);
+                            break;
+                        }
+
+                        nint adapter3 = 0;
+                        try
+                        {
+                            Marshal.Copy(ZeroBuffer, 0, descBuffer, AdapterDescBufferSize);
+                            var getDesc1 = GetVtableDelegate<GetDesc1Delegate>(adapter, AdapterGetDesc1Slot);
+                            if (getDesc1(adapter, descBuffer) < 0)
+                            {
+                                continue;
+                            }
+
+                            var flags = unchecked((uint)Marshal.ReadInt32(descBuffer, flagsOffset));
+                            bool isSoftware = (flags & DxgiAdapterFlagSoftware) != 0;
+                            var description = Marshal.PtrToStringUni(descBuffer, 128)?.TrimEnd('\0');
+
+                            var adapter3Iid = IidDxgiAdapter3;
+                            var queryInterface = GetVtableDelegate<QueryInterfaceDelegate>(adapter, QueryInterfaceSlot);
+                            if (queryInterface(adapter, ref adapter3Iid, out adapter3) < 0 || adapter3 == 0)
+                            {
+                                continue;
+                            }
+
+                            var queryMem = GetVtableDelegate<QueryVideoMemoryInfoDelegate>(adapter3, Adapter3QueryVideoMemoryInfoSlot);
+                            if (queryMem(adapter3, 0u, DxgiMemorySegmentGroupLocal, out var memInfo) < 0)
+                            {
+                                continue;
+                            }
+
+                            long currentUsage = (long)Math.Min(memInfo.CurrentUsage, (ulong)long.MaxValue);
+                            long currentBudget = (long)Math.Min(memInfo.Budget, (ulong)long.MaxValue);
+
+                            if (!isSoftware)
+                            {
+                                usageBytes = currentUsage;
+                                budgetBytes = currentBudget;
+                                adapterName = description;
+                                isSoftwareAdapter = false;
+                                return true;
+                            }
+
+                            if (!hasFallbackSoftware)
+                            {
+                                hasFallbackSoftware = true;
+                                fallbackUsage = currentUsage;
+                                fallbackBudget = currentBudget;
+                                fallbackName = description;
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseCom(adapter3);
+                            ReleaseCom(adapter);
+                        }
+                    }
+
+                    if (hasFallbackSoftware)
+                    {
+                        usageBytes = fallbackUsage;
+                        budgetBytes = fallbackBudget;
+                        adapterName = fallbackName;
+                        isSoftwareAdapter = true;
+                        return true;
+                    }
+
+                    return false;
+                }
+                catch (Exception ex) when (ex is DllNotFoundException
+                    or EntryPointNotFoundException
+                    or BadImageFormatException
+                    or InvalidOperationException
+                    or ExternalException)
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (descBuffer != 0)
+                    {
+                        Marshal.FreeHGlobal(descBuffer);
+                    }
+
+                    ReleaseCom(factory);
+                }
+            }
+
+            private static TDelegate GetVtableDelegate<TDelegate>(nint comPtr, int slotIndex)
+                where TDelegate : Delegate
+            {
+                nint vtable = Marshal.ReadIntPtr(comPtr);
+                nint fnPtr = Marshal.ReadIntPtr(vtable, slotIndex * nint.Size);
+                return Marshal.GetDelegateForFunctionPointer<TDelegate>(fnPtr);
+            }
+
+            private static void ReleaseCom(nint comPtr)
+            {
+                if (comPtr != 0)
+                {
+                    GetVtableDelegate<ReleaseDelegate>(comPtr, ReleaseSlot)(comPtr);
+                }
+            }
         }
 
         private static void ForceFullGc()
