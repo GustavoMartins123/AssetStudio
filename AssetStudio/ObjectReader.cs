@@ -1,8 +1,11 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace AssetStudio
 {
@@ -128,6 +131,302 @@ namespace AssetStudio
                 throw new EndOfStreamException($"Unexpected end of stream: expected {count} bytes, read {data.Length} bytes.");
             }
             return data;
+        }
+
+        public Stream CreateBoundedStream()
+        {
+            if (byteStart < 0)
+            {
+                throw new EndOfStreamException($"Object {m_PathID} byteStart {byteStart} is negative.");
+            }
+
+            _ = checked(byteStart + (long)byteSize);
+            return new BoundedObjectStream(BaseStream, byteStart, byteSize);
+        }
+
+        public int ReadIncremental(Span<byte> destination)
+        {
+            if (destination.IsEmpty || byteStart < 0 || Position < byteStart)
+            {
+                return 0;
+            }
+
+            long end = checked(byteStart + (long)byteSize);
+            long remaining = end - Position;
+            if (remaining <= 0)
+            {
+                return 0;
+            }
+
+            if (BaseStream.CanSeek)
+            {
+                long streamRemaining = BaseStream.Length - Position;
+                if (streamRemaining <= 0)
+                {
+                    return 0;
+                }
+                if (streamRemaining < remaining)
+                {
+                    remaining = streamRemaining;
+                }
+            }
+
+            int toRead = (int)Math.Min(destination.Length, remaining);
+            return BaseStream.Read(destination.Slice(0, toRead));
+        }
+
+        public long CopyRemainingTo(Stream destination, int bufferSize = 65536)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            if (bufferSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(bufferSize));
+            }
+
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+            try
+            {
+                long totalCopied = 0;
+                while (true)
+                {
+                    int read = ReadIncremental(buffer.AsSpan(0, bufferSize));
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+                    destination.Write(buffer, 0, read);
+                    totalCopied += read;
+                }
+                return totalCopied;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        private sealed class BoundedObjectStream : Stream
+        {
+            private Stream? baseStream;
+            private readonly long start;
+            private readonly long length;
+            private long relativePosition;
+            private bool disposed;
+
+            public BoundedObjectStream(Stream baseStream, long start, long length)
+            {
+                this.baseStream = baseStream ?? throw new ArgumentNullException(nameof(baseStream));
+                if (start < 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(start));
+                }
+                if (length < 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(length));
+                }
+                _ = checked(start + length);
+                this.start = start;
+                this.length = length;
+            }
+
+            public override bool CanRead => !disposed && baseStream!.CanRead;
+            public override bool CanSeek => !disposed && baseStream!.CanSeek;
+            public override bool CanWrite => false;
+
+            public override long Length
+            {
+                get
+                {
+                    ThrowIfDisposed();
+                    return length;
+                }
+            }
+
+            public override long Position
+            {
+                get
+                {
+                    ThrowIfDisposed();
+                    return relativePosition;
+                }
+                set
+                {
+                    ThrowIfDisposed();
+                    if (value < 0 || value > length)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(value));
+                    }
+                    relativePosition = value;
+                    var stream = baseStream!;
+                    if (stream.CanSeek)
+                    {
+                        long target = start + value;
+                        if (target <= stream.Length && stream.Position != target)
+                        {
+                            stream.Position = target;
+                        }
+                    }
+                }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                ArgumentNullException.ThrowIfNull(buffer);
+                if (offset < 0 || count < 0 || buffer.Length - offset < count)
+                {
+                    throw new ArgumentOutOfRangeException();
+                }
+                return Read(buffer.AsSpan(offset, count));
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                ThrowIfDisposed();
+                long remaining = length - relativePosition;
+                if (remaining <= 0 || buffer.IsEmpty)
+                {
+                    return 0;
+                }
+
+                var stream = baseStream!;
+                long target = start + relativePosition;
+                if (stream.CanSeek)
+                {
+                    if (target >= stream.Length)
+                    {
+                        return 0;
+                    }
+                    if (stream.Position != target)
+                    {
+                        stream.Position = target;
+                    }
+                }
+
+                int toRead = (int)Math.Min(buffer.Length, remaining);
+                int read = stream.Read(buffer.Slice(0, toRead));
+                if (read > 0)
+                {
+                    relativePosition += read;
+                }
+                return read;
+            }
+
+            public override int ReadByte()
+            {
+                ThrowIfDisposed();
+                if (relativePosition >= length)
+                {
+                    return -1;
+                }
+                Span<byte> single = stackalloc byte[1];
+                return Read(single) == 1 ? single[0] : -1;
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                ArgumentNullException.ThrowIfNull(buffer);
+                if (offset < 0 || count < 0 || buffer.Length - offset < count)
+                {
+                    throw new ArgumentOutOfRangeException();
+                }
+                return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+            }
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                ThrowIfDisposed();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return ValueTask.FromCanceled<int>(cancellationToken);
+                }
+
+                long remaining = length - relativePosition;
+                if (remaining <= 0 || buffer.IsEmpty)
+                {
+                    return ValueTask.FromResult(0);
+                }
+
+                var stream = baseStream!;
+                long target = start + relativePosition;
+                if (stream.CanSeek)
+                {
+                    if (target >= stream.Length)
+                    {
+                        return ValueTask.FromResult(0);
+                    }
+                    if (stream.Position != target)
+                    {
+                        stream.Position = target;
+                    }
+                }
+
+                int toRead = (int)Math.Min(buffer.Length, remaining);
+                return ReadAsyncCore(stream, buffer.Slice(0, toRead), cancellationToken);
+            }
+
+            private async ValueTask<int> ReadAsyncCore(Stream stream, Memory<byte> destination, CancellationToken cancellationToken)
+            {
+                int read = await stream.ReadAsync(destination, cancellationToken).ConfigureAwait(false);
+                if (read > 0)
+                {
+                    relativePosition += read;
+                }
+                return read;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                ThrowIfDisposed();
+                long next = origin switch
+                {
+                    SeekOrigin.Begin => offset,
+                    SeekOrigin.Current => checked(relativePosition + offset),
+                    SeekOrigin.End => checked(length + offset),
+                    _ => throw new ArgumentOutOfRangeException(nameof(origin))
+                };
+                if (next < 0 || next > length)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(offset));
+                }
+
+                relativePosition = next;
+                var stream = baseStream!;
+                if (stream.CanSeek)
+                {
+                    long target = start + next;
+                    if (target <= stream.Length && stream.Position != target)
+                    {
+                        stream.Position = target;
+                    }
+                }
+                return next;
+            }
+
+            public override void Flush()
+            {
+                ThrowIfDisposed();
+            }
+
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            private void ThrowIfDisposed()
+            {
+                if (disposed)
+                {
+                    throw new ObjectDisposedException(nameof(BoundedObjectStream));
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && !disposed)
+                {
+                    disposed = true;
+                    baseStream = null;
+                }
+                base.Dispose(disposing);
+            }
         }
     }
 }

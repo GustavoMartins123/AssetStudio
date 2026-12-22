@@ -1244,37 +1244,79 @@ namespace AssetStudio
             try
             {
                 int read = stream.Read(rentedProbe, 0, probeSize);
-                stream.Position = startPos;
+                if (stream.Position != startPos)
+                {
+                    stream.Position = startPos;
+                }
                 if (read < 26)
                 {
                     return stream;
                 }
 
-                var headerSpan = rentedProbe.AsSpan(0, read);
-                var providers = activePipeline;
-                for (int i = 0; i < providers.Length; i++)
-                {
-                    var provider = providers[i];
-                    var transformed = provider.TryTransform(stream, filePath, headerSpan);
-                    if (transformed != null && !ReferenceEquals(transformed, stream))
-                    {
-                        appliedProviderId = provider.Id;
-                        return transformed;
-                    }
-                    stream.Position = startPos;
-                }
-
-                if (UnityHeaderProbe.TryDetectEncryptionBarrier(headerSpan, remaining, filePath, out var barrier))
-                {
-                    detectedBarrier = barrier;
-                }
-
-                return stream;
+                return CheckAndDecryptStream(
+                    stream,
+                    filePath,
+                    rentedProbe.AsSpan(0, read),
+                    startPos,
+                    remaining,
+                    out appliedProviderId,
+                    out detectedBarrier);
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(rentedProbe);
             }
+        }
+
+        internal static Stream? CheckAndDecryptStream(
+            Stream? stream,
+            string? filePath,
+            ReadOnlySpan<byte> headerSpan,
+            long startPos,
+            long remaining,
+            out string? appliedProviderId,
+            out StreamEncryptionBarrier? detectedBarrier)
+        {
+            appliedProviderId = null;
+            detectedBarrier = null;
+
+            if (stream == null || !stream.CanRead || !stream.CanSeek || string.IsNullOrEmpty(filePath))
+            {
+                return stream;
+            }
+
+            if (remaining < 26 || headerSpan.Length < 26)
+            {
+                return stream;
+            }
+
+            if (stream.Position != startPos)
+            {
+                stream.Position = startPos;
+            }
+
+            var providers = activePipeline;
+            for (int i = 0; i < providers.Length; i++)
+            {
+                var provider = providers[i];
+                var transformed = provider.TryTransform(stream, filePath, headerSpan);
+                if (transformed != null && !ReferenceEquals(transformed, stream))
+                {
+                    appliedProviderId = provider.Id;
+                    return transformed;
+                }
+                if (stream.Position != startPos)
+                {
+                    stream.Position = startPos;
+                }
+            }
+
+            if (UnityHeaderProbe.TryDetectEncryptionBarrier(headerSpan, remaining, filePath, out var barrier))
+            {
+                detectedBarrier = barrier;
+            }
+
+            return stream;
         }
 
         public static bool InspectFileBarrier(string filePath, out StreamEncryptionBarrier barrier)

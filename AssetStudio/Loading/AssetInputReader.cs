@@ -12,7 +12,14 @@ internal static class AssetInputReader
         {
             return OpenOwned(path, stream);
         }
-        return OpenOwned(path, File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+        return OpenOwned(path, new FileStream(path, new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = 4096,
+            Options = FileOptions.SequentialScan
+        }));
     }
 
     // The caller transfers ownership even when a header or a decryption provider throws.

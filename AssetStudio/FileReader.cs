@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -24,7 +25,17 @@ namespace AssetStudio
         private static readonly byte[] zipSpannedMagic = { 0x50, 0x4B, 0x07, 0x08 };
         private const int FileTypeHeaderBytes = 64;
 
-        public FileReader(string path) : this(path, File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) { }
+        public FileReader(string path) : this(path, OpenReadStream(path)) { }
+
+        private static FileStream OpenReadStream(string path) =>
+            new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 4096,
+                Options = FileOptions.SequentialScan
+            });
 
         public FileReader(string path, Stream stream)
             : this(path, PrepareStream(stream, path), EndianType.BigEndian, isInitialOpen: true)
@@ -32,9 +43,9 @@ namespace AssetStudio
         }
 
         internal static FileReader OpenPlain(string path, Stream stream) =>
-            new FileReader(path, (stream, stream, null, null), EndianType.BigEndian, isInitialOpen: true);
+            new FileReader(path, (stream, stream, null, null, null), EndianType.BigEndian, isInitialOpen: true);
 
-        private FileReader(string path, (Stream Stream, Stream Source, string? ProviderId, StreamEncryptionBarrier? Barrier) prepared, EndianType endian, bool isInitialOpen)
+        private FileReader(string path, (Stream Stream, Stream Source, string? ProviderId, StreamEncryptionBarrier? Barrier, FileType? PrecomputedFileType) prepared, EndianType endian, bool isInitialOpen)
             : base(prepared.Stream, endian)
         {
             FullPath = ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
@@ -42,7 +53,11 @@ namespace AssetStudio
             AppliedDecryptionProvider = prepared.ProviderId;
             EncryptionBarrier = prepared.Barrier;
             DecryptionFingerprint = DecryptionFingerprints.Compute(prepared.Stream, prepared.Source, prepared.ProviderId);
-            FileType = CheckFileType();
+            FileType = prepared.PrecomputedFileType ?? CheckFileType();
+            if (Position != 0)
+            {
+                Position = 0;
+            }
         }
 
         private FileReader(string path, Stream stream, EndianType endian, FileType fileType, byte[]? cachedMemoryBuffer, string? appliedDecryptionProvider = null, StreamEncryptionBarrier? encryptionBarrier = null, string? decryptionFingerprint = null) : base(stream, endian)
@@ -54,25 +69,83 @@ namespace AssetStudio
             EncryptionBarrier = encryptionBarrier;
             DecryptionFingerprint = decryptionFingerprint;
             this.cachedMemoryBuffer = cachedMemoryBuffer;
-            Position = 0;
+            if (Position != 0)
+            {
+                Position = 0;
+            }
         }
 
-        private static (Stream Stream, Stream Source, string? ProviderId, StreamEncryptionBarrier? Barrier) PrepareStream(Stream stream, string path)
+        private static (Stream Stream, Stream Source, string? ProviderId, StreamEncryptionBarrier? Barrier, FileType? PrecomputedFileType) PrepareStream(Stream stream, string path)
         {
-            var resolved = DecryptionHelper.CheckAndDecryptStream(stream, path, out var providerId, out var barrier) ?? stream;
-            return (resolved, stream, providerId, barrier);
+            if (stream == null || !stream.CanRead || !stream.CanSeek)
+            {
+                var fallbackResolved = DecryptionHelper.CheckAndDecryptStream(stream, path, out var fbProviderId, out var fbBarrier) ?? stream!;
+                return (fallbackResolved, stream!, fbProviderId, fbBarrier, null);
+            }
+
+            long startPos = stream.Position;
+            long remaining = stream.Length - startPos;
+            if (remaining <= 0)
+            {
+                return (stream, stream, null, null, startPos == 0 ? FileType.ResourceFile : null);
+            }
+
+            int probeSize = (int)Math.Min(UnityHeaderProbe.DefaultProbeBufferSize, remaining);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(probeSize);
+            try
+            {
+                var probeSpan = rented.AsSpan(0, probeSize);
+                int read = stream.ReadAtLeast(probeSpan, probeSize, throwOnEndOfStream: false);
+                var headerSpan = probeSpan.Slice(0, read);
+
+                string? providerId = null;
+                StreamEncryptionBarrier? barrier = null;
+                Stream resolved = stream;
+                if (remaining >= 26 && read >= 26 && !string.IsNullOrEmpty(path))
+                {
+                    resolved = DecryptionHelper.CheckAndDecryptStream(stream, path, headerSpan, startPos, remaining, out providerId, out barrier) ?? stream;
+                }
+                else if (stream.Position != startPos)
+                {
+                    stream.Position = startPos;
+                }
+
+                FileType? precomputedType = null;
+                if (ReferenceEquals(resolved, stream) && startPos == 0)
+                {
+                    int typeHeaderLen = Math.Min(FileTypeHeaderBytes, headerSpan.Length);
+                    precomputedType = ClassifyFileType(headerSpan.Slice(0, typeHeaderLen), stream.Length);
+                }
+
+                return (resolved, stream, providerId, barrier, precomputedType);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
 
         private FileType CheckFileType()
         {
-            Position = 0;
+            if (Position != 0)
+            {
+                Position = 0;
+            }
             var headerLength = (int)System.Math.Min(FileTypeHeaderBytes, BaseStream.Length);
             Span<byte> headerBuffer = stackalloc byte[FileTypeHeaderBytes];
             var header = headerBuffer.Slice(0, headerLength);
             int read = BaseStream.ReadAtLeast(header, headerLength, throwOnEndOfStream: false);
             header = header.Slice(0, read);
-            Position = 0;
+            if (Position != 0)
+            {
+                Position = 0;
+            }
 
+            return ClassifyFileType(header, BaseStream.Length);
+        }
+
+        private static FileType ClassifyFileType(ReadOnlySpan<byte> header, long streamLength)
+        {
             var signature = UnityHeaderProbe.ReadNullTerminatedAscii(header, 0, 20, out _);
             switch (signature)
             {
@@ -93,14 +166,14 @@ namespace AssetStudio
                         {
                             return FileType.BrotliFile;
                         }
-                        if (UnityHeaderProbe.IsSerializedFileHeader(header, BaseStream.Length))
+                        if (UnityHeaderProbe.IsSerializedFileHeader(header, streamLength))
                         {
                             return FileType.AssetsFile;
                         }
                         if (UnityHeaderProbe.MatchesAt(header, 0, zipMagic) || UnityHeaderProbe.MatchesAt(header, 0, zipSpannedMagic))
                             return FileType.ZipFile;
                         if (ObfuscatedBundleRegistry.HasProfiles
-                            && ObfuscatedBundleRegistry.TryMatchHeader(header, BaseStream.Length, out _))
+                            && ObfuscatedBundleRegistry.TryMatchHeader(header, streamLength, out _))
                         {
                             return FileType.BundleFile;
                         }
@@ -111,6 +184,12 @@ namespace AssetStudio
 
         public FileReader Clone()
         {
+            if (BaseStream is IIndependentPositionStream cloneable
+                && (BaseStream is not SubStream sub || sub.CanCloneIndependently()))
+            {
+                var newStream = cloneable.CloneWithIndependentPosition();
+                return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
+            }
             if (BaseStream is MemoryStream memStream)
             {
                 if (memStream.TryGetBuffer(out var segment) && segment.Array != null)
@@ -201,16 +280,18 @@ namespace AssetStudio
                         ? new SubStream(subStream.SharedHandle, subStream.Offset, subStream.Length)
                         : !string.IsNullOrEmpty(subStream.FilePath)
                             ? new SubStream(subStream.FilePath, subStream.Offset, subStream.Length)
-                            : subStream.BaseStream != null
-                                ? new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false)
-                                : throw new NotSupportedException("Cannot clone detached SubStream.");
+                            : subStream.BaseStream is IIndependentPositionStream innerCloneable
+                              && (subStream.BaseStream is not SubStream innerSub || innerSub.CanCloneIndependently())
+                                ? new SubStream(innerCloneable.CloneWithIndependentPosition(), subStream.Offset, subStream.Length, syncRoot: null, leaveOpen: false)
+                                : subStream.BaseStream != null
+                                    ? new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false)
+                                    : throw new NotSupportedException("Cannot clone detached SubStream.");
                 return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
             }
             else if (BaseStream is FileStream fileStream)
             {
-                var streamPath = fileStream.Name;
-                var newStream = File.Open(streamPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer);
+                var newStream = OpenReadStream(fileStream.Name);
+                return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
             }
             else
             {
@@ -218,11 +299,20 @@ namespace AssetStudio
                 {
                     var tempMemStream = new MemoryStream();
                     var originalPosition = BaseStream.Position;
-                    BaseStream.Position = 0;
+                    if (originalPosition != 0)
+                    {
+                        BaseStream.Position = 0;
+                    }
                     BaseStream.CopyTo(tempMemStream);
-                    BaseStream.Position = originalPosition;
-                    tempMemStream.Position = originalPosition;
-                    return new FileReader(FullPath, tempMemStream, Endian, FileType, cachedMemoryBuffer, null, null, DecryptionFingerprint);
+                    if (BaseStream.Position != originalPosition)
+                    {
+                        BaseStream.Position = originalPosition;
+                    }
+                    if (tempMemStream.Position != originalPosition)
+                    {
+                        tempMemStream.Position = originalPosition;
+                    }
+                    return new FileReader(FullPath, tempMemStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
                 }
                 catch (System.Exception ex)
                 {
@@ -233,6 +323,11 @@ namespace AssetStudio
 
         private Stream CloneStream(Stream src)
         {
+            if (src is IIndependentPositionStream cloneable
+                && (src is not SubStream sub || sub.CanCloneIndependently()))
+            {
+                return cloneable.CloneWithIndependentPosition();
+            }
             if (src is MemoryStream memStream)
             {
                 if (memStream.TryGetBuffer(out var segment) && segment.Array != null)
@@ -250,9 +345,15 @@ namespace AssetStudio
                 }
                 var buffer = new byte[checked((int)romStream.Length)];
                 long savedPos = romStream.Position;
-                romStream.Position = 0;
+                if (savedPos != 0)
+                {
+                    romStream.Position = 0;
+                }
                 romStream.ReadExactly(buffer);
-                romStream.Position = savedPos;
+                if (romStream.Position != savedPos)
+                {
+                    romStream.Position = savedPos;
+                }
                 return new ReadOnlyMemoryStream(buffer);
             }
             if (src is SubStream subStream)
@@ -265,19 +366,41 @@ namespace AssetStudio
                 {
                     return new SubStream(subStream.SharedHandle, subStream.Offset, subStream.Length);
                 }
-                return new SubStream(subStream.FilePath, subStream.Offset, subStream.Length);
+                if (!string.IsNullOrEmpty(subStream.FilePath))
+                {
+                    return new SubStream(subStream.FilePath, subStream.Offset, subStream.Length);
+                }
+                if (subStream.BaseStream is IIndependentPositionStream innerCloneable
+                    && (subStream.BaseStream is not SubStream innerSub || innerSub.CanCloneIndependently()))
+                {
+                    return new SubStream(innerCloneable.CloneWithIndependentPosition(), subStream.Offset, subStream.Length, syncRoot: null, leaveOpen: false);
+                }
+                if (subStream.BaseStream != null)
+                {
+                    return new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false);
+                }
+                throw new NotSupportedException("Cannot clone detached SubStream.");
             }
             if (src is FileStream fileStream)
             {
-                return File.Open(fileStream.Name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return OpenReadStream(fileStream.Name);
             }
-            
+
             var temp = new MemoryStream();
             var pos = src.Position;
-            src.Position = 0;
+            if (pos != 0)
+            {
+                src.Position = 0;
+            }
             src.CopyTo(temp);
-            src.Position = pos;
-            temp.Position = pos;
+            if (src.Position != pos)
+            {
+                src.Position = pos;
+            }
+            if (temp.Position != pos)
+            {
+                temp.Position = pos;
+            }
             return temp;
         }
 

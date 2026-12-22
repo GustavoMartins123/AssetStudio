@@ -11,30 +11,123 @@ namespace AssetStudio
     {
         private static readonly string[] BundleExtensions = { ".bundle", ".enc", ".unity3d", ".ab", "" };
         private static readonly ConcurrentDictionary<string, string?> SourceKeys = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, string?> DirectoryMarkers = new(StringComparer.OrdinalIgnoreCase);
+        private const int MaxCachedDirectoryEntries = 16384;
 
         public static void ClearCache()
         {
             SourceKeys.Clear();
+            DirectoryMarkers.Clear();
         }
 
         public static string? GetSourceKey(string directory)
-            => SourceKeys.GetOrAdd(directory, static d => FindSourceKey(d));
+            => GetSourceKey(directory, perScanCache: null);
+
+        public static string? GetSourceKey(string directory, IDictionary<string, string?>? perScanCache)
+        {
+            if (string.IsNullOrEmpty(directory))
+            {
+                return null;
+            }
+
+            if (perScanCache != null && perScanCache.TryGetValue(directory, out var cachedLocal))
+            {
+                return cachedLocal;
+            }
+
+            if (SourceKeys.TryGetValue(directory, out var cachedGlobal))
+            {
+                if (perScanCache != null)
+                {
+                    perScanCache[directory] = cachedGlobal;
+                }
+                return cachedGlobal;
+            }
+
+            string? current = directory;
+            List<string>? visited = null;
+            string? found = null;
+            for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(current); depth++)
+            {
+                if (!DirectoryMarkers.TryGetValue(current, out string? marker))
+                {
+                    marker = ProbeDirectoryMarker(current);
+                    if (DirectoryMarkers.Count >= MaxCachedDirectoryEntries)
+                    {
+                        DirectoryMarkers.Clear();
+                    }
+                    DirectoryMarkers[current] = marker;
+                }
+
+                if (marker != null)
+                {
+                    found = marker;
+                    if (SourceKeys.Count >= MaxCachedDirectoryEntries)
+                    {
+                        SourceKeys.Clear();
+                    }
+                    if (visited != null)
+                    {
+                        for (int i = 0; i < visited.Count; i++)
+                        {
+                            SourceKeys[visited[i]] = found;
+                            if (perScanCache != null)
+                            {
+                                perScanCache[visited[i]] = found;
+                            }
+                        }
+                    }
+                    SourceKeys[current] = found;
+                    if (perScanCache != null)
+                    {
+                        perScanCache[current] = found;
+                    }
+                    return found;
+                }
+
+                visited ??= new List<string>(5);
+                visited.Add(current);
+                current = Path.GetDirectoryName(current);
+            }
+
+            if (SourceKeys.Count >= MaxCachedDirectoryEntries)
+            {
+                SourceKeys.Clear();
+            }
+            SourceKeys[directory] = null;
+            if (perScanCache != null)
+            {
+                perScanCache[directory] = null;
+            }
+            return null;
+        }
 
         public static string? FindSourceKey(string directory)
         {
             string? current = directory;
             for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(current); depth++)
             {
-                string managed = Path.Combine(current, "Managed");
-                string metadata = Path.Combine(current, "il2cpp_data", "Metadata", "global-metadata.dat");
-                bool hasManaged = Directory.Exists(managed);
-                bool hasMetadata = File.Exists(metadata);
-                if (hasManaged || hasMetadata)
+                string? marker = ProbeDirectoryMarker(current);
+                if (marker != null)
                 {
-                    return (hasManaged ? "M:" + managed : string.Empty) + (hasMetadata ? "|I:" + metadata : string.Empty);
+                    return marker;
                 }
 
                 current = Path.GetDirectoryName(current);
+            }
+
+            return null;
+        }
+
+        private static string? ProbeDirectoryMarker(string directory)
+        {
+            string managed = Path.Combine(directory, "Managed");
+            string metadata = Path.Combine(directory, "il2cpp_data", "Metadata", "global-metadata.dat");
+            bool hasManaged = Directory.Exists(managed);
+            bool hasMetadata = File.Exists(metadata);
+            if (hasManaged || hasMetadata)
+            {
+                return (hasManaged ? "M:" + managed : string.Empty) + (hasMetadata ? "|I:" + metadata : string.Empty);
             }
 
             return null;

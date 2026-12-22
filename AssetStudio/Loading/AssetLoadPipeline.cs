@@ -75,14 +75,13 @@ internal sealed class AssetLoadPipeline
         var fullPath = Path.GetFullPath(path);
         manager.InferProjectRoot(fullPath, generation, folder: true);
         var scanPath = structured ? fullPath : path;
-        MergeSplitAssets(scanPath, true);
         string[] paths;
         try
         {
             if (manager.SessionGeneration != generation)
                 throw new OperationCanceledException();
             cancellationToken.ThrowIfCancellationRequested();
-            paths = AssetInputDiscovery.EnumerateFolder(scanPath, cancellationToken);
+            paths = AssetInputDiscovery.EnumerateFolder(scanPath, cancellationToken, mergeSplitAssets: true);
         }
         catch (OperationCanceledException)
         {

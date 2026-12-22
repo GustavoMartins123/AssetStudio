@@ -541,13 +541,13 @@ namespace AssetStudio
                             pathId = BinaryPrimitives.ReadInt64BigEndian(rec.Slice(0, 8));
                             if (largeFiles)
                             {
-                                byteStart = BinaryPrimitives.ReadInt64BigEndian(rec.Slice(8, 8)) + dataOffset;
+                                byteStart = checked(BinaryPrimitives.ReadInt64BigEndian(rec.Slice(8, 8)) + dataOffset);
                                 byteSize = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(16, 4));
                                 typeId = BinaryPrimitives.ReadInt32BigEndian(rec.Slice(20, 4));
                             }
                             else
                             {
-                                byteStart = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(8, 4)) + dataOffset;
+                                byteStart = checked(BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(8, 4)) + dataOffset);
                                 byteSize = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(12, 4));
                                 typeId = BinaryPrimitives.ReadInt32BigEndian(rec.Slice(16, 4));
                             }
@@ -557,13 +557,13 @@ namespace AssetStudio
                             pathId = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(0, 8));
                             if (largeFiles)
                             {
-                                byteStart = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(8, 8)) + dataOffset;
+                                byteStart = checked(BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(8, 8)) + dataOffset);
                                 byteSize = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(16, 4));
                                 typeId = BinaryPrimitives.ReadInt32LittleEndian(rec.Slice(20, 4));
                             }
                             else
                             {
-                                byteStart = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(8, 4)) + dataOffset;
+                                byteStart = checked(BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(8, 4)) + dataOffset);
                                 byteSize = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(12, 4));
                                 typeId = BinaryPrimitives.ReadInt32LittleEndian(rec.Slice(16, 4));
                             }
@@ -1180,7 +1180,7 @@ namespace AssetStudio
             using var source = reader.Clone();
             var obj = new ObjectReader(source, this, info);
             var dump = TypeTreeHelper.ReadTypeString(tree, obj);
-            if (requireComplete && obj.Position != info.byteStart + info.byteSize)
+            if (requireComplete && obj.Position != checked(info.byteStart + (long)info.byteSize))
                 throw new InvalidDataException($"TypeTree did not consume the declared size of PathID {info.m_PathID}.");
             return dump;
         }

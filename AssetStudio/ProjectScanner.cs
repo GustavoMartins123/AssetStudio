@@ -243,11 +243,47 @@ namespace AssetStudio
                 RootPath = Path.GetFullPath(path)
             };
 
-            var files = ImportHelper.GetFilesSafe(path, "*.*", true);
+            var enumOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            };
 
-            var filesBag = new ConcurrentBag<ScannedFileInfo>();
-            var sampleBundles = new ConcurrentBag<string>();
-            var encryptionBarriers = new ConcurrentBag<StreamEncryptionBarrier>();
+            var discoveredEntries = new List<(string FullPath, long Length, long LastWriteUtcTicks)>();
+            var discoveredPaths = new List<string>();
+            try
+            {
+                var fileEntries = new FileSystemEnumerable<(string FullPath, long Length, long LastWriteUtcTicks)>(
+                    result.RootPath,
+                    (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.Length, entry.LastWriteTimeUtc.Ticks),
+                    enumOptions)
+                {
+                    ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory
+                };
+
+                foreach (var entry in fileEntries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    discoveredEntries.Add(entry);
+                    discoveredPaths.Add(entry.FullPath);
+                }
+            }
+            catch (DirectoryNotFoundException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+            catch (ArgumentException)
+            {
+            }
+
+            var sampleBundles = new List<string>(MaxSamples);
+            var encryptionBarriers = new List<StreamEncryptionBarrier>();
 
             int totalFiles = 0;
             long totalBytes = 0;
@@ -259,26 +295,26 @@ namespace AssetStudio
             int errorCount = 0;
             long bundleBytesOnDisk = 0;
 
-            string[] physicalFilesToScan = files;
+            List<(string FullPath, long Length, long LastWriteUtcTicks)> physicalEntriesToScan = discoveredEntries;
             IReadOnlyDictionary<string, StreamEncryptionBarrier>? unconfiguredVfsBarriers = null;
             IReadOnlySet<string>? unconfiguredVfsChunks = null;
 
-            if (ChunkedCatalogVfsRegistry.TryOpenRoot(result.RootPath, out var vfsReader, cancellationToken) && vfsReader != null)
+            if (AssetInputDiscovery.TryOpenChunkedVfsRoot(result.RootPath, discoveredPaths, out var vfsReader, cancellationToken) && vfsReader != null)
             {
                 using (vfsReader)
                 {
                     var consumed = vfsReader.ConsumedPhysicalFiles;
                     if (consumed.Count > 0)
                     {
-                        var remaining = new List<string>(files.Length);
-                        for (int i = 0; i < files.Length; i++)
+                        var remaining = new List<(string FullPath, long Length, long LastWriteUtcTicks)>(discoveredEntries.Count);
+                        for (int i = 0; i < discoveredEntries.Count; i++)
                         {
-                            if (!consumed.Contains(NormalizePathKey(files[i])))
+                            if (!consumed.Contains(NormalizePathKey(discoveredEntries[i].FullPath)))
                             {
-                                remaining.Add(files[i]);
+                                remaining.Add(discoveredEntries[i]);
                             }
                         }
-                        physicalFilesToScan = remaining.ToArray();
+                        physicalEntriesToScan = remaining;
                     }
 
                     var vfsProfile = vfsReader.Profile;
@@ -312,7 +348,7 @@ namespace AssetStudio
                             AppliedDecryptionProvider = appliedVfsProvider
                         };
 
-                        filesBag.Add(vfsInfo);
+                        result.Files.Add(vfsInfo);
                         totalFiles++;
                         totalBytes += entry.Length;
 
@@ -339,16 +375,20 @@ namespace AssetStudio
                     }
                 }
             }
-            else if (ChunkedCatalogVfsRegistry.HasChunkedCatalogFilesWithoutProfile(result.RootPath, files, out var barrierInfo)
+            else if (ChunkedCatalogVfsRegistry.HasChunkedCatalogFilesWithoutProfile(result.RootPath, discoveredPaths, out var barrierInfo)
                      && barrierInfo != null)
             {
                 unconfiguredVfsBarriers = barrierInfo.BarriersByCatalogPath;
                 unconfiguredVfsChunks = barrierInfo.ChunkPaths;
             }
 
-            int totalFilesCount = physicalFilesToScan.Length + totalFiles;
-            int scannedCount = totalFiles;
+            int totalFilesCount = physicalEntriesToScan.Count + totalFiles;
+            int progressScanned = totalFiles;
+            long progressBytes = totalBytes;
+            int progressBundles = unityBundleCount;
+            int progressEncrypted = encryptedFileCount;
             int lastReportedCount = 0;
+            object mergeLock = new object();
 
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
             {
@@ -356,139 +396,175 @@ namespace AssetStudio
                 MaxDegreeOfParallelism = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6)
             };
 
-            System.Threading.Tasks.Parallel.ForEach(physicalFilesToScan, parallelOptions, file =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var fileInfo = new ScannedFileInfo { Path = file };
-                bool isError = false;
-                long length = 0;
-                long lastWriteUtcTicks = 0;
-                ulong contentSampleHash = 0;
-                ProjectFileKind kind = ProjectFileKind.Other;
-                string? bundleSig = null;
-                uint bundleVer = 0;
-                string? bundleUnityVer = null;
-                string? appliedProvider = null;
-                StreamEncryptionBarrier? barrier = null;
-
-                try
+            System.Threading.Tasks.Parallel.ForEach(
+                physicalEntriesToScan,
+                parallelOptions,
+                static () => new ScanThreadAccumulator(),
+                (entry, _, acc) =>
                 {
-                    var info = new FileInfo(file);
-                    length = info.Length;
-                    lastWriteUtcTicks = info.LastWriteTimeUtc.Ticks;
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                    string? normalizedFileKey = (unconfiguredVfsBarriers != null || unconfiguredVfsChunks != null)
-                        ? NormalizePathKey(file)
-                        : null;
+                    string file = entry.FullPath;
+                    long length = entry.Length;
+                    long lastWriteUtcTicks = entry.LastWriteUtcTicks;
+                    var fileInfo = new ScannedFileInfo { Path = file };
+                    bool isError = false;
+                    ulong contentSampleHash = 0;
+                    ProjectFileKind kind = ProjectFileKind.Other;
+                    string? bundleSig = null;
+                    uint bundleVer = 0;
+                    string? bundleUnityVer = null;
+                    string? appliedProvider = null;
+                    StreamEncryptionBarrier? barrier = null;
 
-                    if (unconfiguredVfsBarriers != null
-                        && normalizedFileKey != null
-                        && unconfiguredVfsBarriers.TryGetValue(normalizedFileKey, out var vfsBarrier))
+                    try
                     {
-                        kind = ProjectFileKind.Encrypted;
-                        barrier = vfsBarrier;
-                        contentSampleHash = XxHash64.ComputeHeadFileSampleHash(file, length);
+                        string? normalizedFileKey = (unconfiguredVfsBarriers != null || unconfiguredVfsChunks != null)
+                            ? NormalizePathKey(file)
+                            : null;
+
+                        if (unconfiguredVfsBarriers != null
+                            && normalizedFileKey != null
+                            && unconfiguredVfsBarriers.TryGetValue(normalizedFileKey, out var vfsBarrier))
+                        {
+                            kind = ProjectFileKind.Encrypted;
+                            barrier = vfsBarrier;
+                            contentSampleHash = XxHash64.ComputeHeadFileSampleHash(file, length);
+                        }
+                        else if (unconfiguredVfsChunks != null
+                                 && normalizedFileKey != null
+                                 && unconfiguredVfsChunks.Contains(normalizedFileKey))
+                        {
+                            // Chunk container blob belonging to an unconfigured encrypted VFS group:
+                            // avoid opening/reading chunk payloads or emitting duplicate entropy barriers.
+                            kind = ProjectFileKind.Other;
+                        }
+                        else
+                        {
+                            var detection = DetectFileKindExtended(file, length);
+                            kind = detection.Kind;
+                            contentSampleHash = detection.ContentSampleHash;
+                            bundleSig = detection.BundleSignature;
+                            bundleVer = detection.BundleVersion;
+                            bundleUnityVer = detection.BundleUnityVersion;
+                            appliedProvider = detection.AppliedDecryptionProvider;
+                            barrier = detection.EncryptionBarrier;
+                        }
                     }
-                    else if (unconfiguredVfsChunks != null
-                             && normalizedFileKey != null
-                             && unconfiguredVfsChunks.Contains(normalizedFileKey))
+                    catch (IOException)
                     {
-                        // Chunk container blob belonging to an unconfigured encrypted VFS group:
-                        // avoid opening/reading chunk payloads or emitting duplicate entropy barriers.
-                        kind = ProjectFileKind.Other;
+                        isError = true;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        isError = true;
+                    }
+
+                    fileInfo.Size = length;
+                    fileInfo.LastWriteTimeUtcTicks = lastWriteUtcTicks;
+                    fileInfo.ContentSampleHash = contentSampleHash;
+                    fileInfo.Kind = kind;
+                    fileInfo.BundleSignature = bundleSig;
+                    fileInfo.BundleVersion = bundleVer;
+                    fileInfo.BundleUnityVersion = bundleUnityVer;
+                    fileInfo.AddressablesGroup = InferAddressablesGroup(file);
+                    fileInfo.AppliedDecryptionProvider = appliedProvider;
+                    fileInfo.EncryptionBarrier = barrier;
+
+                    acc.Files.Add(fileInfo);
+                    acc.TotalFiles++;
+                    acc.PendingProgressFiles++;
+                    if (isError)
+                    {
+                        acc.ErrorCount++;
                     }
                     else
                     {
-                        var detection = DetectFileKindExtended(file, length);
-                        kind = detection.Kind;
-                        contentSampleHash = detection.ContentSampleHash;
-                        bundleSig = detection.BundleSignature;
-                        bundleVer = detection.BundleVersion;
-                        bundleUnityVer = detection.BundleUnityVersion;
-                        appliedProvider = detection.AppliedDecryptionProvider;
-                        barrier = detection.EncryptionBarrier;
+                        acc.TotalBytes += length;
+                        acc.PendingProgressBytes += length;
+                        switch (kind)
+                        {
+                            case ProjectFileKind.UnityBundle:
+                                acc.UnityBundleCount++;
+                                acc.PendingProgressBundles++;
+                                acc.BundleBytesOnDisk += length;
+                                if (acc.SampleBundles.Count < MaxSamples)
+                                {
+                                    acc.SampleBundles.Add(file);
+                                }
+                                break;
+                            case ProjectFileKind.SerializedFile:
+                                acc.SerializedFileCount++;
+                                break;
+                            case ProjectFileKind.ResourceFile:
+                                acc.ResourceFileCount++;
+                                break;
+                            case ProjectFileKind.Encrypted:
+                                acc.EncryptedFileCount++;
+                                acc.PendingProgressEncrypted++;
+                                if (barrier.HasValue)
+                                {
+                                    acc.EncryptionBarriers.Add(barrier.Value);
+                                }
+                                break;
+                            default:
+                                acc.OtherFileCount++;
+                                break;
+                        }
                     }
-                }
-                catch (IOException)
-                {
-                    isError = true;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    isError = true;
-                }
 
-                fileInfo.Size = length;
-                fileInfo.LastWriteTimeUtcTicks = lastWriteUtcTicks;
-                fileInfo.ContentSampleHash = contentSampleHash;
-                fileInfo.Kind = kind;
-                fileInfo.BundleSignature = bundleSig;
-                fileInfo.BundleVersion = bundleVer;
-                fileInfo.BundleUnityVersion = bundleUnityVer;
-                fileInfo.AddressablesGroup = InferAddressablesGroup(file);
-                fileInfo.AppliedDecryptionProvider = appliedProvider;
-                fileInfo.EncryptionBarrier = barrier;
-
-                filesBag.Add(fileInfo);
-
-                Interlocked.Increment(ref totalFiles);
-                if (isError)
-                {
-                    Interlocked.Increment(ref errorCount);
-                }
-                else
-                {
-                    Interlocked.Add(ref totalBytes, length);
-                    switch (kind)
+                    if (progress != null && acc.PendingProgressFiles >= ProgressReportInterval)
                     {
-                        case ProjectFileKind.UnityBundle:
-                            Interlocked.Increment(ref unityBundleCount);
-                            Interlocked.Add(ref bundleBytesOnDisk, length);
-                            if (sampleBundles.Count < MaxSamples)
-                            {
-                                sampleBundles.Add(file);
-                            }
-                            break;
-                        case ProjectFileKind.SerializedFile:
-                            Interlocked.Increment(ref serializedFileCount);
-                            break;
-                        case ProjectFileKind.ResourceFile:
-                            Interlocked.Increment(ref resourceFileCount);
-                            break;
-                        case ProjectFileKind.Encrypted:
-                            Interlocked.Increment(ref encryptedFileCount);
-                            if (barrier.HasValue)
-                            {
-                                encryptionBarriers.Add(barrier.Value);
-                            }
-                            break;
-                        default:
-                            Interlocked.Increment(ref otherFileCount);
-                            break;
-                    }
-                }
+                        var currentScanned = Interlocked.Add(ref progressScanned, acc.PendingProgressFiles);
+                        var currentBytes = Interlocked.Add(ref progressBytes, acc.PendingProgressBytes);
+                        var currentBundles = Interlocked.Add(ref progressBundles, acc.PendingProgressBundles);
+                        var currentEncrypted = Interlocked.Add(ref progressEncrypted, acc.PendingProgressEncrypted);
+                        acc.PendingProgressFiles = 0;
+                        acc.PendingProgressBytes = 0;
+                        acc.PendingProgressBundles = 0;
+                        acc.PendingProgressEncrypted = 0;
 
-                var currentScanned = Interlocked.Increment(ref scannedCount);
-                if (progress != null)
-                {
-                    var lastReported = Volatile.Read(ref lastReportedCount);
-                    if (currentScanned - lastReported >= ProgressReportInterval)
-                    {
-                        if (Interlocked.CompareExchange(ref lastReportedCount, currentScanned, lastReported) == lastReported)
+                        var lastReported = Volatile.Read(ref lastReportedCount);
+                        if (currentScanned - lastReported >= ProgressReportInterval
+                            && Interlocked.CompareExchange(ref lastReportedCount, currentScanned, lastReported) == lastReported)
                         {
                             progress.Report(new ScanProgress
                             {
                                 ScannedFiles = currentScanned,
                                 TotalFiles = totalFilesCount,
-                                ScannedBytes = Volatile.Read(ref totalBytes),
-                                UnityBundleCount = Volatile.Read(ref unityBundleCount),
-                                EncryptedFileCount = Volatile.Read(ref encryptedFileCount)
+                                ScannedBytes = currentBytes,
+                                UnityBundleCount = currentBundles,
+                                EncryptedFileCount = currentEncrypted
                             });
                         }
                     }
-                }
-            });
+
+                    return acc;
+                },
+                acc =>
+                {
+                    lock (mergeLock)
+                    {
+                        result.Files.AddRange(acc.Files);
+                        totalFiles += acc.TotalFiles;
+                        totalBytes += acc.TotalBytes;
+                        unityBundleCount += acc.UnityBundleCount;
+                        serializedFileCount += acc.SerializedFileCount;
+                        resourceFileCount += acc.ResourceFileCount;
+                        encryptedFileCount += acc.EncryptedFileCount;
+                        otherFileCount += acc.OtherFileCount;
+                        errorCount += acc.ErrorCount;
+                        bundleBytesOnDisk += acc.BundleBytesOnDisk;
+                        for (int i = 0; i < acc.SampleBundles.Count && sampleBundles.Count < MaxSamples; i++)
+                        {
+                            sampleBundles.Add(acc.SampleBundles[i]);
+                        }
+                        if (acc.EncryptionBarriers.Count > 0)
+                        {
+                            encryptionBarriers.AddRange(acc.EncryptionBarriers);
+                        }
+                    }
+                });
 
             result.TotalFiles = totalFiles;
             result.TotalBytes = totalBytes;
@@ -499,8 +575,7 @@ namespace AssetStudio
             result.OtherFileCount = otherFileCount;
             result.ErrorCount = errorCount;
 
-            result.Files.AddRange(filesBag);
-            result.SampleUnityBundles.AddRange(sampleBundles.Take(MaxSamples));
+            result.SampleUnityBundles.AddRange(sampleBundles);
             result.EncryptionBarriers.AddRange(
                 EncryptionBarrierSamples.Select(encryptionBarriers, MaxEncryptionBarrierSamples, EncryptionBarrierSamples.PlatformPathComparer));
             result.DecryptionContextDigest = ComputeDecryptionContextDigest();
@@ -1126,6 +1201,26 @@ namespace AssetStudio
 
         #region File detection
 
+        private sealed class ScanThreadAccumulator
+        {
+            public readonly List<ScannedFileInfo> Files = new();
+            public readonly List<string> SampleBundles = new(MaxSamples);
+            public readonly List<StreamEncryptionBarrier> EncryptionBarriers = new();
+            public int TotalFiles;
+            public long TotalBytes;
+            public int UnityBundleCount;
+            public int SerializedFileCount;
+            public int ResourceFileCount;
+            public int EncryptedFileCount;
+            public int OtherFileCount;
+            public int ErrorCount;
+            public long BundleBytesOnDisk;
+            public int PendingProgressFiles;
+            public long PendingProgressBytes;
+            public int PendingProgressBundles;
+            public int PendingProgressEncrypted;
+        }
+
         private struct FileDetectionResult
         {
             public ProjectFileKind Kind;
@@ -1157,7 +1252,14 @@ namespace AssetStudio
             var header = ArrayPool<byte>.Shared.Rent(headerSize);
             try
             {
-                using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var stream = new FileStream(path, new FileStreamOptions
+                {
+                    Mode = FileMode.Open,
+                    Access = FileAccess.Read,
+                    Share = FileShare.ReadWrite | FileShare.Delete,
+                    BufferSize = Math.Max(4096, headerSize),
+                    Options = FileOptions.SequentialScan
+                });
                 int read = XxHash64.ReadUpTo(stream, header, headerSize);
                 var span = header.AsSpan(0, read);
 
@@ -1192,14 +1294,16 @@ namespace AssetStudio
                 }
 
                 // Check active decryption pipeline (Block512 catalog, declarative profiles, offset skip, repeating XOR, local plugins)
-                // and barrier detection using the already-open stream.
-                stream.Position = 0;
-                var transformed = DecryptionHelper.CheckAndDecryptStream(stream, path, out var providerId, out var barrier);
+                // and barrier detection reusing the already-read header span without re-reading the file prefix.
+                var transformed = DecryptionHelper.CheckAndDecryptStream(stream, path, span, 0, fileSize, out var providerId, out var barrier);
                 if (transformed != null && !ReferenceEquals(transformed, stream))
                 {
                     try
                     {
-                        transformed.Position = 0;
+                        if (transformed.Position != 0)
+                        {
+                            transformed.Position = 0;
+                        }
                         int decProbeLen = (int)Math.Min(headerSize, transformed.Length);
                         int decRead = 0;
                         while (decRead < decProbeLen)

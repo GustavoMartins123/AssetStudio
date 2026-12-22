@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -101,16 +102,29 @@ namespace AssetStudio
                         && assetsFile.assetsManager is { } manager)
                     {
                         var key = NormalizePath(sibling);
+                        FileReader? created = null;
+                        BinaryReader resolvedReader;
                         lock (manager.loadLock)
                         {
-                            if (!manager.resourceFileReaders.TryGetValue(key, out reader))
+                            if (!manager.resourceFileReaders.TryGetValue(key, out var existingReader))
                             {
-                                reader = new FileReader(sibling);
-                                manager.RegisterResourceFileReader(reader, key);
+                                created = new FileReader(sibling);
+                                resolvedReader = created;
+                                manager.RegisterResourceFileReader(created, key);
+                            }
+                            else
+                            {
+                                resolvedReader = existingReader;
                             }
                         }
+                        reader = resolvedReader;
                         needSearch = false;
-                        return CloneIfFileReader(reader, out shouldDispose);
+                        if (created != null && created.BaseStream is FileStream)
+                        {
+                            shouldDispose = false;
+                            return created;
+                        }
+                        return CloneIfFileReader(resolvedReader, out shouldDispose);
                     }
 
                     if (assetsFile?.assetsManager != null
@@ -154,10 +168,10 @@ namespace AssetStudio
                     if (resourceFilePath != null)
                     {
                         var resolvedKey = NormalizePath(Path.GetFullPath(resourceFilePath));
-                        needSearch = false;
                         var fileReader = new FileReader(resourceFilePath);
                         if (assetsFile?.assetsManager != null)
                         {
+                            needSearch = false;
                             if (!HasDirectory(normalizedPath) && !assetsFile.assetsManager.resourceFileReaders.ContainsKey(resourceFileName))
                             {
                                 assetsFile.assetsManager.RegisterResourceFileReader(fileReader, normalizedPath, resolvedKey, resourceFileName);
@@ -166,9 +180,16 @@ namespace AssetStudio
                             {
                                 assetsFile.assetsManager.RegisterResourceFileReader(fileReader, normalizedPath, resolvedKey);
                             }
+                            reader = fileReader;
+                            if (fileReader.BaseStream is FileStream)
+                            {
+                                shouldDispose = false;
+                                return fileReader;
+                            }
+                            return CloneIfFileReader(fileReader, out shouldDispose);
                         }
-                        reader = fileReader;
-                        return CloneIfFileReader(fileReader, out shouldDispose);
+                        shouldDispose = true;
+                        return fileReader;
                     }
                     throw new FileNotFoundException($"Can't find the resource file {path}");
                 }
@@ -226,7 +247,7 @@ namespace AssetStudio
                 return fileReader.Clone();
             }
 
-            if (binaryReader.BaseStream is SubStream { BaseStream: UnityFsBlockStream } lazySub)
+            if (binaryReader.BaseStream is SubStream { BaseStream: UnityFsBlockStream or RegisteredCodecBlockStream } lazySub)
             {
                 shouldDispose = true;
                 return new BinaryReader(new SubStream(lazySub.BaseStream, lazySub.Offset, lazySub.Length, lazySub.SyncRoot, leaveOpen: true));
@@ -646,7 +667,10 @@ namespace AssetStudio
                 if (shouldDispose)
                 {
                     ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
-                    binaryReader.BaseStream.Position = offset;
+                    if (binaryReader.BaseStream.Position != offset)
+                    {
+                        binaryReader.BaseStream.Position = offset;
+                    }
                     read = ReadExact(binaryReader.BaseStream, targetSlice);
                 }
                 else
@@ -654,7 +678,10 @@ namespace AssetStudio
                     lock (SyncRoot)
                     {
                         ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
-                        binaryReader.BaseStream.Position = offset;
+                        if (binaryReader.BaseStream.Position != offset)
+                        {
+                            binaryReader.BaseStream.Position = offset;
+                        }
                         read = ReadExact(binaryReader.BaseStream, targetSlice);
                     }
                 }
@@ -726,7 +753,10 @@ namespace AssetStudio
                     var buffer = PooledByteBuffer.Rent(toRead, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
                     try
                     {
-                        binaryReader.BaseStream.Position = offset;
+                        if (binaryReader.BaseStream.Position != offset)
+                        {
+                            binaryReader.BaseStream.Position = offset;
+                        }
                         int read = ReadExact(binaryReader.BaseStream, buffer.Span);
                         if (read != toRead)
                         {
@@ -754,7 +784,10 @@ namespace AssetStudio
                         var buffer = PooledByteBuffer.Rent(toRead, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
                         try
                         {
-                            binaryReader.BaseStream.Position = offset;
+                            if (binaryReader.BaseStream.Position != offset)
+                            {
+                                binaryReader.BaseStream.Position = offset;
+                            }
                             int read = ReadExact(binaryReader.BaseStream, buffer.Span);
                             if (read != toRead)
                             {
@@ -809,7 +842,10 @@ namespace AssetStudio
                 if (shouldDispose)
                 {
                     ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
-                    binaryReader.BaseStream.Position = offset;
+                    if (binaryReader.BaseStream.Position != offset)
+                    {
+                        binaryReader.BaseStream.Position = offset;
+                    }
                     data = binaryReader.ReadBytes((int)size);
                 }
                 else
@@ -817,7 +853,10 @@ namespace AssetStudio
                     lock (SyncRoot)
                     {
                         ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
-                        binaryReader.BaseStream.Position = offset;
+                        if (binaryReader.BaseStream.Position != offset)
+                        {
+                            binaryReader.BaseStream.Position = offset;
+                        }
                         data = binaryReader.ReadBytes((int)size);
                     }
                 }
@@ -875,7 +914,10 @@ namespace AssetStudio
                 if (shouldDispose)
                 {
                     ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
-                    binaryReader.BaseStream.Position = offset;
+                    if (binaryReader.BaseStream.Position != offset)
+                    {
+                        binaryReader.BaseStream.Position = offset;
+                    }
                     read = ReadExact(binaryReader, buff, 0, toRead);
                 }
                 else
@@ -883,7 +925,10 @@ namespace AssetStudio
                     lock (SyncRoot)
                     {
                         ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
-                        binaryReader.BaseStream.Position = offset;
+                        if (binaryReader.BaseStream.Position != offset)
+                        {
+                            binaryReader.BaseStream.Position = offset;
+                        }
                         read = ReadExact(binaryReader, buff, 0, toRead);
                     }
                 }
@@ -916,7 +961,7 @@ namespace AssetStudio
             }
 
             var binaryReader = GetReader(out var shouldDispose);
-            return new ReadSession(binaryReader, shouldDispose, offset, size, path);
+            return new ReadSession(binaryReader, shouldDispose, offset, size, path, shouldDispose ? null : SyncRoot);
         }
 
         public void ReadSegment(long segmentOffset, byte[] buffer, int bufferOffset, int count)
@@ -935,6 +980,7 @@ namespace AssetStudio
             private readonly long baseOffset;
             private readonly long size;
             private readonly string resourcePath;
+            private readonly object? syncRoot;
             private bool disposed;
 
             public long Size => size;
@@ -946,13 +992,14 @@ namespace AssetStudio
                 this.resourcePath = resourcePath;
             }
 
-            internal ReadSession(BinaryReader binaryReader, bool shouldDispose, long baseOffset, long size, string resourcePath)
+            internal ReadSession(BinaryReader binaryReader, bool shouldDispose, long baseOffset, long size, string resourcePath, object? syncRoot = null)
             {
                 this.binaryReader = binaryReader ?? throw new ArgumentNullException(nameof(binaryReader));
                 this.shouldDispose = shouldDispose;
                 this.baseOffset = baseOffset;
                 this.size = size;
                 this.resourcePath = resourcePath;
+                this.syncRoot = shouldDispose ? null : (syncRoot ?? binaryReader);
             }
 
             public int ReadSegment(long segmentOffset, byte[] buff, int buffOffset, int count)
@@ -994,6 +1041,19 @@ namespace AssetStudio
                     throw new EndOfStreamException($"Invalid resource offset ({baseOffset} + {segmentOffset}) for {resourcePath}.");
                 }
                 var targetPosition = baseOffset + segmentOffset;
+                if (shouldDispose)
+                {
+                    return ReadSegmentCore(reader, targetPosition, segmentOffset, buff, buffOffset, count);
+                }
+
+                lock (syncRoot!)
+                {
+                    return ReadSegmentCore(reader, targetPosition, segmentOffset, buff, buffOffset, count);
+                }
+            }
+
+            private int ReadSegmentCore(BinaryReader reader, long targetPosition, long segmentOffset, byte[] buff, int buffOffset, int count)
+            {
                 var stream = reader.BaseStream;
                 ValidateStreamRange(stream, targetPosition, count, resourcePath);
                 if (stream.Position != targetPosition)
@@ -1054,33 +1114,16 @@ namespace AssetStudio
             var binaryReader = GetReader(out var shouldDispose);
             try
             {
-                binaryReader.BaseStream.Position = offset;
-                using (var writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+                if (shouldDispose)
                 {
-                    if (memoryBudget != null && size > 0)
+                    WriteDataCore(binaryReader.BaseStream, path, memoryBudget, priority, cancellationToken);
+                }
+                else
+                {
+                    lock (SyncRoot)
                     {
-                        int chunkSize = (int)Math.Min(Math.Min(size, 128L * 1024L), memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
-                        if (chunkSize > 0)
-                        {
-                            using var chunk = memoryBudget.RentBuffer(chunkSize, MemoryBudgetCategory.Export, priority, cancellationToken: cancellationToken);
-                            long remaining = size;
-                            while (remaining > 0)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                int toRead = (int)Math.Min(chunk.Length, remaining);
-                                int read = binaryReader.BaseStream.Read(chunk.Array, 0, toRead);
-                                if (read <= 0)
-                                {
-                                    break;
-                                }
-                                writer.Write(chunk.Array, 0, read);
-                                remaining -= read;
-                            }
-                            return;
-                        }
+                        WriteDataCore(binaryReader.BaseStream, path, memoryBudget, priority, cancellationToken);
                     }
-
-                    binaryReader.BaseStream.CopyTo(writer, size);
                 }
             }
             finally
@@ -1088,6 +1131,73 @@ namespace AssetStudio
                 if (shouldDispose)
                 {
                     binaryReader.Dispose();
+                }
+            }
+        }
+
+        private void WriteDataCore(
+            Stream sourceStream,
+            string outputPath,
+            MemoryBudgetTracker? memoryBudget,
+            WorkPriority priority,
+            CancellationToken cancellationToken)
+        {
+            ValidateStreamRange(sourceStream, offset, size, this.path);
+            if (sourceStream.Position != offset)
+            {
+                sourceStream.Position = offset;
+            }
+            using (var writer = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                if (size == 0)
+                {
+                    return;
+                }
+
+                if (memoryBudget != null)
+                {
+                    int chunkSize = (int)Math.Min(Math.Min(size, 128L * 1024L), memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
+                    if (chunkSize > 0)
+                    {
+                        using var chunk = memoryBudget.RentBuffer(chunkSize, MemoryBudgetCategory.Export, priority, cancellationToken: cancellationToken);
+                        long remaining = size;
+                        while (remaining > 0)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            int toRead = (int)Math.Min(chunk.Length, remaining);
+                            int read = sourceStream.Read(chunk.Array, 0, toRead);
+                            if (read <= 0)
+                            {
+                                throw new EndOfStreamException($"Unable to read {size} bytes from resource {this.path} at offset {offset}. Reached EOF after {size - remaining} bytes.");
+                            }
+                            writer.Write(chunk.Array, 0, read);
+                            remaining -= read;
+                        }
+                        return;
+                    }
+                }
+
+                int fallbackChunkSize = (int)Math.Min(size, 128L * 1024L);
+                byte[] rented = ArrayPool<byte>.Shared.Rent(fallbackChunkSize);
+                try
+                {
+                    long remaining = size;
+                    while (remaining > 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int toRead = (int)Math.Min(rented.Length, remaining);
+                        int read = sourceStream.Read(rented, 0, toRead);
+                        if (read <= 0)
+                        {
+                            throw new EndOfStreamException($"Unable to read {size} bytes from resource {this.path} at offset {offset}. Reached EOF after {size - remaining} bytes.");
+                        }
+                        writer.Write(rented, 0, read);
+                        remaining -= read;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
             }
         }

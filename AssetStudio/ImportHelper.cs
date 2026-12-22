@@ -102,6 +102,35 @@ namespace AssetStudio
             }
 
             var splitFiles = GetFilesSafe(path, "*.split0", allDirectories);
+            MergeSplit0Files(splitFiles);
+        }
+
+        internal static void MergeSplitAssetsFromDiscoveredFiles(IReadOnlyList<string> discoveredFiles)
+        {
+            if (discoveredFiles == null || discoveredFiles.Count == 0)
+            {
+                return;
+            }
+
+            List<string>? splitFiles = null;
+            for (int i = 0; i < discoveredFiles.Count; i++)
+            {
+                var file = discoveredFiles[i];
+                if (!string.IsNullOrEmpty(file) && file.EndsWith(".split0", PathKeyComparison))
+                {
+                    splitFiles ??= new List<string>();
+                    splitFiles.Add(file);
+                }
+            }
+
+            if (splitFiles != null)
+            {
+                MergeSplit0Files(splitFiles);
+            }
+        }
+
+        private static void MergeSplit0Files(IEnumerable<string> splitFiles)
+        {
             foreach (var splitFile in splitFiles)
             {
                 var destFile = Path.GetFileNameWithoutExtension(splitFile);
@@ -222,7 +251,7 @@ namespace AssetStudio
             var result = new List<string>(maxIndex + 1);
             for (int i = 0; i <= maxIndex; i++)
             {
-                if (!partsByIndex.TryGetValue(i, out var partPath) || !File.Exists(partPath))
+                if (!partsByIndex.TryGetValue(i, out var partPath))
                 {
                     Logger.Warning($"Skipping incomplete split asset '{destFull}': missing part '{destFull}.split{i}'.");
                     return false;
@@ -264,6 +293,12 @@ namespace AssetStudio
         private static bool TryMergePartsToTarget(IReadOnlyList<string> orderedParts, string targetPath, bool overwriteTarget, out bool destinationWriteFailed)
         {
             destinationWriteFailed = false;
+            if (orderedParts.Count == 0)
+            {
+                return false;
+            }
+
+            const int SplitCopyBufferSize = 128 * 1024;
             var tempStagingDir = Path.Combine(Path.GetTempPath(), "AssetStudio_SplitStaging");
             try
             {
@@ -282,7 +317,14 @@ namespace AssetStudio
                 FileStream destStream;
                 try
                 {
-                    destStream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920);
+                    destStream = new FileStream(tmpPath, new FileStreamOptions
+                    {
+                        Mode = FileMode.CreateNew,
+                        Access = FileAccess.Write,
+                        Share = FileShare.None,
+                        BufferSize = SplitCopyBufferSize,
+                        Options = FileOptions.SequentialScan
+                    });
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException)
                 {
@@ -292,11 +334,19 @@ namespace AssetStudio
 
                 using (destStream)
                 {
+                    var sourceOptions = new FileStreamOptions
+                    {
+                        Mode = FileMode.Open,
+                        Access = FileAccess.Read,
+                        Share = FileShare.ReadWrite | FileShare.Delete,
+                        BufferSize = SplitCopyBufferSize,
+                        Options = FileOptions.SequentialScan
+                    };
                     for (int i = 0; i < orderedParts.Count; i++)
                     {
-                        using (var sourceStream = File.OpenRead(orderedParts[i]))
+                        using (var sourceStream = new FileStream(orderedParts[i], sourceOptions))
                         {
-                            sourceStream.CopyTo(destStream);
+                            sourceStream.CopyTo(destStream, SplitCopyBufferSize);
                         }
                     }
                     destStream.Flush();

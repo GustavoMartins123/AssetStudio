@@ -138,7 +138,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
                                 try
                                 {
                                     objectReader.Reset();
-                                    int bytesToRead = Math.Min((int)objectInfo.byteSize, 1024);
+                                    int bytesToRead = (int)Math.Min((long)objectInfo.byteSize, 1024L);
                                     var rawBytes = objectReader.ReadBytes(bytesToRead);
                                     var hexDump = BitConverter.ToString(rawBytes).Replace("-", " ");
                                     sb.AppendLine($"Raw Object Bytes (first {bytesToRead} bytes):");

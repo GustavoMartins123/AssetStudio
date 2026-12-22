@@ -66,12 +66,44 @@ internal static class AssetInputDiscovery
         }
     }
 
+    internal static bool TryOpenChunkedVfsRoot(
+        string rootPath,
+        IReadOnlyList<string> discoveredFiles,
+        out ChunkedCatalogVfsReader? reader,
+        CancellationToken cancellationToken)
+    {
+        reader = null;
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+        {
+            return false;
+        }
+
+        var profiles = ChunkedCatalogVfsRegistry.GetRegisteredProfiles();
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (profiles[i].Enabled
+                && ChunkedCatalogVfsReader.TryOpen(rootPath, profiles[i], discoveredFiles, out reader, cancellationToken))
+            {
+                return true;
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return ChunkedCatalogVfsReader.TryOpen(
+            rootPath,
+            ChunkedCatalogVfsProfile.CreatePlaintextDefault(),
+            discoveredFiles,
+            out reader,
+            cancellationToken);
+    }
+
     internal static string[] ExpandChunkedVfsFolderFiles(
         string rootPath,
         string[] physicalFiles,
         CancellationToken cancellationToken)
     {
-        if (!ChunkedCatalogVfsRegistry.TryOpenRoot(rootPath, out var vfsReader, cancellationToken) || vfsReader == null)
+        if (!TryOpenChunkedVfsRoot(rootPath, physicalFiles, out var vfsReader, cancellationToken) || vfsReader == null)
         {
             return physicalFiles;
         }
@@ -128,8 +160,16 @@ internal static class AssetInputDiscovery
     }
 
     internal static string[] EnumerateFolder(string path, CancellationToken cancellationToken)
+        => EnumerateFolder(path, cancellationToken, mergeSplitAssets: false);
+
+    internal static string[] EnumerateFolder(string path, CancellationToken cancellationToken, bool mergeSplitAssets)
     {
         var physical = ImportHelper.GetFilesSafe(path, "*.*", true);
+        if (mergeSplitAssets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ImportHelper.MergeSplitAssetsFromDiscoveredFiles(physical);
+        }
         var files = ExpandChunkedVfsFolderFiles(Path.GetFullPath(path), physical, cancellationToken);
         return ImportHelper.ProcessingSplitFiles(files);
     }

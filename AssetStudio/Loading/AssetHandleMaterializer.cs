@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using static AssetStudio.AssetsManager;
 
 namespace AssetStudio;
@@ -53,10 +54,15 @@ internal sealed class AssetHandleMaterializer(AssetsManager manager)
                             || string.IsNullOrEmpty(assetsFile.originalPath)
                             || AssetInputDiscovery.IsSameAssetSource(handle.OriginalPath, assetsFile.originalPath))
                         {
+                            if (handle.ByteSize < 0 || handle.ByteSize > uint.MaxValue)
+                            {
+                                throw new InvalidDataException($"Asset handle PathID={handle.PathID} has out-of-range byte size {handle.ByteSize}.");
+                            }
+
                             assetsFile.ObjectInfoDic.TryGetValue(handle.PathID, out var existingObjectInfo);
                             if (existingObjectInfo == null
                                 || (existingObjectInfo.classID == (int)handle.Type
-                                    && (handle.ByteSize <= 0 || (existingObjectInfo.byteStart == handle.ByteStart && existingObjectInfo.byteSize == (uint)handle.ByteSize))))
+                                    && (handle.ByteSize == 0 || (existingObjectInfo.byteStart == handle.ByteStart && existingObjectInfo.byteSize == (uint)handle.ByteSize))))
                             {
                                 if (!assetsFile.IsTypeTreeEnabled
                                     && existingObjectInfo?.serializedType is { m_Type: null, HasEmbeddedTypeTree: false, m_OldTypeHash.Length: 16 } missingType

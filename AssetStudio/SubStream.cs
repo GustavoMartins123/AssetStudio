@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AssetStudio
 {
-    public class SubStream : Stream
+    public class SubStream : Stream, IIndependentPositionStream
     {
         private const int DefaultReadBufferSize = 32 * 1024;
 
@@ -254,6 +254,13 @@ namespace AssetStudio
             if (handle != null)
             {
                 Interlocked.Increment(ref underlyingReadCount);
+                if (handle.TryAcquireLease(out var lease))
+                {
+                    using (lease)
+                    {
+                        return RandomAccess.Read(lease.Handle, slice, Offset + subStreamOffset);
+                    }
+                }
                 return RandomAccess.Read(handle.SafeFileHandle, slice, Offset + subStreamOffset);
             }
 
@@ -263,7 +270,11 @@ namespace AssetStudio
                 lock (streamLock!)
                 {
                     Interlocked.Increment(ref underlyingReadCount);
-                    stream.Position = Offset + subStreamOffset;
+                    long target = Offset + subStreamOffset;
+                    if (stream.Position != target)
+                    {
+                        stream.Position = target;
+                    }
                     return stream.Read(slice);
                 }
             }
@@ -312,6 +323,13 @@ namespace AssetStudio
             var handle = sharedHandle;
             if (handle != null)
             {
+                if (handle.TryAcquireLease(out var lease))
+                {
+                    using (lease)
+                    {
+                        return RandomAccess.Read(lease.Handle, slice, Offset + subStreamOffset);
+                    }
+                }
                 return RandomAccess.Read(handle.SafeFileHandle, slice, Offset + subStreamOffset);
             }
 
@@ -320,7 +338,11 @@ namespace AssetStudio
             {
                 lock (streamLock!)
                 {
-                    stream.Position = Offset + subStreamOffset;
+                    long target = Offset + subStreamOffset;
+                    if (stream.Position != target)
+                    {
+                        stream.Position = target;
+                    }
                     return stream.Read(slice);
                 }
             }
@@ -357,6 +379,81 @@ namespace AssetStudio
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override void Flush() { }
+
+        internal bool CanCloneIndependently()
+        {
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                return false;
+            }
+
+            if (sharedHandle != null || !string.IsNullOrEmpty(FilePath))
+            {
+                return true;
+            }
+
+            var stream = baseStream;
+            if (stream == null)
+            {
+                return false;
+            }
+
+            if (stream is UnityFsBlockStream or RegisteredCodecBlockStream)
+            {
+                return true;
+            }
+
+            if (stream is SubStream nestedSub)
+            {
+                return nestedSub.CanCloneIndependently();
+            }
+
+            return stream is IIndependentPositionStream;
+        }
+
+        Stream IIndependentPositionStream.CloneWithIndependentPosition()
+        {
+            ThrowIfDisposed();
+
+            var handle = sharedHandle;
+            if (handle != null)
+            {
+                return new SubStream(handle, Offset, length);
+            }
+
+            if (!string.IsNullOrEmpty(FilePath))
+            {
+                return new SubStream(FilePath, Offset, length);
+            }
+
+            var stream = baseStream;
+            if (stream != null)
+            {
+                if (stream is UnityFsBlockStream or RegisteredCodecBlockStream)
+                {
+                    return new SubStream(stream, Offset, length, streamLock, leaveOpen: true);
+                }
+
+                if (stream is SubStream nestedSub)
+                {
+                    if (!nestedSub.CanCloneIndependently())
+                    {
+                        throw new NotSupportedException("Nested SubStream does not support independent-lifetime cloning.");
+                    }
+
+                    return new SubStream(((IIndependentPositionStream)nestedSub).CloneWithIndependentPosition(), Offset, length, syncRoot: null, leaveOpen: false);
+                }
+
+                if (stream is IIndependentPositionStream cloneable)
+                {
+                    return new SubStream(cloneable.CloneWithIndependentPosition(), Offset, length, syncRoot: null, leaveOpen: false);
+                }
+
+                throw new NotSupportedException($"Cannot independently clone SubStream backed by {stream.GetType().Name}.");
+            }
+
+            throw new ObjectDisposedException(nameof(SubStream));
+        }
 
         private void ThrowIfDisposed()
         {

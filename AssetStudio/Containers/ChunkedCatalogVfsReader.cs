@@ -360,6 +360,14 @@ namespace AssetStudio.Containers
             ChunkedCatalogVfsProfile profile,
             [NotNullWhen(true)] out ChunkedCatalogVfsReader? reader,
             CancellationToken cancellationToken = default)
+            => TryOpen(rootPath, profile, discoveredFiles: null, out reader, cancellationToken);
+
+        public static bool TryOpen(
+            string rootPath,
+            ChunkedCatalogVfsProfile profile,
+            IReadOnlyList<string>? discoveredFiles,
+            [NotNullWhen(true)] out ChunkedCatalogVfsReader? reader,
+            CancellationToken cancellationToken = default)
         {
             reader = null;
             if (string.IsNullOrWhiteSpace(rootPath) || profile == null || !profile.Enabled || !Directory.Exists(rootPath))
@@ -372,12 +380,20 @@ namespace AssetStudio.Containers
                 return false;
             }
 
-            return ChunkedVfsOverlayResolver.TryResolveAndBuild(rootPath, profile.Clone(), out reader, cancellationToken);
+            return ChunkedVfsOverlayResolver.TryResolveAndBuild(rootPath, profile.Clone(), discoveredFiles, out reader, cancellationToken);
         }
 
         public static bool TryOpen(
             string rootPath,
             IReadOnlyList<ChunkedCatalogVfsProfile> profiles,
+            [NotNullWhen(true)] out ChunkedCatalogVfsReader? reader,
+            CancellationToken cancellationToken = default)
+            => TryOpen(rootPath, profiles, discoveredFiles: null, out reader, cancellationToken);
+
+        public static bool TryOpen(
+            string rootPath,
+            IReadOnlyList<ChunkedCatalogVfsProfile> profiles,
+            IReadOnlyList<string>? discoveredFiles,
             [NotNullWhen(true)] out ChunkedCatalogVfsReader? reader,
             CancellationToken cancellationToken = default)
         {
@@ -390,7 +406,7 @@ namespace AssetStudio.Containers
             for (int i = 0; i < profiles.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (TryOpen(rootPath, profiles[i], out reader, cancellationToken))
+                if (TryOpen(rootPath, profiles[i], discoveredFiles, out reader, cancellationToken))
                 {
                     return true;
                 }
@@ -1311,6 +1327,7 @@ namespace AssetStudio.Containers
             public static bool TryResolveAndBuild(
                 string rootPath,
                 ChunkedCatalogVfsProfile profile,
+                IReadOnlyList<string>? discoveredFiles,
                 [NotNullWhen(true)] out ChunkedCatalogVfsReader? reader,
                 CancellationToken cancellationToken)
             {
@@ -1319,7 +1336,7 @@ namespace AssetStudio.Containers
                 string catalogExt = profile.NormalizedCatalogExtension;
                 string chunkExt = profile.NormalizedChunkExtension;
 
-                var discoveredCatalogPaths = DiscoverCatalogFiles(fullRoot, catalogExt, profile.CatalogSubdirectory, cancellationToken);
+                var discoveredCatalogPaths = DiscoverCatalogFiles(fullRoot, catalogExt, profile.CatalogSubdirectory, discoveredFiles, cancellationToken);
                 if (discoveredCatalogPaths.Count == 0)
                 {
                     return false;
@@ -1537,9 +1554,47 @@ namespace AssetStudio.Containers
                 string fullRoot,
                 string catalogExt,
                 string? catalogSubdirectory,
+                IReadOnlyList<string>? discoveredFiles,
                 CancellationToken cancellationToken)
             {
                 var results = new List<string>();
+                string normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(fullRoot));
+                if (discoveredFiles != null)
+                {
+                    bool requireSubdir = !string.IsNullOrWhiteSpace(catalogSubdirectory);
+                    for (int i = 0; i < discoveredFiles.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string file = discoveredFiles[i];
+                        if (string.IsNullOrEmpty(file)
+                            || !Path.GetFileName(file).EndsWith(catalogExt, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        string fullFile;
+                        try
+                        {
+                            fullFile = Path.GetFullPath(file);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                        if (!IsPathUnderRoot(fullFile, normalizedRoot))
+                        {
+                            continue;
+                        }
+                        if (requireSubdir && !HasDirectorySegment(fullFile, normalizedRoot, catalogSubdirectory!))
+                        {
+                            continue;
+                        }
+                        results.Add(fullFile);
+                    }
+
+                    results.Sort(SafePathValidator.PathComparer);
+                    return results;
+                }
+
                 var options = new EnumerationOptions
                 {
                     RecurseSubdirectories = true,
@@ -1549,11 +1604,11 @@ namespace AssetStudio.Containers
 
                 try
                 {
-                    foreach (string file in Directory.EnumerateFiles(fullRoot, "*" + catalogExt, options))
+                    foreach (string file in Directory.EnumerateFiles(normalizedRoot, "*" + catalogExt, options))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         if (!string.IsNullOrWhiteSpace(catalogSubdirectory)
-                            && !HasDirectorySegment(file, fullRoot, catalogSubdirectory))
+                            && !HasDirectorySegment(file, normalizedRoot, catalogSubdirectory))
                         {
                             continue;
                         }
@@ -1571,21 +1626,41 @@ namespace AssetStudio.Containers
                 return results;
             }
 
+            private static bool IsPathUnderRoot(string fullFilePath, string normalizedRoot)
+            {
+                if (fullFilePath.Length <= normalizedRoot.Length)
+                {
+                    return false;
+                }
+                if (!fullFilePath.StartsWith(normalizedRoot, SafePathValidator.PathComparison))
+                {
+                    return false;
+                }
+                if (Path.EndsInDirectorySeparator(normalizedRoot))
+                {
+                    return true;
+                }
+                char next = fullFilePath[normalizedRoot.Length];
+                return next == Path.DirectorySeparatorChar || next == Path.AltDirectorySeparatorChar;
+            }
+
             private static bool HasDirectorySegment(string filePath, string rootPath, string requiredSubdir)
             {
+                string normalizedRoot = Path.TrimEndingDirectorySeparator(rootPath);
                 string? dir = Path.GetDirectoryName(filePath);
                 while (!string.IsNullOrEmpty(dir))
                 {
-                    string name = Path.GetFileName(dir);
+                    string normalizedDir = Path.TrimEndingDirectorySeparator(dir);
+                    if (string.Equals(normalizedDir, normalizedRoot, SafePathValidator.PathComparison))
+                    {
+                        break;
+                    }
+                    string name = Path.GetFileName(normalizedDir);
                     if (string.Equals(name, requiredSubdir, StringComparison.OrdinalIgnoreCase))
                     {
                         return true;
                     }
-                    if (string.Equals(dir, rootPath, SafePathValidator.PathComparison))
-                    {
-                        break;
-                    }
-                    dir = Path.GetDirectoryName(dir);
+                    dir = Path.GetDirectoryName(normalizedDir);
                 }
                 return false;
             }

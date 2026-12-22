@@ -80,13 +80,13 @@ namespace AssetStudio
                 return;
             }
 
-            if (stream is FileStream or ReadOnlyMemoryStream or WritableMemoryStream)
+            if (stream is FileStream or ReadOnlyMemoryStream or WritableMemoryStream or SubStream)
             {
                 stream.ReadExactly(destination);
                 return;
             }
 
-            // Custom stream types (e.g. SubStream, DecryptedStream, PooledReadOnlyMemoryStream)
+            // Custom stream types (e.g. DecryptedStream, PooledReadOnlyMemoryStream)
             // only override Read(byte[], int, int). Chunk via <= 64 KB pooled scratch so BCL
             // Stream.Read(Span<byte>) never rents multi-MB LOH buffers from ArrayPool.
             const int MaxChunkSize = 65536;
