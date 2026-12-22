@@ -19,6 +19,25 @@ namespace AssetStudio
     }
 
     /// <summary>
+    /// Fine-grained outcome classification unifying core, extension, export, and storage diagnostics.
+    /// </summary>
+    public enum AssetOutcomeKind
+    {
+        Succeeded,
+        Partial,
+        Canceled,
+        Skipped,
+        UnsupportedFormat,
+        MissingDependency,
+        UnavailableResource,
+        InvalidData,
+        ProcessingFailed,
+        DeviceFailed,
+        IoFailed,
+        RecoveryFailed
+    }
+
+    /// <summary>
     /// Pipeline stage at which a diagnostic event occurred.
     /// </summary>
     public enum AssetOperationStage
@@ -65,6 +84,76 @@ namespace AssetStudio
         public const string WriteFailed = "AS_WRITE_FAILED";
         public const string LimitExceeded = "AS_LIMIT_EXCEEDED";
         public const string DiskSpaceInsufficient = "AS_DISK_SPACE_INSUFFICIENT";
+        public const string Skipped = "AS_OPERATION_SKIPPED";
+        public const string DependencyMissing = "AS_DEPENDENCY_MISSING";
+        public const string ResourceUnavailable = "AS_RESOURCE_UNAVAILABLE";
+        public const string PermissionDenied = "AS_PERMISSION_DENIED";
+        public const string InvalidData = "AS_INVALID_DATA";
+        public const string DeviceFailed = "AS_DEVICE_FAILED";
+        public const string DeviceLost = "AS_DEVICE_LOST";
+        public const string RecoveryFailed = "AS_RECOVERY_FAILED";
+        public const string MemoryPressure = "AS_MEMORY_PRESSURE";
+        public const string TimedOut = "AS_TIMED_OUT";
+    }
+
+    /// <summary>
+    /// Mapping helpers between <see cref="AssetOperationStatus"/>, diagnostic codes, and <see cref="AssetOutcomeKind"/>.
+    /// </summary>
+    public static class AssetOutcomeExtensions
+    {
+        public static AssetOutcomeKind ToOutcomeKind(this AssetOperationStatus status) => status switch
+        {
+            AssetOperationStatus.Succeeded => AssetOutcomeKind.Succeeded,
+            AssetOperationStatus.Partial => AssetOutcomeKind.Partial,
+            AssetOperationStatus.Canceled => AssetOutcomeKind.Canceled,
+            AssetOperationStatus.UnsupportedFormat => AssetOutcomeKind.UnsupportedFormat,
+            AssetOperationStatus.Failed => AssetOutcomeKind.ProcessingFailed,
+            _ => AssetOutcomeKind.ProcessingFailed
+        };
+
+        public static AssetOutcomeKind ToOutcomeKind(string? diagnosticCode)
+        {
+            if (string.IsNullOrWhiteSpace(diagnosticCode))
+            {
+                return AssetOutcomeKind.ProcessingFailed;
+            }
+
+            return diagnosticCode.Trim().ToUpperInvariant() switch
+            {
+                AssetDiagnosticCode.OperationCanceled => AssetOutcomeKind.Canceled,
+                AssetDiagnosticCode.Skipped => AssetOutcomeKind.Skipped,
+                AssetDiagnosticCode.FormatUnsupported or AssetDiagnosticCode.VersionIncompatible => AssetOutcomeKind.UnsupportedFormat,
+                AssetDiagnosticCode.DependencyMissing or AssetDiagnosticCode.ReferenceUnresolved or AssetDiagnosticCode.TypeTreeMissing => AssetOutcomeKind.MissingDependency,
+                AssetDiagnosticCode.ResourceUnavailable or AssetDiagnosticCode.MemoryPressure or AssetDiagnosticCode.TimedOut => AssetOutcomeKind.UnavailableResource,
+                AssetDiagnosticCode.ReadTruncated or AssetDiagnosticCode.DecompressCorrupt or AssetDiagnosticCode.InvalidData or AssetDiagnosticCode.ObjectBoundsExceeded => AssetOutcomeKind.InvalidData,
+                AssetDiagnosticCode.DecompressLimitExceeded or AssetDiagnosticCode.NestingDepthExceeded or AssetDiagnosticCode.NestedVolumeExceeded or AssetDiagnosticCode.TypeTreeDepthExceeded or AssetDiagnosticCode.LimitExceeded or AssetDiagnosticCode.DecodeFailed => AssetOutcomeKind.ProcessingFailed,
+                AssetDiagnosticCode.DeviceFailed or AssetDiagnosticCode.DeviceLost => AssetOutcomeKind.DeviceFailed,
+                AssetDiagnosticCode.ReadFailed or AssetDiagnosticCode.WriteFailed or AssetDiagnosticCode.DiskSpaceInsufficient or AssetDiagnosticCode.PermissionDenied => AssetOutcomeKind.IoFailed,
+                AssetDiagnosticCode.RecoveryFailed => AssetOutcomeKind.RecoveryFailed,
+
+                "EXT_CANCELLED" or "EXT_OOP_CANCELLED" => AssetOutcomeKind.Canceled,
+                "EXT_DISABLED" or "EXT_CONSENT_REQUIRED" or "EXT_LEGACY_READONLY" => AssetOutcomeKind.Skipped,
+                "EXT_UNSUPPORTED" or "EXT_CAPABILITY_UNSUPPORTED" or "EXT_PREVIEW_UNSUPPORTED" or "EXT_PREVIEW_UNSUPPORTED_CODEC" or "EXT_EXPORT_UNSUPPORTED_CODEC" or "EXT_EXPORT_NO_STREAM_DECODER" or "EXT_VIDEO_PREVIEW_UNSUPPORTED" or "EXT_VIDEO_PREVIEW_UNSUPPORTED_TRACK" or "EXT_OOP_UNSUPPORTED_PROTOCOL_VERSION" or "EXT_API_INCOMPATIBLE" or "EXT_CONFIG_FUTURE_VERSION" => AssetOutcomeKind.UnsupportedFormat,
+                "EXT_MANIFEST_MISSING" or "EXT_NOT_FOUND" or "EXT_INTEGRITY_FILE_MISSING" or "EXT_LOAD_FILE_MISSING" or "EXT_DISCOVERY_ROOT_MISSING" or "EXT_LOAD_ROOT_MISSING" or "EXT_OUTPUT_DIR_MISSING" or "EXT_SCAN_ROOT_MISSING" or "EXT_VERIFY_DIR_MISSING" or "EXT_VERIFY_DIR_NOT_FOUND" or "EXT_LOAD_TYPE_NOT_FOUND" or "EXT_ENTRY_ASSEMBLY_MISSING" or "EXT_RAW_COMPANION_MISSING" => AssetOutcomeKind.MissingDependency,
+                "EXT_TIMEOUT" or "EXT_INPROCESS_TIMEOUT" or "EXT_OOP_TIMEOUT" or "EXT_OOP_CIRCUIT_OPEN" or "EXT_OOP_BUDGET_EXCEEDED" or "EXT_PREVIEW_BUDGET_EXCEEDED" or "EXT_PREVIEW_PROTECTED" or "EXT_EXPORT_PROTECTED" or "EXT_VIDEO_PREVIEW_PROTECTED" or "EXT_EXPORT_SOURCE_MISSING" or "EXT_EXPORT_STREAM_NOT_FOUND" or "EXT_VIDEO_PREVIEW_MISSING_FILE" or "EXT_VIDEO_SOURCE_MISSING" or "EXT_CAPABILITY_DENIED" => AssetOutcomeKind.UnavailableResource,
+                "EXT_DISCOVERY_MANIFEST_PARSE" or "EXT_MANIFEST_PARSE" or "EXT_OOP_INVALID_JSON" or "EXT_OOP_EMPTY_RESPONSE" or "EXT_INTEGRITY_MISMATCH" or "EXT_DUPLICATE_ID" or "EXT_LOAD_ID_MISMATCH" or "EXT_LOAD_INVALID_INSTANCE" or "EXT_LOAD_INVALID_TYPE" or "EXT_LOAD_NO_DEFAULT_CTOR" or "EXT_DISCOVERY_ROOT_INVALID" or "EXT_LOAD_ROOT_INVALID" or "EXT_DISCOVERY_UNSAFE_DIR" or "EXT_DISCOVERY_UNSAFE_MANIFEST" or "EXT_LOAD_UNSAFE_ENTRY" or "EXT_MANIFEST_PATH_UNSAFE" or "EXT_UNSAFE_PATH" or "EXT_CAPABILITY_CONFLICT" or "EXT_WRONG_ISOLATION" => AssetOutcomeKind.InvalidData,
+                "EXT_DISCOVERY_IO" or "EXT_SCAN_IO_ERROR" or "EXT_LOAD_READ_ERROR" or "EXT_PERMISSION_DENIED" or "EXT_CONFIG_LOAD_FAILED" or "EXT_CONFIG_SAVE_FAILED" or "EXT_CONFIG_BACKUP_FAILED" => AssetOutcomeKind.IoFailed,
+                "EXT_WRITE_ROLLBACK" => AssetOutcomeKind.RecoveryFailed,
+                "EXT_FAILED" or "EXT_FAULT" or "EXT_ACTIVATE_FAULT" or "EXT_INPROCESS_FAULT" or "EXT_LOAD_FAULT" or "EXT_RUNTIME_FAULT" or "EXT_OOP_FAULT" or "EXT_OOP_NONZERO_EXIT" or "EXT_OOP_RPC_ERROR" or "EXT_OOP_START_EXCEPTION" or "EXT_OOP_START_FAILED" or "EXT_OOP_UNHANDLED" or "EXT_LIMIT_EXCEEDED" or "EXT_MODULE_DETECTION_ERROR" or "EXT_MODULE_EXPORT_ERROR" or "EXT_MODULE_INIT_ERROR" or "EXT_MODULE_PREVIEW_ERROR" or "EXT_MODULE_READ_ERROR" or "EXT_SCAN_FILE_ERROR" or "EXT_SCAN_DIRECTORY_REVISIT" or "EXT_ENABLE_UNVERIFIED" => AssetOutcomeKind.ProcessingFailed,
+
+                _ => AssetOutcomeKind.ProcessingFailed
+            };
+        }
+
+        public static AssetOperationStatus ToOperationStatus(this AssetOutcomeKind outcomeKind) => outcomeKind switch
+        {
+            AssetOutcomeKind.Succeeded => AssetOperationStatus.Succeeded,
+            AssetOutcomeKind.Partial => AssetOperationStatus.Partial,
+            AssetOutcomeKind.Canceled => AssetOperationStatus.Canceled,
+            AssetOutcomeKind.Skipped => AssetOperationStatus.Succeeded,
+            AssetOutcomeKind.UnsupportedFormat => AssetOperationStatus.UnsupportedFormat,
+            _ => AssetOperationStatus.Failed
+        };
     }
 
     /// <summary>

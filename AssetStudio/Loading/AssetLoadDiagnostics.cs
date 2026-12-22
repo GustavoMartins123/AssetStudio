@@ -18,12 +18,23 @@ internal static class AssetLoadDiagnostics
         string? engineVersion = null,
         long? byteOffset = null)
     {
-        if (AssetLimitViolation.TryExtract(error, out var limitCode, out var limitStage, out var limitPath, out var limitOffset))
+        var classified = DiagnosticExceptionClassifier.Classify(
+            error,
+            stage: defaultStage,
+            filePath: filePath,
+            pathId: objectPathId,
+            assetType: assetType?.ToString());
+
+        string code = classified.Code;
+        AssetOperationStage stage = classified.Stage;
+        string message = classified.Message;
+
+        if (AssetLimitViolation.TryExtract(error, out _, out _, out var limitPath, out var limitOffset))
         {
             return new AssetDiagnostic(
-                limitCode,
-                limitStage,
-                AssetDiagnosticSeverity.Error,
+                code,
+                stage,
+                classified.Severity,
                 error.Message,
                 FilePath: limitPath ?? filePath,
                 ObjectPathId: objectPathId,
@@ -32,98 +43,15 @@ internal static class AssetLoadDiagnostics
                 ByteOffset: limitOffset ?? byteOffset);
         }
 
-        if (error is OperationCanceledException)
+        // Preserve existing load diagnostic codes for callers expecting AS_READ_FAILED on missing files
+        // or stage-specific fallbacks on generic InvalidDataException/FormatException payloads.
+        if (error is FileNotFoundException or DirectoryNotFoundException
+            && defaultStage == AssetOperationStage.Read)
         {
-            return new AssetDiagnostic(
-                AssetDiagnosticCode.OperationCanceled,
-                defaultStage,
-                AssetDiagnosticSeverity.Info,
-                string.IsNullOrWhiteSpace(error.Message) ? "Operation was canceled." : error.Message,
-                FilePath: filePath,
-                ObjectPathId: objectPathId,
-                AssetType: assetType,
-                EngineVersion: engineVersion,
-                ByteOffset: byteOffset);
+            code = AssetDiagnosticCode.ReadFailed;
         }
-
-        string code;
-        AssetOperationStage stage = defaultStage;
-        string message = string.IsNullOrWhiteSpace(error.Message) ? error.GetType().Name : error.Message;
-
-        if (error is NotSupportedException)
-        {
-            code = message.Contains("version", StringComparison.OrdinalIgnoreCase)
-                && !message.Contains("UnityArchive", StringComparison.OrdinalIgnoreCase)
-                ? AssetDiagnosticCode.VersionIncompatible
-                : AssetDiagnosticCode.FormatUnsupported;
-        }
-        else if (error is EndOfStreamException)
-        {
-            code = AssetDiagnosticCode.ReadTruncated;
-        }
-        else if (error is IOException)
-        {
-            if (message.Contains("Unsupported compression", StringComparison.OrdinalIgnoreCase))
-            {
-                code = AssetDiagnosticCode.FormatUnsupported;
-                stage = AssetOperationStage.Decompression;
-            }
-            else if (defaultStage == AssetOperationStage.Decompression
-                || message.Contains("decompression", StringComparison.OrdinalIgnoreCase)
-                || message.Contains("Lz4", StringComparison.OrdinalIgnoreCase)
-                || message.Contains("Zstd", StringComparison.OrdinalIgnoreCase)
-                || message.Contains("LZMA", StringComparison.OrdinalIgnoreCase))
-            {
-                code = AssetDiagnosticCode.DecompressCorrupt;
-                stage = AssetOperationStage.Decompression;
-            }
-            else
-            {
-                code = AssetDiagnosticCode.ReadFailed;
-            }
-        }
-        else if (error is InvalidDataException)
-        {
-            if (message.Contains("TypeTree", StringComparison.OrdinalIgnoreCase)
-                && message.Contains("depth", StringComparison.OrdinalIgnoreCase))
-            {
-                code = AssetDiagnosticCode.TypeTreeDepthExceeded;
-                stage = AssetOperationStage.Decoding;
-            }
-            else if (message.Contains("TypeTree", StringComparison.OrdinalIgnoreCase)
-                && (message.Contains("missing", StringComparison.OrdinalIgnoreCase) || message.Contains("empty", StringComparison.OrdinalIgnoreCase)))
-            {
-                code = AssetDiagnosticCode.TypeTreeMissing;
-                stage = AssetOperationStage.Decoding;
-            }
-            else if ((message.Contains("limit", StringComparison.OrdinalIgnoreCase) || message.Contains("expansion", StringComparison.OrdinalIgnoreCase))
-                && (defaultStage == AssetOperationStage.Decompression
-                    || message.Contains("LZ4", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("Zstd", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("LZMA", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("decompressed", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("uncompressed", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("blocks info", StringComparison.OrdinalIgnoreCase)))
-            {
-                code = AssetDiagnosticCode.DecompressLimitExceeded;
-                stage = AssetOperationStage.Decompression;
-            }
-            else if (message.Contains("range", StringComparison.OrdinalIgnoreCase)
-                || message.Contains("bounds", StringComparison.OrdinalIgnoreCase)
-                || message.Contains("offset", StringComparison.OrdinalIgnoreCase))
-            {
-                code = AssetDiagnosticCode.ObjectBoundsExceeded;
-            }
-            else
-            {
-                code = defaultStage == AssetOperationStage.Decompression
-                    ? AssetDiagnosticCode.DecompressCorrupt
-                    : defaultStage == AssetOperationStage.Decoding
-                        ? AssetDiagnosticCode.DecodeFailed
-                        : AssetDiagnosticCode.ReadFailed;
-            }
-        }
-        else
+        else if (error is InvalidDataException or FormatException
+            && code == AssetDiagnosticCode.InvalidData)
         {
             code = defaultStage == AssetOperationStage.Decoding
                 ? AssetDiagnosticCode.DecodeFailed
@@ -133,7 +61,7 @@ internal static class AssetLoadDiagnostics
         return new AssetDiagnostic(
             code,
             stage,
-            AssetDiagnosticSeverity.Error,
+            classified.Severity,
             message,
             FilePath: filePath,
             ObjectPathId: objectPathId,

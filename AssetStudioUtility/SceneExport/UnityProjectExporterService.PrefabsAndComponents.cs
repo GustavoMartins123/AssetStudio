@@ -5444,7 +5444,19 @@ public sealed partial class UnityProjectExporterService
         catch (Exception ex)
         {
             sw.Stop();
-            return BuildFailureResult(false, options, rootDirFull, options.SceneName, ex.Message, sw.ElapsedMilliseconds, state);
+            var classified = DiagnosticExceptionClassifier.Classify(
+                ex,
+                stage: AssetOperationStage.Export,
+                filePath: options.ScenePath,
+                assetType: "Scene");
+            return BuildFailureResult(
+                false,
+                options,
+                rootDirFull,
+                options.SceneName,
+                $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}",
+                sw.ElapsedMilliseconds,
+                state);
         }
     }
 

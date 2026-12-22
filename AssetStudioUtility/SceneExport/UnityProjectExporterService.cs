@@ -655,12 +655,17 @@ public sealed partial class UnityProjectExporterService
         catch (Exception ex)
         {
             sw.Stop();
+            var classified = DiagnosticExceptionClassifier.Classify(
+                ex,
+                stage: AssetOperationStage.Export,
+                filePath: options.ScenePath,
+                assetType: isPrefabExport ? "Prefab" : "Scene");
             return BuildFailureResult(
                 isPrefabExport,
                 options,
                 rootDirFull,
                 safePrimaryName,
-                ex.Message,
+                $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}",
                 sw.ElapsedMilliseconds,
                 state);
         }
@@ -4140,8 +4145,24 @@ public sealed partial class UnityProjectExporterService
                     return custom;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var summary = $"Custom ObjectResolver hook failed for '{owner.m_Name}' (FileID={compPtr.m_FileID}, PathID={compPtr.m_PathID}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                if (state != null)
+                {
+                    state.RecordAssetPartial(
+                        "Component",
+                        owner.m_Name,
+                        owner.assetsFile?.fileName,
+                        compPtr.m_PathID,
+                        "CustomObjectResolverFailed",
+                        "Options.ObjectResolver",
+                        summary);
+                }
+                else
+                {
+                    Logger.Warning(summary);
+                }
             }
         }
 
@@ -4272,8 +4293,16 @@ public sealed partial class UnityProjectExporterService
                 {
                     resolvedMat = state.Options.MaterialResolver(renderer, mesh, i);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    state.RecordAssetPartial(
+                        "Material",
+                        ownerName,
+                        renderer.assetsFile?.fileName,
+                        renderer.m_PathID,
+                        "CustomMaterialResolverFailed",
+                        $"Options.MaterialResolver[{i}]",
+                        $"Custom MaterialResolver hook failed for '{ownerName}' slot {i} (PathID={renderer.m_PathID}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -4321,8 +4350,16 @@ public sealed partial class UnityProjectExporterService
                     return resolved;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                state.RecordAssetPartial(
+                    "Texture2D",
+                    mat.m_Name,
+                    mat.assetsFile?.fileName,
+                    mat.m_PathID,
+                    "CustomTextureResolverFailed",
+                    $"Options.TextureResolver:{propName}",
+                    $"Custom TextureResolver hook failed for material '{mat.m_Name}' property '{propName}' (PathID={mat.m_PathID}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -4385,8 +4422,24 @@ public sealed partial class UnityProjectExporterService
                     return customScript;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var summary = $"Custom ObjectResolver hook failed for MonoScript reference on '{mb.m_Name}' (FileID={mb.m_Script.m_FileID}, PathID={mb.m_Script.m_PathID}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                if (state != null)
+                {
+                    state.RecordAssetPartial(
+                        "MonoScript",
+                        mb.m_Name,
+                        mb.assetsFile?.fileName,
+                        mb.m_Script.m_PathID,
+                        "CustomObjectResolverFailed",
+                        "Options.ObjectResolver:MonoScript",
+                        summary);
+                }
+                else
+                {
+                    Logger.Warning(summary);
+                }
             }
         }
 

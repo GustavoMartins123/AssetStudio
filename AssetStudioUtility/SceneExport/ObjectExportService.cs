@@ -76,7 +76,18 @@ public static class ObjectExportService
         catch (Exception ex)
         {
             sw.Stop();
-            return BuildObjectExportFailureReport(primary, mode, destination, ex.Message, sw.ElapsedMilliseconds);
+            var classified = DiagnosticExceptionClassifier.Classify(
+                ex,
+                stage: AssetOperationStage.Export,
+                filePath: primary.File?.fileName,
+                pathId: primary.PathID,
+                assetType: ResolveAssetTypeLabel(primary));
+            return BuildObjectExportFailureReport(
+                primary,
+                mode,
+                destination,
+                $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}",
+                sw.ElapsedMilliseconds);
         }
     }
 

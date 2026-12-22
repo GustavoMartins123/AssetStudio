@@ -1199,7 +1199,7 @@ namespace AssetStudio.BatchExport
                     {
                         string diagSummary = report.Diagnostics.Count > 0
                             ? string.Join("; ", report.Diagnostics.Select(static d => d.Message))
-                            : "unknown error";
+                            : "no diagnostic details reported by ComputeShaderInspector";
                         losses.Add(new BatchFormatLoss
                         {
                             Code = "ComputeShaderParsePartial",

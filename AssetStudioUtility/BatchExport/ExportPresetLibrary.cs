@@ -108,9 +108,10 @@ namespace AssetStudio.BatchExport
                             Preset = preset
                         });
                     }
-                    catch
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        // Ignore malformed user files during enumeration; explicit load reports parse errors.
+                        Logger.Warning(
+                            $"Skipped unreadable or corrupt export preset '{filePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     }
                 }
 
@@ -125,11 +126,20 @@ namespace AssetStudio.BatchExport
             string nameOrPath,
             out ExportPreset? preset,
             out bool isBuiltIn,
-            out string? resolvedPath)
+            out string? resolvedPath) =>
+            TryResolvePresetCore(nameOrPath, out preset, out isBuiltIn, out resolvedPath, out _);
+
+        private bool TryResolvePresetCore(
+            string nameOrPath,
+            out ExportPreset? preset,
+            out bool isBuiltIn,
+            out string? resolvedPath,
+            out (string FilePath, Exception Error)? matchingLoadError)
         {
             preset = null;
             isBuiltIn = false;
             resolvedPath = null;
+            matchingLoadError = null;
 
             if (string.IsNullOrWhiteSpace(nameOrPath))
             {
@@ -138,7 +148,6 @@ namespace AssetStudio.BatchExport
 
             string trimmed = nameOrPath.Trim();
 
-            // 1. Direct file path when it exists on disk.
             if (File.Exists(trimmed))
             {
                 resolvedPath = Path.GetFullPath(trimmed);
@@ -147,7 +156,6 @@ namespace AssetStudio.BatchExport
                 return true;
             }
 
-            // 2. Built-in template by canonical name.
             if (BuiltInMap.TryGetValue(trimmed, out var factory))
             {
                 preset = factory();
@@ -156,20 +164,42 @@ namespace AssetStudio.BatchExport
                 return true;
             }
 
-            // 3. Named user preset stored in LibraryDirectory.
             if (Directory.Exists(LibraryDirectory))
             {
                 string expectedPath = ResolveUserPresetFilePath(trimmed);
+                string? failedExpectedPath = null;
                 if (File.Exists(expectedPath))
                 {
-                    resolvedPath = expectedPath;
-                    preset = ExportPreset.LoadFromFile(expectedPath);
-                    isBuiltIn = false;
-                    return true;
+                    try
+                    {
+                        resolvedPath = expectedPath;
+                        preset = ExportPreset.LoadFromFile(expectedPath);
+                        isBuiltIn = false;
+                        return true;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        resolvedPath = null;
+                        preset = null;
+                        failedExpectedPath = Path.GetFullPath(expectedPath);
+                        matchingLoadError = (failedExpectedPath, ex);
+                        Logger.Warning(
+                            $"Skipped unreadable or corrupt export preset '{expectedPath}' while resolving '{trimmed}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    }
                 }
 
+                string expectedSlug = SanitizePresetFileSlug(trimmed);
                 foreach (var filePath in Directory.EnumerateFiles(LibraryDirectory, "*.json", SearchOption.TopDirectoryOnly))
                 {
+                    if (failedExpectedPath != null
+                        && string.Equals(
+                            Path.GetFullPath(filePath),
+                            failedExpectedPath,
+                            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
                     try
                     {
                         var candidate = ExportPreset.LoadFromFile(filePath);
@@ -181,8 +211,15 @@ namespace AssetStudio.BatchExport
                             return true;
                         }
                     }
-                    catch
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        Logger.Warning(
+                            $"Skipped unreadable or corrupt export preset '{filePath}' while resolving '{trimmed}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                        var stem = Path.GetFileNameWithoutExtension(filePath);
+                        if (matchingLoadError == null && string.Equals(stem, expectedSlug, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchingLoadError = (Path.GetFullPath(filePath), ex);
+                        }
                     }
                 }
             }
@@ -197,9 +234,16 @@ namespace AssetStudio.BatchExport
                 throw new ArgumentException("Preset name or file path must not be empty.", nameof(nameOrPath));
             }
 
-            if (TryResolvePreset(nameOrPath, out var preset, out _, out _) && preset != null)
+            if (TryResolvePresetCore(nameOrPath, out var preset, out _, out _, out var matchingLoadError) && preset != null)
             {
                 return preset;
+            }
+
+            if (matchingLoadError.HasValue)
+            {
+                throw new InvalidDataException(
+                    $"Export preset '{nameOrPath}' at '{matchingLoadError.Value.FilePath}' is unreadable or corrupt: {DiagnosticExceptionClassifier.FormatCompactSummary(matchingLoadError.Value.Error)}",
+                    matchingLoadError.Value.Error);
             }
 
             throw new FileNotFoundException(
@@ -268,8 +312,10 @@ namespace AssetStudio.BatchExport
                         return true;
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning(
+                        $"Skipped unreadable or corrupt export preset '{filePath}' while deleting '{trimmed}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 

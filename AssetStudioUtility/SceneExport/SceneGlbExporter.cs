@@ -2300,8 +2300,10 @@ public partial class SceneGlbExporter
                         return custom;
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning(
+                        $"Custom field provider hook failed for MonoBehaviour '{mb.m_Name}' (PathID={mb.m_PathID}, file='{mb.assetsFile?.fileName}'): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -2311,8 +2313,10 @@ public partial class SceneGlbExporter
                 {
                     return mb.ToType(mb.serializedType.m_Type);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning(
+                        $"Failed to read ScriptableObject TypeTree fields for '{mb.m_Name}' (PathID={mb.m_PathID}, file='{mb.assetsFile?.fileName}'): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -2326,8 +2330,10 @@ public partial class SceneGlbExporter
                         return mb.ToType(converted);
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    Logger.Warning(
+                        $"Failed to convert ScriptableObject '{mb.m_Name}' using assembly TypeTree (PathID={mb.m_PathID}, file='{mb.assetsFile?.fileName}'): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 

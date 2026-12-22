@@ -788,14 +788,15 @@ namespace AssetStudio
                     Metadata = metadata
                 };
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Export, filePath: outputPath, assetType: nameof(Texture2D));
                 return new HdrExportResult
                 {
                     Success = false,
                     OutputPath = outputPath,
                     Metadata = metadata,
-                    ErrorMessage = ex.Message
+                    ErrorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
                 };
             }
         }
@@ -841,14 +842,15 @@ namespace AssetStudio
                     Metadata = metadata
                 };
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Export, filePath: outputPath, assetType: nameof(Texture2D));
                 return new HdrExportResult
                 {
                     Success = false,
                     OutputPath = outputPath,
                     Metadata = metadata,
-                    ErrorMessage = ex.Message
+                    ErrorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
                 };
             }
         }

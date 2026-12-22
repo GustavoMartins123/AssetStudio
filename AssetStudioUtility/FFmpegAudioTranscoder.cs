@@ -208,7 +208,8 @@ internal static unsafe class FFmpegAudioTranscoder
         }
         catch (Exception ex)
         {
-            return Fail(ex.Message);
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Decoding);
+            return Fail($"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
         finally
         {
