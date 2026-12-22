@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -164,19 +165,45 @@ internal static class CliAddressablesCommands
                 return EmitInspectError(stdout, stderr, format, fullPath, $"Catalog file does not exist: '{fullPath}'.");
             }
 
-            byte[] raw = File.ReadAllBytes(fullPath);
-            if (raw.Length == 0)
+            byte[]? binaryRaw = null;
+            bool isBinary;
+            HashStatusInfo hashInfo;
+            using (var fs = new FileStream(fullPath, new FileStreamOptions
             {
-                return EmitInspectError(stdout, stderr, format, fullPath, $"Catalog file is empty: '{fullPath}'.");
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 65536,
+                Options = FileOptions.SequentialScan
+            }))
+            {
+                if (fs.Length == 0)
+                {
+                    return EmitInspectError(stdout, stderr, format, fullPath, $"Catalog file is empty: '{fullPath}'.");
+                }
+
+                Span<byte> header = stackalloc byte[4];
+                int headerRead = fs.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+                isBinary = IsBinaryCatalogHeader(header.Slice(0, headerRead));
+                fs.Position = 0;
+
+                if (isBinary)
+                {
+                    binaryRaw = ReadStreamToBytes(fs);
+                    hashInfo = EvaluateHashFile(fullPath, binaryRaw, explicitHashPath: null);
+                }
+                else
+                {
+                    hashInfo = EvaluateHashFile(fullPath, fs, explicitHashPath: null);
+                }
             }
 
-            bool isBinary = IsBinaryCatalogHeader(raw);
             ParsedAddressablesCatalog? catalog;
             bool parsedOk;
             if (isBinary)
             {
                 string catalogDir = Path.GetDirectoryName(fullPath) ?? string.Empty;
-                parsedOk = AddressablesCatalogDependencyResolver.TryParseBinaryCatalogBytes(raw, fullPath, catalogDir, out catalog);
+                parsedOk = AddressablesCatalogDependencyResolver.TryParseBinaryCatalogBytes(binaryRaw!, fullPath, catalogDir, out catalog);
             }
             else
             {
@@ -189,7 +216,6 @@ internal static class CliAddressablesCommands
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            var hashInfo = EvaluateHashFile(fullPath, raw, explicitHashPath: null);
             int version = catalog.FormatVersion > 0 ? catalog.FormatVersion : (isBinary ? 2 : 1);
             int entryCount = catalog.Bundles.Count + catalog.AssetEntries.Count;
 
@@ -333,14 +359,43 @@ internal static class CliAddressablesCommands
 
             if (File.Exists(fullPath))
             {
-                byte[] raw = File.ReadAllBytes(fullPath);
-                if (raw.Length > 0)
+                bool hasContent = false;
+                bool isBinary = false;
+                byte[]? binaryRaw = null;
+                using (var fs = new FileStream(fullPath, new FileStreamOptions
                 {
-                    hashInfo = EvaluateHashFile(fullPath, raw, fullExplicitHash);
-                    bool isBinary = IsBinaryCatalogHeader(raw);
+                    Mode = FileMode.Open,
+                    Access = FileAccess.Read,
+                    Share = FileShare.ReadWrite | FileShare.Delete,
+                    BufferSize = 65536,
+                    Options = FileOptions.SequentialScan
+                }))
+                {
+                    if (fs.Length > 0)
+                    {
+                        hasContent = true;
+                        Span<byte> header = stackalloc byte[4];
+                        int headerRead = fs.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+                        isBinary = IsBinaryCatalogHeader(header.Slice(0, headerRead));
+                        fs.Position = 0;
+
+                        if (isBinary)
+                        {
+                            binaryRaw = ReadStreamToBytes(fs);
+                            hashInfo = EvaluateHashFile(fullPath, binaryRaw, fullExplicitHash);
+                        }
+                        else
+                        {
+                            hashInfo = EvaluateHashFile(fullPath, fs, fullExplicitHash);
+                        }
+                    }
+                }
+
+                if (hasContent)
+                {
                     ParsedAddressablesCatalog? parsed;
                     bool parsedOk = isBinary
-                        ? AddressablesCatalogDependencyResolver.TryParseBinaryCatalogBytes(raw, fullPath, Path.GetDirectoryName(fullPath) ?? string.Empty, out parsed)
+                        ? AddressablesCatalogDependencyResolver.TryParseBinaryCatalogBytes(binaryRaw!, fullPath, Path.GetDirectoryName(fullPath) ?? string.Empty, out parsed)
                         : AddressablesCatalogDependencyResolver.TryParseJsonCatalog(fullPath, out parsed);
                     if (parsedOk && parsed != null)
                     {
@@ -644,9 +699,32 @@ internal static class CliAddressablesCommands
         string? ExpectedHash,
         string? ActualHash);
 
+    private static byte[] ReadStreamToBytes(FileStream stream)
+    {
+        if (stream.Length > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Binary catalog exceeds maximum in-memory byte array length ({stream.Length} bytes).");
+        }
+
+        byte[] buffer = new byte[(int)stream.Length];
+        stream.ReadExactly(buffer);
+        return buffer;
+    }
+
     private static HashStatusInfo EvaluateHashFile(string catalogFullPath, ReadOnlySpan<byte> catalogBytes, string? explicitHashPath)
     {
         string expectedHash = AddressablesCatalogUpdater.ComputeCatalogHash(catalogBytes);
+        return EvaluateHashFileCore(catalogFullPath, expectedHash, explicitHashPath);
+    }
+
+    private static HashStatusInfo EvaluateHashFile(string catalogFullPath, Stream catalogStream, string? explicitHashPath)
+    {
+        string expectedHash = Convert.ToHexStringLower(MD5.HashData(catalogStream));
+        return EvaluateHashFileCore(catalogFullPath, expectedHash, explicitHashPath);
+    }
+
+    private static HashStatusInfo EvaluateHashFileCore(string catalogFullPath, string expectedHash, string? explicitHashPath)
+    {
         string? targetHashPath = explicitHashPath;
         if (targetHashPath == null)
         {

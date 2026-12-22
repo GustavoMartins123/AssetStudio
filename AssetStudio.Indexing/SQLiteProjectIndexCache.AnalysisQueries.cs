@@ -1,8 +1,10 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using AssetStudio;
@@ -1317,37 +1319,91 @@ namespace AssetStudio.Indexing
             {
                 using (sidecar)
                 {
-                    var sourceRecords = sidecar.SourceFiles;
-                    var sourceNames = new string[sourceRecords.Length];
-                    var sourcePaths = new string[sourceRecords.Length];
-                    for (var i = 0; i < sourceRecords.Length; i++)
+                    const int batchCapacity = 4096;
+                    var sourceCount = sidecar.SourceFileCount;
+                    var sourceNames = new string[sourceCount];
+                    var sourcePaths = new string[sourceCount];
+                    if (sourceCount > 0)
                     {
-                        ref readonly var src = ref sourceRecords[i];
-                        sourceNames[i] = sidecar.GetString(src.SerializedFileNameOffset, src.SerializedFileNameLength);
-                        sourcePaths[i] = sidecar.GetString(src.OriginalPathOffset, src.OriginalPathLength);
+                        var sourceBatchCount = Math.Min(sourceCount, batchCapacity);
+                        var sourceBuf = ArrayPool<byte>.Shared.Rent(sourceBatchCount * MmapProjectIndexSidecar.SourceRecordSize);
+                        try
+                        {
+                            var sourceSpan = MemoryMarshal.Cast<byte, CompactSourceFileRecord>(
+                                sourceBuf.AsSpan(0, sourceBatchCount * MmapProjectIndexSidecar.SourceRecordSize));
+                            var srcOffset = 0;
+                            while (srcOffset < sourceCount)
+                            {
+                                var read = sidecar.ReadSourceFilesChunk(srcOffset, sourceSpan);
+                                if (read <= 0)
+                                {
+                                    break;
+                                }
+
+                                for (var i = 0; i < read; i++)
+                                {
+                                    ref readonly var src = ref sourceSpan[i];
+                                    sourceNames[srcOffset + i] = sidecar.GetString(src.SerializedFileNameOffset, src.SerializedFileNameLength);
+                                    sourcePaths[srcOffset + i] = sidecar.GetString(src.OriginalPathOffset, src.OriginalPathLength);
+                                }
+
+                                srcOffset += read;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(sourceBuf);
+                        }
                     }
 
-                    var records = sidecar.Records;
-                    snapshots = new List<BuildDiffAssetSnapshot>(records.Length);
-                    for (var i = 0; i < records.Length; i++)
+                    var recordCount = sidecar.RecordCount;
+                    snapshots = new List<BuildDiffAssetSnapshot>(recordCount);
+                    if (recordCount > 0)
                     {
-                        if ((i & 0xFFF) == 0)
+                        var recordBatchCount = Math.Min(recordCount, batchCapacity);
+                        var recordBuf = ArrayPool<byte>.Shared.Rent(recordBatchCount * MmapProjectIndexSidecar.AssetRecordSize);
+                        try
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                        }
+                            var recordSpan = MemoryMarshal.Cast<byte, CompactAssetRecord>(
+                                recordBuf.AsSpan(0, recordBatchCount * MmapProjectIndexSidecar.AssetRecordSize));
+                            var recOffset = 0;
+                            while (recOffset < recordCount)
+                            {
+                                var read = sidecar.ReadRecordsChunk(recOffset, recordSpan);
+                                if (read <= 0)
+                                {
+                                    break;
+                                }
 
-                        ref readonly var rec = ref records[i];
-                        var hasSrc = (uint)rec.SourceFileIndex < (uint)sourceNames.Length;
-                        snapshots.Add(new BuildDiffAssetSnapshot(
-                            AssetUniqueId: sidecar.GetString(rec.UniqueIdOffset, rec.UniqueIdLength),
-                            SerializedFileName: hasSrc ? sourceNames[rec.SourceFileIndex] : string.Empty,
-                            OriginalPath: hasSrc ? sourcePaths[rec.SourceFileIndex] : string.Empty,
-                            PathId: rec.PathID,
-                            Name: sidecar.GetString(rec.NameOffset, rec.NameLength),
-                            Type: (ClassIDType)rec.ClassID,
-                            Container: sidecar.GetString(rec.ContainerOffset, rec.ContainerLength),
-                            ByteStart: rec.ByteStart,
-                            ByteSize: rec.ByteSize));
+                                for (var i = 0; i < read; i++)
+                                {
+                                    var globalIndex = recOffset + i;
+                                    if ((globalIndex & 0xFFF) == 0)
+                                    {
+                                        cancellationToken.ThrowIfCancellationRequested();
+                                    }
+
+                                    ref readonly var rec = ref recordSpan[i];
+                                    var hasSrc = (uint)rec.SourceFileIndex < (uint)sourceNames.Length;
+                                    snapshots.Add(new BuildDiffAssetSnapshot(
+                                        AssetUniqueId: sidecar.GetString(rec.UniqueIdOffset, rec.UniqueIdLength),
+                                        SerializedFileName: hasSrc ? sourceNames[rec.SourceFileIndex] : string.Empty,
+                                        OriginalPath: hasSrc ? sourcePaths[rec.SourceFileIndex] : string.Empty,
+                                        PathId: rec.PathID,
+                                        Name: sidecar.GetString(rec.NameOffset, rec.NameLength),
+                                        Type: (ClassIDType)rec.ClassID,
+                                        Container: sidecar.GetString(rec.ContainerOffset, rec.ContainerLength),
+                                        ByteStart: rec.ByteStart,
+                                        ByteSize: rec.ByteSize));
+                                }
+
+                                recOffset += read;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(recordBuf);
+                        }
                     }
 
                     return snapshots.Count > 0;

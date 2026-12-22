@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -1118,34 +1119,58 @@ public sealed class WorkspaceProductivityStore
     {
         try
         {
-            using var left = new FileStream(leftPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var right = new FileStream(rightPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var left = new FileStream(leftPath, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 65536,
+                Options = FileOptions.SequentialScan
+            });
+            using var right = new FileStream(rightPath, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 65536,
+                Options = FileOptions.SequentialScan
+            });
             if (left.Length != right.Length)
             {
                 return false;
             }
 
-            const int bufferSize = 8192;
-            var leftBuf = new byte[bufferSize];
-            var rightBuf = new byte[bufferSize];
-            while (true)
+            const int bufferSize = 65536;
+            var leftBuf = ArrayPool<byte>.Shared.Rent(bufferSize);
+            var rightBuf = ArrayPool<byte>.Shared.Rent(bufferSize);
+            try
             {
-                var leftRead = left.ReadAtLeast(leftBuf, bufferSize, throwOnEndOfStream: false);
-                var rightRead = right.ReadAtLeast(rightBuf, bufferSize, throwOnEndOfStream: false);
-                if (leftRead != rightRead)
+                var leftSpan = leftBuf.AsSpan(0, bufferSize);
+                var rightSpan = rightBuf.AsSpan(0, bufferSize);
+                while (true)
                 {
-                    return false;
-                }
+                    var leftRead = left.ReadAtLeast(leftSpan, bufferSize, throwOnEndOfStream: false);
+                    var rightRead = right.ReadAtLeast(rightSpan, bufferSize, throwOnEndOfStream: false);
+                    if (leftRead != rightRead)
+                    {
+                        return false;
+                    }
 
-                if (leftRead == 0)
-                {
-                    return true;
-                }
+                    if (leftRead == 0)
+                    {
+                        return true;
+                    }
 
-                if (!leftBuf.AsSpan(0, leftRead).SequenceEqual(rightBuf.AsSpan(0, rightRead)))
-                {
-                    return false;
+                    if (!leftSpan.Slice(0, leftRead).SequenceEqual(rightSpan.Slice(0, rightRead)))
+                    {
+                        return false;
+                    }
                 }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(leftBuf);
+                ArrayPool<byte>.Shared.Return(rightBuf);
             }
         }
         catch

@@ -1964,13 +1964,27 @@ public sealed class ExternalMiddlewareUseCases
         string safeFileName = string.IsNullOrEmpty(ext) ? stem + ".bin" : stem + ext;
         string targetPath = ResolveSafeExportPath(fullRoot, safeFileName, options.OverwriteExisting, reservedPaths);
 
-        using (var src = new FileStream(descriptor.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-        using (var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        long writtenBytes;
+        using (var src = new FileStream(descriptor.FilePath, new FileStreamOptions
         {
-            src.CopyTo(dst);
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = 131072,
+            Options = FileOptions.SequentialScan
+        }))
+        using (var dst = new FileStream(targetPath, new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = 131072,
+            Options = FileOptions.SequentialScan
+        }))
+        {
+            src.CopyTo(dst, 131072);
+            writtenBytes = dst.Length;
         }
-
-        long writtenBytes = new FileInfo(targetPath).Length;
         exportedEntries.Add(new ExternalExportedStreamEntry
         {
             StreamId = descriptor.Streams.Count == 1 ? descriptor.Streams[0].Id : descriptor.ResourceId,

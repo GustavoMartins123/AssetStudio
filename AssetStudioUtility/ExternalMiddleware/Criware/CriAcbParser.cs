@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -885,42 +886,70 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             if (streamAwbHeader.Length >= 16 || streamAwbHash.Length == 16)
             {
-                foreach (string candidate in Directory.EnumerateFiles(directory, "*.awb", SearchOption.TopDirectoryOnly))
+                Span<byte> stackPrefix = stackalloc byte[256];
+                byte[]? rentedPrefix = null;
+                try
                 {
-                    try
-                    {
-                        var fi = new FileInfo(candidate);
-                        if (fi.Length < 16 || fi.Length > maxFileBytes)
-                        {
-                            continue;
-                        }
+                    Span<byte> prefixBuffer = streamAwbHeader.Length <= stackPrefix.Length
+                        ? stackPrefix
+                        : (rentedPrefix = ArrayPool<byte>.Shared.Rent(streamAwbHeader.Length));
 
-                        if (streamAwbHeader.Length >= 16 && fi.Length >= streamAwbHeader.Length)
+                    foreach (string candidate in Directory.EnumerateFiles(directory, "*.awb", SearchOption.TopDirectoryOnly))
+                    {
+                        try
                         {
-                            byte[] prefix = new byte[streamAwbHeader.Length];
-                            using var fs = File.OpenRead(candidate);
-                            int read = fs.Read(prefix, 0, prefix.Length);
-                            if (read == prefix.Length && prefix.AsSpan().SequenceEqual(streamAwbHeader))
+                            var fi = new FileInfo(candidate);
+                            if (fi.Length < 16 || fi.Length > maxFileBytes)
                             {
-                                return candidate;
+                                continue;
+                            }
+
+                            using var fs = new FileStream(candidate, new FileStreamOptions
+                            {
+                                Mode = FileMode.Open,
+                                Access = FileAccess.Read,
+                                Share = FileShare.ReadWrite | FileShare.Delete,
+                                BufferSize = 65536,
+                                Options = FileOptions.SequentialScan
+                            });
+
+                            if (streamAwbHeader.Length >= 16 && fi.Length >= streamAwbHeader.Length)
+                            {
+                                var prefixSlice = prefixBuffer.Slice(0, streamAwbHeader.Length);
+                                int read = fs.ReadAtLeast(prefixSlice, prefixSlice.Length, throwOnEndOfStream: false);
+                                if (read == prefixSlice.Length && prefixSlice.SequenceEqual(streamAwbHeader))
+                                {
+                                    return candidate;
+                                }
+                            }
+
+                            if (streamAwbHash.Length == 16)
+                            {
+                                if (fs.Position != 0)
+                                {
+                                    fs.Position = 0;
+                                }
+
+                                byte[] md5 = MD5.HashData(fs);
+                                if (md5.AsSpan().SequenceEqual(streamAwbHash))
+                                {
+                                    return candidate;
+                                }
                             }
                         }
-
-                        if (streamAwbHash.Length == 16)
+                        catch (IOException)
                         {
-                            using var fs = File.OpenRead(candidate);
-                            byte[] md5 = MD5.HashData(fs);
-                            if (md5.AsSpan().SequenceEqual(streamAwbHash))
-                            {
-                                return candidate;
-                            }
+                        }
+                        catch (UnauthorizedAccessException)
+                        {
                         }
                     }
-                    catch (IOException)
+                }
+                finally
+                {
+                    if (rentedPrefix != null)
                     {
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
+                        ArrayPool<byte>.Shared.Return(rentedPrefix);
                     }
                 }
             }

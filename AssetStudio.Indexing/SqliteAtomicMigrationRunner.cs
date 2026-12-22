@@ -709,10 +709,24 @@ public static class SqliteAtomicMigrationRunner
         {
             ClearPoolsForDatabase(targetDbPath);
 
-            using (var source = new FileStream(backupPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var dest = new FileStream(tempRestorePath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var source = new FileStream(backupPath, new FileStreamOptions
             {
-                source.CopyTo(dest);
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 131072,
+                Options = FileOptions.SequentialScan
+            }))
+            using (var dest = new FileStream(tempRestorePath, new FileStreamOptions
+            {
+                Mode = FileMode.Create,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 131072,
+                Options = FileOptions.SequentialScan
+            }))
+            {
+                source.CopyTo(dest, 131072);
                 dest.Flush(flushToDisk: true);
             }
 

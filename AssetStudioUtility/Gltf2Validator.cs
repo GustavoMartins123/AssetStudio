@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -6,6 +7,7 @@ using System.Linq;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace AssetStudio
 {
@@ -44,14 +46,147 @@ namespace AssetStudio
 
         public static GltfValidationResult ValidateGlbFile(string path)
         {
+            var result = new GltfValidationResult();
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             {
-                var missing = new GltfValidationResult();
-                missing.Errors.Add($"GLB file does not exist: '{path}'.");
-                return missing;
+                result.Errors.Add($"GLB file does not exist: '{path}'.");
+                return result;
             }
 
-            return ValidateGlb(File.ReadAllBytes(path));
+            using var fs = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 65536,
+                Options = FileOptions.SequentialScan
+            });
+
+            long fileLength = fs.Length;
+            if (fileLength < 12)
+            {
+                result.Errors.Add($"GLB file is too short ({fileLength} bytes; minimum header is 12 bytes).");
+                return result;
+            }
+
+            Span<byte> header = stackalloc byte[12];
+            fs.ReadExactly(header);
+
+            uint magic = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(0, 4));
+            uint version = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(4, 4));
+            uint declaredLength = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(8, 4));
+
+            if (magic != GlbMagic)
+            {
+                result.Errors.Add($"Invalid GLB magic 0x{magic:X8} (expected 0x{GlbMagic:X8}).");
+                return result;
+            }
+            if (version != GlbVersion)
+            {
+                result.Errors.Add($"Unsupported GLB version {version} (expected 2).");
+                return result;
+            }
+            if ((long)declaredLength != fileLength)
+            {
+                result.Errors.Add($"GLB header length {declaredLength} does not match actual file length {fileLength}.");
+            }
+            if ((declaredLength & 3u) != 0u)
+            {
+                result.Errors.Add($"GLB total length {declaredLength} is not 4-byte aligned.");
+            }
+
+            long pos = 12;
+            if (pos + 8 > fileLength)
+            {
+                result.Errors.Add("GLB is missing its mandatory JSON chunk header.");
+                return result;
+            }
+
+            Span<byte> chunkHeader = stackalloc byte[8];
+            fs.ReadExactly(chunkHeader);
+            uint jsonChunkLen = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(0, 4));
+            uint jsonChunkType = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(4, 4));
+            pos += 8;
+
+            if (jsonChunkType != GlbChunkTypeJson)
+            {
+                result.Errors.Add($"First GLB chunk must be JSON (0x{GlbChunkTypeJson:X8}), got 0x{jsonChunkType:X8}.");
+                return result;
+            }
+            if ((jsonChunkLen & 3u) != 0u)
+            {
+                result.Errors.Add($"JSON chunk length {jsonChunkLen} is not 4-byte aligned.");
+            }
+            if (pos + jsonChunkLen > fileLength || jsonChunkLen > int.MaxValue)
+            {
+                result.Errors.Add($"JSON chunk length {jsonChunkLen} exceeds GLB bounds.");
+                return result;
+            }
+
+            byte[]? rentedJson = null;
+            try
+            {
+                ReadOnlyMemory<byte> jsonMemory = ReadOnlyMemory<byte>.Empty;
+                if (jsonChunkLen > 0)
+                {
+                    rentedJson = ArrayPool<byte>.Shared.Rent((int)jsonChunkLen);
+                    fs.ReadExactly(rentedJson.AsSpan(0, (int)jsonChunkLen));
+                    jsonMemory = rentedJson.AsMemory(0, (int)jsonChunkLen);
+                }
+
+                pos += jsonChunkLen;
+
+                BufferSource? binSource = null;
+                if (pos < fileLength)
+                {
+                    if (pos + 8 > fileLength)
+                    {
+                        result.Errors.Add("Truncated second GLB chunk header.");
+                        return result;
+                    }
+
+                    fs.ReadExactly(chunkHeader);
+                    uint binChunkLen = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(0, 4));
+                    uint binChunkType = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(4, 4));
+                    pos += 8;
+
+                    if (binChunkType != GlbChunkTypeBin)
+                    {
+                        result.Errors.Add($"Second GLB chunk must be BIN (0x{GlbChunkTypeBin:X8}), got 0x{binChunkType:X8}.");
+                    }
+                    if ((binChunkLen & 3u) != 0u)
+                    {
+                        result.Errors.Add($"BIN chunk length {binChunkLen} is not 4-byte aligned.");
+                    }
+                    if (pos + binChunkLen > fileLength)
+                    {
+                        result.Errors.Add($"BIN chunk length {binChunkLen} exceeds GLB bounds.");
+                        return result;
+                    }
+
+                    binSource = BufferSource.FromFileSlice(fs.SafeFileHandle, pos, binChunkLen);
+                    pos += binChunkLen;
+                }
+
+                if (pos != fileLength)
+                {
+                    result.Errors.Add($"Unexpected trailing bytes in GLB ({fileLength - pos} bytes after BIN chunk).");
+                }
+
+                using (binSource)
+                {
+                    ValidateJsonMemoryAndBuffers(jsonMemory, binSource, baseDirectory: null, result);
+                }
+
+                return result;
+            }
+            finally
+            {
+                if (rentedJson != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedJson);
+                }
+            }
         }
 
         public static GltfValidationResult ValidateGlb(ReadOnlySpan<byte> glbBytes)
@@ -112,47 +247,66 @@ namespace AssetStudio
                 return result;
             }
 
-            var jsonBytes = glbBytes.Slice(pos, (int)jsonChunkLen).ToArray();
-            pos += (int)jsonChunkLen;
-
-            byte[]? binChunk = null;
-            if (pos < glbBytes.Length)
+            byte[]? rentedJson = null;
+            try
             {
-                if (pos + 8 > glbBytes.Length)
+                ReadOnlyMemory<byte> jsonMemory = ReadOnlyMemory<byte>.Empty;
+                if (jsonChunkLen > 0)
                 {
-                    result.Errors.Add("Truncated second GLB chunk header.");
-                    return result;
+                    rentedJson = ArrayPool<byte>.Shared.Rent((int)jsonChunkLen);
+                    glbBytes.Slice(pos, (int)jsonChunkLen).CopyTo(rentedJson);
+                    jsonMemory = rentedJson.AsMemory(0, (int)jsonChunkLen);
                 }
 
-                uint binChunkLen = BinaryPrimitives.ReadUInt32LittleEndian(glbBytes.Slice(pos, 4));
-                uint binChunkType = BinaryPrimitives.ReadUInt32LittleEndian(glbBytes.Slice(pos + 4, 4));
-                pos += 8;
+                pos += (int)jsonChunkLen;
 
-                if (binChunkType != GlbChunkTypeBin)
+                byte[]? binChunk = null;
+                if (pos < glbBytes.Length)
                 {
-                    result.Errors.Add($"Second GLB chunk must be BIN (0x{GlbChunkTypeBin:X8}), got 0x{binChunkType:X8}.");
-                }
-                if ((binChunkLen & 3u) != 0u)
-                {
-                    result.Errors.Add($"BIN chunk length {binChunkLen} is not 4-byte aligned.");
-                }
-                if (pos + binChunkLen > glbBytes.Length)
-                {
-                    result.Errors.Add($"BIN chunk length {binChunkLen} exceeds GLB bounds.");
-                    return result;
+                    if (pos + 8 > glbBytes.Length)
+                    {
+                        result.Errors.Add("Truncated second GLB chunk header.");
+                        return result;
+                    }
+
+                    uint binChunkLen = BinaryPrimitives.ReadUInt32LittleEndian(glbBytes.Slice(pos, 4));
+                    uint binChunkType = BinaryPrimitives.ReadUInt32LittleEndian(glbBytes.Slice(pos + 4, 4));
+                    pos += 8;
+
+                    if (binChunkType != GlbChunkTypeBin)
+                    {
+                        result.Errors.Add($"Second GLB chunk must be BIN (0x{GlbChunkTypeBin:X8}), got 0x{binChunkType:X8}.");
+                    }
+                    if ((binChunkLen & 3u) != 0u)
+                    {
+                        result.Errors.Add($"BIN chunk length {binChunkLen} is not 4-byte aligned.");
+                    }
+                    if (pos + binChunkLen > glbBytes.Length)
+                    {
+                        result.Errors.Add($"BIN chunk length {binChunkLen} exceeds GLB bounds.");
+                        return result;
+                    }
+
+                    binChunk = glbBytes.Slice(pos, (int)binChunkLen).ToArray();
+                    pos += (int)binChunkLen;
                 }
 
-                binChunk = glbBytes.Slice(pos, (int)binChunkLen).ToArray();
-                pos += (int)binChunkLen;
+                if (pos != glbBytes.Length)
+                {
+                    result.Errors.Add($"Unexpected trailing bytes in GLB ({glbBytes.Length - pos} bytes after BIN chunk).");
+                }
+
+                using var binSource = binChunk != null ? BufferSource.FromBytes(binChunk) : null;
+                ValidateJsonMemoryAndBuffers(jsonMemory, binSource, baseDirectory: null, result);
+                return result;
             }
-
-            if (pos != glbBytes.Length)
+            finally
             {
-                result.Errors.Add($"Unexpected trailing bytes in GLB ({glbBytes.Length - pos} bytes after BIN chunk).");
+                if (rentedJson != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedJson);
+                }
             }
-
-            ValidateJsonAndBuffers(jsonBytes, binChunk, baseDirectory: null, result);
-            return result;
         }
 
         public static GltfValidationResult ValidateGltfFile(string path)
@@ -164,8 +318,31 @@ namespace AssetStudio
                 return result;
             }
 
-            var jsonBytes = File.ReadAllBytes(path);
-            ValidateJsonAndBuffers(jsonBytes, glbBinChunk: null, baseDirectory: Path.GetDirectoryName(Path.GetFullPath(path)), result);
+            using var fs = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 65536,
+                Options = FileOptions.SequentialScan
+            });
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(fs);
+            }
+            catch (Exception ex)
+            {
+                result.Errors.Add($"Invalid glTF JSON payload: {ex.Message}");
+                return result;
+            }
+
+            using (doc)
+            {
+                ValidateDocumentAndBuffers(doc, glbBinSource: null, baseDirectory: Path.GetDirectoryName(Path.GetFullPath(path)), result);
+            }
+
             return result;
         }
 
@@ -200,12 +377,12 @@ namespace AssetStudio
             return true;
         }
 
-        private static void ValidateJsonAndBuffers(byte[] jsonBytes, byte[]? glbBinChunk, string? baseDirectory, GltfValidationResult result)
+        private static void ValidateJsonMemoryAndBuffers(ReadOnlyMemory<byte> jsonMemory, BufferSource? glbBinSource, string? baseDirectory, GltfValidationResult result)
         {
             JsonDocument doc;
             try
             {
-                doc = JsonDocument.Parse(jsonBytes);
+                doc = JsonDocument.Parse(jsonMemory);
             }
             catch (Exception ex)
             {
@@ -214,6 +391,15 @@ namespace AssetStudio
             }
 
             using (doc)
+            {
+                ValidateDocumentAndBuffers(doc, glbBinSource, baseDirectory, result);
+            }
+        }
+
+        private static void ValidateDocumentAndBuffers(JsonDocument doc, BufferSource? glbBinSource, string? baseDirectory, GltfValidationResult result)
+        {
+            var buffers = new List<BufferSource>();
+            try
             {
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Object)
@@ -231,7 +417,6 @@ namespace AssetStudio
                 }
 
                 // 2. Buffers
-                var buffers = new List<byte[]>();
                 if (root.TryGetProperty("buffers", out var buffersEl) && buffersEl.ValueKind == JsonValueKind.Array)
                 {
                     int bIdx = 0;
@@ -241,7 +426,7 @@ namespace AssetStudio
                         if (byteLength <= 0)
                         {
                             result.Errors.Add($"buffers[{bIdx}].byteLength must be > 0.");
-                            buffers.Add(Array.Empty<byte>());
+                            buffers.Add(BufferSource.Empty);
                         }
                         else if (buf.TryGetProperty("uri", out var uriEl) && uriEl.ValueKind == JsonValueKind.String)
                         {
@@ -252,35 +437,51 @@ namespace AssetStudio
                                 if (!File.Exists(binPath))
                                 {
                                     result.Errors.Add($"buffers[{bIdx}] external uri '{uri}' not found.");
-                                    buffers.Add(Array.Empty<byte>());
+                                    buffers.Add(BufferSource.Empty);
                                 }
                                 else
                                 {
-                                    var data = File.ReadAllBytes(binPath);
-                                    if (data.Length < byteLength)
+                                    var binStream = new FileStream(binPath, new FileStreamOptions
                                     {
-                                        result.Errors.Add($"buffers[{bIdx}] file length {data.Length} < declared byteLength {byteLength}.");
+                                        Mode = FileMode.Open,
+                                        Access = FileAccess.Read,
+                                        Share = FileShare.ReadWrite | FileShare.Delete,
+                                        BufferSize = 65536,
+                                        Options = FileOptions.SequentialScan
+                                    });
+                                    try
+                                    {
+                                        long fileLen = binStream.Length;
+                                        if (fileLen < byteLength)
+                                        {
+                                            result.Errors.Add($"buffers[{bIdx}] file length {fileLen} < declared byteLength {byteLength}.");
+                                        }
+                                        buffers.Add(BufferSource.FromOwnedStream(binStream, fileLen));
                                     }
-                                    buffers.Add(data);
+                                    catch
+                                    {
+                                        binStream.Dispose();
+                                        throw;
+                                    }
                                 }
                             }
                             else
                             {
-                                buffers.Add(new byte[byteLength]);
+                                buffers.Add(BufferSource.FromZeroFilled(byteLength));
                             }
                         }
-                        else if (bIdx == 0 && glbBinChunk != null)
+                        else if (bIdx == 0 && glbBinSource != null)
                         {
-                            if (glbBinChunk.Length < byteLength)
+                            if (glbBinSource.Length < byteLength)
                             {
-                                result.Errors.Add($"buffers[0].byteLength ({byteLength}) exceeds GLB BIN chunk length ({glbBinChunk.Length}).");
+                                result.Errors.Add($"buffers[0].byteLength ({byteLength}) exceeds GLB BIN chunk length ({glbBinSource.Length}).");
                             }
-                            buffers.Add(glbBinChunk);
+                            buffers.Add(glbBinSource.CreateNonOwningAlias());
                         }
                         else
                         {
                             result.Errors.Add($"buffers[{bIdx}] has no uri and no GLB BIN chunk.");
-                            buffers.Add(Array.Empty<byte>());
+                            buffers.Add(BufferSource.Empty);
                         }
 
                         bIdx++;
@@ -355,7 +556,7 @@ namespace AssetStudio
                         if (bvIdx >= 0 && bvIdx < bufferViews.Count && compSize > 0 && compCount > 0 && count > 0)
                         {
                             var bv = bufferViews[bvIdx];
-                            int totalOffset = bv.ByteOffset + byteOffset;
+                            long totalOffset = (long)bv.ByteOffset + byteOffset;
                             if (totalOffset % compSize != 0)
                             {
                                 result.Errors.Add($"accessors[{accIdx}] offset {totalOffset} is not aligned to component size {compSize}.");
@@ -579,7 +780,7 @@ namespace AssetStudio
                                             var bv = bufferViews[indAcc.BufferView];
                                             if (bv.Buffer >= 0 && bv.Buffer < buffers.Count)
                                             {
-                                                ValidateIndexAccessor(buffers[bv.Buffer], bv.ByteOffset + indAcc.ByteOffset, indAcc.ComponentType, indAcc.Count, vertexCount, mIdx, pIdx, result);
+                                                ValidateIndexAccessor(buffers[bv.Buffer], (long)bv.ByteOffset + indAcc.ByteOffset, indAcc.ComponentType, indAcc.Count, vertexCount, mIdx, pIdx, result);
                                             }
                                         }
                                     }
@@ -873,7 +1074,7 @@ namespace AssetStudio
                                         var bv = bufferViews[inAcc.BufferView];
                                         if (bv.Buffer >= 0 && bv.Buffer < buffers.Count)
                                         {
-                                            ValidateMonotonicTimestamps(buffers[bv.Buffer], bv.ByteOffset + inAcc.ByteOffset, inAcc.Count, aIdx, smpIdx, result);
+                                            ValidateMonotonicTimestamps(buffers[bv.Buffer], (long)bv.ByteOffset + inAcc.ByteOffset, inAcc.Count, aIdx, smpIdx, result);
                                         }
                                     }
                                 }
@@ -961,6 +1162,13 @@ namespace AssetStudio
                     }
                 }
             }
+            finally
+            {
+                for (int i = 0; i < buffers.Count; i++)
+                {
+                    buffers[i].Dispose();
+                }
+            }
         }
 
         private static bool HasCycle(int node, List<int>[] childrenOf, byte[] visitState)
@@ -1032,8 +1240,8 @@ namespace AssetStudio
         }
 
         private static void ValidateFloatAccessorData(
-            byte[] buffer,
-            int byteOffset,
+            BufferSource buffer,
+            long byteOffset,
             int stride,
             int count,
             int compCount,
@@ -1047,19 +1255,72 @@ namespace AssetStudio
             Array.Fill(actualMin, float.PositiveInfinity);
             Array.Fill(actualMax, float.NegativeInfinity);
 
-            for (int i = 0; i < count; i++)
+            int elemBytes = compCount * 4;
+            if (buffer.Bytes != null)
             {
-                int elemBase = byteOffset + i * stride;
-                for (int c = 0; c < compCount; c++)
+                ReadOnlySpan<byte> span = buffer.Bytes;
+                for (int i = 0; i < count; i++)
                 {
-                    float v = BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(elemBase + c * 4, 4));
-                    if (!float.IsFinite(v))
+                    int elemBase = (int)(byteOffset + (long)i * stride);
+                    for (int c = 0; c < compCount; c++)
                     {
-                        result.Errors.Add($"accessors[{accIdx}] contains non-finite float at element {i} component {c}.");
-                        return;
+                        float v = BinaryPrimitives.ReadSingleLittleEndian(span.Slice(elemBase + c * 4, 4));
+                        if (!float.IsFinite(v))
+                        {
+                            result.Errors.Add($"accessors[{accIdx}] contains non-finite float at element {i} component {c}.");
+                            return;
+                        }
+                        if (v < actualMin[c]) actualMin[c] = v;
+                        if (v > actualMax[c]) actualMax[c] = v;
                     }
-                    if (v < actualMin[c]) actualMin[c] = v;
-                    if (v > actualMax[c]) actualMax[c] = v;
+                }
+            }
+            else if (buffer.IsZeroFilled)
+            {
+                Array.Fill(actualMin, 0f);
+                Array.Fill(actualMax, 0f);
+            }
+            else if (buffer.Handle != null)
+            {
+                int chunkSize = Math.Max(elemBytes, Math.Max(stride, 65536));
+                int elemsPerChunk = Math.Max(1, chunkSize / stride);
+                int rentSize = stride == elemBytes ? elemsPerChunk * elemBytes : (elemsPerChunk - 1) * stride + elemBytes;
+                byte[] scratch = ArrayPool<byte>.Shared.Rent(rentSize);
+                try
+                {
+                    int processed = 0;
+                    while (processed < count)
+                    {
+                        int batch = Math.Min(elemsPerChunk, count - processed);
+                        int batchBytes = (batch - 1) * stride + elemBytes;
+                        long batchOffset = byteOffset + (long)processed * stride;
+                        if (!buffer.TryReadExact(batchOffset, scratch.AsSpan(0, batchBytes)))
+                        {
+                            return;
+                        }
+
+                        for (int i = 0; i < batch; i++)
+                        {
+                            int elemBase = i * stride;
+                            for (int c = 0; c < compCount; c++)
+                            {
+                                float v = BinaryPrimitives.ReadSingleLittleEndian(scratch.AsSpan(elemBase + c * 4, 4));
+                                if (!float.IsFinite(v))
+                                {
+                                    result.Errors.Add($"accessors[{accIdx}] contains non-finite float at element {processed + i} component {c}.");
+                                    return;
+                                }
+                                if (v < actualMin[c]) actualMin[c] = v;
+                                if (v > actualMax[c]) actualMax[c] = v;
+                            }
+                        }
+
+                        processed += batch;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(scratch);
                 }
             }
 
@@ -1087,8 +1348,8 @@ namespace AssetStudio
         }
 
         private static void ValidateIndexAccessor(
-            byte[] buffer,
-            int byteOffset,
+            BufferSource buffer,
+            long byteOffset,
             int componentType,
             int count,
             int vertexCount,
@@ -1096,48 +1357,167 @@ namespace AssetStudio
             int primIdx,
             GltfValidationResult result)
         {
-            for (int i = 0; i < count; i++)
+            int elemSize = componentType switch
             {
-                uint index = componentType switch
-                {
-                    ComponentTypeUnsignedByte => buffer[byteOffset + i],
-                    ComponentTypeUnsignedShort => BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(byteOffset + i * 2, 2)),
-                    ComponentTypeUnsignedInt => BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(byteOffset + i * 4, 4)),
-                    _ => uint.MaxValue
-                };
+                ComponentTypeUnsignedByte => 1,
+                ComponentTypeUnsignedShort => 2,
+                ComponentTypeUnsignedInt => 4,
+                _ => 0
+            };
+            if (elemSize == 0 || byteOffset < 0 || byteOffset + (long)count * elemSize > buffer.Length)
+            {
+                return;
+            }
 
-                if (componentType == ComponentTypeUnsignedShort && index == ushort.MaxValue)
+            if (buffer.Bytes != null)
+            {
+                ReadOnlySpan<byte> span = buffer.Bytes;
+                for (int i = 0; i < count; i++)
                 {
-                    result.Errors.Add($"meshes[{meshIdx}].primitives[{primIdx}] UNSIGNED_SHORT index contains forbidden primitive restart value 65535.");
-                    return;
-                }
+                    uint index = componentType switch
+                    {
+                        ComponentTypeUnsignedByte => span[(int)(byteOffset + i)],
+                        ComponentTypeUnsignedShort => BinaryPrimitives.ReadUInt16LittleEndian(span.Slice((int)(byteOffset + (long)i * 2), 2)),
+                        ComponentTypeUnsignedInt => BinaryPrimitives.ReadUInt32LittleEndian(span.Slice((int)(byteOffset + (long)i * 4), 4)),
+                        _ => uint.MaxValue
+                    };
 
-                if (index >= (uint)vertexCount)
-                {
-                    result.Errors.Add($"meshes[{meshIdx}].primitives[{primIdx}] index[{i}]={index} >= vertexCount {vertexCount}.");
-                    return;
+                    if (componentType == ComponentTypeUnsignedShort && index == ushort.MaxValue)
+                    {
+                        result.Errors.Add($"meshes[{meshIdx}].primitives[{primIdx}] UNSIGNED_SHORT index contains forbidden primitive restart value 65535.");
+                        return;
+                    }
+
+                    if (index >= (uint)vertexCount)
+                    {
+                        result.Errors.Add($"meshes[{meshIdx}].primitives[{primIdx}] index[{i}]={index} >= vertexCount {vertexCount}.");
+                        return;
+                    }
                 }
+                return;
+            }
+
+            if (buffer.IsZeroFilled)
+            {
+                return;
+            }
+
+            if (buffer.Handle == null)
+            {
+                return;
+            }
+
+            int elemsPerChunk = Math.Max(1, 65536 / elemSize);
+            byte[] scratch = ArrayPool<byte>.Shared.Rent(elemsPerChunk * elemSize);
+            try
+            {
+                int processed = 0;
+                while (processed < count)
+                {
+                    int batch = Math.Min(elemsPerChunk, count - processed);
+                    int batchBytes = batch * elemSize;
+                    if (!buffer.TryReadExact(byteOffset + (long)processed * elemSize, scratch.AsSpan(0, batchBytes)))
+                    {
+                        return;
+                    }
+
+                    for (int i = 0; i < batch; i++)
+                    {
+                        uint index = componentType switch
+                        {
+                            ComponentTypeUnsignedByte => scratch[i],
+                            ComponentTypeUnsignedShort => BinaryPrimitives.ReadUInt16LittleEndian(scratch.AsSpan(i * 2, 2)),
+                            ComponentTypeUnsignedInt => BinaryPrimitives.ReadUInt32LittleEndian(scratch.AsSpan(i * 4, 4)),
+                            _ => uint.MaxValue
+                        };
+
+                        if (componentType == ComponentTypeUnsignedShort && index == ushort.MaxValue)
+                        {
+                            result.Errors.Add($"meshes[{meshIdx}].primitives[{primIdx}] UNSIGNED_SHORT index contains forbidden primitive restart value 65535.");
+                            return;
+                        }
+
+                        if (index >= (uint)vertexCount)
+                        {
+                            result.Errors.Add($"meshes[{meshIdx}].primitives[{primIdx}] index[{processed + i}]={index} >= vertexCount {vertexCount}.");
+                            return;
+                        }
+                    }
+
+                    processed += batch;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
             }
         }
 
         private static void ValidateMonotonicTimestamps(
-            byte[] buffer,
-            int byteOffset,
+            BufferSource buffer,
+            long byteOffset,
             int count,
             int animIdx,
             int samplerIdx,
             GltfValidationResult result)
         {
-            float prev = float.NegativeInfinity;
-            for (int i = 0; i < count; i++)
+            if (byteOffset < 0 || byteOffset + (long)count * 4 > buffer.Length)
             {
-                float t = BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(byteOffset + i * 4, 4));
-                if (t < 0f || t < prev)
+                return;
+            }
+
+            float prev = float.NegativeInfinity;
+            if (buffer.Bytes != null)
+            {
+                ReadOnlySpan<byte> span = buffer.Bytes;
+                for (int i = 0; i < count; i++)
                 {
-                    result.Errors.Add($"animations[{animIdx}].samplers[{samplerIdx}] timestamp[{i}]={t} is invalid or not monotonic (prev={prev}).");
-                    return;
+                    float t = BinaryPrimitives.ReadSingleLittleEndian(span.Slice((int)(byteOffset + (long)i * 4), 4));
+                    if (t < 0f || t < prev)
+                    {
+                        result.Errors.Add($"animations[{animIdx}].samplers[{samplerIdx}] timestamp[{i}]={t} is invalid or not monotonic (prev={prev}).");
+                        return;
+                    }
+                    prev = t;
                 }
-                prev = t;
+                return;
+            }
+
+            if (buffer.IsZeroFilled || buffer.Handle == null)
+            {
+                return;
+            }
+
+            const int elemsPerChunk = 16384;
+            byte[] scratch = ArrayPool<byte>.Shared.Rent(elemsPerChunk * 4);
+            try
+            {
+                int processed = 0;
+                while (processed < count)
+                {
+                    int batch = Math.Min(elemsPerChunk, count - processed);
+                    if (!buffer.TryReadExact(byteOffset + (long)processed * 4, scratch.AsSpan(0, batch * 4)))
+                    {
+                        return;
+                    }
+
+                    for (int i = 0; i < batch; i++)
+                    {
+                        float t = BinaryPrimitives.ReadSingleLittleEndian(scratch.AsSpan(i * 4, 4));
+                        if (t < 0f || t < prev)
+                        {
+                            result.Errors.Add($"animations[{animIdx}].samplers[{samplerIdx}] timestamp[{processed + i}]={t} is invalid or not monotonic (prev={prev}).");
+                            return;
+                        }
+                        prev = t;
+                    }
+
+                    processed += batch;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
             }
         }
 
@@ -1174,6 +1554,68 @@ namespace AssetStudio
             "MAT4" => 16,
             _ => 0
         };
+
+        private sealed class BufferSource : IDisposable
+        {
+            public static readonly BufferSource Empty = new(bytes: Array.Empty<byte>(), handle: null, ownedStream: null, baseOffset: 0, length: 0, isZeroFilled: false);
+
+            public byte[]? Bytes { get; }
+            public SafeFileHandle? Handle { get; }
+            private FileStream? _ownedStream;
+            private readonly long _baseOffset;
+            public long Length { get; }
+            public bool IsZeroFilled { get; }
+
+            private BufferSource(byte[]? bytes, SafeFileHandle? handle, FileStream? ownedStream, long baseOffset, long length, bool isZeroFilled)
+            {
+                Bytes = bytes;
+                Handle = handle;
+                _ownedStream = ownedStream;
+                _baseOffset = baseOffset;
+                Length = length;
+                IsZeroFilled = isZeroFilled;
+            }
+
+            public static BufferSource FromBytes(byte[] bytes) => new(bytes, null, null, 0, bytes.Length, false);
+
+            public static BufferSource FromZeroFilled(long length) => new(null, null, null, 0, length, true);
+
+            public static BufferSource FromFileSlice(SafeFileHandle handle, long baseOffset, long length) =>
+                new(null, handle, null, baseOffset, length, false);
+
+            public static BufferSource FromOwnedStream(FileStream stream, long length) =>
+                new(null, stream.SafeFileHandle, stream, 0, length, false);
+
+            public BufferSource CreateNonOwningAlias() => new(Bytes, Handle, null, _baseOffset, Length, IsZeroFilled);
+
+            public bool TryReadExact(long relativeOffset, Span<byte> destination)
+            {
+                if (Handle == null || relativeOffset < 0 || relativeOffset > Length - destination.Length)
+                {
+                    return false;
+                }
+
+                long fileOffset = _baseOffset + relativeOffset;
+                int total = 0;
+                while (total < destination.Length)
+                {
+                    int read = RandomAccess.Read(Handle, destination.Slice(total), fileOffset + total);
+                    if (read <= 0)
+                    {
+                        return false;
+                    }
+                    total += read;
+                }
+
+                return true;
+            }
+
+            public void Dispose()
+            {
+                _ownedStream?.Dispose();
+                _ownedStream = null;
+            }
+        }
 
         private sealed record AccessorInfo(
             int BufferView,

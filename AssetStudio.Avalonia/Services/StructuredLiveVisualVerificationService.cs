@@ -1,10 +1,12 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -210,9 +212,7 @@ public static class StructuredLiveVisualVerificationService
         var registry = options.CapabilityRegistry ?? AssetEditCapabilityRegistry.Default;
         var diagnostics = new List<string>();
 
-        byte[] sourceBytesBefore = File.ReadAllBytes(sourcePath);
-        string sourceShaBefore = AssetEditTarget.ComputeSha256Hex(sourceBytesBefore);
-        long sourceLength = sourceBytesBefore.LongLength;
+        var (sourceShaBefore, sourceLength) = HashAndOptionallyCopyFile(sourcePath, destinationPath: null, cancellationToken);
 
         var targetKeys = CollectVisualTargetKeys(commands);
 
@@ -238,18 +238,34 @@ public static class StructuredLiveVisualVerificationService
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Optional non-destructive backup copy of the source container.
         string? writtenBackupPath = null;
         if (!string.IsNullOrWhiteSpace(options.BackupFilePath))
         {
             string backupFull = Path.GetFullPath(options.BackupFilePath.Trim());
+            if (string.Equals(backupFull, sourcePath, SafePathValidator.PathComparison))
+            {
+                throw new InvalidOperationException("BackupFilePath must differ from SourceContainerPath.");
+            }
+            if (string.Equals(backupFull, outputPath, SafePathValidator.PathComparison))
+            {
+                throw new InvalidOperationException("BackupFilePath must differ from OutputCopyPath.");
+            }
             string? backupDir = Path.GetDirectoryName(backupFull);
             if (!string.IsNullOrEmpty(backupDir))
             {
                 Directory.CreateDirectory(backupDir);
             }
-            File.WriteAllBytes(backupFull, sourceBytesBefore);
-            writtenBackupPath = backupFull;
+
+            try
+            {
+                _ = HashAndOptionallyCopyFile(sourcePath, backupFull, cancellationToken);
+                writtenBackupPath = backupFull;
+            }
+            catch
+            {
+                try { if (File.Exists(backupFull)) File.Delete(backupFull); } catch { }
+                throw;
+            }
         }
 
         // Write verified non-destructive edited copy.
@@ -316,9 +332,8 @@ public static class StructuredLiveVisualVerificationService
         int exactTransforms = transformParities.Count(static t => t.ExactParityWithLivePreview);
         int divergentTransforms = transformParities.Count - exactTransforms;
 
-        byte[] outputBytes = File.ReadAllBytes(outputPath);
-        string outputSha = AssetEditTarget.ComputeSha256Hex(outputBytes);
-        string sourceShaAfter = AssetEditTarget.ComputeSha256Hex(File.ReadAllBytes(sourcePath));
+        var (outputSha, outputLength) = HashAndOptionallyCopyFile(outputPath, destinationPath: null, cancellationToken);
+        var (sourceShaAfter, _) = HashAndOptionallyCopyFile(sourcePath, destinationPath: null, cancellationToken);
         bool sourceUnchanged = string.Equals(sourceShaBefore, sourceShaAfter, StringComparison.Ordinal);
         if (!sourceUnchanged)
         {
@@ -343,7 +358,7 @@ public static class StructuredLiveVisualVerificationService
                 sourceLength,
                 outputPath,
                 outputSha,
-                outputBytes.LongLength,
+                outputLength,
                 writtenBackupPath,
                 commands);
             writtenManifestPath = manifestFull;
@@ -408,7 +423,7 @@ public static class StructuredLiveVisualVerificationService
             SourceUnchanged: sourceUnchanged,
             OutputSha256: outputSha,
             SourceByteLength: sourceLength,
-            OutputByteLength: outputBytes.LongLength,
+            OutputByteLength: outputLength,
             BackupFilePath: writtenBackupPath,
             RollbackManifestPath: writtenManifestPath,
             PatchPackagePath: writtenPackagePath,
@@ -633,6 +648,58 @@ public static class StructuredLiveVisualVerificationService
         max = MathF.Max(max, MathF.Abs(a.M43 - b.M43));
         max = MathF.Max(max, MathF.Abs(a.M44 - b.M44));
         return max;
+    }
+
+    private static (string Sha256Hex, long ByteLength) HashAndOptionallyCopyFile(
+        string sourcePath,
+        string? destinationPath,
+        CancellationToken cancellationToken)
+    {
+        const int bufferSize = 131072;
+        using var sourceStream = new FileStream(sourcePath, new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = bufferSize,
+            Options = FileOptions.SequentialScan
+        });
+        using var destinationStream = destinationPath != null
+            ? new FileStream(destinationPath, new FileStreamOptions
+            {
+                Mode = FileMode.Create,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = bufferSize,
+                Options = FileOptions.SequentialScan
+            })
+            : null;
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        long totalBytes = 0;
+        try
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int read = sourceStream.Read(buffer, 0, bufferSize);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                hasher.AppendData(buffer, 0, read);
+                destinationStream?.Write(buffer, 0, read);
+                totalBytes += read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        return (Convert.ToHexStringLower(hasher.GetHashAndReset()), totalBytes);
     }
 
     private static void WriteRollbackManifest(

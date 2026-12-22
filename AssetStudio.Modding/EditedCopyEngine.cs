@@ -568,7 +568,14 @@ public static class EditedCopyFiles
             return false;
         }
 
-        using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var sourceStream = new FileStream(fullSource, new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = 65536,
+            Options = FileOptions.SequentialScan
+        });
         int probeLen = (int)Math.Min(256, sourceStream.Length);
         byte[] headerBytes = new byte[probeLen];
         if (probeLen > 0)
@@ -651,15 +658,14 @@ public static class EditedCopyFiles
                 && splitKind == UnityBundleSignatureKind.UnityFS;
         }
 
-        if (TryProbeBundleSignature(fullSource, out var kind, out _, out _))
+        using var sourceStream = new FileStream(fullSource, new FileStreamOptions
         {
-            if (kind != UnityBundleSignatureKind.UnityFS)
-            {
-                return false;
-            }
-        }
-
-        using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = 65536,
+            Options = FileOptions.SequentialScan
+        });
         int probeLen = (int)Math.Min(256, sourceStream.Length);
         byte[] headerBytes = new byte[probeLen];
         if (probeLen > 0)
@@ -849,8 +855,22 @@ public static class EditedCopyFiles
 
     public static void CopyExactBackup(string fullSource, string stagedBackup, CancellationToken cancellationToken = default)
     {
-        using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
-        using var backupStream = new FileStream(stagedBackup, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        using var sourceStream = new FileStream(fullSource, new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+            BufferSize = StreamCopyHelper.DefaultBufferSize,
+            Options = FileOptions.SequentialScan
+        });
+        using var backupStream = new FileStream(stagedBackup, new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = StreamCopyHelper.DefaultBufferSize,
+            Options = FileOptions.SequentialScan
+        });
         StreamCopyHelper.CopyPooled(sourceStream, backupStream, cancellationToken);
         backupStream.Flush(flushToDisk: true);
     }
