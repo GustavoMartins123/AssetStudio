@@ -3,7 +3,7 @@
 AssetStudio is a cross-platform (Windows x64, Linux x64, and macOS x64/ARM64) desktop and command-line tool for exploring, inspecting, and exporting Unity assets and AssetBundles — featuring a persistent SQLite project index, lazy/low-memory loading, semantic asset references and global search, integrated 3D/shader/media previews, glTF/GLB/FBX/Unity export, and a headless CLI for batch automation.
 
 - **Downloads:** prebuilt self-contained packages are published on [GitHub Releases](https://github.com/GustavoMartins123/AssetStudio/releases) (Windows x64 `.zip`; Linux x64 `.AppImage`, `.deb`, `.tar.gz`; macOS `osx-arm64` / `osx-x64` GUI `.app.tar.gz` and portable `.tar.gz`; plus `AssetStudio.CLI` archives for Windows/Linux x64 and portable macOS/ARM64 targets with `SHA256SUMS.txt`).
-- See the [v0.26.0 release notes](docs/release-notes/v0.26.0.md) for changes since v0.25.1 and the [feature guide](SUPPORTED_FEATURES.md) for supported features and known limits.
+- See the [v0.26.1 release notes](docs/release-notes/v0.26.1.md) for changes since v0.26.0 and the [feature guide](SUPPORTED_FEATURES.md) for supported features and known limits.
 
 ### Documentation
 
@@ -41,7 +41,7 @@ This fork is an independent community maintenance effort. It is not an official 
   * **Unity Scene & Project Reconstruction**: GUI and CLI (`export-scene`) export single and additive multi-scenes (`EditorBuildSettings.asset`), Prefab Variants with overrides, converted-mesh or native `TerrainData` (heightmaps, holes, trees, details, neighbor tile linking), `PlayableDirector`/`TimelineAsset` tracks, UI Canvas/TMP, ParticleSystems, and `.unitypackage` archives, verified with Unity Editor roundtrip checks (`2022.3`–`6000.7`).
   * **MovieTexture & VideoClip**: video playback preview and export.
   * **MonoBehaviour, Transform & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, docked **MonoBehaviour Field Editor** and **Scene 3D Transform & Visibility Editor** (Position/Rotation/Scale/Active/Layer with live 3D feedback and interactive X/Y/Z viewport gizmos for Move, Rotate, and Scale), and export to `json` or Unity YAML/prefabs/packages.
-* Safe Modding Workflow (`v0.22.0`–`v0.26.0`):
+* Safe Modding Workflow (`v0.22.0`–`v0.26.1`):
   * Scene 3D keeps edits visible as you select other objects. Undo or redo individual changes and send pending edits to the Batch Queue together.
   * **Legacy & Modern Format Editing**: edits standalone `.assets`, `UnityFS v6–v9`, `UnityWeb`/`UnityRaw` (v1–v4 & v6), and `.splitN` archives across SerializedFile formats `2, 3, 5..21` and `22, 23, 26, 28` (little-endian and big-endian), preserving original container signature, format version, and codec (`None`, `LZMA`, `LZ4`, `LZ4HC`, or native `.NET 11` `Zstd`) by default without silent upgrades.
   * **11-Dimension Capability Diagnostics & Semantic Diffs**: centralized pre-write capability probing (`tx-probe`, `inspect`, Workbench, and Modding Hub) reports support levels, allowed output codecs, and fail-closed refusal reasons before touching disk; Build Comparison (GUI and CLI `compare`/`diff`) classifies changes into `Modified`, `Relocated`, `Repacked`, `Unchanged`, `CompressionOnly`, and `MetadataOnly`.

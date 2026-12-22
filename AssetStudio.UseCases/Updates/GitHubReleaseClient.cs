@@ -50,7 +50,7 @@ public sealed class GitHubReleaseClient : IGitHubReleaseClient, IDisposable
     private readonly bool _allowCustomHosts;
 
     public GitHubReleaseClient(
-        string userAgentVersion = "0.26.0",
+        string userAgentVersion = "0.26.1",
         string owner = AppUpdateEnvironmentDetector.DefaultRepositoryOwner,
         string repository = AppUpdateEnvironmentDetector.DefaultRepositoryName,
         HttpMessageHandler? handler = null,
@@ -388,11 +388,11 @@ public sealed class GitHubReleaseClient : IGitHubReleaseClient, IDisposable
     {
         if (string.IsNullOrWhiteSpace(version))
         {
-            return "0.26.0";
+            return "0.26.1";
         }
 
         var cleaned = new string(version.Trim().Where(static c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_').ToArray());
-        return string.IsNullOrEmpty(cleaned) ? "0.26.0" : cleaned;
+        return string.IsNullOrEmpty(cleaned) ? "0.26.1" : cleaned;
     }
 
     public void Dispose()

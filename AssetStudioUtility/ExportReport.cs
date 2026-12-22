@@ -56,7 +56,7 @@ namespace AssetStudio
 
     public sealed class ExportBuildIdentity
     {
-        internal const string FallbackVersion = "0.26.0";
+        internal const string FallbackVersion = "0.26.1";
 
         public string Version { get; init; } = FallbackVersion;
         public string CommitHash { get; init; } = string.Empty;

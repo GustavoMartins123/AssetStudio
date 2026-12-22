@@ -28,7 +28,7 @@ Reference `AssetStudio.Sdk` from an external extension project with `ExcludeAsse
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="AssetStudio.Sdk" Version="0.26.0" ExcludeAssets="runtime" />
+  <PackageReference Include="AssetStudio.Sdk" Version="0.26.1" ExcludeAssets="runtime" />
 </ItemGroup>
 ```
 

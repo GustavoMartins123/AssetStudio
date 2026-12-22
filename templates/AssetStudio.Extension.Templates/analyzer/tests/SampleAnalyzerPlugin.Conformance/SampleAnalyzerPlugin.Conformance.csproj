@@ -10,7 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="AssetStudio.Sdk" Version="0.26.0" />
+    <PackageReference Include="AssetStudio.Sdk" Version="0.26.1" />
     <ProjectReference Include="..\..\SampleAnalyzerPlugin.csproj" />
   </ItemGroup>
 
