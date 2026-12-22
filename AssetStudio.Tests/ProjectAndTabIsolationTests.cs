@@ -2650,6 +2650,803 @@ public sealed class ProjectAndTabIsolationTests
         Assert.Equal(2, typeof(MainWindow).GetConstructors(BindingFlags.Public | BindingFlags.Instance).Length);
     }
 
+    [Fact]
+    public async Task WorkspaceTabCoordinator_Scene3DActivation_ReleasesUiSyncSuppressionAcrossAwaits()
+    {
+        using var temp = new TempTestDir("isolation-uisync-scene3d-");
+        using var root = CreateIsolatedCompositionRoot(temp);
+        using var session = root.CreateProjectSessionScope(new ProjectSessionScopeOptions
+        {
+            ProjectKey = "proj-uisync-scene3d",
+            ProjectRootPath = temp.Root,
+            IndexCacheDirectory = temp.CreateSubDir("idx"),
+            IsLazyMode = true
+        });
+        using var workspace = root.CreateWorkspaceScope(session);
+        using var mainVm = root.CreateMainWindowViewModel(workspace, session);
+
+        var host = new UiSyncObservingWorkspaceTabHostFake(mainVm, session, workspace);
+        using var coordinator = new WorkspaceTabCoordinator(host, () => workspace, ImmediateUiDispatcher.Instance);
+        host.SuppressionProbe = () => coordinator.IsSuppressingFeedback;
+        coordinator.Initialize();
+
+        var sceneRoot = new GameObjectNode
+        {
+            Name = "LazyScene3D",
+            IsLazySceneRoot = true,
+            IsSceneLoaded = false,
+            LazyScene = new LazySceneDescriptor
+            {
+                Name = "LazyScene3D",
+                SerializedFileName = "lazy_scene.assets"
+            }
+        };
+        var childNode = new GameObjectNode
+        {
+            Name = "TargetChild3D",
+            CachedGameObjectPathId = 9001,
+            CachedSerializedFileName = "lazy_scene.assets"
+        };
+        mainVm.SceneHierarchy.SetLazySceneRoots(new[] { sceneRoot }, realGeometrySceneCount: 1);
+
+        var filterEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filterGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expandEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expandGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previewEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previewGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        host.OnFilterAssetListAsync = async _ =>
+        {
+            filterEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await filterGate.Task.ConfigureAwait(false);
+        };
+        host.OnExpandLazySceneNodeAsync = async node =>
+        {
+            Assert.Same(sceneRoot, node);
+            expandEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await expandGate.Task.ConfigureAwait(false);
+            sceneRoot.AddChild(childNode);
+            sceneRoot.IsSceneLoaded = true;
+            sceneRoot.IsExpanded = true;
+            mainVm.SceneHierarchy.RebuildVisibleNodes();
+        };
+        host.OnPreviewScene3DAsync = async (node, entireScene, restoreState) =>
+        {
+            Assert.Same(childNode, node);
+            Assert.False(entireScene);
+            Assert.NotNull(restoreState);
+            previewEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await previewGate.Task.ConfigureAwait(false);
+        };
+
+        var sceneContext = new WorkspaceTabContext
+        {
+            TabId = "tab-scene3d",
+            Title = "LazyScene3D",
+            ContentKind = WorkspaceTabContentKind.Scene3D,
+            ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
+            ActiveRightTab = WorkspaceRightTab.Preview,
+            SearchQuery = "scene_filter",
+            Scene3DState = new WorkspaceTabScene3DState
+            {
+                SceneTitle = "LazyScene3D",
+                SceneSerializedFileName = "lazy_scene.assets",
+                EntireScene = false,
+                TargetNodeName = "TargetChild3D",
+                TargetNodePathId = 9001
+            },
+            ExtendedState = new WorkspaceTabExtendedState
+            {
+                OrbitCamera = new WorkspaceTabOrbitCameraState { HasOrbit = true, Yaw = 0.5f, Pitch = 0.25f, Distance = 6f }
+            }
+        };
+        mainVm.WorkspaceTabs.RestoreFromContexts(new[] { sceneContext }, sceneContext.TabId, persist: false, raiseActivatedEvent: false);
+        var sceneTab = mainVm.WorkspaceTabs.ActiveTab!;
+
+        var applyTask = InvokeApplyWorkspaceTabContextAsync(coordinator, sceneTab);
+
+        Assert.False(await filterEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "SetSelectedLeftTabIndex", "SetSelectedRightTabIndex", "SetSearchBoxText");
+
+        filterGate.SetResult(true);
+        Assert.False(await expandEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "RestoreExtendedScrollOffsets");
+
+        expandGate.SetResult(true);
+        Assert.False(await previewEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "SelectSceneTreeNode");
+
+        previewGate.SetResult(true);
+        await applyTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "TryRestoreAssetCameraState");
+    }
+
+    [Fact]
+    public async Task WorkspaceTabCoordinator_HierarchyNodeActivation_ReleasesUiSyncSuppressionAcrossAwaits()
+    {
+        using var temp = new TempTestDir("isolation-uisync-hier-");
+        using var root = CreateIsolatedCompositionRoot(temp);
+        using var session = root.CreateProjectSessionScope(new ProjectSessionScopeOptions
+        {
+            ProjectKey = "proj-uisync-hier",
+            ProjectRootPath = temp.Root,
+            IndexCacheDirectory = temp.CreateSubDir("idx"),
+            IsLazyMode = true
+        });
+        using var workspace = root.CreateWorkspaceScope(session);
+        using var mainVm = root.CreateMainWindowViewModel(workspace, session);
+
+        var host = new UiSyncObservingWorkspaceTabHostFake(mainVm, session, workspace);
+        using var coordinator = new WorkspaceTabCoordinator(host, () => workspace, ImmediateUiDispatcher.Instance);
+        host.SuppressionProbe = () => coordinator.IsSuppressingFeedback;
+        coordinator.Initialize();
+
+        var sceneRoot = new GameObjectNode
+        {
+            Name = "HierScene",
+            IsLazySceneRoot = true,
+            IsSceneLoaded = false,
+            LazyScene = new LazySceneDescriptor
+            {
+                Name = "HierScene",
+                SerializedFileName = "hier.assets"
+            }
+        };
+        var targetNode = new GameObjectNode
+        {
+            Name = "TargetHierNode",
+            CachedGameObjectPathId = 9002,
+            CachedSerializedFileName = "hier.assets"
+        };
+        mainVm.SceneHierarchy.SetLazySceneRoots(new[] { sceneRoot }, realGeometrySceneCount: 1);
+        mainVm.Scene3DPreview.BeginLoading("PreviousScene", "Loading...");
+        mainVm.Options.EnablePreview = true;
+
+        var filterEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filterGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expandEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expandGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        host.OnFilterAssetListAsync = async _ =>
+        {
+            filterEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await filterGate.Task.ConfigureAwait(false);
+        };
+        host.OnExpandLazySceneNodeAsync = async node =>
+        {
+            Assert.Same(sceneRoot, node);
+            expandEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await expandGate.Task.ConfigureAwait(false);
+            sceneRoot.AddChild(targetNode);
+            sceneRoot.IsSceneLoaded = true;
+        };
+
+        var hierContext = new WorkspaceTabContext
+        {
+            TabId = "tab-hier",
+            Title = "TargetHierNode",
+            ContentKind = WorkspaceTabContentKind.SceneHierarchyNode,
+            HierarchyNodeName = "TargetHierNode",
+            HierarchyNodePathId = 9002,
+            HierarchySceneFileName = "hier.assets",
+            HierarchyViewMode = "Scenes",
+            ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
+            ActiveRightTab = WorkspaceRightTab.Preview,
+            SearchQuery = "hier_filter"
+        };
+        mainVm.WorkspaceTabs.RestoreFromContexts(new[] { hierContext }, hierContext.TabId, persist: false, raiseActivatedEvent: false);
+        var hierTab = mainVm.WorkspaceTabs.ActiveTab!;
+
+        var applyTask = InvokeApplyWorkspaceTabContextAsync(coordinator, hierTab);
+
+        Assert.False(await filterEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "SetSelectedLeftTabIndex", "SetSelectedRightTabIndex", "SetSearchBoxText");
+
+        filterGate.SetResult(true);
+        Assert.False(await expandEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "ClearScene3DAndLive2DPreviewState");
+
+        expandGate.SetResult(true);
+        await applyTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "SelectSceneTreeNode", "InspectSceneHierarchyNode");
+        Assert.Same(targetNode, host.SelectedSceneNode);
+    }
+
+    [Theory]
+    [InlineData(WorkspaceRightTab.Preview)]
+    [InlineData(WorkspaceRightTab.Dump)]
+    [InlineData(WorkspaceRightTab.References)]
+    [InlineData(WorkspaceRightTab.Script)]
+    public async Task WorkspaceTabCoordinator_AssetActivation_ReleasesUiSyncSuppressionAcrossAwaits(WorkspaceRightTab rightTab)
+    {
+        using var temp = new TempTestDir("isolation-uisync-asset-");
+        using var root = CreateIsolatedCompositionRoot(temp);
+        using var session = root.CreateProjectSessionScope(new ProjectSessionScopeOptions
+        {
+            ProjectKey = "proj-uisync-asset",
+            ProjectRootPath = temp.Root,
+            IndexCacheDirectory = temp.CreateSubDir("idx"),
+            IsLazyMode = false
+        });
+        using var workspace = root.CreateWorkspaceScope(session);
+        using var mainVm = root.CreateMainWindowViewModel(workspace, session);
+
+        var asset = CreateTestAssetItem("TargetAsset", 1001, ClassIDType.TextAsset, "a.assets");
+        var host = new UiSyncObservingWorkspaceTabHostFake(mainVm, session, workspace);
+        using var coordinator = new WorkspaceTabCoordinator(host, () => workspace, ImmediateUiDispatcher.Instance);
+        host.SuppressionProbe = () => coordinator.IsSuppressingFeedback;
+        coordinator.Initialize();
+
+        mainVm.Scene3DPreview.BeginLoading("PreviousScene", "Loading...");
+
+        var filterEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filterGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locateEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locateGate = new TaskCompletionSource<AssetItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rightTabEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rightTabGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        host.OnFilterAssetListAsync = async _ =>
+        {
+            filterEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await filterGate.Task.ConfigureAwait(false);
+        };
+        host.OnLocateAssetItemInAssetListAsync = async _ =>
+        {
+            locateEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            return await locateGate.Task.ConfigureAwait(false);
+        };
+        var invokedRightTabHandlers = new ConcurrentQueue<WorkspaceRightTab>();
+        Task EnterRightTabAsync(WorkspaceRightTab handlerTab)
+        {
+            invokedRightTabHandlers.Enqueue(handlerTab);
+            rightTabEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            return rightTabGate.Task;
+        }
+        host.OnUpdateDumpAsync = () => EnterRightTabAsync(WorkspaceRightTab.Dump);
+        host.OnUpdateReferencesAsync = () => EnterRightTabAsync(WorkspaceRightTab.References);
+        host.OnUpdateScriptAsync = () => EnterRightTabAsync(WorkspaceRightTab.Script);
+
+        var assetContext = new WorkspaceTabContext
+        {
+            TabId = "tab-asset",
+            Title = "TargetAsset",
+            ContentKind = WorkspaceTabContentKind.Asset,
+            AssetUniqueId = "a#1001",
+            PathId = 1001,
+            AssetType = "TextAsset",
+            AssetTypeId = (int)ClassIDType.TextAsset,
+            SerializedFileName = "a.assets",
+            ActiveLeftTab = WorkspaceLeftTab.AssetList,
+            ActiveRightTab = rightTab,
+            SearchQuery = "asset_filter"
+        };
+        mainVm.WorkspaceTabs.RestoreFromContexts(new[] { assetContext }, assetContext.TabId, persist: false, raiseActivatedEvent: false);
+        var assetTab = mainVm.WorkspaceTabs.ActiveTab!;
+
+        var applyTask = InvokeApplyWorkspaceTabContextAsync(coordinator, assetTab);
+
+        Assert.False(await filterEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "SetSelectedLeftTabIndex", "SetSelectedRightTabIndex", "SetSearchBoxText");
+
+        filterGate.SetResult(true);
+        Assert.False(await locateEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        AssertUiCallsSuppressed(host, "ClearScene3DAndLive2DPreviewState");
+
+        locateGate.SetResult(asset);
+        if (rightTab == WorkspaceRightTab.Preview)
+        {
+            await applyTask.WaitAsync(TimeSpan.FromSeconds(5));
+            AssertUiCallsSuppressed(host, "SelectAssetItemInList", "QueuePreviewAsset");
+            Assert.Empty(invokedRightTabHandlers);
+        }
+        else
+        {
+            Assert.False(await rightTabEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(coordinator.IsSuppressingFeedback);
+            AssertUiCallsSuppressed(host, "SelectAssetItemInList");
+
+            rightTabGate.SetResult(true);
+            await applyTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new[] { rightTab }, invokedRightTabHandlers.ToArray());
+        }
+
+        Assert.False(coordinator.IsSuppressingFeedback);
+        Assert.Same(asset, host.SelectedAsset);
+    }
+
+    [Fact]
+    public async Task WorkspaceTabCoordinator_WhenAwaitFaultsOrIsCanceledOrSuperseded_ResetsUiSyncSuppression()
+    {
+        using var temp = new TempTestDir("isolation-uisync-recovery-");
+        using var root = CreateIsolatedCompositionRoot(temp);
+        using var session = root.CreateProjectSessionScope(new ProjectSessionScopeOptions
+        {
+            ProjectKey = "proj-uisync-recovery",
+            ProjectRootPath = temp.Root,
+            IndexCacheDirectory = temp.CreateSubDir("idx"),
+            IsLazyMode = false
+        });
+        using var workspace = root.CreateWorkspaceScope(session);
+        using var mainVm = root.CreateMainWindowViewModel(workspace, session);
+
+        var assetA = CreateTestAssetItem("AssetA", 2001, ClassIDType.TextAsset, "a.assets");
+        var assetB = CreateTestAssetItem("AssetB", 2002, ClassIDType.TextAsset, "b.assets");
+        var host = new UiSyncObservingWorkspaceTabHostFake(mainVm, session, workspace);
+        using var coordinator = new WorkspaceTabCoordinator(host, () => workspace, ImmediateUiDispatcher.Instance);
+        host.SuppressionProbe = () => coordinator.IsSuppressingFeedback;
+        coordinator.Initialize();
+
+        var ctxA = new WorkspaceTabContext
+        {
+            TabId = "tab-a",
+            Title = "AssetA",
+            ContentKind = WorkspaceTabContentKind.Asset,
+            AssetUniqueId = "a#2001",
+            PathId = 2001,
+            AssetType = "TextAsset",
+            AssetTypeId = (int)ClassIDType.TextAsset,
+            SerializedFileName = "a.assets",
+            ActiveLeftTab = WorkspaceLeftTab.AssetList,
+            ActiveRightTab = WorkspaceRightTab.Preview,
+            SearchQuery = "filter_a"
+        };
+        var ctxB = new WorkspaceTabContext
+        {
+            TabId = "tab-b",
+            Title = "AssetB",
+            ContentKind = WorkspaceTabContentKind.Asset,
+            AssetUniqueId = "b#2002",
+            PathId = 2002,
+            AssetType = "TextAsset",
+            AssetTypeId = (int)ClassIDType.TextAsset,
+            SerializedFileName = "b.assets",
+            ActiveLeftTab = WorkspaceLeftTab.AssetList,
+            ActiveRightTab = WorkspaceRightTab.Preview,
+            SearchQuery = "filter_b"
+        };
+
+        mainVm.WorkspaceTabs.RestoreFromContexts(new[] { ctxA, ctxB }, ctxA.TabId, persist: false, raiseActivatedEvent: false);
+        var tabA = mainVm.WorkspaceTabs.FindTabById(ctxA.TabId)!;
+        var tabB = mainVm.WorkspaceTabs.FindTabById(ctxB.TabId)!;
+
+        // Async throw during FilterAssetListAsync.
+        var filterThrowGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filterThrowEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnFilterAssetListAsync = async _ =>
+        {
+            filterThrowEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await filterThrowGate.Task.ConfigureAwait(false);
+        };
+        var filterThrowTask = InvokeApplyWorkspaceTabContextAsync(coordinator, tabA);
+        Assert.False(await filterThrowEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        filterThrowGate.SetException(new InvalidOperationException("filter boom"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => filterThrowTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+
+        // Synchronous throw inside RunWithUiSyncSuppressed.
+        host.OnSetSelectedLeftTabIndex = _ => throw new InvalidOperationException("sync ui boom");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InvokeApplyWorkspaceTabContextAsync(coordinator, tabA).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        host.OnSetSelectedLeftTabIndex = null;
+
+        // Async throw during LocateAssetItemInAssetListAsync.
+        host.OnFilterAssetListAsync = _ => Task.CompletedTask;
+        host.OnLocateAssetItemInAssetListAsync = _ => Task.FromException<AssetItem?>(new InvalidOperationException("locate boom"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InvokeApplyWorkspaceTabContextAsync(coordinator, tabA).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+
+        // Explicit cancellation while suspended at FilterAssetListAsync.
+        host.SearchBoxText = string.Empty;
+        mainVm.AssetList.SearchText = string.Empty;
+        var cancelEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locateCallsAfterCancel = 0;
+        host.OnFilterAssetListAsync = async _ =>
+        {
+            cancelEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            await cancelGate.Task.ConfigureAwait(false);
+        };
+        host.OnLocateAssetItemInAssetListAsync = _ =>
+        {
+            Interlocked.Increment(ref locateCallsAfterCancel);
+            return Task.FromResult<AssetItem?>(assetA);
+        };
+        var cancelTask = InvokeApplyWorkspaceTabContextAsync(coordinator, tabA);
+        Assert.False(await cancelEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        coordinator.CancelPendingActivation();
+        cancelGate.SetResult(true);
+        await cancelTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        Assert.Equal(0, Volatile.Read(ref locateCallsAfterCancel));
+
+        // Real ActivateTab supersede while tabA is suspended at FilterAssetListAsync.
+        host.SyncEvents.Clear();
+        host.SearchBoxText = string.Empty;
+        mainVm.AssetList.SearchText = string.Empty;
+        var supersedeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var supersedeGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnFilterAssetListAsync = async _ =>
+        {
+            if (string.Equals(mainVm.AssetList.SearchText, "filter_a", StringComparison.Ordinal))
+            {
+                supersedeEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+                await supersedeGate.Task.ConfigureAwait(false);
+            }
+        };
+        host.OnLocateAssetItemInAssetListAsync = target =>
+        {
+            Interlocked.Increment(ref locateCallsAfterCancel);
+            return Task.FromResult<AssetItem?>(target.PathId == assetB.PathID ? assetB : assetA);
+        };
+
+        var tabATask = InvokeApplyWorkspaceTabContextAsync(coordinator, tabA);
+        Assert.False(await supersedeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(coordinator.IsSuppressingFeedback);
+
+        Assert.True(mainVm.WorkspaceTabs.ActivateTab(tabB.TabId));
+        Assert.Same(assetB, host.SelectedAsset);
+        AssertUiCallsSuppressed(host, "SelectAssetItemInList", "QueuePreviewAsset");
+        Assert.False(coordinator.IsSuppressingFeedback);
+
+        supersedeGate.SetResult(true);
+        await tabATask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(coordinator.IsSuppressingFeedback);
+        Assert.Same(assetB, host.SelectedAsset);
+        Assert.Equal(1, Volatile.Read(ref locateCallsAfterCancel));
+    }
+
+    [Theory]
+    [InlineData("filter", "asset")]
+    [InlineData("filter", "scene3d")]
+    [InlineData("filter", "hierarchy")]
+    [InlineData("locate", "asset")]
+    [InlineData("locate", "scene3d")]
+    [InlineData("locate", "hierarchy")]
+    public async Task WorkspaceTabCoordinator_UserSelectionDuringAwait_CancelsPendingActivation(string awaitPoint, string userSelectionKind)
+    {
+        using var temp = new TempTestDir("isolation-uisync-user-cancel-");
+        var deferredUi = new DeferredTestUiDispatcher();
+        using var root = CreateIsolatedCompositionRoot(temp, deferredUi);
+        using var session = root.CreateProjectSessionScope(new ProjectSessionScopeOptions
+        {
+            ProjectKey = "proj-uisync-user-cancel",
+            ProjectRootPath = temp.Root,
+            IndexCacheDirectory = temp.CreateSubDir("idx"),
+            IsLazyMode = false
+        });
+        using var workspace = root.CreateWorkspaceScope(session);
+        using var mainVm = root.CreateMainWindowViewModel(workspace, session);
+
+        var staleAsset = CreateTestAssetItem("StaleAsset", 3001, ClassIDType.TextAsset, "stale.assets");
+        var userAsset = CreateTestAssetItem("UserAsset", 5001, ClassIDType.Texture2D, "user.assets");
+        var userSceneState = new WorkspaceTabScene3DState
+        {
+            SceneTitle = "UserScene",
+            SceneSerializedFileName = "user_scene.assets",
+            EntireScene = true
+        };
+        var userNode = new GameObjectNode
+        {
+            Name = "UserNode",
+            CachedGameObjectPathId = 5002,
+            CachedSerializedFileName = "user_hier.assets"
+        };
+
+        var host = new UiSyncObservingWorkspaceTabHostFake(mainVm, session, workspace);
+        using var coordinator = new WorkspaceTabCoordinator(host, () => workspace, deferredUi);
+        host.SuppressionProbe = () => coordinator.IsSuppressingFeedback;
+        coordinator.Initialize();
+
+        var filterEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var filterGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locateEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locateGate = new TaskCompletionSource<AssetItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locateCalls = 0;
+
+        host.OnFilterAssetListAsync = async token =>
+        {
+            filterEntered.TrySetResult(token);
+            if (string.Equals(awaitPoint, "filter", StringComparison.Ordinal))
+            {
+                await filterGate.Task.ConfigureAwait(false);
+            }
+        };
+        host.OnLocateAssetItemInAssetListAsync = async _ =>
+        {
+            Interlocked.Increment(ref locateCalls);
+            locateEntered.TrySetResult(coordinator.IsSuppressingFeedback);
+            return await locateGate.Task.ConfigureAwait(false);
+        };
+
+        var staleContext = new WorkspaceTabContext
+        {
+            TabId = "tab-stale",
+            Title = "StaleAsset",
+            ContentKind = WorkspaceTabContentKind.Asset,
+            AssetUniqueId = "stale#3001",
+            PathId = 3001,
+            AssetType = "TextAsset",
+            AssetTypeId = (int)ClassIDType.TextAsset,
+            SerializedFileName = "stale.assets",
+            ActiveLeftTab = WorkspaceLeftTab.AssetList,
+            ActiveRightTab = WorkspaceRightTab.Preview,
+            SearchQuery = "stale_filter",
+            ExtendedState = new WorkspaceTabExtendedState
+            {
+                Scroll = new WorkspaceTabScrollState { AssetListY = 123.0 },
+                OrbitCamera = new WorkspaceTabOrbitCameraState { HasOrbit = true, Yaw = 0.75f, Pitch = 0.25f, Distance = 4f }
+            }
+        };
+        mainVm.WorkspaceTabs.RestoreFromContexts(new[] { staleContext }, staleContext.TabId, persist: false, raiseActivatedEvent: false);
+        var staleTab = mainVm.WorkspaceTabs.ActiveTab!;
+        deferredUi.DrainAll();
+
+        var applyTask = InvokeApplyWorkspaceTabContextAsync(coordinator, staleTab);
+
+        var activationCt = await filterEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(coordinator.IsSuppressingFeedback);
+
+        if (string.Equals(awaitPoint, "filter", StringComparison.Ordinal))
+        {
+            Assert.Equal(0, deferredUi.PendingCount);
+        }
+        else
+        {
+            Assert.False(await locateEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(coordinator.IsSuppressingFeedback);
+            Assert.Equal(1, deferredUi.PendingCount);
+        }
+
+        Assert.NotNull(coordinator.PendingPostLoadRestore);
+        var eventCountBeforeSelection = host.SyncEvents.Count;
+
+        switch (userSelectionKind)
+        {
+            case "asset":
+                host.SelectedAsset = userAsset;
+                host.SelectedSceneNode = null;
+                coordinator.OnAssetSelected(userAsset);
+                break;
+            case "scene3d":
+                host.SelectedAsset = null;
+                host.SelectedSceneNode = userNode;
+                coordinator.OnScene3DOpened(userSceneState, "UserScene");
+                break;
+            case "hierarchy":
+                host.SelectedAsset = null;
+                host.SelectedSceneNode = userNode;
+                coordinator.OnSceneHierarchyNodeSelected(userNode);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(userSelectionKind), userSelectionKind, null);
+        }
+
+        Assert.True(activationCt.IsCancellationRequested);
+        Assert.Null(coordinator.PendingPostLoadRestore);
+        var pendingAfterSelection = deferredUi.PendingCount;
+
+        if (string.Equals(awaitPoint, "filter", StringComparison.Ordinal))
+        {
+            filterGate.SetResult(true);
+        }
+        else
+        {
+            locateGate.SetResult(staleAsset);
+        }
+
+        await applyTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(pendingAfterSelection, deferredUi.PendingCount);
+        if (string.Equals(awaitPoint, "filter", StringComparison.Ordinal))
+        {
+            Assert.Equal(0, deferredUi.PendingCount);
+            Assert.Equal(0, Volatile.Read(ref locateCalls));
+        }
+        else
+        {
+            Assert.Equal(1, Volatile.Read(ref locateCalls));
+        }
+
+        deferredUi.DrainAll();
+
+        var postSelectionCalls = host.SyncEvents.Skip(eventCountBeforeSelection).Select(e => e.Call).ToList();
+        Assert.Empty(postSelectionCalls);
+        Assert.False(coordinator.IsSuppressingFeedback);
+        Assert.Null(coordinator.PendingPostLoadRestore);
+
+        var activeTab = mainVm.WorkspaceTabs.ActiveTab!;
+        switch (userSelectionKind)
+        {
+            case "asset":
+                Assert.Same(userAsset, host.SelectedAsset);
+                Assert.Equal(WorkspaceTabContentKind.Asset, activeTab.ContentKind);
+                Assert.Equal(userAsset.PathID, activeTab.PathId);
+                Assert.Equal("UserAsset", activeTab.Title);
+                break;
+            case "scene3d":
+                Assert.Null(host.SelectedAsset);
+                Assert.Same(userNode, host.SelectedSceneNode);
+                Assert.Equal(WorkspaceTabContentKind.Scene3D, activeTab.ContentKind);
+                Assert.Equal("UserScene", activeTab.Scene3DState?.SceneTitle);
+                break;
+            case "hierarchy":
+                Assert.Null(host.SelectedAsset);
+                Assert.Same(userNode, host.SelectedSceneNode);
+                Assert.Equal(WorkspaceTabContentKind.SceneHierarchyNode, activeTab.ContentKind);
+                Assert.Equal("UserNode", activeTab.HierarchyNodeName);
+                Assert.Equal(5002, activeTab.HierarchyNodePathId);
+                break;
+        }
+    }
+
+    private static Task InvokeApplyWorkspaceTabContextAsync(WorkspaceTabCoordinator coordinator, WorkspaceTabItemViewModel tab)
+    {
+        coordinator.SynchronizeWorkspaceTabScopes();
+        var nextVersion = coordinator.NextActivationVersion();
+        return coordinator.ApplyWorkspaceTabContextAsync(tab, nextVersion);
+    }
+
+    private static void AssertUiCallsSuppressed(UiSyncObservingWorkspaceTabHostFake host, params string[] callNames)
+    {
+        foreach (var callName in callNames)
+        {
+            var matching = host.SyncEvents.Where(e => string.Equals(e.Call, callName, StringComparison.Ordinal)).ToList();
+            Assert.NotEmpty(matching);
+            Assert.All(matching, e => Assert.True(e.IsSuppressing, $"Expected IsSuppressingFeedback to be true during {callName}."));
+        }
+    }
+
+    private sealed class UiSyncObservingWorkspaceTabHostFake : IWorkspaceTabHost
+    {
+        private readonly ProjectSessionScope _session;
+        private readonly WorkspaceScope _workspace;
+
+        public UiSyncObservingWorkspaceTabHostFake(MainWindowViewModel viewModel, ProjectSessionScope session, WorkspaceScope workspace)
+        {
+            ViewModel = viewModel;
+            _session = session;
+            _workspace = workspace;
+        }
+
+        public Func<bool> SuppressionProbe { get; set; } = static () => false;
+        public List<(string Call, bool IsSuppressing)> SyncEvents { get; } = new();
+        public Action<int>? OnSetSelectedLeftTabIndex { get; set; }
+        public Func<CancellationToken, Task>? OnFilterAssetListAsync { get; set; }
+        public Func<GameObjectNode, Task>? OnExpandLazySceneNodeAsync { get; set; }
+        public Func<AssetReferenceItem, Task<AssetItem?>>? OnLocateAssetItemInAssetListAsync { get; set; }
+        public Func<Task>? OnUpdateDumpAsync { get; set; }
+        public Func<Task>? OnUpdateReferencesAsync { get; set; }
+        public Func<Task>? OnUpdateScriptAsync { get; set; }
+        public Func<GameObjectNode?, bool, WorkspaceTabScene3DState?, Task>? OnPreviewScene3DAsync { get; set; }
+
+        public bool IsClosingOrClosed { get; set; }
+        public bool IsReturningToProjectManager { get; set; }
+        public bool IsNavigatingHistory { get; set; }
+        public MainWindowViewModel ViewModel { get; }
+        public AssetsManager AssetsManager => _session.AssetsManager;
+        public SQLiteProjectIndexCache SqliteCache => _session.SqliteIndexCache;
+        public ProjectScanResult? CurrentScanResult => null;
+        public long LazyIndexingSessionId => 1;
+        public IReadOnlyList<AssetItem> EagerExportableAssets => ViewModel.AssetList.EagerExportableAssets;
+        public List<GameObjectNode> SceneRoots { get; } = new();
+        public IReadOnlyList<GameObjectNode> FallbackSceneTreeNodes => SceneRoots;
+        public bool HasExplicitAssetContextItem => false;
+
+        public int SelectedLeftTabIndex { get; set; } = 1;
+        public int SelectedRightTabIndex { get; set; }
+        public string SearchBoxText { get; set; } = string.Empty;
+        public AssetItem? SelectedAsset { get; set; }
+        public GameObjectNode? SelectedSceneNode { get; set; }
+
+        private void Record(string callName) => SyncEvents.Add((callName, SuppressionProbe()));
+
+        public string GetCurrentProductivityProjectKey() => _session.ProjectKey;
+        public string? GetCurrentCacheFolderPath() => _session.ProjectRootPath;
+        public int? GetSelectedLeftTabIndex() => SelectedLeftTabIndex;
+        public int? GetSelectedRightTabIndex() => SelectedRightTabIndex;
+
+        public void SetSelectedLeftTabIndex(int index)
+        {
+            Record(nameof(SetSelectedLeftTabIndex));
+            OnSetSelectedLeftTabIndex?.Invoke(index);
+            SelectedLeftTabIndex = index;
+        }
+
+        public void SetSelectedRightTabIndex(int index)
+        {
+            Record(nameof(SetSelectedRightTabIndex));
+            SelectedRightTabIndex = index;
+        }
+
+        public string GetCurrentSearchBoxText() => SearchBoxText;
+
+        public void SetSearchBoxText(string text, bool cancelDebounce)
+        {
+            Record(nameof(SetSearchBoxText));
+            SearchBoxText = text;
+        }
+
+        public AssetItem? GetSelectedAssetItem() => SelectedAsset;
+        public AssetItem? GetNewTabTargetAssetItem() => SelectedAsset;
+        public GameObjectNode? GetSelectedSceneTreeNode() => SelectedSceneNode;
+        public ContainerTreeNode? GetSelectedContainerTreeNode() => null;
+        public AssetItem? ResolveAssetItemForContainerNode(ContainerTreeNode node) => null;
+
+        public void SelectAssetItemInList(AssetItem? item, bool scrollIntoView)
+        {
+            Record(nameof(SelectAssetItemInList));
+            SelectedAsset = item;
+        }
+
+        public void SelectSceneTreeNode(GameObjectNode? node, bool scrollIntoView)
+        {
+            Record(nameof(SelectSceneTreeNode));
+            SelectedSceneNode = node;
+        }
+
+        public void ApplyTypeFilterSelection(IReadOnlySet<ClassIDType> selectedTypes)
+        {
+            Record(nameof(ApplyTypeFilterSelection));
+            ViewModel.AssetList.SetSelectedClassTypes(selectedTypes);
+        }
+
+        public WorkspaceTabScrollOffsets CaptureScrollOffsets() => default;
+        public void RestoreScrollOffsets(WorkspaceTabScrollOffsets offsets) => Record(nameof(RestoreScrollOffsets));
+        public void RestoreExtendedScrollOffsets(WorkspaceTabExtendedScrollOffsets offsets) => Record(nameof(RestoreExtendedScrollOffsets));
+        public WorkspaceTabDockedEditorMetadata CaptureDockedEditorMetadata() => default;
+        public void ResetFormCore() { }
+        public void CancelPendingPreview() { }
+        public void CancelPendingScene3DPreview() { }
+        public void SuspendPreviewForHiddenTab() { }
+        public void ResumeGlPreviewAfterHiddenTab() { }
+        public void ClearScene3DAndLive2DPreviewState() => Record(nameof(ClearScene3DAndLive2DPreviewState));
+        public void ClearPreview(string? message = null) => Record(nameof(ClearPreview));
+        public void QueuePreviewAsset(AssetItem item, bool immediate) => Record(nameof(QueuePreviewAsset));
+        public void InspectSceneHierarchyNode(GameObjectNode node, bool updateWorkspaceTab) => Record(nameof(InspectSceneHierarchyNode));
+        public void RefreshLazySceneHierarchyNow(long expectedSessionId, bool forceFullScan) { }
+        public Task ExpandLazySceneNodeAsync(GameObjectNode sceneRootNode) => OnExpandLazySceneNodeAsync?.Invoke(sceneRootNode) ?? Task.CompletedTask;
+        public Task FilterAssetListAsync(CancellationToken token) => OnFilterAssetListAsync?.Invoke(token) ?? Task.CompletedTask;
+        public Task<AssetItem?> LocateAssetItemInAssetListAsync(AssetReferenceItem target) => OnLocateAssetItemInAssetListAsync?.Invoke(target) ?? Task.FromResult<AssetItem?>(null);
+        public Task UpdateDumpForSelectedAssetAsync() => OnUpdateDumpAsync?.Invoke() ?? Task.CompletedTask;
+        public Task UpdateReferencesForActiveSelectionAsync() => OnUpdateReferencesAsync?.Invoke() ?? Task.CompletedTask;
+        public Task UpdateScriptForActiveSelectionAsync() => OnUpdateScriptAsync?.Invoke() ?? Task.CompletedTask;
+        public Task PreviewSceneHierarchyNodeIn3DAsync(GameObjectNode? selectedNode, bool entireScene, WorkspaceTabScene3DState? restoreSceneState, bool skipWorkspaceTabUpdate)
+            => OnPreviewScene3DAsync?.Invoke(selectedNode, entireScene, restoreSceneState) ?? Task.CompletedTask;
+        public Task NavigateBackFallbackAsync() => Task.CompletedTask;
+        public Task NavigateForwardFallbackAsync() => Task.CompletedTask;
+        public Task NavigateToReferencedAssetAsync(AssetReferenceItem target, bool recordHistory) => Task.CompletedTask;
+        public bool TryCaptureScene3DCameraPose(out WorkspaceTabCameraPose pose) { pose = default; return false; }
+        public bool TryRestoreScene3DCameraPose(WorkspaceTabCameraPose pose) => false;
+        public void SyncScene3DSettingsFromViewModel() { }
+        public void ReportStatus(string message) { }
+        public bool TryRestoreAssetCameraState(WorkspaceTabAssetCameraCapture camera)
+        {
+            Record(nameof(TryRestoreAssetCameraState));
+            return true;
+        }
+        public ExecutionContextToken CaptureCurrentExecutionToken()
+        {
+            var activeTab = _workspace.ActiveTabScope;
+            return _session.CreateExecutionToken(
+                tabId: activeTab?.TabId ?? ViewModel.WorkspaceTabs.ActiveTabId,
+                tabGeneration: activeTab?.TabGeneration ?? 0L);
+        }
+    }
+
     private sealed class MinimalModdingWorkflowHostFake : IModdingWorkflowHost
     {
         public MinimalModdingWorkflowHostFake(AssetsManager assetsManager, string? projectFolderPath, ModBatchQueueService sessionBatchQueue)
