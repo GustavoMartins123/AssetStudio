@@ -54,6 +54,18 @@
 
   <Target Name="PublishExtraFiles" AfterTargets="Publish">
     <PropertyGroup>
+      <_ShouldPublishWinX64 Condition="'$(RuntimeIdentifier)' == 'win-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">true</_ShouldPublishWinX64>
+      <_ShouldPublishWinX86 Condition="'$(RuntimeIdentifier)' == 'win-x86' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">true</_ShouldPublishWinX86>
+      <_ShouldPublishLinuxX64 Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Linux')) And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64')">true</_ShouldPublishLinuxX64>
+      <_PublishWinX64Dll Condition="'$(_ShouldPublishWinX64)' == 'true' And Exists('$(TargetDir)x64\Texture2DDecoderNative.dll')">$(TargetDir)x64\Texture2DDecoderNative.dll</_PublishWinX64Dll>
+      <_PublishWinX64Dll Condition="'$(_ShouldPublishWinX64)' == 'true' And '$(_PublishWinX64Dll)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll')">$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll</_PublishWinX64Dll>
+      <_PublishWinX64Dll Condition="'$(_ShouldPublishWinX64)' == 'true' And '$(_PublishWinX64Dll)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll')">$(RepoRoot)Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll</_PublishWinX64Dll>
+      <_PublishWinX86Dll Condition="'$(_ShouldPublishWinX86)' == 'true' And Exists('$(TargetDir)x86\Texture2DDecoderNative.dll')">$(TargetDir)x86\Texture2DDecoderNative.dll</_PublishWinX86Dll>
+      <_PublishWinX86Dll Condition="'$(_ShouldPublishWinX86)' == 'true' And '$(_PublishWinX86Dll)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll')">$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll</_PublishWinX86Dll>
+      <_PublishWinX86Dll Condition="'$(_ShouldPublishWinX86)' == 'true' And '$(_PublishWinX86Dll)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\bin\Win32\Release\Texture2DDecoderNative.dll')">$(RepoRoot)Texture2DDecoderNative\bin\Win32\Release\Texture2DDecoderNative.dll</_PublishWinX86Dll>
+      <_PublishLinuxX64So Condition="'$(_ShouldPublishLinuxX64)' == 'true' And Exists('$(TargetDir)x64\libTexture2DDecoderNative.so')">$(TargetDir)x64\libTexture2DDecoderNative.so</_PublishLinuxX64So>
+      <_PublishLinuxX64So Condition="'$(_ShouldPublishLinuxX64)' == 'true' And '$(_PublishLinuxX64So)' == '' And Exists('$(TargetDir)libTexture2DDecoderNative.so')">$(TargetDir)libTexture2DDecoderNative.so</_PublishLinuxX64So>
+      <_PublishLinuxX64So Condition="'$(_ShouldPublishLinuxX64)' == 'true' And '$(_PublishLinuxX64So)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.so')">$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.so</_PublishLinuxX64So>
       <_PublishMacOsHostArch Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">arm64</_PublishMacOsHostArch>
       <_PublishMacOsHostArch Condition="'$(_PublishMacOsHostArch)' == ''">x64</_PublishMacOsHostArch>
       <_PublishMacOsNativeArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">arm64</_PublishMacOsNativeArch>
@@ -68,6 +80,10 @@
       <_ShouldPublishMacOsArm64 Condition="'$(RuntimeIdentifier)' == 'osx-arm64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</_ShouldPublishMacOsArm64>
       <_ShouldPublishMacOsX64 Condition="'$(RuntimeIdentifier)' == 'osx-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</_ShouldPublishMacOsX64>
     </PropertyGroup>
+    <Copy SourceFiles="$(_PublishWinX64Dll)" DestinationFolder="$(PublishDir)x64" Condition="'$(_ShouldPublishWinX64)' == 'true' And '$(_PublishWinX64Dll)' != '' And Exists('$(_PublishWinX64Dll)')" />
+    <Copy SourceFiles="$(_PublishWinX86Dll)" DestinationFolder="$(PublishDir)x86" Condition="'$(_ShouldPublishWinX86)' == 'true' And '$(_PublishWinX86Dll)' != '' And Exists('$(_PublishWinX86Dll)')" />
+    <Copy SourceFiles="$(_PublishLinuxX64So)" DestinationFolder="$(PublishDir)x64" Condition="'$(_ShouldPublishLinuxX64)' == 'true' And '$(_PublishLinuxX64So)' != '' And Exists('$(_PublishLinuxX64So)')" />
+    <Copy SourceFiles="$(_PublishLinuxX64So)" DestinationFolder="$(PublishDir)" Condition="'$(_ShouldPublishLinuxX64)' == 'true' And '$(_PublishLinuxX64So)' != '' And Exists('$(_PublishLinuxX64So)')" />
     <Copy SourceFiles="$(_PublishMacOsArm64Dylib)" DestinationFolder="$(PublishDir)arm64" Condition="'$(_ShouldPublishMacOsArm64)' == 'true' And '$(_PublishMacOsArm64Dylib)' != '' And Exists('$(_PublishMacOsArm64Dylib)')" />
     <Copy SourceFiles="$(_PublishMacOsArm64Dylib)" DestinationFolder="$(PublishDir)" Condition="'$(_ShouldPublishMacOsArm64)' == 'true' And '$(_PublishMacOsNativeArch)' == 'arm64' And '$(_PublishMacOsArm64Dylib)' != '' And Exists('$(_PublishMacOsArm64Dylib)')" />
     <Copy SourceFiles="$(_PublishMacOsX64Dylib)" DestinationFolder="$(PublishDir)x64" Condition="'$(_ShouldPublishMacOsX64)' == 'true' And '$(_PublishMacOsX64Dylib)' != '' And Exists('$(_PublishMacOsX64Dylib)')" />

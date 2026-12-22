@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Xunit;
 
 namespace AssetStudio.Tests;
@@ -265,5 +266,138 @@ public sealed class CiWorkflowAndSmokeScriptParityTests
             Assert.Contains(version, roundtripPs1, StringComparison.Ordinal);
             Assert.Contains(version, srpRoundtripSh, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public void CliProject_PublishExtraFiles_StagesNativeDecoderPerRuntimeIdentifier()
+    {
+        var doc = XDocument.Parse(ReadRepoFile("AssetStudio.CLI", "AssetStudio.CLI.csproj"));
+        var publishTarget = doc.Root?.Elements("Target")
+            .FirstOrDefault(t => string.Equals((string?)t.Attribute("Name"), "PublishExtraFiles", StringComparison.Ordinal));
+        Assert.True(publishTarget != null, "AssetStudio.CLI.csproj is missing Target 'PublishExtraFiles'.");
+        if (publishTarget == null)
+        {
+            return;
+        }
+
+        Assert.Equal("Publish", (string?)publishTarget.Attribute("AfterTargets"));
+
+        var properties = publishTarget.Elements("PropertyGroup")
+            .SelectMany(pg => pg.Elements())
+            .GroupBy(e => e.Name.LocalName, StringComparer.Ordinal)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(e => (Value: e.Value.Trim(), Condition: (string?)e.Attribute("Condition") ?? string.Empty)).ToList(),
+                StringComparer.Ordinal);
+
+        void AssertGate(string propertyName, string expectedRid, string expectedOsFallback)
+        {
+            Assert.True(properties.TryGetValue(propertyName, out var entries), $"Missing property '{propertyName}'.");
+            if (entries == null)
+            {
+                return;
+            }
+            var entry = Assert.Single(entries);
+            Assert.Equal("true", entry.Value);
+            Assert.Contains($"'$(RuntimeIdentifier)' == '{expectedRid}'", entry.Condition, StringComparison.Ordinal);
+            Assert.Contains(expectedOsFallback, entry.Condition, StringComparison.Ordinal);
+        }
+
+        AssertGate(
+            "_ShouldPublishWinX64",
+            "win-x64",
+            "'$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows'))");
+        AssertGate(
+            "_ShouldPublishWinX86",
+            "win-x86",
+            "'$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows'))");
+        AssertGate(
+            "_ShouldPublishLinuxX64",
+            "linux-x64",
+            "'$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Linux')) And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'");
+        AssertGate(
+            "_ShouldPublishMacOsArm64",
+            "osx-arm64",
+            "'$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX'))");
+        AssertGate(
+            "_ShouldPublishMacOsX64",
+            "osx-x64",
+            "'$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX'))");
+
+        Assert.Equal(
+            new[]
+            {
+                "$(TargetDir)x64\\Texture2DDecoderNative.dll",
+                "$(RepoRoot)Texture2DDecoderNative\\bin\\x64\\$(Configuration)\\Texture2DDecoderNative.dll",
+                "$(RepoRoot)Texture2DDecoderNative\\bin\\x64\\Release\\Texture2DDecoderNative.dll"
+            },
+            properties["_PublishWinX64Dll"].Select(e => e.Value).ToArray());
+
+        Assert.Equal(
+            new[]
+            {
+                "$(TargetDir)x86\\Texture2DDecoderNative.dll",
+                "$(RepoRoot)Texture2DDecoderNative\\bin\\Win32\\$(Configuration)\\Texture2DDecoderNative.dll",
+                "$(RepoRoot)Texture2DDecoderNative\\bin\\Win32\\Release\\Texture2DDecoderNative.dll"
+            },
+            properties["_PublishWinX86Dll"].Select(e => e.Value).ToArray());
+
+        Assert.Equal(
+            new[]
+            {
+                "$(TargetDir)x64\\libTexture2DDecoderNative.so",
+                "$(TargetDir)libTexture2DDecoderNative.so",
+                "$(RepoRoot)Texture2DDecoderNative\\build\\libTexture2DDecoderNative.so"
+            },
+            properties["_PublishLinuxX64So"].Select(e => e.Value).ToArray());
+
+        var copies = publishTarget.Elements("Copy")
+            .Select(c => (
+                Source: (string?)c.Attribute("SourceFiles") ?? string.Empty,
+                Destination: (string?)c.Attribute("DestinationFolder") ?? string.Empty,
+                Condition: (string?)c.Attribute("Condition") ?? string.Empty))
+            .ToList();
+
+        Assert.Equal(8, copies.Count);
+        foreach (var copy in copies)
+        {
+            Assert.Contains("Exists(", copy.Condition, StringComparison.Ordinal);
+            Assert.Contains("_ShouldPublish", copy.Condition, StringComparison.Ordinal);
+        }
+
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishWinX64Dll)" &&
+            c.Destination == "$(PublishDir)x64" &&
+            c.Condition.Contains("'$(_ShouldPublishWinX64)' == 'true'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishWinX86Dll)" &&
+            c.Destination == "$(PublishDir)x86" &&
+            c.Condition.Contains("'$(_ShouldPublishWinX86)' == 'true'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishLinuxX64So)" &&
+            c.Destination == "$(PublishDir)x64" &&
+            c.Condition.Contains("'$(_ShouldPublishLinuxX64)' == 'true'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishLinuxX64So)" &&
+            c.Destination == "$(PublishDir)" &&
+            c.Condition.Contains("'$(_ShouldPublishLinuxX64)' == 'true'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishMacOsArm64Dylib)" &&
+            c.Destination == "$(PublishDir)arm64" &&
+            c.Condition.Contains("'$(_ShouldPublishMacOsArm64)' == 'true'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishMacOsArm64Dylib)" &&
+            c.Destination == "$(PublishDir)" &&
+            c.Condition.Contains("'$(_ShouldPublishMacOsArm64)' == 'true'", StringComparison.Ordinal) &&
+            c.Condition.Contains("'$(_PublishMacOsNativeArch)' == 'arm64'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishMacOsX64Dylib)" &&
+            c.Destination == "$(PublishDir)x64" &&
+            c.Condition.Contains("'$(_ShouldPublishMacOsX64)' == 'true'", StringComparison.Ordinal));
+        Assert.Contains(copies, c =>
+            c.Source == "$(_PublishMacOsX64Dylib)" &&
+            c.Destination == "$(PublishDir)" &&
+            c.Condition.Contains("'$(_ShouldPublishMacOsX64)' == 'true'", StringComparison.Ordinal) &&
+            c.Condition.Contains("'$(_PublishMacOsNativeArch)' == 'x64'", StringComparison.Ordinal));
     }
 }
