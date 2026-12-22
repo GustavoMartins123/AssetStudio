@@ -34,7 +34,6 @@
     <ProjectReference Include="../../AssetStudio/AssetStudio.csproj" />
     <ProjectReference Include="../../AssetStudioUtility/AssetStudioUtility.csproj" />
     <ProjectReference Include="../../AssetStudio.Scripting/AssetStudio.Scripting.csproj" />
-    <ProjectReference Include="../../AssetStudio.Modding/AssetStudio.Modding.csproj" />
   </ItemGroup>
 
   <ItemGroup>

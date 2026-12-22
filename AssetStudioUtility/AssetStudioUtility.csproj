@@ -23,10 +23,6 @@
     <ProjectReference Include="..\Texture2DDecoderWrapper\Texture2DDecoderWrapper.csproj" />
   </ItemGroup>
 
-  <ItemGroup Condition="($([MSBuild]::IsOSPlatform('Linux')) or '$(RuntimeIdentifier)' == 'linux-x64') and Exists('..\AssetStudio.Avalonia\Libraries\x64\ffmpeg')">
-    <None Include="..\AssetStudio.Avalonia\Libraries\x64\ffmpeg\**\*" Link="x64\ffmpeg\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-
   <ItemGroup>
     <InternalsVisibleTo Include="AssetStudio.Avalonia" />
     <InternalsVisibleTo Include="AssetStudio.CLI" />

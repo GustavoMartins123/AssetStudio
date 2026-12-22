@@ -11,4 +11,9 @@
     <PackageReference Include="K4os.Compression.LZ4" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AssetStudio.Modding" />
+    <InternalsVisibleTo Include="AssetStudio.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -1,13 +1,10 @@
 #nullable enable
 using System;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Updates;
-
-[assembly: InternalsVisibleTo("AssetStudio.Tests")]
 
 namespace AssetStudio.CLI;
 

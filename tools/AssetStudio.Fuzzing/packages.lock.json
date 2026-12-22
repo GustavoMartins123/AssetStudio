@@ -85,36 +85,12 @@
           "Microsoft.Data.Sqlite": "[11.0.1, )"
         }
       },
-      "assetstudio.modding": {
-        "type": "Project",
-        "dependencies": {
-          "AssetStudio": "[0.17.1, )",
-          "AssetStudio.Analysis": "[0.17.1, )",
-          "AssetStudio.Indexing": "[0.17.1, )",
-          "AssetStudio.Models": "[0.17.1, )",
-          "AssetStudio.ProjectStorage": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
-          "AssetStudioUtility": "[0.17.1, )",
-          "Newtonsoft.Json": "[13.0.3, )"
-        }
-      },
       "assetstudio.models": {
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )",
           "Newtonsoft.Json": "[13.0.3, )"
-        }
-      },
-      "assetstudio.projectstorage": {
-        "type": "Project",
-        "dependencies": {
-          "AssetStudio": "[0.17.1, )",
-          "AssetStudio.Analysis": "[0.17.1, )",
-          "AssetStudio.Indexing": "[0.17.1, )",
-          "AssetStudio.Models": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
-          "Microsoft.Data.Sqlite": "[11.0.1, )"
         }
       },
       "assetstudio.scripting": {

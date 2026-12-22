@@ -15,13 +15,9 @@
     <ProjectReference Include="..\AssetStudioUtility\AssetStudioUtility.csproj" />
     <ProjectReference Include="..\AssetStudio.Models\AssetStudio.Models.csproj" />
     <ProjectReference Include="..\AssetStudio.Indexing\AssetStudio.Indexing.csproj" />
-    <ProjectReference Include="..\AssetStudio.Analysis\AssetStudio.Analysis.csproj" />
-    <ProjectReference Include="..\AssetStudio.Scripting\AssetStudio.Scripting.csproj" />
-    <ProjectReference Include="..\AssetStudio.ProjectStorage\AssetStudio.ProjectStorage.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="AssetStudio.UseCases" />
     <InternalsVisibleTo Include="AssetStudio.Avalonia" />
     <InternalsVisibleTo Include="AssetStudio.CLI" />
     <InternalsVisibleTo Include="AssetStudio.Tests" />

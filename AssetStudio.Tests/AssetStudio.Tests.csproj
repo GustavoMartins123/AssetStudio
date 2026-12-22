@@ -19,11 +19,18 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AssetStudio\AssetStudio.csproj" />
+    <ProjectReference Include="..\AssetStudio.Sdk\AssetStudio.Sdk.csproj" />
+    <ProjectReference Include="..\Texture2DDecoderWrapper\Texture2DDecoderWrapper.csproj" />
     <ProjectReference Include="..\AssetStudioUtility\AssetStudioUtility.csproj" />
+    <ProjectReference Include="..\AssetStudio.Models\AssetStudio.Models.csproj" />
+    <ProjectReference Include="..\AssetStudio.Indexing\AssetStudio.Indexing.csproj" />
+    <ProjectReference Include="..\AssetStudio.Analysis\AssetStudio.Analysis.csproj" />
+    <ProjectReference Include="..\AssetStudio.Scripting\AssetStudio.Scripting.csproj" />
+    <ProjectReference Include="..\AssetStudio.ProjectStorage\AssetStudio.ProjectStorage.csproj" />
+    <ProjectReference Include="..\AssetStudio.Modding\AssetStudio.Modding.csproj" />
+    <ProjectReference Include="..\AssetStudio.UseCases\AssetStudio.UseCases.csproj" />
     <ProjectReference Include="..\AssetStudio.Avalonia\AssetStudio.Avalonia.csproj" />
     <ProjectReference Include="..\AssetStudio.CLI\AssetStudio.CLI.csproj" />
-    <ProjectReference Include="..\Texture2DDecoderWrapper\Texture2DDecoderWrapper.csproj" />
-    <ProjectReference Include="..\AssetStudio.UseCases\AssetStudio.UseCases.csproj" />
   </ItemGroup>
 
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">

@@ -19,12 +19,9 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="AssetStudio.Analysis" />
-    <InternalsVisibleTo Include="AssetStudio.Scripting" />
     <InternalsVisibleTo Include="AssetStudio.ProjectStorage" />
     <InternalsVisibleTo Include="AssetStudio.Modding" />
-    <InternalsVisibleTo Include="AssetStudio.UseCases" />
     <InternalsVisibleTo Include="AssetStudio.Avalonia" />
-    <InternalsVisibleTo Include="AssetStudio.CLI" />
     <InternalsVisibleTo Include="AssetStudio.Tests" />
   </ItemGroup>
 </Project>

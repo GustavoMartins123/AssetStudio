@@ -383,6 +383,13 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
+          "AssetStudio.Analysis": "[0.17.1, )",
+          "AssetStudio.Indexing": "[0.17.1, )",
+          "AssetStudio.Modding": "[0.17.1, )",
+          "AssetStudio.Models": "[0.17.1, )",
+          "AssetStudio.ProjectStorage": "[0.17.1, )",
+          "AssetStudio.Scripting": "[0.17.1, )",
+          "AssetStudio.Sdk": "[0.17.1, )",
           "AssetStudio.UseCases": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )",
           "Avalonia": "[12.2.2, )",
@@ -392,10 +399,10 @@
           "Avalonia.Themes.Fluent": "[12.2.2, )",
           "AvaloniaUI.DiagnosticsSupport": "[2.2.3, )",
           "FFmpegVideoPlayer.Avalonia": "[2.8.0, )",
-          "ICSharpCode.Decompiler": "[11.2.0.10050, )",
           "Microsoft.Data.Sqlite": "[11.0.1, )",
           "Newtonsoft.Json": "[13.0.3, )",
-          "OpenTK": "[4.8.2, )"
+          "OpenTK": "[4.8.2, )",
+          "Texture2DDecoderWrapper": "[0.17.1, )"
         }
       },
       "assetstudio.cli": {
@@ -403,6 +410,9 @@
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
           "AssetStudio.Analysis": "[0.17.1, )",
+          "AssetStudio.Modding": "[0.17.1, )",
+          "AssetStudio.Models": "[0.17.1, )",
+          "AssetStudio.Sdk": "[0.17.1, )",
           "AssetStudio.UseCases": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )",
           "Newtonsoft.Json": "[13.0.3, )"
@@ -422,11 +432,8 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
-          "AssetStudio.Analysis": "[0.17.1, )",
           "AssetStudio.Indexing": "[0.17.1, )",
           "AssetStudio.Models": "[0.17.1, )",
-          "AssetStudio.ProjectStorage": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )",
           "Newtonsoft.Json": "[13.0.3, )"
         }
@@ -446,7 +453,7 @@
           "AssetStudio.Analysis": "[0.17.1, )",
           "AssetStudio.Indexing": "[0.17.1, )",
           "AssetStudio.Models": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
+          "AssetStudioUtility": "[0.17.1, )",
           "Microsoft.Data.Sqlite": "[11.0.1, )"
         }
       },
@@ -468,12 +475,8 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
-          "AssetStudio.Analysis": "[0.17.1, )",
-          "AssetStudio.Indexing": "[0.17.1, )",
           "AssetStudio.Modding": "[0.17.1, )",
-          "AssetStudio.Models": "[0.17.1, )",
           "AssetStudio.ProjectStorage": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )"
         }
       },

@@ -14,9 +14,16 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AssetStudio\AssetStudio.csproj" />
+    <ProjectReference Include="..\AssetStudio.Sdk\AssetStudio.Sdk.csproj" />
     <ProjectReference Include="..\AssetStudioUtility\AssetStudioUtility.csproj" />
+    <ProjectReference Include="..\AssetStudio.Models\AssetStudio.Models.csproj" />
     <ProjectReference Include="..\AssetStudio.Analysis\AssetStudio.Analysis.csproj" />
+    <ProjectReference Include="..\AssetStudio.Modding\AssetStudio.Modding.csproj" />
     <ProjectReference Include="..\AssetStudio.UseCases\AssetStudio.UseCases.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AssetStudio.Tests" />
   </ItemGroup>
 
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">

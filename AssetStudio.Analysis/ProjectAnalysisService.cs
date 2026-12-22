@@ -51,6 +51,11 @@ public sealed class ProjectAnalysisService
     {
     }
 
+    public ProjectAnalysisService(string cacheBaseDirectory)
+        : this(cacheBaseDirectory, null, null, null)
+    {
+    }
+
     internal ProjectAnalysisService(
         string cacheBaseDirectory,
         ProjectRuntimeDetector? runtimeDetector = null,

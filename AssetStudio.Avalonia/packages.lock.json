@@ -74,12 +74,6 @@
           "FFmpegVideoPlayer.Core": "2.7.0"
         }
       },
-      "ICSharpCode.Decompiler": {
-        "type": "Direct",
-        "requested": "[11.2.0.10050, )",
-        "resolved": "11.2.0.10050",
-        "contentHash": "H8cD1Sast2Zkex1RxdUiZvCmc1ZZ8Fkf+Mfs9WYzlPq74zW6xqMmZgip9l0rt5z9akh1fnSUg72hIGtClEI4zw=="
-      },
       "Microsoft.Data.Sqlite": {
         "type": "Direct",
         "requested": "[11.0.1, )",
@@ -419,11 +413,8 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
-          "AssetStudio.Analysis": "[0.17.1, )",
           "AssetStudio.Indexing": "[0.17.1, )",
           "AssetStudio.Models": "[0.17.1, )",
-          "AssetStudio.ProjectStorage": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )",
           "Newtonsoft.Json": "[13.0.3, )"
         }
@@ -443,7 +434,7 @@
           "AssetStudio.Analysis": "[0.17.1, )",
           "AssetStudio.Indexing": "[0.17.1, )",
           "AssetStudio.Models": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
+          "AssetStudioUtility": "[0.17.1, )",
           "Microsoft.Data.Sqlite": "[11.0.1, )"
         }
       },
@@ -465,12 +456,8 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
-          "AssetStudio.Analysis": "[0.17.1, )",
-          "AssetStudio.Indexing": "[0.17.1, )",
           "AssetStudio.Modding": "[0.17.1, )",
-          "AssetStudio.Models": "[0.17.1, )",
           "AssetStudio.ProjectStorage": "[0.17.1, )",
-          "AssetStudio.Scripting": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )"
         }
       },
@@ -499,6 +486,12 @@
         "dependencies": {
           "FFmpeg.AutoGen": "8.0.0"
         }
+      },
+      "ICSharpCode.Decompiler": {
+        "type": "CentralTransitive",
+        "requested": "[11.2.0.10050, )",
+        "resolved": "11.2.0.10050",
+        "contentHash": "H8cD1Sast2Zkex1RxdUiZvCmc1ZZ8Fkf+Mfs9WYzlPq74zW6xqMmZgip9l0rt5z9akh1fnSUg72hIGtClEI4zw=="
       },
       "K4os.Compression.LZ4": {
         "type": "CentralTransitive",
