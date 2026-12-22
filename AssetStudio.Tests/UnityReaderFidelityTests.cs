@@ -9,6 +9,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ProjectCloseMemoryRelease")]
     public class UnityReaderFidelityTests
     {
         [Fact]

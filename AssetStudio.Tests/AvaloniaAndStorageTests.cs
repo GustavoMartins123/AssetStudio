@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
+    [Collection("ProjectCloseMemoryRelease")]
     public class AvaloniaAndStorageTests
     {
         private sealed class TrackingMemoryStream : MemoryStream
