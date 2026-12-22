@@ -304,6 +304,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private GpuBufferHandle CreateZeroedConstantBuffer(int byteCount)
+        {
+            if (_device is D3D11PreviewDevice dx)
+            {
+                return dx.CreateConstantBuffer(byteCount, dynamicWrite: true);
+            }
+            byte[] zeros = BigArrayPool<byte>.Shared.Rent(byteCount);
+            try
+            {
+                zeros.AsSpan(0, byteCount).Clear();
+                return _device.CreateBuffer<byte>(zeros.AsSpan(0, byteCount), PreviewBufferKind.Constant, mutable: true);
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(zeros);
+            }
+        }
+
         private bool EnsureCbRingBuffer()
         {
             if (!UsesCbRingBuffer)
@@ -318,9 +336,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int align = Math.Max(256, _device.Capabilities.ConstantBufferOffsetAlignment);
             align = (int)BitOperations.RoundUpToPowerOf2((uint)align);
             int capacity = ((CbRingCapacityBytes + align - 1) / align) * align;
-            GpuBufferHandle buffer = _device is D3D11PreviewDevice dx
-                ? dx.CreateConstantBuffer(capacity, dynamicWrite: true)
-                : _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
+            GpuBufferHandle buffer = CreateZeroedConstantBuffer(capacity);
             if (!buffer.IsValid)
                 throw new InvalidOperationException("Could not allocate the scene constant buffer.");
             _cbRingAlignment = align;
@@ -640,9 +656,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 int chunk = checked((maxNeededBytes + CbRingMaxSliceBytes - 1) & -CbRingMaxSliceBytes);
                 int bytes = chunk <= _cbRingCapacity / 2 ? chunk * 2 : Math.Max(chunk, _cbRingCapacity);
-                GpuBufferHandle buffer = _device is D3D11PreviewDevice dx
-                    ? dx.CreateConstantBuffer(bytes, dynamicWrite: true)
-                    : _device.CreateBuffer<byte>(new byte[bytes], PreviewBufferKind.Constant, mutable: true);
+                GpuBufferHandle buffer = CreateZeroedConstantBuffer(bytes);
                 ReleaseBuffer(_cbRingBuffer);
                 _cbRingBuffer = buffer;
                 _cbRingAllocatedBytes = bytes;

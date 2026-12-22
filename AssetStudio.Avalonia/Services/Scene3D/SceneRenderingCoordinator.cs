@@ -262,7 +262,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         Volatile.Write(ref lastTrimAllocatedBytes, allocatedNow);
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: false);
+        BigArrayPool<byte>.TrimLargeBuffers();
+        BigArrayPool<System.Numerics.Vector4>.TrimLargeBuffers();
+        BigArrayPool<float>.TrimLargeBuffers();
+        BigArrayPool<uint>.TrimLargeBuffers();
         return true;
     }
 
@@ -2270,7 +2273,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     _ = session.ReleaseIdleStandaloneFileHeaders();
                 }
 
-                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                BigArrayPool<byte>.TrimLargeBuffers();
+                BigArrayPool<System.Numerics.Vector4>.TrimLargeBuffers();
+                BigArrayPool<float>.TrimLargeBuffers();
+                BigArrayPool<uint>.TrimLargeBuffers();
             }
             catch
             {

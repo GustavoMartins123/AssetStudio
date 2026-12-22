@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -80,12 +81,7 @@ internal sealed unsafe class OpenGlBufferAllocator(
                 }
                 if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.ByteSize)
                 {
-                    int tailLen = resource.ByteSize - data.Length;
-                    byte[] zeros = new byte[tailLen];
-                    fixed (byte* zeroPtr = zeros)
-                    {
-                        _gl.BufferSubData(target, data.Length, tailLen, zeroPtr);
-                    }
+                    ZeroBoundBufferRange(target, data.Length, resource.ByteSize - data.Length);
                 }
             }
             else
@@ -179,7 +175,6 @@ internal sealed unsafe class OpenGlBufferAllocator(
         }
 
         int byteSize = checked(elementCount * elementStride);
-        var zeros = new byte[byteSize];
         uint glBuffer = _gl.GenBuffer();
         uint tboTexture = 0;
         try
@@ -188,10 +183,8 @@ internal sealed unsafe class OpenGlBufferAllocator(
             _gl.BindBuffer(target, glBuffer);
             try
             {
-                fixed (byte* ptr = zeros)
-                {
-                    _gl.BufferData(target, byteSize, ptr, GlDispatchTable.GL_DYNAMIC_COPY);
-                }
+                _gl.BufferData(target, byteSize, null, GlDispatchTable.GL_DYNAMIC_COPY);
+                ZeroBoundBufferRange(target, 0, byteSize);
             }
             finally
             {
@@ -277,6 +270,37 @@ internal sealed unsafe class OpenGlBufferAllocator(
         {
             _gl.DeleteTexture(tex);
             throw;
+        }
+    }
+
+    private void ZeroBoundBufferRange(uint target, int startOffset, int byteCount)
+    {
+        if (byteCount <= 0)
+        {
+            return;
+        }
+        const int maxChunkBytes = 65536;
+        int chunkLen = Math.Min(byteCount, maxChunkBytes);
+        byte[] zeros = ArrayPool<byte>.Shared.Rent(chunkLen);
+        try
+        {
+            zeros.AsSpan(0, chunkLen).Clear();
+            int offset = startOffset;
+            int remaining = byteCount;
+            fixed (byte* ptr = zeros)
+            {
+                while (remaining > 0)
+                {
+                    int writeLen = Math.Min(remaining, chunkLen);
+                    _gl.BufferSubData(target, offset, writeLen, ptr);
+                    offset += writeLen;
+                    remaining -= writeLen;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(zeros);
         }
     }
 

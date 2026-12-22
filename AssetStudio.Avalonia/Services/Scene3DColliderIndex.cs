@@ -15,15 +15,16 @@ using Vector3 = System.Numerics.Vector3;
 
 internal static class Scene3DMemoryLessPool
 {
-    public const int MaxPooledBytes = 256 * 1024;
+    public const int MaxPooledBytes = 64 * 1024;
+    private const int BigPoolThresholdBytes = 1024 * 1024;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int GetMaxPooledLength<T>() where T : unmanaged
+    private static int GetMaxPooledLength<T>(int byteCap) where T : unmanaged
     {
         int elemSize = Unsafe.SizeOf<T>();
-        if (elemSize <= 0 || elemSize > MaxPooledBytes)
+        if (elemSize <= 0 || elemSize > byteCap)
             return 0;
-        int raw = MaxPooledBytes / elemSize;
+        int raw = byteCap / elemSize;
         if (raw < 16)
             return 0;
         return 1 << (31 - BitOperations.LeadingZeroCount((uint)raw));
@@ -34,8 +35,11 @@ internal static class Scene3DMemoryLessPool
     {
         if (minLength <= 0)
             return Array.Empty<T>();
-        if (minLength <= GetMaxPooledLength<T>())
+        if (minLength <= GetMaxPooledLength<T>(MaxPooledBytes))
             return ArrayPool<T>.Shared.Rent(minLength);
+        int elemSize = Unsafe.SizeOf<T>();
+        if (elemSize > 0 && (long)minLength * elemSize > BigPoolThresholdBytes)
+            return BigArrayPool<T>.Shared.Rent(minLength);
         return GC.AllocateUninitializedArray<T>(minLength);
     }
 
@@ -44,8 +48,16 @@ internal static class Scene3DMemoryLessPool
     {
         if (array == null || array.Length == 0)
             return;
-        if (array.Length <= GetMaxPooledLength<T>())
+        if (array.Length <= GetMaxPooledLength<T>(MaxPooledBytes))
+        {
             ArrayPool<T>.Shared.Return(array, clearArray: false);
+            return;
+        }
+        int elemSize = Unsafe.SizeOf<T>();
+        if (elemSize > 0 && (long)array.Length * elemSize > BigPoolThresholdBytes)
+        {
+            BigArrayPool<T>.Shared.Return(array, clearArray: false);
+        }
     }
 }
 

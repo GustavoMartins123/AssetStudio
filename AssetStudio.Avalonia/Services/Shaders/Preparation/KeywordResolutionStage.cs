@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 
@@ -80,22 +79,56 @@ internal static class KeywordResolutionStage
             enabled.Add("UNITY_HDR_ON");
         }
 
-        var known = new HashSet<string>(
-            ctx.Passes
-                .Where(item => item.Pass.Type == PassType.Normal && item.Pass.HasGraphicsProgram)
-                .SelectMany(item => ShaderPassFilter.WithReaderLock(item.Reader, () => item.Reader.GetDeclaredKeywords(item.Pass))),
-            StringComparer.Ordinal);
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        var passes = ctx.Passes;
+        for (int i = 0; i < passes.Length; i++)
+        {
+            var item = passes[i];
+            if (item.Pass.Type == PassType.Normal && item.Pass.HasGraphicsProgram)
+            {
+                var declared = ShaderPassFilter.WithReaderLock(item.Reader, () => item.Reader.GetDeclaredKeywords(item.Pass));
+                known.UnionWith(declared);
+            }
+        }
 
         // Unity's keyword list belongs to the material. A program observes only the keywords its shader declares.
-        string[] unusedKeywords = materialKeywords.Except(known, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-        string[] missingKeywords = unusedKeywords.Where(reader.PropertyKeywords.Contains).ToArray();
-        if (missingKeywords.Length != 0)
+        List<string>? unusedList = null;
+        List<string>? missingList = null;
+        foreach (var keyword in materialKeywords)
         {
+            if (known.Contains(keyword))
+            {
+                continue;
+            }
+            (unusedList ??= new List<string>()).Add(keyword);
+            if (reader.PropertyKeywords.Contains(keyword))
+            {
+                (missingList ??= new List<string>()).Add(keyword);
+            }
+        }
+
+        string[] unusedKeywords;
+        if (unusedList == null)
+        {
+            unusedKeywords = Array.Empty<string>();
+        }
+        else
+        {
+            unusedKeywords = unusedList.ToArray();
+            Array.Sort(unusedKeywords, StringComparer.Ordinal);
+        }
+
+        if (missingList != null)
+        {
+            if (missingList.Count > 1)
+            {
+                missingList.Sort(StringComparer.Ordinal);
+            }
             if (!pipelineProvider.AllowRelaxedKeywordMatching)
             {
-                throw new NotSupportedException($"There is no compiled D3D11 variant for declared material keywords [{string.Join(", ", missingKeywords)}].");
+                throw new NotSupportedException($"There is no compiled D3D11 variant for declared material keywords [{string.Join(", ", missingList)}].");
             }
-            string note = $"Relaxed keyword match (missing compiled variant keywords: {string.Join(", ", missingKeywords)})";
+            string note = $"Relaxed keyword match (missing compiled variant keywords: {string.Join(", ", missingList)})";
             ctx.Diagnostics.RecordFallbackNote(note);
             ctx.Diagnostics.RecordDiagnostic("RelaxedKeywordMatch", "KeywordResolution", note, ShaderPreparationDiagnosticSeverity.Warning);
         }

@@ -74,6 +74,172 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         _ => throw new NotSupportedException($"Unsupported preview texture format {format}.")
     };
 
+    internal static void PackTight2DInto(ReadOnlySpan<byte> src, int width, int height, int bytesPerPixel, int rowPitch, Span<byte> destination)
+    {
+        int tightRowBytes = checked(width * bytesPerPixel);
+        int totalBytes = checked(tightRowBytes * height);
+        if (destination.Length < totalBytes)
+        {
+            throw new ArgumentException($"PackTight2D destination requires {totalBytes} bytes.", nameof(destination));
+        }
+        if (rowPitch <= tightRowBytes && src.Length >= totalBytes)
+        {
+            src[..totalBytes].CopyTo(destination);
+            return;
+        }
+        for (int y = 0; y < height; y++)
+        {
+            int srcOffset = y * rowPitch;
+            if (srcOffset + tightRowBytes <= src.Length)
+            {
+                src.Slice(srcOffset, tightRowBytes).CopyTo(destination.Slice(y * tightRowBytes, tightRowBytes));
+            }
+            else
+            {
+                destination.Slice(y * tightRowBytes, tightRowBytes).Clear();
+            }
+        }
+    }
+
+    internal static void GenerateRgba8MipLevel(
+        ReadOnlySpan<byte> prev,
+        int prevW,
+        int prevH,
+        Span<byte> next,
+        int nextW,
+        int nextH,
+        bool srgb)
+    {
+        for (int y = 0; y < nextH; y++)
+        {
+            int sy0 = Math.Min(prevH - 1, y * 2);
+            int sy1 = Math.Min(prevH - 1, sy0 + 1);
+            for (int x = 0; x < nextW; x++)
+            {
+                int sx0 = Math.Min(prevW - 1, x * 2);
+                int sx1 = Math.Min(prevW - 1, sx0 + 1);
+
+                int i00 = (sy0 * prevW + sx0) * 4;
+                int i10 = (sy0 * prevW + sx1) * 4;
+                int i01 = (sy1 * prevW + sx0) * 4;
+                int i11 = (sy1 * prevW + sx1) * 4;
+                int dst = (y * nextW + x) * 4;
+
+                if (srgb)
+                {
+                    for (int c = 0; c < 3; c++)
+                    {
+                        float avg = 0.25f * (
+                            SrgbByteToLinear(prev[i00 + c]) +
+                            SrgbByteToLinear(prev[i10 + c]) +
+                            SrgbByteToLinear(prev[i01 + c]) +
+                            SrgbByteToLinear(prev[i11 + c]));
+                        next[dst + c] = LinearToSrgbByte(avg);
+                    }
+                }
+                else
+                {
+                    next[dst + 0] = (byte)((prev[i00 + 0] + prev[i10 + 0] + prev[i01 + 0] + prev[i11 + 0] + 2) >> 2);
+                    next[dst + 1] = (byte)((prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >> 2);
+                    next[dst + 2] = (byte)((prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2] + 2) >> 2);
+                }
+                next[dst + 3] = (byte)((prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >> 2);
+            }
+        }
+    }
+
+    internal static int GetPreparedByteCount2D(ResolvedVkFormat resolved, ReadOnlySpan<byte> src, int w, int h) =>
+        resolved.UploadTransform == CpuUploadTransform.None ? src.Length : checked(w * h * 4);
+
+    internal static int GetPreparedByteCount3D(ResolvedVkFormat resolved, ReadOnlySpan<byte> src, int w, int h, int d) =>
+        resolved.UploadTransform == CpuUploadTransform.None ? src.Length : checked(w * h * d * 4);
+
+    internal static void PrepareUploadBytes2DInto(
+        PreviewTextureFormat format,
+        ResolvedVkFormat resolved,
+        ReadOnlySpan<byte> src,
+        int w,
+        int h,
+        Span<byte> destination)
+    {
+        switch (resolved.UploadTransform)
+        {
+            case CpuUploadTransform.None:
+                src.CopyTo(destination);
+                break;
+            case CpuUploadTransform.DecodeBcToBgra8:
+                DecodeCompressedBlockSlice(format, src, w, h, destination[..checked(w * h * 4)]);
+                break;
+            case CpuUploadTransform.ExpandB5G6R5:
+            {
+                var pixels = MemoryMarshal.Cast<byte, ushort>(src);
+                int count = Math.Min(checked(w * h), pixels.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    ushort p = pixels[i];
+                    destination[i * 4 + 0] = (byte)(((p >> 11) & 0x1F) * 255 / 31);
+                    destination[i * 4 + 1] = (byte)(((p >> 5) & 0x3F) * 255 / 63);
+                    destination[i * 4 + 2] = (byte)((p & 0x1F) * 255 / 31);
+                    destination[i * 4 + 3] = 255;
+                }
+                if (count < checked(w * h))
+                {
+                    destination.Slice(count * 4, (w * h - count) * 4).Clear();
+                }
+                break;
+            }
+            case CpuUploadTransform.ExpandB4G4R4A4:
+            {
+                var pixels = MemoryMarshal.Cast<byte, ushort>(src);
+                int count = Math.Min(checked(w * h), pixels.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    ushort p = pixels[i];
+                    destination[i * 4 + 0] = (byte)(((p >> 8) & 0xF) * 17);
+                    destination[i * 4 + 1] = (byte)(((p >> 4) & 0xF) * 17);
+                    destination[i * 4 + 2] = (byte)((p & 0xF) * 17);
+                    destination[i * 4 + 3] = (byte)(((p >> 12) & 0xF) * 17);
+                }
+                if (count < checked(w * h))
+                {
+                    destination.Slice(count * 4, (w * h - count) * 4).Clear();
+                }
+                break;
+            }
+            default:
+                src.CopyTo(destination);
+                break;
+        }
+    }
+
+    internal static void PrepareUploadBytes3DInto(
+        PreviewTextureFormat format,
+        ResolvedVkFormat resolved,
+        ReadOnlySpan<byte> src,
+        int w,
+        int h,
+        int d,
+        Span<byte> destination)
+    {
+        if (resolved.UploadTransform == CpuUploadTransform.None)
+        {
+            src.CopyTo(destination);
+            return;
+        }
+        if (resolved.UploadTransform == CpuUploadTransform.DecodeBcToBgra8)
+        {
+            int sliceBytes = CompressedSliceBytes(format, w, h);
+            int dstSliceBytes = checked(w * h * 4);
+            for (int z = 0; z < d; z++)
+            {
+                DecodeCompressedBlockSlice(format, src.Slice(z * sliceBytes, sliceBytes), w, h,
+                    destination.Slice(z * dstSliceBytes, dstSliceBytes));
+            }
+            return;
+        }
+        PrepareUploadBytes2DInto(format, resolved, src, w, h * d, destination);
+    }
+
     internal static byte[] PackTight2D(ReadOnlySpan<byte> src, int width, int height, int bytesPerPixel, int rowPitch)
     {
         int tightRowBytes = checked(width * bytesPerPixel);

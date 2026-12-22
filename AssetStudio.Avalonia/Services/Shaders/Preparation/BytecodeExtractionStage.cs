@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Reflection;
@@ -32,8 +31,20 @@ internal static class BytecodeExtractionStage
         }
 
         var extracted = MultiIrShaderExtractor.Extract(shader, ShaderCompilerPlatform.D3D12);
-        var candidate = extracted.FirstOrDefault(p => p.Vertex != null && p.Fragment != null)
-            ?? throw new NotSupportedException($"'{shader.DisplayName}' has no executable D3D12 vertex/pixel shader pass for Vulkan routing.");
+        ExtractedMultiIrProgram? candidate = null;
+        for (int i = 0; i < extracted.Count; i++)
+        {
+            var p = extracted[i];
+            if (p.Vertex != null && p.Fragment != null)
+            {
+                candidate = p;
+                break;
+            }
+        }
+        if (candidate == null)
+        {
+            throw new NotSupportedException($"'{shader.DisplayName}' has no executable D3D12 vertex/pixel shader pass for Vulkan routing.");
+        }
 
         var vsStage = DxilStageReflector.BuildMergedD3d12Stage(candidate.Vertex!, ShaderPreviewProgramKind.Vertex);
         var psStage = DxilStageReflector.BuildMergedD3d12Stage(candidate.Fragment!, ShaderPreviewProgramKind.Pixel);
@@ -62,23 +73,30 @@ internal static class BytecodeExtractionStage
         PropertyResolutionStage.PopulateTextureTransforms(shader.DisplayName, serialized: true, textureDefaults.Keys, textureSlots, values);
 
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
-        foreach (var binding in vsStage.Textures.Concat(psStage.Textures))
+        BindStageTextures(vsStage.Textures);
+        BindStageTextures(psStage.Textures);
+
+        void BindStageTextures(IReadOnlyList<ShaderPreviewTextureBinding> bindings)
         {
-            if (textures.ContainsKey(binding.Name))
+            for (int i = 0; i < bindings.Count; i++)
             {
-                continue;
-            }
-            if (material != null && textureSlots.TryGetValue(binding.Name, out var slot) && !slot.m_Texture.IsNull)
-            {
-                var texAsset = ShaderPreviewService.ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
-                textures[binding.Name] = ShaderTextureDecoder.ReadTexture(texAsset, binding.Dimension, linearColorSpace: false, cache: cache);
-            }
-            else
-            {
-                string defName = textureDefaults.GetValueOrDefault(binding.Name, "white");
-                textures[binding.Name] = ShaderDefaultTextureResolver.CreateDeclaredTexture(
-                    binding.Name, defName, binding.Dimension, linearColorSpace: false,
-                    BuiltInRenderPipelineProvider.Instance, reversedZ: false);
+                var binding = bindings[i];
+                if (textures.ContainsKey(binding.Name))
+                {
+                    continue;
+                }
+                if (material != null && textureSlots.TryGetValue(binding.Name, out var slot) && !slot.m_Texture.IsNull)
+                {
+                    var texAsset = ShaderPreviewService.ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
+                    textures[binding.Name] = ShaderTextureDecoder.ReadTexture(texAsset, binding.Dimension, linearColorSpace: false, cache: cache);
+                }
+                else
+                {
+                    string defName = textureDefaults.GetValueOrDefault(binding.Name, "white");
+                    textures[binding.Name] = ShaderDefaultTextureResolver.CreateDeclaredTexture(
+                        binding.Name, defName, binding.Dimension, linearColorSpace: false,
+                        BuiltInRenderPipelineProvider.Instance, reversedZ: false);
+                }
             }
         }
 

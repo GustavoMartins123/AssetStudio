@@ -1,5 +1,5 @@
 using System;
-using System.Linq;
+using System.Collections.Generic;
 using AssetStudio.Avalonia.Services.Pipelines;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
@@ -71,24 +71,24 @@ internal static class SpecialEffectsResourceStage
             }
             if (ctx.TerrainArrays != null)
             {
-                operations = [operations.OfType<ShaderPreviewDraw>().Single() with { VectorArrays = ctx.TerrainArrays }];
+                operations = [SingleDraw(operations) with { VectorArrays = ctx.TerrainArrays }];
             }
             PostProcessingV2Preview.LoadResources(reader.Name, shader, values, textures, renderSize,
                 ctx.ResolveAsset, ctx.Resolve<MonoScript>, ctx.Resolve<Texture>, ctx.CancellationToken);
             if (PostProcessingV2MonitorPreview.Handles(reader.Name))
             {
-                operations = [.. PostProcessingV2MonitorPreview.Prepare(shader, reader.Name, operations.OfType<ShaderPreviewDraw>().Single(),
+                operations = [.. PostProcessingV2MonitorPreview.Prepare(shader, reader.Name, SingleDraw(operations),
                     ctx.ResolvePostProcessingResources(), renderSize, ctx.Resolve<AssetStudio.Object>, ctx.Resolve<Shader>,
                     copy => ShaderPreviewService.Prepare(copy, null, ctx.LoadExternalSources, ctx.ResolveAsset, ctx.CancellationToken, lights))];
             }
             else if (reader.Name == PostProcessingV2ReflectionPreview.Name)
             {
-                operations = [.. PostProcessingV2ReflectionPreview.Prepare(shader, operations.OfType<ShaderPreviewDraw>().ToArray(),
+                operations = [.. PostProcessingV2ReflectionPreview.Prepare(shader, ExtractDrawsArray(operations),
                     ctx.ResolvePostProcessingResources(), values, textures, renderSize, ctx.Resolve<AssetStudio.Object>, ctx.Resolve<Texture>)];
             }
             else if (reader.Name == PostProcessingV2MultiScalePreview.Name)
             {
-                operations = [.. PostProcessingV2MultiScalePreview.Prepare(shader, operations.OfType<ShaderPreviewDraw>().ToArray(),
+                operations = [.. PostProcessingV2MultiScalePreview.Prepare(shader, ExtractDrawsArray(operations),
                     ctx.ResolvePostProcessingResources(), renderSize, ctx.Resolve<AssetStudio.Object>)];
             }
             ctx.Geometry = ShaderPreviewGeometry.ScreenQuad;
@@ -96,11 +96,11 @@ internal static class SpecialEffectsResourceStage
         }
         else if (shader != null && SplashShadowPreview.IsShadowEffect(reader.Name))
         {
-            operations = [.. SplashShadowPreview.Prepare(shader, reader.Name, operations.Cast<ShaderPreviewDraw>().ToArray(), lights[0], renderSize, ctx.CancellationToken)];
+            operations = [.. SplashShadowPreview.Prepare(shader, reader.Name, CastDrawsArray(operations), lights[0], renderSize, ctx.CancellationToken)];
         }
         else if (shader != null && LegacyLightEffectsPreview.IsLightEffect(reader.Name))
         {
-            var effect = LegacyLightEffectsPreview.Prepare(shader, reader.Name, operations.Cast<ShaderPreviewDraw>().Single(),
+            var effect = LegacyLightEffectsPreview.Prepare(shader, reader.Name, CastSingleDraw(operations),
                 ctx.ResolveAsset, ctx.Resolve<AssetStudio.Object>, ctx.Resolve<Texture>, ctx.CancellationToken);
             textures.Add(effect.TextureName, effect.Texture);
             operations = [.. effect.Draws];
@@ -117,19 +117,41 @@ internal static class SpecialEffectsResourceStage
         }
         else if (ctx.PipelineProvider.Kind != RenderPipelineKind.Hdrp
             && ctx.Geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane
-            && operations.All(operation => operation is ShaderPreviewDraw draw && draw.Pass.LightMode.Equals("Always", StringComparison.OrdinalIgnoreCase)))
+            && AreAllAlwaysModeDraws(operations))
         {
             // An image effect chooses a pass for its blit. Its passes are not successive draws on the material sphere.
-            var draws = operations.Cast<ShaderPreviewDraw>();
-            var cameraPasses = draws.Where(draw => draw.Pass.Fragment.Textures.Any(texture =>
-                BuiltInLightingPreview.IsSurfaceTexture(texture.Name))).ToArray();
-            if (cameraPasses.Length > 0)
+            var draws = CastDrawsArray(operations);
+            var cameraPasses = new List<ShaderPreviewDraw>(draws.Length);
+            for (int i = 0; i < draws.Length; i++)
+            {
+                var texturesInPass = draws[i].Pass.Fragment.Textures;
+                for (int t = 0; t < texturesInPass.Length; t++)
+                {
+                    if (BuiltInLightingPreview.IsSurfaceTexture(texturesInPass[t].Name))
+                    {
+                        cameraPasses.Add(draws[i]);
+                        break;
+                    }
+                }
+            }
+            if (cameraPasses.Count > 0)
             {
                 // The legacy light prepass has separate encoded and linear accumulation passes.
                 // The preview displays the linear light buffer.
-                var draw = cameraPasses.Length == 1 ? cameraPasses[0] : cameraPasses.FirstOrDefault(candidate =>
-                    candidate.Pass.Keywords.Contains("DIRECTIONAL") && candidate.Pass.State is
-                        { Blend: true, Source: ShaderPreviewBlend.One, Destination: ShaderPreviewBlend.One });
+                ShaderPreviewDraw? draw = cameraPasses.Count == 1 ? cameraPasses[0] : null;
+                if (draw == null)
+                {
+                    for (int i = 0; i < cameraPasses.Count; i++)
+                    {
+                        var candidate = cameraPasses[i];
+                        if (ContainsKeyword(candidate.Pass.Keywords, "DIRECTIONAL") && candidate.Pass.State is
+                            { Blend: true, Source: ShaderPreviewBlend.One, Destination: ShaderPreviewBlend.One })
+                        {
+                            draw = candidate;
+                            break;
+                        }
+                    }
+                }
                 if (draw == null)
                 {
                     throw new NotSupportedException($"'{reader.Name}' requires a camera driver to choose its fullscreen pass.");
@@ -158,5 +180,78 @@ internal static class SpecialEffectsResourceStage
 
         ctx.ImageEffect = imageEffect;
         ctx.Operations = [.. ctx.PipelineProvider.PostProcessOperations(reader, ctx.SubShader, operations, lights, values, textures, renderSize)];
+    }
+
+    private static bool AreAllAlwaysModeDraws(List<ShaderPreviewOperation> operations)
+    {
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is not ShaderPreviewDraw draw || !draw.Pass.LightMode.Equals("Always", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ShaderPreviewDraw SingleDraw(List<ShaderPreviewOperation> operations)
+    {
+        ShaderPreviewDraw? found = null;
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is ShaderPreviewDraw draw)
+            {
+                if (found != null)
+                {
+                    throw new InvalidOperationException("Sequence contains more than one matching element.");
+                }
+                found = draw;
+            }
+        }
+        return found ?? throw new InvalidOperationException("Sequence contains no matching element.");
+    }
+
+    private static ShaderPreviewDraw CastSingleDraw(List<ShaderPreviewOperation> operations)
+    {
+        if (operations.Count != 1)
+        {
+            throw new InvalidOperationException("Sequence does not contain exactly one element.");
+        }
+        return (ShaderPreviewDraw)operations[0];
+    }
+
+    private static ShaderPreviewDraw[] CastDrawsArray(List<ShaderPreviewOperation> operations)
+    {
+        var draws = new ShaderPreviewDraw[operations.Count];
+        for (int i = 0; i < operations.Count; i++)
+        {
+            draws[i] = (ShaderPreviewDraw)operations[i];
+        }
+        return draws;
+    }
+
+    private static ShaderPreviewDraw[] ExtractDrawsArray(List<ShaderPreviewOperation> operations)
+    {
+        var draws = new List<ShaderPreviewDraw>(operations.Count);
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is ShaderPreviewDraw draw)
+            {
+                draws.Add(draw);
+            }
+        }
+        return draws.Count == 0 ? [] : draws.ToArray();
+    }
+
+    private static bool ContainsKeyword(IReadOnlyList<string> keywords, string target)
+    {
+        for (int i = 0; i < keywords.Count; i++)
+        {
+            if (string.Equals(keywords[i], target, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

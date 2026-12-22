@@ -281,6 +281,9 @@ public static class ProjectSessionMemoryReclaimer
     private static void ClearSharedSessionCaches()
     {
         TryExecute(static () => AssetsManager.TrimGlobalCaches());
+        TryExecute(static () => BigArrayPool<System.Numerics.Vector4>.TrimLargeBuffers());
+        TryExecute(static () => BigArrayPool<float>.TrimLargeBuffers());
+        TryExecute(static () => BigArrayPool<uint>.TrimLargeBuffers());
         TryExecute(static () => AddressablesCatalogDependencyResolver.ClearCache());
         TryExecute(static () => ShaderPreviewSceneCache.Shared.Clear());
         TryExecute(static () => SpriteHelper.ClearAtlasCache());

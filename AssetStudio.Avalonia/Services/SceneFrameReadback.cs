@@ -18,12 +18,15 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
     private int _readbackWidth;
     private int _readbackHeight;
     private Half[]? _hdrReadbackScratch;
+    private Half[]? _legacySrpHdrScratch;
+    private float[]? _legacySrpDepthScratch;
 
     internal long ManagedBytes
     {
         get
         {
-            long bytes = (_hdrReadbackScratch?.LongLength ?? 0) * sizeof(ushort);
+            long bytes = ((_hdrReadbackScratch?.LongLength ?? 0) + (_legacySrpHdrScratch?.LongLength ?? 0)) * sizeof(ushort)
+                + (_legacySrpDepthScratch?.LongLength ?? 0) * sizeof(float);
             foreach (var buffer in _readbackBufferRing)
                 bytes += buffer?.LongLength ?? 0;
             return bytes;
@@ -45,7 +48,7 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         _readbackHeight = readback ? height : 0;
     }
 
-    private byte[] AcquireReadbackBuffer(int width, int height)
+    internal byte[] AcquireReadbackBuffer(int width, int height)
     {
         int byteCount = checked(width * height * 4);
         int idx = _readbackRingCursor;
@@ -85,6 +88,16 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         return span;
     }
 
+    internal Span<Half> ReadRawHdrPixelsSecondaryView(GpuTextureHandle colorTarget, int width, int height)
+    {
+        int halfCount = checked(width * height * 4);
+        if (_legacySrpHdrScratch == null || _legacySrpHdrScratch.Length < halfCount)
+            _legacySrpHdrScratch = GC.AllocateUninitializedArray<Half>(halfCount);
+        var span = _legacySrpHdrScratch.AsSpan(0, halfCount);
+        _device.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(span));
+        return span;
+    }
+
     internal Half[] ReadRawHdrPixelsCopy(GpuTextureHandle colorTarget, int width, int height)
     {
         int halfCount = checked(width * height * 4);
@@ -98,29 +111,53 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
         int width,
         int height,
         bool transparent,
-        float[]? unblendedDepth = null)
+        float[]? unblendedDepth = null,
+        bool reuseBuffer = false)
     {
         var hdr = ReadRawHdrPixelsView(colorTarget, width, height);
-        return D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, checked(width * height), transparent, unblendedDepth);
+        int pixelCount = checked(width * height);
+        if (reuseBuffer)
+        {
+            var buf = AcquireReadbackBuffer(width, height);
+            D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, pixelCount, transparent, buf, unblendedDepth);
+            return buf;
+        }
+        return D3D11ShaderPreviewRenderer.ResolveHdrToRgba8(hdr, pixelCount, transparent, unblendedDepth);
+    }
+
+    internal ReadOnlySpan<float> ReadDepthPixelsView(GpuTextureHandle depthTarget, int width, int height)
+    {
+        int pixelCount = checked(width * height);
+        if (_legacySrpDepthScratch == null || _legacySrpDepthScratch.Length < pixelCount)
+            _legacySrpDepthScratch = GC.AllocateUninitializedArray<float>(pixelCount);
+        var depth = _legacySrpDepthScratch.AsSpan(0, pixelCount);
+        ReadDepthPixelsCore(depthTarget, width, height, depth);
+        return depth;
     }
 
     internal float[] ReadDepthPixels(GpuTextureHandle depthTarget, int width, int height)
     {
         var depth = GC.AllocateUninitializedArray<float>(checked(width * height));
-        _device.ReadPixelsInto(depthTarget, width, height, PreviewTextureFormat.Depth32Float, MemoryMarshal.AsBytes(depth.AsSpan()));
+        ReadDepthPixelsCore(depthTarget, width, height, depth);
+        return depth;
+    }
+
+    private void ReadDepthPixelsCore(GpuTextureHandle depthTarget, int width, int height, Span<float> depth)
+    {
+        _device.ReadPixelsInto(depthTarget, width, height, PreviewTextureFormat.Depth32Float, MemoryMarshal.AsBytes(depth));
 
         for (int i = 0; i < depth.Length; i++)
         {
             float rev = depth[i];
             depth[i] = float.IsFinite(rev) ? Math.Clamp(1f - rev, 0f, 1f) : 1f;
         }
-
-        return depth;
     }
 
     internal void Clear()
     {
         _hdrReadbackScratch = null;
+        _legacySrpHdrScratch = null;
+        _legacySrpDepthScratch = null;
         Array.Clear(_readbackBufferRing);
         _readbackRingCursor = 0;
         _readbackWidth = _readbackHeight = 0;

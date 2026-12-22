@@ -67,7 +67,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         bool transparent,
         ReadOnlySpan<float> unblendedDepth = default)
     {
-        var output = new byte[checked(pixelCount * 4)];
+        var output = GC.AllocateUninitializedArray<byte>(checked(pixelCount * 4));
+        ResolveHdrToRgba8(hdrRgba, pixelCount, transparent, output, unblendedDepth);
+        return output;
+    }
+
+    internal static void ResolveHdrToRgba8(
+        ReadOnlySpan<Half> hdrRgba,
+        int pixelCount,
+        bool transparent,
+        Span<byte> destination,
+        ReadOnlySpan<float> unblendedDepth = default)
+    {
+        int requiredBytes = checked(pixelCount * 4);
+        if (destination.Length < requiredBytes)
+        {
+            throw new ArgumentException($"HDR resolve requires {requiredBytes} bytes.", nameof(destination));
+        }
+
         int count = Math.Min(pixelCount, hdrRgba.Length / 4);
         bool hasUnblendedMask = transparent && unblendedDepth.Length >= count;
 
@@ -85,10 +102,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (!transparent)
             {
-                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
-                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
-                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
-                output[o + 3] = ToByte(Math.Clamp(a, 0f, 1f));
+                destination[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                destination[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                destination[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                destination[o + 3] = ToByte(Math.Clamp(a, 0f, 1f));
                 continue;
             }
 
@@ -96,10 +113,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && (r > 1e-6f || g > 1e-6f || b > 1e-6f || a > 1e-6f);
             if (isUnblendedPixel)
             {
-                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
-                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
-                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
-                output[o + 3] = 255;
+                destination[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                destination[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                destination[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                destination[o + 3] = 255;
             }
             else if (a > 1e-4f)
             {
@@ -108,21 +125,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float sr = LinearToSrgbChannel(AcesToneMap(r * invA)) * alphaClamped;
                 float sg = LinearToSrgbChannel(AcesToneMap(g * invA)) * alphaClamped;
                 float sb = LinearToSrgbChannel(AcesToneMap(b * invA)) * alphaClamped;
-                output[o] = ToByte(sr);
-                output[o + 1] = ToByte(sg);
-                output[o + 2] = ToByte(sb);
-                output[o + 3] = ToByte(alphaClamped);
+                destination[o] = ToByte(sr);
+                destination[o + 1] = ToByte(sg);
+                destination[o + 2] = ToByte(sb);
+                destination[o + 3] = ToByte(alphaClamped);
             }
             else if (r > 1e-6f || g > 1e-6f || b > 1e-6f)
             {
-                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
-                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
-                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
-                output[o + 3] = 0;
+                destination[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                destination[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                destination[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                destination[o + 3] = 0;
+            }
+            else
+            {
+                destination[o] = 0;
+                destination[o + 1] = 0;
+                destination[o + 2] = 0;
+                destination[o + 3] = 0;
             }
         }
 
-        return output;
+        if (count < pixelCount)
+        {
+            destination.Slice(count * 4, (pixelCount - count) * 4).Clear();
+        }
     }
 
     private static byte ToByte(float value) =>

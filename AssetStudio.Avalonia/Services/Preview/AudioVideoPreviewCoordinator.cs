@@ -620,7 +620,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         {
             result = await service.LoadAsync(
                 assetId,
-                token => AudioPreviewPreparer.PrepareAudioClip(audioClip, isLinux, preferTranscode, token),
+                token => AudioPreviewPreparer.PrepareAudioClipForPlayback(audioClip, isLinux, preferTranscode, token),
                 capturedContext,
                 ExecutionContextReader);
         }

@@ -162,10 +162,15 @@ namespace AssetStudio.Avalonia.Services
                 }
                 else if (sourceFile.Objects != null)
                 {
-                    var objs = sourceFile.SnapshotObjects();
-                    for (var i = 0; i < objs.Length; i++)
+                    var infos = sourceFile.m_Objects;
+                    for (var i = 0; i < infos.Count; i++)
                     {
-                        if (objs[i] is GameObject go)
+                        var objectInfo = infos[i];
+                        if (objectInfo == null || ClassIDTypeHelper.FromClassId(objectInfo.classID) != ClassIDType.GameObject)
+                        {
+                            continue;
+                        }
+                        if (sourceFile.TryGetObject(objectInfo.m_PathID, out var existing) && existing is GameObject go)
                         {
                             SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
                         }
@@ -730,46 +735,65 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 Dictionary<Transform, List<GameObject>>? map = null;
-                var objs = sf.SnapshotObjects();
-                if (objs.Length > 0)
+                void IndexCandidate(GameObject candidate)
                 {
+                    var candTr = candidate.m_Transform;
+                    if (candTr == null)
+                    {
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(candidate);
+                        candTr = candidate.m_Transform;
+                    }
+
+                    if (candTr?.m_Father == null || candTr.m_Father.IsNull)
+                    {
+                        return;
+                    }
+
+                    if (!candTr.m_Father.TryGet(out var fatherTr) || fatherTr == null)
+                    {
+                        return;
+                    }
+
+                    // Only index orphans whose father lacks populated m_Children; normal Unity scenes allocate ZERO buckets!
+                    if (fatherTr.m_Children is { Length: > 0 })
+                    {
+                        return;
+                    }
+
+                    map ??= new Dictionary<Transform, List<GameObject>>(ReferenceEqualityComparer.Instance);
+                    if (!map.TryGetValue(fatherTr, out var list))
+                    {
+                        list = new List<GameObject>(4);
+                        map[fatherTr] = list;
+                    }
+                    list.Add(candidate);
+                }
+
+                if (sf.m_Objects != null && sf.m_Objects.Count > 0)
+                {
+                    var infos = sf.m_Objects;
+                    for (var i = 0; i < infos.Count; i++)
+                    {
+                        var info = infos[i];
+                        if (info == null || ClassIDTypeHelper.FromClassId(info.classID) != ClassIDType.GameObject)
+                        {
+                            continue;
+                        }
+                        if (sf.TryGetObject(info.m_PathID, out var existing) && existing is GameObject candidate)
+                        {
+                            IndexCandidate(candidate);
+                        }
+                    }
+                }
+                else
+                {
+                    var objs = sf.SnapshotObjects();
                     for (var i = 0; i < objs.Length; i++)
                     {
-                        if (objs[i] is not GameObject candidate)
+                        if (objs[i] is GameObject candidate)
                         {
-                            continue;
+                            IndexCandidate(candidate);
                         }
-
-                        var candTr = candidate.m_Transform;
-                        if (candTr == null)
-                        {
-                            SceneGlbExportService.EnsureGameObjectComponentsLinked(candidate);
-                            candTr = candidate.m_Transform;
-                        }
-
-                        if (candTr?.m_Father == null || candTr.m_Father.IsNull)
-                        {
-                            continue;
-                        }
-
-                        if (!candTr.m_Father.TryGet(out var fatherTr) || fatherTr == null)
-                        {
-                            continue;
-                        }
-
-                        // Only index orphans whose father lacks populated m_Children; normal Unity scenes allocate ZERO buckets!
-                        if (fatherTr.m_Children is { Length: > 0 })
-                        {
-                            continue;
-                        }
-
-                        map ??= new Dictionary<Transform, List<GameObject>>(ReferenceEqualityComparer.Instance);
-                        if (!map.TryGetValue(fatherTr, out var list))
-                        {
-                            list = new List<GameObject>(4);
-                            map[fatherTr] = list;
-                        }
-                        list.Add(candidate);
                     }
                 }
 
@@ -1660,13 +1684,17 @@ namespace AssetStudio.Avalonia.Services
             var total = arena.Count;
             var filter = exportableFilter ?? ProjectLoadingService.IsLazyExportableType;
 
-            var sourceIndicesList = new List<int>(total);
-            var normalizedContainersList = new List<string?>(total);
-            var fallbackNamesList = new List<string>(total);
+            var sourceIndicesList = includeAllTypes ? null : new List<int>(total);
+            var normalizedContainersList = includeAllTypes ? null : new List<string?>(total);
+            var fallbackNamesList = includeAllTypes ? null : new List<string>(total);
+            var sourceIndicesArray = includeAllTypes ? new int[total] : null;
+            var normalizedContainersArray = includeAllTypes ? new string?[total] : null;
+            var fallbackNamesArray = includeAllTypes ? new string[total] : null;
 
             var fallbackByOriginId = new Dictionary<int, string>();
             var internedContainers = new Dictionary<string, string>(StringComparer.Ordinal);
             var rootGroups = new Dictionary<string, (List<int> Entries, bool IsFallback)>(StringComparer.OrdinalIgnoreCase);
+            var rootGroupsLookup = rootGroups.GetAlternateLookup<ReadOnlySpan<char>>();
 
             for (var idx = 0; idx < total; idx++)
             {
@@ -1691,13 +1719,31 @@ namespace AssetStudio.Avalonia.Services
 
                 var rawContainer = arena.GetContainer(idx);
                 string? normalizedPath = null;
-                string topSegment;
-                bool isFallback;
+                int entryIndex;
+                if (includeAllTypes)
+                {
+                    entryIndex = idx;
+                    sourceIndicesArray![idx] = idx;
+                    fallbackNamesArray![idx] = fallbackName;
+                }
+                else
+                {
+                    entryIndex = sourceIndicesList!.Count;
+                    sourceIndicesList.Add(idx);
+                    fallbackNamesList!.Add(fallbackName);
+                }
 
                 if (SceneHierarchyBuilderService.IsEmptyOrHashedContainer(rawContainer))
                 {
-                    topSegment = fallbackName;
-                    isFallback = true;
+                    if (includeAllTypes)
+                    {
+                        normalizedContainersArray![idx] = null;
+                    }
+                    else
+                    {
+                        normalizedContainersList!.Add(null);
+                    }
+                    AddToRootGroup(rootGroups, fallbackName, entryIndex, isFallback: true);
                 }
                 else
                 {
@@ -1709,25 +1755,38 @@ namespace AssetStudio.Avalonia.Services
                     }
 
                     normalizedPath = interned;
-                    topSegment = ExtractFirstSegment(interned);
-                    isFallback = false;
+                    if (includeAllTypes)
+                    {
+                        normalizedContainersArray![idx] = normalizedPath;
+                    }
+                    else
+                    {
+                        normalizedContainersList!.Add(normalizedPath);
+                    }
+                    AddToRootGroupSpan(rootGroupsLookup, ExtractFirstSegmentSpan(interned.AsSpan()), entryIndex, isFallback: false);
                 }
+            }
 
-                var entryIndex = sourceIndicesList.Count;
-                sourceIndicesList.Add(idx);
-                normalizedContainersList.Add(normalizedPath);
-                fallbackNamesList.Add(fallbackName);
-
-                AddToRootGroup(rootGroups, topSegment, entryIndex, isFallback);
+            if (includeAllTypes)
+            {
+                return FinalizeIndexArrays(
+                    arena,
+                    handles: null,
+                    eagerItems: null,
+                    sourceIndicesArray!,
+                    normalizedContainersArray!,
+                    fallbackNamesArray!,
+                    rootGroups,
+                    pageSize);
             }
 
             return FinalizeIndex(
                 arena,
                 handles: null,
                 eagerItems: null,
-                sourceIndicesList,
-                normalizedContainersList,
-                fallbackNamesList,
+                sourceIndicesList!,
+                normalizedContainersList!,
+                fallbackNamesList!,
                 rootGroups,
                 pageSize);
         }
@@ -1750,6 +1809,7 @@ namespace AssetStudio.Avalonia.Services
             var internedContainers = new Dictionary<string, string>(StringComparer.Ordinal);
             var fallbackCache = new Dictionary<(string Orig, string Sf), string>();
             var rootGroups = new Dictionary<string, (List<int> Entries, bool IsFallback)>(StringComparer.OrdinalIgnoreCase);
+            var rootGroupsLookup = rootGroups.GetAlternateLookup<ReadOnlySpan<char>>();
 
             for (var i = 0; i < total; i++)
             {
@@ -1773,14 +1833,14 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 var rawContainer = handle.Container;
-                string? normalizedPath = null;
-                string topSegment;
-                bool isFallback;
+                var entryIndex = sourceIndicesList.Count;
+                sourceIndicesList.Add(i);
+                fallbackNamesList.Add(fallbackName);
 
                 if (SceneHierarchyBuilderService.IsEmptyOrHashedContainer(rawContainer))
                 {
-                    topSegment = fallbackName;
-                    isFallback = true;
+                    normalizedContainersList.Add(null);
+                    AddToRootGroup(rootGroups, fallbackName, entryIndex, isFallback: true);
                 }
                 else
                 {
@@ -1791,17 +1851,9 @@ namespace AssetStudio.Avalonia.Services
                         internedContainers[norm] = interned;
                     }
 
-                    normalizedPath = interned;
-                    topSegment = ExtractFirstSegment(interned);
-                    isFallback = false;
+                    normalizedContainersList.Add(interned);
+                    AddToRootGroupSpan(rootGroupsLookup, ExtractFirstSegmentSpan(interned.AsSpan()), entryIndex, isFallback: false);
                 }
-
-                var entryIndex = sourceIndicesList.Count;
-                sourceIndicesList.Add(i);
-                normalizedContainersList.Add(normalizedPath);
-                fallbackNamesList.Add(fallbackName);
-
-                AddToRootGroup(rootGroups, topSegment, entryIndex, isFallback);
             }
 
             return FinalizeIndex(
@@ -1833,6 +1885,7 @@ namespace AssetStudio.Avalonia.Services
             var internedContainers = new Dictionary<string, string>(StringComparer.Ordinal);
             var fallbackCache = new Dictionary<(string Orig, string Sf), string>();
             var rootGroups = new Dictionary<string, (List<int> Entries, bool IsFallback)>(StringComparer.OrdinalIgnoreCase);
+            var rootGroupsLookup = rootGroups.GetAlternateLookup<ReadOnlySpan<char>>();
 
             for (var i = 0; i < total; i++)
             {
@@ -1856,14 +1909,14 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 var rawContainer = item.Container;
-                string? normalizedPath = null;
-                string topSegment;
-                bool isFallback;
+                var entryIndex = sourceIndicesList.Count;
+                sourceIndicesList.Add(i);
+                fallbackNamesList.Add(fallbackName);
 
                 if (SceneHierarchyBuilderService.IsEmptyOrHashedContainer(rawContainer))
                 {
-                    topSegment = fallbackName;
-                    isFallback = true;
+                    normalizedContainersList.Add(null);
+                    AddToRootGroup(rootGroups, fallbackName, entryIndex, isFallback: true);
                 }
                 else
                 {
@@ -1874,17 +1927,9 @@ namespace AssetStudio.Avalonia.Services
                         internedContainers[norm] = interned;
                     }
 
-                    normalizedPath = interned;
-                    topSegment = ExtractFirstSegment(interned);
-                    isFallback = false;
+                    normalizedContainersList.Add(interned);
+                    AddToRootGroupSpan(rootGroupsLookup, ExtractFirstSegmentSpan(interned.AsSpan()), entryIndex, isFallback: false);
                 }
-
-                var entryIndex = sourceIndicesList.Count;
-                sourceIndicesList.Add(i);
-                normalizedContainersList.Add(normalizedPath);
-                fallbackNamesList.Add(fallbackName);
-
-                AddToRootGroup(rootGroups, topSegment, entryIndex, isFallback);
             }
 
             return FinalizeIndex(
@@ -2059,7 +2104,7 @@ namespace AssetStudio.Avalonia.Services
             int startIndex,
             Action<ContainerTreeNode>? onFolderExpanded)
         {
-            var subFolderGroups = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+            var sortedFolders = new List<KeyValuePair<string, List<int>>>();
             var directLeafEntries = new List<(int EntryIndex, string DisplayName)>();
 
             if (isFallbackFolder)
@@ -2072,8 +2117,8 @@ namespace AssetStudio.Avalonia.Services
             }
             else
             {
-                // Group entries by their next path segment at `nextDepth`.
                 var segmentEntries = new Dictionary<string, (List<int> Entries, bool HasDeeper)>(StringComparer.OrdinalIgnoreCase);
+                var segmentEntriesLookup = segmentEntries.GetAlternateLookup<ReadOnlySpan<char>>();
                 for (var i = 0; i < entries.Length; i++)
                 {
                     var e = entries[i];
@@ -2084,23 +2129,28 @@ namespace AssetStudio.Avalonia.Services
                         continue;
                     }
 
-                    if (!TryGetSegmentAtDepth(path, nextDepth, out var segment, out var hasMore))
+                    if (!TryGetSegmentAtDepth(path.AsSpan(), nextDepth, out var segment, out var hasMore))
                     {
                         directLeafEntries.Add((e, GetAssetDisplayName(e)));
                         continue;
                     }
 
-                    if (!segmentEntries.TryGetValue(segment, out var bucket))
+                    if (!segmentEntriesLookup.TryGetValue(segment, out var bucket))
                     {
                         bucket = (new List<int>(4), hasMore);
-                        segmentEntries[segment] = bucket;
+                        segmentEntriesLookup[segment] = bucket;
                     }
                     else if (hasMore && !bucket.HasDeeper)
                     {
-                        segmentEntries[segment] = (bucket.Entries, true);
+                        segmentEntriesLookup[segment] = (bucket.Entries, true);
                     }
 
                     bucket.Entries.Add(e);
+                }
+
+                if (sortedFolders.Capacity < segmentEntries.Count)
+                {
+                    sortedFolders.Capacity = segmentEntries.Count;
                 }
 
                 foreach (var kvp in segmentEntries)
@@ -2108,14 +2158,13 @@ namespace AssetStudio.Avalonia.Services
                     var segName = kvp.Key;
                     var (bucketEntries, hasDeeper) = kvp.Value;
 
-                    // Single leaf container file with an extension (e.g. "hero.png") renders directly as a leaf asset!
-                    if (!hasDeeper && bucketEntries.Count == 1 && HasFileExtension(segName))
+                    if (!hasDeeper && bucketEntries.Count == 1 && HasFileExtension(segName.AsSpan()))
                     {
                         var e = bucketEntries[0];
                         var assetName = GetAssetDisplayName(e);
-                        var stem = Path.GetFileNameWithoutExtension(segName);
+                        var stem = Path.GetFileNameWithoutExtension(segName.AsSpan());
                         var display = string.IsNullOrWhiteSpace(assetName)
-                            || string.Equals(assetName, stem, StringComparison.OrdinalIgnoreCase)
+                            || assetName.AsSpan().Equals(stem, StringComparison.OrdinalIgnoreCase)
                             || string.Equals(assetName, segName, StringComparison.OrdinalIgnoreCase)
                             ? segName
                             : $"{segName} ({assetName})";
@@ -2123,14 +2172,15 @@ namespace AssetStudio.Avalonia.Services
                     }
                     else
                     {
-                        subFolderGroups[segName] = bucketEntries;
+                        sortedFolders.Add(new KeyValuePair<string, List<int>>(segName, bucketEntries));
                     }
                 }
             }
 
-            var sortedFolders = subFolderGroups
-                .OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            if (sortedFolders.Count > 1)
+            {
+                sortedFolders.Sort(static (a, b) => string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase));
+            }
 
             directLeafEntries.Sort(static (a, b) =>
                 string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase));
@@ -2181,6 +2231,7 @@ namespace AssetStudio.Avalonia.Services
         private List<ContainerTreeNode> BuildMaterializedTreeForSubset(List<int> subsetEntries, bool autoExpand)
         {
             var rootGroups = new Dictionary<string, (List<int> Entries, bool IsFallback)>(StringComparer.OrdinalIgnoreCase);
+            var rootGroupsLookup = rootGroups.GetAlternateLookup<ReadOnlySpan<char>>();
             for (var i = 0; i < subsetEntries.Count; i++)
             {
                 var e = subsetEntries[i];
@@ -2191,14 +2242,21 @@ namespace AssetStudio.Avalonia.Services
                 }
                 else
                 {
-                    AddToRootGroup(rootGroups, ExtractFirstSegment(path), e, isFallback: false);
+                    AddToRootGroupSpan(rootGroupsLookup, ExtractFirstSegmentSpan(path.AsSpan()), e, isFallback: false);
                 }
             }
 
-            var sortedRoots = rootGroups
-                .OrderBy(static kv => kv.Value.IsFallback ? 1 : 0)
-                .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var sortedRoots = new List<KeyValuePair<string, (List<int> Entries, bool IsFallback)>>(rootGroups.Count);
+            foreach (var kv in rootGroups)
+            {
+                sortedRoots.Add(kv);
+            }
+            sortedRoots.Sort(static (a, b) =>
+            {
+                var fallbackCmp = (a.Value.IsFallback ? 1 : 0).CompareTo(b.Value.IsFallback ? 1 : 0);
+                if (fallbackCmp != 0) return fallbackCmp;
+                return string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+            });
 
             var roots = new List<ContainerTreeNode>(sortedRoots.Count);
             for (var i = 0; i < sortedRoots.Count; i++)
@@ -2443,6 +2501,25 @@ namespace AssetStudio.Avalonia.Services
             List<string?> normalizedContainersList,
             List<string> fallbackNamesList,
             Dictionary<string, (List<int> Entries, bool IsFallback)> rootGroups,
+            int pageSize) =>
+            FinalizeIndexArrays(
+                arena,
+                handles,
+                eagerItems,
+                sourceIndicesList.ToArray(),
+                normalizedContainersList.ToArray(),
+                fallbackNamesList.ToArray(),
+                rootGroups,
+                pageSize);
+
+        private static VirtualContainerTreeIndex FinalizeIndexArrays(
+            AssetIndexArena? arena,
+            IReadOnlyList<AssetHandle>? handles,
+            IReadOnlyList<AssetItem>? eagerItems,
+            int[] sourceIndices,
+            string?[] normalizedContainers,
+            string[] fallbackNames,
+            Dictionary<string, (List<int> Entries, bool IsFallback)> rootGroups,
             int pageSize)
         {
             var sortedRoots = new List<(string Key, int[] EntryIndices, bool IsFallback)>(rootGroups.Count);
@@ -2451,7 +2528,6 @@ namespace AssetStudio.Avalonia.Services
                 sortedRoots.Add((kvp.Key, kvp.Value.Entries.ToArray(), kvp.Value.IsFallback));
             }
 
-            // Show structured container roots (e.g. "assets") first, then bundle-filename fallback folders, alphabetically.
             sortedRoots.Sort(static (a, b) =>
             {
                 var fallbackCmp = (a.IsFallback ? 1 : 0).CompareTo(b.IsFallback ? 1 : 0);
@@ -2463,9 +2539,9 @@ namespace AssetStudio.Avalonia.Services
                 arena,
                 handles,
                 eagerItems,
-                sourceIndicesList.ToArray(),
-                normalizedContainersList.ToArray(),
-                fallbackNamesList.ToArray(),
+                sourceIndices,
+                normalizedContainers,
+                fallbackNames,
                 sortedRoots,
                 pageSize);
         }
@@ -2489,13 +2565,36 @@ namespace AssetStudio.Avalonia.Services
             group.Entries.Add(entryIndex);
         }
 
-        private static string ExtractFirstSegment(string normalizedPath)
+        private static void AddToRootGroupSpan(
+            Dictionary<string, (List<int> Entries, bool IsFallback)>.AlternateLookup<ReadOnlySpan<char>> groups,
+            ReadOnlySpan<char> topSegment,
+            int entryIndex,
+            bool isFallback)
         {
-            var slash = normalizedPath.IndexOf('/');
-            return slash < 0 ? normalizedPath : normalizedPath.Substring(0, slash);
+            if (!groups.TryGetValue(topSegment, out var group))
+            {
+                group = (new List<int>(4), isFallback);
+                groups[topSegment] = group;
+            }
+            else if (!isFallback && group.IsFallback)
+            {
+                groups[topSegment] = (group.Entries, false);
+            }
+
+            group.Entries.Add(entryIndex);
         }
 
-        private static bool TryGetSegmentAtDepth(string normalizedPath, int depth, out string segment, out bool hasMoreSegments)
+        private static ReadOnlySpan<char> ExtractFirstSegmentSpan(ReadOnlySpan<char> normalizedPath)
+        {
+            var slash = normalizedPath.IndexOf('/');
+            return slash < 0 ? normalizedPath : normalizedPath[..slash];
+        }
+
+        private static bool TryGetSegmentAtDepth(
+            ReadOnlySpan<char> normalizedPath,
+            int depth,
+            out ReadOnlySpan<char> segment,
+            out bool hasMoreSegments)
         {
             var start = 0;
             var currentDepth = 0;
@@ -2503,30 +2602,30 @@ namespace AssetStudio.Avalonia.Services
 
             while (start < len)
             {
-                var slash = normalizedPath.IndexOf('/', start);
-                var end = slash < 0 ? len : slash;
+                var relSlash = normalizedPath[start..].IndexOf('/');
+                var end = relSlash < 0 ? len : start + relSlash;
                 if (currentDepth == depth)
                 {
-                    segment = normalizedPath.Substring(start, end - start);
-                    hasMoreSegments = slash >= 0 && slash + 1 < len;
+                    segment = normalizedPath[start..end];
+                    hasMoreSegments = relSlash >= 0 && end + 1 < len;
                     return segment.Length > 0;
                 }
 
-                if (slash < 0)
+                if (relSlash < 0)
                 {
                     break;
                 }
 
-                start = slash + 1;
+                start = end + 1;
                 currentDepth++;
             }
 
-            segment = string.Empty;
+            segment = default;
             hasMoreSegments = false;
             return false;
         }
 
-        private static bool HasFileExtension(string segment)
+        private static bool HasFileExtension(ReadOnlySpan<char> segment)
         {
             var dot = segment.LastIndexOf('.');
             return dot > 0 && dot < segment.Length - 1;

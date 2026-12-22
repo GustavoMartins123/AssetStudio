@@ -540,7 +540,7 @@ internal static class SrpExtendedPostProcessEvaluator
         }
 
         var passes = GetOrderedPassSequence(pipeline, majorVersion, minorVersion, in state);
-        var scratchArr = ArrayPool<NumericsVector4>.Shared.Rent(count);
+        var scratchArr = BigArrayPool<NumericsVector4>.Shared.Rent(count);
         try
         {
             Span<NumericsVector4> scratch = scratchArr.AsSpan(0, count);
@@ -581,7 +581,7 @@ internal static class SrpExtendedPostProcessEvaluator
         }
         finally
         {
-            ArrayPool<NumericsVector4>.Shared.Return(scratchArr);
+            BigArrayPool<NumericsVector4>.Shared.Return(scratchArr);
         }
     }
 

@@ -647,21 +647,29 @@ internal sealed unsafe class OpenGlTextureUploader(
 
             if (tex.ShadowDepthMirrorDirty)
             {
-                var data = new float[checked(tex.Desc.Width * tex.Desc.Height)];
-                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.GlTexture);
-                _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
-                fixed (float* ptr = data)
+                int pixelCount = checked(tex.Desc.Width * tex.Desc.Height);
+                float[] data = BigArrayPool<float>.Shared.Rent(pixelCount);
+                try
                 {
-                    _gl.GetTexImage(GlDispatchTable.GL_TEXTURE_2D, 0, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
+                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.GlTexture);
+                    _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+                    fixed (float* ptr = data)
+                    {
+                        _gl.GetTexImage(GlDispatchTable.GL_TEXTURE_2D, 0, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
+                    }
+                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror);
+                    _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+                    fixed (float* ptr = data)
+                    {
+                        _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
+                            tex.Desc.Width, tex.Desc.Height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
+                    }
+                    tex.ShadowDepthMirrorDirty = false;
                 }
-                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror);
-                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-                fixed (float* ptr = data)
+                finally
                 {
-                    _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
-                        tex.Desc.Width, tex.Desc.Height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
+                    BigArrayPool<float>.Shared.Return(data);
                 }
-                tex.ShadowDepthMirrorDirty = false;
             }
 
             return tex.ShadowDepthMirror;

@@ -148,6 +148,9 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
             if (context.PressureLevel is MemoryPressureLevel.Elevated or MemoryPressureLevel.Critical)
             {
                 BigArrayPool<byte>.TrimLargeBuffers();
+                BigArrayPool<System.Numerics.Vector4>.TrimLargeBuffers();
+                BigArrayPool<float>.TrimLargeBuffers();
+                BigArrayPool<uint>.TrimLargeBuffers();
             }
 
             if (context.PressureLevel == MemoryPressureLevel.Critical)

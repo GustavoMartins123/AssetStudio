@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
@@ -17,20 +16,29 @@ internal static class DependencyAnalysisStage
 {
     internal static void Execute(ShaderPreparationContext ctx)
     {
-        ctx.Passes = ExpandPasses(
-                ctx.Shader,
-                ctx.Reader,
-                ctx.SubShader,
-                ctx.PipelineProvider,
-                (owner, reference) => ctx.Resolve(owner.assetsFile, reference),
-                ctx.Cache,
-                ctx.CancellationToken)
-            .Select(item => (item.Reader, item.Sub, Pass: item.Reader is LegacyShaderPreview legacy
-                ? ShaderPassFilter.WithReaderLock(legacy, () => Unity53ShaderPasses.ReadLightMode(legacy, item.Pass))
-                : item.Pass))
-            .ToArray();
+        var expanded = ExpandPassesList(
+            ctx.Shader,
+            ctx.Reader,
+            ctx.SubShader,
+            ctx.PipelineProvider,
+            (owner, reference) => ctx.Resolve(owner.assetsFile, reference),
+            ctx.Cache,
+            ctx.CancellationToken);
 
-        ctx.AllPassDefinitions = ctx.Passes.Select(item => item.Pass).ToArray();
+        var passes = new (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)[expanded.Count];
+        var definitions = new ShaderPreviewPassDefinition[expanded.Count];
+        for (int i = 0; i < expanded.Count; i++)
+        {
+            var item = expanded[i];
+            var pass = item.Reader is LegacyShaderPreview legacy
+                ? ShaderPassFilter.WithReaderLock(legacy, () => Unity53ShaderPasses.ReadLightMode(legacy, item.Pass))
+                : item.Pass;
+            passes[i] = (item.Reader, item.Sub, pass);
+            definitions[i] = pass;
+        }
+
+        ctx.Passes = passes;
+        ctx.AllPassDefinitions = definitions;
     }
 
     internal static IEnumerable<(ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)> ExpandPasses(
@@ -40,15 +48,27 @@ internal static class DependencyAnalysisStage
         IRenderPipelineProvider pipelineProvider,
         Func<Shader, PPtr<Shader>, Shader> resolve,
         ShaderPreviewSceneCache cache,
+        CancellationToken token) =>
+        ExpandPassesList(shader, reader, subShader, pipelineProvider, resolve, cache, token);
+
+    private static List<(ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)> ExpandPassesList(
+        Shader? shader,
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        IRenderPipelineProvider pipelineProvider,
+        Func<Shader, PPtr<Shader>, Shader> resolve,
+        ShaderPreviewSceneCache cache,
         CancellationToken token)
     {
-        var dependencies = new Dictionary<string, ShaderPreviewReader>(StringComparer.Ordinal);
-        foreach (var pass in subShader.Passes)
+        var result = new List<(ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)>(subShader.Passes.Count);
+        Dictionary<string, ShaderPreviewReader>? dependencies = null;
+        for (int i = 0; i < subShader.Passes.Count; i++)
         {
+            var pass = subShader.Passes[i];
             token.ThrowIfCancellationRequested();
             if (pass.Type != PassType.Use)
             {
-                yield return (reader, subShader, pass);
+                result.Add((reader, subShader, pass));
                 continue;
             }
             if (shader == null)
@@ -63,27 +83,56 @@ internal static class DependencyAnalysisStage
             }
             string shaderName = pass.Name[..separator];
             string passName = pass.Name[(separator + 1)..];
+            dependencies ??= new Dictionary<string, ShaderPreviewReader>(StringComparer.Ordinal);
             if (!dependencies.TryGetValue(shaderName, out var referenced))
             {
                 referenced = cache.GetOrAddReader(ResolveUsePassShader(shader, shaderName, resolve, token));
                 dependencies.Add(shaderName, referenced);
             }
-            var sourceSub = referenced.SubShaders.FirstOrDefault(sub => pipelineProvider.CanHandle(referenced, sub) &&
-                sub.Passes.Any(p => p.HasGraphicsProgram && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase)))
-                ?? referenced.SubShaders.FirstOrDefault(sub =>
-                    sub.Passes.Any(p => p.HasGraphicsProgram && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase)));
+            ShaderPreviewSubShader? sourceSub = null;
+            ShaderPreviewSubShader? fallbackSub = null;
+            for (int s = 0; s < referenced.SubShaders.Count; s++)
+            {
+                var sub = referenced.SubShaders[s];
+                if (!HasNamedGraphicsPass(sub, passName))
+                {
+                    continue;
+                }
+                if (pipelineProvider.CanHandle(referenced, sub))
+                {
+                    sourceSub = sub;
+                    break;
+                }
+                fallbackSub ??= sub;
+            }
+            sourceSub ??= fallbackSub;
             if (sourceSub == null)
             {
                 throw new NotSupportedException($"UsePass '{pass.Name}' has no named D3D11 pass in its referenced shader.");
             }
-            foreach (var candidate in sourceSub.Passes)
+            for (int c = 0; c < sourceSub.Passes.Count; c++)
             {
+                var candidate = sourceSub.Passes[c];
                 if (candidate.Type == PassType.Normal && candidate.Name.Equals(passName, StringComparison.OrdinalIgnoreCase))
                 {
-                    yield return (referenced, sourceSub, candidate);
+                    result.Add((referenced, sourceSub, candidate));
                 }
             }
         }
+        return result;
+    }
+
+    private static bool HasNamedGraphicsPass(ShaderPreviewSubShader sub, string passName)
+    {
+        for (int i = 0; i < sub.Passes.Count; i++)
+        {
+            var p = sub.Passes[i];
+            if (p.HasGraphicsProgram && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Shader ResolveUsePassShader(

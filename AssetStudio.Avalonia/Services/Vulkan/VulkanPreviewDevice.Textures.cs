@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -292,10 +293,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int mips = desc.MipLevels;
         int layers = (int)tex.ArrayLayers;
 
-        var uploadPayloads = new List<(byte[]? Bytes, VkBufferImageCopy Region)>();
+        var uploadCount = 0;
         ulong totalStagingBytes = 0;
+        bool use3d = desc.Dimension == ShaderPreviewTextureDimension.Texture3D;
+        bool useGeneratedMips = !use3d
+            && desc.GenerateMips
+            && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && mips > 1
+            && (subresources.IsEmpty || subresources.Length == 1)
+            && (desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm);
 
-        if (desc.Dimension == ShaderPreviewTextureDimension.Texture3D)
+        if (use3d)
         {
             for (int mip = 0; mip < mips; mip++)
             {
@@ -304,63 +312,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 int d = Math.Max(1, desc.Depth >> mip);
                 ReadOnlySpan<byte> mipSlice = GetSubresourceSlice(initialData, subresources, mip);
                 if (mipSlice.IsEmpty) continue;
-
-                byte[] prepared = PrepareUploadBytes3D(desc.Format, fmt, mipSlice, w, h, d);
-                ulong alignedOffset = AlignUp(totalStagingBytes, 16UL);
-                var region = new VkBufferImageCopy
-                {
-                    BufferOffset = alignedOffset,
-                    BufferRowLength = 0,
-                    BufferImageHeight = 0,
-                    ImageSubresource = new VkImageSubresourceLayers
-                    {
-                        AspectMask = fmt.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-                        MipLevel = (uint)mip,
-                        BaseArrayLayer = 0,
-                        LayerCount = 1
-                    },
-                    ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = (uint)d }
-                };
-                uploadPayloads.Add((prepared, region));
-                totalStagingBytes = alignedOffset + (ulong)prepared.Length;
+                int byteCount = GetPreparedByteCount3D(fmt, mipSlice, w, h, d);
+                totalStagingBytes = AlignUp(totalStagingBytes, 16UL) + (ulong)byteCount;
+                uploadCount++;
             }
         }
-        else if (desc.GenerateMips && desc.Dimension == ShaderPreviewTextureDimension.Texture2D && mips > 1 &&
-            (subresources.IsEmpty || subresources.Length == 1) &&
-            (desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm))
+        else if (useGeneratedMips)
         {
             ReadOnlySpan<byte> mip0Slice = GetSubresourceSlice(initialData, subresources, 0);
             if (!mip0Slice.IsEmpty)
             {
-                int tightRowBytes = checked(desc.Width * 4);
-                int srcRowPitch = !subresources.IsEmpty && subresources[0].RowPitch > tightRowBytes
-                    ? subresources[0].RowPitch
-                    : tightRowBytes;
-                byte[] mip0Tight = PackTight2D(mip0Slice, desc.Width, desc.Height, 4, srcRowPitch);
-                byte[][] generatedChain = GenerateRgba8MipChain(mip0Tight, desc.Width, desc.Height, mips, desc.Srgb);
                 for (int mip = 0; mip < mips; mip++)
                 {
                     int w = Math.Max(1, desc.Width >> mip);
                     int h = Math.Max(1, desc.Height >> mip);
-                    byte[] levelBytes = generatedChain[mip];
-                    ulong alignedOffset = AlignUp(totalStagingBytes, 16UL);
-                    var region = new VkBufferImageCopy
-                    {
-                        BufferOffset = alignedOffset,
-                        BufferRowLength = 0,
-                        BufferImageHeight = 0,
-                        ImageSubresource = new VkImageSubresourceLayers
-                        {
-                            AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                            MipLevel = (uint)mip,
-                            BaseArrayLayer = 0,
-                            LayerCount = 1
-                        },
-                        ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
-                    };
-                    uploadPayloads.Add((levelBytes, region));
-                    totalStagingBytes = alignedOffset + (ulong)levelBytes.Length;
+                    totalStagingBytes = AlignUp(totalStagingBytes, 16UL) + (ulong)checked(w * h * 4);
                 }
+                uploadCount = mips;
             }
         }
         else
@@ -374,66 +342,245 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     int subIndex = layer * mips + mip;
                     ReadOnlySpan<byte> slice = GetSubresourceSlice(initialData, subresources, subIndex);
                     if (slice.IsEmpty) continue;
+                    int byteCount = GetPreparedByteCount2D(fmt, slice, w, h);
+                    totalStagingBytes = AlignUp(totalStagingBytes, 16UL) + (ulong)byteCount;
+                    uploadCount++;
+                }
+            }
+        }
 
-                    byte[]? prepared = fmt.UploadTransform == CpuUploadTransform.None
-                        ? null : PrepareUploadBytes2D(desc.Format, fmt, slice, w, h);
-                    ulong alignedOffset = AlignUp(totalStagingBytes, 16UL);
-                    var region = new VkBufferImageCopy
+        if (uploadCount == 0 || totalStagingBytes == 0)
+        {
+            return;
+        }
+
+        var stage = _uploads.Allocate(totalStagingBytes, 16UL);
+        VkBufferImageCopy[]? rentedRegions = uploadCount > 32 ? ArrayPool<VkBufferImageCopy>.Shared.Rent(uploadCount) : null;
+        Span<VkBufferImageCopy> regions = rentedRegions != null
+            ? rentedRegions.AsSpan(0, uploadCount)
+            : stackalloc VkBufferImageCopy[uploadCount];
+        try
+        {
+            ulong cursor = 0;
+            int regionIndex = 0;
+            if (use3d)
+            {
+                for (int mip = 0; mip < mips; mip++)
+                {
+                    int w = Math.Max(1, desc.Width >> mip);
+                    int h = Math.Max(1, desc.Height >> mip);
+                    int d = Math.Max(1, desc.Depth >> mip);
+                    ReadOnlySpan<byte> mipSlice = GetSubresourceSlice(initialData, subresources, mip);
+                    if (mipSlice.IsEmpty) continue;
+
+                    int byteCount = GetPreparedByteCount3D(fmt, mipSlice, w, h, d);
+                    ulong alignedOffset = AlignUp(cursor, 16UL);
+                    PrepareUploadBytes3DInto(desc.Format, fmt, mipSlice, w, h, d,
+                        new Span<byte>((byte*)stage.MappedPtr + alignedOffset, byteCount));
+                    regions[regionIndex++] = new VkBufferImageCopy
                     {
-                        BufferOffset = alignedOffset,
+                        BufferOffset = stage.Offset + alignedOffset,
                         BufferRowLength = 0,
                         BufferImageHeight = 0,
                         ImageSubresource = new VkImageSubresourceLayers
                         {
                             AspectMask = fmt.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
                             MipLevel = (uint)mip,
-                            BaseArrayLayer = (uint)layer,
+                            BaseArrayLayer = 0,
                             LayerCount = 1
                         },
-                        ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
+                        ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = (uint)d }
                     };
-                    uploadPayloads.Add((prepared, region));
-                    totalStagingBytes = alignedOffset + (ulong)(prepared?.Length ?? slice.Length);
+                    cursor = alignedOffset + (ulong)byteCount;
                 }
             }
-        }
+            else if (useGeneratedMips)
+            {
+                ReadOnlySpan<byte> mip0Slice = GetSubresourceSlice(initialData, subresources, 0);
+                int tightRowBytes = checked(desc.Width * 4);
+                int srcRowPitch = !subresources.IsEmpty && subresources[0].RowPitch > tightRowBytes
+                    ? subresources[0].RowPitch
+                    : tightRowBytes;
+                int mip0Bytes = checked(tightRowBytes * desc.Height);
+                byte[]? rentedMip0 = null;
+                try
+                {
+                    ReadOnlySpan<byte> mip0Tight;
+                    if (srcRowPitch <= tightRowBytes && mip0Slice.Length >= mip0Bytes)
+                    {
+                        mip0Tight = mip0Slice[..mip0Bytes];
+                    }
+                    else
+                    {
+                        rentedMip0 = BigArrayPool<byte>.Shared.Rent(mip0Bytes);
+                        PackTight2DInto(mip0Slice, desc.Width, desc.Height, 4, srcRowPitch, rentedMip0.AsSpan(0, mip0Bytes));
+                        mip0Tight = rentedMip0.AsSpan(0, mip0Bytes);
+                    }
+                    UploadGeneratedRgba8MipChainToStaging(mip0Tight, desc.Width, desc.Height, mips, desc.Srgb, arraySlice: 0,
+                        stage, regions, ref regionIndex);
+                }
+                finally
+                {
+                    if (rentedMip0 != null)
+                    {
+                        BigArrayPool<byte>.Shared.Return(rentedMip0);
+                    }
+                }
+            }
+            else
+            {
+                for (int layer = 0; layer < layers; layer++)
+                {
+                    for (int mip = 0; mip < mips; mip++)
+                    {
+                        int w = Math.Max(1, desc.Width >> mip);
+                        int h = Math.Max(1, desc.Height >> mip);
+                        int subIndex = layer * mips + mip;
+                        ReadOnlySpan<byte> slice = GetSubresourceSlice(initialData, subresources, subIndex);
+                        if (slice.IsEmpty) continue;
 
-        if (uploadPayloads.Count == 0 || totalStagingBytes == 0)
+                        int byteCount = GetPreparedByteCount2D(fmt, slice, w, h);
+                        ulong alignedOffset = AlignUp(cursor, 16UL);
+                        PrepareUploadBytes2DInto(desc.Format, fmt, slice, w, h,
+                            new Span<byte>((byte*)stage.MappedPtr + alignedOffset, byteCount));
+                        regions[regionIndex++] = new VkBufferImageCopy
+                        {
+                            BufferOffset = stage.Offset + alignedOffset,
+                            BufferRowLength = 0,
+                            BufferImageHeight = 0,
+                            ImageSubresource = new VkImageSubresourceLayers
+                            {
+                                AspectMask = fmt.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                                MipLevel = (uint)mip,
+                                BaseArrayLayer = (uint)layer,
+                                LayerCount = 1
+                            },
+                            ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
+                        };
+                        cursor = alignedOffset + (ulong)byteCount;
+                    }
+                }
+            }
+
+            uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+                ? VK_IMAGE_LAYOUT_GENERAL
+                : fmt.IsDepth
+                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            nint cmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+            fixed (VkBufferImageCopy* pRegions = regions)
+            {
+                _dev.CmdCopyBufferToImage(cmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    (uint)regionIndex, pRegions);
+            }
+            _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                finalLayout, (uint)mips, tex.ArrayLayers);
+            tex.CurrentLayout = finalLayout;
+            tex.LastUsedInBatchSeq = _batch.Sequence;
+        }
+        finally
+        {
+            if (rentedRegions != null)
+            {
+                ArrayPool<VkBufferImageCopy>.Shared.Return(rentedRegions);
+            }
+        }
+    }
+
+    private static void UploadGeneratedRgba8MipChainToStaging(
+        ReadOnlySpan<byte> mip0,
+        int width,
+        int height,
+        int mips,
+        bool srgb,
+        int arraySlice,
+        UploadRingSlice stage,
+        Span<VkBufferImageCopy> regions,
+        ref int regionIndex)
+    {
+        ulong cursor = 0;
+        mip0.CopyTo(new Span<byte>((byte*)stage.MappedPtr, mip0.Length));
+        regions[regionIndex++] = new VkBufferImageCopy
+        {
+            BufferOffset = stage.Offset,
+            BufferRowLength = 0,
+            BufferImageHeight = 0,
+            ImageSubresource = new VkImageSubresourceLayers
+            {
+                AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                MipLevel = 0,
+                BaseArrayLayer = (uint)arraySlice,
+                LayerCount = 1
+            },
+            ImageExtent = new VkExtent3D { Width = (uint)width, Height = (uint)height, Depth = 1 }
+        };
+        cursor = (ulong)mip0.Length;
+
+        if (mips <= 1)
         {
             return;
         }
 
-        var stage = _uploads.Allocate(totalStagingBytes, 16UL);
-        var regions = new VkBufferImageCopy[uploadPayloads.Count];
-        for (int i = 0; i < uploadPayloads.Count; i++)
-        {
-            var (bytes, region) = uploadPayloads[i];
-            ReadOnlySpan<byte> source = bytes != null ? bytes : GetSubresourceSlice(initialData, subresources,
-                checked((int)(region.ImageSubresource.BaseArrayLayer * mips + region.ImageSubresource.MipLevel)));
-            source.CopyTo(new Span<byte>((byte*)stage.MappedPtr + region.BufferOffset, source.Length));
-            region.BufferOffset += stage.Offset;
-            regions[i] = region;
-        }
+        int prevW = width;
+        int prevH = height;
+        int mip1W = Math.Max(1, prevW >> 1);
+        int mip1H = Math.Max(1, prevH >> 1);
+        int mip1Bytes = checked(mip1W * mip1H * 4);
+        int mip2Bytes = mips > 2 ? checked(Math.Max(1, mip1W >> 1) * Math.Max(1, mip1H >> 1) * 4) : 0;
 
-        uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
-            ? VK_IMAGE_LAYOUT_GENERAL
-            : fmt.IsDepth
-                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-        nint cmd = EnsureBatchRecording();
-        EndActiveRenderPass();
-        _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
-        fixed (VkBufferImageCopy* pRegions = regions)
+        byte[] scratchA = BigArrayPool<byte>.Shared.Rent(mip1Bytes);
+        byte[]? scratchB = mip2Bytes > 0 ? BigArrayPool<byte>.Shared.Rent(mip2Bytes) : null;
+        try
         {
-            _dev.CmdCopyBufferToImage(cmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                (uint)regions.Length, pRegions);
+            byte[]? prevPooled = null;
+            int prevLen = mip0.Length;
+            for (int mip = 1; mip < mips; mip++)
+            {
+                int nextW = Math.Max(1, prevW >> 1);
+                int nextH = Math.Max(1, prevH >> 1);
+                int nextLen = checked(nextW * nextH * 4);
+                byte[] nextBuf = ReferenceEquals(prevPooled, scratchA) ? scratchB! : scratchA;
+                ReadOnlySpan<byte> prevSpan = prevPooled != null ? prevPooled.AsSpan(0, prevLen) : mip0;
+                Span<byte> nextSpan = nextBuf.AsSpan(0, nextLen);
+
+                GenerateRgba8MipLevel(prevSpan, prevW, prevH, nextSpan, nextW, nextH, srgb);
+
+                ulong alignedOffset = AlignUp(cursor, 16UL);
+                nextSpan.CopyTo(new Span<byte>((byte*)stage.MappedPtr + alignedOffset, nextLen));
+                regions[regionIndex++] = new VkBufferImageCopy
+                {
+                    BufferOffset = stage.Offset + alignedOffset,
+                    BufferRowLength = 0,
+                    BufferImageHeight = 0,
+                    ImageSubresource = new VkImageSubresourceLayers
+                    {
+                        AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        MipLevel = (uint)mip,
+                        BaseArrayLayer = (uint)arraySlice,
+                        LayerCount = 1
+                    },
+                    ImageExtent = new VkExtent3D { Width = (uint)nextW, Height = (uint)nextH, Depth = 1 }
+                };
+                cursor = alignedOffset + (ulong)nextLen;
+
+                prevPooled = nextBuf;
+                prevLen = nextLen;
+                prevW = nextW;
+                prevH = nextH;
+            }
         }
-        _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            finalLayout, (uint)mips, tex.ArrayLayers);
-        tex.CurrentLayout = finalLayout;
-        tex.LastUsedInBatchSeq = _batch.Sequence;
+        finally
+        {
+            BigArrayPool<byte>.Shared.Return(scratchA);
+            if (scratchB != null)
+            {
+                BigArrayPool<byte>.Shared.Return(scratchB);
+            }
+        }
     }
 
     public void GenerateTextureMips(GpuTextureHandle texture)
@@ -489,115 +636,147 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int bpp = PreviewTextureFormatInfo.GetBytesPerBlock(tex.Desc.Format);
         int tightRowBytes = checked(w * bpp);
 
-        byte[] tight;
-        if (rowPitch <= tightRowBytes || tex.Format.IsCompressed)
+        byte[]? rentedTight = null;
+        byte[]? rentedPrepared = null;
+        try
         {
-            tight = pixels.ToArray();
-        }
-        else
-        {
-            tight = new byte[checked(tightRowBytes * h)];
-            for (int y = 0; y < h; y++)
+            ReadOnlySpan<byte> tightSpan;
+            if (rowPitch <= tightRowBytes || tex.Format.IsCompressed)
             {
-                pixels.Slice(y * rowPitch, tightRowBytes).CopyTo(tight.AsSpan(y * tightRowBytes, tightRowBytes));
+                tightSpan = pixels;
             }
-        }
-
-        byte[] prepared = PrepareUploadBytes2D(tex.Desc.Format, tex.Format, tight, w, h);
-
-        bool regenerateMips = mipLevel == 0
-            && tex.Desc.GenerateMips
-            && tex.Desc.MipLevels > 1
-            && tex.Desc.Dimension == ShaderPreviewTextureDimension.Texture2D
-            && (tex.Desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm);
-
-        if (regenerateMips)
-        {
-            int mips = tex.Desc.MipLevels;
-            byte[][] mipChain = GenerateRgba8MipChain(prepared, w, h, mips, tex.Desc.Srgb);
-            var regions = new VkBufferImageCopy[mips];
-            ulong totalBytes = 0;
-            for (int mip = 0; mip < mips; mip++)
+            else
             {
-                int mw = Math.Max(1, w >> mip);
-                int mh = Math.Max(1, h >> mip);
-                ulong offset = AlignUp(totalBytes, 16UL);
-                regions[mip] = new VkBufferImageCopy
+                int tightTotalBytes = checked(tightRowBytes * h);
+                rentedTight = BigArrayPool<byte>.Shared.Rent(tightTotalBytes);
+                PackTight2DInto(pixels, w, h, bpp, rowPitch, rentedTight.AsSpan(0, tightTotalBytes));
+                tightSpan = rentedTight.AsSpan(0, tightTotalBytes);
+            }
+
+            bool regenerateMips = mipLevel == 0
+                && tex.Desc.GenerateMips
+                && tex.Desc.MipLevels > 1
+                && tex.Desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+                && (tex.Desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm);
+
+            if (regenerateMips)
+            {
+                int mip0Bytes = checked(w * h * 4);
+                ReadOnlySpan<byte> preparedSpan;
+                if (tex.Format.UploadTransform == CpuUploadTransform.None)
                 {
-                    BufferOffset = offset,
-                    BufferRowLength = 0,
-                    BufferImageHeight = 0,
-                    ImageSubresource = new VkImageSubresourceLayers
+                    if (tightSpan.Length < mip0Bytes)
                     {
-                        AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                        MipLevel = (uint)mip,
-                        BaseArrayLayer = (uint)arraySlice,
-                        LayerCount = 1
-                    },
-                    ImageExtent = new VkExtent3D { Width = (uint)mw, Height = (uint)mh, Depth = 1 }
-                };
-                totalBytes = offset + (ulong)mipChain[mip].Length;
+                        throw new ArgumentException($"Texture mip 0 upload requires at least {mip0Bytes} bytes.", nameof(pixels));
+                    }
+                    preparedSpan = tightSpan.Slice(0, mip0Bytes);
+                }
+                else
+                {
+                    int preparedLen = GetPreparedByteCount2D(tex.Format, tightSpan, w, h);
+                    if (preparedLen < mip0Bytes)
+                    {
+                        throw new ArgumentException($"Texture mip 0 upload requires at least {mip0Bytes} bytes.", nameof(pixels));
+                    }
+                    rentedPrepared = BigArrayPool<byte>.Shared.Rent(preparedLen);
+                    PrepareUploadBytes2DInto(tex.Desc.Format, tex.Format, tightSpan, w, h, rentedPrepared.AsSpan(0, preparedLen));
+                    preparedSpan = rentedPrepared.AsSpan(0, mip0Bytes);
+                }
+
+                int mips = tex.Desc.MipLevels;
+                ulong totalBytes = 0;
+                for (int mip = 0; mip < mips; mip++)
+                {
+                    int mw = Math.Max(1, w >> mip);
+                    int mh = Math.Max(1, h >> mip);
+                    totalBytes = AlignUp(totalBytes, 16UL) + (ulong)checked(mw * mh * 4);
+                }
+
+                var mipStage = _uploads.Allocate(totalBytes, 16UL);
+                VkBufferImageCopy[]? rentedRegions = mips > 32 ? ArrayPool<VkBufferImageCopy>.Shared.Rent(mips) : null;
+                Span<VkBufferImageCopy> regions = rentedRegions != null
+                    ? rentedRegions.AsSpan(0, mips)
+                    : stackalloc VkBufferImageCopy[mips];
+                try
+                {
+                    int regionCount = 0;
+                    UploadGeneratedRgba8MipChainToStaging(preparedSpan, w, h, mips, tex.Desc.Srgb, arraySlice,
+                        mipStage, regions, ref regionCount);
+
+                    uint mipFinalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+                        ? VK_IMAGE_LAYOUT_GENERAL
+                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                    nint mipCmd = EnsureBatchRecording();
+                    EndActiveRenderPass();
+                    _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+                    fixed (VkBufferImageCopy* pRegions = regions)
+                    {
+                        _dev.CmdCopyBufferToImage(mipCmd, mipStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            (uint)regionCount, pRegions);
+                    }
+                    _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        mipFinalLayout, (uint)mips, tex.ArrayLayers);
+                    tex.CurrentLayout = mipFinalLayout;
+                    tex.LastUsedInBatchSeq = _batch.Sequence;
+                    return;
+                }
+                finally
+                {
+                    if (rentedRegions != null)
+                    {
+                        ArrayPool<VkBufferImageCopy>.Shared.Return(rentedRegions);
+                    }
+                }
             }
 
-            var mipStage = _uploads.Allocate(totalBytes, 16UL);
-            for (int mip = 0; mip < mips; mip++)
+            int preparedByteCount = GetPreparedByteCount2D(tex.Format, tightSpan, w, h);
+            var texStage = _uploads.Allocate((ulong)preparedByteCount, 16UL);
+            PrepareUploadBytes2DInto(tex.Desc.Format, tex.Format, tightSpan, w, h,
+                new Span<byte>(texStage.MappedPtr, preparedByteCount));
+            var region = new VkBufferImageCopy
             {
-                mipChain[mip].CopyTo(new Span<byte>((byte*)mipStage.MappedPtr + regions[mip].BufferOffset, mipChain[mip].Length));
-                regions[mip].BufferOffset += mipStage.Offset;
-            }
+                BufferOffset = texStage.Offset,
+                BufferRowLength = 0,
+                BufferImageHeight = 0,
+                ImageSubresource = new VkImageSubresourceLayers
+                {
+                    AspectMask = tex.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                    MipLevel = (uint)mipLevel,
+                    BaseArrayLayer = (uint)arraySlice,
+                    LayerCount = 1
+                },
+                ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
+            };
 
-            uint mipFinalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+            uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
                 ? VK_IMAGE_LAYOUT_GENERAL
-                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                : tex.Format.IsDepth
+                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            nint mipCmd = EnsureBatchRecording();
+            nint cmd = EnsureBatchRecording();
             EndActiveRenderPass();
-            _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
-            fixed (VkBufferImageCopy* pRegions = regions)
-            {
-                _dev.CmdCopyBufferToImage(mipCmd, mipStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    (uint)mips, pRegions);
-            }
-            _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                mipFinalLayout, (uint)mips, tex.ArrayLayers);
-            tex.CurrentLayout = mipFinalLayout;
+            _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            _dev.CmdCopyBufferToImage(cmd, texStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                finalLayout, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            tex.CurrentLayout = finalLayout;
             tex.LastUsedInBatchSeq = _batch.Sequence;
-            return;
         }
-
-        var texStage = _uploads.Allocate((ulong)prepared.Length, 16UL);
-        prepared.AsSpan().CopyTo(new Span<byte>(texStage.MappedPtr, prepared.Length));
-        var region = new VkBufferImageCopy
+        finally
         {
-            BufferOffset = texStage.Offset,
-            BufferRowLength = 0,
-            BufferImageHeight = 0,
-            ImageSubresource = new VkImageSubresourceLayers
+            if (rentedPrepared != null)
             {
-                AspectMask = tex.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-                MipLevel = (uint)mipLevel,
-                BaseArrayLayer = (uint)arraySlice,
-                LayerCount = 1
-            },
-            ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
-        };
-
-        uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
-            ? VK_IMAGE_LAYOUT_GENERAL
-            : tex.Format.IsDepth
-                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-        nint cmd = EnsureBatchRecording();
-        EndActiveRenderPass();
-        _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-        _dev.CmdCopyBufferToImage(cmd, texStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            finalLayout, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-        tex.CurrentLayout = finalLayout;
-        tex.LastUsedInBatchSeq = _batch.Sequence;
+                BigArrayPool<byte>.Shared.Return(rentedPrepared);
+            }
+            if (rentedTight != null)
+            {
+                BigArrayPool<byte>.Shared.Return(rentedTight);
+            }
+        }
     }
 
     // Samplers

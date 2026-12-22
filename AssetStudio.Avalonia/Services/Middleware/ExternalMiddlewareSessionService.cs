@@ -2157,7 +2157,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
                                 return new AudioPreviewSource(payloadBytes, ".wav", finalDur, desc);
                             }
 
-                            return AudioPreviewPreparer.PrepareRawAudioData(
+                            return AudioPreviewPreparer.PrepareRawAudioDataForPlayback(
                                 payloadBytes,
                                 suggestedExt,
                                 durationMs,

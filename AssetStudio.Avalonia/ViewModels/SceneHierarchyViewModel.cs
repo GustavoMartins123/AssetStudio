@@ -15,6 +15,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly object _stateLock = new();
         private bool _disposed;
         private readonly HashSet<GameObjectNode> _observedVisibleNodes = new(ReferenceEqualityComparer.Instance);
+        private List<GameObjectNode>? _flatVisibleScratch = new();
+        private Stack<GameObjectNode>? _visibleTraversalScratch = new();
         private readonly HashSet<ContainerTreeNode> _observedVisibleContainerNodes = new(ReferenceEqualityComparer.Instance);
         private bool _suppressVisibleRebuild;
         private bool _suppressVisibleContainerRebuild;
@@ -420,46 +422,71 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             _observedVisibleNodes.Clear();
 
-            var flat = new List<GameObjectNode>(Math.Max(Nodes.Count, 16));
-            var stack = new Stack<GameObjectNode>();
-            for (int i = Nodes.Count - 1; i >= 0; i--)
+            var flat = _flatVisibleScratch ?? new List<GameObjectNode>(Math.Max(Nodes.Count, 16));
+            var stack = _visibleTraversalScratch ?? new Stack<GameObjectNode>();
+            _flatVisibleScratch = null;
+            _visibleTraversalScratch = null;
+            flat.Clear();
+            stack.Clear();
+            int lastCount = 0;
+            try
             {
-                stack.Push(Nodes[i]);
-            }
-
-            while (stack.Count > 0)
-            {
-                var node = stack.Pop();
-                flat.Add(node);
-                if (_observedVisibleNodes.Add(node))
+                if (flat.Capacity < Nodes.Count)
                 {
-                    node.ExpansionChanged += OnObservedNodeStructureChanged;
-                    node.ChildrenChanged += OnObservedNodeStructureChanged;
+                    flat.Capacity = Nodes.Count;
+                }
+                for (int i = Nodes.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(Nodes[i]);
                 }
 
-                if (node.IsExpanded && node.ChildCount > 0)
+                while (stack.Count > 0)
                 {
-                    var children = node.Children;
-                    for (int c = children.Count - 1; c >= 0; c--)
+                    var node = stack.Pop();
+                    flat.Add(node);
+                    if (_observedVisibleNodes.Add(node))
                     {
-                        stack.Push(children[c]);
+                        node.ExpansionChanged += OnObservedNodeStructureChanged;
+                        node.ChildrenChanged += OnObservedNodeStructureChanged;
+                    }
+
+                    if (node.IsExpanded && node.ChildCount > 0)
+                    {
+                        var children = node.Children;
+                        for (int c = children.Count - 1; c >= 0; c--)
+                        {
+                            stack.Push(children[c]);
+                        }
                     }
                 }
-            }
 
-            VisibleNodesRebuilding?.Invoke();
-            if (flat.Count == 0)
-            {
-                if (VisibleNodes.Count > 0)
+                lastCount = flat.Count;
+                VisibleNodesRebuilding?.Invoke();
+                if (lastCount == 0)
                 {
-                    VisibleNodes.Clear();
+                    if (VisibleNodes.Count > 0)
+                    {
+                        VisibleNodes.Clear();
+                    }
                 }
+                else
+                {
+                    VisibleNodes.ReplaceAll(flat);
+                }
+                VisibleNodesRebuilt?.Invoke();
             }
-            else
+            finally
             {
-                VisibleNodes.ReplaceAll(flat);
+                flat.Clear();
+                stack.Clear();
+                if (flat.Capacity > 65536 && flat.Capacity > lastCount * 4)
+                {
+                    flat.TrimExcess();
+                    stack.TrimExcess();
+                }
+                _flatVisibleScratch ??= flat;
+                _visibleTraversalScratch ??= stack;
             }
-            VisibleNodesRebuilt?.Invoke();
         }
 
         private void OnObservedNodeStructureChanged(GameObjectNode _)

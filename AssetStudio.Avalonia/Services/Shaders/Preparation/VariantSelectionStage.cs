@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 using AssetStudio.Avalonia.Services.Shaders.Rules;
@@ -166,7 +165,15 @@ internal static class VariantSelectionStage
         ctx.Operations = operations;
         ctx.SrpPassErrors = srpPassErrors;
         ctx.PrimaryUniversalForwardFailed = primaryUniversalForwardFailed;
-        ctx.PreparedDraws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        var drawList = new List<ShaderPreviewDraw>(operations.Count);
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is ShaderPreviewDraw preparedDraw)
+            {
+                drawList.Add(preparedDraw);
+            }
+        }
+        ctx.PreparedDraws = drawList.Count == 0 ? [] : drawList.ToArray();
     }
 
     internal static LegacyShaderPreviewPass PrepareColorPassWithFallback(
@@ -294,7 +301,19 @@ internal static class VariantSelectionStage
 
     private static int GetSkyboxSide(LegacyShaderPreviewPass pass)
     {
-        string[] faces = ["_FrontTex", "_BackTex", "_LeftTex", "_RightTex", "_UpTex", "_DownTex"];
-        return Array.FindIndex(faces, face => pass.Fragment.Textures.Any(texture => texture.Name == face));
+        ReadOnlySpan<string> faces = ["_FrontTex", "_BackTex", "_LeftTex", "_RightTex", "_UpTex", "_DownTex"];
+        var textures = pass.Fragment.Textures;
+        for (int f = 0; f < faces.Length; f++)
+        {
+            string face = faces[f];
+            for (int t = 0; t < textures.Length; t++)
+            {
+                if (textures[t].Name == face)
+                {
+                    return f;
+                }
+            }
+        }
+        return -1;
     }
 }

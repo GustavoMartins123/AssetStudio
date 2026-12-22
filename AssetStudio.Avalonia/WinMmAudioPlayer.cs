@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -106,7 +107,7 @@ namespace AssetStudio.Avalonia
         #region State Fields
         private sealed class StreamingWaveBuffer
         {
-            public GCHandle BufferHandle;
+            public IntPtr NativeBuffer;
             public IntPtr HeaderPtr;
             public bool IsPrepared;
         }
@@ -293,10 +294,14 @@ namespace AssetStudio.Avalonia
             return _playbackTimeBaseSec + _playbackClock.Elapsed.TotalSeconds;
         }
 
-        private void QueueBufferPlayback(byte[] buffer)
+        private unsafe void QueueNativeBufferPlayback(IntPtr nativeBuffer, int byteCount)
         {
-            if (buffer == null || buffer.Length == 0)
+            if (nativeBuffer == IntPtr.Zero || byteCount <= 0)
             {
+                if (nativeBuffer != IntPtr.Zero)
+                {
+                    NativeMemory.Free((void*)nativeBuffer);
+                }
                 return;
             }
 
@@ -304,26 +309,28 @@ namespace AssetStudio.Avalonia
             {
                 if (_isDisposed || _hWaveOut == IntPtr.Zero)
                 {
+                    NativeMemory.Free((void*)nativeBuffer);
                     return;
                 }
 
                 ReapCompletedStreamingBuffersLocked(forceAll: false);
                 if (_streamingBuffers.Count >= MaxQueuedStreamingBuffers)
                 {
+                    NativeMemory.Free((void*)nativeBuffer);
                     return;
                 }
 
                 var item = new StreamingWaveBuffer
                 {
-                    BufferHandle = GCHandle.Alloc(buffer, GCHandleType.Pinned)
+                    NativeBuffer = nativeBuffer
                 };
                 var headerSize = Marshal.SizeOf<WaveHeader>();
                 try
                 {
                     var header = new WaveHeader
                     {
-                        lpData = item.BufferHandle.AddrOfPinnedObject(),
-                        dwBufferLength = (uint)buffer.Length
+                        lpData = nativeBuffer,
+                        dwBufferLength = (uint)byteCount
                     };
                     item.HeaderPtr = Marshal.AllocHGlobal(headerSize);
                     Marshal.StructureToPtr(header, item.HeaderPtr, false);
@@ -363,14 +370,14 @@ namespace AssetStudio.Avalonia
                 if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
             }
 
-            int byteCount = count * 2;
-            byte[] managedBuffer = new byte[byteCount];
-            Marshal.Copy((IntPtr)samples, managedBuffer, 0, byteCount);
+            int byteCount = checked(count * 2);
+            void* nativeBuffer = NativeMemory.Alloc((nuint)byteCount);
+            Buffer.MemoryCopy(samples, nativeBuffer, byteCount, byteCount);
 
-            QueueBufferPlayback(managedBuffer);
+            QueueNativeBufferPlayback((IntPtr)nativeBuffer, byteCount);
         }
 
-        public void QueueSamples(float[] samples)
+        public unsafe void QueueSamples(float[] samples)
         {
             if (samples == null || samples.Length == 0)
             {
@@ -382,8 +389,15 @@ namespace AssetStudio.Avalonia
                 if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
             }
 
-            var managedBuffer = PcmSampleConverter.FloatSamplesToS16Bytes(samples);
-            QueueBufferPlayback(managedBuffer);
+            int byteCount = checked(samples.Length * 2);
+            byte* nativeBuffer = (byte*)NativeMemory.Alloc((nuint)byteCount);
+            var dst = new Span<byte>(nativeBuffer, byteCount);
+            for (var i = 0; i < samples.Length; i++)
+            {
+                BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), PcmSampleConverter.FloatToS16(samples[i]));
+            }
+
+            QueueNativeBufferPlayback((IntPtr)nativeBuffer, byteCount);
         }
 
         private void ReapCompletedStreamingBuffersLocked(bool forceAll)
@@ -406,7 +420,7 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private void ReleaseStreamingBufferLocked(StreamingWaveBuffer item, int headerSize)
+        private unsafe void ReleaseStreamingBufferLocked(StreamingWaveBuffer item, int headerSize)
         {
             if (item.IsPrepared && _hWaveOut != IntPtr.Zero && item.HeaderPtr != IntPtr.Zero)
             {
@@ -427,13 +441,10 @@ namespace AssetStudio.Avalonia
                 item.HeaderPtr = IntPtr.Zero;
             }
 
-            if (item.BufferHandle.IsAllocated)
+            if (item.NativeBuffer != IntPtr.Zero)
             {
-                try
-                {
-                    item.BufferHandle.Free();
-                }
-                catch { }
+                NativeMemory.Free((void*)item.NativeBuffer);
+                item.NativeBuffer = IntPtr.Zero;
             }
         }
         #endregion
@@ -772,17 +783,20 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private bool WriteBufferWav(IntPtr handle, byte[] pcmData, int offset, int count, WavPlaybackCancellation cancellation)
+        private unsafe bool WriteBufferWav(IntPtr handle, byte[] pcmData, int offset, int count, WavPlaybackCancellation cancellation)
         {
-            var bufferHandle = GCHandle.Alloc(pcmData, GCHandleType.Pinned);
+            void* nativeBuffer = NativeMemory.Alloc((nuint)count);
             var headerPtr = IntPtr.Zero;
             var headerPrepared = false;
             var headerQueued = false;
+            var playbackDone = false;
             try
             {
+                pcmData.AsSpan(offset, count).CopyTo(new Span<byte>(nativeBuffer, count));
+
                 var header = new WaveHeader
                 {
-                    lpData = IntPtr.Add(bufferHandle.AddrOfPinnedObject(), offset),
+                    lpData = (IntPtr)nativeBuffer,
                     dwBufferLength = (uint)count
                 };
                 var headerSize = Marshal.SizeOf<WaveHeader>();
@@ -811,6 +825,7 @@ namespace AssetStudio.Avalonia
                     var currentHeader = Marshal.PtrToStructure<WaveHeader>(headerPtr);
                     if ((currentHeader.dwFlags & WHDR_DONE) == WHDR_DONE)
                     {
+                        playbackDone = true;
                         break;
                     }
 
@@ -823,7 +838,7 @@ namespace AssetStudio.Avalonia
             {
                 if (headerPrepared && headerPtr != IntPtr.Zero)
                 {
-                    if (headerQueued && cancellation.IsStopRequested)
+                    if (headerQueued && !playbackDone)
                     {
                         waveOutReset(handle);
                     }
@@ -836,9 +851,9 @@ namespace AssetStudio.Avalonia
                     Marshal.FreeHGlobal(headerPtr);
                 }
 
-                if (bufferHandle.IsAllocated)
+                if (nativeBuffer != null)
                 {
-                    bufferHandle.Free();
+                    NativeMemory.Free(nativeBuffer);
                 }
             }
         }

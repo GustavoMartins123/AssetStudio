@@ -102,7 +102,10 @@ public sealed class SceneExportMemoryCleanupScope : IDisposable
                     var loadPercent = (int)Math.Ceiling(gcInfo.MemoryLoadBytes * 100d / gcInfo.HighMemoryLoadThresholdBytes);
                     if (loadPercent >= limitPercent)
                     {
-                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                        BigArrayPool<byte>.TrimLargeBuffers();
+                        BigArrayPool<System.Numerics.Vector4>.TrimLargeBuffers();
+                        BigArrayPool<float>.TrimLargeBuffers();
+                        BigArrayPool<uint>.TrimLargeBuffers();
                     }
                 }
             }

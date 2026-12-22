@@ -68,6 +68,39 @@ internal sealed unsafe class OpenGlReadback(
         }
     }
 
+    internal bool TryCompletePresentationReadbackInto(Span<byte> destination, ulong timeoutNanoseconds = 0)
+    {
+        if (!HasPendingPresentation)
+        {
+            return false;
+        }
+        if (destination.Length < _presentBytes)
+        {
+            throw new ArgumentException($"Presentation readback requires {_presentBytes} bytes.", nameof(destination));
+        }
+        uint flags = timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
+        uint result = _gl.ClientWaitSync(_presentFence, flags, timeoutNanoseconds);
+        if (result == GL_TIMEOUT_EXPIRED)
+        {
+            return false;
+        }
+        try
+        {
+            if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
+            {
+                return false;
+            }
+            ReadBoundPresentPboInto(destination);
+            return true;
+        }
+        finally
+        {
+            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            _gl.DeleteSync(_presentFence);
+            _presentFence = 0;
+        }
+    }
+
     internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0)
     {
         if (!HasPendingPresentation)
@@ -86,13 +119,8 @@ internal sealed unsafe class OpenGlReadback(
             {
                 return null;
             }
-            var pixels = new byte[_presentBytes];
-            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
-            fixed (byte* destination = pixels)
-            {
-                _gl.GetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, pixels.Length, destination);
-            }
-            _gl.CheckError("Read completed scene PBO");
+            var pixels = GC.AllocateUninitializedArray<byte>(_presentBytes);
+            ReadBoundPresentPboInto(pixels);
             return pixels;
         }
         finally
@@ -101,6 +129,16 @@ internal sealed unsafe class OpenGlReadback(
             _gl.DeleteSync(_presentFence);
             _presentFence = 0;
         }
+    }
+
+    private void ReadBoundPresentPboInto(Span<byte> destination)
+    {
+        _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
+        fixed (byte* ptr = destination)
+        {
+            _gl.GetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, _presentBytes, ptr);
+        }
+        _gl.CheckError("Read completed scene PBO");
     }
 
     internal void CancelPendingPresentationReadback()

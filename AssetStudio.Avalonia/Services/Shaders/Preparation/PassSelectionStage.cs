@@ -1,4 +1,5 @@
-using System.Linq;
+using System;
+using System.Collections.Generic;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Keywords;
 
@@ -12,10 +13,20 @@ internal static class PassSelectionStage
 {
     internal static void Execute(ShaderPreparationContext ctx)
     {
-        var enabledPassDefinitions = ctx.AllPassDefinitions
-            .Where(pass => !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, pass.Name)
+        var allPasses = ctx.AllPassDefinitions;
+        var enabledList = new List<ShaderPreviewPassDefinition>(allPasses.Length);
+        for (int i = 0; i < allPasses.Length; i++)
+        {
+            var pass = allPasses[i];
+            if (!ShaderPassFilter.IsShaderPassDisabled(ctx.Material, pass.Name)
                 && !ShaderPassFilter.IsShaderPassDisabled(ctx.Material, pass.LightMode))
-            .ToArray();
+            {
+                enabledList.Add(pass);
+            }
+        }
+        var enabledPassDefinitions = enabledList.Count == allPasses.Length
+            ? allPasses
+            : enabledList.ToArray();
 
         int renderQueue = ShaderPassFilter.ResolveRenderQueue(ctx.Material, ctx.SubShader);
         bool urpTransparent = ctx.PipelineProvider.Kind == RenderPipelineKind.Urp

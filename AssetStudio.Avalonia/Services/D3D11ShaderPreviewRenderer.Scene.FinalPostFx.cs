@@ -98,7 +98,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZBufferParams = ReversedDepthParameters(frameCtx.Near, frameCtx.Far),
                 Params4 = params4
             };
-            _device.UpdateBuffer<AdvancedDofCb>(_advDofCb, [cb]);
+            _device.UpdateBuffer(_advDofCb, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
 
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _target,
@@ -180,7 +180,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Math.Clamp(mb.ExplicitScreenVelocity.X, -0.25f, 0.25f),
                     Math.Clamp(mb.ExplicitScreenVelocity.Y, -0.25f, 0.25f))
             };
-            _device.UpdateBuffer<AdvancedMotionBlurCb>(_advMotionBlurCb, [cb]);
+            _device.UpdateBuffer(_advMotionBlurCb, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
 
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _target,
@@ -236,7 +236,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Vec3.Clamp(st.HighlightsColor, Vec3.Zero, Vec3.One),
                     1f)
             };
-            _device.UpdateBuffer<AdvancedSplitToningCb>(_advSplitToningCb, [cb]);
+            _device.UpdateBuffer(_advSplitToningCb, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
 
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _target,
@@ -314,7 +314,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     fg.GrainScalePixels),
                 ScreenAndSeed = new Vec4(width, height, seed, ld.IsActive ? 1f : 0f)
             };
-            _device.UpdateBuffer<AdvancedFinalPostFxCb>(_advFinalPostFxCb, [cb]);
+            _device.UpdateBuffer(_advFinalPostFxCb, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
 
             _device.ClearBindings();
             _device.SetRenderPass(new PreviewRenderPassDesc(
@@ -376,7 +376,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var cb = BuildHdrpTonemapCb(frameCtx, width, height, out var bloomTex, out var autoExpTex);
                 if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
                 {
-                    _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
+                    _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
                     _hdrpCameraColorLast = cb;
                 }
                 RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
@@ -387,7 +387,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var cb = BuildUrpTonemapCb(frameCtx, urpEvaluatedColor.Value, width, height, out var bloomTex, out var autoExpTex);
                 if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
                 {
-                    _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
+                    _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
                     _hdrpCameraColorLast = cb;
                 }
                 RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);

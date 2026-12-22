@@ -26,6 +26,7 @@ namespace AssetStudio.Avalonia.Services
 
         public byte[] Data { get; }
         public string? ExistingFilePath { get; init; }
+        internal bool OwnsExistingFilePath { get; init; }
         public string Extension { get; }
         public long DurationMs { get; }
         public string SourceDescription { get; }
@@ -264,6 +265,39 @@ namespace AssetStudio.Avalonia.Services
                 audioClip.m_SubsoundIndex);
         }
 
+        internal static AudioPreviewSource? PrepareAudioClipForPlayback(
+            AudioClip audioClip,
+            bool isLinux,
+            bool preferTranscode,
+            CancellationToken cancellationToken,
+            string? tempDirectory = null,
+            AudioTranscodeToWav? transcoder = null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var audioData = audioClip.m_AudioData.GetData();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (audioData == null || audioData.Length == 0)
+            {
+                return null;
+            }
+
+            var converter = new AudioClipConverter(audioClip);
+            var fallbackExtension = AudioPreviewMedia.NormalizeExtension(converter.GetExtensionName());
+            var metadataDurationMs = audioClip.m_Length > 0 ? (long)(audioClip.m_Length * 1000.0) : 0L;
+
+            return PrepareRawAudioDataCore(
+                audioData,
+                fallbackExtension,
+                metadataDurationMs,
+                isLinux,
+                preferTranscode,
+                cancellationToken,
+                tempDirectory,
+                transcoder,
+                audioClip.m_SubsoundIndex,
+                retainTranscodedOutputFile: true);
+        }
+
         public static AudioPreviewSource? PrepareRawAudioData(
             byte[] audioData,
             string fallbackExtension,
@@ -273,7 +307,52 @@ namespace AssetStudio.Avalonia.Services
             CancellationToken cancellationToken,
             string? tempDirectory = null,
             AudioTranscodeToWav? transcoder = null,
-            int subsoundIndex = 0)
+            int subsoundIndex = 0) =>
+            PrepareRawAudioDataCore(
+                audioData,
+                fallbackExtension,
+                metadataDurationMs,
+                isLinux,
+                preferTranscode,
+                cancellationToken,
+                tempDirectory,
+                transcoder,
+                subsoundIndex,
+                retainTranscodedOutputFile: false);
+
+        internal static AudioPreviewSource? PrepareRawAudioDataForPlayback(
+            byte[] audioData,
+            string fallbackExtension,
+            long metadataDurationMs,
+            bool isLinux,
+            bool preferTranscode,
+            CancellationToken cancellationToken,
+            string? tempDirectory = null,
+            AudioTranscodeToWav? transcoder = null,
+            int subsoundIndex = 0) =>
+            PrepareRawAudioDataCore(
+                audioData,
+                fallbackExtension,
+                metadataDurationMs,
+                isLinux,
+                preferTranscode,
+                cancellationToken,
+                tempDirectory,
+                transcoder,
+                subsoundIndex,
+                retainTranscodedOutputFile: true);
+
+        private static AudioPreviewSource? PrepareRawAudioDataCore(
+            byte[] audioData,
+            string fallbackExtension,
+            long metadataDurationMs,
+            bool isLinux,
+            bool preferTranscode,
+            CancellationToken cancellationToken,
+            string? tempDirectory,
+            AudioTranscodeToWav? transcoder,
+            int subsoundIndex,
+            bool retainTranscodedOutputFile)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (audioData == null || audioData.Length == 0)
@@ -300,6 +379,7 @@ namespace AssetStudio.Avalonia.Services
                 var workDir = string.IsNullOrEmpty(tempDirectory) ? Path.GetTempPath() : tempDirectory;
                 var inputPath = MediaTempFiles.CreateUniquePath(workDir, "assetstudio_audio_in_", formatExtension);
                 var outputPath = MediaTempFiles.CreateUniquePath(workDir, "assetstudio_audio_out_", ".wav");
+                var outputOwnershipTransferred = false;
                 try
                 {
                     File.WriteAllBytes(inputPath, sampleData);
@@ -310,19 +390,38 @@ namespace AssetStudio.Avalonia.Services
 
                     if (succeeded && File.Exists(outputPath))
                     {
-                        var transcoded = File.ReadAllBytes(outputPath);
-                        if (transcoded.Length > 0)
+                        var fileInfo = new FileInfo(outputPath);
+                        if (fileInfo.Length > 0)
                         {
-                            sampleData = transcoded;
                             formatExtension = ".wav";
                             sourceDescription += " -> WAV (Transcoded)";
+                            if (retainTranscodedOutputFile)
+                            {
+                                var waveDurationMs = TryGetWaveDurationMsFromFile(outputPath);
+                                if (waveDurationMs > 0)
+                                {
+                                    durationMs = waveDurationMs;
+                                }
+                                var result = new AudioPreviewSource(Array.Empty<byte>(), formatExtension, durationMs, sourceDescription)
+                                {
+                                    ExistingFilePath = outputPath,
+                                    OwnsExistingFilePath = true
+                                };
+                                outputOwnershipTransferred = true;
+                                return result;
+                            }
+
+                            sampleData = File.ReadAllBytes(outputPath);
                         }
                     }
                 }
                 finally
                 {
                     MediaTempFiles.TryDeleteNow(inputPath);
-                    MediaTempFiles.TryDeleteNow(outputPath);
+                    if (!outputOwnershipTransferred)
+                    {
+                        MediaTempFiles.TryDeleteNow(outputPath);
+                    }
                 }
             }
 
@@ -468,21 +567,21 @@ namespace AssetStudio.Avalonia.Services
 
                 while (chunkOffset + 8 <= data.Length)
                 {
-                    var chunkId = Encoding.ASCII.GetString(data, chunkOffset, 4);
+                    var chunkId = data.AsSpan(chunkOffset, 4);
                     var chunkSize = BitConverter.ToInt32(data, chunkOffset + 4);
                     if (chunkSize < 0)
                     {
                         return 0;
                     }
 
-                    if (chunkId.Equals("fmt ", StringComparison.OrdinalIgnoreCase))
+                    if (IsWaveChunkIdIgnoreCase(chunkId, "fmt "u8))
                     {
                         if (chunkSize >= 16 && chunkOffset + 8 + 16 <= data.Length)
                         {
                             byteRate = BitConverter.ToInt32(data, chunkOffset + 8 + 8);
                         }
                     }
-                    else if (chunkId.Equals("data", StringComparison.OrdinalIgnoreCase))
+                    else if (IsWaveChunkIdIgnoreCase(chunkId, "data"u8))
                     {
                         dataSize = chunkSize;
                         break;
@@ -505,6 +604,102 @@ namespace AssetStudio.Avalonia.Services
             catch (Exception ex)
             {
                 Logger.Warning($"Failed to parse WAV duration metadata for audio preview: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+
+            return 0;
+        }
+
+        private static bool IsWaveChunkIdIgnoreCase(ReadOnlySpan<byte> chunkId, ReadOnlySpan<byte> lowerAsciiLiteral)
+        {
+            if (chunkId.Length != 4 || lowerAsciiLiteral.Length != 4)
+            {
+                return false;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                byte expected = lowerAsciiLiteral[i];
+                byte actual = chunkId[i];
+                if (expected is >= (byte)'a' and <= (byte)'z')
+                {
+                    if ((actual | 0x20) != expected) return false;
+                }
+                else if (actual != expected)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static long TryGetWaveDurationMsFromFile(string path)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (stream.Length < 44)
+                {
+                    return 0;
+                }
+
+                Span<byte> header = stackalloc byte[12];
+                if (stream.ReadAtLeast(header, 12, throwOnEndOfStream: false) != 12
+                    || !header[..4].SequenceEqual("RIFF"u8)
+                    || !header.Slice(8, 4).SequenceEqual("WAVE"u8))
+                {
+                    return 0;
+                }
+
+                Span<byte> chunkHeader = stackalloc byte[8];
+                Span<byte> fmtPayload = stackalloc byte[16];
+                var byteRate = 0;
+                var dataSize = 0;
+                long position = 12;
+
+                while (position + 8 <= stream.Length)
+                {
+                    stream.Position = position;
+                    if (stream.ReadAtLeast(chunkHeader, 8, throwOnEndOfStream: false) != 8)
+                    {
+                        break;
+                    }
+
+                    var chunkSize = BitConverter.ToInt32(chunkHeader.Slice(4, 4));
+                    if (chunkSize < 0)
+                    {
+                        return 0;
+                    }
+
+                    var chunkId = chunkHeader[..4];
+                    if (IsWaveChunkIdIgnoreCase(chunkId, "fmt "u8))
+                    {
+                        if (chunkSize >= 16 && position + 8 + 16 <= stream.Length && stream.ReadAtLeast(fmtPayload, 16, throwOnEndOfStream: false) == 16)
+                        {
+                            byteRate = BitConverter.ToInt32(fmtPayload.Slice(8, 4));
+                        }
+                    }
+                    else if (IsWaveChunkIdIgnoreCase(chunkId, "data"u8))
+                    {
+                        dataSize = chunkSize;
+                        break;
+                    }
+
+                    long paddedSize = (long)chunkSize + (chunkSize & 1);
+                    if (paddedSize > stream.Length - position - 8)
+                    {
+                        break;
+                    }
+
+                    position += 8 + paddedSize;
+                }
+
+                if (byteRate > 0 && dataSize > 0)
+                {
+                    return (long)((double)dataSize / byteRate * 1000.0);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to parse WAV duration metadata for audio preview file: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             return 0;
@@ -793,22 +988,45 @@ namespace AssetStudio.Avalonia.Services
                     }
 
                     var source = prepareSource(token);
-                    token.ThrowIfCancellationRequested();
-                    if (!IsExecutionContextCurrent(executionContext, readCurrentContext, token))
-                    {
-                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
-                    }
-
                     if (source == null)
                     {
                         return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
                     }
 
-                    if (!string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath))
+                    try
                     {
-                        return (
-                            Media: new AudioPreviewMedia(source.ExistingFilePath, source.Extension, source.DurationMs, source.SourceDescription),
-                            OwnsTempFile: false);
+                        token.ThrowIfCancellationRequested();
+                        if (!IsExecutionContextCurrent(executionContext, readCurrentContext, token))
+                        {
+                            if (source.OwnsExistingFilePath && !string.IsNullOrWhiteSpace(source.ExistingFilePath))
+                            {
+                                MediaTempFiles.TryDeleteNow(source.ExistingFilePath);
+                            }
+                            return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath))
+                        {
+                            lock (_gate)
+                            {
+                                if (source.OwnsExistingFilePath && (_disposed || session != Interlocked.Read(ref _sessionId)))
+                                {
+                                    MediaTempFiles.TryDeleteNow(source.ExistingFilePath);
+                                    return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                                }
+                            }
+                            return (
+                                Media: new AudioPreviewMedia(source.ExistingFilePath, source.Extension, source.DurationMs, source.SourceDescription),
+                                OwnsTempFile: source.OwnsExistingFilePath);
+                        }
+                    }
+                    catch
+                    {
+                        if (source.OwnsExistingFilePath && !string.IsNullOrWhiteSpace(source.ExistingFilePath))
+                        {
+                            MediaTempFiles.TryDeleteNow(source.ExistingFilePath);
+                        }
+                        throw;
                     }
 
                     if (source.Data.Length == 0)

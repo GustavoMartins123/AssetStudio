@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -664,14 +665,37 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     public void ClearComputeOutput(GpuComputeBufferHandle buffer)
     {
         var resource = _resources.GetComputeBuffer(buffer);
-        var zeros = new byte[resource.ByteSize];
         uint target = _profile.SupportsShaderStorageBuffers ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER : GlDispatchTable.GL_TEXTURE_BUFFER;
         _gl.BindBuffer(target, resource.GlBuffer);
-        fixed (byte* ptr = zeros)
+        try
         {
-            _gl.BufferSubData(target, 0, resource.ByteSize, ptr);
+            int remaining = resource.ByteSize;
+            int chunkLen = Math.Min(remaining, ZeroFallbackBufferBytes);
+            byte[] zeros = ArrayPool<byte>.Shared.Rent(chunkLen);
+            try
+            {
+                zeros.AsSpan(0, chunkLen).Clear();
+                int offset = 0;
+                fixed (byte* ptr = zeros)
+                {
+                    while (remaining > 0)
+                    {
+                        int writeLen = Math.Min(remaining, chunkLen);
+                        _gl.BufferSubData(target, offset, writeLen, ptr);
+                        offset += writeLen;
+                        remaining -= writeLen;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(zeros);
+            }
         }
-        _gl.BindBuffer(target, 0);
+        finally
+        {
+            _gl.BindBuffer(target, 0);
+        }
     }
 
     public void ClearComputeOutput(GpuTextureHandle texture)
@@ -1919,6 +1943,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height) =>
         _readback.TryQueuePresentationReadback(source, width, height);
+
+    internal bool TryCompletePresentationReadbackInto(Span<byte> destination, ulong timeoutNanoseconds = 0) =>
+        _readback.TryCompletePresentationReadbackInto(destination, timeoutNanoseconds);
 
     internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0) =>
         _readback.TryCompletePresentationReadback(timeoutNanoseconds);

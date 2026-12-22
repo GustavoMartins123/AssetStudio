@@ -262,9 +262,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.ClearBindings();
 
                     int pixelCount = checked(width * height);
-                    var srpHdr = _readback.ReadRawHdrPixelsCopy(_target, width, height);
-                    var srpDepth = _readback.ReadDepthPixels(_depthTexture, width, height);
-                    opaqueColors = ResolveHdrToRgba8(srpHdr, pixelCount, transparent: false);
+                    var srpHdr = _readback.ReadRawHdrPixelsSecondaryView(_target, width, height);
+                    var srpDepth = _readback.ReadDepthPixelsView(_depthTexture, width, height);
+                    if (options.ReuseReadbackBuffer)
+                    {
+                        opaqueColors = _readback.AcquireReadbackBuffer(width, height);
+                        ResolveHdrToRgba8(srpHdr, pixelCount, transparent: false, opaqueColors);
+                    }
+                    else
+                    {
+                        opaqueColors = ResolveHdrToRgba8(srpHdr, pixelCount, transparent: false);
+                    }
 
                     _device.ClearColor(_target, NumericsVector4.Zero);
                     DrawLegacyList(_opaqueGammaScratch, transparentPass: false);
@@ -299,7 +307,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (anyTransparentSamplesCamera)
                     {
-                        _device.UpdateTexture2D(_opaqueCopy.Image, MemoryMarshal.AsBytes(srpHdr.AsSpan()), checked(width * 8));
+                        _device.UpdateTexture2D(_opaqueCopy.Image, MemoryMarshal.AsBytes(srpHdr), checked(width * 8));
                         CopyCameraDepth(depthViews);
                     }
 
@@ -317,8 +325,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (_transparentScratch.Count == 0)
                     {
                         var colors = useHdrTarget
-                            ? _readback.ReadHdrColorPixels(_target, width, height, transparent: false)
-                            : _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                            ? _readback.ReadHdrColorPixels(_target, width, height, transparent: false, reuseBuffer: options.ReuseReadbackBuffer)
+                            : _readback.ReadPresentPixels(_target, width, height, options.ReuseReadbackBuffer);
                         var depth = _readback.ReadDepthPixels(_depthTexture, width, height);
                         return new Scene3DShaderFrame(width, height, colors, depth, rendered);
                     }
@@ -330,8 +338,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
 
                     opaqueColors = useHdrTarget
-                        ? _readback.ReadHdrColorPixels(_target, width, height, transparent: false)
-                        : _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                        ? _readback.ReadHdrColorPixels(_target, width, height, transparent: false, reuseBuffer: options.ReuseReadbackBuffer)
+                        : _readback.ReadPresentPixels(_target, width, height, options.ReuseReadbackBuffer);
                     opaqueDepth = _readback.ReadDepthPixels(_depthTexture, width, height);
                 }
 
@@ -401,13 +409,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         if (anyLinearTransparent)
                         {
-                            transparentColors = _readback.ReadHdrColorPixels(_target, width, height, transparent: true, unblendedDepth: unblendedDepth);
+                            transparentColors = _readback.ReadHdrColorPixels(_target, width, height, transparent: true, unblendedDepth: unblendedDepth, reuseBuffer: options.ReuseReadbackBuffer);
                         }
                         else
                         {
                             var gammaHdr = _readback.ReadRawHdrPixelsView(_target, width, height);
                             int pixelCount = checked(width * height);
-                            transparentColors = new byte[checked(pixelCount * 4)];
+                            transparentColors = options.ReuseReadbackBuffer
+                                ? _readback.AcquireReadbackBuffer(width, height)
+                                : GC.AllocateUninitializedArray<byte>(checked(pixelCount * 4));
                             for (int i = 0; i < pixelCount; i++)
                             {
                                 int o = i * 4;
@@ -421,7 +431,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     else
                     {
-                        transparentColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                        transparentColors = _readback.ReadPresentPixels(_target, width, height, options.ReuseReadbackBuffer);
                         if (unblendedDepth != null) PromoteUnblendedTransparentAlpha(transparentColors, unblendedDepth, promotePartialAlpha: true);
                     }
                 }

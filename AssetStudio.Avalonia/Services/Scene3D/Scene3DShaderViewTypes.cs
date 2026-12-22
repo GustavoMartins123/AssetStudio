@@ -660,7 +660,10 @@ internal sealed class Scene3DShaderTransitionGate
 
     internal static void RequestNonBlockingLohCompaction()
     {
-        GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        BigArrayPool<byte>.TrimLargeBuffers();
+        BigArrayPool<System.Numerics.Vector4>.TrimLargeBuffers();
+        BigArrayPool<float>.TrimLargeBuffers();
+        BigArrayPool<uint>.TrimLargeBuffers();
     }
 }
 

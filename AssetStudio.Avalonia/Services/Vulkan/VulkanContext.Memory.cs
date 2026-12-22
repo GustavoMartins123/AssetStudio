@@ -201,21 +201,43 @@ internal sealed unsafe partial class VulkanContext
             throw new InvalidOperationException($"Invalid SPIR-V magic 0x{magic:X8} (expected 0x07230203).");
         }
 
-        // Copy to a 4-byte-aligned uint[] buffer to guarantee strict alignment on all architectures.
-        uint[] words = new uint[spirvBytes.Length / 4];
-        MemoryMarshal.Cast<byte, uint>(spirvBytes).CopyTo(words);
-
-        fixed (uint* pCode = words)
+        int wordCount = spirvBytes.Length / 4;
+        fixed (byte* pRaw = spirvBytes)
         {
-            var info = new VkShaderModuleCreateInfo
+            if (((nuint)pRaw & 3u) == 0)
             {
-                SType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                CodeSize = (nuint)spirvBytes.Length,
-                PCode = pCode
-            };
-            ulong module = 0;
-            CheckResult(_dev.CreateShaderModule(_device, &info, null, &module), "vkCreateShaderModule");
-            return module;
+                var info = new VkShaderModuleCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    CodeSize = (nuint)spirvBytes.Length,
+                    PCode = (uint*)pRaw
+                };
+                ulong module = 0;
+                CheckResult(_dev.CreateShaderModule(_device, &info, null, &module), "vkCreateShaderModule");
+                return module;
+            }
+        }
+
+        uint[] words = BigArrayPool<uint>.Shared.Rent(wordCount);
+        try
+        {
+            MemoryMarshal.Cast<byte, uint>(spirvBytes).CopyTo(words.AsSpan(0, wordCount));
+            fixed (uint* pCode = words)
+            {
+                var info = new VkShaderModuleCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    CodeSize = (nuint)spirvBytes.Length,
+                    PCode = pCode
+                };
+                ulong module = 0;
+                CheckResult(_dev.CreateShaderModule(_device, &info, null, &module), "vkCreateShaderModule");
+                return module;
+            }
+        }
+        finally
+        {
+            BigArrayPool<uint>.Shared.Return(words);
         }
     }
 

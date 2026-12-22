@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Numerics;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Rules;
@@ -72,21 +71,26 @@ internal static class ResourceAndBindingValidationStage
         ShaderPreviewProgramOperation operation,
         ShaderPreviewRenderTarget? output)
     {
-        foreach (var binding in operation.Stages.SelectMany(stage => stage.Textures))
+        foreach (var stage in operation.Stages)
         {
-            if (ctx.DepthBlitSamples != 0 && binding.Name == ImageEffectPreview.MainTexture)
+            var stageTextures = stage.Textures;
+            for (int t = 0; t < stageTextures.Length; t++)
             {
-                continue;
-            }
-            if (operation.Inputs?.TryGetValue(binding.Name, out var target) == true)
-            {
-                if (binding.Dimension != target.Dimension || target == output || !ctx.RenderedTargets.Contains(target))
+                var binding = stageTextures[t];
+                if (ctx.DepthBlitSamples != 0 && binding.Name == ImageEffectPreview.MainTexture)
                 {
-                    throw new InvalidDataException($"Render target '{target.Name}' is incompatible or unavailable for '{binding.Name}'.");
+                    continue;
                 }
-                continue;
+                if (operation.Inputs?.TryGetValue(binding.Name, out var target) == true)
+                {
+                    if (binding.Dimension != target.Dimension || target == output || !ctx.RenderedTargets.Contains(target))
+                    {
+                        throw new InvalidDataException($"Render target '{target.Name}' is incompatible or unavailable for '{binding.Name}'.");
+                    }
+                    continue;
+                }
+                PrepareTexture(ctx, operation.TextureSource(binding.Name), binding.Dimension);
             }
-            PrepareTexture(ctx, operation.TextureSource(binding.Name), binding.Dimension);
         }
 
         ComputeShaderRules.ValidateStructuredBufferInputs(operation, ctx.WrittenBuffers);
@@ -100,20 +104,30 @@ internal static class ResourceAndBindingValidationStage
 
         if (ctx.Geometry == ShaderPreviewGeometry.ScreenQuad && !ImageEffectPreview.HasAnimatedInput(imageEffect))
         {
-            foreach (string name in operations.OfType<ShaderPreviewProgramOperation>()
-                .SelectMany(operation => operation.Stages.SelectMany(stage => stage.Textures)
-                    .Select(binding => operation.TextureSource(binding.Name))))
+            for (int opIndex = 0; opIndex < operations.Count; opIndex++)
             {
-                if (BuiltInLightingPreview.IsSurfaceTexture(name) || name == BuiltInLightingPreview.CameraDepth ||
-                    (imageEffect == ImageEffectPass.TargetHighlight && name == ScenePostProcessingPreview.HighlightMask) ||
-                    (imageEffect == ImageEffectPass.Bokeh && name == ImageEffectPreview.BokehBlurredColor) ||
-                    (imageEffect == ImageEffectPass.MotionBlur && name == MotionPreview.MotionTexture) ||
-                    (MotionPreview.UsesUnityMotionTexture(imageEffect) && name == MotionPreview.UnityMotionTexture) ||
-                    (imageEffect == ImageEffectPass.ScreenSpaceReflection && name == ScreenSpaceReflectionPreview.CameraReflections) ||
-                    (imageEffect == ImageEffectPass.SkinDeformation && MotionPreview.IsSkinTexture(name)) ||
-                    (ctx.LightingPass == BuiltInLightingPass.CollectShadows && name == BuiltInLightingPreview.ShadowMap))
+                if (operations[opIndex] is not ShaderPreviewProgramOperation operation)
                 {
-                    cameraTextures.Add(name);
+                    continue;
+                }
+                foreach (var stage in operation.Stages)
+                {
+                    var stageTextures = stage.Textures;
+                    for (int t = 0; t < stageTextures.Length; t++)
+                    {
+                        string name = operation.TextureSource(stageTextures[t].Name);
+                        if (BuiltInLightingPreview.IsSurfaceTexture(name) || name == BuiltInLightingPreview.CameraDepth ||
+                            (imageEffect == ImageEffectPass.TargetHighlight && name == ScenePostProcessingPreview.HighlightMask) ||
+                            (imageEffect == ImageEffectPass.Bokeh && name == ImageEffectPreview.BokehBlurredColor) ||
+                            (imageEffect == ImageEffectPass.MotionBlur && name == MotionPreview.MotionTexture) ||
+                            (MotionPreview.UsesUnityMotionTexture(imageEffect) && name == MotionPreview.UnityMotionTexture) ||
+                            (imageEffect == ImageEffectPass.ScreenSpaceReflection && name == ScreenSpaceReflectionPreview.CameraReflections) ||
+                            (imageEffect == ImageEffectPass.SkinDeformation && MotionPreview.IsSkinTexture(name)) ||
+                            (ctx.LightingPass == BuiltInLightingPass.CollectShadows && name == BuiltInLightingPreview.ShadowMap))
+                        {
+                            cameraTextures.Add(name);
+                        }
+                    }
                 }
             }
 
@@ -128,20 +142,29 @@ internal static class ResourceAndBindingValidationStage
 
         if (ctx.SceneCameraTextures && !ctx.IsBuiltInPipeline && ctx.PipelineProvider.Kind != RenderPipelineKind.Hdrp)
         {
-            foreach (var draw in operations.OfType<ShaderPreviewDraw>())
+            for (int opIndex = 0; opIndex < operations.Count; opIndex++)
             {
-                foreach (var binding in draw.Pass.Stages.SelectMany(stage => stage.Textures))
+                if (operations[opIndex] is not ShaderPreviewDraw draw)
                 {
-                    if (binding.Dimension != ShaderPreviewTextureDimension.Texture2D || draw.Inputs?.ContainsKey(binding.Name) == true)
+                    continue;
+                }
+                foreach (var stage in draw.Pass.Stages)
+                {
+                    var stageTextures = stage.Textures;
+                    for (int t = 0; t < stageTextures.Length; t++)
                     {
-                        continue;
-                    }
+                        var binding = stageTextures[t];
+                        if (binding.Dimension != ShaderPreviewTextureDimension.Texture2D || draw.Inputs?.ContainsKey(binding.Name) == true)
+                        {
+                            continue;
+                        }
 
-                    string name = draw.TextureSource(binding.Name);
-                    if (!ctx.Textures.ContainsKey(name)
-                        && (UrpPipelineRules.IsCameraDepthInput(name) || UrpPipelineRules.IsCameraColorInput(name, ctx.TextureSlots, ctx.Reader)))
-                    {
-                        cameraTextures.Add(name);
+                        string name = draw.TextureSource(binding.Name);
+                        if (!ctx.Textures.ContainsKey(name)
+                            && (UrpPipelineRules.IsCameraDepthInput(name) || UrpPipelineRules.IsCameraColorInput(name, ctx.TextureSlots, ctx.Reader)))
+                        {
+                            cameraTextures.Add(name);
+                        }
                     }
                 }
             }
@@ -247,15 +270,27 @@ internal static class ResourceAndBindingValidationStage
 
     private static void PrepareTexelSizeCompanions(ShaderPreparationContext ctx, ShaderPreviewDraw draw, LegacyShaderPreviewPass pass)
     {
-        foreach (string name in pass.Stages.SelectMany(stage => stage.Buffers).SelectMany(buffer => buffer.Parameters)
-            .Select(parameter => parameter.Name).Where(name => name.EndsWith("_TexelSize", StringComparison.Ordinal)))
+        foreach (var stage in pass.Stages)
         {
-            string slot = name[..^"_TexelSize".Length];
-            string textureName = draw.TextureSource(slot);
-            if (draw.Inputs?.ContainsKey(slot) != true && !ctx.Textures.ContainsKey(textureName) && !ctx.Captures.Contains(textureName) &&
-                (ctx.Reader.TextureDefaults.ContainsKey(textureName) || ctx.TextureSlots.ContainsKey(textureName)))
+            var buffers = stage.Buffers;
+            for (int b = 0; b < buffers.Length; b++)
             {
-                PrepareTexture(ctx, textureName, ShaderPreviewTextureDimension.Texture2D);
+                var parameters = buffers[b].Parameters;
+                for (int p = 0; p < parameters.Length; p++)
+                {
+                    string name = parameters[p].Name;
+                    if (!name.EndsWith("_TexelSize", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    string slot = name[..^"_TexelSize".Length];
+                    string textureName = draw.TextureSource(slot);
+                    if (draw.Inputs?.ContainsKey(slot) != true && !ctx.Textures.ContainsKey(textureName) && !ctx.Captures.Contains(textureName) &&
+                        (ctx.Reader.TextureDefaults.ContainsKey(textureName) || ctx.TextureSlots.ContainsKey(textureName)))
+                    {
+                        PrepareTexture(ctx, textureName, ShaderPreviewTextureDimension.Texture2D);
+                    }
+                }
             }
         }
     }
