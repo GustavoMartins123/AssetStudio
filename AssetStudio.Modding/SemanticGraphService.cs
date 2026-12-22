@@ -2455,6 +2455,10 @@ namespace AssetStudio.Modding
                         {
                             materializationResults[j] = MaterializeReferenceObjectsForConnectionFiles(assetsManager, filesForSource);
                         }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
                         catch (Exception ex)
                         {
                             Interlocked.CompareExchange(ref sourceExceptions[j], ex, null);
@@ -2487,6 +2491,10 @@ namespace AssetStudio.Modding
                         try
                         {
                             perFileRelations[flatIndex] = BuildAssetReferenceIndexForFile(entry.File).SemanticRelations;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
                         }
                         catch (Exception ex)
                         {
@@ -2602,11 +2610,17 @@ namespace AssetStudio.Modding
                                 stagingSession.FlushBatch(mergedRelations, clearBatch: true);
                             }
                         }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
                         catch (Exception ex)
                         {
                             failedSources.Add(sourcePath);
                             diagnostics.FailedSources++;
-                            Logger.Warning($"Failed to build connections for {Path.GetFileName(sourcePath)}: {ex.Message}");
+                            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: sourcePath);
+                            Logger.Warning(
+                                $"[{classified.Code}] Failed to build connections for {Path.GetFileName(sourcePath)}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
                         finally
                         {
@@ -2618,17 +2632,24 @@ namespace AssetStudio.Modding
                 {
                     throw;
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
                     throw;
                 }
+                catch (AggregateException agg) when (TryExtractCancellationException(agg, cancellationToken, out var canceledEx))
+                {
+                    throw canceledEx;
+                }
                 catch (Exception ex)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
+                    var summary = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
                     foreach (var sourcePath in batch)
                     {
                         failedSources.Add(sourcePath);
                         diagnostics.FailedSources++;
-                        Logger.Warning($"Failed to load/build connections for {Path.GetFileName(sourcePath)} in batch: {ex.Message}");
+                        Logger.Warning(
+                            $"[{classified.Code}] Failed to load/build connections for {Path.GetFileName(sourcePath)} in batch: {summary}");
                     }
                     for (var j = 0; j < batch.Count; j++)
                     {
@@ -2658,6 +2679,49 @@ namespace AssetStudio.Modding
             }
 
             return new LazyConnectionBuildResult(mergedRelations, diagnostics);
+        }
+
+        private static bool TryExtractCancellationException(
+            AggregateException aggregate,
+            CancellationToken cancellationToken,
+            out OperationCanceledException canceled)
+        {
+            var flattened = aggregate.Flatten();
+            OperationCanceledException? firstCanceled = null;
+            OperationCanceledException? firstCancelledToken = null;
+            var allCanceled = flattened.InnerExceptions.Count > 0;
+
+            for (var k = 0; k < flattened.InnerExceptions.Count; k++)
+            {
+                if (flattened.InnerExceptions[k] is OperationCanceledException oce)
+                {
+                    firstCanceled ??= oce;
+                    if (firstCancelledToken == null
+                        && (cancellationToken.IsCancellationRequested || oce.CancellationToken.IsCancellationRequested))
+                    {
+                        firstCancelledToken = oce;
+                    }
+                }
+                else
+                {
+                    allCanceled = false;
+                }
+            }
+
+            if (allCanceled && firstCanceled != null)
+            {
+                canceled = firstCanceled;
+                return true;
+            }
+
+            if (firstCancelledToken != null)
+            {
+                canceled = firstCancelledToken;
+                return true;
+            }
+
+            canceled = null!;
+            return false;
         }
 
         private static SourceConnectionMaterializationResult MaterializeReferenceObjectsForConnectionFiles(

@@ -457,8 +457,11 @@ namespace AssetStudio
                         visitedFileNames.Add(fn);
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: path);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed to normalize Addressables candidate path '{path}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -829,8 +832,11 @@ namespace AssetStudio
                 fullPath = Path.GetFullPath(bundlePath);
                 fi = new FileInfo(fullPath);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: bundlePath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to inspect UnityFS bundle metadata '{bundlePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
 
@@ -991,8 +997,11 @@ namespace AssetStudio
                 }
                 return nodeNames.Length > 0;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to read UnityFS directory node names from '{fullPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
         }
@@ -1152,6 +1161,9 @@ namespace AssetStudio
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: directory);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to enumerate Addressables catalog files in '{directory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1192,8 +1204,11 @@ namespace AssetStudio
                 fullPath = Path.GetFullPath(catalogPath);
                 fileInfo = new FileInfo(fullPath);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: catalogPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to inspect Addressables catalog metadata for '{catalogPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
 
@@ -1222,8 +1237,11 @@ namespace AssetStudio
                         isBinary = true;
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullPath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed to probe binary header of Addressables catalog '{fullPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -1256,8 +1274,11 @@ namespace AssetStudio
                 fullPath = Path.GetFullPath(catalogPath);
                 fileInfo = new FileInfo(fullPath);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: catalogPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to inspect Addressables catalog metadata for block512 scan '{catalogPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return 0;
             }
 
@@ -1385,8 +1406,11 @@ namespace AssetStudio
 
                 return added;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: catalogPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to parse Addressables JSON catalog block512 tokens for '{catalogPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return 0;
             }
         }
@@ -1741,8 +1765,11 @@ namespace AssetStudio
                 catalog = parsed;
                 return true;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: catalogPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to parse Addressables JSON catalog '{catalogPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
         }
@@ -1767,8 +1794,11 @@ namespace AssetStudio
 
                 return catalog != null;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: catalogPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to parse Addressables binary catalog '{catalogPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
         }
@@ -2708,8 +2738,11 @@ namespace AssetStudio
             {
                 fullPath = Path.GetFullPath(candidatePath);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: candidatePath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to normalize Addressables candidate path '{candidatePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
 

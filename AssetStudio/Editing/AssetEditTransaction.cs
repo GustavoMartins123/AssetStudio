@@ -2861,7 +2861,7 @@ public static class AssetEditTransaction
             FailureReason = failureReason,
             Entries = entries.ToArray()
         };
-        TryPersistJournalAtomicBestEffort(current, fullJournalDir, symlinkProbe);
+        Exception? rollingBackPersistError = TryPersistJournalAtomicBestEffort(current, fullJournalDir, symlinkProbe);
 
         int cleanedTemps = CleanupStagedTempFiles(entries, rootDir, symlinkProbe);
         cleanedTemps += CleanupLeftoverRestoreTempFiles(entries, journal.TransactionId, rootDir, symlinkProbe);
@@ -3143,13 +3143,38 @@ public static class AssetEditTransaction
         }
 
         // Preserve backup folder untouched whenever manual recovery is required!
+        if (rollingBackPersistError != null)
+        {
+            var persistDiag = DiagnosticExceptionClassifier.Classify(
+                rollingBackPersistError,
+                AssetOperationStage.Write,
+                filePath: fullJournalDir,
+                isRecoveryOperation: true);
+            manualInstructions.Add(
+                $"[{persistDiag.Code}] Failed to persist RollingBack journal state in '{fullJournalDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(rollingBackPersistError)}");
+        }
+
         AssetEditTransactionJournal recoveryRequired = WithStateTransition(current, TransactionJournalState.RecoveryRequired, nowUtc()) with
         {
             BackupsPruned = false,
             ManualRecoveryInstructions = manualInstructions.AsReadOnly(),
             Entries = entries.ToArray()
         };
-        TryPersistJournalAtomicBestEffort(recoveryRequired, fullJournalDir, symlinkProbe);
+        Exception? recoveryPersistError = TryPersistJournalAtomicBestEffort(recoveryRequired, fullJournalDir, symlinkProbe);
+        if (recoveryPersistError != null)
+        {
+            var persistDiag = DiagnosticExceptionClassifier.Classify(
+                recoveryPersistError,
+                AssetOperationStage.Write,
+                filePath: fullJournalDir,
+                isRecoveryOperation: true);
+            manualInstructions.Add(
+                $"[{persistDiag.Code}] Failed to persist RecoveryRequired journal state in '{fullJournalDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(recoveryPersistError)}");
+            recoveryRequired = recoveryRequired with
+            {
+                ManualRecoveryInstructions = manualInstructions.AsReadOnly()
+            };
+        }
 
         return new RollbackOutcome(
             Success: false,
@@ -3278,7 +3303,7 @@ public static class AssetEditTransaction
         }
     }
 
-    private static void TryPersistJournalAtomicBestEffort(
+    private static Exception? TryPersistJournalAtomicBestEffort(
         AssetEditTransactionJournal journal,
         string fullJournalDir,
         Func<string, SymlinkProbeResult>? symlinkProbe)
@@ -3286,10 +3311,19 @@ public static class AssetEditTransaction
         try
         {
             PersistJournalAtomic(journal, fullJournalDir, symlinkProbe);
+            return null;
         }
-        catch
+        catch (Exception ex)
         {
-            // Keep prior durable journal state intact if persistence fails during emergency rollback.
+            var classified = DiagnosticExceptionClassifier.Classify(
+                ex,
+                AssetOperationStage.Write,
+                filePath: fullJournalDir,
+                isRecoveryOperation: true);
+            Logger.Error(
+                $"[{classified.Code}] Failed to persist edit transaction journal '{journal.TransactionId}' during recovery ({journal.State}) in '{fullJournalDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}",
+                ex);
+            return ex;
         }
     }
 

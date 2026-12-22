@@ -924,7 +924,17 @@ public static class ModPatchManager
                 {
                     TransactionalWriteJournal.Transition(walRecord, WriteJournalState.RolledBack, failureReason: "Failed during preparation/backup.");
                 }
-                catch { }
+                catch (Exception transEx)
+                {
+                    var classified = DiagnosticExceptionClassifier.Classify(
+                        transEx,
+                        AssetOperationStage.Write,
+                        filePath: walRecord.JournalFilePath,
+                        isRecoveryOperation: true);
+                    Logger.Error(
+                        $"[{classified.Code}] Failed to transition mod patch journal to RolledBack during preparation cleanup for '{manifest.Id}' ({walRecord.JournalFilePath}): {DiagnosticExceptionClassifier.FormatCompactSummary(transEx)}",
+                        transEx);
+                }
             }
             TryDeleteDirectory(backupDir);
             throw;
@@ -1100,12 +1110,23 @@ public static class ModPatchManager
                             failureReason: applyEx.Message,
                             note: "Rolled back all applied files to pre-mod SHA-256.");
                     }
-                    catch { }
+                    catch (Exception transEx)
+                    {
+                        var classified = DiagnosticExceptionClassifier.Classify(
+                            transEx,
+                            AssetOperationStage.Write,
+                            filePath: walRecord.JournalFilePath,
+                            isRecoveryOperation: true);
+                        Logger.Error(
+                            $"[{classified.Code}] Failed to transition mod patch journal to RolledBack for '{manifest.Id}' ({walRecord.JournalFilePath}): {DiagnosticExceptionClassifier.FormatCompactSummary(transEx)}",
+                            transEx);
+                    }
                 }
                 TryDeleteDirectory(backupDir);
                 throw;
             }
 
+            Exception? recoveryTransitionError = null;
             if (walRecord != null)
             {
                 try
@@ -1117,11 +1138,26 @@ public static class ModPatchManager
                         manualRecoveryInstructions: rollbackErrors.Select(static e => e.Message).ToArray(),
                         note: "Rollback encountered errors; backup preserved.");
                 }
-                catch { }
+                catch (Exception transEx)
+                {
+                    recoveryTransitionError = transEx;
+                    var classified = DiagnosticExceptionClassifier.Classify(
+                        transEx,
+                        AssetOperationStage.Write,
+                        filePath: walRecord.JournalFilePath,
+                        isRecoveryOperation: true);
+                    Logger.Error(
+                        $"[{classified.Code}] Failed to transition mod patch journal to RecoveryRequired for '{manifest.Id}' ({walRecord.JournalFilePath}): {DiagnosticExceptionClassifier.FormatCompactSummary(transEx)}",
+                        transEx);
+                }
             }
 
-            var allErrors = new List<Exception>(rollbackErrors.Count + 1) { applyEx };
+            var allErrors = new List<Exception>(rollbackErrors.Count + (recoveryTransitionError != null ? 2 : 1)) { applyEx };
             allErrors.AddRange(rollbackErrors);
+            if (recoveryTransitionError != null)
+            {
+                allErrors.Add(recoveryTransitionError);
+            }
             throw new AggregateException(
                 $"Mod apply failed and rollback encountered errors. Backup preserved at '{backupDir}'.",
                 allErrors);
@@ -1130,7 +1166,16 @@ public static class ModPatchManager
         // Post-commit cleanup outside rollback try/catch so journal deletion errors never roll back a committed install
         if (File.Exists(journalPath))
         {
-            try { File.Delete(journalPath); } catch { }
+            try
+            {
+                File.Delete(journalPath);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: journalPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to remove committed mod patch journal '{journalPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
         }
 
         return new ModApplyResult(

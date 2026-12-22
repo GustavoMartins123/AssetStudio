@@ -223,8 +223,11 @@ namespace AssetStudio.Analysis
                     {
                         throw;
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullPath);
+                        Logger.Warning(
+                            $"[{classified.Code}] Skipped unreadable file '{fullPath}' during duplicate detection: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         continue;
                     }
 

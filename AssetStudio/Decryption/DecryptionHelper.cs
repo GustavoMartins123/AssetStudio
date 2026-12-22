@@ -1646,8 +1646,11 @@ namespace AssetStudio
                     return true;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: catalogPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to read Addressables decryption token from catalog '{catalogPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             return false;
@@ -1673,9 +1676,11 @@ namespace AssetStudio
                     ParseCatalog(catalogPaths[i]);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Ignore errors locating catalog
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: filePath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to locate Addressables catalog for '{filePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1704,8 +1709,11 @@ namespace AssetStudio
                     TryAdd(candidate);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: directory);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to enumerate Addressables catalog candidates in '{directory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1825,9 +1833,11 @@ namespace AssetStudio
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Ignore catalog parsing errors
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to parse Addressables catalog '{fullPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 

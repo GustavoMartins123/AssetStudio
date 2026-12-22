@@ -694,8 +694,11 @@ namespace AssetStudio
             {
                 gameDirs = Directory.GetDirectories(CacheBaseDirectory);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: CacheBaseDirectory);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to enumerate decompressed cache root '{CacheBaseDirectory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return result;
             }
 
@@ -706,8 +709,11 @@ namespace AssetStudio
                 {
                     bundleDirs = Directory.GetDirectories(gameDir);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: gameDir);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed to enumerate decompressed cache game directory '{gameDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     continue;
                 }
 
@@ -831,8 +837,11 @@ namespace AssetStudio
 
                 return true;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: manifestPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to validate decompressed cache entry '{manifestPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 manifest = null;
                 actualBlocksLength = 0;
                 return false;

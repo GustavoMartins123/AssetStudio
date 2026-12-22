@@ -266,8 +266,11 @@ public sealed class AssemblyExplorerService
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dir);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to enumerate managed assemblies in '{dir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1802,8 +1805,16 @@ public static class ScriptUsageLookupService
                     {
                         throw;
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        var classified = DiagnosticExceptionClassifier.Classify(
+                            ex,
+                            AssetOperationStage.Read,
+                            filePath: candidate.SerializedFileName,
+                            pathId: candidate.PathID,
+                            assetType: nameof(ClassIDType.MonoScript));
+                        Logger.Warning(
+                            $"[{classified.Code}] Lazy MonoScript verification failed for '{candidate.SerializedFileName}' (PathID {candidate.PathID}); falling back to handle match: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     }
                 }
 
@@ -1856,8 +1867,11 @@ public static class ScriptUsageLookupService
                 {
                     throw;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
+                    Logger.Warning(
+                        $"[{classified.Code}] Semantic cache lookup failed for script '{scriptUid}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     continue;
                 }
 

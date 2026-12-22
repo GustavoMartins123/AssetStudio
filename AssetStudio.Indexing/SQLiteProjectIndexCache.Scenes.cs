@@ -1152,14 +1152,28 @@ namespace AssetStudio.Indexing
                             return dbPath;
                         }
                     }
-                    catch
+                    catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
                     {
                         lease.MarkUnhealthy();
                     }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        lease.MarkUnhealthy();
+                        RecordClassifiedException("SqliteIndex", dbPath, ex);
+                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
+                        Logger.Warning(
+                            $"[{classified.Code}] Failed querying Projects table in '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    }
                 }
-                catch
+                catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
                 {
-                    // Skip unreadable cache databases
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    RecordClassifiedException("SqliteIndex", dbPath, ex);
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Skipping unreadable SQLite index cache database '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 

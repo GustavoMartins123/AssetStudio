@@ -1045,8 +1045,11 @@ public sealed class CSharpProjectExporterService
                         il2cppMonoBehaviourSchemas[key] = schema;
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Decoding, filePath: asmMeta.FilePath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed to extract IL2CPP MonoBehaviour stub schemas from '{asmMeta.FilePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     il2cppMonoBehaviourSchemas = null;
                 }
             }
@@ -3421,7 +3424,7 @@ public sealed class CSharpProjectExporterService
     private static string BuildFailedTypeStub(string assemblyName, string ns, string className, string errorMessage)
     {
         var fullName = string.IsNullOrWhiteSpace(ns) ? className : $"{ns}.{className}";
-        var safeError = (errorMessage ?? "Unknown error").Replace("\r", " ").Replace("\n", " ");
+        var safeError = (string.IsNullOrWhiteSpace(errorMessage) ? "No diagnostic message provided." : errorMessage).Replace("\r", " ").Replace("\n", " ");
         var sb = new StringBuilder();
         sb.AppendLine("// RecoveryKind: Unavailable");
         sb.AppendLine("// SourceOrigin: Unknown");

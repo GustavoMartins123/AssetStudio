@@ -74,8 +74,13 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
                 }
                 catch (Exception ex)
                 {
-                    manager.LogError($"Error loading file {nextFile}: {ex.Message}", ex);
-                    manager.ReportFileReadFailure(context, AssetLoadDiagnostics.FromException(ex, nextFile, AssetOperationStage.Read));
+                    bool alreadyRecorded = DiagnosticExceptionClassifier.IsRecorded(ex);
+                    DiagnosticExceptionClassifier.MarkRecorded(ex);
+                    if (!alreadyRecorded)
+                    {
+                        manager.LogError($"Error loading file {nextFile}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}", ex);
+                        manager.ReportFileReadFailure(context, AssetLoadDiagnostics.FromException(ex, nextFile, AssetOperationStage.Read));
+                    }
                 }
             }
 

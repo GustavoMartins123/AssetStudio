@@ -1781,9 +1781,15 @@ namespace AssetStudio.Indexing
                     }
                 }
             }
-            catch (SqliteException)
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 1)
             {
                 // Older DB without SourceFileExternals; safely skip dependent path collection.
+            }
+            catch (SqliteException ex)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: conn.DataSource);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to query SourceFileExternals for dependent paths: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 

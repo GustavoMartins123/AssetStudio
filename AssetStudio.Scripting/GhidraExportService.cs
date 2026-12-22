@@ -128,11 +128,12 @@ public sealed class GhidraExportService
         }
         catch (Exception ex)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Export, filePath: options.OutputDirectory);
             return new GhidraExportResult
             {
                 Success = false,
                 OutputDirectory = options.OutputDirectory,
-                ErrorMessage = ex.Message
+                ErrorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
             };
         }
     }

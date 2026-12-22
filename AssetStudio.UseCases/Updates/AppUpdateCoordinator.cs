@@ -269,11 +269,12 @@ public sealed class AppUpdateCoordinator : IDisposable
         }
         catch (Exception ex)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
             AppUpdateSnapshot errSnap;
             lock (_stateLock)
             {
                 _downloadProgress = null;
-                _errorMessage = ex.Message;
+                _errorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
                 _stage = AppUpdateSessionStage.Error;
                 errSnap = BuildSnapshotLocked();
             }
@@ -397,12 +398,26 @@ public sealed class AppUpdateCoordinator : IDisposable
             shutdownApplication?.Invoke();
             return plan;
         }
+        catch (OperationCanceledException)
+        {
+            AppUpdateSnapshot cancelSnap;
+            lock (_stateLock)
+            {
+                _errorMessage = null;
+                _stage = _stagedManifest != null ? AppUpdateSessionStage.StagedPendingRestart : AppUpdateSessionStage.Idle;
+                cancelSnap = BuildSnapshotLocked();
+            }
+
+            RaiseStateChanged(cancelSnap);
+            throw;
+        }
         catch (Exception ex)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
             AppUpdateSnapshot errSnap;
             lock (_stateLock)
             {
-                _errorMessage = ex.Message;
+                _errorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
                 _stage = _stagedManifest != null ? AppUpdateSessionStage.StagedPendingRestart : AppUpdateSessionStage.Error;
                 errSnap = BuildSnapshotLocked();
             }
@@ -448,8 +463,11 @@ public sealed class AppUpdateCoordinator : IDisposable
                 settings.LastUpdateCheckUtc = DateTime.UtcNow;
                 SafeSaveSettings(settings);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to persist last update check timestamp: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             if (latest == null || latest.Version <= _environment.CurrentVersion)
@@ -523,10 +541,12 @@ public sealed class AppUpdateCoordinator : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
+            var errorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
             AppUpdateSnapshot errSnap;
             lock (_stateLock)
             {
-                _errorMessage = ex.Message;
+                _errorMessage = errorMessage;
                 _stage = _stagedManifest != null ? AppUpdateSessionStage.StagedPendingRestart : AppUpdateSessionStage.Error;
                 errSnap = BuildSnapshotLocked();
             }
@@ -538,7 +558,7 @@ public sealed class AppUpdateCoordinator : IDisposable
                 LatestRelease: null,
                 AssetSelection: null,
                 StagedManifest: _stagedManifest,
-                ErrorMessage: ex.Message);
+                ErrorMessage: errorMessage);
         }
         finally
         {
@@ -625,8 +645,11 @@ public sealed class AppUpdateCoordinator : IDisposable
         {
             return _loadSettings() ?? new AppSettings();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to load app settings for update coordinator; using defaults: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return new AppSettings();
         }
     }
@@ -637,8 +660,11 @@ public sealed class AppUpdateCoordinator : IDisposable
         {
             _saveSettings(settings);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to save app settings for update coordinator: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 

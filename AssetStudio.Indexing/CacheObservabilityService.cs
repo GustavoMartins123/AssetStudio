@@ -126,9 +126,6 @@ namespace AssetStudio.Indexing
     /// </summary>
     public sealed class CacheObservabilityService
     {
-        private const int Win32ErrorDiskFullHResult = unchecked((int)0x80070070);
-        private const int Win32ErrorHandleDiskFullHResult = unchecked((int)0x80070027);
-        private const int PosixErrorNoSpace = 28;
         private const int SqliteErrorGeneric = 1;
         private const int SqliteErrorPerm = 3;
         private const int SqliteErrorBusy = 5;
@@ -270,8 +267,12 @@ namespace AssetStudio.Indexing
         internal static bool IsDiskFullException(Exception exception, out int? errorCode)
         {
             errorCode = null;
-            for (Exception? cursor = exception; cursor != null; cursor = cursor.InnerException)
+            int? ioDiskFullCode = null;
+            var chain = EnumerateExceptionChain(exception);
+
+            for (int i = 0; i < chain.Count; i++)
             {
+                var cursor = chain[i];
                 if (cursor is SqliteException sqliteEx
                     && (sqliteEx.SqliteErrorCode == SqliteErrorFull || sqliteEx.SqliteExtendedErrorCode == SqliteErrorFull))
                 {
@@ -279,27 +280,97 @@ namespace AssetStudio.Indexing
                     return true;
                 }
 
-                if (cursor is IOException ioEx)
+                if (ioDiskFullCode == null && cursor is IOException ioEx)
                 {
-                    var hr = ioEx.HResult;
-                    var low16 = hr & 0xFFFF;
-                    if (hr == Win32ErrorDiskFullHResult
-                        || hr == Win32ErrorHandleDiskFullHResult
-                        || hr == PosixErrorNoSpace
-                        || low16 == 0x0070
-                        || low16 == 0x0027
-                        || (!string.IsNullOrEmpty(ioEx.Message)
-                            && (ioEx.Message.Contains("not enough space", StringComparison.OrdinalIgnoreCase)
-                                || ioEx.Message.Contains("no space left", StringComparison.OrdinalIgnoreCase)
-                                || ioEx.Message.Contains("disk full", StringComparison.OrdinalIgnoreCase))))
+                    var low16 = ioEx.HResult & 0xFFFF;
+                    if (low16 is 0x0070 or 0x0027)
                     {
-                        errorCode = hr;
-                        return true;
+                        ioDiskFullCode = ioEx.HResult;
                     }
                 }
             }
 
+            if (ioDiskFullCode.HasValue)
+            {
+                errorCode = ioDiskFullCode.Value;
+                return true;
+            }
+
+            if (DiagnosticExceptionClassifier.IsDiskFullException(exception))
+            {
+                for (int i = 0; i < chain.Count; i++)
+                {
+                    var cursor = chain[i];
+                    if (!DiagnosticExceptionClassifier.IsDiskFullException(cursor))
+                    {
+                        continue;
+                    }
+
+                    bool hasDiskFullChild = cursor.InnerException != null
+                        && DiagnosticExceptionClassifier.IsDiskFullException(cursor.InnerException);
+                    if (!hasDiskFullChild && cursor is AggregateException agg)
+                    {
+                        for (int j = 0; j < agg.InnerExceptions.Count; j++)
+                        {
+                            var child = agg.InnerExceptions[j];
+                            if (child != null && DiagnosticExceptionClassifier.IsDiskFullException(child))
+                            {
+                                hasDiskFullChild = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!hasDiskFullChild)
+                    {
+                        errorCode = cursor is SqliteException sqliteEx ? sqliteEx.SqliteErrorCode : cursor.HResult;
+                        return true;
+                    }
+                }
+
+                errorCode = exception.HResult;
+                return true;
+            }
+
             return false;
+        }
+
+        private static List<Exception> EnumerateExceptionChain(Exception root)
+        {
+            var list = new List<Exception>();
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+            var stack = new Stack<Exception>();
+            stack.Push(root);
+
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                if (!visited.Add(current))
+                {
+                    continue;
+                }
+
+                list.Add(current);
+
+                if (current is AggregateException agg)
+                {
+                    for (int i = agg.InnerExceptions.Count - 1; i >= 0; i--)
+                    {
+                        var child = agg.InnerExceptions[i];
+                        if (child != null)
+                        {
+                            stack.Push(child);
+                        }
+                    }
+                }
+
+                if (current.InnerException != null)
+                {
+                    stack.Push(current.InnerException);
+                }
+            }
+
+            return list;
         }
 
         internal static bool IsSqliteCorruption(SqliteException ex)

@@ -1446,16 +1446,53 @@ namespace AssetStudio.Modding
             IReadOnlyList<string> exportErrors,
             IReadOnlyList<string>? loggedErrors = null)
         {
-            var loadErrors = loggedErrors ?? Array.Empty<string>();
-            if (loadErrors.Count == 0 && (exportErrors == null || exportErrors.Count == 0))
+            var rawLoadErrors = loggedErrors ?? Array.Empty<string>();
+            var rawExportErrors = exportErrors ?? Array.Empty<string>();
+            if (rawLoadErrors.Count == 0 && rawExportErrors.Count == 0)
             {
                 return null;
             }
 
+            var seenErrors = new HashSet<string>(StringComparer.Ordinal);
+            var loadErrors = new List<string>(rawLoadErrors.Count);
+            for (int i = 0; i < rawLoadErrors.Count; i++)
+            {
+                var entry = rawLoadErrors[i];
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                if (seenErrors.Add(entry.Trim()))
+                {
+                    loadErrors.Add(entry);
+                }
+            }
+
+            var dedupExportErrors = new List<string>(rawExportErrors.Count);
+            for (int i = 0; i < rawExportErrors.Count; i++)
+            {
+                var entry = rawExportErrors[i];
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                if (seenErrors.Add(entry.Trim()))
+                {
+                    dedupExportErrors.Add(entry);
+                }
+            }
+
+            if (loadErrors.Count == 0 && dedupExportErrors.Count == 0)
+            {
+                return null;
+            }
+
+            var errorReportPath = Path.Combine(savePath, "errors.txt");
             try
             {
                 Directory.CreateDirectory(savePath);
-                var errorReportPath = Path.Combine(savePath, "errors.txt");
                 using (var writer = new StreamWriter(errorReportPath, false, Encoding.UTF8))
                 {
                     var identity = ExportBuildIdentity.Resolve(typeof(AssetExportService).Assembly);
@@ -1480,22 +1517,25 @@ namespace AssetStudio.Modding
                         }
                     }
 
-                    if (exportErrors != null && exportErrors.Count > 0)
+                    if (dedupExportErrors.Count > 0)
                     {
-                        writer.WriteLine($"Export errors ({exportErrors.Count})");
+                        writer.WriteLine($"Export errors ({dedupExportErrors.Count})");
                         writer.WriteLine(new string('=', 80));
-                        for (int i = 0; i < exportErrors.Count; i++)
+                        for (int i = 0; i < dedupExportErrors.Count; i++)
                         {
                             writer.WriteLine($"[{i + 1}]");
-                            writer.WriteLine(exportErrors[i]);
+                            writer.WriteLine(dedupExportErrors[i]);
                             writer.WriteLine();
                         }
                     }
                 }
                 return errorReportPath;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: errorReportPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to write export error report '{errorReportPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return null;
             }
         }
@@ -2791,10 +2831,16 @@ namespace AssetStudio.Modding
                     {
                         forceFlushCurrent = true;
                         Interlocked.Increment(ref failed);
-                        var error = $"Export GameObject:{gameObject.m_Name} error";
+                        var classified = DiagnosticExceptionClassifier.Classify(
+                            ex,
+                            AssetOperationStage.Export,
+                            filePath: gameObject.assetsFile?.originalPath ?? gameObject.assetsFile?.fullName,
+                            pathId: gameObject.m_PathID,
+                            assetType: nameof(ClassIDType.GameObject));
+                        var error = $"Export GameObject:{gameObject.m_Name} error [{classified.Code}]";
                         errorQueue.Enqueue($"{error}{Environment.NewLine}{ex}");
                         Logger.Error(error, ex);
-                        statusUpdate?.Invoke($"Error exporting {gameObject.m_Name}: {ex.Message}");
+                        statusUpdate?.Invoke($"Error exporting {gameObject.m_Name}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     }
                     finally
                     {
@@ -2861,6 +2907,14 @@ namespace AssetStudio.Modding
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or UnauthorizedAccessException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(
+                    ex,
+                    AssetOperationStage.Decoding,
+                    filePath: audioClip.assetsFile?.originalPath ?? audioClip.assetsFile?.fullName,
+                    pathId: audioClip.m_PathID,
+                    assetType: nameof(ClassIDType.AudioClip));
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to convert AudioClip '{audioClip.m_Name}' (PathID {audioClip.m_PathID}) to WAV: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return null;
             }
         }

@@ -145,8 +145,11 @@ public sealed class ProjectAnalysisService
                 Directory.Delete(targetFull, recursive: true);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: projectRoot);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete project analysis cache for '{projectRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -313,16 +316,50 @@ public sealed class ProjectAnalysisService
             cancellationToken.ThrowIfCancellationRequested();
 
             // Import Il2CppDumper artifacts (streaming, OOM-safe)
-            var scriptIndex = await Task.Run(
-                () => _dumperImporter.ImportArtifacts(fullRoot, detection.Il2CppDumperArtifactPaths, warnings, cancellationToken),
-                cancellationToken).ConfigureAwait(false);
+            Il2CppScriptIndex scriptIndex;
+            try
+            {
+                scriptIndex = await Task.Run(
+                    () => _dumperImporter.ImportArtifacts(fullRoot, detection.Il2CppDumperArtifactPaths, warnings, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
+                var msg = $"[{classified.Code}] Il2CppDumper artifact import failed; continuing with partial analysis: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                warnings.Add(msg);
+                Logger.Warning(msg);
+                scriptIndex = new Il2CppScriptIndex { ProjectRoot = fullRoot };
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
 
             // Parse Addressables catalogs & emit decryption hints
-            var (addressablesIndex, decryptionHints) = await Task.Run(
-                () => _addressablesAnalyzer.AnalyzeCatalogs(fullRoot, detection.AddressablesCatalogPaths, warnings, cancellationToken),
-                cancellationToken).ConfigureAwait(false);
+            AddressablesIndex addressablesIndex;
+            DecryptionHintsReport decryptionHints;
+            try
+            {
+                (addressablesIndex, decryptionHints) = await Task.Run(
+                    () => _addressablesAnalyzer.AnalyzeCatalogs(fullRoot, detection.AddressablesCatalogPaths, warnings, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
+                var msg = $"[{classified.Code}] Addressables catalog analysis failed; continuing with partial analysis: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                warnings.Add(msg);
+                Logger.Warning(msg);
+                addressablesIndex = new AddressablesIndex { ProjectRoot = fullRoot };
+                decryptionHints = new DecryptionHintsReport { ProjectRoot = fullRoot };
+            }
 
             if (detection.HasGlobalMetadata && detection.Il2CppMetadataObfuscated)
             {
@@ -361,12 +398,26 @@ public sealed class ProjectAnalysisService
             finalReport.DecryptionHintCount = decryptionHints.Hints.Count;
             finalReport.Warnings = warnings;
 
-            // Persist all 4 JSON files atomically
-            Directory.CreateDirectory(cacheDir);
-            WriteJsonAtomic(Path.Combine(cacheDir, Il2CppScriptIndexFileName), scriptIndex);
-            WriteJsonAtomic(Path.Combine(cacheDir, AddressablesIndexFileName), addressablesIndex);
-            WriteJsonAtomic(Path.Combine(cacheDir, DecryptionHintsFileName), decryptionHints);
-            WriteJsonAtomic(Path.Combine(cacheDir, AnalysisFileName), finalReport);
+            // Persist all 4 JSON files atomically, isolating persistence failures from returning collected results
+            try
+            {
+                Directory.CreateDirectory(cacheDir);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: cacheDir);
+                var msg = $"[{classified.Code}] Failed to create project analysis cache directory '{cacheDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                warnings.Add(msg);
+                Logger.Warning(msg);
+            }
+
+            if (Directory.Exists(cacheDir))
+            {
+                TryWriteAnalysisJson(Path.Combine(cacheDir, Il2CppScriptIndexFileName), scriptIndex, warnings);
+                TryWriteAnalysisJson(Path.Combine(cacheDir, AddressablesIndexFileName), addressablesIndex, warnings);
+                TryWriteAnalysisJson(Path.Combine(cacheDir, DecryptionHintsFileName), decryptionHints, warnings);
+                TryWriteAnalysisJson(Path.Combine(cacheDir, AnalysisFileName), finalReport, warnings);
+            }
 
             PublishUpdate(fullRoot, finalReport);
 
@@ -385,13 +436,14 @@ public sealed class ProjectAnalysisService
         }
         catch (Exception ex)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
             var failedReport = new ProjectAnalysisReport
             {
                 ProjectRoot = fullRoot,
                 ProjectHash = projectHash,
                 Status = ProjectAnalysisStatus.Failed,
                 AnalyzedAtUtc = DateTime.UtcNow,
-                ErrorMessage = ex.Message
+                ErrorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
             };
 
             PublishUpdate(fullRoot, failedReport);
@@ -574,8 +626,11 @@ public sealed class ProjectAnalysisService
                 process.Kill(entireProcessTree: true);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to terminate external Il2CppDumper process tree: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -594,9 +649,27 @@ public sealed class ProjectAnalysisService
             {
                 ((Action<string, ProjectAnalysisReport>)handler).Invoke(projectRoot, snapshot);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Export, filePath: projectRoot);
+                Logger.Warning(
+                    $"[{classified.Code}] ProjectAnalysisService.AnalysisUpdated handler failed for '{projectRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
+        }
+    }
+
+    private static void TryWriteAnalysisJson<T>(string targetPath, T value, List<string> warnings)
+    {
+        try
+        {
+            WriteJsonAtomic(targetPath, value);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: targetPath);
+            var msg = $"[{classified.Code}] Failed to persist analysis cache file '{targetPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+            warnings.Add(msg);
+            Logger.Warning(msg);
         }
     }
 
@@ -612,8 +685,11 @@ public sealed class ProjectAnalysisService
             using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             return JsonSerializer.Deserialize<T>(stream, JsonOptions);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: filePath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to read cached analysis JSON '{filePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }

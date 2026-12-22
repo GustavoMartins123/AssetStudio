@@ -158,6 +158,7 @@ public sealed class ProjectManagerStore : IDisposable
     private readonly string _baseDirectory;
     private readonly string _dbPath;
     private readonly string _iconsDirectory;
+    private readonly string _corruptSettingsBackupsDirectory;
     private readonly string _migrationBackupsDirectory;
     private readonly SQLiteProjectIndexCache _indexCache;
     private readonly ProjectAnalysisService _analysisService;
@@ -191,6 +192,7 @@ public sealed class ProjectManagerStore : IDisposable
         Directory.CreateDirectory(_baseDirectory);
         _iconsDirectory = Path.Combine(_baseDirectory, "Icons");
         Directory.CreateDirectory(_iconsDirectory);
+        _corruptSettingsBackupsDirectory = Path.Combine(_baseDirectory, "CorruptSettingsBackups");
         _migrationBackupsDirectory = Path.Combine(_baseDirectory, "MigrationBackups");
         _dbPath = Path.Combine(_baseDirectory, "projects.db");
         _indexCache = indexCache ?? new SQLiteProjectIndexCache(Path.Combine(_baseDirectory, "IndexCache"));
@@ -251,8 +253,11 @@ public sealed class ProjectManagerStore : IDisposable
             {
                 EnsureInitialized();
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: _dbPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to ensure ProjectManagerStore initialized during shutdown for '{_dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -260,8 +265,11 @@ public sealed class ProjectManagerStore : IDisposable
         {
             _indexCache.PrepareForShutdown();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to prepare SQLite index cache for shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
 
         CheckpointWalAndClearPoolForDb(_dbPath, busyTimeoutSeconds: 5);
@@ -279,8 +287,11 @@ public sealed class ProjectManagerStore : IDisposable
         {
             _indexCache.Dispose();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to dispose SQLite index cache: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -309,8 +320,11 @@ public sealed class ProjectManagerStore : IDisposable
                 cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
                 cmd.ExecuteNonQuery();
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: fullPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to checkpoint WAL for '{fullPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -323,8 +337,11 @@ public sealed class ProjectManagerStore : IDisposable
             }.ToString());
             SqliteConnection.ClearPool(pooledConn);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: fullPath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to clear SQLite connection pool for '{fullPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -616,7 +633,7 @@ public sealed class ProjectManagerStore : IDisposable
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            projects.Add(ReadProject(reader));
+            projects.Add(ReadProject(reader, _corruptSettingsBackupsDirectory));
         }
 
         return projects;
@@ -658,7 +675,7 @@ public sealed class ProjectManagerStore : IDisposable
         cmd.Parameters.AddWithValue("@id", projectId);
 
         using var reader = cmd.ExecuteReader();
-        return reader.Read() ? ReadProject(reader) : null;
+        return reader.Read() ? ReadProject(reader, _corruptSettingsBackupsDirectory) : null;
     }
 
     internal ProjectIndexingState? LoadLatestIndexingState(string projectRoot)
@@ -679,7 +696,10 @@ public sealed class ProjectManagerStore : IDisposable
         }
 
         var now = DateTime.UtcNow;
-        var existing = DeserializeAnalysisMetadata(GetProjectSetting(projectId, ProjectAnalysisJsonKey)) ?? new StoredProjectAnalysisMetadata();
+        var existing = DeserializeAnalysisMetadata(
+            GetProjectSetting(projectId, ProjectAnalysisJsonKey),
+            _corruptSettingsBackupsDirectory,
+            $"project-{projectId}-analysis") ?? new StoredProjectAnalysisMetadata();
         existing.AllowAutoIl2CppDumper = allowAutoIl2CppDumper;
         existing.Il2CppDumperPath = string.IsNullOrWhiteSpace(il2CppDumperPath) ? null : il2CppDumperPath.Trim();
 
@@ -697,7 +717,10 @@ public sealed class ProjectManagerStore : IDisposable
         }
 
         var now = DateTime.UtcNow;
-        var existing = DeserializeAnalysisMetadata(GetProjectSetting(projectId, ProjectAnalysisJsonKey)) ?? new StoredProjectAnalysisMetadata();
+        var existing = DeserializeAnalysisMetadata(
+            GetProjectSetting(projectId, ProjectAnalysisJsonKey),
+            _corruptSettingsBackupsDirectory,
+            $"project-{projectId}-analysis") ?? new StoredProjectAnalysisMetadata();
         existing.AnalysisSummary = ProjectAnalysisSummary.FromReport(report);
 
         using var conn = CreateConnection();
@@ -887,16 +910,22 @@ public sealed class ProjectManagerStore : IDisposable
         {
             _indexCache.DeleteIndexCache(cleanup.ProjectRoot);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: cleanup.ProjectRoot);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete SQLite index cache for '{cleanup.ProjectRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
 
         try
         {
             _analysisService.DeleteProjectAnalysisCache(cleanup.ProjectRoot);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: cleanup.ProjectRoot);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete analysis cache for '{cleanup.ProjectRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -919,8 +948,13 @@ public sealed class ProjectManagerStore : IDisposable
             {
                 return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var backupPath = PreserveCorruptJsonSettingBackup(_corruptSettingsBackupsDirectory, "global-app-settings", json);
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: _dbPath);
+                Logger.Warning(backupPath != null
+                    ? $"[{classified.Code}] Corrupt global settings JSON in '{_dbPath}'; preserved backup at '{backupPath}' and returned defaults: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
+                    : $"[{classified.Code}] Corrupt global settings JSON in '{_dbPath}'; failed to preserve backup and returned defaults: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return new AppSettings();
             }
         }
@@ -945,8 +979,13 @@ public sealed class ProjectManagerStore : IDisposable
             {
                 settings = JsonSerializer.Deserialize<AppSettings>(json) ?? settings;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var backupPath = PreserveCorruptJsonSettingBackup(_corruptSettingsBackupsDirectory, $"project-{project.Id}-app-settings", json);
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: _dbPath);
+                Logger.Warning(backupPath != null
+                    ? $"[{classified.Code}] Corrupt project settings JSON for '{project.Id}' in '{_dbPath}'; preserved backup at '{backupPath}' and fell back to global settings: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
+                    : $"[{classified.Code}] Corrupt project settings JSON for '{project.Id}' in '{_dbPath}'; failed to preserve backup and fell back to global settings: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1129,13 +1168,16 @@ public sealed class ProjectManagerStore : IDisposable
 
             return TryExtractExecutableIconToPng(executablePath, previewPath) ? previewPath : null;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: executablePath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to create executable icon preview for '{executablePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }
 
-    private static ManagedProject ReadProject(SqliteDataReader reader)
+    private static ManagedProject ReadProject(SqliteDataReader reader, string? corruptBackupsDirectory = null)
     {
         var project = new ManagedProject
         {
@@ -1166,7 +1208,7 @@ public sealed class ProjectManagerStore : IDisposable
 
         if (reader.FieldCount > 20 && !reader.IsDBNull(20))
         {
-            ApplyStoredAnalysisMetadata(project, reader.GetString(20));
+            ApplyStoredAnalysisMetadata(project, reader.GetString(20), corruptBackupsDirectory);
         }
 
         if (reader.FieldCount > 21)
@@ -1215,9 +1257,9 @@ public sealed class ProjectManagerStore : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    private static void ApplyStoredAnalysisMetadata(ManagedProject project, string? json)
+    private static void ApplyStoredAnalysisMetadata(ManagedProject project, string? json, string? corruptBackupsDirectory = null)
     {
-        var metadata = DeserializeAnalysisMetadata(json);
+        var metadata = DeserializeAnalysisMetadata(json, corruptBackupsDirectory, $"project-{project.Id}-analysis");
         if (metadata == null)
         {
             return;
@@ -1230,7 +1272,10 @@ public sealed class ProjectManagerStore : IDisposable
         project.AnalysisSummary = metadata.AnalysisSummary?.Clone() ?? new ProjectAnalysisSummary();
     }
 
-    private static StoredProjectAnalysisMetadata? DeserializeAnalysisMetadata(string? json)
+    private static StoredProjectAnalysisMetadata? DeserializeAnalysisMetadata(
+        string? json,
+        string? corruptBackupsDirectory = null,
+        string? settingName = null)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -1241,8 +1286,65 @@ public sealed class ProjectManagerStore : IDisposable
         {
             return JsonSerializer.Deserialize<StoredProjectAnalysisMetadata>(json, AnalysisJsonOptions);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var label = string.IsNullOrWhiteSpace(settingName) ? "project-analysis" : settingName;
+            var backupPath = !string.IsNullOrWhiteSpace(corruptBackupsDirectory)
+                ? PreserveCorruptJsonSettingBackup(corruptBackupsDirectory, label, json)
+                : null;
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read);
+            Logger.Warning(backupPath != null
+                ? $"[{classified.Code}] Corrupt analysis metadata JSON for '{label}'; preserved backup at '{backupPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
+                : $"[{classified.Code}] Corrupt analysis metadata JSON for '{label}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            return null;
+        }
+    }
+
+    private static string? PreserveCorruptJsonSettingBackup(string backupDirectory, string settingName, string content)
+    {
+        try
+        {
+            Directory.CreateDirectory(backupDirectory);
+            var safeName = string.Concat(settingName.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_'));
+            var bytes = Encoding.UTF8.GetBytes(content);
+            var hash = Convert.ToHexStringLower(SHA256.HashData(bytes))[..16];
+            var targetPath = Path.Combine(backupDirectory, $"{safeName}.{hash}.corrupt.bak");
+            if (File.Exists(targetPath))
+            {
+                return targetPath;
+            }
+
+            var tempPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(tempPath, bytes);
+                File.Move(tempPath, targetPath, overwrite: false);
+                return targetPath;
+            }
+            catch (IOException) when (File.Exists(targetPath))
+            {
+                return targetPath;
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch (Exception cleanupEx) when (cleanupEx is not OperationCanceledException)
+                    {
+                        Logger.Warning(
+                            $"Failed to remove temporary backup file '{tempPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(cleanupEx)}");
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.Warning(
+                $"Failed to preserve corrupt setting backup for '{settingName}' in '{backupDirectory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }
@@ -1420,8 +1522,11 @@ public sealed class ProjectManagerStore : IDisposable
                 File.Delete(fullIconPath);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: iconPath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete stored icon '{iconPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1439,8 +1544,11 @@ public sealed class ProjectManagerStore : IDisposable
                 DeleteStoredIcon(path);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: _iconsDirectory);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete stored icon files for project '{projectId}' in '{_iconsDirectory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1455,8 +1563,11 @@ public sealed class ProjectManagerStore : IDisposable
         {
             return Directory.EnumerateFiles(_iconsDirectory, projectId + ".*", SearchOption.TopDirectoryOnly).ToArray();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: _iconsDirectory);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to enumerate stored icon files for project '{projectId}' in '{_iconsDirectory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return Array.Empty<string>();
         }
     }
@@ -1480,8 +1591,11 @@ public sealed class ProjectManagerStore : IDisposable
             var previewPath = Path.Combine(_iconsDirectory, "detected-" + hash[..Math.Min(hash.Length, 16)] + ".png");
             DeleteStoredIcon(previewPath);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: sourcePath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to remove executable icon preview for '{sourcePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1500,8 +1614,11 @@ public sealed class ProjectManagerStore : IDisposable
             cmd.Parameters.AddWithValue("@projectId", projectId);
             return cmd.ExecuteScalar() as string ?? string.Empty;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: _dbPath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to read icon source path for project '{projectId}' from '{_dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return string.Empty;
         }
     }
@@ -1578,8 +1695,11 @@ public sealed class ProjectManagerStore : IDisposable
             cmd.Parameters.AddWithValue("@id", projectId);
             cmd.ExecuteNonQuery();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: _dbPath);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to persist executable path '{executablePath}' for project '{projectId}' in '{_dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1639,8 +1759,11 @@ public sealed class ProjectManagerStore : IDisposable
 
             return bestPrefixMatch;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: path);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to match managed project for path '{path}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }
@@ -1734,8 +1857,11 @@ public sealed class ProjectManagerStore : IDisposable
             var targetDirectory = Path.Combine(cacheRoot, GetFolderCacheKey(projectRoot));
             DeleteDirectoryInsideRoot(cacheRoot, targetDirectory);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: projectRoot);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete decompressed cache folder for '{projectRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1755,8 +1881,11 @@ public sealed class ProjectManagerStore : IDisposable
             var targetDirectory = Path.Combine(cacheRoot, GetFolderCacheKey(projectRoot));
             DeleteDirectoryInsideRoot(cacheRoot, targetDirectory);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: projectRoot);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete preview cache folder for '{projectRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1772,8 +1901,11 @@ public sealed class ProjectManagerStore : IDisposable
                 Directory.Delete(target, recursive: true);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: targetDirectory);
+            Logger.Warning(
+                $"[{classified.Code}] Failed to delete directory '{targetDirectory}' inside '{rootDirectory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 

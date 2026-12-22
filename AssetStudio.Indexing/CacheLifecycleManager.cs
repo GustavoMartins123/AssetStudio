@@ -1172,12 +1172,25 @@ namespace AssetStudio.Indexing
             }
             catch (Exception ex)
             {
+                Exception? rollbackEx = null;
                 try
                 {
                     tx.Rollback();
                 }
-                catch
+                catch (Exception rbEx)
                 {
+                    rollbackEx = rbEx;
+                    var rbClassified = DiagnosticExceptionClassifier.Classify(rbEx, AssetOperationStage.Write, isRecoveryOperation: true);
+                    Logger.Error(
+                        $"[{rbClassified.Code}] Failed to roll back SQLite cache schema migration from v{initialVersion} to v{targetVersion}: {DiagnosticExceptionClassifier.FormatCompactSummary(rbEx)}",
+                        rbEx);
+                }
+
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+                var errorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                if (rollbackEx != null)
+                {
+                    errorMessage += $" | Rollback error: {DiagnosticExceptionClassifier.FormatCompactSummary(rollbackEx)}";
                 }
 
                 return new CacheMigrationResult(
@@ -1185,8 +1198,8 @@ namespace AssetStudio.Indexing
                     InitialVersion: initialVersion,
                     FinalVersion: initialVersion,
                     AppliedStepCount: 0,
-                    RolledBackOnError: true,
-                    ErrorMessage: ex.Message);
+                    RolledBackOnError: rollbackEx == null,
+                    ErrorMessage: errorMessage);
             }
         }
 
@@ -1292,10 +1305,12 @@ namespace AssetStudio.Indexing
                 }
                 catch (Exception ex)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
+                    var summary = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
                     integrityPassed = false;
                     schemaConsistent = false;
-                    integrityDetail = ex.Message;
-                    failureReason = $"Unable to open or verify SQLite index database: {ex.Message}";
+                    integrityDetail = summary;
+                    failureReason = $"Unable to open or verify SQLite index database '{dbPath}': {summary}";
                 }
             }
 
@@ -1580,8 +1595,12 @@ namespace AssetStudio.Indexing
 
                         tx.Commit();
                     }
-                    catch
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        sqliteCache?.RecordClassifiedException("SqliteIndex", dbPath, ex);
+                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: dbPath);
+                        Logger.Warning(
+                            $"[{classified.Code}] Retention pruning skipped SQLite database '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         continue;
                     }
 
@@ -1615,8 +1634,12 @@ namespace AssetStudio.Indexing
                                 deletedExternalFiles++;
                             }
                         }
-                        catch
+                        catch (Exception ex) when (ex is not OperationCanceledException)
                         {
+                            sqliteCache?.RecordClassifiedException("PreviewCache", file, ex);
+                            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: file);
+                            Logger.Warning(
+                                $"[{classified.Code}] Retention pruning failed for expired preview file '{file}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
                     }
                 }
@@ -1634,8 +1657,12 @@ namespace AssetStudio.Indexing
                                 removedDecompressedDirs++;
                             }
                         }
-                        catch
+                        catch (Exception ex) when (ex is not OperationCanceledException)
                         {
+                            sqliteCache?.RecordClassifiedException("DecompressedBundles", bundleDir.DirectoryPath, ex);
+                            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: bundleDir.DirectoryPath);
+                            Logger.Warning(
+                                $"[{classified.Code}] Retention pruning failed for expired decompressed bundle directory '{bundleDir.DirectoryPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
                     }
                 }

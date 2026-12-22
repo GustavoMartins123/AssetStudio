@@ -815,10 +815,11 @@ public sealed class Il2CppMetadataReader
         }
         catch (Exception ex)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: metadataPath);
             return (null, new Il2CppMetadataLoadOutcome
             {
                 Success = false,
-                DiagnosticMessage = $"Unable to access global-metadata.dat: {ex.Message}"
+                DiagnosticMessage = $"[{classified.Code}] Unable to access global-metadata.dat '{metadataPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
             });
         }
 
@@ -1190,7 +1191,8 @@ public sealed class Il2CppMetadataReader
         }
         catch (Exception ex)
         {
-            return Fail($"Failed to parse global-metadata.dat: {ex.Message}", isObfuscated: false);
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullPath);
+            return Fail($"[{classified.Code}] Failed to parse global-metadata.dat '{fullPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}", isObfuscated: false);
         }
     }
 

@@ -216,7 +216,10 @@ public sealed record ModInstallLiveVerification(
     int ExternallyModifiedFiles,
     int MissingFiles,
     bool CanRestoreOneClick,
-    string Detail);
+    string Detail)
+{
+    public int UnreadableFiles { get; init; }
+}
 
 /// <summary>
 /// Thread-safe, atomically persisted JSON ledger tracking verified asset edits and applied/restored
@@ -229,6 +232,7 @@ public sealed class ModHistoryStore
     public const string LiveStatusModifiedExternally = "ModifiedExternally";
     public const string LiveStatusMissingBackup = "MissingBackup";
     public const string LiveStatusPartiallyRestored = "PartiallyRestored";
+    public const string LiveStatusUnreadable = "Unreadable";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -414,6 +418,8 @@ public sealed class ModHistoryStore
         int matchingOriginal = 0;
         int externallyModified = 0;
         int missingFiles = 0;
+        int unreadableFiles = 0;
+        var unreadableNotes = new List<string>();
 
         foreach (var file in files)
         {
@@ -440,8 +446,11 @@ public sealed class ModHistoryStore
                             allOverrideBackupsExist = false;
                         }
                     }
-                    catch
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: backupDir);
+                        Logger.Warning(
+                            $"[{classified.Code}] Failed to resolve backup entry '{file.BackupRelativePath}' under '{backupDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         allOverrideBackupsExist = false;
                     }
                 }
@@ -465,8 +474,20 @@ public sealed class ModHistoryStore
             {
                 targetFilePath = ModPatchPackage.ResolvePathUnderRoot(entry.TargetGameRoot, file.RelativePath);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: entry.TargetGameRoot);
+                Logger.Warning(
+                    $"[{classified.Code}] Unable to access target path '{file.RelativePath}' under '{entry.TargetGameRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                unreadableFiles++;
+                unreadableNotes.Add($"{file.RelativePath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                continue;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: entry.TargetGameRoot);
+                Logger.Warning(
+                    $"[{classified.Code}] Invalid target path '{file.RelativePath}' under '{entry.TargetGameRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 externallyModified++;
                 continue;
             }
@@ -484,9 +505,22 @@ public sealed class ModHistoryStore
                 {
                     actualSha = ModPatchPackage.ComputeFileSha256AndSize(targetFilePath).Sha256;
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    externallyModified++;
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: targetFilePath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Unable to hash overridden file '{targetFilePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    unreadableFiles++;
+                    unreadableNotes.Add($"{file.RelativePath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    continue;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: targetFilePath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed to verify overridden file '{targetFilePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    unreadableFiles++;
+                    unreadableNotes.Add($"{file.RelativePath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     continue;
                 }
 
@@ -517,9 +551,22 @@ public sealed class ModHistoryStore
                 {
                     actualSha = ModPatchPackage.ComputeFileSha256AndSize(targetFilePath).Sha256;
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    externallyModified++;
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: targetFilePath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Unable to hash added file '{targetFilePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    unreadableFiles++;
+                    unreadableNotes.Add($"{file.RelativePath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    continue;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: targetFilePath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed to verify added file '{targetFilePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    unreadableFiles++;
+                    unreadableNotes.Add($"{file.RelativePath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     continue;
                 }
 
@@ -557,13 +604,13 @@ public sealed class ModHistoryStore
                 detail = "No tracked file changes recorded for this install.";
             }
         }
-        else if (matchingOriginal == total && externallyModified == 0 && missingFiles == 0)
+        else if (matchingOriginal == total && externallyModified == 0 && missingFiles == 0 && unreadableFiles == 0)
         {
             liveStatus = StatusRestored;
             canRestoreOneClick = false;
             detail = $"All {total} tracked file(s) match their original pre-mod state.";
         }
-        else if (matchingPatched == total && externallyModified == 0 && missingFiles == 0)
+        else if (matchingPatched == total && externallyModified == 0 && missingFiles == 0 && unreadableFiles == 0)
         {
             if (!allOverrideBackupsExist)
             {
@@ -582,7 +629,15 @@ public sealed class ModHistoryStore
         {
             liveStatus = LiveStatusModifiedExternally;
             canRestoreOneClick = backupIntact;
-            detail = $"{externallyModified} externally modified, {missingFiles} missing, {matchingPatched} patched, {matchingOriginal} original out of {total} file(s).";
+            detail = unreadableFiles > 0
+                ? $"{externallyModified} externally modified, {missingFiles} missing, {unreadableFiles} unreadable, {matchingPatched} patched, {matchingOriginal} original out of {total} file(s)."
+                : $"{externallyModified} externally modified, {missingFiles} missing, {matchingPatched} patched, {matchingOriginal} original out of {total} file(s).";
+        }
+        else if (unreadableFiles > 0)
+        {
+            liveStatus = LiveStatusUnreadable;
+            canRestoreOneClick = backupIntact;
+            detail = $"{unreadableFiles} unreadable ({string.Join("; ", unreadableNotes)}), {matchingPatched} patched, {matchingOriginal} original out of {total} file(s).";
         }
         else
         {
@@ -600,7 +655,10 @@ public sealed class ModHistoryStore
             ExternallyModifiedFiles: externallyModified,
             MissingFiles: missingFiles,
             CanRestoreOneClick: canRestoreOneClick,
-            Detail: detail);
+            Detail: detail)
+        {
+            UnreadableFiles = unreadableFiles
+        };
     }
 
     public int ImportBackupsFromDirectory(string directory)
@@ -1048,13 +1106,17 @@ public sealed class ModHistoryStore
                 || manifest.Entries == null
                 || manifest.Entries.Count == 0)
             {
+                Logger.Warning($"Skipped invalid or incompatible restore manifest '{manifestPath}'.");
                 return null;
             }
 
             return manifest;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: manifestPath);
+            Logger.Warning(
+                $"[{classified.Code}] Skipped unreadable or corrupt restore manifest '{manifestPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }

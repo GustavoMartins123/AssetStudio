@@ -615,8 +615,16 @@ namespace AssetStudio.Indexing
                     throw;
                 }
             }
-            catch
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
             {
+                return false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RecordClassifiedException("SqliteIndex", dbPath, ex);
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to verify completed index state for '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 return false;
             }
         }

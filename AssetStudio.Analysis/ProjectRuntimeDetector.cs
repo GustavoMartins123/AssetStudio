@@ -130,7 +130,7 @@ public sealed class ProjectRuntimeDetector
         };
 
         var signatureFiles = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
-        var dataDirectories = DiscoverDataDirectories(fullRoot);
+        var dataDirectories = DiscoverDataDirectories(fullRoot, result.Warnings);
 
         // 1. Detect GameAssembly / libil2cpp
         var gameAssembly = DetectGameAssembly(fullRoot, dataDirectories);
@@ -170,7 +170,7 @@ public sealed class ProjectRuntimeDetector
         cancellationToken.ThrowIfCancellationRequested();
 
         // 3. Detect Managed assemblies (*_Data/Managed/*.dll or Unity *_BackUpThisFolder_ButDontShipItWithYourGame/Managed/*.dll)
-        var managedDlls = DetectManagedAssemblies(fullRoot, dataDirectories, out var backupManagedDir);
+        var managedDlls = DetectManagedAssemblies(fullRoot, dataDirectories, out var backupManagedDir, result.Warnings);
         result.ManagedAssemblyCount = managedDlls.Count;
         result.HasManagedAssemblies = managedDlls.Count > 0;
         result.HasBackupManagedAssemblies = !string.IsNullOrEmpty(backupManagedDir) && managedDlls.Count > 0;
@@ -273,8 +273,11 @@ public sealed class ProjectRuntimeDetector
                 }
                 entries.Add((normalizedKey, info.Length, info.LastWriteTimeUtc.Ticks));
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: rawPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Skipped unreadable artifact '{rawPath}' while computing project signature: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -303,7 +306,7 @@ public sealed class ProjectRuntimeDetector
         hasher.AppendData(bytes);
     }
 
-    private static List<string> DiscoverDataDirectories(string fullRoot)
+    private static List<string> DiscoverDataDirectories(string fullRoot, List<string>? warnings = null)
     {
         var directories = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -333,8 +336,12 @@ public sealed class ProjectRuntimeDetector
                 TryAdd(dir);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
+            var msg = $"[{classified.Code}] Failed to enumerate *_Data directories under '{fullRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+            warnings?.Add(msg);
+            Logger.Warning(msg);
         }
 
         TryAdd(Path.Combine(fullRoot, "Data"));
@@ -367,8 +374,12 @@ public sealed class ProjectRuntimeDetector
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
+                var msg = $"[{classified.Code}] Failed to enumerate nested data directories under '{fullRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                warnings?.Add(msg);
+                Logger.Warning(msg);
             }
         }
 
@@ -445,7 +456,10 @@ public sealed class ProjectRuntimeDetector
 
     public const string UnityBackupFolderSuffix = "_BackUpThisFolder_ButDontShipItWithYourGame";
 
-    public static List<string> DiscoverBackupManagedDirectories(string? projectRoot)
+    public static List<string> DiscoverBackupManagedDirectories(string? projectRoot) =>
+        DiscoverBackupManagedDirectoriesCore(projectRoot, warnings: null);
+
+    private static List<string> DiscoverBackupManagedDirectoriesCore(string? projectRoot, List<string>? warnings)
     {
         var results = new List<string>();
         if (string.IsNullOrWhiteSpace(projectRoot) || !Directory.Exists(projectRoot))
@@ -458,8 +472,12 @@ public sealed class ProjectRuntimeDetector
         {
             fullRoot = Path.GetFullPath(projectRoot);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: projectRoot);
+            var msg = $"[{classified.Code}] Invalid project root '{projectRoot}' while probing backup Managed directories: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+            warnings?.Add(msg);
+            Logger.Warning(msg);
             return results;
         }
 
@@ -484,8 +502,12 @@ public sealed class ProjectRuntimeDetector
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: rootDir);
+                var msg = $"[{classified.Code}] Failed to enumerate backup Managed directories in '{rootDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                warnings?.Add(msg);
+                Logger.Warning(msg);
             }
         }
 
@@ -515,15 +537,23 @@ public sealed class ProjectRuntimeDetector
                     ProbeContainerRoot(childDir);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullRoot);
+                var msg = $"[{classified.Code}] Failed to enumerate nested backup Managed directories under '{fullRoot}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                warnings?.Add(msg);
+                Logger.Warning(msg);
             }
         }
 
         return results;
     }
 
-    private static List<string> DetectManagedAssemblies(string fullRoot, IReadOnlyList<string> dataDirectories, out string? backupManagedDirectory)
+    private static List<string> DetectManagedAssemblies(
+        string fullRoot,
+        IReadOnlyList<string> dataDirectories,
+        out string? backupManagedDirectory,
+        List<string>? warnings = null)
     {
         backupManagedDirectory = null;
         var results = new List<string>();
@@ -560,8 +590,12 @@ public sealed class ProjectRuntimeDetector
                         }
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: managedDir);
+                    var msg = $"[{classified.Code}] Failed to enumerate managed DLLs in '{managedDir}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}";
+                    warnings?.Add(msg);
+                    Logger.Warning(msg);
                 }
             }
         }
@@ -572,7 +606,7 @@ public sealed class ProjectRuntimeDetector
         // containing full-IL C# assemblies.
         if (results.Count == 0)
         {
-            var backupDirs = DiscoverBackupManagedDirectories(fullRoot);
+            var backupDirs = DiscoverBackupManagedDirectoriesCore(fullRoot, warnings);
             if (backupDirs.Count > 0)
             {
                 CollectDllsFromDirectories(backupDirs);

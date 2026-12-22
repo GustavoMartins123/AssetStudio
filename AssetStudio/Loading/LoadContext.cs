@@ -117,6 +117,18 @@ internal sealed class LoadContext
             defaultStage,
             engineVersion: engineVersion,
             byteOffset: byteOffset);
+        bool alreadyRecorded = DiagnosticExceptionClassifier.IsRecorded(error);
+        DiagnosticExceptionClassifier.MarkRecorded(error);
+        if (alreadyRecorded)
+        {
+            if (ReportFailures)
+            {
+                Interlocked.CompareExchange(ref FirstLoadError,
+                    new InvalidDataException($"{message}: {error.Message}", error), null);
+            }
+            return;
+        }
+
         var signature = (diagnostic.Code, diagnostic.Stage, diagnostic.Message);
         int occurrence = _errorSignatureCounts.AddOrUpdate(signature, 1, static (_, count) => count + 1);
 

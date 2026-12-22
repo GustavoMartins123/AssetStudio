@@ -1184,7 +1184,9 @@ namespace AssetStudio.Indexing
             catch (Exception ex)
             {
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
-                Logger.Warning($"Failed to delete SQLite index cache files for {folderPath}: {ex.Message}");
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: dbPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to delete SQLite index cache files for {folderPath} ({dbPath}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -2262,7 +2264,10 @@ namespace AssetStudio.Indexing
             catch (Exception ex)
             {
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
-                Logger.Error($"Failed to initialize SQLite database cache at {dbPath}: {ex.Message}", ex);
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: dbPath);
+                Logger.Error(
+                    $"[{classified.Code}] Failed to initialize SQLite database cache at {dbPath}: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}",
+                    ex);
                 return false;
             }
         }

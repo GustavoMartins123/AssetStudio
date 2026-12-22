@@ -1820,8 +1820,11 @@ namespace AssetStudio.Indexing
                     return true;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: idxPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to materialize handles from mmap sidecar '{idxPath}'; falling back to SQLite: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 handles = new List<AssetHandle>();
                 return false;
             }
@@ -1863,8 +1866,11 @@ namespace AssetStudio.Indexing
                     return true;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: idxPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to load mmap sidecar '{idxPath}' into arena; falling back to SQLite: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 targetIndex.Clear();
                 sourceFiles = null;
                 hasMissingOriginalPaths = false;
@@ -1908,8 +1914,11 @@ namespace AssetStudio.Indexing
                     return true;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: idxPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to load filtered mmap sidecar '{idxPath}' into arena; falling back to SQLite: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 targetIndex.Clear();
                 sourceFiles = null;
                 return false;
@@ -1980,8 +1989,11 @@ namespace AssetStudio.Indexing
                     expectedSignature ?? string.Empty);
                 return true;
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: idxPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to open mmap sidecar snapshot '{idxPath}'; falling back to SQLite: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 ReleaseResources(ref ptrAcquired, ref accessor, ref mmf, ref fileStream);
                 snapshot = null;
                 return false;
