@@ -187,20 +187,10 @@ public partial class MainWindow : ISceneRenderingHost
         }
     }
 
-    private async Task<MeshPreviewControl.Scene3DGpuPickOutcome?> PickScene3DItemOnGpuAsync(
+    private Task<MeshPreviewControl.Scene3DGpuPickOutcome?> PickScene3DItemOnGpuAsync(
         MeshPreviewControl.Scene3DGpuPickRequest request,
-        CancellationToken cancellationToken)
-    {
-        var dto = new Scene3DGpuPickRequestData(
-            request.Snapshot, request.Candidates, request.ClickX, request.ClickY,
-            request.ViewportWidth, request.ViewportHeight, request.ViewRightHanded,
-            request.ProjectionOpenGl, request.EyeRightHanded, request.NearPlane,
-            request.FarPlane, request.Uses2DRenderer);
-        var result = await SceneRendering.PickItemOnGpuAsync(dto, cancellationToken).ConfigureAwait(false);
-        return result == null
-            ? null
-            : new MeshPreviewControl.Scene3DGpuPickOutcome(result.Hit, result.UsedGpuPick, result.UnresolvedCandidateIndices);
-    }
+        CancellationToken cancellationToken) =>
+        SceneRendering.PickItemOnGpuAsync(request, cancellationToken);
 
     private void PauseScene3DShaderViewForSceneTransition() => SceneRendering.PauseForSceneTransition();
     private void BeginScene3DShaderViewSceneTransition() => SceneRendering.BeginSceneTransition();

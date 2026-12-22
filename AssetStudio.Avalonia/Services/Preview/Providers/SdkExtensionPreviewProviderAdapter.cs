@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Lifecycle;
 using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Extensions;
@@ -740,82 +741,27 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
         {
             var identity = context.Identity;
             var classId = context.EffectiveClassId;
-            string assetKind = classId != ClassIDType.UnknownType
-                ? classId.ToString()
-                : (!string.IsNullOrWhiteSpace(context.AssetItem?.TypeString) ? context.AssetItem.TypeString : "Asset");
-            string displayName = !string.IsNullOrWhiteSpace(identity.DisplayName)
-                ? identity.DisplayName
-                : (!string.IsNullOrWhiteSpace(context.AssetItem?.Name) ? context.AssetItem.Name : assetKind);
-            string assetId = !string.IsNullOrWhiteSpace(identity.AssetUniqueId)
-                ? identity.AssetUniqueId
-                : string.Create(CultureInfo.InvariantCulture, $"{assetKind}#{identity.PathId}");
+            string? explicitFmt = context.Properties.TryGetValue(FormatIdPropertyKey, out var explicitFmtObj)
+                ? explicitFmtObj as string
+                : null;
 
-            var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["assetType"] = assetKind,
-                ["pathId"] = identity.PathId.ToString(CultureInfo.InvariantCulture),
-                ["container"] = identity.ContainerPath ?? context.AssetItem?.Container ?? string.Empty,
-                ["sourceFile"] = identity.SerializedFileName ?? context.AssetObject?.assetsFile?.fileName ?? string.Empty
-            };
-
-            if (context.AssetObject?.assetsFile is { } sf)
-            {
-                if (!string.IsNullOrWhiteSpace(sf.unityVersion))
-                {
-                    metadata[ExtensionAssetMetadataKeys.UnityVersion] = sf.unityVersion;
-                }
-
-                metadata[ExtensionAssetMetadataKeys.SerializedFormatVersion] = ((int)sf.header.m_Version).ToString(CultureInfo.InvariantCulture);
-                metadata[ExtensionAssetMetadataKeys.Endianness] = sf.header.m_Endianess == 0 ? "LittleEndian" : "BigEndian";
-            }
-
-            var formatIds = new List<string>(8);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            void AddFormat(string? fmt)
-            {
-                if (!string.IsNullOrWhiteSpace(fmt))
-                {
-                    string normalized = fmt.Trim().TrimStart('.').ToLowerInvariant();
-                    if (normalized.Length > 0 && seen.Add(normalized))
-                    {
-                        formatIds.Add(normalized);
-                    }
-                }
-            }
-
-            if (context.Properties.TryGetValue(FormatIdPropertyKey, out var explicitFmt) && explicitFmt is string explicitFmtStr)
-            {
-                AddFormat(explicitFmtStr);
-            }
-
-            AddFormat(context.FileExtension);
-            AddFormat(ExtractExtensionToken(context.ExternalSourcePath));
-            AddFormat(ExtractExtensionToken(identity.ContainerPath));
-            AddFormat(ExtractExtensionToken(displayName));
-            AddFormat(assetKind);
-
-            if (classId is ClassIDType.TextAsset or ClassIDType.Shader)
-            {
-                AddFormat("text");
-            }
-
-            AddFormat("binary");
-            AddFormat(MetadataSummaryAnalyzerExtension.FormatIdGeneric);
-
-            var list = new List<ExtensionAssetDescriptor>(formatIds.Count);
-            for (int i = 0; i < formatIds.Count; i++)
-            {
-                list.Add(new ExtensionAssetDescriptor(
-                    AssetId: assetId,
-                    Name: displayName,
-                    AssetKind: assetKind,
-                    FormatId: formatIds[i],
-                    ByteLength: payloadLength,
-                    Metadata: metadata));
-            }
-
-            return list;
+            return SdkExtensionAssetDescriptorBuilder.BuildCandidateDescriptors(
+                assetUniqueId: identity.AssetUniqueId,
+                displayName: !string.IsNullOrWhiteSpace(identity.DisplayName)
+                    ? identity.DisplayName
+                    : context.AssetItem?.Name,
+                assetKind: classId != ClassIDType.UnknownType
+                    ? classId.ToString()
+                    : context.AssetItem?.TypeString,
+                classId: classId,
+                pathId: identity.PathId,
+                containerPath: identity.ContainerPath ?? context.AssetItem?.Container,
+                sourceFileName: identity.SerializedFileName ?? context.AssetObject?.assetsFile?.fileName,
+                serializedFile: context.AssetObject?.assetsFile ?? context.AssetItem?.SourceFile,
+                payloadLength: payloadLength,
+                explicitFormatId: explicitFmt,
+                fileExtension: context.FileExtension,
+                externalSourcePath: context.ExternalSourcePath);
         }
 
         private static long EstimatePayloadLength(PreviewCapabilityContext context)
@@ -887,9 +833,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 return NormalizeExtensionToken(context.FileExtension);
             }
 
-            string? candidate = ExtractExtensionToken(context.ExternalSourcePath)
-                ?? ExtractExtensionToken(context.Identity.ContainerPath)
-                ?? ExtractExtensionToken(context.Identity.DisplayName);
+            string? candidate = SdkExtensionAssetDescriptorBuilder.ExtractExtensionToken(context.ExternalSourcePath)
+                ?? SdkExtensionAssetDescriptorBuilder.ExtractExtensionToken(context.Identity.ContainerPath)
+                ?? SdkExtensionAssetDescriptorBuilder.ExtractExtensionToken(context.Identity.DisplayName);
 
             return string.IsNullOrWhiteSpace(candidate) ? string.Empty : NormalizeExtensionToken(candidate);
         }
@@ -903,24 +849,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             }
 
             return trimmed.StartsWith('.') ? trimmed.ToLowerInvariant() : "." + trimmed.ToLowerInvariant();
-        }
-
-        private static string? ExtractExtensionToken(string? pathOrName)
-        {
-            if (string.IsNullOrWhiteSpace(pathOrName))
-            {
-                return null;
-            }
-
-            try
-            {
-                string ext = Path.GetExtension(pathOrName.Trim());
-                return string.IsNullOrWhiteSpace(ext) ? null : ext.TrimStart('.');
-            }
-            catch
-            {
-                return null;
-            }
         }
 
         private static string NormalizeMediaType(string mediaType)

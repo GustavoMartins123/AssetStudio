@@ -66,7 +66,7 @@ internal static class AssetListQuery
             });
     }
 
-    private static string FormatDisplayType(ClassIDType type, string typeString, bool isFbx)
+    internal static string FormatDisplayType(ClassIDType type, string typeString, bool isFbx)
     {
         var display = type switch
         {

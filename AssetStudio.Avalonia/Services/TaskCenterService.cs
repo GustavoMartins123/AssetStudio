@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -65,7 +66,47 @@ public sealed record OperationDiagnosticRecord(
     string Message,
     string? FilePath = null,
     long? PathId = null,
-    string? AssetType = null);
+    string? AssetType = null)
+{
+    public static OperationDiagnosticRecord FromAssetDiagnostic(AssetDiagnostic diagnostic)
+    {
+        ArgumentNullException.ThrowIfNull(diagnostic);
+        return new OperationDiagnosticRecord(
+            Code: diagnostic.Code,
+            Stage: diagnostic.Stage.ToString(),
+            Severity: diagnostic.Severity.ToString(),
+            Message: diagnostic.Message,
+            FilePath: diagnostic.FilePath,
+            PathId: diagnostic.ObjectPathId,
+            AssetType: diagnostic.AssetType?.ToString());
+    }
+
+    public AssetDiagnostic ToAssetDiagnostic()
+    {
+        var stage = Enum.TryParse<AssetOperationStage>(Stage, ignoreCase: true, out var parsedStage)
+            && Enum.IsDefined(parsedStage)
+            ? parsedStage
+            : AssetOperationStage.Read;
+        var severity = Enum.TryParse<AssetDiagnosticSeverity>(Severity, ignoreCase: true, out var parsedSeverity)
+            && Enum.IsDefined(parsedSeverity)
+            ? parsedSeverity
+            : AssetDiagnosticSeverity.Warning;
+        ClassIDType? assetType = !string.IsNullOrWhiteSpace(AssetType)
+            && Enum.TryParse<ClassIDType>(AssetType, ignoreCase: true, out var parsedAssetType)
+            && Enum.IsDefined(parsedAssetType)
+            ? parsedAssetType
+            : null;
+
+        return new AssetDiagnostic(
+            Code: Code,
+            Stage: stage,
+            Severity: severity,
+            Message: Message,
+            FilePath: FilePath,
+            ObjectPathId: PathId,
+            AssetType: assetType);
+    }
+}
 
 public sealed record OperationDescriptor
 {

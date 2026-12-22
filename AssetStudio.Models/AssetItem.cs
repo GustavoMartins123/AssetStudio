@@ -29,11 +29,6 @@ public class AssetItem : IAssetHandleTag
     private static readonly string?[] SmallTypeStrings = BuildSmallTypeStrings();
     private static readonly FrozenDictionary<ClassIDType, string> SparseTypeStrings = BuildSparseTypeStrings();
     private static readonly ConcurrentDictionary<int, string> UndefinedTypeStrings = new();
-
-    private static readonly string?[] SmallNormalDisplayTypes = BuildSmallDisplayTypes(fbx: false);
-    private static readonly string?[] SmallFbxDisplayTypes = BuildSmallDisplayTypes(fbx: true);
-    private static readonly FrozenDictionary<ClassIDType, (string Normal, string Fbx)> SparseDisplayTypes = BuildSparseDisplayTypes();
-    private static readonly ConcurrentDictionary<(int TypeId, bool IsFbx), string> UndefinedDisplayTypes = new();
     private static readonly ConditionalWeakTable<AssetItem, CustomStringOverrides> CustomStrings = new();
 
     private Object? _asset;
@@ -127,10 +122,10 @@ public class AssetItem : IAssetHandleTag
                 CustomStrings.TryGetValue(this, out var custom) &&
                 custom.TypeString != null)
             {
-                return FormatDisplayType(_type, custom.TypeString, isFbx);
+                return AssetListQuery.FormatDisplayType(_type, custom.TypeString, isFbx);
             }
 
-            return GetCachedDisplayType(_type, isFbx);
+            return AssetListQuery.GetCachedDisplayType(_type, isFbx);
         }
     }
 
@@ -344,49 +339,6 @@ public class AssetItem : IAssetHandleTag
         return UndefinedTypeStrings.GetOrAdd(id, static k => ((ClassIDType)k).ToString());
     }
 
-    private static string GetCachedDisplayType(ClassIDType type, bool isFbx)
-    {
-        var id = (int)type;
-        if ((uint)id < SmallTypeCacheSize)
-        {
-            var table = isFbx ? SmallFbxDisplayTypes : SmallNormalDisplayTypes;
-            var cached = table[id];
-            if (cached != null)
-            {
-                return cached;
-            }
-        }
-        else if (SparseDisplayTypes.TryGetValue(type, out var pair))
-        {
-            return isFbx ? pair.Fbx : pair.Normal;
-        }
-
-        return UndefinedDisplayTypes.GetOrAdd(
-            (id, isFbx),
-            static key =>
-            {
-                var t = (ClassIDType)key.TypeId;
-                var typeStr = GetCachedTypeString(t);
-                return FormatDisplayType(t, typeStr, key.IsFbx);
-            });
-    }
-
-    private static string FormatDisplayType(ClassIDType type, string typeString, bool isFbx)
-    {
-        var display = type switch
-        {
-            ClassIDType.PrefabInstance => "Prefab (Composite)",
-            ClassIDType.GameObject => "GameObject (Hierarchy Node)",
-            ClassIDType.MonoBehaviour => "MonoBehaviour (Script Instance)",
-            ClassIDType.Mesh => "Mesh (Geometry)",
-            ClassIDType.Material => "Material (Shader Settings)",
-            _ when IsComponentType(type) => $"{typeString} (Component)",
-            _ => typeString
-        };
-
-        return isFbx ? $"{display} (FBX sub-asset)" : display;
-    }
-
     private static string?[] BuildSmallTypeStrings()
     {
         var table = new string?[SmallTypeCacheSize];
@@ -413,52 +365,6 @@ public class AssetItem : IAssetHandleTag
             }
         }
         return map.ToFrozenDictionary();
-    }
-
-    private static string?[] BuildSmallDisplayTypes(bool fbx)
-    {
-        var table = new string?[SmallTypeCacheSize];
-        foreach (ClassIDType value in Enum.GetValues<ClassIDType>())
-        {
-            var id = (int)value;
-            if ((uint)id < SmallTypeCacheSize && table[id] == null)
-            {
-                var baseTypeStr = SmallTypeStrings[id] ?? value.ToString();
-                table[id] = FormatDisplayType(value, baseTypeStr, fbx);
-            }
-        }
-        return table;
-    }
-
-    private static FrozenDictionary<ClassIDType, (string Normal, string Fbx)> BuildSparseDisplayTypes()
-    {
-        var map = new Dictionary<ClassIDType, (string Normal, string Fbx)>();
-        foreach (ClassIDType value in Enum.GetValues<ClassIDType>())
-        {
-            var id = (int)value;
-            if ((uint)id >= SmallTypeCacheSize && !map.ContainsKey(value))
-            {
-                var baseTypeStr = SparseTypeStrings[value];
-                map[value] = (
-                    FormatDisplayType(value, baseTypeStr, isFbx: false),
-                    FormatDisplayType(value, baseTypeStr, isFbx: true));
-            }
-        }
-        return map.ToFrozenDictionary();
-    }
-
-    private static bool IsComponentType(ClassIDType type)
-    {
-        return type == ClassIDType.Transform ||
-               type == ClassIDType.MeshRenderer ||
-               type == ClassIDType.MeshFilter ||
-               type == ClassIDType.SkinnedMeshRenderer ||
-               type == ClassIDType.Animator ||
-               type == ClassIDType.Animation ||
-               type == ClassIDType.Component ||
-               type == ClassIDType.RectTransform ||
-               type == ClassIDType.Behaviour ||
-               type == ClassIDType.MonoBehaviour;
     }
 
     public bool IsFbxSubAsset()

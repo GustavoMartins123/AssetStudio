@@ -56,7 +56,9 @@ namespace AssetStudio
 
     public sealed class ExportBuildIdentity
     {
-        public string Version { get; init; } = "0.26.0";
+        internal const string FallbackVersion = "0.26.0";
+
+        public string Version { get; init; } = FallbackVersion;
         public string CommitHash { get; init; } = string.Empty;
         public string BuildChannel { get; init; } = "dev";
         public int CommitsAhead { get; init; }
@@ -72,7 +74,7 @@ namespace AssetStudio
         {
             var asm = assembly ?? typeof(ExportBuildIdentity).Assembly;
             var infoVersion = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-            var version = NormalizeVersion(infoVersion, asm.GetName().Version);
+            var version = ResolveVersion(infoVersion, asm.GetName().Version);
 
             string commit = string.Empty;
             string channel = string.Empty;
@@ -112,42 +114,111 @@ namespace AssetStudio
             };
         }
 
-        private static string NormalizeVersion(string? infoVersion, Version? assemblyVersion)
+        internal static string ResolveVersion(string? informationalVersion, Version? assemblyVersion)
         {
-            if (!string.IsNullOrWhiteSpace(infoVersion))
+            var formattedInfo = FormatInformationalVersion(informationalVersion);
+            if (!string.IsNullOrEmpty(formattedInfo))
             {
-                var trimmed = infoVersion.Trim();
-                var plus = trimmed.IndexOf('+');
-                if (plus >= 0)
-                {
-                    trimmed = trimmed[..plus].Trim();
-                }
-                if (trimmed.Length > 1 && (trimmed[0] == 'v' || trimmed[0] == 'V') && char.IsDigit(trimmed[1]))
-                {
-                    trimmed = trimmed[1..];
-                }
-                if (!string.IsNullOrWhiteSpace(trimmed))
-                {
-                    return trimmed;
-                }
+                return formattedInfo;
             }
 
-            if (assemblyVersion != null)
+            var formattedAssembly = FormatAssemblyVersion(assemblyVersion);
+            if (!string.IsNullOrEmpty(formattedAssembly))
             {
-                return assemblyVersion.Revision > 0
-                    ? $"{assemblyVersion.Major}.{assemblyVersion.Minor}.{assemblyVersion.Build}.{assemblyVersion.Revision}"
-                    : $"{assemblyVersion.Major}.{assemblyVersion.Minor}.{Math.Max(0, assemblyVersion.Build)}";
+                return formattedAssembly;
             }
 
-            return "0.26.0";
+            return FallbackVersion;
         }
+
+        internal static string? FormatInformationalVersion(string? informationalVersion)
+        {
+            if (string.IsNullOrWhiteSpace(informationalVersion))
+            {
+                return null;
+            }
+
+            var value = informationalVersion.Trim();
+            var plusIndex = value.IndexOf('+');
+            if (plusIndex >= 0)
+            {
+                value = value[..plusIndex].Trim();
+            }
+
+            value = StripLeadingVersionPrefix(value);
+            return string.IsNullOrWhiteSpace(value) ? null : value;
+        }
+
+        internal static string? FormatAssemblyVersion(Version? assemblyVersion)
+        {
+            if (assemblyVersion == null)
+            {
+                return null;
+            }
+
+            if (assemblyVersion.Revision > 0)
+            {
+                return $"{assemblyVersion.Major}.{assemblyVersion.Minor}.{assemblyVersion.Build}.{assemblyVersion.Revision}";
+            }
+
+            if (assemblyVersion.Build >= 0)
+            {
+                return $"{assemblyVersion.Major}.{assemblyVersion.Minor}.{assemblyVersion.Build}";
+            }
+
+            return $"{assemblyVersion.Major}.{assemblyVersion.Minor}";
+        }
+
+        private static string StripLeadingVersionPrefix(string value)
+        {
+            var index = 0;
+            while (index < value.Length && (value[index] == 'v' || value[index] == 'V'))
+            {
+                index++;
+            }
+
+            // Only strip leading 'v'/'V' when it prefixes a numeric version (e.g., "v0.18.0-rc2").
+            if (index > 0 && index < value.Length && char.IsDigit(value[index]))
+            {
+                return value[index..].TrimStart();
+            }
+
+            return index == value.Length ? string.Empty : value;
+        }
+    }
+
+    /// <summary>
+    /// Shared summary contract implemented by <see cref="ExportReport"/> and enriched export report payloads
+    /// so base schema fields stay aligned without silent drift.
+    /// </summary>
+    public interface IExportReportSummary
+    {
+        int SchemaVersion { get; }
+        string Operation { get; }
+        ExportOutcomeStatus Status { get; }
+        string ExporterVersion { get; }
+        string CommitHash { get; }
+        string BuildChannel { get; }
+        string TimestampUtc { get; }
+        long ElapsedMs { get; }
+        string InputPath { get; }
+        string OutputDirectory { get; }
+        bool DryRun { get; }
+        SortedDictionary<string, string> Options { get; }
+        int ExportedCount { get; }
+        int SkippedCount { get; }
+        int PartialCount { get; }
+        int FailedCount { get; }
+        int CancelledCount { get; }
+        List<string> MissingDependencies { get; }
+        List<ExportDiagnostic> Diagnostics { get; }
     }
 
     /// <summary>
     /// Shared structured export report contract used across GUI batch export, Unity project/prefab export,
     /// and AssetStudio.CLI so exported, skipped, partial, failed, and cancelled outcomes are never conflated.
     /// </summary>
-    public sealed class ExportReport
+    public sealed class ExportReport : IExportReportSummary
     {
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 

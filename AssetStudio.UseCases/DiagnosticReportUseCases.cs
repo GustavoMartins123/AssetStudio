@@ -50,7 +50,7 @@ public static class DiagnosticReportUseCases
     public const int DefaultMaxEntryDetailsCharacters = 16_384;
     public const long DefaultMaxSinglePassLogBytes = 32L * 1024 * 1024;
     private const long LargeLogEdgeWindowBytes = 8L * 1024 * 1024;
-    private const string CrashLogHeader = "AssetStudio Avalonia crash report";
+    public const string DefaultCrashLogHeader = "AssetStudio Avalonia crash report";
     private const string CrashLogTimestampPrefix = "Created at:";
 
     public static SanitizedDiagnosticReport BuildReport(
@@ -307,6 +307,23 @@ public static class DiagnosticReportUseCases
         int maxHeadEntries,
         int maxTailEntries)
     {
+        return BuildReportFromLogFile(
+            logFilePath,
+            appVersion,
+            sanitization,
+            maxHeadEntries,
+            maxTailEntries,
+            DefaultCrashLogHeader);
+    }
+
+    public static SanitizedDiagnosticReport BuildReportFromLogFile(
+        string logFilePath,
+        string? appVersion,
+        DiagnosticSanitizationOptions? sanitization,
+        int maxHeadEntries,
+        int maxTailEntries,
+        string? crashLogHeader)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(logFilePath);
         if (maxHeadEntries <= 0)
         {
@@ -318,13 +335,17 @@ public static class DiagnosticReportUseCases
             throw new ArgumentOutOfRangeException(nameof(maxTailEntries), "Maximum tail entries cannot be negative.");
         }
 
+        string effectiveCrashLogHeader = string.IsNullOrWhiteSpace(crashLogHeader)
+            ? DefaultCrashLogHeader
+            : crashLogHeader.Trim();
+
         string fullLogPath = Path.GetFullPath(logFilePath);
         if (!File.Exists(fullLogPath))
         {
             throw new FileNotFoundException($"Diagnostic log file was not found: '{Path.GetFileName(fullLogPath)}'.", fullLogPath);
         }
 
-        var (entries, omittedCount) = ReadBoundedLogEntries(fullLogPath, maxHeadEntries, maxTailEntries);
+        var (entries, omittedCount) = ReadBoundedLogEntries(fullLogPath, maxHeadEntries, maxTailEntries, effectiveCrashLogHeader);
 
         var input = new DiagnosticReportInput
         {
@@ -396,7 +417,8 @@ public static class DiagnosticReportUseCases
     private static (List<SanitizedDiagnosticErrorEntry> Entries, int OmittedCount) ReadBoundedLogEntries(
         string fullLogPath,
         int maxHeadEntries,
-        int maxTailEntries)
+        int maxTailEntries,
+        string crashLogHeader)
     {
         var head = new List<SanitizedDiagnosticErrorEntry>(Math.Min(maxHeadEntries, 128));
         var tail = maxTailEntries > 0 ? new Queue<SanitizedDiagnosticErrorEntry>(Math.Min(maxTailEntries, 128)) : null;
@@ -430,7 +452,7 @@ public static class DiagnosticReportUseCases
         {
             using var stream = new FileStream(fullLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            ParseStreamIntoCollector(reader, Collect, maxBytesToRead: long.MaxValue);
+            ParseStreamIntoCollector(reader, Collect, maxBytesToRead: long.MaxValue, crashLogHeader);
         }
         else
         {
@@ -438,7 +460,7 @@ public static class DiagnosticReportUseCases
             using var stream = new FileStream(fullLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using (var headReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16_384, leaveOpen: true))
             {
-                ParseStreamIntoCollector(headReader, Collect, maxBytesToRead: LargeLogEdgeWindowBytes);
+                ParseStreamIntoCollector(headReader, Collect, maxBytesToRead: LargeLogEdgeWindowBytes, crashLogHeader);
             }
 
             long tailStart = Math.Max(0, stream.Length - LargeLogEdgeWindowBytes);
@@ -449,7 +471,7 @@ public static class DiagnosticReportUseCases
                 using var tailReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 16_384, leaveOpen: true);
                 // Discard partial first line after seek.
                 tailReader.ReadLine();
-                ParseStreamIntoCollector(tailReader, Collect, maxBytesToRead: LargeLogEdgeWindowBytes + 65_536);
+                ParseStreamIntoCollector(tailReader, Collect, maxBytesToRead: LargeLogEdgeWindowBytes + 65_536, crashLogHeader);
             }
         }
 
@@ -464,7 +486,8 @@ public static class DiagnosticReportUseCases
     private static void ParseStreamIntoCollector(
         StreamReader reader,
         Action<SanitizedDiagnosticErrorEntry> collect,
-        long maxBytesToRead)
+        long maxBytesToRead,
+        string crashLogHeader)
     {
         var currentLines = new List<string>();
         int currentCharBudget = 0;
@@ -526,7 +549,7 @@ public static class DiagnosticReportUseCases
                 break;
             }
 
-            if (string.Equals(line.Trim(), CrashLogHeader, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(line.Trim(), crashLogHeader, StringComparison.OrdinalIgnoreCase))
             {
                 FlushCurrent();
                 inCrashBlock = true;

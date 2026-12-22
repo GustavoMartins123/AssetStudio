@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -495,10 +494,16 @@ public sealed partial class OperationCoordinator
                 return PluginAnalyzerWorkflowResult.None;
             }
 
-            List<ExtensionAssetDescriptor> candidateDescriptors = BuildCandidateAssetDescriptors(
-                selectedItem,
-                assetDisplayName,
-                payloadBytes.Length);
+            List<ExtensionAssetDescriptor> candidateDescriptors = SdkExtensionAssetDescriptorBuilder.BuildCandidateDescriptors(
+                assetUniqueId: selectedItem.UniqueID,
+                displayName: assetDisplayName,
+                assetKind: selectedItem.TypeString,
+                classId: selectedItem.Type,
+                pathId: selectedItem.PathID,
+                containerPath: selectedItem.Container,
+                sourceFileName: selectedItem.SourceFile?.fileName ?? selectedItem.Handle?.SerializedFileName,
+                serializedFile: selectedItem.SourceFile,
+                payloadLength: payloadBytes.Length);
 
             var executionSummaries = new List<PluginAnalyzerExecutionRecord>();
             int totalFindings = 0;
@@ -756,88 +761,6 @@ public sealed partial class OperationCoordinator
         }
 
         return Array.Empty<byte>();
-    }
-
-    private static List<ExtensionAssetDescriptor> BuildCandidateAssetDescriptors(
-        AssetItem item,
-        string displayName,
-        long payloadLength)
-    {
-        string assetId = !string.IsNullOrWhiteSpace(item.UniqueID)
-            ? item.UniqueID
-            : string.Create(CultureInfo.InvariantCulture, $"{item.TypeString}#{item.PathID}");
-        string assetKind = string.IsNullOrWhiteSpace(item.TypeString) ? "Asset" : item.TypeString;
-
-        var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["assetType"] = assetKind,
-            ["pathId"] = item.PathID.ToString(CultureInfo.InvariantCulture),
-            ["container"] = item.Container ?? string.Empty,
-            ["sourceFile"] = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName ?? string.Empty
-        };
-
-        var formatIds = new List<string>(6);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        void AddFormat(string? fmt)
-        {
-            if (!string.IsNullOrWhiteSpace(fmt))
-            {
-                string trimmed = fmt.Trim().ToLowerInvariant();
-                if (seen.Add(trimmed))
-                {
-                    formatIds.Add(trimmed);
-                }
-            }
-        }
-
-        AddFormat(assetKind);
-        AddFormat(TryExtractExtensionToken(item.Container));
-        AddFormat(TryExtractExtensionToken(displayName));
-
-        if (item.Type is ClassIDType.TextAsset or ClassIDType.Shader)
-        {
-            AddFormat("text");
-        }
-
-        AddFormat("binary");
-        AddFormat(MetadataSummaryAnalyzerExtension.FormatIdGeneric);
-
-        var descriptors = new List<ExtensionAssetDescriptor>(formatIds.Count);
-        for (int i = 0; i < formatIds.Count; i++)
-        {
-            descriptors.Add(new ExtensionAssetDescriptor(
-                assetId,
-                displayName,
-                assetKind,
-                formatIds[i],
-                payloadLength,
-                metadata));
-        }
-
-        return descriptors;
-    }
-
-    private static string? TryExtractExtensionToken(string? pathOrName)
-    {
-        if (string.IsNullOrWhiteSpace(pathOrName))
-        {
-            return null;
-        }
-
-        try
-        {
-            string ext = Path.GetExtension(pathOrName.Trim());
-            if (!string.IsNullOrWhiteSpace(ext))
-            {
-                return ext.TrimStart('.');
-            }
-        }
-        catch
-        {
-        }
-
-        return null;
     }
 
     private static string FormatPluginAnalysisReport(

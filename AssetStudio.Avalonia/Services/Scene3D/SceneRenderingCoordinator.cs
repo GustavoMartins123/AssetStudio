@@ -850,8 +850,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         return null;
     }
 
-    public async Task<Scene3DGpuPickOutcomeData?> PickItemOnGpuAsync(
-        Scene3DGpuPickRequestData request,
+    public async Task<global::AssetStudio.Avalonia.MeshPreviewControl.Scene3DGpuPickOutcome?> PickItemOnGpuAsync(
+        global::AssetStudio.Avalonia.MeshPreviewControl.Scene3DGpuPickRequest request,
         CancellationToken cancellationToken)
     {
         var worker = _state.Worker;
@@ -868,7 +868,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var (gpuCandidates, itemsByIndex, unresolvedIndices) = BuildGpuPickCandidates(request, drawState);
         if (gpuCandidates.Count == 0)
         {
-            return new Scene3DGpuPickOutcomeData(Hit: null, UsedGpuPick: false, UnresolvedCandidateIndices: unresolvedIndices);
+            return new global::AssetStudio.Avalonia.MeshPreviewControl.Scene3DGpuPickOutcome(Hit: null, UsedGpuPick: false, UnresolvedCandidateIndices: unresolvedIndices);
         }
 
         try
@@ -896,7 +896,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 hit = new Scene3DPickHit(hitItem, pickResult.Value.Distance, pickResult.Value.WorldHitRH, UsedTriangleTest: true);
             }
 
-            return new Scene3DGpuPickOutcomeData(Hit: hit, UsedGpuPick: true, UnresolvedCandidateIndices: unresolvedIndices);
+            return new global::AssetStudio.Avalonia.MeshPreviewControl.Scene3DGpuPickOutcome(Hit: hit, UsedGpuPick: true, UnresolvedCandidateIndices: unresolvedIndices);
         }
         catch (OperationCanceledException)
         {
@@ -910,7 +910,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     }
 
     private (List<Scene3DGpuPickCandidate> Candidates, Dictionary<int, Scene3DRenderItem> ItemsByIndex, HashSet<int>? Unresolved)
-        BuildGpuPickCandidates(Scene3DGpuPickRequestData request, Scene3DShaderDrawStateSnapshot drawState)
+        BuildGpuPickCandidates(global::AssetStudio.Avalonia.MeshPreviewControl.Scene3DGpuPickRequest request, Scene3DShaderDrawStateSnapshot drawState)
     {
         var gpuCandidates = new List<Scene3DGpuPickCandidate>(request.Candidates.Count);
         var itemsByIndex = new Dictionary<int, Scene3DRenderItem>(request.Candidates.Count);

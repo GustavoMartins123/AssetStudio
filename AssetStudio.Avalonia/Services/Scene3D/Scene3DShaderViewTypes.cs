@@ -788,25 +788,6 @@ internal sealed class Scene3DShaderRecycleResetState(Scene3DShaderViewWorker wor
     public Exception? Fault { get; set; }
 }
 
-internal sealed record Scene3DGpuPickRequestData(
-    Scene3DPreviewSnapshot Snapshot,
-    IReadOnlyList<Scene3DRayPicker.AabbCandidate> Candidates,
-    float ClickX,
-    float ClickY,
-    float ViewportWidth,
-    float ViewportHeight,
-    Matrix4x4 ViewRightHanded,
-    Matrix4x4 ProjectionOpenGl,
-    Vector3 EyeRightHanded,
-    float NearPlane,
-    float FarPlane,
-    bool Uses2DRenderer);
-
-internal sealed record Scene3DGpuPickOutcomeData(
-    Scene3DPickHit? Hit,
-    bool UsedGpuPick,
-    HashSet<int>? UnresolvedCandidateIndices);
-
 internal sealed class Scene3DScopedLazyResolveSession : IDisposable
 {
     private readonly AssetsManager _assetsManager;

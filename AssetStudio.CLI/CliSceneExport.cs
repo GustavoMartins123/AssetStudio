@@ -362,27 +362,8 @@ namespace AssetStudio.CLI
             int timelineTracks = stats?.TimelineTracks ?? 0;
             int timelineClips = stats?.TimelineClips ?? 0;
 
-            var payload = new SceneExportReportPayload
+            var payload = new SceneExportReportPayload(report)
             {
-                SchemaVersion = report.SchemaVersion,
-                Operation = report.Operation,
-                Status = report.Status,
-                ExporterVersion = report.ExporterVersion,
-                CommitHash = report.CommitHash,
-                BuildChannel = report.BuildChannel,
-                TimestampUtc = report.TimestampUtc,
-                ElapsedMs = report.ElapsedMs,
-                InputPath = report.InputPath,
-                OutputDirectory = report.OutputDirectory,
-                DryRun = report.DryRun,
-                Options = report.Options,
-                ExportedCount = report.ExportedCount,
-                SkippedCount = report.SkippedCount,
-                PartialCount = report.PartialCount,
-                FailedCount = report.FailedCount,
-                CancelledCount = report.CancelledCount,
-                MissingDependencies = report.MissingDependencies,
-                Diagnostics = report.Diagnostics,
                 AdditiveScenes = additiveScenes,
                 NativeTerrains = nativeTerrains,
                 TerrainLayers = terrainLayers,
@@ -525,27 +506,34 @@ namespace AssetStudio.CLI
             }
         }
 
-        private sealed class SceneExportReportPayload
+        private sealed class SceneExportReportPayload : IExportReportSummary
         {
-            public int SchemaVersion { get; init; }
-            public string Operation { get; init; } = string.Empty;
-            public ExportOutcomeStatus Status { get; init; }
-            public string ExporterVersion { get; init; } = string.Empty;
-            public string CommitHash { get; init; } = string.Empty;
-            public string BuildChannel { get; init; } = string.Empty;
-            public string TimestampUtc { get; init; } = string.Empty;
-            public long ElapsedMs { get; init; }
-            public string InputPath { get; init; } = string.Empty;
-            public string OutputDirectory { get; init; } = string.Empty;
-            public bool DryRun { get; init; }
-            public SortedDictionary<string, string> Options { get; init; } = new(StringComparer.Ordinal);
-            public int ExportedCount { get; init; }
-            public int SkippedCount { get; init; }
-            public int PartialCount { get; init; }
-            public int FailedCount { get; init; }
-            public int CancelledCount { get; init; }
-            public List<string> MissingDependencies { get; init; } = new();
-            public List<ExportDiagnostic> Diagnostics { get; init; } = new();
+            private readonly IExportReportSummary _report;
+
+            public SceneExportReportPayload(IExportReportSummary report)
+            {
+                _report = report ?? throw new ArgumentNullException(nameof(report));
+            }
+
+            public int SchemaVersion => _report.SchemaVersion;
+            public string Operation => _report.Operation;
+            public ExportOutcomeStatus Status => _report.Status;
+            public string ExporterVersion => _report.ExporterVersion;
+            public string CommitHash => _report.CommitHash;
+            public string BuildChannel => _report.BuildChannel;
+            public string TimestampUtc => _report.TimestampUtc;
+            public long ElapsedMs => _report.ElapsedMs;
+            public string InputPath => _report.InputPath;
+            public string OutputDirectory => _report.OutputDirectory;
+            public bool DryRun => _report.DryRun;
+            public SortedDictionary<string, string> Options => _report.Options;
+            public int ExportedCount => _report.ExportedCount;
+            public int SkippedCount => _report.SkippedCount;
+            public int PartialCount => _report.PartialCount;
+            public int FailedCount => _report.FailedCount;
+            public int CancelledCount => _report.CancelledCount;
+            public List<string> MissingDependencies => _report.MissingDependencies;
+            public List<ExportDiagnostic> Diagnostics => _report.Diagnostics;
             public List<UnityAdditiveSceneManifestEntry> AdditiveScenes { get; init; } = new();
             public int NativeTerrains { get; init; }
             public int TerrainLayers { get; init; }
