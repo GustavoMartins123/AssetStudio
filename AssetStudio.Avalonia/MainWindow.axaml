@@ -1112,15 +1112,15 @@
                                 </ListBox.ContextMenu>
                                 <ListBox.Styles>
                                     <Style Selector="ListBoxItem">
-                                        <Setter Property="Height" Value="24" />
-                                        <Setter Property="MinHeight" Value="24" />
+                                        <Setter Property="Height" Value="26" />
+                                        <Setter Property="MinHeight" Value="26" />
                                         <Setter Property="Padding" Value="2,0" />
                                         <Setter Property="VerticalContentAlignment" Value="Center" />
                                     </Style>
                                 </ListBox.Styles>
                                 <ListBox.ItemTemplate>
                                     <DataTemplate x:DataType="coremodels:GameObjectNode" x:CompileBindings="True">
-                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Height="24">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" MinHeight="24">
                                             <Border Width="{Binding IndentWidth, Mode=OneWay}" />
                                             <ToggleButton IsChecked="{Binding IsExpanded, Mode=TwoWay}"
                                                           IsVisible="{Binding HasExpandableChildren, Mode=OneWay}"
@@ -1136,10 +1136,10 @@
                                                           HorizontalContentAlignment="Center"
                                                           VerticalContentAlignment="Center" />
                                             <Border Width="18" IsVisible="{Binding ShowExpanderSpacer, Mode=OneWay}" />
-                                            <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                            <CheckBox Classes="tree-checkbox"
+                                                      IsChecked="{Binding IsChecked, Mode=TwoWay}"
                                                       IsVisible="{Binding ShowCheckBox, Mode=OneWay}"
                                                       Focusable="False"
-                                                      MinHeight="18"
                                                       VerticalAlignment="Center" />
                                             <TextBlock Text="{Binding Name, Mode=OneWay}"
                                                        Opacity="{Binding NodeTextOpacity, Mode=OneWay}"
@@ -1179,15 +1179,15 @@
                                 </ListBox.ContextMenu>
                                 <ListBox.Styles>
                                     <Style Selector="ListBoxItem">
-                                        <Setter Property="Height" Value="24" />
-                                        <Setter Property="MinHeight" Value="24" />
+                                        <Setter Property="Height" Value="26" />
+                                        <Setter Property="MinHeight" Value="26" />
                                         <Setter Property="Padding" Value="2,0" />
                                         <Setter Property="VerticalContentAlignment" Value="Center" />
                                     </Style>
                                 </ListBox.Styles>
                                 <ListBox.ItemTemplate>
                                     <DataTemplate x:DataType="vm:ContainerTreeNode" x:CompileBindings="True">
-                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Height="24">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" MinHeight="24">
                                             <Border Width="{Binding IndentWidth, Mode=OneWay}" />
                                             <ToggleButton IsChecked="{Binding IsExpanded, Mode=TwoWay}"
                                                           IsVisible="{Binding HasExpandableChildren, Mode=OneWay}"
@@ -2426,18 +2426,74 @@
                                 IsVisible="False"
                                 IsHitTestVisible="False" />
                         <!-- Full-Scene 3D Free Camera + Frustum Culling + Layer/Collider Overlay -->
+                        <Border x:Name="Scene3DControlsCollapsedPill"
+                                Classes="overlay-panel"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Top"
+                                Margin="8,8,8,0"
+                                Padding="8,4">
+                            <Border.IsVisible>
+                                <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                    <Binding Path="Scene3DPreview.IsSceneModeActive" />
+                                    <Binding Path="Scene3DPreview.IsControlsOverlayCollapsed" />
+                                </MultiBinding>
+                            </Border.IsVisible>
+                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Scene3DPreview.SceneTitle}"
+                                           FontWeight="SemiBold"
+                                           FontSize="12"
+                                           MaxWidth="220"
+                                           TextTrimming="CharacterEllipsis"
+                                           Foreground="{DynamicResource AppOverlayTextBrush}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,1,8,1" />
+                                <Button Content="{Binding Scene3DPreview.ControlsOverlayToggleText}"
+                                        Command="{Binding Scene3DPreview.ToggleControlsOverlayCommand}"
+                                        ToolTip.Tip="{Binding Scene3DPreview.ControlsOverlayToggleToolTip}"
+                                        Height="22"
+                                        Padding="7,1"
+                                        FontSize="11"
+                                        Margin="0,1,4,1" />
+                                <Button Content="Reset Cam"
+                                        Command="{Binding Scene3DPreview.ResetCameraCommand}"
+                                        Height="22"
+                                        Padding="7,1"
+                                        FontSize="11"
+                                        Margin="0,1,4,1" />
+                                <Button Content="Close"
+                                        Command="{Binding Scene3DPreview.ExitSceneModeCommand}"
+                                        Height="22"
+                                        Padding="7,1"
+                                        FontSize="11"
+                                        Margin="0,1,0,1" />
+                            </WrapPanel>
+                        </Border>
                         <Border x:Name="Scene3DControlsOverlay"
                                 Classes="overlay-panel"
                                 HorizontalAlignment="Stretch"
                                 VerticalAlignment="Top"
                                 Margin="8,8,8,0"
-                                Padding="8,6"
-                                IsVisible="{Binding Scene3DPreview.IsSceneModeActive}">
+                                Padding="8,6">
+                            <Border.IsVisible>
+                                <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                    <Binding Path="Scene3DPreview.IsSceneModeActive" />
+                                    <Binding Path="Scene3DPreview.IsControlsOverlayExpanded" />
+                                </MultiBinding>
+                            </Border.IsVisible>
                             <StackPanel Spacing="4">
                                 <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding Scene3DPreview.SceneTitle}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                    <ComboBox Width="235" MinHeight="24" Padding="6,1" FontSize="11" Margin="0,0,8,0"
-                                              ItemsSource="{Binding Scene3DPreview.CameraChoices}" SelectedItem="{Binding Scene3DPreview.SelectedCamera, Mode=TwoWay}"
+                                    <TextBlock Text="{Binding Scene3DPreview.SceneTitle}"
+                                               FontWeight="SemiBold"
+                                               FontSize="12"
+                                               MaxWidth="260"
+                                               TextTrimming="CharacterEllipsis"
+                                               Foreground="{DynamicResource AppOverlayTextBrush}"
+                                               VerticalAlignment="Center"
+                                               Margin="0,1,6,1" />
+                                    <ComboBox MinWidth="165" MaxWidth="240" MinHeight="24" Padding="6,1" FontSize="11"
+                                              VerticalAlignment="Center" Margin="0,1,6,1"
+                                              ItemsSource="{Binding Scene3DPreview.CameraChoices}"
+                                              SelectedItem="{Binding Scene3DPreview.SelectedCamera, Mode=TwoWay}"
                                               ToolTip.Tip="{Binding Scene3DPreview.SelectedCamera.Label}">
                                         <ComboBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:Scene3DCameraChoice">
@@ -2446,32 +2502,45 @@
                                         </ComboBox.ItemTemplate>
                                     </ComboBox>
                                     <ComboBox SelectedIndex="{Binding Scene3DPreview.SelectedViewModeIndex, Mode=TwoWay}"
-                                              MinHeight="24" Padding="6,1" Margin="0,0,8,0" FontSize="11"
+                                              MinHeight="24" Padding="6,1" FontSize="11"
+                                              VerticalAlignment="Center" Margin="0,1,6,1"
                                               ToolTip.Tip="Auto uses the camera projection. In 2D, drag to pan and scroll to zoom.">
                                         <ComboBoxItem Content="Auto" />
                                         <ComboBoxItem Content="2D" />
                                         <ComboBoxItem Content="3D" />
                                     </ComboBox>
-                                    <CheckBox Content="Free Cam (WASD+QE)" IsEnabled="{Binding Scene3DPreview.CanUseFreeCamera}" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
-                                    <CheckBox Content="Walk" IsEnabled="{Binding Scene3DPreview.CanUseWalkMode}" IsChecked="{Binding Scene3DPreview.IsWalkModeEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,6,0" ToolTip.Tip="Avatar Walk Mode (move mouse to look, click viewport for 360° lock, Esc to release cursor, WASD move, Space jump, Shift sprint, V toggle 1st/3rd person)" />
-                                    <Button Content="{Binding Scene3DPreview.WalkPerspectiveLabel}" IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}" Height="22" Padding="6,1" FontSize="11" Command="{Binding Scene3DPreview.ToggleWalkPerspectiveCommand}" ToolTip.Tip="Toggle 1st-person / 3rd-person Walk camera (shortcut: V)" Margin="0,0,6,0" />
-                                    <CheckBox Content="Vis Col" IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}" IsChecked="{Binding Scene3DPreview.UseVisualMeshColliders, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,6,0" ToolTip.Tip="Collide strictly with nearby visual meshes and terrain (ignores game colliders; memory-less 48 m proximity bubble; 0 RAM when off)" />
-                                    <ComboBox Width="104" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0"
+                                    <Button Content="Undo" Height="22" Padding="7,1" FontSize="11" VerticalAlignment="Center" Command="{Binding EditHistory.UndoCommand}" ToolTip.Tip="{Binding EditHistory.UndoToolTip}" Margin="0,1,4,1" />
+                                    <Button Content="Redo" Height="22" Padding="7,1" FontSize="11" VerticalAlignment="Center" Command="{Binding EditHistory.RedoCommand}" ToolTip.Tip="{Binding EditHistory.RedoToolTip}" Margin="0,1,4,1" />
+                                    <TextBlock Text="{Binding Scene3DPreview.QueuedEditsText}" IsVisible="{Binding Scene3DPreview.HasQueuedEdits}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,1,6,1" ToolTip.Tip="Scene edits already sent to the Batch Queue. They stay visible until the scene is closed." />
+                                    <Button Content="{Binding Scene3DPreview.PendingEditsButtonText}" IsVisible="{Binding Scene3DPreview.HasPendingEdits}" Height="22" Padding="7,1" FontSize="11" VerticalAlignment="Center" Command="{Binding Scene3DPreview.QueueAllEditsCommand}" ToolTip.Tip="Send every edit made in this scene to the Batch Queue. Ctrl+Z undoes and Ctrl+Shift+Z redoes edits." Margin="0,1,4,1" />
+                                    <Button Content="Reset Cam" Height="22" Padding="7,1" FontSize="11" VerticalAlignment="Center" Command="{Binding Scene3DPreview.ResetCameraCommand}" Margin="0,1,4,1" />
+                                    <Button Content="{Binding Scene3DPreview.ControlsOverlayToggleText}"
+                                            Command="{Binding Scene3DPreview.ToggleControlsOverlayCommand}"
+                                            ToolTip.Tip="{Binding Scene3DPreview.ControlsOverlayToggleToolTip}"
+                                            Height="22" Padding="7,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,4,1" />
+                                    <Button Content="Close" Height="22" Padding="7,1" FontSize="11" VerticalAlignment="Center" Command="{Binding Scene3DPreview.ExitSceneModeCommand}" Margin="0,1,0,1" />
+                                </WrapPanel>
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <CheckBox Classes="overlay-checkbox" Content="Free Cam (WASD+QE)" IsEnabled="{Binding Scene3DPreview.CanUseFreeCamera}" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Walk" IsEnabled="{Binding Scene3DPreview.CanUseWalkMode}" IsChecked="{Binding Scene3DPreview.IsWalkModeEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Avatar Walk Mode (move mouse to look, click viewport for 360° lock, Esc to release cursor, WASD move, Space jump, Shift sprint, V toggle 1st/3rd person)" />
+                                    <Button Content="{Binding Scene3DPreview.WalkPerspectiveLabel}" IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}" Height="22" Padding="6,1" FontSize="11" Command="{Binding Scene3DPreview.ToggleWalkPerspectiveCommand}" ToolTip.Tip="Toggle 1st-person / 3rd-person Walk camera (shortcut: V)" Margin="0,1,6,1" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Vis Col" IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}" IsChecked="{Binding Scene3DPreview.UseVisualMeshColliders, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Collide strictly with nearby visual meshes and terrain (ignores game colliders; memory-less 48 m proximity bubble; 0 RAM when off)" />
+                                    <ComboBox MinWidth="106" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,4,1"
                                               IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
                                               ItemsSource="{Binding Scene3DPreview.WalkAvatarModeOptions}"
                                               SelectedIndex="{Binding Scene3DPreview.SelectedWalkAvatarModeIndex, Mode=TwoWay}"
                                               ToolTip.Tip="{Binding Scene3DPreview.WalkAvatarToolTip}" />
                                     <Button Content="..."
                                             IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
-                                            Height="22" MinWidth="24" Padding="6,1" FontSize="11" Margin="0,0,6,0"
+                                            Height="22" MinWidth="24" Padding="6,1" FontSize="11" Margin="0,1,6,1"
                                             Command="{Binding Scene3DPreview.BrowseCustomWalkAvatarCommand}"
                                             ToolTip.Tip="Browse for a custom .glb 3rd-person walk avatar" />
-                                    <ComboBox Width="66" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0"
+                                    <ComboBox MinWidth="78" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,4,1"
                                               IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
                                               ItemsSource="{Binding Scene3DPreview.WalkAvatarShaderModeOptions}"
                                               SelectedIndex="{Binding Scene3DPreview.SelectedWalkAvatarShaderModeIndex, Mode=TwoWay}"
                                               ToolTip.Tip="Walk avatar shading mode: stylized Cel-Toon or Cook-Torrance PBR" />
-                                    <ComboBox Width="96" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"
+                                    <ComboBox MinWidth="118" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,6,1"
                                               IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
                                               IsEnabled="{Binding Scene3DPreview.IsWalkAvatarToonMode}"
                                               ItemsSource="{Binding Scene3DPreview.WalkAvatarOutlinePresetOptions}"
@@ -2480,111 +2549,126 @@
                                     <TextBlock Text="{Binding Scene3DPreview.WalkSpeedText}"
                                                IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
                                                FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}"
-                                               VerticalAlignment="Center" Margin="0,0,4,0"
+                                               VerticalAlignment="Center" Margin="0,1,4,1"
                                                ToolTip.Tip="{Binding Scene3DPreview.WalkSpeedToolTip}" />
                                     <Slider Width="64" Minimum="1" Maximum="16"
                                             IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
                                             Value="{Binding Scene3DPreview.WalkMoveSpeed, Mode=TwoWay}"
-                                            VerticalAlignment="Center" Margin="0,0,6,0"
+                                            VerticalAlignment="Center" Margin="0,1,6,1"
                                             ToolTip.Tip="{Binding Scene3DPreview.WalkSpeedToolTip}" />
                                     <Button Content="Go to Sel"
                                             IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
-                                            Height="22" Padding="6,1" FontSize="11" Margin="0,0,8,0"
+                                            Height="22" Padding="6,1" FontSize="11" Margin="0,1,8,1"
                                             Command="{Binding Scene3DPreview.TeleportWalkToSelectedCommand}"
                                             ToolTip.Tip="Teleport Walk avatar safely onto or in front of the selected scene object" />
-                                    <CheckBox Content="Frustum Cull" IsChecked="{Binding Scene3DPreview.EnableFrustumCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
-                                    <CheckBox Content="Occlusion Cull" IsChecked="{Binding Scene3DPreview.EnableOcclusionCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="GPU Hi-Z occlusion culling in Shader View, or software Hi-Z occlusion culling in inspection mode" />
-                                    <CheckBox Content="LOD" IsChecked="{Binding Scene3DPreview.EnableLodGroups, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="Switch Unity LODGroup tiers by camera distance (uncheck for highest detail without overlapping LODs)" />
-                                    <CheckBox Content="Renderers" IsChecked="{Binding Scene3DPreview.ShowRenderers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
-                                    <CheckBox Content="Colliders" IsChecked="{Binding Scene3DPreview.ShowColliders, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="Show scene colliders (Box, Sphere, Capsule, Mesh, Terrain; respects Triggers, Inactive, and Layer filters in both Shader View and Inspection View)" />
-                                    <CheckBox Content="Triggers" IsChecked="{Binding Scene3DPreview.ShowTriggers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
-                                    <CheckBox Content="Inactive" IsChecked="{Binding Scene3DPreview.ShowInactiveObjects, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,10,0" />
-                                    <TextBlock Text="{Binding Scene3DPreview.CameraSpeedText}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,4,0" />
-                                    <Slider Width="80" Minimum="0.5" Maximum="100" IsEnabled="{Binding Scene3DPreview.IsStudioCamera}" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                    <ComboBox Width="122" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,8,0"
+                                    <CheckBox Classes="overlay-checkbox" Content="Frustum Cull" IsChecked="{Binding Scene3DPreview.EnableFrustumCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Occlusion Cull" IsChecked="{Binding Scene3DPreview.EnableOcclusionCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="GPU Hi-Z occlusion culling in Shader View, or software Hi-Z occlusion culling in inspection mode" />
+                                    <CheckBox Classes="overlay-checkbox" Content="LOD" IsChecked="{Binding Scene3DPreview.EnableLodGroups, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Switch Unity LODGroup tiers by camera distance (uncheck for highest detail without overlapping LODs)" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Renderers" IsChecked="{Binding Scene3DPreview.ShowRenderers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Colliders" IsChecked="{Binding Scene3DPreview.ShowColliders, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Show scene colliders (Box, Sphere, Capsule, Mesh, Terrain; respects Triggers, Inactive, and Layer filters in both Shader View and Inspection View)" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Triggers" IsChecked="{Binding Scene3DPreview.ShowTriggers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Inactive" IsChecked="{Binding Scene3DPreview.ShowInactiveObjects, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" />
+                                    <TextBlock Text="{Binding Scene3DPreview.CameraSpeedText}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,1,4,1" />
+                                    <Slider Width="80" Minimum="0.5" Maximum="100" IsEnabled="{Binding Scene3DPreview.IsStudioCamera}" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,1,8,1" />
+                                    <ComboBox MinWidth="118" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,8,1"
                                               ItemsSource="{Binding Scene3DPreview.DisplayModeOptions}"
                                               SelectedIndex="{Binding Scene3DPreview.SelectedDisplayModeIndex, Mode=TwoWay}"
                                               ToolTip.Tip="Scene 3D display / diagnostic mode" />
-                                    <ComboBox Width="112" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,8,0"
+                                    <ComboBox MinWidth="108" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,1,8,1"
                                               ItemsSource="{Binding Scene3DPreview.MeshDebugModeOptions}"
                                               SelectedIndex="{Binding Scene3DPreview.SelectedMeshDebugModeIndex, Mode=TwoWay}"
                                               ToolTip.Tip="Optional mesh inspection shader mode (UVs, Tangents, Bone Weights — zero overhead when Off)" />
-                                    <CheckBox Content="Volumes" IsChecked="{Binding Scene3DPreview.ShowVolumeOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,6,0" ToolTip.Tip="Spatial wireframe overlay for URP/HDRP/PostProcess/HeightFog volumes (zero cost when off)" />
-                                    <CheckBox Content="Cameras" IsChecked="{Binding Scene3DPreview.ShowCameraOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,6,0" ToolTip.Tip="Spatial frustum wireframe overlay for scene cameras (zero cost when off)" />
-                                    <CheckBox Content="Lights" IsChecked="{Binding Scene3DPreview.ShowLightOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="Spatial gizmo wireframe overlay for directional, point, spot, and area lights (zero cost when off)" />
-                                    <CheckBox Content="Scene Lights"
+                                    <CheckBox Classes="overlay-checkbox" Content="Volumes" IsChecked="{Binding Scene3DPreview.ShowVolumeOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Spatial wireframe overlay for URP/HDRP/PostProcess/HeightFog volumes (zero cost when off)" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Cameras" IsChecked="{Binding Scene3DPreview.ShowCameraOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Spatial frustum wireframe overlay for scene cameras (zero cost when off)" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Lights" IsChecked="{Binding Scene3DPreview.ShowLightOverlay, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,1,8,1" ToolTip.Tip="Spatial gizmo wireframe overlay for directional, point, spot, and area lights (zero cost when off)" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Scene Lights"
                                               IsChecked="{Binding Scene3DPreview.UseSceneLights, Mode=TwoWay}"
                                               ToolTip.Tip="{Binding Scene3DPreview.LightingSummaryText}"
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
-                                              Margin="0,0,8,0" />
-                                    <CheckBox Content="Shaders"
+                                              Margin="0,1,8,1" />
+                                    <CheckBox Classes="overlay-checkbox" Content="Shaders"
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
-                                              Margin="0,0,6,0"
+                                              Margin="0,1,8,1"
                                               IsEnabled="{Binding Scene3DPreview.CanToggleShaderView}"
                                               IsChecked="{Binding Scene3DPreview.UseOriginalShaders, Mode=TwoWay}"
                                               ToolTip.Tip="Use the game's original Unity shaders. Uncheck to view the same scene with AssetStudio's inspection shading." />
-                                    <CheckBox Content="Shadows"
+                                    <CheckBox Classes="overlay-checkbox" Content="Shadows"
                                               IsChecked="{Binding Scene3DPreview.EnableShadows, Mode=TwoWay}"
                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
-                                              Margin="0,0,6,0"
+                                              Margin="0,1,8,1"
                                               ToolTip.Tip="Real-time directional shadow mapping (2048x2048 soft PCF)" />
-                                    <CheckBox Content="Skybox"
+                                    <CheckBox Classes="overlay-checkbox" Content="Skybox"
                                               IsChecked="{Binding Scene3DPreview.EnableSkybox, Mode=TwoWay}"
                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
-                                              Margin="0,0,6,0"
+                                              Margin="0,1,8,1"
                                               ToolTip.Tip="Render real scene Skybox shader and skybox reflections" />
-                                    <CheckBox Content="Fog"
+                                    <CheckBox Classes="overlay-checkbox" Content="Fog"
                                               IsChecked="{Binding Scene3DPreview.EnableSceneFog, Mode=TwoWay}"
                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
-                                              Margin="0,0,6,0"
+                                              Margin="0,1,8,1"
                                               ToolTip.Tip="Apply Unity scene fog (Linear, Exp, Exp2)" />
                                     <TextBlock Text="{Binding Scene3DPreview.ShaderViewStatusText}"
                                                FontSize="11"
                                                VerticalAlignment="Center"
-                                               Margin="0,0,6,0"
+                                               Margin="0,1,8,1"
                                                Foreground="{DynamicResource AppOverlayMutedTextBrush}" />
-                                    <Button Content="Undo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.UndoCommand}" ToolTip.Tip="{Binding EditHistory.UndoToolTip}" Margin="0,0,4,0" />
-                                    <Button Content="Redo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.RedoCommand}" ToolTip.Tip="{Binding EditHistory.RedoToolTip}" Margin="0,0,4,0" />
-                                    <TextBlock Text="{Binding Scene3DPreview.QueuedEditsText}" IsVisible="{Binding Scene3DPreview.HasQueuedEdits}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip.Tip="Scene edits already sent to the Batch Queue. They stay visible until the scene is closed." />
-                                    <Button Content="{Binding Scene3DPreview.PendingEditsButtonText}" IsVisible="{Binding Scene3DPreview.HasPendingEdits}" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.QueueAllEditsCommand}" ToolTip.Tip="Send every edit made in this scene to the Batch Queue. Ctrl+Z undoes and Ctrl+Shift+Z redoes edits." Margin="0,0,4,0" />
-                                    <Button Content="Reset Cam" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ResetCameraCommand}" Margin="0,0,4,0" />
-                                    <Button Content="Close" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ExitSceneModeCommand}" />
                                 </WrapPanel>
-                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                                    <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                <StackPanel Spacing="2" IsVisible="{Binding Scene3DPreview.HasLayerFilters}">
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Content="{Binding Scene3DPreview.LayersToggleText}"
+                                                Command="{Binding Scene3DPreview.ToggleLayersExpandedCommand}"
+                                                ToolTip.Tip="{Binding Scene3DPreview.LayersToggleToolTip}"
+                                                Height="20" Padding="6,0" FontSize="10.5" Margin="0,1,6,1" />
+                                        <Button Content="All"
+                                                Command="{Binding Scene3DPreview.SelectAllLayersCommand}"
+                                                IsVisible="{Binding Scene3DPreview.IsLayersExpanded}"
+                                                Height="20" Padding="6,0" FontSize="10.5" Margin="0,1,4,1" />
+                                        <Button Content="None"
+                                                Command="{Binding Scene3DPreview.ClearLayersCommand}"
+                                                IsVisible="{Binding Scene3DPreview.IsLayersExpanded}"
+                                                Height="20" Padding="6,0" FontSize="10.5" Margin="0,1,0,1" />
+                                    </WrapPanel>
+                                    <ScrollViewer MaxHeight="88"
+                                                  HorizontalScrollBarVisibility="Disabled"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  Padding="0,0,12,0"
+                                                  IsVisible="{Binding Scene3DPreview.IsLayersExpanded}">
                                         <ItemsControl ItemsSource="{Binding Scene3DPreview.LayerFilters}">
                                             <ItemsControl.ItemsPanel>
                                                 <ItemsPanelTemplate>
-                                                    <StackPanel Orientation="Horizontal" Spacing="6" />
+                                                    <WrapPanel Orientation="Horizontal" />
                                                 </ItemsPanelTemplate>
                                             </ItemsControl.ItemsPanel>
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:SceneLayerFilterItem" x:CompileBindings="True">
-                                                    <CheckBox Content="{Binding DisplayLabel, Mode=OneTime}" IsChecked="{Binding IsVisible, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="10" />
+                                                    <CheckBox Classes="overlay-checkbox"
+                                                              Content="{Binding DisplayLabel, Mode=OneTime}"
+                                                              IsChecked="{Binding IsVisible, Mode=TwoWay}"
+                                                              Foreground="{DynamicResource AppOverlayTextBrush}"
+                                                              FontSize="10.5"
+                                                              Margin="0,1,10,1" />
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
                                     </ScrollViewer>
-                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <Border CornerRadius="3" Padding="5,1" Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}" IsVisible="{Binding Scene3DPreview.HasShadingSummary}" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Scene3DPreview.ShadingSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" />
-                                        </Border>
-                                        <TextBlock Text="{Binding Scene3DPreview.StatsSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
-                                        <TextBlock Text="{Binding Scene3DPreview.CameraPositionText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Grid>
-                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                </StackPanel>
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border CornerRadius="3" Padding="5,1" Margin="0,1,8,1" Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}" IsVisible="{Binding Scene3DPreview.HasShadingSummary}" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Scene3DPreview.ShadingSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock Text="{Binding Scene3DPreview.StatsSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,1,8,1" />
+                                    <TextBlock Text="{Binding Scene3DPreview.CameraPositionText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,1,8,1" />
                                     <Border CornerRadius="3"
                                             Padding="6,2"
-                                            HorizontalAlignment="Left"
+                                            Margin="0,1,6,1"
                                             Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
                                             IsVisible="{Binding Scene3DPreview.IsHeatmapModeActive}">
                                         <TextBlock Text="{Binding Scene3DPreview.HeatmapLegendText}"
@@ -2595,7 +2679,7 @@
                                     </Border>
                                     <Border CornerRadius="3"
                                             Padding="6,2"
-                                            HorizontalAlignment="Left"
+                                            Margin="0,1,6,1"
                                             Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
                                             IsVisible="{Binding Scene3DPreview.IsMeshDebugModeActive}">
                                         <TextBlock Text="{Binding Scene3DPreview.MeshDebugLegendText}"
@@ -2606,7 +2690,7 @@
                                     </Border>
                                     <Border CornerRadius="3"
                                             Padding="6,2"
-                                            HorizontalAlignment="Left"
+                                            Margin="0,1,0,1"
                                             Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
                                             IsVisible="{Binding Scene3DPreview.HasWalkStatusText}">
                                         <TextBlock Text="{Binding Scene3DPreview.WalkStatusText}"
@@ -2615,7 +2699,7 @@
                                                    Foreground="{DynamicResource AppOverlayTextBrush}"
                                                    VerticalAlignment="Center" />
                                     </Border>
-                                </StackPanel>
+                                </WrapPanel>
                             </StackPanel>
                         </Border>
                         <StackPanel HorizontalAlignment="Stretch" VerticalAlignment="Bottom" Margin="8,0,8,8" Spacing="4">
@@ -2676,18 +2760,18 @@
                                 Classes="overlay-panel"
                                 Padding="10,6"
                                 IsVisible="{Binding Scene3DPreview.HasSelectedItem}">
-                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-                                <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <StackPanel Spacing="4">
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="{Binding Scene3DPreview.SelectedItemName}"
                                                ToolTip.Tip="{Binding Scene3DPreview.SelectedItemHierarchyPath}"
                                                FontWeight="SemiBold"
                                                FontSize="12"
                                                Foreground="{DynamicResource AppOverlayTextBrush}"
                                                VerticalAlignment="Center"
-                                               Margin="0,0,8,0" />
+                                               Margin="0,1,8,1" />
                                     <Border CornerRadius="3"
                                             Padding="6,1"
-                                            Margin="0,0,8,0"
+                                            Margin="0,1,8,1"
                                             Background="{DynamicResource SystemControlHighlightAccentBrush}"
                                             VerticalAlignment="Center">
                                         <TextBlock Text="{Binding Scene3DPreview.SelectedItemShadingModeBadge}"
@@ -2698,7 +2782,7 @@
                                     </Border>
                                     <Border CornerRadius="3"
                                             Padding="6,1"
-                                            Margin="0,0,8,0"
+                                            Margin="0,1,8,1"
                                             Background="{DynamicResource AppWarningAccentBrush}"
                                             IsVisible="{Binding Scene3DPreview.HasSelectedItemEditBadge}"
                                             VerticalAlignment="Center">
@@ -2712,20 +2796,22 @@
                                                FontSize="11"
                                                Foreground="{DynamicResource AppOverlayMutedTextBrush}"
                                                VerticalAlignment="Center"
-                                               Margin="0,0,8,0" />
+                                               Margin="0,1,8,1" />
                                     <TextBlock Text="{Binding Scene3DPreview.SelectedItemFeaturesText}"
                                                FontFamily="{StaticResource AppMonoFontFamily}"
                                                FontSize="10"
                                                Foreground="{DynamicResource AppOverlayMutedTextBrush}"
                                                IsVisible="{Binding Scene3DPreview.HasSelectedItemFeatures}"
-                                               VerticalAlignment="Center" />
+                                               VerticalAlignment="Center"
+                                               Margin="0,1,0,1" />
                                 </WrapPanel>
-                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Button Content="Edit Material..."
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
                                             FontWeight="SemiBold"
+                                            Margin="0,1,4,1"
                                             IsEnabled="{Binding Scene3DPreview.CanInspectSelectedMaterial}"
                                             ToolTip.Tip="Open Visual Material Editor (Save Copy or Add to Batch Queue) without closing the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedMaterialCommand}" />
@@ -2734,6 +2820,7 @@
                                             Padding="7,1"
                                             FontSize="11"
                                             FontWeight="SemiBold"
+                                            Margin="0,1,4,1"
                                             IsEnabled="{Binding Scene3DPreview.CanEditSelectedTransform}"
                                             ToolTip.Tip="Edit Position, Rotation, Scale and Active state live in the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedTransformCommand}" />
@@ -2742,6 +2829,7 @@
                                             BorderThickness="1"
                                             CornerRadius="4"
                                             Padding="1"
+                                            Margin="0,1,4,1"
                                             IsVisible="{Binding Scene3DPreview.IsTransformGizmoActive}"
                                             VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal" Spacing="1">
@@ -2765,18 +2853,21 @@
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Replace this object's Mesh with a .glb / .gltf and see it live in the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedMeshCommand}" />
                                     <Button Content="Edit Texture"
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Replace this object's main Texture2D with a local image and see it live in the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedTextureCommand}" />
                                     <Button Content="Edit Script"
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Edit the fields of a MonoBehaviour script attached to this object"
                                             Command="{Binding Scene3DPreview.EditSelectedScriptCommand}" />
                                     <ComboBox Width="150"
@@ -2784,6 +2875,7 @@
                                               MinHeight="22"
                                               Padding="6,1"
                                               FontSize="11"
+                                              Margin="0,1,4,1"
                                               VerticalAlignment="Center"
                                               PlaceholderText="Choose script"
                                               IsVisible="{Binding Scene3DPreview.HasScriptChoices}"
@@ -2794,6 +2886,7 @@
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Play an AnimationClip from this object's Animator or Animation in the 3D scene"
                                             Command="{Binding Scene3DPreview.AnimateSelectedCommand}" />
                                     <ComboBox Width="150"
@@ -2801,6 +2894,7 @@
                                               MinHeight="22"
                                               Padding="6,1"
                                               FontSize="11"
+                                              Margin="0,1,4,1"
                                               VerticalAlignment="Center"
                                               PlaceholderText="Choose clip"
                                               IsVisible="{Binding Scene3DPreview.HasAnimationChoices}"
@@ -2811,6 +2905,7 @@
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             IsEnabled="{Binding Scene3DPreview.CanExportSelectedItem}"
                                             ToolTip.Tip="Export only the selected 3D object (.glb / .gltf / .fbx)"
                                             Command="{Binding Scene3DPreview.ExportSelectedItemCommand}" />
@@ -2818,40 +2913,46 @@
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Inspect object dump without closing the 3D scene"
                                             Command="{Binding Scene3DPreview.InspectSelectedDumpCommand}" />
                                     <Button Content="Refs"
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Inspect asset references without closing the 3D scene"
                                             Command="{Binding Scene3DPreview.InspectSelectedReferencesCommand}" />
                                     <Button Content="Hierarchy"
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Focus GameObject in Scene Hierarchy"
                                             Command="{Binding Scene3DPreview.FocusSelectedInHierarchyCommand}" />
                                     <Button Content="Mesh"
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Inspect Mesh in Asset List"
                                             Command="{Binding Scene3DPreview.InspectSelectedMeshCommand}" />
                                     <Button Content="Material"
                                             Height="22"
                                             Padding="7,1"
                                             FontSize="11"
+                                            Margin="0,1,4,1"
                                             ToolTip.Tip="Open Material in Asset List"
                                             Command="{Binding Scene3DPreview.InspectSelectedMaterialCommand}" />
                                     <Button Content="×"
                                             Height="22"
                                             Padding="6,1"
                                             FontSize="11"
+                                            Margin="0,1,0,1"
                                             ToolTip.Tip="Clear 3D selection"
                                             Command="{Binding Scene3DPreview.ClearSelectionCommand}" />
-                                </StackPanel>
-                            </Grid>
+                                </WrapPanel>
+                            </StackPanel>
                         </Border>
                         </StackPanel>
                         <!-- Full-Scene 3D Preview Live Loading Overlay -->
@@ -3775,16 +3876,17 @@
                                                        FontSize="11"
                                                        FontWeight="SemiBold"
                                                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
-                                            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                            <ScrollViewer MaxHeight="190" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
                                                 <ItemsControl ItemsSource="{Binding PreviewSession.VisualLinkedTextures}">
                                                     <ItemsControl.ItemsPanel>
                                                         <ItemsPanelTemplate>
-                                                            <StackPanel Orientation="Horizontal" Spacing="6" />
+                                                            <WrapPanel Orientation="Horizontal" />
                                                         </ItemsPanelTemplate>
                                                     </ItemsControl.ItemsPanel>
                                                     <ItemsControl.ItemTemplate>
                                                         <DataTemplate x:DataType="vm:VisualLinkedTextureCardViewModel" x:CompileBindings="True">
                                                             <Border Width="148"
+                                                                    Margin="0,0,6,6"
                                                                     Padding="6"
                                                                     CornerRadius="4"
                                                                     BorderThickness="1"

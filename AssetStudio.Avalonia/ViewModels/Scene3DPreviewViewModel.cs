@@ -125,6 +125,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string? _customWalkAvatarPath;
     private string _customWalkAvatarError = string.Empty;
     private bool _suppressBrowseOnCustomModeSelect;
+    private bool _isControlsOverlayExpanded = true;
+    private bool _isLayersExpanded = true;
 
     public Scene3DPreviewViewModel()
         : this(isShaderViewAvailable: null)
@@ -307,6 +309,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 }
             },
             () => _isWalkModeEnabled && HasSelectedItem);
+        ToggleControlsOverlayCommand = new RelayCommand(
+            () => IsControlsOverlayExpanded = !IsControlsOverlayExpanded);
+        ToggleLayersExpandedCommand = new RelayCommand(
+            () => IsLayersExpanded = !IsLayersExpanded);
     }
 
     public event Action? FiltersChanged;
@@ -719,6 +725,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private void ExitSceneModeCore()
     {
         ResetWalkAndOverlayState();
+        IsControlsOverlayExpanded = true;
+        IsLayersExpanded = true;
         ClearSelectionCore(raiseClearedEvent: true);
         IsLoading = false;
         IsSceneModeActive = false;
@@ -772,6 +780,53 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public RelayCommand ToggleWalkPerspectiveCommand { get; }
     public RelayCommand BrowseCustomWalkAvatarCommand { get; }
     public RelayCommand TeleportWalkToSelectedCommand { get; }
+    public RelayCommand ToggleControlsOverlayCommand { get; }
+    public RelayCommand ToggleLayersExpandedCommand { get; }
+
+    public bool IsControlsOverlayExpanded
+    {
+        get => _isControlsOverlayExpanded;
+        set
+        {
+            if (SetProperty(ref _isControlsOverlayExpanded, value))
+            {
+                OnPropertyChanged(nameof(IsControlsOverlayCollapsed));
+                OnPropertyChanged(nameof(ControlsOverlayToggleText));
+                OnPropertyChanged(nameof(ControlsOverlayToggleToolTip));
+            }
+        }
+    }
+
+    public bool IsControlsOverlayCollapsed => !_isControlsOverlayExpanded;
+
+    public string ControlsOverlayToggleText => _isControlsOverlayExpanded ? "Hide HUD ▴" : "Controls ▾";
+
+    public string ControlsOverlayToggleToolTip => _isControlsOverlayExpanded
+        ? "Hide Scene 3D controls overlay"
+        : "Show Scene 3D controls overlay";
+
+    public bool HasLayerFilters => LayerFilters.Count > 0;
+
+    public bool IsLayersExpanded
+    {
+        get => _isLayersExpanded;
+        set
+        {
+            if (SetProperty(ref _isLayersExpanded, value))
+            {
+                OnPropertyChanged(nameof(LayersToggleText));
+                OnPropertyChanged(nameof(LayersToggleToolTip));
+            }
+        }
+    }
+
+    public string LayersToggleText => string.Create(
+        CultureInfo.InvariantCulture,
+        $"Layers ({LayerFilters.Count}) {(_isLayersExpanded ? "▴" : "▾")}");
+
+    public string LayersToggleToolTip => _isLayersExpanded
+        ? "Collapse scene layer filters"
+        : "Expand scene layer filters";
 
     public ICommand ResetCameraCommand { get; }
     public ICommand SelectAllLayersCommand { get; }
@@ -1993,6 +2048,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             }))
             .ToList();
         LayerFilters.ReplaceAll(layerItems);
+        OnPropertyChanged(nameof(HasLayerFilters));
+        OnPropertyChanged(nameof(LayersToggleText));
         RefreshVisibleLayerMask();
         if (snapshot.Items.Count > 0 && snapshot.Items.All(static it => !it.IsActive))
         {
@@ -2020,6 +2077,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public void ClearScene(bool clearProjectCameras = false)
     {
         ResetWalkAndOverlayState();
+        IsControlsOverlayExpanded = true;
+        IsLayersExpanded = true;
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = null;
         if (clearProjectCameras) _projectCameras.Clear();
@@ -2041,6 +2100,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         CulledByFilterCount = 0;
         CulledByLodCount = 0;
         LayerFilters.Clear();
+        OnPropertyChanged(nameof(HasLayerFilters));
+        OnPropertyChanged(nameof(LayersToggleText));
         RefreshVisibleLayerMask();
         _showInactiveAutoEnabled = false;
         SetProperty(ref _showInactiveObjects, false, nameof(ShowInactiveObjects));

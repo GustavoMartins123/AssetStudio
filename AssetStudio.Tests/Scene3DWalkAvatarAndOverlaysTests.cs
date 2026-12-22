@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using AssetStudio.Avalonia.Services;
@@ -2214,5 +2215,191 @@ public sealed class Scene3DWalkAvatarAndOverlaysTests
             Assert.True(walk.FeetPosition.X >= prevX - 1e-4f, $"Diagonal double-faced wall kicked back in X: {prevX:F4} -> {walk.FeetPosition.X:F4}");
         }
         Assert.True(walk.FeetPosition.X > 2.5f, $"Expected smooth diagonal slide along +X, got {walk.FeetPosition}");
+    }
+
+    [Fact]
+    public void Scene3DPreviewViewModel_ControlsOverlayAndLayersToggle_RoundTripAndReset()
+    {
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: () => false);
+        var changed = new List<string>();
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName != null)
+            {
+                changed.Add(e.PropertyName);
+            }
+        };
+
+        Assert.True(vm.IsControlsOverlayExpanded);
+        Assert.False(vm.IsControlsOverlayCollapsed);
+        Assert.Equal("Hide HUD ▴", vm.ControlsOverlayToggleText);
+        Assert.Equal("Hide Scene 3D controls overlay", vm.ControlsOverlayToggleToolTip);
+        Assert.True(vm.IsLayersExpanded);
+        Assert.False(vm.HasLayerFilters);
+        Assert.Equal("Layers (0) ▴", vm.LayersToggleText);
+        Assert.Equal("Collapse scene layer filters", vm.LayersToggleToolTip);
+
+        changed.Clear();
+        Assert.True(vm.ToggleControlsOverlayCommand.CanExecute(null));
+        vm.ToggleControlsOverlayCommand.Execute(null);
+        Assert.False(vm.IsControlsOverlayExpanded);
+        Assert.True(vm.IsControlsOverlayCollapsed);
+        Assert.Equal("Controls ▾", vm.ControlsOverlayToggleText);
+        Assert.Equal("Show Scene 3D controls overlay", vm.ControlsOverlayToggleToolTip);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.IsControlsOverlayExpanded), changed);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.IsControlsOverlayCollapsed), changed);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.ControlsOverlayToggleText), changed);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.ControlsOverlayToggleToolTip), changed);
+
+        vm.ToggleControlsOverlayCommand.Execute(null);
+        Assert.True(vm.IsControlsOverlayExpanded);
+        Assert.False(vm.IsControlsOverlayCollapsed);
+        Assert.Equal("Hide HUD ▴", vm.ControlsOverlayToggleText);
+
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "OverlayHudTest",
+            Layers =
+            [
+                new SceneLayerSummary(0, "Default", 5),
+                new SceneLayerSummary(5, "UI", 2)
+            ]
+        };
+
+        changed.Clear();
+        vm.LoadSnapshot(snapshot, raiseFiltersChanged: false);
+        Assert.True(vm.HasLayerFilters);
+        Assert.Equal("Layers (2) ▴", vm.LayersToggleText);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.HasLayerFilters), changed);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.LayersToggleText), changed);
+
+        changed.Clear();
+        Assert.True(vm.ToggleLayersExpandedCommand.CanExecute(null));
+        vm.ToggleLayersExpandedCommand.Execute(null);
+        Assert.False(vm.IsLayersExpanded);
+        Assert.Equal("Layers (2) ▾", vm.LayersToggleText);
+        Assert.Equal("Expand scene layer filters", vm.LayersToggleToolTip);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.IsLayersExpanded), changed);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.LayersToggleText), changed);
+        Assert.Contains(nameof(Scene3DPreviewViewModel.LayersToggleToolTip), changed);
+
+        vm.ToggleControlsOverlayCommand.Execute(null);
+        Assert.False(vm.IsControlsOverlayExpanded);
+        vm.ClearScene();
+        Assert.True(vm.IsControlsOverlayExpanded);
+        Assert.True(vm.IsLayersExpanded);
+        Assert.False(vm.HasLayerFilters);
+        Assert.Equal("Layers (0) ▴", vm.LayersToggleText);
+
+        vm.LoadSnapshot(snapshot, raiseFiltersChanged: false);
+        vm.ToggleControlsOverlayCommand.Execute(null);
+        vm.ToggleLayersExpandedCommand.Execute(null);
+        Assert.False(vm.IsControlsOverlayExpanded);
+        Assert.False(vm.IsLayersExpanded);
+        Assert.True(vm.ExitSceneModeCommand.CanExecute(null));
+        vm.ExitSceneModeCommand.Execute(null);
+        Assert.True(vm.IsControlsOverlayExpanded);
+        Assert.True(vm.IsLayersExpanded);
+        Assert.False(vm.IsSceneModeActive);
+    }
+
+    [Fact]
+    public void MainWindowAxaml_ResponsiveOverlaysAndTreeCheckBoxes_HaveNoHorizontalScrollbars()
+    {
+        string repoRoot = FindRepoRoot();
+        string designSystem = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "Themes", "DesignSystem.axaml"));
+        string axaml = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.axaml"));
+
+        Assert.Contains("CheckBox.tree-checkbox", designSystem, StringComparison.Ordinal);
+        Assert.Contains("CheckBox.tree-checkbox /template/ Grid#RootGrid > Grid", designSystem, StringComparison.Ordinal);
+        Assert.Contains("CheckBox.tree-checkbox /template/ Grid#RootGrid > Grid > Viewbox", designSystem, StringComparison.Ordinal);
+        Assert.Contains("CheckBox.overlay-checkbox", designSystem, StringComparison.Ordinal);
+        Assert.Contains("CheckBox.overlay-checkbox /template/ Grid#RootGrid > Grid", designSystem, StringComparison.Ordinal);
+        Assert.Contains("CheckBox.overlay-checkbox /template/ Grid#RootGrid > Grid > Viewbox", designSystem, StringComparison.Ordinal);
+        Assert.Contains("Border#NormalRectangle", designSystem, StringComparison.Ordinal);
+        Assert.DoesNotContain("#CheckGlyph", designSystem, StringComparison.Ordinal);
+
+        Assert.Contains("x:Name=\"Scene3DControlsCollapsedPill\"", axaml, StringComparison.Ordinal);
+        Assert.Contains("ToggleControlsOverlayCommand", axaml, StringComparison.Ordinal);
+        Assert.Contains("ToggleLayersExpandedCommand", axaml, StringComparison.Ordinal);
+        Assert.Contains("Classes=\"tree-checkbox\"", axaml, StringComparison.Ordinal);
+
+        int treeGridStart = designSystem.IndexOf("Selector=\"CheckBox.tree-checkbox /template/ Grid#RootGrid > Grid\">", StringComparison.Ordinal);
+        int treeGridEnd = designSystem.IndexOf("</Style>", treeGridStart, StringComparison.Ordinal);
+        Assert.True(treeGridStart >= 0 && treeGridEnd > treeGridStart);
+        string treeGridSection = designSystem.Substring(treeGridStart, treeGridEnd - treeGridStart);
+        Assert.Contains("Property=\"Height\" Value=\"20\"", treeGridSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"VerticalAlignment\" Value=\"Center\"", treeGridSection, StringComparison.Ordinal);
+
+        int treeViewboxStart = designSystem.IndexOf("Selector=\"CheckBox.tree-checkbox /template/ Grid#RootGrid > Grid > Viewbox\">", StringComparison.Ordinal);
+        int treeViewboxEnd = designSystem.IndexOf("</Style>", treeViewboxStart, StringComparison.Ordinal);
+        Assert.True(treeViewboxStart >= 0 && treeViewboxEnd > treeViewboxStart);
+        string treeViewboxSection = designSystem.Substring(treeViewboxStart, treeViewboxEnd - treeViewboxStart);
+        Assert.Contains("Property=\"Width\" Value=\"12\"", treeViewboxSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"Height\" Value=\"12\"", treeViewboxSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"VerticalAlignment\" Value=\"Center\"", treeViewboxSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"HorizontalAlignment\" Value=\"Center\"", treeViewboxSection, StringComparison.Ordinal);
+
+        int overlayCheckStart = designSystem.IndexOf("Selector=\"CheckBox.overlay-checkbox\">", StringComparison.Ordinal);
+        int overlayCheckEnd = designSystem.IndexOf("</Style>", overlayCheckStart, StringComparison.Ordinal);
+        Assert.True(overlayCheckStart >= 0 && overlayCheckEnd > overlayCheckStart);
+        string overlayCheckSection = designSystem.Substring(overlayCheckStart, overlayCheckEnd - overlayCheckStart);
+        Assert.Contains("Property=\"Height\" Value=\"22\"", overlayCheckSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"MinHeight\" Value=\"22\"", overlayCheckSection, StringComparison.Ordinal);
+
+        int overlayGridStart = designSystem.IndexOf("Selector=\"CheckBox.overlay-checkbox /template/ Grid#RootGrid > Grid\">", StringComparison.Ordinal);
+        int overlayGridEnd = designSystem.IndexOf("</Style>", overlayGridStart, StringComparison.Ordinal);
+        Assert.True(overlayGridStart >= 0 && overlayGridEnd > overlayGridStart);
+        string overlayGridSection = designSystem.Substring(overlayGridStart, overlayGridEnd - overlayGridStart);
+        Assert.Contains("Property=\"Height\" Value=\"22\"", overlayGridSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"VerticalAlignment\" Value=\"Center\"", overlayGridSection, StringComparison.Ordinal);
+
+        int overlayViewboxStart = designSystem.IndexOf("Selector=\"CheckBox.overlay-checkbox /template/ Grid#RootGrid > Grid > Viewbox\">", StringComparison.Ordinal);
+        int overlayViewboxEnd = designSystem.IndexOf("</Style>", overlayViewboxStart, StringComparison.Ordinal);
+        Assert.True(overlayViewboxStart >= 0 && overlayViewboxEnd > overlayViewboxStart);
+        string overlayViewboxSection = designSystem.Substring(overlayViewboxStart, overlayViewboxEnd - overlayViewboxStart);
+        Assert.Contains("Property=\"Width\" Value=\"12\"", overlayViewboxSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"Height\" Value=\"12\"", overlayViewboxSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"VerticalAlignment\" Value=\"Center\"", overlayViewboxSection, StringComparison.Ordinal);
+        Assert.Contains("Property=\"HorizontalAlignment\" Value=\"Center\"", overlayViewboxSection, StringComparison.Ordinal);
+
+        int controlsStart = axaml.IndexOf("x:Name=\"Scene3DControlsOverlay\"", StringComparison.Ordinal);
+        int controlsEnd = axaml.IndexOf("x:Name=\"Scene3DSelectionOverlay\"", controlsStart, StringComparison.Ordinal);
+        Assert.True(controlsStart >= 0 && controlsEnd > controlsStart);
+        string controlsSection = axaml.Substring(controlsStart, controlsEnd - controlsStart);
+        Assert.DoesNotContain("HorizontalScrollBarVisibility=\"Auto\"", controlsSection, StringComparison.Ordinal);
+        Assert.DoesNotContain("ColumnDefinitions=\"*,Auto\"", controlsSection, StringComparison.Ordinal);
+        Assert.Contains("<WrapPanel Orientation=\"Horizontal\" />", controlsSection, StringComparison.Ordinal);
+
+        int selectionStart = axaml.IndexOf("x:Name=\"Scene3DSelectionOverlay\"", StringComparison.Ordinal);
+        int selectionEnd = axaml.IndexOf("x:Name=\"Scene3DLoadingOverlay\"", selectionStart, StringComparison.Ordinal);
+        Assert.True(selectionStart >= 0 && selectionEnd > selectionStart);
+        string selectionSection = axaml.Substring(selectionStart, selectionEnd - selectionStart);
+        Assert.DoesNotContain("HorizontalScrollBarVisibility=\"Auto\"", selectionSection, StringComparison.Ordinal);
+        Assert.Contains("<WrapPanel Orientation=\"Horizontal\"", selectionSection, StringComparison.Ordinal);
+
+        int linkedStart = axaml.IndexOf("ItemsSource=\"{Binding PreviewSession.VisualLinkedTextures}\"", StringComparison.Ordinal);
+        Assert.True(linkedStart > 0);
+        int scrollStart = axaml.LastIndexOf("<ScrollViewer", linkedStart, StringComparison.Ordinal);
+        int linkedEnd = axaml.IndexOf("</ScrollViewer>", linkedStart, StringComparison.Ordinal);
+        Assert.True(scrollStart >= 0 && linkedEnd > scrollStart);
+        string linkedSection = axaml.Substring(scrollStart, linkedEnd - scrollStart);
+        Assert.DoesNotContain("HorizontalScrollBarVisibility=\"Auto\"", linkedSection, StringComparison.Ordinal);
+        Assert.Contains("<WrapPanel Orientation=\"Horizontal\" />", linkedSection, StringComparison.Ordinal);
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = AppContext.BaseDirectory;
+        for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
+        {
+            if (File.Exists(Path.Combine(dir, "AssetStudio.sln")))
+            {
+                return dir;
+            }
+            dir = Path.GetDirectoryName(dir);
+        }
+
+        throw new DirectoryNotFoundException("Could not locate AssetStudio.sln from test base directory.");
     }
 }
