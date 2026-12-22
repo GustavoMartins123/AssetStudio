@@ -7,11 +7,9 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Editing;
@@ -25,99 +23,6 @@ namespace AssetStudio.CLI;
 /// </summary>
 public static class CliPluginWorkerHost
 {
-    private static readonly JsonSerializerOptions WireJsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters = { new JsonStringEnumConverter() }
-    };
-
-    private sealed class WorkerPluginAssemblyLoadContext : AssemblyLoadContext
-    {
-        private static readonly HashSet<string> SharedHostAssemblyNames = new(StringComparer.OrdinalIgnoreCase)
-        {
-            "AssetStudio.Sdk",
-            "AssetStudio",
-            "AssetStudioUtility",
-            "AssetStudio.Models"
-        };
-
-        private readonly AssemblyDependencyResolver _resolver;
-
-        public WorkerPluginAssemblyLoadContext(string entryAssemblyPath, string contextName)
-            : base(contextName, isCollectible: true)
-        {
-            _resolver = new AssemblyDependencyResolver(Path.GetFullPath(entryAssemblyPath));
-        }
-
-        public static bool IsSharedHostAssemblyName(string? name)
-            => !string.IsNullOrWhiteSpace(name) && SharedHostAssemblyNames.Contains(name);
-
-        public static bool TryGetSharedHostAssembly(string? simpleName, out Assembly? assembly)
-        {
-            assembly = null;
-            if (!IsSharedHostAssemblyName(simpleName))
-            {
-                return false;
-            }
-
-            foreach (Assembly loaded in Default.Assemblies)
-            {
-                if (string.Equals(loaded.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
-                {
-                    assembly = loaded;
-                    return true;
-                }
-            }
-
-            try
-            {
-                assembly = Default.LoadFromAssemblyName(new AssemblyName(simpleName!));
-                return assembly is not null;
-            }
-            catch
-            {
-                assembly = null;
-                return false;
-            }
-        }
-
-        protected override Assembly? Load(AssemblyName assemblyName)
-        {
-            if (assemblyName is null)
-            {
-                return null;
-            }
-
-            if (TryGetSharedHostAssembly(assemblyName.Name, out Assembly? hostAsm))
-            {
-                return hostAsm;
-            }
-
-            string? resolved = _resolver.ResolveAssemblyToPath(assemblyName);
-            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
-            {
-                byte[] bytes = File.ReadAllBytes(resolved);
-                using var ms = new ReadOnlyMemoryStream(bytes);
-                return LoadFromStream(ms);
-            }
-
-            return null;
-        }
-
-        protected override IntPtr LoadUnmanagedDll(string unmanagedDllName)
-        {
-            if (string.IsNullOrWhiteSpace(unmanagedDllName))
-            {
-                return IntPtr.Zero;
-            }
-
-            string? resolved = _resolver.ResolveUnmanagedDllToPath(unmanagedDllName);
-            return !string.IsNullOrWhiteSpace(resolved) ? LoadUnmanagedDllFromPath(resolved) : IntPtr.Zero;
-        }
-    }
-
     public static void PrintHelp(TextWriter writer)
     {
         writer.WriteLine("AssetStudio.CLI plugin-worker - Isolated out-of-process extension worker host");
@@ -204,49 +109,63 @@ public static class CliPluginWorkerHost
 
         try
         {
-            using JsonDocument requestDoc = JsonDocument.Parse(rawLine);
-            JsonElement root = requestDoc.RootElement;
-            if (root.TryGetProperty("id", out JsonElement idEl))
+            ExtensionWorkerRequestEnvelope? requestEnvelope = JsonSerializer.Deserialize<ExtensionWorkerRequestEnvelope>(
+                rawLine,
+                ExtensionWorkerProtocol.SerializerOptions);
+            if (requestEnvelope is null)
             {
-                requestId = idEl.Clone();
-                hasId = true;
-            }
-
-            if (!root.TryGetProperty("jsonrpc", out JsonElement verEl) || !string.Equals(verEl.GetString(), "2.0", StringComparison.Ordinal))
-            {
-                await WriteRpcErrorAsync(rpcStdout, null, hasId ? requestId : null, -32600, "Invalid JSON-RPC version; expected '2.0'.", "EXT_OOP_PROTOCOL", ExtensionOperationStatus.Failed, null, null).ConfigureAwait(false);
+                await WriteRpcErrorAsync(rpcStdout, null, null, -32600, "Empty JSON-RPC request.", "EXT_OOP_EMPTY_REQUEST", ExtensionOperationStatus.Failed, null, null).ConfigureAwait(false);
                 return CliRunner.ExitSuccess;
             }
 
-            string? method = root.TryGetProperty("method", out JsonElement methodEl) ? methodEl.GetString() : null;
+            if (requestEnvelope.Id.HasValue)
+            {
+                requestId = requestEnvelope.Id.Value;
+                hasId = true;
+            }
+
+            if (!string.Equals(requestEnvelope.JsonRpc, ExtensionWorkerProtocol.JsonRpcVersion, StringComparison.Ordinal))
+            {
+                await WriteRpcErrorAsync(rpcStdout, null, hasId ? requestId : null, -32600, $"Invalid JSON-RPC version; expected '{ExtensionWorkerProtocol.JsonRpcVersion}'.", "EXT_OOP_PROTOCOL", ExtensionOperationStatus.Failed, null, null).ConfigureAwait(false);
+                return CliRunner.ExitSuccess;
+            }
+
+            if (!ExtensionWorkerProtocol.TryValidateProtocolVersion(requestEnvelope.ProtocolVersion, out string? versionError))
+            {
+                await WriteRpcErrorAsync(rpcStdout, null, hasId ? requestId : null, -32600, versionError!, "EXT_OOP_UNSUPPORTED_PROTOCOL_VERSION", ExtensionOperationStatus.Failed, null, null).ConfigureAwait(false);
+                return CliRunner.ExitSuccess;
+            }
+
+            string method = requestEnvelope.Method;
             if (string.IsNullOrWhiteSpace(method))
             {
                 await WriteRpcErrorAsync(rpcStdout, null, hasId ? requestId : null, -32600, "Missing JSON-RPC method.", "EXT_OOP_METHOD_MISSING", ExtensionOperationStatus.Failed, null, null).ConfigureAwait(false);
                 return CliRunner.ExitSuccess;
             }
 
-            if (!root.TryGetProperty("params", out JsonElement paramsEl) || paramsEl.ValueKind != JsonValueKind.Object)
+            ExtensionWorkerRequestParams? rpcParams = requestEnvelope.Params;
+            if (rpcParams is null)
             {
                 await WriteRpcErrorAsync(rpcStdout, null, hasId ? requestId : null, -32602, "Missing JSON-RPC params object.", "EXT_OOP_PARAMS_MISSING", ExtensionOperationStatus.Failed, null, null).ConfigureAwait(false);
                 return CliRunner.ExitSuccess;
             }
 
-            string extensionId = GetOptionalString(paramsEl, "extensionId") ?? string.Empty;
-            string entryAssembly = GetOptionalString(paramsEl, "entryAssembly") ?? string.Empty;
-            string entryType = GetOptionalString(paramsEl, "entryType") ?? string.Empty;
-            string? packageRootDirectory = GetOptionalString(paramsEl, "packageRootDirectory");
-            string? manifestJson = GetOptionalString(paramsEl, "manifestJson");
-            string? expectedSha256 = GetOptionalString(paramsEl, "expectedSha256");
-            bool requireIntegrityCheck = GetOptionalBool(paramsEl, "requireIntegrityCheck", defaultValue: true);
-            string? scopedOutputRoot = GetOptionalString(paramsEl, "scopedOutputRoot");
-            long maxOutputBytes = GetOptionalInt64(paramsEl, "maxOutputBytes", 0L);
-            long maxMemoryBytes = GetOptionalInt64(paramsEl, "maxMemoryBytes", 0L);
-            long timeoutMs = GetOptionalInt64(paramsEl, "timeoutMs", 30_000L);
-            string? inputPayloadFile = GetOptionalString(paramsEl, "inputPayloadFile");
-            string? outputPayloadFile = GetOptionalString(paramsEl, "outputPayloadFile");
-            string? payloadJsonFile = GetOptionalString(paramsEl, "payloadJsonFile");
-            responseJsonFile = GetOptionalString(paramsEl, "responseJsonFile");
-            string payloadJson = GetOptionalString(paramsEl, "payloadJson") ?? string.Empty;
+            string extensionId = rpcParams.ExtensionId ?? string.Empty;
+            string entryAssembly = rpcParams.EntryAssembly ?? string.Empty;
+            string entryType = rpcParams.EntryType ?? string.Empty;
+            string? packageRootDirectory = rpcParams.PackageRootDirectory;
+            string? manifestJson = rpcParams.ManifestJson;
+            string? expectedSha256 = rpcParams.ExpectedSha256;
+            bool requireIntegrityCheck = rpcParams.RequireIntegrityCheck;
+            string? scopedOutputRoot = rpcParams.ScopedOutputRoot;
+            long maxOutputBytes = rpcParams.MaxOutputBytes;
+            long maxMemoryBytes = rpcParams.MaxMemoryBytes;
+            long timeoutMs = rpcParams.TimeoutMs;
+            string? inputPayloadFile = rpcParams.InputPayloadFile;
+            string? outputPayloadFile = rpcParams.OutputPayloadFile;
+            string? payloadJsonFile = rpcParams.PayloadJsonFile;
+            responseJsonFile = rpcParams.ResponseJsonFile;
+            string payloadJson = rpcParams.PayloadJson ?? string.Empty;
 
             if (!string.IsNullOrWhiteSpace(payloadJsonFile) && File.Exists(payloadJsonFile))
             {
@@ -256,16 +175,15 @@ public static class CliPluginWorkerHost
             string normalizedMethod = method.Trim().ToLowerInvariant();
             if (normalizedMethod == "health.ping" && string.IsNullOrWhiteSpace(entryAssembly) && string.IsNullOrWhiteSpace(manifestJson))
             {
-                var barePing = new
-                {
-                    status = ExtensionOperationStatus.Succeeded,
-                    data = new
-                    {
-                        pid = Environment.ProcessId,
-                        apiVersion = ExtensionApiVersion.CurrentApiVersion.ToString(),
-                        extensionId
-                    }
-                };
+                ExtensionWorkerResultEnvelope<ExtensionWorkerBareHealthPingData> barePing = BuildEnvelope(
+                    ExtensionOperationStatus.Succeeded,
+                    new ExtensionWorkerBareHealthPingData(
+                        Environment.ProcessId,
+                        ExtensionApiVersion.CurrentApiVersion.ToString(),
+                        extensionId),
+                    errorMessage: null,
+                    diagnostics: null,
+                    warnings: null);
                 await WriteRpcResultAsync(rpcStdout, responseJsonFile, hasId ? requestId : null, barePing).ConfigureAwait(false);
                 return CliRunner.ExitSuccess;
             }
@@ -337,7 +255,7 @@ public static class CliPluginWorkerHost
                 diagnostics: diagnosticSink);
 
             // Step 3: Load in collectible ALC, instantiate, invoke, and dispose cleanly.
-            object responsePayload = await ExecuteInCollectibleContextAsync(
+            ExtensionWorkerResultEnvelope<object?> responsePayload = await ExecuteInCollectibleContextAsync(
                 manifest!,
                 resolvedEntryPath,
                 assemblyBytes!,
@@ -603,7 +521,7 @@ public static class CliPluginWorkerHost
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<object> ExecuteInCollectibleContextAsync(
+    private static async Task<ExtensionWorkerResultEnvelope<object?>> ExecuteInCollectibleContextAsync(
         ExtensionManifest manifest,
         string resolvedEntryPath,
         byte[] assemblyBytes,
@@ -614,15 +532,15 @@ public static class CliPluginWorkerHost
         string? scopedOutputRoot,
         ExtensionOperationContext opContext)
     {
-        WorkerPluginAssemblyLoadContext? loadContext = null;
+        PluginAssemblyLoadContext? loadContext = null;
         IAssetStudioExtension? extension = null;
 
         try
         {
             Assembly assembly;
             string? simpleName = TryReadAssemblySimpleName(resolvedEntryPath);
-            if (WorkerPluginAssemblyLoadContext.IsSharedHostAssemblyName(simpleName)
-                && WorkerPluginAssemblyLoadContext.TryGetSharedHostAssembly(simpleName, out Assembly? hostAsm)
+            if (PluginAssemblyLoadContext.IsSharedHostAssemblyName(simpleName)
+                && PluginAssemblyLoadContext.TryGetSharedHostAssembly(simpleName, out Assembly? hostAsm)
                 && hostAsm is not null
                 && hostAsm.GetType(manifest.EntryType, throwOnError: false, ignoreCase: false) is not null)
             {
@@ -630,7 +548,7 @@ public static class CliPluginWorkerHost
             }
             else
             {
-                loadContext = new WorkerPluginAssemblyLoadContext(resolvedEntryPath, $"WorkerPlugin:{manifest.Id}");
+                loadContext = new PluginAssemblyLoadContext(resolvedEntryPath, $"WorkerPlugin:{manifest.Id}");
                 using var peStream = new ReadOnlyMemoryStream(assemblyBytes);
                 assembly = loadContext.LoadFromStream(peStream);
             }
@@ -639,14 +557,14 @@ public static class CliPluginWorkerHost
             if (entryType is null || entryType.IsAbstract || entryType.IsInterface || !typeof(IAssetStudioExtension).IsAssignableFrom(entryType))
             {
                 var diag = new ExtensionDiagnostic("EXT_LOAD_INVALID_TYPE", ExtensionDiagnosticSeverity.Error, $"EntryType '{manifest.EntryType}' is not a concrete {nameof(IAssetStudioExtension)} type.", manifest.Id);
-                return BuildEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
+                return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
             }
 
             ConstructorInfo? ctor = entryType.GetConstructor(BindingFlags.Instance | BindingFlags.Public, binder: null, Type.EmptyTypes, modifiers: null);
             if (ctor is null)
             {
                 var diag = new ExtensionDiagnostic("EXT_LOAD_NO_DEFAULT_CTOR", ExtensionDiagnosticSeverity.Error, $"EntryType '{manifest.EntryType}' has no public parameterless constructor.", manifest.Id);
-                return BuildEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
+                return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
             }
 
             try
@@ -657,36 +575,34 @@ public static class CliPluginWorkerHost
             {
                 Exception inner = tie.InnerException;
                 var diag = new ExtensionDiagnostic("EXT_OOP_WORKER_FAULT", ExtensionDiagnosticSeverity.Error, $"Plugin '{manifest.Id}' threw {inner.GetType().Name} in constructor: {inner.Message}", manifest.Id, inner.StackTrace);
-                return BuildEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
+                return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
             }
 
             if (extension is null)
             {
                 var diag = new ExtensionDiagnostic("EXT_LOAD_INVALID_INSTANCE", ExtensionDiagnosticSeverity.Error, $"Failed to instantiate '{manifest.EntryType}'.", manifest.Id);
-                return BuildEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
+                return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
             }
 
             if (!string.Equals(extension.Id, manifest.Id, StringComparison.Ordinal))
             {
                 var diag = new ExtensionDiagnostic("EXT_LOAD_ID_MISMATCH", ExtensionDiagnosticSeverity.Error, $"Instance Id '{extension.Id}' does not match manifest Id '{manifest.Id}'.", manifest.Id);
-                return BuildEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
+                return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, new[] { diag }, null);
             }
 
             await extension.InitializeAsync(opContext).ConfigureAwait(false);
 
             if (normalizedMethod == "health.ping")
             {
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     ExtensionOperationStatus.Succeeded,
-                    new
-                    {
-                        pid = Environment.ProcessId,
-                        extensionId = extension.Id,
-                        name = extension.Name,
-                        version = extension.Version.ToString(),
-                        targetApiVersion = extension.TargetApiVersion.ToString(),
-                        capabilities = extension.Capabilities
-                    },
+                    new ExtensionWorkerHealthPingData(
+                        Environment.ProcessId,
+                        extension.Id,
+                        extension.Name,
+                        extension.Version.ToString(),
+                        extension.TargetApiVersion.ToString(),
+                        extension.Capabilities),
                     errorMessage: null,
                     opContext.Diagnostics.Snapshot(),
                     warnings: null);
@@ -704,7 +620,7 @@ public static class CliPluginWorkerHost
         }
         catch (OperationCanceledException)
         {
-            return BuildEnvelope(ExtensionOperationStatus.Cancelled, null, "Operation was cancelled.", opContext.Diagnostics.Snapshot(), null);
+            return BuildObjectEnvelope(ExtensionOperationStatus.Cancelled, null, "Operation was cancelled.", opContext.Diagnostics.Snapshot(), null);
         }
         catch (Exception ex)
         {
@@ -715,7 +631,7 @@ public static class CliPluginWorkerHost
                 manifest.Id,
                 ex.StackTrace);
             opContext.Diagnostics.Add(diag);
-            return BuildEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, opContext.Diagnostics.Snapshot(), null);
+            return BuildObjectEnvelope(ExtensionOperationStatus.Faulted, null, diag.Message, opContext.Diagnostics.Snapshot(), null);
         }
         finally
         {
@@ -743,7 +659,7 @@ public static class CliPluginWorkerHost
         }
     }
 
-    private static async Task<object> DispatchContractMethodAsync(
+    private static async Task<ExtensionWorkerResultEnvelope<object?>> DispatchContractMethodAsync(
         ExtensionManifest manifest,
         IAssetStudioExtension extension,
         string normalizedMethod,
@@ -771,7 +687,12 @@ public static class CliPluginWorkerHost
                 string sourceName = GetOptionalString(p, "sourceName") ?? "input.bin";
                 using OwnedStreamLease streamLease = OpenInputStreamLease(p, inputPayloadFile);
                 ExtensionResult<ExtensionContainerContents> res = await reader.ReadContainerAsync(streamLease, sourceName, opContext).ConfigureAwait(false);
-                return BuildEnvelope(res.Status, res.Value, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                ExtensionWorkerContainerContentsWire? wireData = res.Value is null
+                    ? null
+                    : new ExtensionWorkerContainerContentsWire(
+                        res.Value.ContainerFormatId,
+                        res.Value.Entries.Select(static e => new ExtensionWorkerContainerEntryWire(e.RelativePath, e.Offset, e.Length, e.FormatId)).ToArray());
+                return BuildObjectEnvelope(res.Status, wireData, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
             }
 
             case "codec.decompress":
@@ -798,19 +719,13 @@ public static class CliPluginWorkerHost
                 using ExtensionCodecResult? value = res.Value;
                 if (!res.IsSuccess || value is null)
                 {
-                    return BuildEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                    return BuildObjectEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
                 }
 
                 (string? writtenFile, long outLen, string? outBase64) = await EmitBinaryOutputAsync(value.OutputPayload, outputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     res.Status,
-                    new
-                    {
-                        codecId = value.CodecId,
-                        metadata = value.Metadata,
-                        outputLength = outLen,
-                        outputBase64 = outBase64
-                    },
+                    new ExtensionWorkerCodecResultWire(value.CodecId, value.Metadata, outLen, outBase64),
                     res.ErrorMessage,
                     MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics),
                     res.Warnings,
@@ -832,18 +747,13 @@ public static class CliPluginWorkerHost
                 using ExtensionVariantAdaptation? value = res.Value;
                 if (!res.IsSuccess || value is null)
                 {
-                    return BuildEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                    return BuildObjectEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
                 }
 
                 (string? writtenFile, long outLen, string? outBase64) = await EmitBinaryOutputAsync(value.AdaptedPayload, outputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     res.Status,
-                    new
-                    {
-                        normalizedFormatId = value.NormalizedFormatId,
-                        outputLength = outLen,
-                        outputBase64 = outBase64
-                    },
+                    new ExtensionWorkerVariantResultWire(value.NormalizedFormatId, outLen, outBase64),
                     res.ErrorMessage,
                     MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics),
                     res.Warnings,
@@ -866,19 +776,13 @@ public static class CliPluginWorkerHost
                 using ExtensionDecodedAsset? value = res.Value;
                 if (!res.IsSuccess || value is null)
                 {
-                    return BuildEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                    return BuildObjectEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
                 }
 
                 (string? writtenFile, long outLen, string? outBase64) = await EmitBinaryOutputAsync(value.DecodedPayload, outputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     res.Status,
-                    new
-                    {
-                        decodedFormatId = value.DecodedFormatId,
-                        attributes = value.Attributes,
-                        outputLength = outLen,
-                        outputBase64 = outBase64
-                    },
+                    new ExtensionWorkerDecodedAssetWire(value.DecodedFormatId, value.Attributes, outLen, outBase64),
                     res.ErrorMessage,
                     MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics),
                     res.Warnings,
@@ -907,7 +811,7 @@ public static class CliPluginWorkerHost
                 using ExtensionExportArtifact? artifact = res.Value;
                 if (!res.IsSuccess || artifact is null)
                 {
-                    return BuildEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                    return BuildObjectEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
                 }
 
                 string? writtenScopedPath = null;
@@ -916,7 +820,7 @@ public static class CliPluginWorkerHost
                     string relTarget = !string.IsNullOrWhiteSpace(outputRelativePath) ? outputRelativePath! : artifact.RelativeFileName;
                     if (!ExtensionPackageVerifier.VerifyScopedWritePath(manifest, scopedOutputRoot, relTarget, out string resolvedDest, out ExtensionDiagnostic? writeDiag))
                     {
-                        return BuildEnvelope(ExtensionOperationStatus.Failed, null, writeDiag!.Message, new[] { writeDiag }, null);
+                        return BuildObjectEnvelope(ExtensionOperationStatus.Failed, null, writeDiag!.Message, new[] { writeDiag }, null);
                     }
 
                     string? parent = Path.GetDirectoryName(resolvedDest);
@@ -945,16 +849,9 @@ public static class CliPluginWorkerHost
                 }
 
                 (string? writtenFile, long outLen, string? outBase64) = await EmitBinaryOutputAsync(artifact.Content, outputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     res.Status,
-                    new
-                    {
-                        relativeFileName = artifact.RelativeFileName,
-                        mimeType = artifact.MimeType,
-                        writtenPath = writtenScopedPath,
-                        outputLength = outLen,
-                        outputBase64 = outBase64
-                    },
+                    new ExtensionWorkerExportResultWire(artifact.RelativeFileName, artifact.MimeType, writtenScopedPath, outLen, outBase64),
                     res.ErrorMessage,
                     MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics),
                     res.Warnings,
@@ -977,20 +874,13 @@ public static class CliPluginWorkerHost
                 using ExtensionPreviewFrame? frame = res.Value;
                 if (!res.IsSuccess || frame is null)
                 {
-                    return BuildEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                    return BuildObjectEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
                 }
 
                 (string? writtenFile, long outLen, string? outBase64) = await EmitBinaryOutputAsync(frame.Payload, outputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     res.Status,
-                    new
-                    {
-                        mediaType = frame.MediaType,
-                        width = frame.Width,
-                        height = frame.Height,
-                        outputLength = outLen,
-                        outputBase64 = outBase64
-                    },
+                    new ExtensionWorkerPreviewResultWire(frame.MediaType, frame.Width, frame.Height, outLen, outBase64),
                     res.ErrorMessage,
                     MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics),
                     res.Warnings,
@@ -1013,7 +903,13 @@ public static class CliPluginWorkerHost
                 var input = new ExtensionMaterialInput(materialName, shaderName, floatProps, texSlots);
 
                 ExtensionResult<ExtensionMaterialDescription> res = await interpreter.InterpretMaterialAsync(input, opContext).ConfigureAwait(false);
-                return BuildEnvelope(res.Status, res.Value, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                ExtensionWorkerMaterialResultWire? wireData = res.Value is null
+                    ? null
+                    : new ExtensionWorkerMaterialResultWire(
+                        res.Value.ShadingModel,
+                        res.Value.ResolvedScalars,
+                        res.Value.ResolvedTextureBindings);
+                return BuildObjectEnvelope(res.Status, wireData, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
             }
 
             case "editor.edit":
@@ -1035,18 +931,13 @@ public static class CliPluginWorkerHost
                 using ExtensionEditResult? value = res.Value;
                 if (!res.IsSuccess || value is null)
                 {
-                    return BuildEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                    return BuildObjectEnvelope(res.Status, null, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
                 }
 
                 (string? writtenFile, long outLen, string? outBase64) = await EmitBinaryOutputAsync(value.ModifiedPayload, outputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
-                return BuildEnvelope(
+                return BuildObjectEnvelope(
                     res.Status,
-                    new
-                    {
-                        summary = value.Summary,
-                        outputLength = outLen,
-                        outputBase64 = outBase64
-                    },
+                    new ExtensionWorkerEditResultWire(value.Summary, outLen, outBase64),
                     res.ErrorMessage,
                     MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics),
                     res.Warnings,
@@ -1066,25 +957,31 @@ public static class CliPluginWorkerHost
                 ExtensionAssetDescriptor asset = ParseAssetDescriptor(p);
                 using OwnedBufferLease inputLease = await LoadInputBufferLeaseAsync(p, inputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
                 ExtensionResult<ExtensionAnalysisReport> res = await analyzer.AnalyzeAsync(asset, inputLease, opContext).ConfigureAwait(false);
-                return BuildEnvelope(res.Status, res.Value, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
+                ExtensionWorkerAnalysisReportWire? wireData = res.Value is null
+                    ? null
+                    : new ExtensionWorkerAnalysisReportWire(
+                        res.Value.AssetId,
+                        res.Value.Summary,
+                        res.Value.Findings.Select(static f => new ExtensionWorkerAnalysisFindingWire(f.RuleId, f.Severity, f.Message, f.Properties)).ToArray());
+                return BuildObjectEnvelope(res.Status, wireData, res.ErrorMessage, MergeDiags(opContext.Diagnostics.Snapshot(), res.Diagnostics), res.Warnings);
             }
 
             default:
             {
                 var diag = new ExtensionDiagnostic("EXT_OOP_UNKNOWN_METHOD", ExtensionDiagnosticSeverity.Error, $"Unsupported worker RPC method '{normalizedMethod}'.", manifest.Id);
-                return BuildEnvelope(ExtensionOperationStatus.Unsupported, null, diag.Message, new[] { diag }, null);
+                return BuildObjectEnvelope(ExtensionOperationStatus.Unsupported, null, diag.Message, new[] { diag }, null);
             }
         }
     }
 
-    private static object UnsupportedContract(string extensionId, string contractName)
+    private static ExtensionWorkerResultEnvelope<object?> UnsupportedContract(string extensionId, string contractName)
     {
         var diag = new ExtensionDiagnostic(
             "EXT_CAPABILITY_UNSUPPORTED",
             ExtensionDiagnosticSeverity.Error,
             $"Extension '{extensionId}' does not implement {contractName}.",
             extensionId);
-        return BuildEnvelope(ExtensionOperationStatus.Unsupported, null, diag.Message, new[] { diag }, null);
+        return BuildObjectEnvelope(ExtensionOperationStatus.Unsupported, null, diag.Message, new[] { diag }, null);
     }
 
     private static OwnedStreamLease OpenInputStreamLease(JsonElement payload, string? inputPayloadFile)
@@ -1335,7 +1232,28 @@ public static class CliPluginWorkerHost
         return dict;
     }
 
-    private static object BuildEnvelope(
+    private static ExtensionWorkerResultEnvelope<TData> BuildEnvelope<TData>(
+        ExtensionOperationStatus status,
+        TData? data,
+        string? errorMessage,
+        IReadOnlyList<ExtensionDiagnostic>? diagnostics,
+        IReadOnlyList<string>? warnings,
+        string? outputPayloadFile = null,
+        long outputPayloadLength = 0)
+    {
+        return new ExtensionWorkerResultEnvelope<TData>
+        {
+            Status = status,
+            Data = data,
+            ErrorMessage = errorMessage,
+            OutputPayloadFile = outputPayloadFile,
+            OutputPayloadLength = outputPayloadLength,
+            Diagnostics = ExtensionWorkerProtocol.ToWireDiagnostics(diagnostics),
+            Warnings = warnings ?? Array.Empty<string>()
+        };
+    }
+
+    private static ExtensionWorkerResultEnvelope<object?> BuildObjectEnvelope(
         ExtensionOperationStatus status,
         object? data,
         string? errorMessage,
@@ -1343,18 +1261,7 @@ public static class CliPluginWorkerHost
         IReadOnlyList<string>? warnings,
         string? outputPayloadFile = null,
         long outputPayloadLength = 0)
-    {
-        return new
-        {
-            status,
-            data,
-            errorMessage,
-            outputPayloadFile,
-            outputPayloadLength,
-            diagnostics = diagnostics ?? Array.Empty<ExtensionDiagnostic>(),
-            warnings = warnings ?? Array.Empty<string>()
-        };
-    }
+        => BuildEnvelope<object?>(status, data, errorMessage, diagnostics, warnings, outputPayloadFile, outputPayloadLength);
 
     private static IReadOnlyList<ExtensionDiagnostic> MergeDiags(
         IReadOnlyList<ExtensionDiagnostic> a,
@@ -1379,15 +1286,16 @@ public static class CliPluginWorkerHost
         return merged;
     }
 
-    private static async Task WriteRpcResultAsync(TextWriter stdout, string? responseJsonFile, JsonElement? id, object result)
+    private static async Task WriteRpcResultAsync<TResult>(TextWriter stdout, string? responseJsonFile, JsonElement? id, TResult result)
     {
-        var envelope = new
+        var envelope = new ExtensionWorkerResponseEnvelope<TResult>
         {
-            jsonrpc = "2.0",
-            id = id.HasValue ? (object)id.Value : 1,
-            result
+            JsonRpc = ExtensionWorkerProtocol.JsonRpcVersion,
+            ProtocolVersion = ExtensionWorkerProtocol.CurrentProtocolVersion,
+            Id = id ?? ExtensionWorkerProtocol.DefaultRequestId,
+            Result = result
         };
-        string json = JsonSerializer.Serialize(envelope, WireJsonOptions);
+        string json = JsonSerializer.Serialize(envelope, ExtensionWorkerProtocol.SerializerOptions);
         if (!string.IsNullOrWhiteSpace(responseJsonFile))
         {
             await File.WriteAllTextAsync(responseJsonFile, json, new UTF8Encoding(false)).ConfigureAwait(false);
@@ -1408,24 +1316,21 @@ public static class CliPluginWorkerHost
         IReadOnlyList<ExtensionDiagnostic>? diagnostics,
         string? detail)
     {
-        var envelope = new
+        var envelope = new ExtensionWorkerResponseEnvelope<object?>
         {
-            jsonrpc = "2.0",
-            id = id.HasValue ? (object)id.Value : 1,
-            error = new
-            {
+            JsonRpc = ExtensionWorkerProtocol.JsonRpcVersion,
+            ProtocolVersion = ExtensionWorkerProtocol.CurrentProtocolVersion,
+            Id = id ?? ExtensionWorkerProtocol.DefaultRequestId,
+            Error = new ExtensionWorkerErrorObject(
                 code,
                 message,
-                data = new
-                {
+                new ExtensionWorkerErrorData(
                     diagnosticCode,
-                    status = status.ToString(),
+                    status.ToString(),
                     detail,
-                    diagnostics = diagnostics ?? Array.Empty<ExtensionDiagnostic>()
-                }
-            }
+                    ExtensionWorkerProtocol.ToWireDiagnostics(diagnostics)))
         };
-        string json = JsonSerializer.Serialize(envelope, WireJsonOptions);
+        string json = JsonSerializer.Serialize(envelope, ExtensionWorkerProtocol.SerializerOptions);
         if (!string.IsNullOrWhiteSpace(responseJsonFile))
         {
             await File.WriteAllTextAsync(responseJsonFile, json, new UTF8Encoding(false)).ConfigureAwait(false);

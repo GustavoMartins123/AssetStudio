@@ -437,31 +437,33 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
 
             try
             {
-                string rpcEnvelope = JsonSerializer.Serialize(new
+                var requestEnvelope = new ExtensionWorkerRequestEnvelope
                 {
-                    jsonrpc = "2.0",
-                    id = 1,
-                    method = request.Method,
-                    @params = new
+                    JsonRpc = ExtensionWorkerProtocol.JsonRpcVersion,
+                    ProtocolVersion = ExtensionWorkerProtocol.CurrentProtocolVersion,
+                    Id = ExtensionWorkerProtocol.DefaultRequestId,
+                    Method = request.Method,
+                    Params = new ExtensionWorkerRequestParams
                     {
-                        extensionId = request.ExtensionId,
-                        entryAssembly = request.EntryAssemblyPath,
-                        entryType = request.EntryType,
-                        packageRootDirectory = request.PackageRootDirectory,
-                        manifestJson = request.ManifestJson,
-                        expectedSha256 = request.ExpectedSha256,
-                        requireIntegrityCheck = request.RequireIntegrityCheck,
-                        scopedOutputRoot = budget.ScopedOutputRoot,
-                        maxOutputBytes = budget.MaxOutputBytes,
-                        maxMemoryBytes = budget.MaxMemoryBytes,
-                        timeoutMs = (long)timeout.TotalMilliseconds,
-                        inputPayloadFile = request.InputPayloadFilePath,
-                        outputPayloadFile = request.OutputPayloadFilePath,
-                        payloadJsonFile = tempRequestPayloadFile,
-                        responseJsonFile = tempResponseFile,
-                        payloadJson = inlinePayloadJson
+                        ExtensionId = request.ExtensionId,
+                        EntryAssembly = request.EntryAssemblyPath,
+                        EntryType = request.EntryType,
+                        PackageRootDirectory = request.PackageRootDirectory,
+                        ManifestJson = request.ManifestJson,
+                        ExpectedSha256 = request.ExpectedSha256,
+                        RequireIntegrityCheck = request.RequireIntegrityCheck,
+                        ScopedOutputRoot = budget.ScopedOutputRoot,
+                        MaxOutputBytes = budget.MaxOutputBytes,
+                        MaxMemoryBytes = budget.MaxMemoryBytes,
+                        TimeoutMs = (long)timeout.TotalMilliseconds,
+                        InputPayloadFile = request.InputPayloadFilePath,
+                        OutputPayloadFile = request.OutputPayloadFilePath,
+                        PayloadJsonFile = tempRequestPayloadFile,
+                        ResponseJsonFile = tempResponseFile,
+                        PayloadJson = inlinePayloadJson
                     }
-                });
+                };
+                string rpcEnvelope = JsonSerializer.Serialize(requestEnvelope, ExtensionWorkerProtocol.SerializerOptions);
 
                 stdoutTask = ReadStreamAsync(process.StandardOutput, maxOutputBytes, linkedCts.Token);
                 stderrTask = ReadStreamAsync(process.StandardError, maxBytes: 0, linkedCts.Token);
@@ -758,37 +760,62 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
 
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(trimmed);
-            JsonElement root = doc.RootElement;
-
-            if (root.TryGetProperty("error", out JsonElement errorElem) && errorElem.ValueKind != JsonValueKind.Null)
+            ExtensionWorkerResponseEnvelope? envelope = JsonSerializer.Deserialize<ExtensionWorkerResponseEnvelope>(
+                trimmed,
+                ExtensionWorkerProtocol.SerializerOptions);
+            if (envelope is null)
             {
-                string errMsg = errorElem.TryGetProperty("message", out JsonElement msgElem)
-                    ? (msgElem.GetString() ?? "Remote worker error")
-                    : errorElem.GetRawText();
+                diagnostics.Add(new ExtensionDiagnostic(
+                    "EXT_OOP_EMPTY_RESPONSE",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"Isolated worker for '{extensionId}' produced an empty JSON-RPC response.",
+                    extensionId));
+                return new OutOfProcessInvocationResponse(
+                    ExtensionOperationStatus.Faulted,
+                    PayloadJson: null,
+                    ErrorMessage: "Empty JSON-RPC response from isolated worker.",
+                    ExitCode: exitCode,
+                    WasTerminatedForTimeout: false,
+                    Diagnostics: diagnostics);
+            }
+
+            if (!ExtensionWorkerProtocol.TryValidateProtocolVersion(envelope.ProtocolVersion, out string? versionError))
+            {
+                diagnostics.Add(new ExtensionDiagnostic(
+                    "EXT_OOP_UNSUPPORTED_PROTOCOL_VERSION",
+                    ExtensionDiagnosticSeverity.Error,
+                    versionError!,
+                    extensionId));
+                return new OutOfProcessInvocationResponse(
+                    ExtensionOperationStatus.Faulted,
+                    PayloadJson: null,
+                    ErrorMessage: versionError,
+                    ExitCode: exitCode,
+                    WasTerminatedForTimeout: false,
+                    Diagnostics: diagnostics);
+            }
+
+            if (envelope.Error is not null)
+            {
+                ExtensionWorkerErrorObject errorObj = envelope.Error;
+                string errMsg = errorObj.Message ?? JsonSerializer.Serialize(errorObj, ExtensionWorkerProtocol.SerializerOptions);
                 string diagCode = "EXT_OOP_RPC_ERROR";
                 ExtensionOperationStatus errStatus = ExtensionOperationStatus.Failed;
 
-                if (errorElem.TryGetProperty("data", out JsonElement dataElem) && dataElem.ValueKind == JsonValueKind.Object)
+                if (errorObj.Data is not null)
                 {
-                    if (dataElem.TryGetProperty("diagnosticCode", out JsonElement codeElem) && codeElem.ValueKind == JsonValueKind.String)
+                    if (!string.IsNullOrWhiteSpace(errorObj.Data.DiagnosticCode))
                     {
-                        string? rawCode = codeElem.GetString();
-                        if (!string.IsNullOrWhiteSpace(rawCode))
-                        {
-                            diagCode = rawCode;
-                        }
+                        diagCode = errorObj.Data.DiagnosticCode;
                     }
 
-                    if (dataElem.TryGetProperty("status", out JsonElement statusElem) && statusElem.ValueKind == JsonValueKind.String)
+                    if (!string.IsNullOrWhiteSpace(errorObj.Data.Status)
+                        && Enum.TryParse<ExtensionOperationStatus>(errorObj.Data.Status, ignoreCase: true, out ExtensionOperationStatus parsedErrStatus))
                     {
-                        if (Enum.TryParse<ExtensionOperationStatus>(statusElem.GetString(), ignoreCase: true, out ExtensionOperationStatus parsedErrStatus))
-                        {
-                            errStatus = parsedErrStatus;
-                        }
+                        errStatus = parsedErrStatus;
                     }
 
-                    AppendDiagnosticsFromElement(dataElem, extensionId, diagnostics);
+                    AppendWireDiagnostics(errorObj.Data.Diagnostics, extensionId, diagnostics);
                 }
 
                 if (!ContainsDiagnosticCode(diagnostics, diagCode))
@@ -809,8 +836,9 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
                     Diagnostics: diagnostics);
             }
 
-            if (root.TryGetProperty("result", out JsonElement resultElem))
+            if (envelope.Result.HasValue)
             {
+                JsonElement resultElem = envelope.Result.Value;
                 ExtensionOperationStatus resultStatus = ExtensionOperationStatus.Succeeded;
                 string? resultErrorMessage = null;
                 string? outputFilePath = requestedOutputPayloadFilePath;
@@ -818,30 +846,20 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
 
                 if (resultElem.ValueKind == JsonValueKind.Object)
                 {
-                    if (resultElem.TryGetProperty("status", out JsonElement statusElem) && statusElem.ValueKind == JsonValueKind.String)
+                    ExtensionWorkerResultEnvelope? typedResult = resultElem.Deserialize<ExtensionWorkerResultEnvelope>(
+                        ExtensionWorkerProtocol.SerializerOptions);
+                    if (typedResult is not null)
                     {
-                        if (Enum.TryParse<ExtensionOperationStatus>(statusElem.GetString(), ignoreCase: true, out ExtensionOperationStatus parsedStatus))
+                        resultStatus = typedResult.Status ?? ExtensionOperationStatus.Succeeded;
+                        resultErrorMessage = typedResult.ErrorMessage;
+                        if (typedResult.OutputPayloadFile is not null)
                         {
-                            resultStatus = parsedStatus;
+                            outputFilePath = typedResult.OutputPayloadFile;
                         }
-                    }
 
-                    if (resultElem.TryGetProperty("errorMessage", out JsonElement errMsgElem) && errMsgElem.ValueKind == JsonValueKind.String)
-                    {
-                        resultErrorMessage = errMsgElem.GetString();
+                        outputPayloadLength = typedResult.OutputPayloadLength;
+                        AppendWireDiagnostics(typedResult.Diagnostics, extensionId, diagnostics);
                     }
-
-                    if (resultElem.TryGetProperty("outputPayloadFile", out JsonElement outFileElem) && outFileElem.ValueKind == JsonValueKind.String)
-                    {
-                        outputFilePath = outFileElem.GetString();
-                    }
-
-                    if (resultElem.TryGetProperty("outputPayloadLength", out JsonElement outLenElem) && outLenElem.ValueKind == JsonValueKind.Number)
-                    {
-                        outLenElem.TryGetInt64(out outputPayloadLength);
-                    }
-
-                    AppendDiagnosticsFromElement(resultElem, extensionId, diagnostics);
                 }
 
                 if (outputPayloadLength == 0 && !string.IsNullOrWhiteSpace(outputFilePath) && File.Exists(outputFilePath))
@@ -893,47 +911,23 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
         }
     }
 
-    private static void AppendDiagnosticsFromElement(JsonElement container, string extensionId, List<ExtensionDiagnostic> diagnostics)
+    private static void AppendWireDiagnostics(
+        IReadOnlyList<ExtensionWorkerDiagnosticWire>? wireDiagnostics,
+        string extensionId,
+        List<ExtensionDiagnostic> diagnostics)
     {
-        if (!container.TryGetProperty("diagnostics", out JsonElement diagArray) || diagArray.ValueKind != JsonValueKind.Array)
+        if (wireDiagnostics is null || wireDiagnostics.Count == 0)
         {
             return;
         }
 
-        foreach (JsonElement item in diagArray.EnumerateArray())
+        for (int i = 0; i < wireDiagnostics.Count; i++)
         {
-            if (item.ValueKind != JsonValueKind.Object)
+            ExtensionWorkerDiagnosticWire? item = wireDiagnostics[i];
+            if (item is not null)
             {
-                continue;
+                diagnostics.Add(item.ToDiagnostic(extensionId));
             }
-
-            string code = item.TryGetProperty("code", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String
-                ? (cEl.GetString() ?? "EXT_OOP_DIAG")
-                : "EXT_OOP_DIAG";
-            string msg = item.TryGetProperty("message", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.String
-                ? (mEl.GetString() ?? string.Empty)
-                : string.Empty;
-            string? src = item.TryGetProperty("sourceExtensionId", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String
-                ? sEl.GetString()
-                : extensionId;
-            string? detail = item.TryGetProperty("detail", out JsonElement dEl) && dEl.ValueKind == JsonValueKind.String
-                ? dEl.GetString()
-                : null;
-            ExtensionDiagnosticSeverity sev = ExtensionDiagnosticSeverity.Info;
-            if (item.TryGetProperty("severity", out JsonElement sevEl))
-            {
-                if (sevEl.ValueKind == JsonValueKind.String
-                    && Enum.TryParse<ExtensionDiagnosticSeverity>(sevEl.GetString(), ignoreCase: true, out ExtensionDiagnosticSeverity parsedSev))
-                {
-                    sev = parsedSev;
-                }
-                else if (sevEl.ValueKind == JsonValueKind.Number && sevEl.TryGetInt32(out int sevInt))
-                {
-                    sev = (ExtensionDiagnosticSeverity)sevInt;
-                }
-            }
-
-            diagnostics.Add(new ExtensionDiagnostic(code, sev, msg, src, detail));
         }
     }
 
@@ -1020,13 +1014,23 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
     {
         string dotnetHost = ResolveDotnetHostExecutable();
 
-        // 1. Explicit override via options or environment variable.
-        string? explicitHost = !string.IsNullOrWhiteSpace(_options.WorkerHostPathOverride)
-            ? _options.WorkerHostPathOverride
-            : Environment.GetEnvironmentVariable(WorkerHostEnvVar);
-        if (!string.IsNullOrWhiteSpace(explicitHost) && File.Exists(explicitHost))
+        if (!string.IsNullOrWhiteSpace(_options.WorkerHostPathOverride))
         {
-            return BuildWorkerStartInfoFromPath(dotnetHost, Path.GetFullPath(explicitHost));
+            string overridePath = Path.GetFullPath(_options.WorkerHostPathOverride);
+            if (!File.Exists(overridePath))
+            {
+                throw new FileNotFoundException(
+                    $"Configured AssetStudio.CLI worker host override '{overridePath}' does not exist.",
+                    overridePath);
+            }
+
+            return BuildWorkerStartInfoFromPath(dotnetHost, overridePath);
+        }
+
+        string? envHost = Environment.GetEnvironmentVariable(WorkerHostEnvVar);
+        if (!string.IsNullOrWhiteSpace(envHost) && File.Exists(envHost))
+        {
+            return BuildWorkerStartInfoFromPath(dotnetHost, Path.GetFullPath(envHost));
         }
 
         // 2. Current process executable if already running AssetStudio.CLI directly.

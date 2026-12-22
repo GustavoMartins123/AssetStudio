@@ -23,6 +23,9 @@ namespace AssetStudio.Extensions;
 /// </summary>
 public sealed class PluginHostConfiguration
 {
+    public const int CurrentSchemaVersion = 1;
+
+    public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public List<string> AdditionalPluginDirectories { get; set; } = new();
     public HashSet<string> DisabledPluginIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> TrustedInProcessConsents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -32,6 +35,7 @@ public sealed class PluginHostConfiguration
     {
         return new PluginHostConfiguration
         {
+            SchemaVersion = SchemaVersion,
             AdditionalPluginDirectories = new List<string>(AdditionalPluginDirectories),
             DisabledPluginIds = new HashSet<string>(DisabledPluginIds, StringComparer.OrdinalIgnoreCase),
             TrustedInProcessConsents = new Dictionary<string, string>(TrustedInProcessConsents, StringComparer.OrdinalIgnoreCase),
@@ -2844,7 +2848,9 @@ public sealed class PluginRuntimeManager : IDisposable
                 await fs.FlushAsync(context.CancellationToken).ConfigureAwait(false);
             }
 
-            string payloadJson = JsonSerializer.Serialize(new { sourceName });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerContainerReadRequest(sourceName),
+                ExtensionWorkerProtocol.SerializerOptions);
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
                 "container.read",
@@ -2860,23 +2866,23 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionContainerContents>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerContainerContentsWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerContainerContentsWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionContainerContents>.Faulted("Worker returned empty container payload.", resp.Diagnostics);
             }
 
-            string formatId = data.TryGetProperty("containerFormatId", out JsonElement fEl) ? (fEl.GetString() ?? string.Empty) : string.Empty;
-            var entries = new List<ExtensionContainerEntry>();
-            if (data.TryGetProperty("entries", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+            string formatId = data.ContainerFormatId ?? string.Empty;
+            var entries = new List<ExtensionContainerEntry>(data.Entries?.Count ?? 0);
+            if (data.Entries is not null)
             {
-                foreach (JsonElement item in arr.EnumerateArray())
+                for (int i = 0; i < data.Entries.Count; i++)
                 {
-                    string rel = item.TryGetProperty("relativePath", out JsonElement rp) ? (rp.GetString() ?? string.Empty) : string.Empty;
-                    long off = item.TryGetProperty("offset", out JsonElement of) && of.TryGetInt64(out long oVal) ? oVal : 0L;
-                    long len = item.TryGetProperty("length", out JsonElement ln) && ln.TryGetInt64(out long lVal) ? lVal : 0L;
-                    string? fmt = item.TryGetProperty("formatId", out JsonElement fm) && fm.ValueKind == JsonValueKind.String ? fm.GetString() : null;
-                    entries.Add(new ExtensionContainerEntry(rel, off, len, fmt));
+                    ExtensionWorkerContainerEntryWire item = data.Entries[i];
+                    entries.Add(new ExtensionContainerEntry(item.RelativePath ?? string.Empty, item.Offset, item.Length, item.FormatId));
                 }
             }
 
@@ -2903,13 +2909,13 @@ public sealed class PluginRuntimeManager : IDisposable
             string outputFile = Path.Combine(tempDir, "output.bin");
             await WriteLeaseToFileAsync(request.InputPayload, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new
-            {
-                codecId = request.CodecId,
-                numericCodecId = request.NumericCodecId,
-                expectedOutputLength = request.ExpectedOutputLength,
-                parameters = request.Parameters
-            });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerCodecInvokeRequest(
+                    request.CodecId,
+                    request.NumericCodecId,
+                    request.ExpectedOutputLength,
+                    request.Parameters),
+                ExtensionWorkerProtocol.SerializerOptions);
 
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
@@ -2926,16 +2932,18 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionCodecResult>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerCodecResultWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerCodecResultWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionCodecResult>.Faulted("Worker returned empty codec payload.", resp.Diagnostics);
             }
 
-            string codecId = data.TryGetProperty("codecId", out JsonElement cEl) ? (cEl.GetString() ?? request.CodecId) : request.CodecId;
-            IReadOnlyDictionary<string, string>? metadata = ParseStringDictionary(data, "metadata");
-            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
-            return ExtensionResult<ExtensionCodecResult>.Success(new ExtensionCodecResult(codecId, outputLease, metadata), resp.Diagnostics, warnings);
+            string codecId = data.CodecId ?? request.CodecId;
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data.OutputBase64, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionCodecResult>.Success(new ExtensionCodecResult(codecId, outputLease, data.Metadata), resp.Diagnostics, warnings);
         }
         finally
         {
@@ -2958,7 +2966,9 @@ public sealed class PluginRuntimeManager : IDisposable
             string outputFile = Path.Combine(tempDir, "output.bin");
             await WriteLeaseToFileAsync(encodedData, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerAssetRequest(ExtensionWorkerAssetWire.FromDescriptor(asset)),
+                ExtensionWorkerProtocol.SerializerOptions);
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
                 "decoder.decode",
@@ -2974,16 +2984,18 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionDecodedAsset>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerDecodedAssetWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerDecodedAssetWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionDecodedAsset>.Faulted("Worker returned empty decoder payload.", resp.Diagnostics);
             }
 
-            string decodedFormatId = data.TryGetProperty("decodedFormatId", out JsonElement df) ? (df.GetString() ?? string.Empty) : string.Empty;
-            IReadOnlyDictionary<string, string>? attrs = ParseStringDictionary(data, "attributes");
-            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
-            return ExtensionResult<ExtensionDecodedAsset>.Success(new ExtensionDecodedAsset(decodedFormatId, outputLease, attrs), resp.Diagnostics, warnings);
+            string decodedFormatId = data.DecodedFormatId ?? string.Empty;
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data.OutputBase64, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionDecodedAsset>.Success(new ExtensionDecodedAsset(decodedFormatId, outputLease, data.Attributes), resp.Diagnostics, warnings);
         }
         finally
         {
@@ -3005,12 +3017,12 @@ public sealed class PluginRuntimeManager : IDisposable
             string outputFile = Path.Combine(tempDir, "output.bin");
             await WriteLeaseToFileAsync(request.SourcePayload, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new
-            {
-                asset = ToWireAsset(request.Asset),
-                targetFormatId = request.TargetFormatId,
-                suggestedFileName = request.SuggestedFileName
-            });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerExportInvokeRequest(
+                    ExtensionWorkerAssetWire.FromDescriptor(request.Asset),
+                    request.TargetFormatId,
+                    request.SuggestedFileName),
+                ExtensionWorkerProtocol.SerializerOptions);
 
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
@@ -3027,15 +3039,18 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionExportArtifact>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerExportResultWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerExportResultWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionExportArtifact>.Faulted("Worker returned empty exporter payload.", resp.Diagnostics);
             }
 
-            string relFile = data.TryGetProperty("relativeFileName", out JsonElement rf) ? (rf.GetString() ?? request.SuggestedFileName) : request.SuggestedFileName;
-            string mime = data.TryGetProperty("mimeType", out JsonElement mt) ? (mt.GetString() ?? "application/octet-stream") : "application/octet-stream";
-            OwnedBufferLease contentLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            string relFile = data.RelativeFileName ?? request.SuggestedFileName;
+            string mime = data.MimeType ?? "application/octet-stream";
+            OwnedBufferLease contentLease = await ReadBinaryOutputLeaseAsync(data.OutputBase64, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
             return ExtensionResult<ExtensionExportArtifact>.Success(new ExtensionExportArtifact(relFile, mime, contentLease), resp.Diagnostics, warnings);
         }
         finally
@@ -3059,7 +3074,9 @@ public sealed class PluginRuntimeManager : IDisposable
             string outputFile = Path.Combine(tempDir, "output.bin");
             await WriteLeaseToFileAsync(payload, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerAssetRequest(ExtensionWorkerAssetWire.FromDescriptor(asset)),
+                ExtensionWorkerProtocol.SerializerOptions);
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
                 "previewer.render",
@@ -3075,17 +3092,18 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionPreviewFrame>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerPreviewResultWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerPreviewResultWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionPreviewFrame>.Faulted("Worker returned empty preview payload.", resp.Diagnostics);
             }
 
-            string mediaType = data.TryGetProperty("mediaType", out JsonElement mEl) ? (mEl.GetString() ?? "application/octet-stream") : "application/octet-stream";
-            int width = data.TryGetProperty("width", out JsonElement wEl) && wEl.TryGetInt32(out int wVal) ? wVal : 0;
-            int height = data.TryGetProperty("height", out JsonElement hEl) && hEl.TryGetInt32(out int hVal) ? hVal : 0;
-            OwnedBufferLease frameLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
-            return ExtensionResult<ExtensionPreviewFrame>.Success(new ExtensionPreviewFrame(mediaType, width, height, frameLease), resp.Diagnostics, warnings);
+            string mediaType = data.MediaType ?? "application/octet-stream";
+            OwnedBufferLease frameLease = await ReadBinaryOutputLeaseAsync(data.OutputBase64, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionPreviewFrame>.Success(new ExtensionPreviewFrame(mediaType, data.Width, data.Height, frameLease), resp.Diagnostics, warnings);
         }
         finally
         {
@@ -3100,13 +3118,13 @@ public sealed class PluginRuntimeManager : IDisposable
         ExtensionOperationContext context,
         bool allowInProcessManifest)
     {
-        string payloadJson = JsonSerializer.Serialize(new
-        {
-            materialName = material.MaterialName,
-            shaderName = material.ShaderName,
-            floatProperties = material.FloatProperties,
-            textureSlots = material.TextureSlots
-        });
+        string payloadJson = JsonSerializer.Serialize(
+            new ExtensionWorkerMaterialInvokeRequest(
+                material.MaterialName,
+                material.ShaderName,
+                material.FloatProperties,
+                material.TextureSlots),
+            ExtensionWorkerProtocol.SerializerOptions);
 
         OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
             pluginId,
@@ -3123,27 +3141,18 @@ public sealed class PluginRuntimeManager : IDisposable
             return MapFailureResult<ExtensionMaterialDescription>(resp);
         }
 
-        using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-        if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+        if (!TryExtractEnvelopeData<ExtensionWorkerMaterialResultWire>(
+                resp.PayloadJson,
+                out ExtensionWorkerMaterialResultWire? data,
+                out IReadOnlyList<string> warnings)
+            || data is null)
         {
             return ExtensionResult<ExtensionMaterialDescription>.Faulted("Worker returned empty material payload.", resp.Diagnostics);
         }
 
-        string shadingModel = data.TryGetProperty("shadingModel", out JsonElement sm) ? (sm.GetString() ?? string.Empty) : string.Empty;
-        var scalars = new Dictionary<string, float>(StringComparer.Ordinal);
-        if (data.TryGetProperty("resolvedScalars", out JsonElement scEl) && scEl.ValueKind == JsonValueKind.Object)
-        {
-            foreach (JsonProperty prop in scEl.EnumerateObject())
-            {
-                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetSingle(out float f))
-                {
-                    scalars[prop.Name] = f;
-                }
-            }
-        }
-
-        IReadOnlyDictionary<string, string> bindings = ParseStringDictionary(data, "resolvedTextureBindings")
-            ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        string shadingModel = data.ShadingModel ?? string.Empty;
+        IReadOnlyDictionary<string, float> scalars = data.ResolvedScalars ?? new Dictionary<string, float>(StringComparer.Ordinal);
+        IReadOnlyDictionary<string, string> bindings = data.ResolvedTextureBindings ?? new Dictionary<string, string>(StringComparer.Ordinal);
         return ExtensionResult<ExtensionMaterialDescription>.Success(
             new ExtensionMaterialDescription(shadingModel, scalars, bindings),
             resp.Diagnostics,
@@ -3165,7 +3174,9 @@ public sealed class PluginRuntimeManager : IDisposable
             string outputFile = Path.Combine(tempDir, "output.bin");
             await WriteLeaseToFileAsync(rawPayload, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerAssetRequest(ExtensionWorkerAssetWire.FromDescriptor(asset)),
+                ExtensionWorkerProtocol.SerializerOptions);
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
                 "variant.adapt",
@@ -3181,14 +3192,17 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionVariantAdaptation>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerVariantResultWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerVariantResultWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionVariantAdaptation>.Faulted("Worker returned empty variant payload.", resp.Diagnostics);
             }
 
-            string normFmt = data.TryGetProperty("normalizedFormatId", out JsonElement nf) ? (nf.GetString() ?? asset.FormatId) : asset.FormatId;
-            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            string normFmt = data.NormalizedFormatId ?? asset.FormatId;
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data.OutputBase64, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
             return ExtensionResult<ExtensionVariantAdaptation>.Success(new ExtensionVariantAdaptation(normFmt, outputLease), resp.Diagnostics, warnings);
         }
         finally
@@ -3211,12 +3225,12 @@ public sealed class PluginRuntimeManager : IDisposable
             string outputFile = Path.Combine(tempDir, "output.bin");
             await WriteLeaseToFileAsync(request.SourcePayload, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new
-            {
-                asset = ToWireAsset(request.Asset),
-                operationKind = request.OperationKind,
-                arguments = request.Arguments
-            });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerEditInvokeRequest(
+                    ExtensionWorkerAssetWire.FromDescriptor(request.Asset),
+                    request.OperationKind,
+                    request.Arguments),
+                ExtensionWorkerProtocol.SerializerOptions);
 
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
@@ -3233,14 +3247,17 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionEditResult>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerEditResultWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerEditResultWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionEditResult>.Faulted("Worker returned empty edit payload.", resp.Diagnostics);
             }
 
-            string summary = data.TryGetProperty("summary", out JsonElement sm) ? (sm.GetString() ?? string.Empty) : string.Empty;
-            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            string summary = data.Summary ?? string.Empty;
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data.OutputBase64, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
             return ExtensionResult<ExtensionEditResult>.Success(new ExtensionEditResult(outputLease, summary), resp.Diagnostics, warnings);
         }
         finally
@@ -3263,7 +3280,9 @@ public sealed class PluginRuntimeManager : IDisposable
             string inputFile = Path.Combine(tempDir, "input.bin");
             await WriteLeaseToFileAsync(payload, inputFile, context.CancellationToken).ConfigureAwait(false);
 
-            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            string payloadJson = JsonSerializer.Serialize(
+                new ExtensionWorkerAssetRequest(ExtensionWorkerAssetWire.FromDescriptor(asset)),
+                ExtensionWorkerProtocol.SerializerOptions);
             OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
                 pluginId,
                 "analyzer.analyze",
@@ -3279,36 +3298,24 @@ public sealed class PluginRuntimeManager : IDisposable
                 return MapFailureResult<ExtensionAnalysisReport>(resp);
             }
 
-            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
-            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            if (!TryExtractEnvelopeData<ExtensionWorkerAnalysisReportWire>(
+                    resp.PayloadJson,
+                    out ExtensionWorkerAnalysisReportWire? data,
+                    out IReadOnlyList<string> warnings)
+                || data is null)
             {
                 return ExtensionResult<ExtensionAnalysisReport>.Faulted("Worker returned empty analysis payload.", resp.Diagnostics);
             }
 
-            string assetId = data.TryGetProperty("assetId", out JsonElement aId) ? (aId.GetString() ?? asset.AssetId) : asset.AssetId;
-            string summary = data.TryGetProperty("summary", out JsonElement sm) ? (sm.GetString() ?? string.Empty) : string.Empty;
-            var findings = new List<ExtensionAnalysisFinding>();
-            if (data.TryGetProperty("findings", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+            string assetId = data.AssetId ?? asset.AssetId;
+            string summary = data.Summary ?? string.Empty;
+            var findings = new List<ExtensionAnalysisFinding>(data.Findings?.Count ?? 0);
+            if (data.Findings is not null)
             {
-                foreach (JsonElement item in arr.EnumerateArray())
+                for (int i = 0; i < data.Findings.Count; i++)
                 {
-                    string ruleId = item.TryGetProperty("ruleId", out JsonElement rEl) ? (rEl.GetString() ?? string.Empty) : string.Empty;
-                    string msg = item.TryGetProperty("message", out JsonElement mEl) ? (mEl.GetString() ?? string.Empty) : string.Empty;
-                    ExtensionDiagnosticSeverity sev = ExtensionDiagnosticSeverity.Info;
-                    if (item.TryGetProperty("severity", out JsonElement sEl))
-                    {
-                        if (sEl.ValueKind == JsonValueKind.String)
-                        {
-                            Enum.TryParse(sEl.GetString(), ignoreCase: true, out sev);
-                        }
-                        else if (sEl.ValueKind == JsonValueKind.Number && sEl.TryGetInt32(out int sNum))
-                        {
-                            sev = (ExtensionDiagnosticSeverity)sNum;
-                        }
-                    }
-
-                    IReadOnlyDictionary<string, string>? props = ParseStringDictionary(item, "properties");
-                    findings.Add(new ExtensionAnalysisFinding(ruleId, sev, msg, props));
+                    ExtensionWorkerAnalysisFindingWire item = data.Findings[i];
+                    findings.Add(new ExtensionAnalysisFinding(item.RuleId ?? string.Empty, item.Severity, item.Message ?? string.Empty, item.Properties));
                 }
             }
 
@@ -3323,19 +3330,6 @@ public sealed class PluginRuntimeManager : IDisposable
         }
     }
 
-    private static object ToWireAsset(ExtensionAssetDescriptor asset)
-    {
-        return new
-        {
-            assetId = asset.AssetId,
-            name = asset.Name,
-            assetKind = asset.AssetKind,
-            formatId = asset.FormatId,
-            byteLength = asset.ByteLength,
-            metadata = asset.Metadata
-        };
-    }
-
     private static ExtensionResult<T> MapFailureResult<T>(OutOfProcessInvocationResponse resp)
     {
         return resp.Status switch
@@ -3348,51 +3342,30 @@ public sealed class PluginRuntimeManager : IDisposable
         };
     }
 
-    private static bool TryExtractEnvelopeData(JsonElement root, out JsonElement data, out IReadOnlyList<string> warnings)
+    private static bool TryExtractEnvelopeData<TData>(
+        string? payloadJson,
+        out TData? data,
+        out IReadOnlyList<string> warnings)
+        where TData : class
     {
+        data = null;
         warnings = Array.Empty<string>();
-        if (root.ValueKind == JsonValueKind.Object)
+        if (string.IsNullOrWhiteSpace(payloadJson))
         {
-            if (root.TryGetProperty("warnings", out JsonElement wEl) && wEl.ValueKind == JsonValueKind.Array)
-            {
-                var list = new List<string>();
-                foreach (JsonElement item in wEl.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
-                    {
-                        list.Add(s);
-                    }
-                }
-
-                warnings = list;
-            }
-
-            if (root.TryGetProperty("data", out data) && data.ValueKind != JsonValueKind.Null && data.ValueKind != JsonValueKind.Undefined)
-            {
-                return true;
-            }
+            return false;
         }
 
-        data = default;
-        return false;
-    }
-
-    private static IReadOnlyDictionary<string, string>? ParseStringDictionary(JsonElement parent, string propertyName)
-    {
-        if (!parent.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.Object)
+        ExtensionWorkerResultEnvelope<TData>? envelope = JsonSerializer.Deserialize<ExtensionWorkerResultEnvelope<TData>>(
+            payloadJson,
+            ExtensionWorkerProtocol.SerializerOptions);
+        if (envelope is null)
         {
-            return null;
+            return false;
         }
 
-        var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (JsonProperty prop in el.EnumerateObject())
-        {
-            dict[prop.Name] = prop.Value.ValueKind == JsonValueKind.String
-                ? (prop.Value.GetString() ?? string.Empty)
-                : prop.Value.GetRawText();
-        }
-
-        return dict;
+        warnings = envelope.Warnings ?? Array.Empty<string>();
+        data = envelope.Data;
+        return data is not null;
     }
 
     private static async Task WriteLeaseToFileAsync(OwnedBufferLease lease, string filePath, CancellationToken cancellationToken)
@@ -3407,7 +3380,7 @@ public sealed class PluginRuntimeManager : IDisposable
     }
 
     private static async ValueTask<OwnedBufferLease> ReadBinaryOutputLeaseAsync(
-        JsonElement data,
+        string? outputBase64,
         string? outputPayloadFile,
         CancellationToken cancellationToken)
     {
@@ -3445,14 +3418,10 @@ public sealed class PluginRuntimeManager : IDisposable
             }
         }
 
-        if (data.TryGetProperty("outputBase64", out JsonElement b64El) && b64El.ValueKind == JsonValueKind.String)
+        if (!string.IsNullOrEmpty(outputBase64))
         {
-            string? b64 = b64El.GetString();
-            if (!string.IsNullOrEmpty(b64))
-            {
-                byte[] bytes = Convert.FromBase64String(b64);
-                return OwnedBufferLease.Wrap(bytes);
-            }
+            byte[] bytes = Convert.FromBase64String(outputBase64);
+            return OwnedBufferLease.Wrap(bytes);
         }
 
         return OwnedBufferLease.Empty();
@@ -3621,17 +3590,54 @@ public sealed class PluginRuntimeManager : IDisposable
             return new PluginHostConfiguration();
         }
 
+        string json;
         try
         {
-            string json = File.ReadAllText(configurationPath, Encoding.UTF8);
+            json = File.ReadAllText(configurationPath, Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            diagnostics.Warn(
+                "EXT_CONFIG_LOAD_FAILED",
+                $"Failed to read plugin configuration '{configurationPath}'; using defaults: {ex.Message}");
+            return new PluginHostConfiguration();
+        }
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new PluginHostConfiguration();
+        }
+
+        try
+        {
             PluginHostConfiguration? loaded = JsonSerializer.Deserialize<PluginHostConfiguration>(json, ConfigJsonOptions);
             if (loaded is null)
             {
+                string? backupPath = PreserveConfigurationBackup(configurationPath, diagnostics);
+                string backupNote = backupPath is not null ? $" Backup preserved at '{backupPath}'." : string.Empty;
+                diagnostics.Warn(
+                    "EXT_CONFIG_LOAD_FAILED",
+                    $"Plugin configuration '{configurationPath}' deserialized to null; using defaults.{backupNote}");
                 return new PluginHostConfiguration();
             }
 
+            if (loaded.SchemaVersion > PluginHostConfiguration.CurrentSchemaVersion)
+            {
+                string? backupPath = PreserveConfigurationBackup(configurationPath, diagnostics);
+                string backupNote = backupPath is not null ? $" Backup preserved at '{backupPath}'." : string.Empty;
+                diagnostics.Warn(
+                    "EXT_CONFIG_FUTURE_VERSION",
+                    $"Plugin configuration '{configurationPath}' uses schema version {loaded.SchemaVersion}, newer than supported version {PluginHostConfiguration.CurrentSchemaVersion}; using defaults.{backupNote}");
+                return new PluginHostConfiguration();
+            }
+
+            int normalizedSchemaVersion = loaded.SchemaVersion <= 0
+                ? PluginHostConfiguration.CurrentSchemaVersion
+                : loaded.SchemaVersion;
+
             return new PluginHostConfiguration
             {
+                SchemaVersion = normalizedSchemaVersion,
                 AdditionalPluginDirectories = loaded.AdditionalPluginDirectories is null
                     ? new List<string>()
                     : loaded.AdditionalPluginDirectories.Where(static d => !string.IsNullOrWhiteSpace(d)).ToList(),
@@ -3648,10 +3654,34 @@ public sealed class PluginRuntimeManager : IDisposable
         }
         catch (Exception ex)
         {
+            string? backupPath = PreserveConfigurationBackup(configurationPath, diagnostics);
+            string backupNote = backupPath is not null ? $" Backup preserved at '{backupPath}'." : string.Empty;
             diagnostics.Warn(
                 "EXT_CONFIG_LOAD_FAILED",
-                $"Failed to load plugin configuration '{configurationPath}'; using defaults: {ex.Message}");
+                $"Failed to load plugin configuration '{configurationPath}'; using defaults.{backupNote} Error: {ex.Message}");
             return new PluginHostConfiguration();
+        }
+    }
+
+    private static string? PreserveConfigurationBackup(string configurationPath, ExtensionDiagnosticSink diagnostics)
+    {
+        try
+        {
+            string backupPath = $"{configurationPath}.bak";
+            if (File.Exists(backupPath))
+            {
+                backupPath = $"{configurationPath}.{DateTime.UtcNow:yyyyMMddHHmmssfff}.bak";
+            }
+
+            File.Copy(configurationPath, backupPath, overwrite: false);
+            return backupPath;
+        }
+        catch (Exception ex)
+        {
+            diagnostics.Warn(
+                "EXT_CONFIG_BACKUP_FAILED",
+                $"Failed to create backup for plugin configuration '{configurationPath}': {ex.Message}");
+            return null;
         }
     }
 

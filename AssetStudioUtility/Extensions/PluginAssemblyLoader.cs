@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -62,12 +63,19 @@ public interface IExtensionPluginContributions
 /// </remarks>
 public sealed class PluginAssemblyLoadContext : AssemblyLoadContext
 {
-    private static readonly HashSet<string> SharedHostAssemblyNames = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenSet<string> SharedHostAssemblyNameSet = new[]
     {
+        "AssetStudio.Sdk",
         "AssetStudio",
         "AssetStudioUtility",
         "AssetStudio.Models"
-    };
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Host contract assembly simple names always resolved from <see cref="AssemblyLoadContext.Default"/>
+    /// so plugin types keep runtime identity with host interfaces across collectible load contexts.
+    /// </summary>
+    public static IReadOnlySet<string> SharedHostAssemblyNames => SharedHostAssemblyNameSet;
 
     private readonly AssemblyDependencyResolver _resolver;
 
@@ -88,7 +96,7 @@ public sealed class PluginAssemblyLoadContext : AssemblyLoadContext
     public static bool IsSharedHostAssemblyName(string? assemblySimpleName)
     {
         return !string.IsNullOrWhiteSpace(assemblySimpleName)
-            && SharedHostAssemblyNames.Contains(assemblySimpleName);
+            && SharedHostAssemblyNameSet.Contains(assemblySimpleName);
     }
 
     public static bool TryGetSharedHostAssembly(string? assemblySimpleName, out Assembly? assembly)

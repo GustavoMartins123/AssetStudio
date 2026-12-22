@@ -1775,57 +1775,94 @@ public static class CliPluginCommands
         }
     }
 
-    private static object ToSummaryDto(PluginRuntimeEntry entry)
+    internal sealed record CliPluginCapabilitySummaryDto(
+        ExtensionCapabilityKind Kind,
+        IReadOnlyList<string> FormatIds,
+        int Priority);
+
+    internal sealed record CliPluginSummaryDto(
+        string PluginId,
+        string Name,
+        string Version,
+        PluginOrigin Origin,
+        PluginRuntimeStatus Status,
+        bool IsEnabled,
+        bool HasInProcessConsent,
+        ExtensionIsolationMode? IsolationMode,
+        ExtensionRiskLevel? RiskLevel,
+        IReadOnlyList<CliPluginCapabilitySummaryDto> Capabilities,
+        IReadOnlyList<string> RegisteredProviderIds,
+        IReadOnlyList<string> RegisteredVariantAdapterIds,
+        IReadOnlyList<string> RegisteredMiddlewareModuleIds,
+        string? PackageRootDirectory,
+        string? EffectiveSha256,
+        ExtensionDiagnostic? LastFault);
+
+    internal sealed record CliPluginDetailedDto(
+        string PluginId,
+        string Name,
+        string Version,
+        PluginOrigin Origin,
+        PluginRuntimeStatus Status,
+        bool IsEnabled,
+        bool HasInProcessConsent,
+        ExtensionManifest? Manifest,
+        ExtensionPermissionRiskReport? RiskReport,
+        ExtensionPackageVerificationResult? VerificationResult,
+        IReadOnlyList<ExtensionCapabilityDescriptor> Capabilities,
+        IReadOnlyList<string> RegisteredProviderIds,
+        IReadOnlyList<string> RegisteredVariantAdapterIds,
+        IReadOnlyList<string> RegisteredMiddlewareModuleIds,
+        ExtensionDiagnostic? LastFault,
+        string? PackageRootDirectory,
+        string? EntryAssemblyPath,
+        string? EffectiveSha256);
+
+    private static CliPluginSummaryDto ToSummaryDto(PluginRuntimeEntry entry)
     {
-        return new
-        {
-            pluginId = entry.PluginId,
-            name = entry.Name,
-            version = entry.Version,
-            origin = entry.Origin,
-            status = entry.Status,
-            isEnabled = entry.IsEnabled,
-            hasInProcessConsent = entry.HasInProcessConsent,
-            isolationMode = entry.Manifest?.IsolationMode,
-            riskLevel = entry.RiskReport?.OverallRiskLevel,
-            capabilities = entry.Capabilities.Select(static c => new
-            {
-                kind = c.CapabilityKind,
-                formatIds = c.FormatIds,
-                priority = c.Priority
-            }).ToArray(),
-            registeredProviderIds = entry.RegisteredProviderIds,
-            registeredVariantAdapterIds = entry.RegisteredVariantAdapterIds,
-            registeredMiddlewareModuleIds = entry.RegisteredMiddlewareModuleIds,
-            packageRootDirectory = entry.PackageRootDirectory,
-            effectiveSha256 = entry.EffectiveSha256,
-            lastFault = entry.LastFault
-        };
+        return new CliPluginSummaryDto(
+            entry.PluginId,
+            entry.Name,
+            entry.Version,
+            entry.Origin,
+            entry.Status,
+            entry.IsEnabled,
+            entry.HasInProcessConsent,
+            entry.Manifest?.IsolationMode,
+            entry.RiskReport?.OverallRiskLevel,
+            entry.Capabilities.Select(static c => new CliPluginCapabilitySummaryDto(
+                c.CapabilityKind,
+                c.FormatIds,
+                c.Priority)).ToArray(),
+            entry.RegisteredProviderIds,
+            entry.RegisteredVariantAdapterIds,
+            entry.RegisteredMiddlewareModuleIds,
+            entry.PackageRootDirectory,
+            entry.EffectiveSha256,
+            entry.LastFault);
     }
 
-    private static object ToDetailedDto(PluginRuntimeEntry entry)
+    private static CliPluginDetailedDto ToDetailedDto(PluginRuntimeEntry entry)
     {
-        return new
-        {
-            pluginId = entry.PluginId,
-            name = entry.Name,
-            version = entry.Version,
-            origin = entry.Origin,
-            status = entry.Status,
-            isEnabled = entry.IsEnabled,
-            hasInProcessConsent = entry.HasInProcessConsent,
-            manifest = entry.Manifest,
-            riskReport = entry.RiskReport,
-            verificationResult = entry.VerificationResult,
-            capabilities = entry.Capabilities,
-            registeredProviderIds = entry.RegisteredProviderIds,
-            registeredVariantAdapterIds = entry.RegisteredVariantAdapterIds,
-            registeredMiddlewareModuleIds = entry.RegisteredMiddlewareModuleIds,
-            lastFault = entry.LastFault,
-            packageRootDirectory = entry.PackageRootDirectory,
-            entryAssemblyPath = entry.EntryAssemblyPath,
-            effectiveSha256 = entry.EffectiveSha256
-        };
+        return new CliPluginDetailedDto(
+            entry.PluginId,
+            entry.Name,
+            entry.Version,
+            entry.Origin,
+            entry.Status,
+            entry.IsEnabled,
+            entry.HasInProcessConsent,
+            entry.Manifest,
+            entry.RiskReport,
+            entry.VerificationResult,
+            entry.Capabilities,
+            entry.RegisteredProviderIds,
+            entry.RegisteredVariantAdapterIds,
+            entry.RegisteredMiddlewareModuleIds,
+            entry.LastFault,
+            entry.PackageRootDirectory,
+            entry.EntryAssemblyPath,
+            entry.EffectiveSha256);
     }
 
     private static PluginRuntimeManager CreateManager(List<string> explicitDirs, string? configPath)

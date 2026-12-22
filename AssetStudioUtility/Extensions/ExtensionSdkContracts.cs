@@ -16,6 +16,7 @@ using AssetStudio.Extensions;
 [assembly: TypeForwardedTo(typeof(ExtensionResult<>))]
 [assembly: TypeForwardedTo(typeof(ExtensionCapabilityKind))]
 [assembly: TypeForwardedTo(typeof(ExtensionCapabilityDescriptor))]
+[assembly: TypeForwardedTo(typeof(ExtensionAssetMetadataKeys))]
 [assembly: TypeForwardedTo(typeof(IAssetStudioExtension))]
 [assembly: TypeForwardedTo(typeof(ExtensionAssetDescriptor))]
 [assembly: TypeForwardedTo(typeof(ExtensionContainerEntry))]
