@@ -22,7 +22,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     private const int RtvDimensionTexture2D = 4, RtvDimensionTexture2DArray = 5;
 
     private const uint TopologyPointList = 1, TopologyTriangleList = 4, TopologyTrianglePatchList = 35;
-    private const int StageCount = 6, ConstantBufferSlots = 14, ShaderResourceSlots = 32, SamplerSlots = 16, MaxShadowVertexStreams = 8, CsUavSlots = 64;
+    private const int StageCount = 6, ConstantBufferSlots = 14, ShaderResourceSlots = 64, SamplerSlots = 16, MaxShadowVertexStreams = 8, CsUavSlots = 64;
 
     private static readonly Guid IidDxgiResource = new("035f3ab4-482e-4e50-b41f-8a7f8bd8960b");
     private static readonly Guid IidDxgiKeyedMutex = new("9d8e1289-d7b3-465f-8126-250e349af85d");
@@ -171,6 +171,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             _computePipelines.Clear();
             _stagingTextures.Clear();
             _shaderCache.Clear();
+            _shaderSrvSignatures.Clear();
+            _formatSampleCmpSupport.Clear();
             _inputLayoutCache.Clear();
             _indirectUploadBuffer = 0;
             _indirectUploadCapacity = 0;

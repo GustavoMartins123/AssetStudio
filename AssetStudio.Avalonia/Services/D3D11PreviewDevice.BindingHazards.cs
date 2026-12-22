@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using AssetStudio.Avalonia.Services.Dxbc;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
@@ -30,9 +33,16 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private int _boundIbId;
     private uint _boundIbOffset;
     private uint _boundIbFormat;
+    private const uint FormatSupportShaderSampleComparison = 0x400u; // D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON
+
     private readonly BoundCbSlot[] _boundCbs = new BoundCbSlot[StageCount * ConstantBufferSlots];
     private readonly BoundSrvSlot[] _boundSrvs = new BoundSrvSlot[StageCount * ShaderResourceSlots];
-    private readonly uint[] _boundSrvStageMask = new uint[StageCount];
+    private readonly ulong[] _boundSrvStageMask = new ulong[StageCount];
+    private readonly Dictionary<int, bool> _formatSampleCmpSupport = new();
+    private readonly Dictionary<nint, D3D11ShaderSrvSignature?> _shaderSrvSignatures = new();
+    private readonly D3D11ShaderSrvSignature?[] _activeShaderSrvSigs = new D3D11ShaderSrvSignature?[StageCount];
+    private bool _graphicsSrvValidationDirty;
+    private bool _computeSrvValidationDirty;
     private readonly nint[] _boundCsUavs = new nint[CsUavSlots];
     private readonly nint[] _boundCsUavResources = new nint[CsUavSlots];
     private readonly int[] _boundCsUavMips = new int[CsUavSlots];
@@ -141,6 +151,9 @@ internal sealed unsafe partial class D3D11PreviewDevice
         Array.Clear(_boundCbs);
         Array.Clear(_boundSrvs);
         Array.Clear(_boundSrvStageMask);
+        Array.Clear(_activeShaderSrvSigs);
+        _graphicsSrvValidationDirty = false;
+        _computeSrvValidationDirty = false;
         Array.Clear(_boundCsUavs);
         Array.Clear(_boundCsUavResources);
         Array.Fill(_boundCsUavMips, -1);
@@ -160,7 +173,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         for (int stage = 0; stage < StageCount; stage++)
         {
-            uint mask = _boundSrvStageMask[stage];
+            ulong mask = _boundSrvStageMask[stage];
             if (mask == 0)
             {
                 continue;
@@ -169,13 +182,14 @@ internal sealed unsafe partial class D3D11PreviewDevice
             while (mask != 0)
             {
                 int slot = BitOperations.TrailingZeroCount(mask);
-                mask &= mask - 1;
+                ulong bit = 1UL << slot;
+                mask &= ~bit;
                 int idx = stageBase + slot;
                 ref var bound = ref _boundSrvs[idx];
                 if (bound.Resource == resource && SubresourcesConflict(bound.MipLevel, targetMip))
                 {
                     bound = default;
-                    _boundSrvStageMask[stage] &= ~(1u << slot);
+                    _boundSrvStageMask[stage] &= ~bit;
                     if (alsoUnbindRuntime)
                     {
                         Bind(0, slot, GetShaderResourceMethodSlot((ShaderPreviewProgramKind)stage));
@@ -258,7 +272,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         for (int stage = 0; stage < StageCount; stage++)
         {
-            uint mask = _boundSrvStageMask[stage];
+            ulong mask = _boundSrvStageMask[stage];
             if (mask == 0)
             {
                 continue;
@@ -267,16 +281,194 @@ internal sealed unsafe partial class D3D11PreviewDevice
             while (mask != 0)
             {
                 int slot = BitOperations.TrailingZeroCount(mask);
-                mask &= mask - 1;
+                ulong bit = 1UL << slot;
+                mask &= ~bit;
                 int idx = stageBase + slot;
                 if (_boundSrvs[idx].View == view)
                 {
                     _boundSrvs[idx] = default;
-                    _boundSrvStageMask[stage] &= ~(1u << slot);
+                    _boundSrvStageMask[stage] &= ~bit;
                 }
             }
         }
     }
+
+    private bool SupportsFormatSampleCmp(int dxgiFormat)
+    {
+        if (_formatSampleCmpSupport.TryGetValue(dxgiFormat, out bool cached))
+        {
+            return cached;
+        }
+        uint support = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<nint, int, uint*, int>)Slot(_device, 29))(
+            _device, dxgiFormat, &support);
+        bool supported = hr >= 0 && (support & FormatSupportShaderSampleComparison) != 0;
+        _formatSampleCmpSupport[dxgiFormat] = supported;
+        return supported;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void MarkSrvValidationDirty(ShaderPreviewProgramKind stage)
+    {
+        if (stage == ShaderPreviewProgramKind.Compute)
+        {
+            _computeSrvValidationDirty = true;
+        }
+        else
+        {
+            _graphicsSrvValidationDirty = true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EnsureGraphicsSrvsCompatible()
+    {
+        if (!_graphicsSrvValidationDirty)
+        {
+            return;
+        }
+        _graphicsSrvValidationDirty = false;
+        EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Vertex);
+        EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Pixel);
+        EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Geometry);
+        EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Hull);
+        EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Domain);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EnsureComputeSrvsCompatible()
+    {
+        if (!_computeSrvValidationDirty)
+        {
+            return;
+        }
+        _computeSrvValidationDirty = false;
+        EnsureStageSrvsCompatible((int)ShaderPreviewProgramKind.Compute);
+    }
+
+    private void EnsureStageSrvsCompatible(int stage)
+    {
+        var sig = _activeShaderSrvSigs[stage];
+        if (sig == null)
+        {
+            return;
+        }
+        ulong overlap = _boundSrvStageMask[stage] & sig.DeclaredSrvMask;
+        if (overlap == 0)
+        {
+            return;
+        }
+        int stageBase = stage * ShaderResourceSlots;
+        int method = 0;
+        var expectedKinds = sig.ExpectedKinds;
+        ulong sampleCmpMask = sig.SampleCmpMask;
+        while (overlap != 0)
+        {
+            int slot = BitOperations.TrailingZeroCount(overlap);
+            ulong bit = 1UL << slot;
+            overlap &= ~bit;
+            int idx = stageBase + slot;
+            ref var bound = ref _boundSrvs[idx];
+            if (bound.Kind != expectedKinds[slot] || ((sampleCmpMask & bit) != 0 && !bound.SupportsSampleCmp))
+            {
+                bound = default;
+                _boundSrvStageMask[stage] &= ~bit;
+                if (method == 0)
+                {
+                    method = GetShaderResourceMethodSlot((ShaderPreviewProgramKind)stage);
+                }
+                Bind(0, slot, method);
+            }
+        }
+    }
+
+    private static D3D11ShaderSrvSignature? BuildShaderSrvSignature(byte[] bytecode)
+    {
+        DxbcProgram program;
+        try
+        {
+            program = DxbcParser.Parse(bytecode);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or ArgumentException or IndexOutOfRangeException or OverflowException)
+        {
+            return null;
+        }
+
+        int maxSlot = -1;
+        var resources = program.Resources;
+        for (int i = 0; i < resources.Count; i++)
+        {
+            var res = resources[i];
+            if ((uint)res.Slot < ShaderResourceSlots && MapDxbcDimension(res.Dimension) != D3D11SrvKind.None && res.Slot > maxSlot)
+            {
+                maxSlot = res.Slot;
+            }
+        }
+        if (maxSlot < 0)
+        {
+            return null;
+        }
+
+        var expectedKinds = new D3D11SrvKind[maxSlot + 1];
+        ulong declaredSrvMask = 0;
+        for (int i = 0; i < resources.Count; i++)
+        {
+            var res = resources[i];
+            if ((uint)res.Slot >= ShaderResourceSlots)
+            {
+                continue;
+            }
+            var kind = MapDxbcDimension(res.Dimension);
+            if (kind == D3D11SrvKind.None)
+            {
+                continue;
+            }
+            declaredSrvMask |= 1UL << res.Slot;
+            expectedKinds[res.Slot] = kind;
+        }
+
+        ulong sampleCmpMask = 0;
+        var instructions = program.Instructions;
+        for (int i = 0; i < instructions.Count; i++)
+        {
+            var inst = instructions[i];
+            if (inst.Opcode is not (DxbcOpcode.SampleC or DxbcOpcode.SampleCLz or DxbcOpcode.Gather4C or DxbcOpcode.Gather4PoC))
+            {
+                continue;
+            }
+            int tIdx = inst.Opcode == DxbcOpcode.Gather4PoC ? 3 : 2;
+            if (tIdx >= inst.Operands.Length)
+            {
+                continue;
+            }
+            var op = inst.Operands[tIdx];
+            if (op.Type == DxbcOperandType.Resource && op.Indices.Length > 0 && !op.Indices[0].IsRelative)
+            {
+                uint slot = op.Indices[0].Immediate;
+                if (slot < ShaderResourceSlots)
+                {
+                    sampleCmpMask |= 1UL << (int)slot;
+                }
+            }
+        }
+
+        return new D3D11ShaderSrvSignature(declaredSrvMask, expectedKinds, sampleCmpMask);
+    }
+
+    private static D3D11SrvKind MapDxbcDimension(DxbcResourceDimension dimension) => dimension switch
+    {
+        DxbcResourceDimension.Buffer or DxbcResourceDimension.RawBuffer or DxbcResourceDimension.StructuredBuffer => D3D11SrvKind.Buffer,
+        DxbcResourceDimension.Texture1D => D3D11SrvKind.Texture1D,
+        DxbcResourceDimension.Texture2D => D3D11SrvKind.Texture2D,
+        DxbcResourceDimension.Texture2DMultisample => D3D11SrvKind.Texture2DMS,
+        DxbcResourceDimension.Texture3D => D3D11SrvKind.Texture3D,
+        DxbcResourceDimension.TextureCube => D3D11SrvKind.TextureCube,
+        DxbcResourceDimension.Texture1DArray => D3D11SrvKind.Texture1DArray,
+        DxbcResourceDimension.Texture2DArray => D3D11SrvKind.Texture2DArray,
+        DxbcResourceDimension.Texture2DMultisampleArray => D3D11SrvKind.Texture2DMSArray,
+        DxbcResourceDimension.TextureCubeArray => D3D11SrvKind.TextureCubeArray,
+        _ => D3D11SrvKind.None
+    };
 
     private void ClearBoundCsUavByView(nint view)
     {
@@ -320,6 +512,28 @@ internal sealed unsafe partial class D3D11PreviewDevice
         public int IndirectStagingCopies;
     }
 
+    private enum D3D11SrvKind : byte
+    {
+        None = 0,
+        Buffer = 1,
+        Texture1D = 2,
+        Texture2D = 3,
+        Texture2DMS = 4,
+        Texture3D = 5,
+        TextureCube = 6,
+        Texture1DArray = 7,
+        Texture2DArray = 8,
+        Texture2DMSArray = 9,
+        TextureCubeArray = 10
+    }
+
+    private sealed class D3D11ShaderSrvSignature(ulong declaredSrvMask, D3D11SrvKind[] expectedKinds, ulong sampleCmpMask)
+    {
+        public ulong DeclaredSrvMask { get; } = declaredSrvMask;
+        public D3D11SrvKind[] ExpectedKinds { get; } = expectedKinds;
+        public ulong SampleCmpMask { get; } = sampleCmpMask;
+    }
+
     private readonly record struct BoundCbSlot(nint Buffer, uint FirstConstant, uint NumConstants);
-    private readonly record struct BoundSrvSlot(nint View, nint Resource, int MipLevel);
+    private readonly record struct BoundSrvSlot(nint View, nint Resource, int MipLevel, D3D11SrvKind Kind, bool SupportsSampleCmp);
 }

@@ -201,13 +201,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var expTex = _hdrpExposureTexture.IsValid
                 ? _hdrpExposureTexture : EnsureHdrpNeutralAutoExpTexture();
 
-            ReadOnlySpan<GpuTextureHandle> inputs = [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3, _depthTexture, _hdrpLightLayerTarget];
-            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structuredAll =
-                [(6, _hdrpLightBuffer), (7, _hdrpTileBuffer), (11, _hdrpDirectionalShadowDataBuffer), (12, _hdrpShadowDatasBuffer), (16, _hdrpActiveProbesBuffer)];
-            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured = tileWords == 0 ? structuredAll[2..] : structuredAll;
+            ReadOnlySpan<GpuTextureHandle> inputs = [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3, _depthTexture, layers ? _hdrpLightLayerTarget : default];
+            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured =
+            [
+                (6, tileWords == 0 ? default : _hdrpLightBuffer),
+                (7, tileWords == 0 ? default : _hdrpTileBuffer),
+                (11, _hdrpDirectionalShadowDataBuffer),
+                (12, _hdrpShadowDatasBuffer),
+                (16, _hdrpActiveProbesBuffer)
+            ];
             ReadOnlySpan<(int Slot, GpuTextureHandle Texture)> extraTextures =
                 [(8, envCube), (9, cascadeAtlas), (10, punctualAtlas), (13, _hdrpLtcLutImage), (14, fgd), (15, cookieAtlas), (17, probeCubes), (18, aoTex), (19, expTex)];
-            DrawDeferredResolve(frame, _hdrpResolvePipeline, _hdrpResolveCb, layers ? inputs : inputs[..5],
+            DrawDeferredResolve(frame, _hdrpResolvePipeline, _hdrpResolveCb, inputs,
                 sampler: _cubemapLinearClampSampler,
                 structuredInputs: structured,
                 extraTextures: extraTextures,
@@ -239,11 +244,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, slot, inputs[slot]);
             foreach (var (slot, texture) in extraTextures)
             {
-                if (texture.IsValid) _device.SetTexture(ShaderPreviewProgramKind.Pixel, slot, texture);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, slot, texture);
             }
             foreach (var (slot, buffer) in structuredInputs)
             {
-                if (buffer.IsValid) _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, slot, buffer);
+                _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, slot, buffer);
             }
             if (sampler.IsValid)
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);

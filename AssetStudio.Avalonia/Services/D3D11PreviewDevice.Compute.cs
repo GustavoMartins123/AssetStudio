@@ -62,8 +62,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         SetComputeOutputRaw(res.UnorderedView, res.Buffer, -1, slot);
     }
 
-    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) =>
+    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ)
+    {
+        EnsureComputeSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, void>)Slot(_context, 41))(_context, groupsX, groupsY, groupsZ);
+    }
 
     private void SetComputeOutputRaw(nint view, nint resource, int mipLevel, int slot)
     {

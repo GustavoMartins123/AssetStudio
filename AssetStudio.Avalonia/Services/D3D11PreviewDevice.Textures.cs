@@ -137,31 +137,51 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 }
             }
 
+            D3D11SrvKind srvKind = D3D11SrvKind.None;
+            bool supportsSampleCmp = false;
             if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0)
             {
+                int srvFormat;
                 if (desc.Format == PreviewTextureFormat.Depth32Float)
                 {
-                    int viewFormat = depth32Stencil8 ? DxgiR32FloatX8X24Typeless : DxgiR32Float;
-                    shaderView = desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray && desc.SampleCount == 1
-                        ? CreateTexture2DArrayView(image, viewFormat, effectiveDesc.MipLevels, desc.ArraySize)
-                        : CreateDepthShaderView(image, viewFormat, desc.SampleCount);
+                    srvFormat = depth32Stencil8 ? DxgiR32FloatX8X24Typeless : DxgiR32Float;
+                    bool is2DArray = desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray && desc.SampleCount == 1;
+                    shaderView = is2DArray
+                        ? CreateTexture2DArrayView(image, srvFormat, effectiveDesc.MipLevels, desc.ArraySize)
+                        : CreateDepthShaderView(image, srvFormat, desc.SampleCount);
+                    srvKind = is2DArray
+                        ? D3D11SrvKind.Texture2DArray
+                        : (desc.SampleCount == 1 ? D3D11SrvKind.Texture2D : D3D11SrvKind.Texture2DMS);
                 }
                 else if (cube)
                 {
+                    srvFormat = dxgiFormat;
                     shaderView = CreateCubeView(image, dxgiFormat, effectiveDesc.MipLevels);
+                    srvKind = D3D11SrvKind.TextureCube;
                 }
                 else if (cubeArray)
                 {
+                    srvFormat = dxgiFormat;
                     shaderView = CreateCubeArrayView(image, dxgiFormat, effectiveDesc.MipLevels, desc.ArraySize / 6);
+                    srvKind = D3D11SrvKind.TextureCubeArray;
                 }
                 else if (desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray)
                 {
+                    srvFormat = dxgiFormat;
                     shaderView = CreateTexture2DArrayView(image, dxgiFormat, effectiveDesc.MipLevels, desc.ArraySize);
+                    srvKind = D3D11SrvKind.Texture2DArray;
                 }
                 else
                 {
+                    srvFormat = dxgiFormat;
                     shaderView = CreateShaderView(image);
+                    srvKind = desc.Dimension == ShaderPreviewTextureDimension.Texture3D
+                        ? D3D11SrvKind.Texture3D
+                        : desc.ArraySize > 1
+                            ? (desc.SampleCount > 1 ? D3D11SrvKind.Texture2DMSArray : D3D11SrvKind.Texture2DArray)
+                            : (desc.SampleCount > 1 ? D3D11SrvKind.Texture2DMS : D3D11SrvKind.Texture2D);
                 }
+                supportsSampleCmp = SupportsFormatSampleCmp(srvFormat);
             }
 
             if (generateMips && !initialData.IsEmpty)
@@ -198,7 +218,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
 
             estimatedBytes = PreviewMemoryMetrics.EstimateTextureBytes(effectiveDesc);
-            id = _textures.Add(new TextureResource(image, shaderView, renderView, depthView, unorderedView, effectiveDesc, dxgiFormat, sharedHandle, keyedMutex, estimatedBytes));
+            id = _textures.Add(new TextureResource(image, shaderView, renderView, depthView, unorderedView, effectiveDesc, dxgiFormat, sharedHandle, keyedMutex, estimatedBytes, srvKind, supportsSampleCmp));
         }
         catch
         {
@@ -440,7 +460,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         for (int stage = 0; stage < StageCount; stage++)
         {
-            uint mask = _boundSrvStageMask[stage];
+            ulong mask = _boundSrvStageMask[stage];
             if (mask == 0)
             {
                 continue;
@@ -450,12 +470,13 @@ internal sealed unsafe partial class D3D11PreviewDevice
             while (mask != 0)
             {
                 int slot = BitOperations.TrailingZeroCount(mask);
-                mask &= mask - 1;
+                ulong bit = 1UL << slot;
+                mask &= ~bit;
                 int idx = stageBase + slot;
                 if (_boundSrvs[idx].View == view)
                 {
                     _boundSrvs[idx] = default;
-                    _boundSrvStageMask[stage] &= ~(1u << slot);
+                    _boundSrvStageMask[stage] &= ~bit;
                     Bind(0, slot, method);
                 }
             }
@@ -487,7 +508,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
     }
 
     private sealed class TextureResource(nint image, nint shaderView, nint renderView, nint depthView,
-        nint unorderedView, PreviewTextureDesc desc, int dxgiFormat, nint sharedHandle, nint keyedMutex, long estimatedBytes)
+        nint unorderedView, PreviewTextureDesc desc, int dxgiFormat, nint sharedHandle, nint keyedMutex, long estimatedBytes,
+        D3D11SrvKind srvKind, bool supportsSampleCmp)
     {
         public nint Image { get; } = image;
         public nint ShaderView { get; } = shaderView;
@@ -499,6 +521,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         public nint SharedHandle { get; } = sharedHandle;
         public nint KeyedMutex { get; } = keyedMutex;
         public long EstimatedBytes { get; } = estimatedBytes;
+        public D3D11SrvKind SrvKind { get; } = srvKind;
+        public bool SupportsSampleCmp { get; } = supportsSampleCmp;
         public Dictionary<(int ArraySlice, int MipSlice), nint>? SubresourceRenderViews { get; set; }
         public Dictionary<int, nint>? PerMipShaderViews { get; set; }
         public Dictionary<int, nint>? PerMipUnorderedViews { get; set; }

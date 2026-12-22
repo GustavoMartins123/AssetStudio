@@ -334,8 +334,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
     }
 
-    public void DrawIndexed(int indexCount, int startIndex = 0) =>
+    public void DrawIndexed(int indexCount, int startIndex = 0)
+    {
+        EnsureGraphicsSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, int, void>)Slot(_context, 12))(_context, (uint)indexCount, (uint)startIndex, 0);
+    }
 
     public void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
     {
@@ -343,6 +346,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             return;
         }
+        EnsureGraphicsSrvsCompatible();
         _shadowStats.DrawIndexedInstancedCalls++;
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, int, uint, void>)Slot(_context, 20))(
             _context, checked((uint)indexCount), checked((uint)instanceCount), checked((uint)startIndex), baseVertex, checked((uint)startInstance));
@@ -356,17 +360,22 @@ internal sealed unsafe partial class D3D11PreviewDevice
             throw new ArgumentOutOfRangeException(nameof(byteOffset), byteOffset,
                 $"Indirect draw offset must be 4-byte aligned within [0, {resource.ByteWidth - 20}].");
         }
+        EnsureGraphicsSrvsCompatible();
         _shadowStats.DrawIndexedInstancedIndirectCalls++;
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 39))(
             _context, resource.Buffer, checked((uint)byteOffset));
     }
 
-    public void DrawVertices(int count) =>
+    public void DrawVertices(int count)
+    {
+        EnsureGraphicsSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, void>)Slot(_context, 13))(_context, (uint)count, 0);
+    }
 
     public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer)
     {
         var append = GetAppendBuffer(appendBuffer);
+        EnsureGraphicsSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, void>)Slot(_context, 49))(_context, append.DrawArguments, 0, append.AppendView);
         SetTopology(PreviewPrimitiveTopology.PointList);
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 40))(_context, append.DrawArguments, 0);
@@ -513,5 +522,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         }))(_context, shader, null, 0);
         _shadowStats.SetShaderCalls++;
+        int stageIndex = (int)kind;
+        if ((uint)stageIndex < StageCount)
+        {
+            _activeShaderSrvSigs[stageIndex] = shader != 0 && _shaderSrvSignatures.TryGetValue(shader, out var sig) ? sig : null;
+            MarkSrvValidationDirty(kind);
+        }
     }
 }

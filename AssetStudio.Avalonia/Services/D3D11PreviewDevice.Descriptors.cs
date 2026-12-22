@@ -94,22 +94,23 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (!texture.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, view: 0, resource: 0, mipLevel: -1);
+            SetShaderResourceRaw(stage, slot, view: 0, resource: 0, mipLevel: -1, D3D11SrvKind.None, supportsSampleCmp: false);
             return;
         }
         var tex = GetTexture(texture);
-        SetShaderResourceRaw(stage, slot, tex.ShaderView, tex.Image, tex.Desc.MipLevels <= 1 ? 0 : -1);
+        SetShaderResourceRaw(stage, slot, tex.ShaderView, tex.Image, tex.Desc.MipLevels <= 1 ? 0 : -1, tex.SrvKind, tex.SupportsSampleCmp);
     }
 
     public void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel)
     {
         if (!texture.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, view: 0, resource: 0, mipLevel: -1);
+            SetShaderResourceRaw(stage, slot, view: 0, resource: 0, mipLevel: -1, D3D11SrvKind.None, supportsSampleCmp: false);
             return;
         }
         var tex = GetTexture(texture);
-        SetShaderResourceRaw(stage, slot, GetPerMipShaderView(tex, mipLevel), tex.Image, mipLevel);
+        D3D11SrvKind kind = tex.Desc.MipLevels == 1 && mipLevel == 0 ? tex.SrvKind : D3D11SrvKind.Texture2D;
+        SetShaderResourceRaw(stage, slot, GetPerMipShaderView(tex, mipLevel), tex.Image, mipLevel, kind, tex.SupportsSampleCmp);
     }
 
     public void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
@@ -137,27 +138,37 @@ internal sealed unsafe partial class D3D11PreviewDevice
         nint* views = stackalloc nint[textures.Length];
         nint* resources = stackalloc nint[textures.Length];
         int* mips = stackalloc int[textures.Length];
+        D3D11SrvKind* kinds = stackalloc D3D11SrvKind[textures.Length];
+        bool* sampleCmps = stackalloc bool[textures.Length];
         bool changed = !canCache;
+        bool boundAny = false;
         int baseCacheIdx = stageIndex * ShaderResourceSlots + startSlot;
         for (int i = 0; i < textures.Length; i++)
         {
             nint view = 0;
             nint res = 0;
             int mip = -1;
+            D3D11SrvKind kind = D3D11SrvKind.None;
+            bool supportsSampleCmp = false;
             if (textures[i].IsValid)
             {
                 var tex = GetTexture(textures[i]);
                 view = tex.ShaderView;
                 res = tex.Image;
                 mip = tex.Desc.MipLevels <= 1 ? 0 : -1;
+                kind = tex.SrvKind;
+                supportsSampleCmp = tex.SupportsSampleCmp;
                 if (view != 0)
                 {
+                    boundAny = true;
                     UnbindConflictingWriteOutputsForSrv(res, mip);
                 }
             }
             views[i] = view;
             resources[i] = res;
             mips[i] = mip;
+            kinds[i] = kind;
+            sampleCmps[i] = supportsSampleCmp;
             if (canCache && _boundSrvs[baseCacheIdx + i].View != view)
             {
                 changed = true;
@@ -169,12 +180,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         if (canCache)
         {
-            uint stageMask = _boundSrvStageMask[stageIndex];
+            ulong stageMask = _boundSrvStageMask[stageIndex];
             for (int i = 0; i < textures.Length; i++)
             {
                 nint view = views[i];
-                _boundSrvs[baseCacheIdx + i] = view != 0 ? new BoundSrvSlot(view, resources[i], mips[i]) : default;
-                uint bit = 1u << (startSlot + i);
+                _boundSrvs[baseCacheIdx + i] = view != 0 ? new BoundSrvSlot(view, resources[i], mips[i], kinds[i], sampleCmps[i]) : default;
+                ulong bit = 1UL << (startSlot + i);
                 if (view != 0)
                 {
                     stageMask |= bit;
@@ -185,6 +196,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 }
             }
             _boundSrvStageMask[stageIndex] = stageMask;
+            if (boundAny)
+            {
+                MarkSrvValidationDirty(stage);
+            }
         }
         int method = GetShaderResourceMethodSlot(stage);
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, void>)Slot(_context, method))(
@@ -291,44 +306,44 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (!buffer.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            SetShaderResourceRaw(stage, slot, 0, 0, -1, D3D11SrvKind.None, supportsSampleCmp: false);
             return;
         }
         var res = GetBuffer(buffer);
-        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1, D3D11SrvKind.Buffer, supportsSampleCmp: false);
     }
 
     public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            SetShaderResourceRaw(stage, slot, 0, 0, -1, D3D11SrvKind.None, supportsSampleCmp: false);
             return;
         }
         var res = GetComputeBuffer(buffer);
-        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1, D3D11SrvKind.Buffer, supportsSampleCmp: false);
     }
 
     public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            SetShaderResourceRaw(stage, slot, 0, 0, -1, D3D11SrvKind.None, supportsSampleCmp: false);
             return;
         }
         var res = GetAppendBuffer(buffer);
-        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1, D3D11SrvKind.Buffer, supportsSampleCmp: false);
     }
 
     public void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer)
     {
         if (!argsBuffer.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            SetShaderResourceRaw(stage, slot, 0, 0, -1, D3D11SrvKind.None, supportsSampleCmp: false);
             return;
         }
         var res = GetIndirectBuffer(argsBuffer);
-        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1, D3D11SrvKind.Buffer, supportsSampleCmp: false);
     }
 
     private static int GetShaderResourceMethodSlot(ShaderPreviewProgramKind stage) => stage switch
@@ -342,7 +357,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         _ => throw new ArgumentOutOfRangeException(nameof(stage))
     };
 
-    private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view, nint resource, int mipLevel)
+    private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view, nint resource, int mipLevel,
+        D3D11SrvKind kind, bool supportsSampleCmp)
     {
         if (view != 0)
         {
@@ -356,14 +372,16 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 return;
             }
-            _boundSrvs[cacheIndex] = view != 0 ? new BoundSrvSlot(view, resource, mipLevel) : default;
+            _boundSrvs[cacheIndex] = view != 0 ? new BoundSrvSlot(view, resource, mipLevel, kind, supportsSampleCmp) : default;
+            ulong bit = 1UL << slot;
             if (view != 0)
             {
-                _boundSrvStageMask[stageIndex] |= 1u << slot;
+                _boundSrvStageMask[stageIndex] |= bit;
+                MarkSrvValidationDirty(stage);
             }
             else
             {
-                _boundSrvStageMask[stageIndex] &= ~(1u << slot);
+                _boundSrvStageMask[stageIndex] &= ~bit;
             }
         }
         Bind(view, slot, GetShaderResourceMethodSlot(stage));

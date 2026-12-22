@@ -384,6 +384,219 @@ public sealed class D3D11BackendOptimizationTests
         Assert.Equal(allocated, into);
     }
 
+    [Fact]
+    public void ClearBindings_UnbindsIncompatibleStaleSrvsAndAcceptsDepthSampleCmp_OnWarp()
+    {
+        if (!IsD3D11Available())
+        {
+            return;
+        }
+
+        long? warpLuid = TryFindWarpAdapterLuid();
+        using var device = warpLuid.HasValue
+            ? new D3D11PreviewDevice(warpLuid.Value)
+            : new D3D11PreviewDevice();
+
+        byte[] vsCode = CompileHlsl("""
+            struct VSIn { float3 pos : POSITION; float2 uv : TEXCOORD0; };
+            struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 1.0); o.uv = i.uv; return o; }
+            """, "main", "vs_5_0");
+        byte[] psPass1Code = CompileHlsl("""
+            TextureCube cube5 : register(t5);
+            Texture2D tex6 : register(t6);
+            Texture2D hdr9 : register(t9);
+            Texture3D vol16 : register(t16);
+            TextureCube cube37 : register(t37);
+            SamplerState smp0 : register(s0);
+            struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            float4 main(PSIn i) : SV_Target
+            {
+                return cube5.SampleLevel(smp0, float3(0, 0, 1), 0)
+                    + tex6.SampleLevel(smp0, i.uv, 0)
+                    + hdr9.SampleLevel(smp0, i.uv, 0)
+                    + vol16.SampleLevel(smp0, float3(i.uv, 0.5), 0)
+                    + cube37.SampleLevel(smp0, float3(0, 0, 1), 0);
+            }
+            """, "main", "ps_5_0");
+        byte[] psPass2Code = CompileHlsl("""
+            cbuffer Params : register(b0) { uint4 flags; };
+            Texture2D tex5 : register(t5);
+            StructuredBuffer<float4> buf6 : register(t6);
+            Texture2D shadow9 : register(t9);
+            StructuredBuffer<float4> buf16 : register(t16);
+            Texture2D tex37 : register(t37);
+            SamplerState smp0 : register(s0);
+            SamplerComparisonState cmpSmp : register(s1);
+            struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            float4 main(PSIn i) : SV_Target
+            {
+                if (flags.x != 0)
+                {
+                    float r = tex5.SampleLevel(smp0, i.uv, 0).r * tex37.SampleLevel(smp0, i.uv, 0).r;
+                    float g = shadow9.SampleCmpLevelZero(cmpSmp, i.uv, 0.5);
+                    float b = buf6[0].z;
+                    float a = buf16[0].w;
+                    return float4(r, g, b, a);
+                }
+                return float4(0.25, 0.75, 0.5, 1.0);
+            }
+            """, "main", "ps_5_0");
+
+        var attrs = ShaderPreviewRenderer.ExtractVertexAttributes(vsCode, usesSecondaryUv: false, uiElements: false);
+        var state = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Always };
+        var pipe1 = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            new ShaderPreviewStage(vsCode, [], []),
+            new ShaderPreviewStage(psPass1Code, [], []),
+            state, attrs, ShaderPreviewRenderer.VertexStride));
+        var pipe2 = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            new ShaderPreviewStage(vsCode, [], []),
+            new ShaderPreviewStage(psPass2Code, [], []),
+            state, attrs, ShaderPreviewRenderer.VertexStride));
+
+        var rt = device.CreateTexture(new PreviewTextureDesc(16, 16, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        byte[] cubePixels = new byte[6 * 4];
+        PreviewTextureSubresource[] cubeSubs =
+        [
+            new(0, 4, 4, 4), new(4, 4, 4, 4), new(8, 4, 4, 4),
+            new(12, 4, 4, 4), new(16, 4, 4, 4), new(20, 4, 4, 4)
+        ];
+        var cubeTex = device.CreateTexture(
+            new PreviewTextureDesc(1, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube, MipLevels: 1, ArraySize: 6),
+            cubePixels, cubeSubs);
+        byte[] redPixel = [255, 0, 0, 255];
+        var tex2d = device.CreateTexture(
+            new PreviewTextureDesc(1, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource),
+            redPixel, [new PreviewTextureSubresource(0, 4, 4, 4)]);
+        byte[] hdrPixels = new byte[2 * 2 * 8];
+        var hdr2d = device.CreateTexture(
+            new PreviewTextureDesc(2, 2, PreviewTextureFormat.Rgba16Float, PreviewTextureUsage.ShaderResource),
+            hdrPixels, [new PreviewTextureSubresource(0, hdrPixels.Length, 16, hdrPixels.Length)]);
+        byte[] volPixels = new byte[2 * 2 * 2 * 4];
+        var vol3d = device.CreateTexture(
+            new PreviewTextureDesc(2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Texture3D, Depth: 2),
+            volPixels, [new PreviewTextureSubresource(0, volPixels.Length, 8, 16)]);
+        var depthStencil = device.CreateTexture(
+            new PreviewTextureDesc(4, 4, PreviewTextureFormat.Depth32Float,
+                PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                IncludeStencil: true));
+        device.ClearDepth(depthStencil, 1f, clearStencil: true);
+
+        var sb = device.CreateBuffer<Vector4>([new(0.1f, 0.2f, 1f, 1f)],
+            PreviewBufferKind.StructuredShaderResource, structured: true);
+        var cb = device.CreateBuffer<uint>([0u, 0u, 0u, 0u], PreviewBufferKind.Constant, mutable: true);
+        var smp = device.CreateSampler(new PreviewSamplerDesc(1, 1));
+        var cmpSmp = device.CreateSampler(new PreviewSamplerDesc(1, 1, Comparison: true, ComparisonFunc: ShaderPreviewDepth.LEqual));
+        var vb = device.CreateBuffer<ShaderPreviewRenderer.Vertex>(CreateFullscreenQuadVertices(), PreviewBufferKind.Vertex);
+        var ib = device.CreateBuffer<uint>([0, 1, 2, 0, 2, 3], PreviewBufferKind.Index);
+
+        device.SetRenderPass(new PreviewRenderPassDesc(rt, default, pipe1, 0, 0, 16, 16));
+        device.SetGeometry(vb, ib, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, cubeTex);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 6, tex2d);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 9, hdr2d);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 16, vol3d);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 37, cubeTex);
+        device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, smp);
+        device.DrawIndexed(6);
+
+        device.ClearBindings();
+        device.ClearColor(rt, Vector4.Zero);
+        device.SetRenderPass(new PreviewRenderPassDesc(rt, default, pipe2, 0, 0, 16, 16));
+        device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, cb);
+        device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, cmpSmp);
+        device.DrawIndexed(6);
+
+        byte[] pass2Pixels = device.ReadPixels(rt, 16, 16, PreviewTextureFormat.Rgba8Unorm);
+        int center = (8 * 16 + 8) * 4;
+        Assert.InRange(pass2Pixels[center + 0], 62, 66);
+        Assert.InRange(pass2Pixels[center + 1], 189, 193);
+        Assert.InRange(pass2Pixels[center + 2], 126, 130);
+        Assert.Equal(255, pass2Pixels[center + 3]);
+
+        var probe = device.CreateBuffer<Vector4>([Vector4.One], PreviewBufferKind.Constant);
+        Assert.True(probe.IsValid);
+        device.DestroyBuffer(probe);
+
+        device.ClearBindings();
+        device.UpdateBuffer<uint>(cb, [1u, 0u, 0u, 0u]);
+        device.ClearColor(rt, Vector4.Zero);
+        device.SetRenderPass(new PreviewRenderPassDesc(rt, default, pipe2, 0, 0, 16, 16));
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, tex2d);
+        device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 6, sb);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 9, depthStencil);
+        device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 16, sb);
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 37, tex2d);
+        device.DrawIndexed(6);
+
+        byte[] pass3Pixels = device.ReadPixels(rt, 16, 16, PreviewTextureFormat.Rgba8Unorm);
+        Assert.InRange(pass3Pixels[center + 0], 250, 255);
+        Assert.InRange(pass3Pixels[center + 1], 250, 255);
+        Assert.InRange(pass3Pixels[center + 2], 250, 255);
+        Assert.InRange(pass3Pixels[center + 3], 250, 255);
+
+        var postPass3Probe = device.CreateBuffer<Vector4>([Vector4.One], PreviewBufferKind.Constant);
+        Assert.True(postPass3Probe.IsValid);
+        device.DestroyBuffer(postPass3Probe);
+    }
+
+    private static long? TryFindWarpAdapterLuid()
+    {
+        const int dxgiErrorNotFound = unchecked((int)0x887A0002);
+        Guid factoryIid = new("770aae78-f26f-4dba-a829-253c83d1b387");
+        if (CreateDXGIFactory1(in factoryIid, out nint factory) < 0 || factory == 0)
+        {
+            if (factory != 0) Marshal.Release(factory);
+            return null;
+        }
+
+        nint descBuffer = Marshal.AllocHGlobal(512);
+        try
+        {
+            nint factoryVtable = Marshal.ReadIntPtr(factory);
+            var enumAdapters1 = Marshal.GetDelegateForFunctionPointer<EnumAdapters1Delegate>(Marshal.ReadIntPtr(factoryVtable, 12 * nint.Size));
+            for (uint index = 0; ; index++)
+            {
+                int hr = enumAdapters1(factory, index, out nint adapter);
+                if (hr == dxgiErrorNotFound || hr < 0 || adapter == 0)
+                {
+                    if (adapter != 0) Marshal.Release(adapter);
+                    break;
+                }
+                try
+                {
+                    nint adapterVtable = Marshal.ReadIntPtr(adapter);
+                    var getDesc1 = Marshal.GetDelegateForFunctionPointer<GetDesc1Delegate>(Marshal.ReadIntPtr(adapterVtable, 10 * nint.Size));
+                    if (getDesc1(adapter, descBuffer) >= 0)
+                    {
+                        uint vendorId = (uint)Marshal.ReadInt32(descBuffer, 256);
+                        uint deviceId = (uint)Marshal.ReadInt32(descBuffer, 260);
+                        if (vendorId == 0x1414u && deviceId == 0x008Cu)
+                        {
+                            int luidOffset = 272 + 3 * nint.Size;
+                            uint luidLow = (uint)Marshal.ReadInt32(descBuffer, luidOffset);
+                            int luidHigh = Marshal.ReadInt32(descBuffer, luidOffset + 4);
+                            return ((long)luidHigh << 32) | luidLow;
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.Release(adapter);
+                }
+            }
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(descBuffer);
+            Marshal.Release(factory);
+        }
+    }
+
     private static ShaderPreviewRenderer.Vertex[] CreateFullscreenQuadVertices() =>
     [
         new(new(-1f, -1f, 0.5f, 1f), new(0f, 0f, -1f, 0f), new(1f, 0f, 0f, 1f), Vector4.One, new(0f, 1f, 0f, 0f)),
@@ -397,6 +610,16 @@ public sealed class D3D11BackendOptimizationTests
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate nuint BlobGetBufferSizeDelegate(nint blob);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumAdapters1Delegate(nint factory, uint index, out nint adapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetDesc1Delegate(nint adapter, nint descPtr);
+
+    [DllImport("dxgi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int CreateDXGIFactory1(in Guid riid, out nint factory);
 
     [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.Winapi)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

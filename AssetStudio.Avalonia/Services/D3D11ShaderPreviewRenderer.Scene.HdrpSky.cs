@@ -944,6 +944,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ViewportHeight: frameCtx.Height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _hdrpResolveCb);
+            ReadOnlySpan<int> unusedSlots = [0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+            for (int i = 0; i < unusedSlots.Length; i++)
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, unusedSlots[i], default);
+            }
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, _depthTexture);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 8, skyCube);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 19, expTex);

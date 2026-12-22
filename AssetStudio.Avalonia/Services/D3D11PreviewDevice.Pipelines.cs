@@ -144,6 +144,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 69))(_context, 0, null, 0);
                 _boundCompute = 0;
+                _activeShaderSrvSigs[(int)ShaderPreviewProgramKind.Compute] = null;
             }
             ReleaseCachedShader(shader);
         }
@@ -372,7 +373,16 @@ internal sealed unsafe partial class D3D11PreviewDevice
         var key = new ShaderCacheKey(kind, bytecode.Length, hashA, hashB);
         if (_shaderCache.TryAcquire(key, out var shader))
             return shader;
-        return RegisterCachedObject(_shaderCache, key, CreateShader(bytecode, kind));
+        shader = RegisterCachedObject(_shaderCache, key, CreateShader(bytecode, kind));
+        if (shader != 0 && !_shaderSrvSignatures.ContainsKey(shader))
+        {
+            var sig = BuildShaderSrvSignature(bytecode);
+            if (sig != null)
+            {
+                _shaderSrvSignatures[shader] = sig;
+            }
+        }
+        return shader;
     }
 
     private bool IsLastCachedShaderReference(nint shader) => _shaderCache.IsLastReference(shader);
@@ -380,7 +390,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private void ReleaseCachedShader(nint shader)
     {
         if (_shaderCache.Release(shader))
+        {
+            _shaderSrvSignatures.Remove(shader);
             _lifetime.ReleaseTracked(shader);
+        }
     }
 
     private nint GetOrCreateInputLayout(byte[] vertexBytecode, IReadOnlyList<PreviewVertexAttribute> attributes)
@@ -509,30 +522,35 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 11))(_context, 0, null, 0);
                 _boundVs = 0;
+                _activeShaderSrvSigs[(int)ShaderPreviewProgramKind.Vertex] = null;
                 _boundGraphicsPipelineId = 0;
             }
             if (pipeline.Pixel != 0 && _boundPs == pipeline.Pixel && IsLastCachedShaderReference(pipeline.Pixel))
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 9))(_context, 0, null, 0);
                 _boundPs = 0;
+                _activeShaderSrvSigs[(int)ShaderPreviewProgramKind.Pixel] = null;
                 _boundGraphicsPipelineId = 0;
             }
             if (pipeline.Hull != 0 && _boundHull == pipeline.Hull && IsLastCachedShaderReference(pipeline.Hull))
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 60))(_context, 0, null, 0);
                 _boundHull = 0;
+                _activeShaderSrvSigs[(int)ShaderPreviewProgramKind.Hull] = null;
                 _boundGraphicsPipelineId = 0;
             }
             if (pipeline.Domain != 0 && _boundDomain == pipeline.Domain && IsLastCachedShaderReference(pipeline.Domain))
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 64))(_context, 0, null, 0);
                 _boundDomain = 0;
+                _activeShaderSrvSigs[(int)ShaderPreviewProgramKind.Domain] = null;
                 _boundGraphicsPipelineId = 0;
             }
             if (pipeline.Geometry != 0 && _boundGeometry == pipeline.Geometry && IsLastCachedShaderReference(pipeline.Geometry))
             {
                 ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, 23))(_context, 0, null, 0);
                 _boundGeometry = 0;
+                _activeShaderSrvSigs[(int)ShaderPreviewProgramKind.Geometry] = null;
                 _boundGraphicsPipelineId = 0;
             }
 

@@ -891,6 +891,9 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     [InlineData(false, 8)]
     public void ReportedTextureUnits_RenderEveryUnitThroughTheDriver(bool forceGl41, int extra)
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: forceGl41);
         using var context = device.EnterContextScope();
         var limits = Assert.IsType<GlslTextureLimits>(device.TargetProfile.TextureLimits);
@@ -1357,6 +1360,9 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     [InlineData(false)]
     public void RetiringBoundComputeBuffers_PreservesOtherBindingsAcrossDispatches(bool forceGl41Profile)
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: forceGl41Profile);
         using var context = device.EnterContextScope();
         var kernel = new ShaderPreviewComputeKernel("Test/Histogram", "CSHist",
