@@ -91,16 +91,7 @@ public static class UnexpectedErrorReport
 
     public static IReadOnlyList<string> CurrentPersonalNames()
     {
-        var names = new List<string>(2);
-        AddPersonalName(names, Environment.UserName);
-
-        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!string.IsNullOrEmpty(profile))
-        {
-            AddPersonalName(names, Path.GetFileName(profile.TrimEnd('\\', '/')));
-        }
-
-        return names;
+        return DiagnosticReportSanitizer.GetCurrentPersonalNames();
     }
 
     public static string RemovePersonalPaths(string text, IReadOnlyList<string>? personalNames)
@@ -137,7 +128,7 @@ public static class UnexpectedErrorReport
             var utcTime = entry.OccurredAt.Kind == DateTimeKind.Local
                 ? entry.OccurredAt.ToUniversalTime()
                 : DateTime.SpecifyKind(entry.OccurredAt, DateTimeKind.Utc);
-            string firstLine = ExtractFirstLine(entry.Details);
+            string firstLine = ExtractFirstLine(entry.Details, entry.Source);
             mappedEntries.Add(new SanitizedDiagnosticErrorEntry(
                 TimestampUtc: new DateTimeOffset(utcTime),
                 Source: entry.Source,
@@ -172,49 +163,25 @@ public static class UnexpectedErrorReport
         return DiagnosticReportUseCases.BuildReport(input, sanitization);
     }
 
-    private static string ExtractFirstLine(string? details)
+    private static string ExtractFirstLine(string? details, string? source)
     {
-        if (string.IsNullOrWhiteSpace(details))
+        if (!string.IsNullOrWhiteSpace(details))
         {
-            return "Unexpected error";
-        }
-
-        using var reader = new StringReader(details);
-        string? line;
-        while ((line = reader.ReadLine()) is not null)
-        {
-            var trimmed = line.Trim();
-            if (trimmed.Length > 0)
+            using var reader = new StringReader(details);
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
             {
-                return trimmed;
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0)
+                {
+                    return trimmed;
+                }
             }
         }
 
-        return "Unexpected error";
-    }
-
-    private static void AddPersonalName(List<string> names, string? name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return;
-        }
-
-        var trimmed = name.Trim();
-        if (trimmed.Length < MinimumPersonalNameLength)
-        {
-            return;
-        }
-
-        foreach (var existing in names)
-        {
-            if (string.Equals(existing, trimmed, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-        }
-
-        names.Add(trimmed);
+        return string.IsNullOrWhiteSpace(source)
+            ? "Unexpected error (no diagnostic details recorded)"
+            : $"Unexpected error in {source.Trim()} (no diagnostic details recorded)";
     }
 
     private static string ReplaceAbsolutePathsWithLastSegment(string text)
@@ -452,47 +419,16 @@ public static class UnexpectedErrorReport
             return text;
         }
 
-        var result = text;
-        foreach (var name in personalNames)
-        {
-            if (string.IsNullOrWhiteSpace(name) || name.Trim().Length < MinimumPersonalNameLength)
+        return DiagnosticReportSanitizer.SanitizeText(
+            text,
+            new DiagnosticSanitizationOptions
             {
-                continue;
-            }
-
-            result = ReplaceWholeWord(result, name.Trim());
-        }
-
-        return result;
-    }
-
-    private static string ReplaceWholeWord(string text, string word)
-    {
-        var sb = new StringBuilder(text.Length);
-        var position = 0;
-        while (position < text.Length)
-        {
-            var index = text.IndexOf(word, position, StringComparison.OrdinalIgnoreCase);
-            if (index < 0)
-            {
-                break;
-            }
-
-            var after = index + word.Length;
-            var startsWord = index == 0 || !IsWordChar(text[index - 1]);
-            var endsWord = after >= text.Length || !IsWordChar(text[after]);
-            var insidePlaceholder = index > 0 && text[index - 1] == '<' && after < text.Length && text[after] == '>';
-            sb.Append(text, position, index - position);
-            sb.Append(startsWord && endsWord && !insidePlaceholder ? UserNamePlaceholder : text.Substring(index, word.Length));
-            position = after;
-        }
-
-        sb.Append(text, position, text.Length - position);
-        return sb.ToString();
-    }
-
-    private static bool IsWordChar(char c)
-    {
-        return char.IsLetterOrDigit(c) || c == '_';
+                RedactAbsolutePaths = false,
+                RedactPersonalNames = true,
+                RedactMachineName = false,
+                RedactSecrets = false,
+                PersonalNames = personalNames,
+                MachineName = string.Empty
+            });
     }
 }

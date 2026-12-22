@@ -1422,13 +1422,23 @@ public sealed class MediaPreviewCoordinator : IDisposable
             }
             else
             {
-                ctx.StatusUpdate($"{shortLabel} export failed: {result.ErrorMessage ?? "Unknown error"}");
+                var detail = string.IsNullOrWhiteSpace(result.ErrorMessage)
+                    ? "Exporter returned failure without a diagnostic message."
+                    : result.ErrorMessage;
+                ctx.StatusUpdate($"{shortLabel} export failed: {detail}");
             }
         }
         catch (Exception ex)
         {
-            Logger.Error(isExr ? "Error exporting HDR OpenEXR" : "Error exporting 32-bit Float TIFF", ex);
-            ctx.StatusUpdate($"{shortLabel} export failed: {ex.Message}");
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error(isExr ? "Error exporting HDR OpenEXR" : "Error exporting 32-bit Float TIFF", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+            }
+            ctx.StatusUpdate($"{shortLabel} export failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 

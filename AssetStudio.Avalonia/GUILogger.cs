@@ -13,6 +13,7 @@ namespace AssetStudio.Avalonia
     class GUILogger : ILogger, ISessionLogStore, IDisposable
     {
         public bool ShowErrorMessage;
+        private static readonly AsyncLocal<int> InteractiveSuppressionDepth = new();
         private readonly Action<string> action;
         private readonly Action<string, string>? showErrorDialog;
         private readonly TimeSpan errorBatchDelay;
@@ -49,17 +50,28 @@ namespace AssetStudio.Avalonia
         {
         }
 
+        public static IDisposable SuppressInteractivePresentation()
+        {
+            InteractiveSuppressionDepth.Value++;
+            return new InteractiveSuppressionScope();
+        }
+
+        public static bool IsInteractivePresentationSuppressed => InteractiveSuppressionDepth.Value > 0;
+
         public void Log(LoggerEvent loggerEvent, string message)
         {
             switch (loggerEvent)
             {
                 case LoggerEvent.Error:
                     AddMessage(loggerEvent, message);
-                    if (ShowErrorMessage)
+                    if (!IsInteractivePresentationSuppressed)
                     {
-                        showErrorDialog?.Invoke("Error", message);
+                        if (ShowErrorMessage)
+                        {
+                            showErrorDialog?.Invoke("Error", message);
+                        }
+                        ScheduleErrorStatusUpdate();
                     }
-                    ScheduleErrorStatusUpdate();
                     break;
                 case LoggerEvent.Warning:
                     AddMessage(loggerEvent, message);
@@ -128,7 +140,7 @@ namespace AssetStudio.Avalonia
             catch (Exception ex)
             {
                 Interlocked.Exchange(ref _errorStatusPending, 0);
-                System.Diagnostics.Debug.WriteLine($"GUILogger batch flush failed: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"GUILogger batch flush failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -149,7 +161,7 @@ namespace AssetStudio.Avalonia
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"GUILogger status callback failed: {ex.Message}");
+                    System.Diagnostics.Debug.WriteLine($"GUILogger status callback failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -218,6 +230,22 @@ namespace AssetStudio.Avalonia
                 }
 
                 _disposeCts.Dispose();
+            }
+        }
+
+        private sealed class InteractiveSuppressionScope : IDisposable
+        {
+            private int _disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+
+                var next = InteractiveSuppressionDepth.Value - 1;
+                InteractiveSuppressionDepth.Value = next > 0 ? next : 0;
             }
         }
     }

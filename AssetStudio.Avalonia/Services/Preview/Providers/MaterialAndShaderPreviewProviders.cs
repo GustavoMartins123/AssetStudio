@@ -1087,8 +1087,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"ShaderLab conversion failed for '{shaderName}', falling back to metadata summary: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             return BuildShaderMetadataSummary(shaderName, shader);

@@ -213,8 +213,9 @@ public sealed class LocalizationService
         {
             return string.Format(_snapshot.Culture, template, args);
         }
-        catch (FormatException)
+        catch (FormatException ex)
         {
+            Logger.Warning($"Localization format failed for key '{key}' ({_snapshot.Culture.Name}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return template;
         }
     }
@@ -241,8 +242,9 @@ public sealed class LocalizationService
         {
             return string.Format(_snapshot.Culture, template, allArgs);
         }
-        catch (FormatException)
+        catch (FormatException ex)
         {
+            Logger.Warning($"Localization plural format failed for key '{selectedKey}' ({_snapshot.Culture.Name}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return template;
         }
     }
@@ -578,7 +580,33 @@ public sealed class LocalizationService
             ["A11y.StatusBar"] = "Application status bar",
             ["A11y.WorkspaceTabStrip"] = "Workspace document tabs",
             ["A11y.NewWorkspaceTabButton"] = "Open new workspace tab",
-            ["A11y.CloseWorkspaceTabButton"] = "Close workspace tab"
+            ["A11y.CloseWorkspaceTabButton"] = "Close workspace tab",
+
+            // Diagnostic outcomes
+            ["Diagnostic.Outcome.Succeeded"] = "Succeeded",
+            ["Diagnostic.Outcome.Partial"] = "Completed with warnings",
+            ["Diagnostic.Outcome.Canceled"] = "Canceled",
+            ["Diagnostic.Outcome.Skipped"] = "Skipped",
+            ["Diagnostic.Outcome.UnsupportedFormat"] = "Unsupported format",
+            ["Diagnostic.Outcome.MissingDependency"] = "Missing dependency",
+            ["Diagnostic.Outcome.UnavailableResource"] = "Unavailable resource",
+            ["Diagnostic.Outcome.InvalidData"] = "Invalid data",
+            ["Diagnostic.Outcome.ProcessingFailed"] = "Processing failed",
+            ["Diagnostic.Outcome.DeviceFailed"] = "Device failed",
+            ["Diagnostic.Outcome.IoFailed"] = "I/O failed",
+            ["Diagnostic.Outcome.RecoveryFailed"] = "Recovery failed",
+
+            // Diagnostic reasons
+            ["Diagnostic.Reason.DependencyMissing"] = "A required dependency or companion file is missing.",
+            ["Diagnostic.Reason.ResourceUnavailable"] = "The requested file or resource is unavailable.",
+            ["Diagnostic.Reason.PermissionDenied"] = "Access permission was denied.",
+            ["Diagnostic.Reason.DeviceFailed"] = "The hardware device failed to initialize or execute.",
+            ["Diagnostic.Reason.DeviceLost"] = "The hardware device was lost or disconnected.",
+            ["Diagnostic.Reason.RecoveryFailed"] = "Automatic recovery did not succeed.",
+            ["Diagnostic.Reason.MemoryPressure"] = "Available memory was insufficient to complete the operation.",
+            ["Diagnostic.Reason.TimedOut"] = "The operation timed out.",
+            ["Diagnostic.Reason.InvalidData"] = "The input data is invalid or corrupted.",
+            ["Diagnostic.Reason.Skipped"] = "The item was skipped."
         };
     }
 
@@ -749,7 +777,33 @@ public sealed class LocalizationService
             ["A11y.StatusBar"] = "Barra de status do aplicativo",
             ["A11y.WorkspaceTabStrip"] = "Abas de documentos da área de trabalho",
             ["A11y.NewWorkspaceTabButton"] = "Abrir nova aba na área de trabalho",
-            ["A11y.CloseWorkspaceTabButton"] = "Fechar aba da área de trabalho"
+            ["A11y.CloseWorkspaceTabButton"] = "Fechar aba da área de trabalho",
+
+            // Diagnostic outcomes
+            ["Diagnostic.Outcome.Succeeded"] = "Concluído",
+            ["Diagnostic.Outcome.Partial"] = "Concluído com avisos",
+            ["Diagnostic.Outcome.Canceled"] = "Cancelado",
+            ["Diagnostic.Outcome.Skipped"] = "Ignorado",
+            ["Diagnostic.Outcome.UnsupportedFormat"] = "Formato não suportado",
+            ["Diagnostic.Outcome.MissingDependency"] = "Dependência ausente",
+            ["Diagnostic.Outcome.UnavailableResource"] = "Recurso indisponível",
+            ["Diagnostic.Outcome.InvalidData"] = "Dados inválidos",
+            ["Diagnostic.Outcome.ProcessingFailed"] = "Falha no processamento",
+            ["Diagnostic.Outcome.DeviceFailed"] = "Falha no dispositivo",
+            ["Diagnostic.Outcome.IoFailed"] = "Falha de E/S",
+            ["Diagnostic.Outcome.RecoveryFailed"] = "Falha na recuperação",
+
+            // Diagnostic reasons
+            ["Diagnostic.Reason.DependencyMissing"] = "Uma dependência ou arquivo complementar necessário está ausente.",
+            ["Diagnostic.Reason.ResourceUnavailable"] = "O arquivo ou recurso solicitado está indisponível.",
+            ["Diagnostic.Reason.PermissionDenied"] = "Permissão de acesso negada.",
+            ["Diagnostic.Reason.DeviceFailed"] = "O dispositivo de hardware falhou ao inicializar ou executar.",
+            ["Diagnostic.Reason.DeviceLost"] = "O dispositivo de hardware foi perdido ou desconectado.",
+            ["Diagnostic.Reason.RecoveryFailed"] = "A recuperação automática não foi concluída.",
+            ["Diagnostic.Reason.MemoryPressure"] = "A memória disponível foi insuficiente para concluir a operação.",
+            ["Diagnostic.Reason.TimedOut"] = "A operação excedeu o tempo limite.",
+            ["Diagnostic.Reason.InvalidData"] = "Os dados de entrada são inválidos ou estão corrompidos.",
+            ["Diagnostic.Reason.Skipped"] = "O item foi ignorado."
         };
     }
 

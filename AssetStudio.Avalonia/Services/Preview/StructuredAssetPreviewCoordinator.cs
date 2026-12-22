@@ -739,8 +739,11 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
         }
         else
         {
-            _host.UpdateStatus($"Ghidra export failed: {exportResult.ErrorMessage}");
-            await dialogService.ShowErrorAsync("Ghidra Export Failed", exportResult.ErrorMessage ?? "Unknown error.");
+            var detail = string.IsNullOrWhiteSpace(exportResult.ErrorMessage)
+                ? "Ghidra export returned failure without a diagnostic message."
+                : exportResult.ErrorMessage;
+            _host.UpdateStatus($"Ghidra export failed: {detail}");
+            await dialogService.ShowErrorAsync("Ghidra Export Failed", detail);
         }
     }
 

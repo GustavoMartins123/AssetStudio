@@ -861,11 +861,12 @@ public partial class MainWindow : Window
                 && _previewLifecycle.ActiveSession?.Identity.MatchesSingleFlight(identity) == true)
             {
                 var failureMessage = result.FailureMessage ?? "Preview execution failed.";
+                var diagnostics = result.Diagnostics;
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (!IsWindowClosingOrClosed && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
                     {
-                        HandlePreviewDispatchError(assetItem, new InvalidOperationException(failureMessage));
+                        HandlePreviewDispatchError(assetItem, failureMessage, diagnostics);
                     }
                 });
             }
@@ -910,11 +911,78 @@ public partial class MainWindow : Window
     private void HandlePreviewDispatchError(AssetItem assetItem, Exception ex)
     {
         if (IsWindowClosingOrClosed) return;
-        logger.Log(LoggerEvent.Error, $"Error displaying preview for {assetItem.Name}: {ex.Message}"); StatusStripUpdate($"Preview error: {ex.Message}");
-        if (GLPreviewControl != null) GLPreviewControl.IsVisible = false; if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
+        var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Rendering);
+        if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+        {
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                logger.Log(LoggerEvent.Error, $"Error displaying preview for {assetItem.Name} [{classified.Code}]: {compact}");
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+        }
+        StatusStripUpdate($"Preview error [{classified.Code}]: {ex.Message}");
+        ShowPreviewErrorSurface(PreviewCoordinator.BuildPreviewErrorMessage(assetItem, ex));
+    }
+
+    private void HandlePreviewDispatchError(
+        AssetItem assetItem,
+        string failureMessage,
+        IReadOnlyList<PreviewDiagnostic>? diagnostics)
+    {
+        if (IsWindowClosingOrClosed) return;
+        PreviewDiagnostic? primary = null;
+        PreviewDiagnostic? lastError = null;
+        if (diagnostics != null)
+        {
+            for (int i = 0; i < diagnostics.Count; i++)
+            {
+                var diag = diagnostics[i];
+                if (diag.Severity != PreviewDiagnosticSeverity.Error)
+                {
+                    continue;
+                }
+
+                lastError = diag;
+                if (!IsGenericPreviewDiagnosticCode(diag.Code))
+                {
+                    primary = diag;
+                    break;
+                }
+            }
+        }
+
+        primary ??= lastError;
+
+        var code = primary?.Code ?? AssetDiagnosticCode.DecodeFailed;
+        var message = !string.IsNullOrWhiteSpace(primary?.Message) ? primary.Message : failureMessage;
+        var detail = !string.IsNullOrWhiteSpace(primary?.Detail) ? primary.Detail : message;
+        using (GUILogger.SuppressInteractivePresentation())
+        {
+            logger.Log(LoggerEvent.Error, $"Error displaying preview for {assetItem.Name} [{code}]: {message}");
+        }
+        StatusStripUpdate($"Preview error [{code}]: {message}");
+        ShowPreviewErrorSurface(
+            $"Preview unavailable for '{assetItem.Name}' ({assetItem.TypeString}).{Environment.NewLine}[{code}] {message}{Environment.NewLine}{Environment.NewLine}{detail}");
+    }
+
+    private static bool IsGenericPreviewDiagnosticCode(string? code)
+    {
+        return string.IsNullOrWhiteSpace(code)
+            || string.Equals(code, AssetDiagnosticCode.DecodeFailed, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(code, "PREVIEW_STAGE_FAILED", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(code, "PREVIEW_PIPELINE_UNHANDLED", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void ShowPreviewErrorSurface(string text)
+    {
+        if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
+        if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
         ClearImagePreviewBitmap();
-        ClearTextAssetPreview(); TextPreviewBox.Text = PreviewCoordinator.BuildPreviewErrorMessage(assetItem, ex);
-        TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false;
+        ClearTextAssetPreview();
+        TextPreviewBox.Text = text;
+        TextPreviewBox.IsVisible = true;
+        PreviewLabel.IsVisible = false;
     }
 
     private sealed class MainWindowPreviewScopeContextProvider(MainWindow window) : IPreviewScopeContextProvider

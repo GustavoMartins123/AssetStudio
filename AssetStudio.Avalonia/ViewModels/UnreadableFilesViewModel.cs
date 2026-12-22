@@ -145,6 +145,16 @@ namespace AssetStudio.Avalonia.ViewModels
                     or AssetDiagnosticCode.LimitExceeded
                     or AssetDiagnosticCode.ObjectBoundsExceeded
                     or AssetDiagnosticCode.TypeTreeDepthExceeded => "Goes beyond a safety limit",
+                AssetDiagnosticCode.Skipped => "Skipped",
+                AssetDiagnosticCode.DependencyMissing => "A required dependency or companion file is missing",
+                AssetDiagnosticCode.ResourceUnavailable => "The file or resource could not be accessed",
+                AssetDiagnosticCode.PermissionDenied => "Permission denied while reading the file",
+                AssetDiagnosticCode.InvalidData => "Damaged or invalid data",
+                AssetDiagnosticCode.DeviceFailed => "Required hardware device failed",
+                AssetDiagnosticCode.DeviceLost => "Required hardware device was lost or disconnected",
+                AssetDiagnosticCode.RecoveryFailed => "Recovery failed for this file",
+                AssetDiagnosticCode.MemoryPressure => "Not enough available memory to read it",
+                AssetDiagnosticCode.TimedOut => "Timed out while reading the file",
                 _ => "Could not be read"
             };
         }

@@ -370,8 +370,13 @@ namespace AssetStudio.Avalonia.Services
                         }
                     }
                 }
-                catch
+                catch (OperationCanceledException)
                 {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Audio preview FSB decode failed (subsound {subsoundIndex}), falling back to raw header detection: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                     rebuiltData = null;
                 }
             }
@@ -497,8 +502,9 @@ namespace AssetStudio.Avalonia.Services
                     return (long)((double)dataSize / byteRate * 1000.0);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Failed to parse WAV duration metadata for audio preview: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             return 0;
@@ -1553,8 +1559,9 @@ namespace AssetStudio.Avalonia.Services
             {
                 _player.Stop();
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Audio player stop faulted: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
     }
@@ -1715,8 +1722,9 @@ namespace AssetStudio.Avalonia.Services
             {
                 VideoPreviewService.SafeSeekPlayer(player, 0f);
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Audio player seek-to-start faulted: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             TrySetVolume(player, _volume);
@@ -1968,8 +1976,9 @@ namespace AssetStudio.Avalonia.Services
             {
                 player.Volume = volume;
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Failed to apply audio player volume: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
     }
@@ -2200,16 +2209,18 @@ namespace AssetStudio.Avalonia.Services
                     process.WaitForExit(500);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Failed to stop audio helper process: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             try
             {
                 process.Dispose();
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Failed to dispose audio helper process: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 

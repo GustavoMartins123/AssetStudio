@@ -116,8 +116,9 @@ public partial class App : Application
         {
             DecryptionHelper.LoadLocalProfilesAndPlugins();
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load local decryption profiles/plugins at startup: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
 
         EnsureUpdateViewModel();
@@ -579,8 +580,9 @@ public partial class App : Application
             {
                 AsyncTaskObserver.Observe(teardown, "navigate-pm-teardown-drain");
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Window teardown faulted before memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -594,8 +596,9 @@ public partial class App : Application
             {
                 AsyncTaskObserver.Observe(gpuShutdown, "navigate-pm-gpu-drain");
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"GPU shutdown faulted before memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 

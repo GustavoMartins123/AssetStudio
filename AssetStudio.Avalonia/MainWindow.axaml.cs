@@ -1642,8 +1642,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
     void IResourceLifetimeTeardownHost.CloseConnectionsForTeardown()
     {
-        try { ViewModel.WorkspaceTabs.FlushPendingSave(); } catch { }
-        try { ViewModel.SessionRecoveryService.FlushPendingCheckpoint(); } catch { }
+        try { ViewModel.WorkspaceTabs.FlushPendingSave(); }
+        catch (Exception ex) { Logger.Warning($"Failed to flush workspace tabs during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
+        try { ViewModel.SessionRecoveryService.FlushPendingCheckpoint(); }
+        catch (Exception ex) { Logger.Warning($"Failed to flush session recovery checkpoint during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"); }
     }
 
     async Task IResourceLifetimeTeardownHost.ReleaseFilesForTeardownAsync()
@@ -1654,7 +1656,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to drain session recovery writes during teardown: {ex.Message}");
+            Logger.Warning($"Failed to drain session recovery writes during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -1893,7 +1895,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             }
             _ffmpegVideoTimer?.Stop();
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to suspend video preview on tab switch: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
 
         try
         {
@@ -1905,7 +1910,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             }
             _audioTimer?.Stop();
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to suspend audio preview on tab switch: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
     }
 
     void ITabSuspensionTarget.SuspendMaterialShaderPreview() => PreviewSession.ShaderPreview.SetSuspended(true, cancelInFlight: true);

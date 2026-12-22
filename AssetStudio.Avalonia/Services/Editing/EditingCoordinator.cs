@@ -494,9 +494,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error parsing Material patch JSON", ex);
-            host.UpdateStatus($"Material patch parse failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error parsing Material patch JSON", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Material patch parse failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Edit & Repack Material Properties Failed", compact);
             return;
         }
 
@@ -547,9 +552,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Material edited copy", ex);
-            host.UpdateStatus($"Material edit failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Material edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Material edit failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Edit & Repack Material Properties Failed", compact);
         }
     }
 
@@ -615,9 +625,14 @@ public sealed class EditingCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Error("Error staging AudioClip replacement in batch queue", ex);
-                host.UpdateStatus($"AudioClip batch staging failed: {ex.Message}");
-                await host.Dialogs.ShowErrorAsync("Replace AudioClip Copy Failed", ex.Message);
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error staging AudioClip replacement in batch queue", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                host.UpdateStatus($"AudioClip batch staging failed: {compact}");
+                await host.Dialogs.ShowErrorAsync("Replace AudioClip Copy Failed", compact);
             }
             return;
         }
@@ -640,9 +655,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified AudioClip edited copy", ex);
-            host.UpdateStatus($"AudioClip replacement failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Replace AudioClip Copy Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified AudioClip edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"AudioClip replacement failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Replace AudioClip Copy Failed", compact);
         }
     }
 
@@ -708,9 +728,14 @@ public sealed class EditingCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Error("Error staging AnimationClip replacement in batch queue", ex);
-                host.UpdateStatus($"AnimationClip batch staging failed: {ex.Message}");
-                await host.Dialogs.ShowErrorAsync("Replace AnimationClip Copy Failed", ex.Message);
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error staging AnimationClip replacement in batch queue", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                host.UpdateStatus($"AnimationClip batch staging failed: {compact}");
+                await host.Dialogs.ShowErrorAsync("Replace AnimationClip Copy Failed", compact);
             }
             return;
         }
@@ -733,9 +758,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified AnimationClip edited copy", ex);
-            host.UpdateStatus($"AnimationClip replacement failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Replace AnimationClip Copy Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified AnimationClip edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"AnimationClip replacement failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Replace AnimationClip Copy Failed", compact);
         }
     }
 
@@ -884,9 +914,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified MonoBehaviour edited copy", ex);
-            host.UpdateStatus($"MonoBehaviour field edit failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Edit & Repack MonoBehaviour Fields Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified MonoBehaviour edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"MonoBehaviour field edit failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Edit & Repack MonoBehaviour Fields Failed", compact);
         }
     }
 
@@ -915,9 +950,14 @@ public sealed class EditingCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Error("Error staging Texture2D replacement in batch queue", ex);
-                host.UpdateStatus($"Texture2D batch staging failed: {ex.Message}");
-                await host.Dialogs.ShowErrorAsync("Edit & Repack Texture2D Copy Failed", ex.Message);
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error staging Texture2D replacement in batch queue", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                host.UpdateStatus($"Texture2D batch staging failed: {compact}");
+                await host.Dialogs.ShowErrorAsync("Edit & Repack Texture2D Copy Failed", compact);
             }
             return;
         }
@@ -941,9 +981,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Texture2D edited copy", ex);
-            host.UpdateStatus($"Texture2D copy edit failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Edit & Repack Texture2D Copy Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Texture2D edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Texture2D copy edit failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Edit & Repack Texture2D Copy Failed", compact);
         }
     }
 
@@ -991,9 +1036,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Mesh edited copy", ex);
-            host.UpdateStatus($"Mesh GLB reimport failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Reimport .glb / .gltf into Mesh Copy Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Mesh edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Mesh GLB reimport failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Reimport .glb / .gltf into Mesh Copy Failed", compact);
         }
     }
 
@@ -1059,9 +1109,14 @@ public sealed class EditingCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Error("Error staging Material & Texture2D edits in batch queue", ex);
-                host.UpdateStatus($"Batch staging failed: {ex.Message}");
-                await host.Dialogs.ShowErrorAsync("Add to Batch Queue Failed", ex.Message);
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error staging Material & Texture2D edits in batch queue", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                host.UpdateStatus($"Batch staging failed: {compact}");
+                await host.Dialogs.ShowErrorAsync("Add to Batch Queue Failed", compact);
             }
             return;
         }
@@ -1088,9 +1143,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Material/Texture2D edited copy", ex);
-            host.UpdateStatus($"Material edit failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Material/Texture2D edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Material edit failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Edit & Repack Material Properties Failed", compact);
         }
     }
 
@@ -1142,9 +1202,14 @@ public sealed class EditingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Transform/GameObject edited copy", ex);
-            host.UpdateStatus($"Transform edit failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Edit Transform & Visibility Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Transform/GameObject edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Transform edit failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Edit Transform & Visibility Failed", compact);
         }
     }
 

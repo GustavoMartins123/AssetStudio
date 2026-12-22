@@ -69,13 +69,57 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
 
     internal IShaderPreviewDevice CreateDevice(long? preferredAdapterLuid = null, bool singleThreaded = false)
     {
-        if (!TrySelectBackend(out var selected, out string? failureReason))
+        string? rawOverride = _getOverrideSetting()?.Trim();
+        if (!string.IsNullOrEmpty(rawOverride))
         {
+            if (!TrySelectBackend(out var selected, out string? failureReason))
+            {
+                throw new PlatformNotSupportedException(failureReason ??
+                    "No supported native shader preview backend is available on this host.");
+            }
+
+            try
+            {
+                return CreateSelectedDevice(selected, preferredAdapterLuid, singleThreaded);
+            }
+            catch (Exception ex) when (IsBackendCreationFailure(ex))
+            {
+                LogBackendFailure("create", selected, ex);
+                throw;
+            }
+        }
+
+        var candidates = GetOrderedAvailableBackends(_getBackends());
+        if (candidates.Count == 0)
+        {
+            TrySelectBackend(out _, out string? failureReason);
             throw new PlatformNotSupportedException(failureReason ??
                 "No supported native shader preview backend is available on this host.");
         }
 
-        return CreateSelectedDevice(selected, preferredAdapterLuid, singleThreaded);
+        Exception? firstFailure = null;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            try
+            {
+                return CreateSelectedDevice(candidate, preferredAdapterLuid, singleThreaded);
+            }
+            catch (Exception ex) when (IsBackendCreationFailure(ex))
+            {
+                LogBackendFailure("create", candidate, ex);
+                firstFailure ??= ex;
+            }
+        }
+
+        if (candidates.Count == 1 && firstFailure != null)
+        {
+            throw firstFailure;
+        }
+
+        throw new PlatformNotSupportedException(
+            $"All available shader preview backends failed to initialize. First error: {firstFailure?.Message}",
+            firstFailure);
     }
 
     internal IShaderPreviewDevice? TryCreateDevice(long? preferredAdapterLuid = null, bool singleThreaded = false) =>
@@ -95,12 +139,69 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             failureReason = null;
             return true;
         }
-        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException)
+        catch (Exception ex) when (IsBackendCreationFailure(ex))
         {
+            LogBackendFailure("create", selected, ex);
             device = null;
             failureReason = ex.Message;
             return false;
         }
+    }
+
+    private static bool IsBackendCreationFailure(Exception ex) =>
+        ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException or BadImageFormatException;
+
+    private static string ClassifyBackendFailureCode(Exception ex)
+    {
+        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Rendering);
+        if (classified.OutcomeKind == AssetOutcomeKind.MissingDependency)
+        {
+            return AssetDiagnosticCode.DependencyMissing;
+        }
+
+        return classified.OutcomeKind == AssetOutcomeKind.DeviceFailed
+            ? classified.Code
+            : AssetDiagnosticCode.DeviceFailed;
+    }
+
+    private static void LogBackendFailure(string operation, ShaderPreviewBackendRegistration backend, Exception ex)
+    {
+        var code = ClassifyBackendFailureCode(ex);
+        Logger.Warning(
+            $"Shader preview backend '{backend.Kind}' ({backend.DisplayName}) failed during {operation} [{code}] ({ex.GetType().Name}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+    }
+
+    private List<ShaderPreviewBackendRegistration> GetOrderedAvailableBackends(IReadOnlyList<ShaderPreviewBackendRegistration> backends)
+    {
+        var ordered = new List<ShaderPreviewBackendRegistration>(backends.Count);
+        bool windows = _isWindows();
+        ReadOnlySpan<ShaderPreviewBackendKind> order = windows
+            ? [ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Direct3D12, ShaderPreviewBackendKind.OpenGL]
+            : [ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Metal, ShaderPreviewBackendKind.OpenGL];
+
+        foreach (var kind in order)
+        {
+            for (int i = 0; i < backends.Count; i++)
+            {
+                var candidate = backends[i];
+                if (candidate.Kind == kind && GetSupport(candidate) == ShaderPreviewBackendSupport.HardwarePresentation)
+                {
+                    ordered.Add(candidate);
+                }
+            }
+        }
+
+        for (int i = 0; i < backends.Count; i++)
+        {
+            var candidate = backends[i];
+            if (candidate.Kind == ShaderPreviewBackendKind.OpenGL
+                && GetSupport(candidate) == ShaderPreviewBackendSupport.Software)
+            {
+                ordered.Add(candidate);
+            }
+        }
+
+        return ordered;
     }
 
     private static IShaderPreviewDevice CreateSelectedDevice(ShaderPreviewBackendRegistration selected, long? preferredAdapterLuid, bool singleThreaded)
@@ -188,18 +289,31 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         return false;
     }
 
-    private ShaderPreviewBackendSupport GetSupport(ShaderPreviewBackendRegistration registration) =>
-        _availabilityCache.GetOrAdd(registration.Kind, static (_, backend) =>
+    private ShaderPreviewBackendSupport GetSupport(ShaderPreviewBackendRegistration registration)
+    {
+        if (_availabilityCache.TryGetValue(registration.Kind, out var cached))
         {
-            try
-            {
-                return backend.Probe();
-            }
-            catch
-            {
-                return ShaderPreviewBackendSupport.Unavailable;
-            }
-        }, registration);
+            return cached;
+        }
+
+        try
+        {
+            var support = registration.Probe();
+            _availabilityCache.TryAdd(registration.Kind, support);
+            return support;
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or DllNotFoundException or BadImageFormatException)
+        {
+            LogBackendFailure("probe", registration, ex);
+            _availabilityCache.TryAdd(registration.Kind, ShaderPreviewBackendSupport.Unavailable);
+            return ShaderPreviewBackendSupport.Unavailable;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            LogBackendFailure("probe (transient)", registration, ex);
+            return ShaderPreviewBackendSupport.Unavailable;
+        }
+    }
 
     private static ShaderPreviewBackendKind? ParseBackendOverride(string value)
     {

@@ -515,29 +515,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             _pool.ReturnOrDiscard(DeviceInstanceId, Key, _underlyingDevice, faulted);
         }
 
-        internal static bool IsDeviceLostException(Exception ex)
-        {
-            if (ex is COMException comEx)
-            {
-                // DXGI_ERROR_DEVICE_REMOVED (0x887A0005), DXGI_ERROR_DEVICE_HUNG (0x887A0006),
-                // DXGI_ERROR_DEVICE_RESET (0x887A0007), DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)
-                int hr = comEx.ErrorCode;
-                if (hr is unchecked((int)0x887A0005)
-                    or unchecked((int)0x887A0006)
-                    or unchecked((int)0x887A0007)
-                    or unchecked((int)0x887A0020))
-                {
-                    return true;
-                }
-            }
-
-            var message = ex.Message;
-            return !string.IsNullOrEmpty(message)
-                && (message.Contains("DEVICE_LOST", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("device lost", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("device removed", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("device reset", StringComparison.OrdinalIgnoreCase));
-        }
+        internal static bool IsDeviceLostException(Exception ex) =>
+            DiagnosticExceptionClassifier.IsDeviceLostException(ex);
 
         private sealed class LeasedShaderPreviewDeviceProxy : IShaderPreviewDevice
         {

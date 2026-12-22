@@ -56,7 +56,34 @@ public enum OperationOutcomeKind
     Cancelled = 3,
     Superseded = 4,
     Failed = 5,
-    UnsupportedFormat = 6
+    UnsupportedFormat = 6,
+    Skipped = 7,
+    MissingDependency = 8,
+    UnavailableResource = 9,
+    InvalidData = 10,
+    DeviceFailed = 11,
+    IoFailed = 12,
+    RecoveryFailed = 13
+}
+
+public static class OperationOutcomeKindExtensions
+{
+    public static OperationOutcomeKind ToOperationOutcomeKind(this AssetOutcomeKind outcome) => outcome switch
+    {
+        AssetOutcomeKind.Succeeded => OperationOutcomeKind.Succeeded,
+        AssetOutcomeKind.Partial => OperationOutcomeKind.Partial,
+        AssetOutcomeKind.Canceled => OperationOutcomeKind.Cancelled,
+        AssetOutcomeKind.Skipped => OperationOutcomeKind.Skipped,
+        AssetOutcomeKind.UnsupportedFormat => OperationOutcomeKind.UnsupportedFormat,
+        AssetOutcomeKind.MissingDependency => OperationOutcomeKind.MissingDependency,
+        AssetOutcomeKind.UnavailableResource => OperationOutcomeKind.UnavailableResource,
+        AssetOutcomeKind.InvalidData => OperationOutcomeKind.InvalidData,
+        AssetOutcomeKind.ProcessingFailed => OperationOutcomeKind.Failed,
+        AssetOutcomeKind.DeviceFailed => OperationOutcomeKind.DeviceFailed,
+        AssetOutcomeKind.IoFailed => OperationOutcomeKind.IoFailed,
+        AssetOutcomeKind.RecoveryFailed => OperationOutcomeKind.RecoveryFailed,
+        _ => OperationOutcomeKind.Failed
+    };
 }
 
 public sealed record OperationDiagnosticRecord(
@@ -285,23 +312,43 @@ public sealed class TaskCenterTaskHandle : IDisposable
     public void Fail(Exception exception, string? errorSummary = null)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        var rawSummary = string.IsNullOrWhiteSpace(errorSummary)
-            ? exception.Message
-            : errorSummary.Trim();
-        var rawDiagnostic = $"{exception.GetType().FullName}: {exception.Message}";
-        if (!string.IsNullOrWhiteSpace(exception.StackTrace))
+        if (_owner.IsTaskTerminal(_taskId))
         {
-            rawDiagnostic = rawDiagnostic + Environment.NewLine + exception.StackTrace;
+            return;
         }
 
-        var summary = _owner.RedactDiagnostic(_taskId, rawSummary);
-        var diagnostic = _owner.RedactDiagnostic(_taskId, rawDiagnostic);
+        var stageName = _owner.GetCurrentStage(_taskId);
+        var stage = Enum.TryParse<AssetOperationStage>(stageName, ignoreCase: true, out var parsedStage)
+            && Enum.IsDefined(parsedStage)
+            ? parsedStage
+            : AssetOperationStage.Read;
+        var contextMessage = string.IsNullOrWhiteSpace(errorSummary) ? null : errorSummary.Trim();
+        var classified = DiagnosticExceptionClassifier.Classify(
+            exception,
+            stage: stage,
+            contextMessage: contextMessage);
+        var rawSummary = string.IsNullOrWhiteSpace(errorSummary)
+            ? classified.Message
+            : errorSummary.Trim();
+        if (exception is OperationCanceledException || classified.OutcomeKind == AssetOutcomeKind.Canceled)
+        {
+            DiagnosticExceptionClassifier.MarkRecorded(exception);
+            MarkCancelled(_owner.RedactDiagnostic(_taskId, rawSummary));
+            return;
+        }
+        var rawDiagnostic = DiagnosticExceptionClassifier.FormatExceptionDetails(exception);
         var record = new OperationDiagnosticRecord(
-            Code: exception.GetType().Name,
-            Stage: _owner.GetCurrentStage(_taskId),
-            Severity: "Error",
-            Message: summary);
-        _owner.FailTask(_taskId, summary, diagnostic, new[] { record });
+            Code: classified.Code,
+            Stage: string.IsNullOrWhiteSpace(stageName) ? classified.Stage.ToString() : stageName,
+            Severity: classified.Severity.ToString(),
+            Message: rawSummary);
+        DiagnosticExceptionClassifier.MarkRecorded(exception);
+        _owner.FailTask(
+            _taskId,
+            rawSummary,
+            rawDiagnostic,
+            new[] { record },
+            classified.OutcomeKind.ToOperationOutcomeKind());
     }
 
     public bool RequestCancel()
@@ -1054,6 +1101,30 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             return;
         }
 
+        Func<string, string>? redactor;
+        lock (_syncRoot)
+        {
+            if (!_recordsById.TryGetValue(taskId, out var existing))
+            {
+                return;
+            }
+
+            redactor = existing.DiagnosticRedactor;
+        }
+
+        Exception? redactionException = null;
+        var redactedSummary = summary != null
+            ? ApplyRedactor(redactor, summary.Trim(), ref redactionException)
+            : null;
+        var redactedDiagnostics = diagnostics != null
+            ? CopyAndRedactDiagnostics(diagnostics, redactor, ref redactionException)
+            : null;
+
+        if (redactionException != null)
+        {
+            LogWarningSafe("TaskCenterService diagnostic redactor threw an exception; returning fail-closed placeholder.", redactionException);
+        }
+
         var isNotifyOwner = false;
         var changed = false;
         lock (_syncRoot)
@@ -1064,14 +1135,14 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             }
 
             record.OutcomeKind = outcome;
-            if (summary != null)
+            if (redactedSummary != null)
             {
-                record.ResultSummary = ApplyRedactor(record.DiagnosticRedactor, summary.Trim());
+                record.ResultSummary = redactedSummary;
             }
 
-            if (diagnostics != null)
+            if (redactedDiagnostics != null)
             {
-                record.Diagnostics = CopyAndRedactDiagnostics(diagnostics, record.DiagnosticRedactor);
+                record.Diagnostics = redactedDiagnostics;
             }
 
             isNotifyOwner = EnqueueNotificationLocked(taskId, TaskCenterChangeKind.Updated, isHighPriority: false);
@@ -1479,8 +1550,40 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         string taskId,
         string errorSummary,
         string? diagnosticDetail = null,
-        IReadOnlyList<OperationDiagnosticRecord>? diagnostics = null)
+        IReadOnlyList<OperationDiagnosticRecord>? diagnostics = null,
+        OperationOutcomeKind? outcomeKind = null)
     {
+        Func<string, string>? redactor;
+        lock (_syncRoot)
+        {
+            if (!_recordsById.TryGetValue(taskId, out var existing))
+            {
+                return;
+            }
+
+            if (existing.State is TaskCenterState.Completed or TaskCenterState.Cancelled or TaskCenterState.Failed)
+            {
+                return;
+            }
+
+            redactor = existing.DiagnosticRedactor;
+        }
+
+        var cleanError = string.IsNullOrWhiteSpace(errorSummary) ? "Task failed." : errorSummary.Trim();
+        Exception? redactionException = null;
+        var redactedError = ApplyRedactor(redactor, cleanError, ref redactionException);
+        var redactedDiagnosticDetail = diagnosticDetail != null
+            ? ApplyRedactor(redactor, diagnosticDetail.Trim(), ref redactionException)
+            : string.Empty;
+        var redactedDiagnostics = diagnostics != null
+            ? CopyAndRedactDiagnostics(diagnostics, redactor, ref redactionException)
+            : null;
+
+        if (redactionException != null)
+        {
+            LogWarningSafe("TaskCenterService diagnostic redactor threw an exception; returning fail-closed placeholder.", redactionException);
+        }
+
         CancellationTokenSource? ctsToDispose = null;
         var isNotifyOwner = false;
         var changed = false;
@@ -1498,9 +1601,11 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             }
 
             record.State = TaskCenterState.Failed;
-            record.OutcomeKind = record.OutcomeKind == OperationOutcomeKind.None
-                ? OperationOutcomeKind.Failed
-                : record.OutcomeKind;
+            record.OutcomeKind = outcomeKind is { } resolvedOutcome && resolvedOutcome != OperationOutcomeKind.None
+                ? resolvedOutcome
+                : record.OutcomeKind == OperationOutcomeKind.None
+                    ? OperationOutcomeKind.Failed
+                    : record.OutcomeKind;
             record.IsPaused = false;
             record.StartedUtc ??= record.CreatedUtc;
             record.StartedTimestamp ??= record.CreatedTimestamp;
@@ -1508,14 +1613,11 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             record.FinishedTimestamp = Stopwatch.GetTimestamp();
             record.CanCancel = false;
 
-            var cleanError = string.IsNullOrWhiteSpace(errorSummary) ? "Task failed." : errorSummary.Trim();
-            record.ErrorSummary = ApplyRedactor(record.DiagnosticRedactor, cleanError);
-            record.DiagnosticDetail = diagnosticDetail != null
-                ? ApplyRedactor(record.DiagnosticRedactor, diagnosticDetail.Trim())
-                : string.Empty;
-            if (diagnostics != null)
+            record.ErrorSummary = redactedError;
+            record.DiagnosticDetail = redactedDiagnosticDetail;
+            if (redactedDiagnostics != null)
             {
-                record.Diagnostics = CopyAndRedactDiagnostics(diagnostics, record.DiagnosticRedactor);
+                record.Diagnostics = redactedDiagnostics;
             }
 
             if (string.IsNullOrWhiteSpace(record.Detail))
@@ -1613,6 +1715,15 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         }
 
         return ApplyRedactor(redactor, value);
+    }
+
+    internal bool IsTaskTerminal(string taskId)
+    {
+        lock (_syncRoot)
+        {
+            return _recordsById.TryGetValue(taskId, out var record)
+                && record.State is TaskCenterState.Completed or TaskCenterState.Cancelled or TaskCenterState.Failed;
+        }
     }
 
     internal string GetCurrentStage(string taskId)
@@ -2686,6 +2797,18 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 
     private static string ApplyRedactor(Func<string, string>? redactor, string value)
     {
+        Exception? redactionException = null;
+        var result = ApplyRedactor(redactor, value, ref redactionException);
+        if (redactionException != null)
+        {
+            LogWarningSafe("TaskCenterService diagnostic redactor threw an exception; returning fail-closed placeholder.", redactionException);
+        }
+
+        return result;
+    }
+
+    private static string ApplyRedactor(Func<string, string>? redactor, string value, ref Exception? redactionException)
+    {
         if (redactor == null || string.IsNullOrEmpty(value))
         {
             return value;
@@ -2695,15 +2818,17 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         {
             return redactor(value) ?? string.Empty;
         }
-        catch
+        catch (Exception ex)
         {
-            return value;
+            redactionException ??= ex;
+            return "[redaction-error]";
         }
     }
 
     private static OperationDiagnosticRecord[] CopyAndRedactDiagnostics(
         IReadOnlyList<OperationDiagnosticRecord> source,
-        Func<string, string>? redactor)
+        Func<string, string>? redactor,
+        ref Exception? redactionException)
     {
         if (source.Count == 0)
         {
@@ -2718,7 +2843,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 ? item
                 : item with
                 {
-                    Message = ApplyRedactor(redactor, item.Message)
+                    Message = ApplyRedactor(redactor, item.Message, ref redactionException)
                 };
         }
 

@@ -221,8 +221,9 @@ public partial class MainWindow : IWorkspaceHost
                     Command = bindings[i].Command
                 });
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Failed to bind keyboard shortcut '{bindings[i].GestureText}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
     }

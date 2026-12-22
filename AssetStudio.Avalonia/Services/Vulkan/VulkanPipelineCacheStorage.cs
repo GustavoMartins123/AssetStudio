@@ -33,8 +33,9 @@ internal static class VulkanPipelineCacheStorage
                 return true;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to persist Vulkan pipeline cache to '{targetPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             if (!string.IsNullOrEmpty(tempPath))
             {
                 try
@@ -44,8 +45,9 @@ internal static class VulkanPipelineCacheStorage
                         File.Delete(tempPath);
                     }
                 }
-                catch
+                catch (Exception deleteEx)
                 {
+                    Logger.Warning($"Failed to clean up temporary Vulkan pipeline cache file '{tempPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(deleteEx)}");
                 }
             }
             return false;

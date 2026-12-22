@@ -102,7 +102,18 @@ namespace AssetStudio.Avalonia
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                dispatcher.Post(() => statusUpdate($"Failed to save error log: {ex.Message}"));
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write, filePath: errorReportPath);
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                var detail = $"Failed to save error log [{classified.Code}]: {compact}";
+                if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                {
+                    using (GUILogger.SuppressInteractivePresentation())
+                    {
+                        Logger.Warning(detail);
+                    }
+                    DiagnosticExceptionClassifier.MarkRecorded(ex);
+                }
+                dispatcher.Post(() => statusUpdate(detail));
                 return false;
             }
         }

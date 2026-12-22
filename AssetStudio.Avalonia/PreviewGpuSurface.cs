@@ -509,8 +509,12 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 {
                     await _update.ConfigureAwait(true);
                 }
-                catch
+                catch (OperationCanceledException)
                 {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Pending PreviewGpuSurface update faulted during reset: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
                 _update = Task.CompletedTask;
             }

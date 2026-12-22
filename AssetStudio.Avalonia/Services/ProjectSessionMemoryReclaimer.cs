@@ -251,11 +251,6 @@ public static class ProjectSessionMemoryReclaimer
                         PrivateBytesAfter: snap.PrivateBytes,
                         TrimmedOsWorkingSet: false);
                 }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Post-close memory reclaim failed: {ex.Message}");
-                    throw;
-                }
                 finally
                 {
                     lock (s_scheduleLock)
@@ -323,7 +318,7 @@ public static class ProjectSessionMemoryReclaimer
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Working set trim failed: {ex.Message}");
+            Logger.Warning($"Working set trim failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return false;
         }
     }
@@ -350,7 +345,7 @@ public static class ProjectSessionMemoryReclaimer
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Shared cache cleanup step failed during memory reclaim: {ex.Message}");
+            Logger.Warning($"Shared cache cleanup step failed during memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 }

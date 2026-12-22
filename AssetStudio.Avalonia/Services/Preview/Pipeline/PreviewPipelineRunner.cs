@@ -158,13 +158,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                 if (ownsExecution && session != null)
                 {
-                    session.AddDiagnostic(new PreviewDiagnostic(
-                        Code: "PREVIEW_PIPELINE_UNHANDLED",
-                        Severity: PreviewDiagnosticSeverity.Error,
-                        Stage: "Pipeline",
-                        ProviderId: session.ActiveProviderId ?? string.Empty,
-                        Message: ex.Message,
-                        Detail: ex.GetType().Name));
+                    session.RecordClassifiedFailureDiagnostics(
+                        ex,
+                        fallbackCode: "PREVIEW_PIPELINE_UNHANDLED",
+                        stage: "Pipeline",
+                        providerId: session.ActiveProviderId ?? string.Empty);
                     session.TransitionStateSafe(PreviewSessionState.Failed);
                     ClearLoadingIfUsable(surfaceHost, session);
                     failedResult = failedResult with { Diagnostics = session.Diagnostics };
@@ -578,13 +576,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         presentationOwnedBySession, preparedOwnedBySession, decodedOwnedBySession, dependenciesOwnedBySession);
 
                     lastFailureMessage = ex.Message;
-                    session.AddDiagnostic(new PreviewDiagnostic(
-                        Code: "PREVIEW_STAGE_FAILED",
-                        Severity: PreviewDiagnosticSeverity.Error,
-                        Stage: currentStage,
-                        ProviderId: providerId,
-                        Message: ex.Message,
-                        Detail: ex.GetType().Name));
+                    session.RecordClassifiedFailureDiagnostics(
+                        ex,
+                        fallbackCode: "PREVIEW_STAGE_FAILED",
+                        stage: currentStage,
+                        providerId: providerId);
 
                     if (!IsUsable(session, surfaceHost))
                     {
@@ -972,14 +968,70 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
     internal static class PreviewSessionPipelineExtensions
     {
+        internal static void RecordClassifiedFailureDiagnostics(
+            this PreviewSession session,
+            Exception ex,
+            string fallbackCode,
+            string stage,
+            string providerId)
+        {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Rendering);
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var detail = DiagnosticExceptionClassifier.FormatExceptionDetails(ex);
+
+            if (classified.OutcomeKind != AssetOutcomeKind.ProcessingFailed
+                && !string.Equals(classified.Code, fallbackCode, StringComparison.OrdinalIgnoreCase)
+                && !HasErrorDiagnostic(session.Diagnostics, classified.Code, stage, providerId))
+            {
+                session.AddDiagnostic(new PreviewDiagnostic(
+                    Code: classified.Code,
+                    Severity: PreviewDiagnosticSeverity.Error,
+                    Stage: stage,
+                    ProviderId: providerId,
+                    Message: classified.Message,
+                    Detail: detail));
+            }
+
+            session.AddDiagnostic(new PreviewDiagnostic(
+                Code: fallbackCode,
+                Severity: PreviewDiagnosticSeverity.Error,
+                Stage: stage,
+                ProviderId: providerId,
+                Message: classified.Message,
+                Detail: $"[{classified.Code}] {detail}"));
+        }
+
+        private static bool HasErrorDiagnostic(
+            IReadOnlyList<PreviewDiagnostic> diagnostics,
+            string code,
+            string stage,
+            string providerId)
+        {
+            for (int i = 0; i < diagnostics.Count; i++)
+            {
+                var diag = diagnostics[i];
+                if (diag.Severity == PreviewDiagnosticSeverity.Error
+                    && string.Equals(diag.Code, code, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(diag.Stage, stage, StringComparison.Ordinal)
+                    && string.Equals(diag.ProviderId, providerId, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         internal static void TransitionStateSafe(this PreviewSession session, PreviewSessionState state)
         {
             try
             {
                 session.TryTransitionState(state);
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning(
+                    $"Invalid preview session state transition to '{state}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
     }

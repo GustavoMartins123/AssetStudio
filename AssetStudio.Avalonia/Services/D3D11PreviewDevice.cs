@@ -83,8 +83,14 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             using var device = new D3D11PreviewDevice();
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Rendering);
+            var code = classified.OutcomeKind == AssetOutcomeKind.MissingDependency
+                ? AssetDiagnosticCode.DependencyMissing
+                : AssetDiagnosticCode.DeviceFailed;
+            Logger.Warning(
+                $"Direct3D 11 preview probe unavailable [{code}] ({ex.GetType().Name}): {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return false;
         }
     }

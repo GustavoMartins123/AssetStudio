@@ -411,9 +411,14 @@ public sealed class ModdingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Failed to load external TypeTree schema", ex);
-            host.UpdateStatus($"External TypeTree schema load failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Load External TypeTree Schema Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Failed to load external TypeTree schema", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"External TypeTree schema load failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Load External TypeTree Schema Failed", compact);
         }
     }
 
@@ -496,9 +501,14 @@ public sealed class ModdingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Failed to create mod patch package", ex);
-            host.UpdateStatus($"Mod patch packaging failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Create Mod Patch Package Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Failed to create mod patch package", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Mod patch packaging failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Create Mod Patch Package Failed", compact);
         }
     }
 
@@ -569,9 +579,14 @@ public sealed class ModdingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Failed to apply mod patch package", ex);
-            host.UpdateStatus($"Mod apply failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Apply Mod Patch Package Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Failed to apply mod patch package", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Mod apply failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Apply Mod Patch Package Failed", compact);
         }
     }
 
@@ -634,9 +649,14 @@ public sealed class ModdingCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Failed to restore mod backup", ex);
-            host.UpdateStatus($"Mod restore failed: {ex.Message}");
-            await host.Dialogs.ShowErrorAsync("Restore Mod Backup Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Failed to restore mod backup", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            host.UpdateStatus($"Mod restore failed: {compact}");
+            await host.Dialogs.ShowErrorAsync("Restore Mod Backup Failed", compact);
         }
     }
 

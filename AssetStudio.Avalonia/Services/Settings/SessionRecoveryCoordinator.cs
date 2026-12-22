@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -221,8 +222,9 @@ public sealed class SessionRecoveryCoordinator : IDisposable
             _service.FlushPendingCheckpoint();
             _service.MarkCleanShutdown();
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to mark clean shutdown in session recovery store: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -333,8 +335,9 @@ public sealed class SessionRecoveryCoordinator : IDisposable
                 {
                     File.Delete(tempPath);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Logger.Warning($"Failed to delete temporary session recovery file '{tempPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
         }
@@ -356,10 +359,71 @@ public sealed class SessionRecoveryCoordinator : IDisposable
             var json = File.ReadAllText(targetPath, Encoding.UTF8);
             return WorkspaceTabPersistenceService.DeserializeMultiSessionSnapshotFromJson(json);
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load multi-session recovery snapshot '{targetPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            TryBackupCorruptRecoverySnapshot(targetPath);
             return null;
         }
+    }
+
+    private static void TryBackupCorruptRecoverySnapshot(string targetPath)
+    {
+        try
+        {
+            if (!File.Exists(targetPath))
+            {
+                return;
+            }
+
+            var directory = Path.GetDirectoryName(targetPath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                directory = Directory.GetCurrentDirectory();
+            }
+
+            var targetInfo = new FileInfo(targetPath);
+            var fileName = Path.GetFileName(targetPath);
+            var searchPattern = $"{fileName}.corrupt.*.bak";
+            byte[]? targetHash = null;
+
+            foreach (var existingBackup in Directory.EnumerateFiles(directory, searchPattern))
+            {
+                try
+                {
+                    var existingInfo = new FileInfo(existingBackup);
+                    if (existingInfo.Length != targetInfo.Length)
+                    {
+                        continue;
+                    }
+
+                    targetHash ??= ComputeFileSha256(targetPath);
+                    var existingHash = ComputeFileSha256(existingBackup);
+                    if (CryptographicOperations.FixedTimeEquals(targetHash, existingHash))
+                    {
+                        return;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Logger.Warning($"Failed to inspect existing corrupt recovery backup '{existingBackup}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                }
+            }
+
+            var backupPath = $"{targetPath}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak";
+            File.Copy(targetPath, backupPath, overwrite: true);
+            Logger.Warning($"Backed up corrupt recovery snapshot to '{backupPath}'.");
+        }
+        catch (Exception backupEx)
+        {
+            Logger.Warning($"Failed to back up corrupt recovery snapshot '{targetPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(backupEx)}");
+        }
+    }
+
+    private static byte[] ComputeFileSha256(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return SHA256.HashData(stream);
     }
 
     public void ClearMultiSessionRecoverySnapshot(string? filePath = null)
@@ -375,8 +439,9 @@ public sealed class SessionRecoveryCoordinator : IDisposable
                 File.Delete(targetPath);
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to clear multi-session recovery snapshot '{targetPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 

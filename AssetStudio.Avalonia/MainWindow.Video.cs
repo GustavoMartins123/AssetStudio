@@ -98,7 +98,11 @@ public partial class MainWindow : IAudioVideoPreviewHost
 
                 AudioVideoPreview.FinishVideoLoopReopen(reopened, sessionId);
             }
-            catch { AudioVideoPreview.HandleVideoMediaEndedError(); }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Video loop reopen failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                AudioVideoPreview.HandleVideoMediaEndedError();
+            }
         });
     }
 

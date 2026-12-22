@@ -80,7 +80,7 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to load local decryption profiles/plugins: {ex.Message}");
+            Logger.Warning($"Failed to load local decryption profiles/plugins: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -216,7 +216,7 @@ public sealed partial class OperationCoordinator
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warning($"Failed to clear cached project index before decryption rescan: {ex.Message}");
+                    Logger.Warning($"Failed to clear cached project index before decryption rescan: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -430,7 +430,7 @@ public sealed partial class OperationCoordinator
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warning($"Failed to clear cached project index before decryption re-analysis: {ex.Message}");
+                    Logger.Warning($"Failed to clear cached project index before decryption re-analysis: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             }
 
@@ -512,8 +512,9 @@ public sealed partial class OperationCoordinator
 
             return store.ResolveProjectExecutablePathByRoot(currentRoot);
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to resolve known game executable path for decryption: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }
@@ -537,8 +538,9 @@ public sealed partial class OperationCoordinator
 
             store.SaveProjectExecutablePathByRoot(currentRoot, executablePath);
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to persist chosen game executable path for decryption: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 

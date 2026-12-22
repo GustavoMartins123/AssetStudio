@@ -110,9 +110,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
 
     public async Task HandleLive2DPreviewFailureAsync(Exception ex)
     {
-        Logger.Error("Error opening interactive Live2D preview", ex);
-        _host.UpdateStatus($"Live2D preview failed: {ex.Message}");
-        await _host.Dialogs.ShowErrorAsync("Interactive Live2D Preview Failed", ex.Message);
+        using (GUILogger.SuppressInteractivePresentation())
+        {
+            Logger.Error("Error opening interactive Live2D preview", ex);
+        }
+        DiagnosticExceptionClassifier.MarkRecorded(ex);
+        var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+        _host.UpdateStatus($"Live2D preview failed: {compact}");
+        await _host.Dialogs.ShowErrorAsync("Interactive Live2D Preview Failed", compact);
     }
 
     public bool TryStepLive2DAnimationFrame(
@@ -271,9 +276,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error exporting Live2D models", ex);
-            _host.UpdateStatus($"Live2D export failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync("Export Live2D Models Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error exporting Live2D models", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"Live2D export failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync("Export Live2D Models Failed", compact);
         }
     }
 
@@ -371,9 +381,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error staging Mesh replacement in batch queue", ex);
-            _host.UpdateStatus($"Mesh batch staging failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{MeshCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error staging Mesh replacement in batch queue", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"Mesh batch staging failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{MeshCopyDialogTitle} Failed", compact);
         }
     }
 
@@ -442,9 +457,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Mesh edited copy", ex);
-            _host.UpdateStatus($"Mesh GLB reimport failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{MeshCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Mesh edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"Mesh GLB reimport failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{MeshCopyDialogTitle} Failed", compact);
         }
     }
 
@@ -546,9 +566,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error staging TextAsset replacement in batch queue", ex);
-            _host.UpdateStatus($"TextAsset batch staging failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{TextAssetCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error staging TextAsset replacement in batch queue", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"TextAsset batch staging failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{TextAssetCopyDialogTitle} Failed", compact);
         }
     }
 
@@ -613,9 +638,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified TextAsset edited copy", ex);
-            _host.UpdateStatus($"TextAsset copy edit failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{TextAssetCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified TextAsset edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"TextAsset copy edit failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{TextAssetCopyDialogTitle} Failed", compact);
         }
     }
 
@@ -717,9 +747,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error staging Texture2D replacement in batch queue", ex);
-            _host.UpdateStatus($"Texture2D batch staging failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{Texture2DCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error staging Texture2D replacement in batch queue", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"Texture2D batch staging failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{Texture2DCopyDialogTitle} Failed", compact);
         }
     }
 
@@ -787,9 +822,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified Texture2D edited copy", ex);
-            _host.UpdateStatus($"Texture2D copy edit failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{Texture2DCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified Texture2D edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"Texture2D copy edit failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{Texture2DCopyDialogTitle} Failed", compact);
         }
     }
 
@@ -897,9 +937,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error parsing MonoBehaviour patch file", ex);
-            _host.UpdateStatus($"MonoBehaviour patch parse failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{MonoBehaviourCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error parsing MonoBehaviour patch file", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"MonoBehaviour patch parse failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{MonoBehaviourCopyDialogTitle} Failed", compact);
             return;
         }
 
@@ -992,9 +1037,14 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error creating verified MonoBehaviour edited copy", ex);
-            _host.UpdateStatus($"MonoBehaviour field edit failed: {ex.Message}");
-            await _host.Dialogs.ShowErrorAsync($"{MonoBehaviourCopyDialogTitle} Failed", ex.Message);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error creating verified MonoBehaviour edited copy", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            _host.UpdateStatus($"MonoBehaviour field edit failed: {compact}");
+            await _host.Dialogs.ShowErrorAsync($"{MonoBehaviourCopyDialogTitle} Failed", compact);
         }
     }
 

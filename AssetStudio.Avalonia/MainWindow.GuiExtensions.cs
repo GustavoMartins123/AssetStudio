@@ -370,11 +370,16 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         {
             Volatile.Write(ref previewFinishedLoading, true);
             if (IsWindowClosingOrClosed || !Scene3D.State.Streams.IsCurrent(generation, token)) return;
-            Logger.Error("Error opening full-scene 3D preview", ex);
+            using (GUILogger.SuppressInteractivePresentation())
+            {
+                Logger.Error("Error opening full-scene 3D preview", ex);
+            }
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
             ViewModel.Scene3DPreview.EndLoading();
             ResumeScene3DShaderViewAfterAbortedTransition();
-            StatusStripUpdate($"Full-Scene 3D Preview failed: {ex.Message}");
-            await ViewModel.DialogService.ShowErrorAsync("Full-Scene 3D Preview Failed", ex.Message);
+            StatusStripUpdate($"Full-Scene 3D Preview failed: {compact}");
+            await ViewModel.DialogService.ShowErrorAsync("Full-Scene 3D Preview Failed", compact);
         }
         finally
         {

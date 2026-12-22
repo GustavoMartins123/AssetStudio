@@ -113,8 +113,8 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            string safeError = DiagnosticReportSanitizer.SanitizeText(ex.Message);
-            scope?.Fail(safeError);
+            string safeError = DiagnosticReportSanitizer.SanitizeText(DiagnosticExceptionClassifier.FormatCompactSummary(ex));
+            scope?.Fail(ex, safeError);
 
             if (isCancelledOrClosing?.Invoke() == true)
             {
@@ -133,8 +133,8 @@ public sealed partial class OperationCoordinator
         ArgumentNullException.ThrowIfNull(context);
 
         Dictionary<string, string> activeSettings = CollectSafeActiveSettings(context.Options, context.LazyLoading);
-        var (errorEntries, omittedErrors) = CollectRecentErrorEntries(context.SessionLogStore, context.UnexpectedErrors);
         var (unreadableEntries, operationDiagnostics) = CollectUnreadableFilesAndDiagnostics(context.UnreadableFiles);
+        var (errorEntries, omittedErrors) = CollectRecentErrorEntries(context.SessionLogStore, context.UnexpectedErrors, context.UnreadableFiles);
         List<SanitizedPluginSummaryEntry> pluginSummaries = CollectInitializedPluginSummaries();
 
         DiagnosticSanitizationOptions sanitization = DiagnosticSanitizationOptions.CreateDefault(
@@ -180,17 +180,30 @@ public sealed partial class OperationCoordinator
         return settings;
     }
 
+    private sealed record KnownLoadFailure(
+        string NormalizedFilePath,
+        string? FileName,
+        string? Code,
+        string? NormalizedMessage,
+        AssetDiagnosticSeverity? Severity);
+
+    private static readonly StringComparison LoadFailurePathComparison =
+        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
     private static (List<SanitizedDiagnosticErrorEntry> Entries, int OmittedCount) CollectRecentErrorEntries(
         ISessionLogStore? sessionLogStore,
-        UnexpectedErrorViewModel? unexpected)
+        UnexpectedErrorViewModel? unexpected,
+        UnreadableFilesViewModel? unreadableVm)
     {
         var entries = new List<SanitizedDiagnosticErrorEntry>();
         int omittedCount = 0;
 
+        List<KnownLoadFailure>? knownLoadFailures = BuildKnownLoadFailures(unreadableVm);
+
         if (sessionLogStore is not null)
         {
-            omittedCount += AppendSessionLogEntries(sessionLogStore, LoggerEvent.Error, "Error", entries);
-            omittedCount += AppendSessionLogEntries(sessionLogStore, LoggerEvent.Warning, "Warning", entries);
+            omittedCount += AppendSessionLogEntries(sessionLogStore, LoggerEvent.Error, "Error", entries, knownLoadFailures);
+            omittedCount += AppendSessionLogEntries(sessionLogStore, LoggerEvent.Warning, "Warning", entries, knownLoadFailures);
         }
 
         if (unexpected is { HasErrors: true })
@@ -216,11 +229,72 @@ public sealed partial class OperationCoordinator
         return (entries, omittedCount);
     }
 
+    private static List<KnownLoadFailure>? BuildKnownLoadFailures(UnreadableFilesViewModel? unreadableVm)
+    {
+        if (unreadableVm is null)
+        {
+            return null;
+        }
+
+        var known = new List<KnownLoadFailure>();
+        IReadOnlyList<AssetDiagnostic> publishedFailures = unreadableVm.PublishedFailures;
+        for (int i = 0; i < publishedFailures.Count; i++)
+        {
+            AssetDiagnostic diag = publishedFailures[i];
+            if (string.IsNullOrWhiteSpace(diag.FilePath))
+            {
+                continue;
+            }
+
+            string? code = string.IsNullOrWhiteSpace(diag.Code) ? null : diag.Code.Trim();
+            string? message = string.IsNullOrWhiteSpace(diag.Message) ? null : NormalizeTextForComparison(diag.Message);
+            if (code is null && message is null)
+            {
+                continue;
+            }
+
+            string normalizedPath = NormalizePathForComparison(diag.FilePath);
+            string? fileName = Path.GetFileName(normalizedPath);
+            known.Add(new KnownLoadFailure(
+                NormalizedFilePath: normalizedPath,
+                FileName: string.IsNullOrEmpty(fileName) ? null : fileName,
+                Code: code,
+                NormalizedMessage: message,
+                Severity: diag.Severity));
+        }
+
+        if (publishedFailures.Count == 0)
+        {
+            IReadOnlyList<UnreadableFileEntry> vmEntries = unreadableVm.Entries;
+            for (int i = 0; i < vmEntries.Count; i++)
+            {
+                UnreadableFileEntry entry = vmEntries[i];
+                string rawPath = !string.IsNullOrWhiteSpace(entry.Path) ? entry.Path : entry.DisplayPath;
+                if (string.IsNullOrWhiteSpace(rawPath) || string.IsNullOrWhiteSpace(entry.Details))
+                {
+                    continue;
+                }
+
+                string normalizedPath = NormalizePathForComparison(rawPath);
+                string? fileName = Path.GetFileName(normalizedPath);
+                known.Add(new KnownLoadFailure(
+                    NormalizedFilePath: normalizedPath,
+                    FileName: string.IsNullOrEmpty(fileName) ? null : fileName,
+                    Code: null,
+                    NormalizedMessage: NormalizeTextForComparison(entry.Details),
+                    Severity: null));
+            }
+        }
+
+        return known.Count > 0 ? known : null;
+    }
+
     private static int AppendSessionLogEntries(
         ISessionLogStore sessionLogStore,
         LoggerEvent loggerEvent,
         string severity,
-        List<SanitizedDiagnosticErrorEntry> entries)
+        List<SanitizedDiagnosticErrorEntry> entries,
+        List<KnownLoadFailure>? knownLoadFailures)
     {
         string[] messages = sessionLogStore.GetMessages(loggerEvent);
         int start = Math.Max(0, messages.Length - MaxSessionLogEntriesInReport);
@@ -233,16 +307,136 @@ public sealed partial class OperationCoordinator
                 continue;
             }
 
+            string trimmed = msg.Trim();
+            if (knownLoadFailures is not null && MatchesKnownLoadFailure(trimmed, severity, knownLoadFailures))
+            {
+                continue;
+            }
+
             entries.Add(new SanitizedDiagnosticErrorEntry(
                 TimestampUtc: null,
                 Source: "SessionLogger",
                 Severity: severity,
-                Message: ExtractFirstLine(msg),
+                Message: ExtractFirstLine(trimmed),
                 Details: msg));
         }
 
         return start;
     }
+
+    private static bool MatchesKnownLoadFailure(
+        string trimmedMessage,
+        string severity,
+        List<KnownLoadFailure> knownLoadFailures)
+    {
+        string normalizedText = NormalizeTextForComparison(trimmedMessage);
+        string normalizedPathText = normalizedText.Replace('\\', '/');
+
+        for (int i = 0; i < knownLoadFailures.Count; i++)
+        {
+            KnownLoadFailure known = knownLoadFailures[i];
+            if (known.Severity.HasValue
+                && !string.Equals(severity, known.Severity.Value.ToString(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool pathMatches = ContainsBoundedToken(normalizedPathText, known.NormalizedFilePath, LoadFailurePathComparison)
+                || (known.FileName is not null
+                    && !string.Equals(known.FileName, known.NormalizedFilePath, LoadFailurePathComparison)
+                    && ContainsBoundedToken(normalizedPathText, known.FileName, LoadFailurePathComparison));
+            if (!pathMatches)
+            {
+                continue;
+            }
+
+            bool codeMatches = known.Code is not null
+                && ContainsCodeToken(normalizedText, known.Code);
+            bool messageMatches = known.NormalizedMessage is not null
+                && normalizedText.Contains(known.NormalizedMessage, StringComparison.Ordinal);
+            if (codeMatches || messageMatches)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizePathForComparison(string path)
+    {
+        string normalized = path.Trim().Replace('\\', '/');
+        return normalized.Length > 1 ? normalized.TrimEnd('/') : normalized;
+    }
+
+    private static string NormalizeTextForComparison(string text)
+        => text.Trim().Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+
+    private static bool ContainsBoundedToken(string text, string token, StringComparison comparison)
+    {
+        if (token.Length == 0 || text.Length < token.Length)
+        {
+            return false;
+        }
+
+        int searchStart = 0;
+        while (searchStart <= text.Length - token.Length)
+        {
+            int idx = text.IndexOf(token, searchStart, comparison);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool leftOk = idx == 0 || !IsPathTokenChar(text[idx - 1]);
+            int end = idx + token.Length;
+            bool rightOk = end == text.Length || !IsPathTokenChar(text[end]);
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+
+            searchStart = idx + 1;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsCodeToken(string text, string code)
+    {
+        if (code.Length == 0 || text.Length < code.Length)
+        {
+            return false;
+        }
+
+        int searchStart = 0;
+        while (searchStart <= text.Length - code.Length)
+        {
+            int idx = text.IndexOf(code, searchStart, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool leftOk = idx == 0 || !IsCodeTokenChar(text[idx - 1]);
+            int end = idx + code.Length;
+            bool rightOk = end == text.Length || !IsCodeTokenChar(text[end]);
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+
+            searchStart = idx + 1;
+        }
+
+        return false;
+    }
+
+    private static bool IsPathTokenChar(char ch)
+        => char.IsLetterOrDigit(ch) || ch is '/' or '_' or '-' or '.';
+
+    private static bool IsCodeTokenChar(char ch)
+        => char.IsLetterOrDigit(ch) || ch == '_';
 
     private static (List<SanitizedUnreadableFileEntry> UnreadableFiles, List<AssetDiagnostic> OperationDiagnostics)
         CollectUnreadableFilesAndDiagnostics(UnreadableFilesViewModel? unreadableVm)
@@ -255,6 +449,7 @@ public sealed partial class OperationCoordinator
             return (unreadable, diagnostics);
         }
 
+        var seenUnreadable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         IReadOnlyList<AssetDiagnostic> publishedFailures = unreadableVm.PublishedFailures;
         if (publishedFailures is { Count: > 0 })
         {
@@ -264,11 +459,15 @@ public sealed partial class OperationCoordinator
                 diagnostics.Add(diag);
                 if (!string.IsNullOrWhiteSpace(diag.FilePath))
                 {
-                    unreadable.Add(new SanitizedUnreadableFileEntry(
-                        FilePath: diag.FilePath,
-                        Reason: UnreadableFilesViewModel.ReasonFor(diag.Code),
-                        Code: diag.Code,
-                        Details: diag.Message));
+                    string dedupeKey = $"{diag.FilePath}|{diag.Code}|{diag.Message}";
+                    if (seenUnreadable.Add(dedupeKey))
+                    {
+                        unreadable.Add(new SanitizedUnreadableFileEntry(
+                            FilePath: diag.FilePath,
+                            Reason: UnreadableFilesViewModel.ReasonFor(diag.Code),
+                            Code: diag.Code,
+                            Details: diag.Message));
+                    }
                 }
             }
         }
@@ -277,11 +476,16 @@ public sealed partial class OperationCoordinator
             for (int i = 0; i < vmEntries.Count; i++)
             {
                 UnreadableFileEntry entry = vmEntries[i];
-                unreadable.Add(new SanitizedUnreadableFileEntry(
-                    FilePath: !string.IsNullOrWhiteSpace(entry.Path) ? entry.Path : entry.DisplayPath,
-                    Reason: entry.Reason,
-                    Code: null,
-                    Details: entry.Details));
+                string path = !string.IsNullOrWhiteSpace(entry.Path) ? entry.Path : entry.DisplayPath;
+                string dedupeKey = $"{path}|{entry.Reason}|{entry.Details}";
+                if (seenUnreadable.Add(dedupeKey))
+                {
+                    unreadable.Add(new SanitizedUnreadableFileEntry(
+                        FilePath: path,
+                        Reason: entry.Reason,
+                        Code: null,
+                        Details: entry.Details));
+                }
             }
         }
 

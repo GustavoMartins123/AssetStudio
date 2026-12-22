@@ -175,7 +175,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     fallbackAllowed: true);
             }
 
-            long estimatedPayloadLength = EstimatePayloadLength(context);
+            long estimatedPayloadLength = EstimatePayloadLength(context, out var estimateError);
+            if (estimateError != null)
+            {
+                Logger.Warning($"SDK previewer '{_pluginId}' could not stat external source file: {DiagnosticExceptionClassifier.FormatCompactSummary(estimateError)}");
+            }
             var candidateDescriptors = BuildCandidateDescriptors(context, estimatedPayloadLength);
 
             if (liveEntry.Status == PluginRuntimeStatus.Loaded)
@@ -273,7 +277,32 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     $"SDK previewer plugin '{_pluginId}' is no longer active.");
             }
 
-            byte[] payloadBytes = ExtractAssetPayloadBytes(context);
+            byte[] payloadBytes;
+            try
+            {
+                payloadBytes = ExtractAssetPayloadBytes(context);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: context.CapabilityContext.ExternalSourcePath);
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                context.Session.AddDiagnostic(new PreviewDiagnostic(
+                    Code: classified.Code,
+                    Severity: PreviewDiagnosticSeverity.Error,
+                    Stage: "Decoding",
+                    ProviderId: Descriptor.ProviderId,
+                    Message: $"Failed to read raw payload bytes for SDK previewer '{_pluginId}': {compact}",
+                    Detail: DiagnosticExceptionClassifier.FormatExceptionDetails(ex)));
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+                throw new SdkExtensionPreviewFallbackException(
+                    _pluginId,
+                    ExtensionOperationStatus.Faulted,
+                    $"Failed to read raw payload bytes for SDK previewer '{_pluginId}': {compact}");
+            }
             var candidateDescriptors = BuildCandidateDescriptors(context.CapabilityContext, payloadBytes.Length);
             ExtensionAssetDescriptor matchedDescriptor = ResolveInvocationDescriptor(liveEntry, context.CapabilityContext, candidateDescriptors);
 
@@ -549,8 +578,13 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                             return candidates[i];
                         }
                     }
-                    catch
+                    catch (OperationCanceledException)
                     {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"SDK previewer '{_pluginId}' CanPreview threw while resolving invocation descriptor: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         break;
                     }
                 }
@@ -764,8 +798,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 externalSourcePath: context.ExternalSourcePath);
         }
 
-        private static long EstimatePayloadLength(PreviewCapabilityContext context)
+        private static long EstimatePayloadLength(PreviewCapabilityContext context, out Exception? error)
         {
+            error = null;
             if (context.AssetObject is TextAsset ta && ta.m_Script != null)
             {
                 return ta.m_Script.Length;
@@ -782,8 +817,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 {
                     return new FileInfo(context.ExternalSourcePath).Length;
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    error = ex;
                 }
             }
 
@@ -799,17 +835,23 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             if (context.Request.AssetObject != null)
             {
-                try
+                byte[]? raw = context.Request.AssetObject.GetRawData();
+                if (raw != null)
                 {
-                    byte[]? raw = context.Request.AssetObject.GetRawData();
-                    if (raw != null)
-                    {
-                        return raw;
-                    }
+                    return raw;
                 }
-                catch
-                {
-                }
+
+                var assetItem = context.Request.AssetItem;
+                var assetName = assetItem != null && !string.IsNullOrWhiteSpace(assetItem.Name)
+                    ? assetItem.Name
+                    : !string.IsNullOrWhiteSpace(context.Request.Identity.DisplayName)
+                        ? context.Request.Identity.DisplayName
+                        : context.Request.AssetObject.GetType().Name;
+                var assetType = assetItem != null && !string.IsNullOrWhiteSpace(assetItem.TypeString)
+                    ? assetItem.TypeString
+                    : context.Request.AssetObject.type.ToString();
+                throw new InvalidDataException(
+                    $"GetRawData() returned null for '{assetName}' ({assetType}).");
             }
 
             if (!context.CapabilityContext.HeaderBytes.IsEmpty)

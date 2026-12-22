@@ -119,7 +119,7 @@ public partial class MainWindow
         {
             OperationCoordinator.UiDispatcher.Post(() =>
             {
-                _ = NavigateFromAnalysisResultAsync(item);
+                AsyncTaskObserver.Observe(NavigateFromAnalysisResultAsync(item), "navigate-from-analysis-result");
             });
         }
 

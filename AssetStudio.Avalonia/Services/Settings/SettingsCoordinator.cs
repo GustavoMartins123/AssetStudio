@@ -37,8 +37,9 @@ public sealed class SettingsCoordinator
 
             return ResolveStore(store).LoadGlobalSettings();
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load settings, using defaults: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return new AppSettings();
         }
     }
@@ -75,9 +76,11 @@ public sealed class SettingsCoordinator
                 activeStore.SaveGlobalSettings(settings);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            settings.Save();
+            var storeKind = projectContext != null ? $"project '{projectContext.Project.Id}'" : "global";
+            Logger.Error($"Failed to save {storeKind} settings: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}", ex);
+            DiagnosticExceptionClassifier.MarkRecorded(ex);
         }
     }
 
@@ -95,8 +98,9 @@ public sealed class SettingsCoordinator
                 ? projects
                 : projects.Take(maxCount).ToArray();
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load recent projects list: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return Array.Empty<ManagedProject>();
         }
     }
@@ -112,8 +116,9 @@ public sealed class SettingsCoordinator
         {
             projectContext.Store.TouchProject(projectContext.Project.Id);
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to update recent project timestamp for '{projectContext.Project.Id}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -128,8 +133,9 @@ public sealed class SettingsCoordinator
         {
             ResolveStore(store).TouchProject(projectId);
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to update recent project timestamp for '{projectId}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -468,8 +474,9 @@ public sealed class SettingsCoordinator
                     assetsManager.LruCache.EvictToBudget(keepAtLeastOne: effectiveKeepAtLeastOne);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Lazy LRU eviction failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
             finally
             {

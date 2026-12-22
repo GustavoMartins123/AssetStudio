@@ -56,8 +56,9 @@ internal sealed unsafe partial class VulkanContext
                 ? bytes
                 : null;
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load Vulkan pipeline cache from '{cachePath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }
@@ -97,8 +98,9 @@ internal sealed unsafe partial class VulkanContext
                 ? data
                 : null;
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to extract Vulkan pipeline cache data: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             return null;
         }
     }

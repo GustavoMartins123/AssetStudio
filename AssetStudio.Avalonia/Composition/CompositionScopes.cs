@@ -2928,6 +2928,12 @@ public sealed class OperationScope : CompositionScopeBase
                 break;
             case OperationOutcomeKind.Failed:
             case OperationOutcomeKind.UnsupportedFormat:
+            case OperationOutcomeKind.MissingDependency:
+            case OperationOutcomeKind.UnavailableResource:
+            case OperationOutcomeKind.InvalidData:
+            case OperationOutcomeKind.DeviceFailed:
+            case OperationOutcomeKind.IoFailed:
+            case OperationOutcomeKind.RecoveryFailed:
                 TaskHandle.Fail(string.IsNullOrWhiteSpace(summary) ? outcome.ToString() : summary);
                 break;
             default:

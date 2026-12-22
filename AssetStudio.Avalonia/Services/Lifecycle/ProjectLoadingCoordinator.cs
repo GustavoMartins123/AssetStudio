@@ -452,13 +452,22 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (Exception ex)
         {
+            bool alreadyRecorded = DiagnosticExceptionClassifier.IsRecorded(ex);
             loadScope?.Fail(ex, ex.Message);
             if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
             }
-            await host.ViewModel.DialogService.ShowErrorAsync("Load failed", $"Error loading folder:\n{ex.Message}");
-            host.StatusStripUpdate("Folder load failed.");
+            string compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            if (!alreadyRecorded)
+            {
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error($"Error loading folder '{folderPath}': {compact}", ex);
+                }
+            }
+            await host.ViewModel.DialogService.ShowErrorAsync("Load failed", $"Error loading folder:\n{compact}");
+            host.StatusStripUpdate($"Folder load failed: {ex.Message}");
             return;
         }
         finally
@@ -2671,9 +2680,16 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (Exception ex)
         {
+            bool alreadyRecorded = DiagnosticExceptionClassifier.IsRecorded(ex);
             operationScope?.Fail(ex, ex.Message);
-            Logger.Error("Error exporting class structures", ex);
-            host.StatusStripUpdate($"Error exporting class structures: {ex.Message}");
+            if (!alreadyRecorded)
+            {
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error exporting class structures", ex);
+                }
+            }
+            host.StatusStripUpdate($"Error exporting class structures: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 }

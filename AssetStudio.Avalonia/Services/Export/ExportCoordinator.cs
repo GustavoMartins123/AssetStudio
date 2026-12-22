@@ -56,6 +56,11 @@ public sealed class ExportCoordinator
     public ExportPresetCoordinator Presets => _presets;
     public ExportValidationCoordinator Validation => _validation;
 
+    private int GetHostLoggedErrorCount()
+    {
+        return _host.GetLoggedErrors()?.Length ?? 0;
+    }
+
     private ExecutionContextToken EnterExportInvocationToken(out ExecutionContextToken previousToken)
     {
         previousToken = _activeExportToken.Value;
@@ -309,8 +314,12 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
-                    Logger.Error("Error exporting asset list to XML", ex);
-                    var errorStatus = $"Error exporting asset list to XML: {ex.Message}";
+                    var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    var errorStatus = $"Error exporting asset list to XML: {compact}";
+                    if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                    {
+                        Logger.Error("Error exporting asset list to XML", ex);
+                    }
                     if (manageVmState) exportState.FailForGeneration(vmGeneration, errorStatus);
                     opScope?.Fail(ex, errorStatus);
                     _host.StatusUpdate(errorStatus);
@@ -424,8 +433,12 @@ public sealed class ExportCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error exporting arena assets", ex);
-            var errorStatus = $"Error exporting assets: {ex.Message}";
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            var errorStatus = $"Error exporting assets: {compact}";
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                Logger.Error("Error exporting arena assets", ex);
+            }
             if (manageVmState) exportState.FailForGeneration(vmGeneration, errorStatus);
             opScope?.Fail(ex, errorStatus);
             _host.StatusUpdate(errorStatus);
@@ -540,8 +553,9 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
-                    opScope?.Fail(ex, ex.Message);
-                    var status = $"Failed to save error log: {ex.Message}";
+                    var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    opScope?.Fail(ex, compact);
+                    var status = $"Failed to save error log: {compact}";
                     _host.DispatchToUi(() => _host.StatusUpdate(status));
                 }
             });
@@ -627,8 +641,12 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
-                    Logger.Error("Error exporting asset list to XML", ex);
-                    var errorStatus = $"Error exporting asset list to XML: {ex.Message}";
+                    var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    var errorStatus = $"Error exporting asset list to XML: {compact}";
+                    if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                    {
+                        Logger.Error("Error exporting asset list to XML", ex);
+                    }
                     if (manageVmState) exportState.FailForGeneration(vmGeneration, errorStatus);
                     opScope?.Fail(ex, errorStatus);
                     _host.StatusUpdate(errorStatus);
@@ -769,8 +787,12 @@ public sealed class ExportCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error exporting assets", ex);
-            var errorStatus = $"Error exporting assets: {ex.Message}";
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            var errorStatus = $"Error exporting assets: {compact}";
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                Logger.Error("Error exporting assets", ex);
+            }
             if (manageVmState) exportState.FailForGeneration(vmGeneration, errorStatus);
             opScope?.Fail(ex, errorStatus);
             _host.StatusUpdate(errorStatus);
@@ -913,6 +935,7 @@ public sealed class ExportCoordinator
 
         ReportStage(5, $"Exporting {targetDisplayName} with {initialResolution.SelectedClipAssets.Count} AnimationClip(s)...");
         var exportErrors = new List<string>();
+        Exception? failureException = null;
         var currentExportPath = Path.Combine(exportPath, "export-current.txt");
         bool success = false;
         string? exportedPrimaryFile = null;
@@ -960,10 +983,25 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
+                    failureException = ex;
                     var error = $"Export Model+AnimationClips:{targetDisplayName} error";
-                    exportErrors.Add($"{error}{Environment.NewLine}{ex}");
-                    Logger.Error(error, ex);
-                    _host.StatusUpdate($"Error exporting {targetDisplayName}: {ex.Message}");
+                    var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    var recordedInHostLog = false;
+                    if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                    {
+                        var loggedCountBefore = GetHostLoggedErrorCount();
+                        using (GUILogger.SuppressInteractivePresentation())
+                        {
+                            Logger.Error(error, ex);
+                        }
+                        DiagnosticExceptionClassifier.MarkRecorded(ex);
+                        recordedInHostLog = GetHostLoggedErrorCount() > loggedCountBefore;
+                    }
+                    if (!recordedInHostLog)
+                    {
+                        exportErrors.Add($"{error}{Environment.NewLine}{DiagnosticExceptionClassifier.FormatExceptionDetails(ex)}");
+                    }
+                    _host.StatusUpdate($"Error exporting {targetDisplayName}: {compact}");
                 }
             });
         }
@@ -1000,7 +1038,14 @@ public sealed class ExportCoordinator
         {
             var status = _validation.FormatAnimatorClipsFailureStatus(errorReportPath);
             if (manageVmState) exportState.FailForGeneration(vmGeneration, status, errorReportPath);
-            opScope?.Fail(status, errorReportPath);
+            if (failureException != null)
+            {
+                opScope?.Fail(failureException, status);
+            }
+            else
+            {
+                opScope?.Fail(status, errorReportPath);
+            }
             _host.StatusUpdate(status);
         }
     }
@@ -1602,6 +1647,7 @@ public sealed class ExportCoordinator
         _host.StatusUpdate($"Exporting {Path.GetFileName(exportFile)}");
 
         var exportErrors = new List<string>();
+        Exception? failureException = null;
         bool success = false;
         bool wasCancelled = false;
         var assetsManager = _host.GetAssetsManager();
@@ -1669,10 +1715,25 @@ public sealed class ExportCoordinator
             }
             catch (Exception ex)
             {
+                failureException = ex;
                 var error = $"Export Model:{Path.GetFileName(exportFile)} error";
-                exportErrors.Add($"{error}{Environment.NewLine}{ex}");
-                Logger.Error(error, ex);
-                _host.StatusUpdate($"Error exporting merged model: {ex.Message}");
+                var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                var recordedInHostLog = false;
+                if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                {
+                    var loggedCountBefore = GetHostLoggedErrorCount();
+                    using (GUILogger.SuppressInteractivePresentation())
+                    {
+                        Logger.Error(error, ex);
+                    }
+                    DiagnosticExceptionClassifier.MarkRecorded(ex);
+                    recordedInHostLog = GetHostLoggedErrorCount() > loggedCountBefore;
+                }
+                if (!recordedInHostLog)
+                {
+                    exportErrors.Add($"{error}{Environment.NewLine}{DiagnosticExceptionClassifier.FormatExceptionDetails(ex)}");
+                }
+                _host.StatusUpdate($"Error exporting merged model: {compact}");
             }
             finally
             {
@@ -1709,7 +1770,14 @@ public sealed class ExportCoordinator
         {
             var status = _validation.FormatMergedModelFailureStatus(errorReportPath);
             if (manageVmState) exportState.FailForGeneration(vmGeneration, status, errorReportPath);
-            opScope?.Fail(new InvalidOperationException(status), status);
+            if (failureException != null)
+            {
+                opScope?.Fail(failureException, status);
+            }
+            else
+            {
+                opScope?.Fail(status, errorReportPath);
+            }
             _host.StatusUpdate(status);
         }
     }
@@ -1826,8 +1894,12 @@ public sealed class ExportCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error exporting split objects", ex);
-            var errorStatus = $"Error exporting objects: {ex.Message}";
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            var errorStatus = $"Error exporting objects: {compact}";
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                Logger.Error("Error exporting split objects", ex);
+            }
             if (manageVmState) exportState.FailForGeneration(vmGeneration, errorStatus);
             opScope?.Fail(ex, errorStatus);
             _host.StatusUpdate(errorStatus);
@@ -1942,6 +2014,7 @@ public sealed class ExportCoordinator
         bool success = false;
         string actualExportFile = exportFile!;
         string? errorMessage = null;
+        Exception? failureException = null;
         var preferFullModelGroup = target.ExportFullModelGroup || _host.GetShowFullModelGroup();
         var assetsManager = _host.GetAssetsManager();
         var previewSourceAssets = target.SelectedAsset != null ? new[] { target.SelectedAsset } : null;
@@ -1986,8 +2059,16 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
-                    errorMessage = ex.Message;
-                    Logger.Error($"Export 3D preview model failed for {target.SuggestedBaseName}", ex);
+                    failureException = ex;
+                    errorMessage = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                    {
+                        using (GUILogger.SuppressInteractivePresentation())
+                        {
+                            Logger.Error($"Export 3D preview model failed for {target.SuggestedBaseName}", ex);
+                        }
+                        DiagnosticExceptionClassifier.MarkRecorded(ex);
+                    }
                 }
             });
         }
@@ -2023,7 +2104,14 @@ public sealed class ExportCoordinator
             if (errorMessage != null)
             {
                 if (manageVmState) exportState.FailForGeneration(vmGeneration, status);
-                opScope?.Fail(status);
+                if (failureException != null)
+                {
+                    opScope?.Fail(failureException, status);
+                }
+                else
+                {
+                    opScope?.Fail(status);
+                }
             }
             else
             {
@@ -2199,6 +2287,7 @@ public sealed class ExportCoordinator
         bool success = false;
         string actualExportFile = exportFile;
         string? errorMessage = null;
+        Exception? failureException = null;
         var exportedFiles = new List<string>();
         var preferFullModelGroup = target.ExportFullModelGroup || _host.GetShowFullModelGroup();
         var assetsManager = _host.GetAssetsManager();
@@ -2261,8 +2350,16 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
-                    errorMessage = ex.Message;
-                    Logger.Error($"Batch animation export failed for {target.SuggestedBaseName}", ex);
+                    failureException = ex;
+                    errorMessage = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                    {
+                        using (GUILogger.SuppressInteractivePresentation())
+                        {
+                            Logger.Error($"Batch animation export failed for {target.SuggestedBaseName}", ex);
+                        }
+                        DiagnosticExceptionClassifier.MarkRecorded(ex);
+                    }
                 }
             });
         }
@@ -2302,7 +2399,14 @@ public sealed class ExportCoordinator
             if (errorMessage != null)
             {
                 if (manageVmState) exportState.FailForGeneration(vmGeneration, status);
-                opScope?.Fail(status);
+                if (failureException != null)
+                {
+                    opScope?.Fail(failureException, status);
+                }
+                else
+                {
+                    opScope?.Fail(status);
+                }
             }
             else
             {
@@ -3270,6 +3374,7 @@ public sealed class ExportCoordinator
 
         bool success = false;
         string? errorMessage = null;
+        Exception? failureException = null;
         try
         {
             await Task.Run(async () =>
@@ -3359,8 +3464,16 @@ public sealed class ExportCoordinator
                 }
                 catch (Exception ex)
                 {
-                    errorMessage = ex.Message;
-                    Logger.Error($"Export Model Group FBX failed for {primaryAsset.Name}", ex);
+                    failureException = ex;
+                    errorMessage = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                    if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+                    {
+                        using (GUILogger.SuppressInteractivePresentation())
+                        {
+                            Logger.Error($"Export Model Group FBX failed for {primaryAsset.Name}", ex);
+                        }
+                        DiagnosticExceptionClassifier.MarkRecorded(ex);
+                    }
                 }
             });
         }
@@ -3392,7 +3505,14 @@ public sealed class ExportCoordinator
             if (errorMessage != null)
             {
                 if (manageVmState) exportState.FailForGeneration(vmGeneration, status);
-                opScope?.Fail(status);
+                if (failureException != null)
+                {
+                    opScope?.Fail(failureException, status);
+                }
+                else
+                {
+                    opScope?.Fail(status);
+                }
             }
             else
             {
@@ -3566,9 +3686,18 @@ public sealed class ExportCoordinator
         }
         catch (Exception ex)
         {
-            exportState.Fail(ex.Message);
-            _host.StatusUpdate(ex.Message);
-            await _host.ShowErrorAsync(title, ex.Message);
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error($"{title} failed", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+            }
+            exportState.Fail(compact);
+            _host.StatusUpdate(compact);
+            await _host.ShowErrorAsync(title, compact);
         }
     }
 
@@ -3611,8 +3740,16 @@ public sealed class ExportCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error extracting files", ex);
-            var errorStatus = $"Error extracting files: {ex.Message}";
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error extracting files", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+            }
+            var errorStatus = $"Error extracting files: {compact}";
             exportState.Fail(errorStatus);
             _host.StatusUpdate(errorStatus);
         }
@@ -3656,8 +3793,16 @@ public sealed class ExportCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Error("Error extracting folder", ex);
-            var errorStatus = $"Error extracting folder: {ex.Message}";
+            var compact = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            if (!DiagnosticExceptionClassifier.IsRecorded(ex))
+            {
+                using (GUILogger.SuppressInteractivePresentation())
+                {
+                    Logger.Error("Error extracting folder", ex);
+                }
+                DiagnosticExceptionClassifier.MarkRecorded(ex);
+            }
+            var errorStatus = $"Error extracting folder: {compact}";
             exportState.Fail(errorStatus);
             _host.StatusUpdate(errorStatus);
         }
@@ -3811,8 +3956,9 @@ public sealed class ExportCoordinator
         {
             Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Unable to open folder '{path}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 }

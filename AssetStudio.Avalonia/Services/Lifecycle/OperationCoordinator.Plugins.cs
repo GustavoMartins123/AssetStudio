@@ -104,7 +104,7 @@ public sealed partial class OperationCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Plugin discovery encountered an isolated error during startup: {ex.Message}");
+                Logger.Warning($"Plugin discovery encountered an isolated error during startup: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
 
             _pluginRuntimeManager = manager;
@@ -242,7 +242,7 @@ public sealed partial class OperationCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Failed to clear SDK previewer providers during plugin runtime shutdown: {ex.Message}");
+                Logger.Warning($"Failed to clear SDK previewer providers during plugin runtime shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -254,7 +254,7 @@ public sealed partial class OperationCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {ex.Message}");
+                Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -288,7 +288,7 @@ public sealed partial class OperationCoordinator
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {ex.Message}");
+                Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
     }
@@ -309,8 +309,9 @@ public sealed partial class OperationCoordinator
         {
             sessionId = ExecutionContextProvider?.Invoke().SessionId;
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to read execution context during plugin teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
 
         if (!string.IsNullOrWhiteSpace(sessionId))
@@ -403,7 +404,7 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Warning($"SDK previewer plugin synchronization encountered an isolated error: {ex.Message}");
+            Logger.Warning($"SDK previewer plugin synchronization encountered an isolated error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -661,7 +662,7 @@ public sealed partial class OperationCoordinator
             }
             catch (Exception ex)
             {
-                return (null, $"CanAnalyze threw {ex.GetType().Name}: {ex.Message}");
+                return (null, $"CanAnalyze threw {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -710,7 +711,7 @@ public sealed partial class OperationCoordinator
                 entry.Name,
                 ExtensionOperationStatus.Faulted,
                 Report: null,
-                ErrorMessage: $"Isolated invocation fault: {ex.GetType().Name}: {ex.Message}");
+                ErrorMessage: $"Isolated invocation fault: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -730,7 +731,7 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to refresh decryption providers after plugin changes: {ex.Message}");
+            Logger.Warning($"Failed to refresh decryption providers after plugin changes: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -757,7 +758,7 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Could not read raw payload bytes for '{item.Name}': {ex.Message}");
+            Logger.Warning($"Could not read raw payload bytes for '{item.Name}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
 
         return Array.Empty<byte>();

@@ -245,8 +245,9 @@ public sealed partial class OperationCoordinator
                 return null;
             }
 
-            reportStatus?.Invoke($"IL2CPP audit failed: {ex.Message}");
-            await dialogService.ShowErrorAsync("IL2CPP Audit Failed", ex.Message);
+            string summary = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+            reportStatus?.Invoke($"IL2CPP audit failed: {summary}");
+            await dialogService.ShowErrorAsync("IL2CPP Audit Failed", summary);
             return null;
         }
     }

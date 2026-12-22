@@ -1643,8 +1643,9 @@ namespace AssetStudio.Avalonia.Services
                             PlayerPlaybackStartWallTimeField?.SetValue(player, oldWall);
                             PlayerTotalPauseTimeField?.SetValue(player, oldPause);
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            Logger.Warning($"Failed to restore video playback clock fields after seek: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
                     }
                 }
@@ -1665,8 +1666,9 @@ namespace AssetStudio.Avalonia.Services
             {
                 player.Stop();
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Video player stop faulted during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
@@ -1685,8 +1687,9 @@ namespace AssetStudio.Avalonia.Services
             {
                 player.Stop();
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Video player stop faulted during teardown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
             try
             {
@@ -2204,8 +2207,9 @@ namespace AssetStudio.Avalonia.Services
                                 info.Delete();
                             }
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            Logger.Warning($"Failed to clean up stale video preview temp file: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                         }
                     }
                 }

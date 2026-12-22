@@ -291,7 +291,7 @@ public sealed partial class OperationCoordinator
             else if (result.Report.Status == ProjectAnalysisStatus.Failed)
             {
                 string err = result.Report.ErrorMessage ?? "Project analysis failed.";
-                Logger.Warning($"Project analysis failed: {result.Report.ErrorMessage}");
+                Logger.Warning($"Project analysis failed: {err}");
                 operationScope?.Fail(err);
             }
             else
@@ -306,8 +306,12 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex)
         {
+            bool alreadyRecorded = DiagnosticExceptionClassifier.IsRecorded(ex);
             operationScope?.Fail(ex);
-            Logger.Warning($"Background project analysis failed: {ex.Message}");
+            if (!alreadyRecorded)
+            {
+                Logger.Warning($"Background project analysis failed: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
         }
         finally
         {
@@ -349,7 +353,7 @@ public sealed partial class OperationCoordinator
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to persist project analysis summary: {ex.Message}");
+            Logger.Warning($"Failed to persist project analysis summary: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 
@@ -425,7 +429,7 @@ public sealed partial class OperationCoordinator
         }
         catch (AggregateException ex)
         {
-            Logger.Warning($"Project analysis cancellation raised an error: {ex.Message}");
+            Logger.Warning($"Project analysis cancellation raised an error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
     }
 }

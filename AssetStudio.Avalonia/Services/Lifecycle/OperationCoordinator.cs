@@ -340,7 +340,7 @@ public sealed partial class OperationCoordinator : IDisposable
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Failed to cancel active operation scope: {ex.Message}");
+                Logger.Warning($"Failed to cancel active operation scope: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
