@@ -72,7 +72,7 @@ public partial class MainWindow
         PreviewSession.ClearGameObjectInspector();
         ClearPreviewOverlaysAndControls();
         ClearCurrentPreviewAssetPins();
-        if (ImagePreviewBox != null) { ImagePreviewBox.Source = null; ImagePreviewBox.IsVisible = false; }
+        if (ImagePreviewBox != null) { ClearImagePreviewBitmap(); }
         if (GLPreviewControl != null) { GLPreviewControl.StopAnimation(); GLPreviewControl.IsVisible = false; }
         if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
 

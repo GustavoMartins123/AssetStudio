@@ -21,7 +21,10 @@ namespace AssetStudio.Avalonia.Services.Lifecycle;
 public sealed record PluginManagerSession(
     PluginRuntimeManager Manager,
     PluginManagerViewModel ViewModel,
-    HashSet<string> DecryptionSnapshotBefore);
+    HashSet<string> DecryptionSnapshotBefore) : IDisposable
+{
+    public void Dispose() => ViewModel.Dispose();
+}
 
 public sealed record PluginAnalyzerWorkflowResult(
     bool HasDialog,
@@ -194,6 +197,7 @@ public sealed partial class OperationCoordinator
     {
         PluginRuntimeManager? managerToDispose;
         IPreviewProviderRegistry? registryToClear;
+        bool hasOtherActiveSessions = HasOtherActiveSessionsForPluginTeardown();
         lock (_pluginRuntimeLock)
         {
             if (_pluginRuntimeDisposed)
@@ -205,13 +209,31 @@ public sealed partial class OperationCoordinator
             managerToDispose = _pluginRuntimeManager;
             _pluginRuntimeManager = null;
             registryToClear = _previewProviderRegistry;
+            _previewProviderRegistry = null;
+            _previewerResourceBudget = null;
+            _pluginMiddlewareRegistry = null;
             _previewRegistrySynchronizer = null;
             _previewRegistrySynchronizerManager = null;
             _previewRegistrySynchronizerRegistry = null;
             _previewRegistrySynchronizerBudget = null;
         }
 
-        if (registryToClear != null && !HasOtherActiveSessionsForPluginTeardown())
+        if (hasOtherActiveSessions)
+        {
+            if (managerToDispose is not null)
+            {
+                lock (s_deferredManagersLock)
+                {
+                    s_deferredPluginManagers.Add(managerToDispose);
+                }
+
+                DrainDeferredPluginManagersIfNoActiveSessions();
+            }
+
+            return;
+        }
+
+        if (registryToClear != null)
         {
             try
             {
@@ -236,7 +258,44 @@ public sealed partial class OperationCoordinator
                 Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {ex.Message}");
             }
         }
+
+        DrainDeferredPluginManagersIfNoActiveSessions();
     }
+
+    internal static void DrainDeferredPluginManagersIfNoActiveSessions()
+    {
+        if (ActiveSessionRegistry.HasActiveSessions)
+        {
+            return;
+        }
+
+        List<PluginRuntimeManager>? managersToDispose = null;
+        lock (s_deferredManagersLock)
+        {
+            if (s_deferredPluginManagers.Count == 0 || ActiveSessionRegistry.HasActiveSessions)
+            {
+                return;
+            }
+
+            managersToDispose = new List<PluginRuntimeManager>(s_deferredPluginManagers);
+            s_deferredPluginManagers.Clear();
+        }
+
+        for (int i = 0; i < managersToDispose.Count; i++)
+        {
+            try
+            {
+                managersToDispose[i].Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {ex.Message}");
+            }
+        }
+    }
+
+    private static readonly object s_deferredManagersLock = new();
+    private static readonly List<PluginRuntimeManager> s_deferredPluginManagers = new();
 
     private bool HasOtherActiveSessionsForPluginTeardown()
     {

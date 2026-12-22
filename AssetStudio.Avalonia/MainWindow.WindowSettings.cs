@@ -21,6 +21,9 @@ public partial class MainWindow
     private void ResetForm()
     {
         BeginProjectSessionTransition(projectContext?.Project.ProjectRoot);
+        _workspaceTabCoordinator?.CancelPendingActivation();
+        CancelLazySceneHierarchyOperations();
+        CancelProgressiveScan();
         ViewModel.LoadingService.StopIndexing();
         CancelProjectAnalysis();
         HideProjectAnalysisBanner();
@@ -29,6 +32,16 @@ public partial class MainWindow
         _referencesRequestCoordinator.CancelCurrent();
         _scriptRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
+        _scene3DCoordinator?.SuspendForHiddenTab();
+        StopScene3DShaderFrameLoop();
+        _scene3DAnimationTimer?.Stop();
+        _live2DPreviewTimer?.Stop();
+        _particlePreviewTimer?.Stop();
+        _2dAnimTimer?.Stop();
+        _audioTimer?.Stop();
+        _ffmpegVideoTimer?.Stop();
+        avatarPreviewSettingsSaveTimer?.Stop();
+        AssetStudio.Modding.ProjectPreviewCache.CancelAndDrainForProject(GetCurrentCacheFolderPath());
         _animationRigPreviewCache.Clear();
         ClearPreparedCompositePreviewCache();
         treeSearchSession.Invalidate();
@@ -37,12 +50,15 @@ public partial class MainWindow
         VideoReset(clearTempCache: true);
         StopScene3DShaderView(synchronousDispose: true);
         ClearPreview();
+        DisposeLive2DDisplayBitmap();
+        DisposePendingPostedBitmaps();
         ResetAssetGalleryThumbnails();
         ReleaseGlPreviewResources();
         _sqliteCache.ReleaseReadConnections();
         assetsManager.DecompressionCache = null;
         assetsManager.InstanceCacheDirectory = string.Empty;
-        _projectSessionScope?.ShaderSceneCache.Clear();
+        var hasOtherSessions = ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope);
+        _projectSessionScope?.ShaderSceneCache.Clear(clearSharedSegmentCache: !hasOtherSessions);
         lock (preloaderLock)
         {
             preloaderCts?.Cancel();
@@ -52,7 +68,7 @@ public partial class MainWindow
         }
         ResetPreviewRelationCaches();
         Volatile.Write(ref _spriteDependenciesLoadedFor, null);
-        if (!ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope))
+        if (!hasOtherSessions)
         {
             BundleFile.CacheDirectory = "";
             SpriteHelper.ClearAtlasCache();

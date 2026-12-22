@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Threading;
 using Avalonia.Threading;
@@ -13,7 +14,19 @@ namespace AssetStudio.Avalonia;
 public partial class MainWindow
 {
     private readonly MediaPreviewCoordinator _mediaPreview = new();
+    private readonly ConcurrentDictionary<global::Avalonia.Media.Imaging.Bitmap, byte> _pendingPostedBitmaps = new(global::System.Collections.Generic.ReferenceEqualityComparer.Instance);
     private Sprite? _spriteDependenciesLoadedFor;
+
+    private void DisposePendingPostedBitmaps()
+    {
+        foreach (var bitmap in _pendingPostedBitmaps.Keys)
+        {
+            if (_pendingPostedBitmaps.TryRemove(bitmap, out _))
+            {
+                try { bitmap.Dispose(); } catch { }
+            }
+        }
+    }
 
     private void PreviewTexture2D(AssetItem assetItem, Texture2D m_Texture2D)
     {
@@ -197,8 +210,23 @@ public partial class MainWindow
         string infoText, string statusText, bool clearLoading = true, bool updateCacheBadge = false, bool fromCache = false, string? sourceKind = null)
     {
         if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) { bitmap.Dispose(); return; }
+        _pendingPostedBitmaps[bitmap] = 0;
+        if (IsWindowClosingOrClosed)
+        {
+            if (_pendingPostedBitmaps.TryRemove(bitmap, out _))
+            {
+                try { bitmap.Dispose(); } catch { }
+            }
+            return;
+        }
+
         Dispatcher.UIThread.Post(() =>
         {
+            if (!_pendingPostedBitmaps.TryRemove(bitmap, out _))
+            {
+                return;
+            }
+
             if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) { bitmap.Dispose(); return; }
             if (clearLoading) PreviewSession.IsLoading = false;
             ReplaceImagePreviewBitmap(bitmap, showImageBox: true);

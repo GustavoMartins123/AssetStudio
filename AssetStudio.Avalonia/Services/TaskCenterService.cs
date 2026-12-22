@@ -279,7 +279,7 @@ public sealed class TaskCenterTaskHandle : IDisposable
     }
 }
 
-public sealed class TaskCenterService : IDisposable
+public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 {
     private readonly object _syncRoot = new();
     private readonly object _notifyLock = new();
@@ -1646,17 +1646,78 @@ public sealed class TaskCenterService : IDisposable
 
     public void Dispose()
     {
+        var workers = BeginDisposeCore(out var disposeCts);
+        if (workers == null)
+        {
+            return;
+        }
+
+        if (workers.Length > 0)
+        {
+            var allWorkers = Task.WhenAll(workers);
+            if (allWorkers.IsCompleted)
+            {
+                AsyncTaskObserver.Observe(allWorkers, "TaskCenterService.Workers");
+                DisposeQuietly(disposeCts);
+            }
+            else
+            {
+                _ = allWorkers.ContinueWith(
+                    static (completed, state) =>
+                    {
+                        AsyncTaskObserver.Observe(completed, "TaskCenterService.Workers");
+                        DisposeQuietly((CancellationTokenSource)state!);
+                    },
+                    disposeCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+        else
+        {
+            DisposeQuietly(disposeCts);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        var workers = BeginDisposeCore(out var disposeCts);
+        if (workers == null)
+        {
+            return;
+        }
+
+        if (workers.Length > 0)
+        {
+            var allWorkers = Task.WhenAll(workers);
+            try
+            {
+                await allWorkers.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogWarningSafe("TaskCenterService worker faulted during async dispose.", ex);
+            }
+        }
+
+        DisposeQuietly(disposeCts);
+    }
+
+    private Task[]? BeginDisposeCore(out CancellationTokenSource disposeCts)
+    {
         List<CancellationTokenSource> ctsToDispose;
         List<ConcurrencyLease> readyLeasesToDispose;
         List<Action> cancelQueuedCallbacks;
         List<TaskCompletionSource<ReadyWorkItem?>> idleWaiters;
         Task[]? workers;
+        disposeCts = _disposeCts;
 
         lock (_syncRoot)
         {
             if (_disposed)
             {
-                return;
+                return null;
             }
 
             _disposed = true;
@@ -1730,7 +1791,7 @@ public sealed class TaskCenterService : IDisposable
         }
 
         TaskChanged = null;
-        CancelSafely(_disposeCts);
+        CancelSafely(disposeCts);
 
         for (var i = 0; i < idleWaiters.Count; i++)
         {
@@ -1752,33 +1813,7 @@ public sealed class TaskCenterService : IDisposable
             DisposeQuietly(ctsToDispose[i]);
         }
 
-        if (workers != null && workers.Length > 0)
-        {
-            var allWorkers = Task.WhenAll(workers);
-            if (allWorkers.IsCompleted)
-            {
-                AsyncTaskObserver.Observe(allWorkers, "TaskCenterService.Workers");
-                DisposeQuietly(_disposeCts);
-            }
-            else
-            {
-                var disposeCts = _disposeCts;
-                _ = allWorkers.ContinueWith(
-                    static (completed, state) =>
-                    {
-                        AsyncTaskObserver.Observe(completed, "TaskCenterService.Workers");
-                        DisposeQuietly((CancellationTokenSource)state!);
-                    },
-                    disposeCts,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-            }
-        }
-        else
-        {
-            DisposeQuietly(_disposeCts);
-        }
+        return workers ?? Array.Empty<Task>();
     }
 
     private bool CancelTaskCore(string taskId, bool force, OperationOutcomeKind outcome, string? detail)

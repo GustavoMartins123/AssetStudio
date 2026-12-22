@@ -1254,6 +1254,22 @@ namespace AssetStudio.Avalonia.ViewModels
             });
         }
 
+        public void ClearHandlers()
+        {
+            ModeActivatedAsync = null;
+            ExpandLazySceneHandlerAsync = null;
+            RefreshHandlerAsync = null;
+            ExportSelectedSceneHandlerAsync = null;
+            ExportSelectedSceneUnityProjectHandlerAsync = null;
+            ExportSelectedSceneUnityPackageHandlerAsync = null;
+            PreviewSelectedScene3DHandlerAsync = null;
+            PreviewSelectedUiHandlerAsync = null;
+            PreviewSelectedParticlesHandlerAsync = null;
+            ShowContainerAssetInListHandlerAsync = null;
+            CopyContainerPathHandlerAsync = null;
+            ExportContainerAssetHandlerAsync = null;
+        }
+
         private Task ExecuteRefreshAsync()
         {
             return RefreshHandlerAsync != null ? RefreshHandlerAsync() : Task.CompletedTask;

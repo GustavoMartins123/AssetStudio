@@ -68,9 +68,10 @@ public partial class MainWindow : IWorkspaceTabHost
 
     private void TeardownWorkspaceTabs()
     {
-        if (_workspaceTabCoordinator != null)
+        var coordinator = Interlocked.Exchange(ref _workspaceTabCoordinator, null);
+        if (coordinator != null)
         {
-            _workspaceTabCoordinator.Dispose();
+            coordinator.Dispose();
         }
         else
         {

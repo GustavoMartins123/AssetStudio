@@ -73,7 +73,11 @@ public partial class MainWindow
     private void Apply2DAnimationFrameSelection(TwoDAnimationFrameSelection selection)
     {
         if (!_2dAnimBitmaps.TryGetValue(selection.Asset, out var bitmap)) return;
-        if (ImagePreviewBox != null && !ReferenceEquals(_2dAnimCurrentBitmap, bitmap)) { _2dAnimCurrentBitmap = bitmap; ImagePreviewBox.Source = bitmap; }
+        if (ImagePreviewBox != null && !ReferenceEquals(_2dAnimCurrentBitmap, bitmap))
+        {
+            _2dAnimCurrentBitmap = bitmap;
+            ReplaceImagePreviewBitmap(bitmap, showImageBox: true);
+        }
         Update2DAnimationImageLayout();
         UpdateAnimationPlaybackFrame(selection.FrameIndex, selection.TotalFrames, selection.LoopTimeSeconds);
     }
@@ -96,7 +100,7 @@ public partial class MainWindow
     {
         var wasActive = _animatorAnimationPreviewCoordinator.Reset2DAnimationSession();
         if (_2dAnimTimer != null) { _2dAnimTimer.Stop(); _2dAnimTimer.Tick -= On2DAnimTimerTick; _2dAnimTimer = null; }
-        if (wasActive && ImagePreviewBox != null) ImagePreviewBox.Source = null;
+        if (wasActive && ImagePreviewBox != null) ClearImagePreviewBitmap();
         _2dAnimCurrentBitmap = null;
         foreach (var bitmap in _2dAnimBitmaps.Values.Distinct()) bitmap.Dispose();
         _2dAnimBitmaps.Clear();

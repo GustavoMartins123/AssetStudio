@@ -66,6 +66,9 @@ public partial class MainWindow : IScene3DInteractionHost
         if (GLPreviewControl != null)
         {
             GLPreviewControl.Scene3DObjectPicked -= OnScene3DObjectPicked;
+            GLPreviewControl.Scene3DResolveTerrainData = null;
+            GLPreviewControl.Scene3DResolveMeshForDebug = null;
+            GLPreviewControl.Scene3DGpuPickAsync = null;
             GLPreviewControl.Scene3DBeginLazyResolveScope = null;
         }
 

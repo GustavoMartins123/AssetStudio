@@ -6,6 +6,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -101,6 +102,8 @@ public sealed class AssetSelectionCoordinator : IDisposable
     private readonly ConcurrentDictionary<string, long> _galleryInFlightKeys = new(StringComparer.Ordinal);
     private readonly object _gallerySessionLock = new();
     private readonly object _galleryCtsLock = new();
+    private static readonly object s_loopOwnedSearchDebounceMarker = new();
+    private readonly ConditionalWeakTable<CancellationTokenSource, object> _loopOwnedSearchDebounces = new();
     private CancellationTokenSource? _listSearchDebounce;
     private CancellationTokenSource? _galleryDecodeCts = new();
     private VirtualAssetGalleryRowList? _galleryRowList;
@@ -133,7 +136,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
             var previous = Interlocked.Exchange(ref _listSearchDebounce, value);
             if (previous != null && !ReferenceEquals(previous, value))
             {
-                CancelQuietly(previous);
+                CancelOrDisposePreviousSearchDebounce(previous);
             }
         }
     }
@@ -141,7 +144,22 @@ public sealed class AssetSelectionCoordinator : IDisposable
     public void CancelAndDisposeSearchDebounce()
     {
         var previous = Interlocked.Exchange(ref _listSearchDebounce, null);
-        CancelQuietly(previous);
+        if (previous != null)
+        {
+            CancelOrDisposePreviousSearchDebounce(previous);
+        }
+    }
+
+    private void CancelOrDisposePreviousSearchDebounce(CancellationTokenSource previous)
+    {
+        if (_loopOwnedSearchDebounces.TryGetValue(previous, out _))
+        {
+            CancelQuietly(previous);
+        }
+        else
+        {
+            CancelAndDisposeQuietly(previous);
+        }
     }
 
     private static void CancelQuietly(CancellationTokenSource? cts)
@@ -152,6 +170,17 @@ public sealed class AssetSelectionCoordinator : IDisposable
         }
 
         try { cts.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private static void CancelAndDisposeQuietly(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
+        }
+
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public bool IsGallerySuspendedForHiddenTab => _isGallerySuspendedForHiddenTab;
@@ -175,8 +204,12 @@ public sealed class AssetSelectionCoordinator : IDisposable
         _host.PrioritizeUserInteraction();
         var debounce = new CancellationTokenSource();
         var token = debounce.Token;
+        _loopOwnedSearchDebounces.Add(debounce, s_loopOwnedSearchDebounceMarker);
         var previous = Interlocked.Exchange(ref _listSearchDebounce, debounce);
-        CancelQuietly(previous);
+        if (previous != null)
+        {
+            CancelOrDisposePreviousSearchDebounce(previous);
+        }
         try
         {
             await Task.Delay(delayMilliseconds, token);
@@ -192,6 +225,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
         finally
         {
             Interlocked.CompareExchange(ref _listSearchDebounce, null, debounce);
+            _loopOwnedSearchDebounces.Remove(debounce);
             try { debounce.Dispose(); } catch (ObjectDisposedException) { }
         }
     }

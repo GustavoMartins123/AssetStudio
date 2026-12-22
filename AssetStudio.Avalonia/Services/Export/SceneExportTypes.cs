@@ -32,6 +32,7 @@ public class SceneCandidateBinding
 
 public sealed class SceneExportMemoryCleanupScope : IDisposable
 {
+    private const int DefaultMemoryLimitPercent = 90;
     private readonly AssetsManager _assetsManager;
     private readonly Func<HashSet<SerializedFile>> _collectPinnedFiles;
     private readonly Action<IReadOnlyCollection<SerializedFile>>? _onFilesUnloaded;
@@ -92,8 +93,19 @@ public sealed class SceneExportMemoryCleanupScope : IDisposable
             }
 
             SkiaSharp.SKGraphics.PurgeAllCaches();
-            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            var limitPercent = GetConfiguredMemoryLimitPercent();
+            if (limitPercent < 100)
+            {
+                var gcInfo = GC.GetGCMemoryInfo();
+                if (gcInfo.HighMemoryLoadThresholdBytes > 0 && gcInfo.MemoryLoadBytes > 0)
+                {
+                    var loadPercent = (int)Math.Ceiling(gcInfo.MemoryLoadBytes * 100d / gcInfo.HighMemoryLoadThresholdBytes);
+                    if (loadPercent >= limitPercent)
+                    {
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                    }
+                }
+            }
         }
         catch
         {
@@ -160,6 +172,17 @@ public sealed class SceneExportMemoryCleanupScope : IDisposable
         }
 
         return pinned;
+    }
+
+    private static int GetConfiguredMemoryLimitPercent()
+    {
+        var configured = Environment.GetEnvironmentVariable("ASSETSTUDIO_MEMORY_LIMIT_PERCENT");
+        if (int.TryParse(configured, out var parsed) && parsed > 0)
+        {
+            return Math.Min(parsed, 100);
+        }
+
+        return DefaultMemoryLimitPercent;
     }
 
     private void UnloadExportAddedFiles(HashSet<SerializedFile> protectedFiles)

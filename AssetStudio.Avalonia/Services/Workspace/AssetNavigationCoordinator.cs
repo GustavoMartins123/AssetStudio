@@ -94,6 +94,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
         private readonly SemaphoreSlim _lazySceneLoadGate = new(1, 1);
         private readonly object _inFlightLazySceneLoadsLock = new();
         private readonly Dictionary<GameObjectNode, Task> _inFlightLazySceneLoads = new(ReferenceEqualityComparer.Instance);
+        private readonly List<Task> _inFlightRefreshTasks = new();
         private CancellationTokenSource? _lazySceneHierarchyCts;
         private long _containersIndexSessionId = -1;
         private int _containersIndexAssetCount = -1;
@@ -128,6 +129,40 @@ namespace AssetStudio.Avalonia.Services.Workspace
             }
         }
 
+        public IReadOnlyList<Task> GetInFlightTasksSnapshot()
+        {
+            lock (_inFlightLazySceneLoadsLock)
+            {
+                if (_inFlightLazySceneLoads.Count == 0 && _inFlightRefreshTasks.Count == 0)
+                {
+                    return Array.Empty<Task>();
+                }
+
+                var tasks = new List<Task>(_inFlightLazySceneLoads.Count + _inFlightRefreshTasks.Count);
+                foreach (var task in _inFlightLazySceneLoads.Values)
+                {
+                    if (!task.IsCompleted)
+                    {
+                        tasks.Add(task);
+                    }
+                }
+
+                for (var i = _inFlightRefreshTasks.Count - 1; i >= 0; i--)
+                {
+                    if (_inFlightRefreshTasks[i].IsCompleted)
+                    {
+                        _inFlightRefreshTasks.RemoveAt(i);
+                    }
+                    else
+                    {
+                        tasks.Add(_inFlightRefreshTasks[i]);
+                    }
+                }
+
+                return tasks;
+            }
+        }
+
         public void CancelLazySceneHierarchyOperations()
         {
             var previous = Interlocked.Exchange(ref _lazySceneHierarchyCts, null);
@@ -140,8 +175,6 @@ namespace AssetStudio.Avalonia.Services.Workspace
                 catch (ObjectDisposedException)
                 {
                 }
-
-                previous.Dispose();
             }
 
             _containersIndexSessionId = -1;
@@ -149,10 +182,6 @@ namespace AssetStudio.Avalonia.Services.Workspace
             _lazySceneHierarchyPendingRefresh = false;
             _lazySceneHierarchyLoadedSessionId = -1;
             _lazySceneHierarchyFullScanIndexCount = -1;
-            lock (_inFlightLazySceneLoadsLock)
-            {
-                _inFlightLazySceneLoads.Clear();
-            }
             _hydratedLazySceneLru.Clear();
             Interlocked.Increment(ref _containerPreviewRequestId);
         }
@@ -173,7 +202,13 @@ namespace AssetStudio.Avalonia.Services.Workspace
             var existing = Volatile.Read(ref _lazySceneHierarchyCts);
             if (existing != null && !existing.IsCancellationRequested)
             {
-                return existing.Token;
+                try
+                {
+                    return existing.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
 
             var created = new CancellationTokenSource();
@@ -187,7 +222,6 @@ namespace AssetStudio.Avalonia.Services.Workspace
                 catch (ObjectDisposedException)
                 {
                 }
-                old.Dispose();
             }
 
             return created.Token;
@@ -398,6 +432,17 @@ namespace AssetStudio.Avalonia.Services.Workspace
                     _host.LogWarning($"Failed to populate lazy Scene Hierarchy: {ex.Message}");
                 }
             }, token);
+            lock (_inFlightLazySceneLoadsLock)
+            {
+                for (var i = _inFlightRefreshTasks.Count - 1; i >= 0; i--)
+                {
+                    if (_inFlightRefreshTasks[i].IsCompleted)
+                    {
+                        _inFlightRefreshTasks.RemoveAt(i);
+                    }
+                }
+                _inFlightRefreshTasks.Add(refreshTask);
+            }
             AsyncTaskObserver.Observe(refreshTask, "refresh-lazy-scene-hierarchy");
         }
 

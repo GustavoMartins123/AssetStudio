@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Models;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.OpenGl;
@@ -74,35 +75,12 @@ public partial class MainWindow : ISceneRenderingHost
 
         _scene3DShaderHooksAttached = true;
         SceneRendering.State.ShaderEnabledFlag = ViewModel.Scene3DPreview.IsShaderViewEnabled;
-        ViewModel.Scene3DPreview.ShaderViewToggled += enabled => SceneRendering.OnShaderViewToggled(enabled);
-        ViewModel.Scene3DPreview.ShaderViewSceneResetRequested += () => SceneRendering.OnSceneResetRequested();
-        ViewModel.Scene3DPreview.ShaderOptionsChanged += () => SceneRendering.OnOptionsChanged();
-        ViewModel.Scene3DPreview.MeshDebugModeChanged += _ => SceneRendering.OnOptionsChanged();
-        ViewModel.Scene3DPreview.WalkModeChanged += enabled =>
-        {
-            GLPreviewControl?.SyncScene3DSettingsFromViewModel();
-            if (ViewModel.Scene3DPreview.IsShaderViewEnabled)
-            {
-                SceneRendering.OnOptionsChanged();
-            }
-            if (enabled)
-            {
-                Dispatcher.UIThread.Post(() => GLPreviewControl?.Focus(), DispatcherPriority.Input);
-            }
-        };
-        ViewModel.Scene3DPreview.WalkSettingsChanged += () =>
-        {
-            if (ViewModel.Scene3DPreview.IsWalkModeEnabled)
-            {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (ViewModel.Scene3DPreview.IsWalkModeEnabled)
-                    {
-                        GLPreviewControl?.Focus();
-                    }
-                }, DispatcherPriority.Input);
-            }
-        };
+        ViewModel.Scene3DPreview.ShaderViewToggled += OnScene3DShaderViewToggled;
+        ViewModel.Scene3DPreview.ShaderViewSceneResetRequested += OnScene3DShaderViewSceneResetRequested;
+        ViewModel.Scene3DPreview.ShaderOptionsChanged += OnScene3DShaderOptionsChanged;
+        ViewModel.Scene3DPreview.MeshDebugModeChanged += OnScene3DMeshDebugModeChanged;
+        ViewModel.Scene3DPreview.WalkModeChanged += OnScene3DWalkModeChanged;
+        ViewModel.Scene3DPreview.WalkSettingsChanged += OnScene3DWalkSettingsChanged;
         EnsureScene3DShaderGlHooksAttached();
 
         if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.IsShaderViewEnabled)
@@ -110,6 +88,59 @@ public partial class MainWindow : ISceneRenderingHost
             StartScene3DShaderView();
         }
     }
+
+    private void UnwireScene3DShaderViewHooks()
+    {
+        if (_scene3DShaderHooksAttached)
+        {
+            _scene3DShaderHooksAttached = false;
+            ViewModel.Scene3DPreview.ShaderViewToggled -= OnScene3DShaderViewToggled;
+            ViewModel.Scene3DPreview.ShaderViewSceneResetRequested -= OnScene3DShaderViewSceneResetRequested;
+            ViewModel.Scene3DPreview.ShaderOptionsChanged -= OnScene3DShaderOptionsChanged;
+            ViewModel.Scene3DPreview.MeshDebugModeChanged -= OnScene3DMeshDebugModeChanged;
+            ViewModel.Scene3DPreview.WalkModeChanged -= OnScene3DWalkModeChanged;
+            ViewModel.Scene3DPreview.WalkSettingsChanged -= OnScene3DWalkSettingsChanged;
+        }
+
+        UnwireScene3DShaderGlHooks();
+        StopAndDetachScene3DShaderTimer();
+    }
+
+    private void OnScene3DShaderViewToggled(bool enabled) => _sceneRenderingCoordinator?.OnShaderViewToggled(enabled);
+    private void OnScene3DShaderViewSceneResetRequested() => _sceneRenderingCoordinator?.OnSceneResetRequested();
+    private void OnScene3DShaderOptionsChanged() => _sceneRenderingCoordinator?.OnOptionsChanged();
+    private void OnScene3DMeshDebugModeChanged(Scene3DMeshDebugMode _) => _sceneRenderingCoordinator?.OnOptionsChanged();
+
+    private void OnScene3DWalkModeChanged(bool enabled)
+    {
+        GLPreviewControl?.SyncScene3DSettingsFromViewModel();
+        if (ViewModel.Scene3DPreview.IsShaderViewEnabled)
+        {
+            _sceneRenderingCoordinator?.OnOptionsChanged();
+        }
+        if (enabled)
+        {
+            Dispatcher.UIThread.Post(() => GLPreviewControl?.Focus(), DispatcherPriority.Input);
+        }
+    }
+
+    private void OnScene3DWalkSettingsChanged()
+    {
+        if (ViewModel.Scene3DPreview.IsWalkModeEnabled)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ViewModel.Scene3DPreview.IsWalkModeEnabled)
+                {
+                    GLPreviewControl?.Focus();
+                }
+            }, DispatcherPriority.Input);
+        }
+    }
+
+    private void OnSceneShaderLiveUpdateRequested() => _sceneRenderingCoordinator?.OnLiveUpdateRequested();
+    private TerrainData? ResolveScene3DTerrainDataEphemeral(string sourceFileName, long pathId) => _sceneRenderingCoordinator?.ResolveTerrainDataEphemeral(sourceFileName, pathId);
+    private Mesh? ResolveScene3DMeshForDebugEphemeral(Scene3DUniqueMesh unique) => _sceneRenderingCoordinator?.ResolveMeshForDebugEphemeral(unique);
 
     private void EnsureScene3DShaderGlHooksAttached()
     {
@@ -119,12 +150,41 @@ public partial class MainWindow : ISceneRenderingHost
         }
 
         _scene3DShaderGlHooksAttached = true;
-        GLPreviewControl.SceneShaderLiveUpdateRequested += () => SceneRendering.OnLiveUpdateRequested();
+        GLPreviewControl.SceneShaderLiveUpdateRequested += OnSceneShaderLiveUpdateRequested;
         GLPreviewControl.Scene3DMeshBatchReceived += OnScene3DShaderStreamedMeshBatch;
         GLPreviewControl.Scene3DGlFallbackSyncRequested += OnScene3DGlFallbackSyncRequested;
         GLPreviewControl.Scene3DGpuPickAsync = PickScene3DItemOnGpuAsync;
-        GLPreviewControl.Scene3DResolveTerrainData = (sf, pid) => SceneRendering.ResolveTerrainDataEphemeral(sf, pid);
-        GLPreviewControl.Scene3DResolveMeshForDebug = unique => SceneRendering.ResolveMeshForDebugEphemeral(unique);
+        GLPreviewControl.Scene3DResolveTerrainData = ResolveScene3DTerrainDataEphemeral;
+        GLPreviewControl.Scene3DResolveMeshForDebug = ResolveScene3DMeshForDebugEphemeral;
+    }
+
+    private void UnwireScene3DShaderGlHooks()
+    {
+        if (!_scene3DShaderGlHooksAttached)
+        {
+            return;
+        }
+
+        _scene3DShaderGlHooksAttached = false;
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.SceneShaderLiveUpdateRequested -= OnSceneShaderLiveUpdateRequested;
+            GLPreviewControl.Scene3DMeshBatchReceived -= OnScene3DShaderStreamedMeshBatch;
+            GLPreviewControl.Scene3DGlFallbackSyncRequested -= OnScene3DGlFallbackSyncRequested;
+            GLPreviewControl.Scene3DGpuPickAsync = null;
+            GLPreviewControl.Scene3DResolveTerrainData = null;
+            GLPreviewControl.Scene3DResolveMeshForDebug = null;
+        }
+    }
+
+    private void StopAndDetachScene3DShaderTimer()
+    {
+        if (_scene3DShaderTimer != null)
+        {
+            _scene3DShaderTimer.Stop();
+            _scene3DShaderTimer.Tick -= OnScene3DShaderTimerTick;
+            _scene3DShaderTimer = null;
+        }
     }
 
     private async Task<MeshPreviewControl.Scene3DGpuPickOutcome?> PickScene3DItemOnGpuAsync(
@@ -301,27 +361,29 @@ public partial class MainWindow : ISceneRenderingHost
     private DispatcherTimer CreateScene3DShaderTimer()
     {
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Scene3DShaderViewIntervalMs) };
-        timer.Tick += (_, _) =>
+        timer.Tick += OnScene3DShaderTimerTick;
+        return timer;
+    }
+
+    private void OnScene3DShaderTimerTick(object? sender, EventArgs e)
+    {
+        if (IsWindowClosingOrClosed || _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab == true)
         {
-            if (IsWindowClosingOrClosed || _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab == true)
-            {
-                timer.Stop();
-                return;
-            }
+            _scene3DShaderTimer?.Stop();
+            return;
+        }
 
-            if (TopLevel.GetTopLevel(this) != null)
-            {
-                timer.Stop();
-                EnsureScene3DShaderFrameLoopRunning();
-                GLPreviewControl?.StepActiveNavigationFrameFromHost();
-                TickScene3DShaderView();
-                return;
-            }
-
+        if (TopLevel.GetTopLevel(this) != null)
+        {
+            _scene3DShaderTimer?.Stop();
+            EnsureScene3DShaderFrameLoopRunning();
             GLPreviewControl?.StepActiveNavigationFrameFromHost();
             TickScene3DShaderView();
-        };
-        return timer;
+            return;
+        }
+
+        GLPreviewControl?.StepActiveNavigationFrameFromHost();
+        TickScene3DShaderView();
     }
 
     private Scene3DDisplayMode GetActiveScene3DDisplayMode()

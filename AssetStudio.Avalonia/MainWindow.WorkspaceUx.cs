@@ -56,7 +56,8 @@ public partial class MainWindow : IWorkspaceHost
             if (AssetListDataGrid != null) AssetListDataGrid.SelectionChanged -= OnWorkspaceUxAssetSelectionChanged;
         }
 
-        _workspaceCoordinator?.Dispose();
+        var coordinator = System.Threading.Interlocked.Exchange(ref _workspaceCoordinator, null);
+        coordinator?.Dispose();
     }
 
     internal Task OpenEnhancedCommandPaletteAsync(string initialQuery = "")

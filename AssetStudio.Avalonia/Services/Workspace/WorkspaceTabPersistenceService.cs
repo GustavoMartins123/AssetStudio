@@ -53,6 +53,7 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
     private CancellationTokenSource? _saveDelayCts;
     private Task? _backgroundSaveTask;
     private long _saveDueTickMs;
+    private int _activeFlushWaiters;
     private int _completedBackgroundSaveCount;
     private TimeSpan _saveDebounceDelay = TimeSpan.FromMilliseconds(120);
     private bool _hadPersistedTabsForActiveProject;
@@ -138,22 +139,33 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
                 _pendingSaveSnapshot = null;
             }
 
+            _activeFlushWaiters++;
             _saveDueTickMs = 0;
             delayCtsToCancel = _saveDelayCts;
             _saveDelayCts = null;
             activeTask = _backgroundSaveTask;
         }
 
-        CancelAndDisposeDelayCts(delayCtsToCancel);
-        if (activeTask != null)
+        try
         {
-            try
+            CancelDelayCts(delayCtsToCancel);
+            if (activeTask != null)
             {
-                activeTask.GetAwaiter().GetResult();
+                try
+                {
+                    activeTask.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Background workspace tab save failed before immediate save: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+        }
+        finally
+        {
+            lock (_saveSync)
             {
-                Logger.Warning($"Background workspace tab save failed before immediate save: {ex.Message}");
+                _activeFlushWaiters--;
             }
         }
         _store.SaveProjectWorkspaceTabsState(projectKey, contexts, activeTabId);
@@ -204,22 +216,33 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
         CancellationTokenSource? delayCtsToCancel;
         lock (_saveSync)
         {
+            _activeFlushWaiters++;
             _saveDueTickMs = 0;
             delayCtsToCancel = _saveDelayCts;
             _saveDelayCts = null;
             activeTask = _backgroundSaveTask;
         }
 
-        CancelAndDisposeDelayCts(delayCtsToCancel);
-        if (activeTask != null)
+        try
         {
-            try
+            CancelDelayCts(delayCtsToCancel);
+            if (activeTask != null)
             {
-                activeTask.GetAwaiter().GetResult();
+                try
+                {
+                    activeTask.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Background workspace tab save failed during flush: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+        }
+        finally
+        {
+            lock (_saveSync)
             {
-                Logger.Warning($"Background workspace tab save failed during flush: {ex.Message}");
+                _activeFlushWaiters--;
             }
         }
 
@@ -254,26 +277,37 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
         CancellationTokenSource? delayCtsToCancel;
         lock (_saveSync)
         {
+            _activeFlushWaiters++;
             _saveDueTickMs = 0;
             delayCtsToCancel = _saveDelayCts;
             _saveDelayCts = null;
             activeTask = _backgroundSaveTask;
         }
 
-        CancelAndDisposeDelayCts(delayCtsToCancel);
-        if (activeTask != null)
+        try
         {
-            try
+            CancelDelayCts(delayCtsToCancel);
+            if (activeTask != null)
             {
-                await activeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await activeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Background workspace tab save failed during async flush: {ex.Message}");
+                }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        }
+        finally
+        {
+            lock (_saveSync)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Background workspace tab save failed during async flush: {ex.Message}");
+                _activeFlushWaiters--;
             }
         }
 
@@ -302,91 +336,147 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
 
     private async Task RunBackgroundSaveLoopAsync()
     {
-        while (true)
+        CancellationTokenSource? ownedDelayCts = null;
+        try
         {
-            CancellationToken delayToken;
-            CancellationTokenSource? previousDelayCts = null;
-            long remainingMs;
-            lock (_saveSync)
+            while (true)
             {
-                if (_pendingSaveSnapshot == null)
+                CancellationToken delayToken;
+                CancellationTokenSource? previousDelayCts = null;
+                CancellationTokenSource? nextDelayCts = null;
+                long remainingMs;
+                lock (_saveSync)
                 {
-                    _backgroundSaveTask = null;
-                    previousDelayCts = _saveDelayCts;
-                    _saveDelayCts = null;
-                    remainingMs = -1;
-                    delayToken = CancellationToken.None;
-                }
-                else
-                {
-                    remainingMs = _saveDueTickMs - Environment.TickCount64;
-                    if (remainingMs > 0)
+                    if (_pendingSaveSnapshot == null)
                     {
+                        _backgroundSaveTask = null;
                         previousDelayCts = _saveDelayCts;
-                        var nextDelayCts = new CancellationTokenSource();
-                        _saveDelayCts = nextDelayCts;
-                        delayToken = nextDelayCts.Token;
+                        _saveDelayCts = null;
+                        remainingMs = -1;
+                        delayToken = CancellationToken.None;
                     }
                     else
                     {
-                        delayToken = CancellationToken.None;
+                        remainingMs = (_activeFlushWaiters > 0 || IsDisposed)
+                            ? 0
+                            : _saveDueTickMs - Environment.TickCount64;
+                        if (remainingMs > 0)
+                        {
+                            previousDelayCts = _saveDelayCts;
+                            nextDelayCts = new CancellationTokenSource();
+                            _saveDelayCts = nextDelayCts;
+                            delayToken = nextDelayCts.Token;
+                        }
+                        else
+                        {
+                            delayToken = CancellationToken.None;
+                        }
                     }
                 }
-            }
 
-            if (previousDelayCts != null)
-            {
-                CancelAndDisposeDelayCts(previousDelayCts);
-            }
-
-            if (remainingMs < 0)
-            {
-                return;
-            }
-
-            if (remainingMs > 0)
-            {
-                try
+                if (previousDelayCts != null)
                 {
-                    await Task.Delay((int)Math.Min(remainingMs, int.MaxValue), delayToken).ConfigureAwait(false);
+                    CancelDelayCts(previousDelayCts);
+                    DisposeDelayCts(previousDelayCts);
+                    if (ReferenceEquals(previousDelayCts, ownedDelayCts))
+                    {
+                        ownedDelayCts = null;
+                    }
                 }
-                catch (OperationCanceledException)
-                {
-                }
-                continue;
-            }
 
-            PendingTabSaveSnapshot? toWrite;
-            lock (_saveSync)
-            {
-                if (_pendingSaveSnapshot == null)
+                if (nextDelayCts != null)
                 {
-                    _backgroundSaveTask = null;
+                    if (ownedDelayCts != null && !ReferenceEquals(ownedDelayCts, nextDelayCts))
+                    {
+                        DisposeDelayCts(ownedDelayCts);
+                    }
+
+                    ownedDelayCts = nextDelayCts;
+                }
+
+                if (remainingMs < 0)
+                {
                     return;
                 }
 
-                if (_saveDueTickMs - Environment.TickCount64 > 0)
+                if (remainingMs > 0)
                 {
+                    try
+                    {
+                        await Task.Delay((int)Math.Min(remainingMs, int.MaxValue), delayToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    finally
+                    {
+                        if (nextDelayCts != null)
+                        {
+                            lock (_saveSync)
+                            {
+                                if (ReferenceEquals(_saveDelayCts, nextDelayCts))
+                                {
+                                    _saveDelayCts = null;
+                                }
+                            }
+
+                            DisposeDelayCts(nextDelayCts);
+                            if (ReferenceEquals(ownedDelayCts, nextDelayCts))
+                            {
+                                ownedDelayCts = null;
+                            }
+                        }
+                    }
                     continue;
                 }
 
-                toWrite = _pendingSaveSnapshot;
-                _pendingSaveSnapshot = null;
-            }
+                PendingTabSaveSnapshot? toWrite;
+                lock (_saveSync)
+                {
+                    if (_pendingSaveSnapshot == null)
+                    {
+                        _backgroundSaveTask = null;
+                        return;
+                    }
 
-            try
-            {
-                _store!.SaveProjectWorkspaceTabsState(toWrite.ProjectKey, toWrite.Tabs, toWrite.ActiveTabId);
-                Interlocked.Increment(ref _completedBackgroundSaveCount);
+                    if (_activeFlushWaiters == 0 && !IsDisposed && _saveDueTickMs - Environment.TickCount64 > 0)
+                    {
+                        continue;
+                    }
+
+                    toWrite = _pendingSaveSnapshot;
+                    _pendingSaveSnapshot = null;
+                }
+
+                try
+                {
+                    _store!.SaveProjectWorkspaceTabsState(toWrite.ProjectKey, toWrite.Tabs, toWrite.ActiveTabId);
+                    Interlocked.Increment(ref _completedBackgroundSaveCount);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to persist workspace tabs for '{toWrite.ProjectKey}': {ex.Message}");
+                }
             }
-            catch (Exception ex)
+        }
+        finally
+        {
+            if (ownedDelayCts != null)
             {
-                Logger.Warning($"Failed to persist workspace tabs for '{toWrite.ProjectKey}': {ex.Message}");
+                lock (_saveSync)
+                {
+                    if (ReferenceEquals(_saveDelayCts, ownedDelayCts))
+                    {
+                        _saveDelayCts = null;
+                    }
+                }
+
+                DisposeDelayCts(ownedDelayCts);
             }
         }
     }
 
-    private static void CancelAndDisposeDelayCts(CancellationTokenSource? cts)
+    private static void CancelDelayCts(CancellationTokenSource? cts)
     {
         if (cts == null)
         {
@@ -399,6 +489,14 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    private static void DisposeDelayCts(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
         }
 
         try
@@ -989,13 +1087,28 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
             return;
         }
 
-        FlushPendingSave();
-        CancellationTokenSource? delayCtsToDispose;
         lock (_saveSync)
         {
-            delayCtsToDispose = _saveDelayCts;
-            _saveDelayCts = null;
+            _activeFlushWaiters++;
         }
-        CancelAndDisposeDelayCts(delayCtsToDispose);
+
+        try
+        {
+            FlushPendingSave();
+            CancellationTokenSource? delayCtsToCancel;
+            lock (_saveSync)
+            {
+                delayCtsToCancel = _saveDelayCts;
+                _saveDelayCts = null;
+            }
+            CancelDelayCts(delayCtsToCancel);
+        }
+        finally
+        {
+            lock (_saveSync)
+            {
+                _activeFlushWaiters--;
+            }
+        }
     }
 }

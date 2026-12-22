@@ -780,7 +780,9 @@ public partial class MainWindow : Window
         PreviewLabel.Text = ViewModel.Options.DisplayInfo ? $"{assetItem.DisplayType}: {assetItem.Name}" : string.Empty;
 
         string fbxHeader = PreviewCoordinator.BuildFbxSubAssetHeader(assetItem);
-        _ = RunPreviewPipelineAsync(assetItem, asset, identity, fbxHeader, forceReload: true);
+        TrackWindowInFlightTask(
+            RunPreviewPipelineAsync(assetItem, asset, identity, fbxHeader, forceReload: true),
+            "run-preview-pipeline");
     }
 
     private async Task RunPreviewPipelineAsync(

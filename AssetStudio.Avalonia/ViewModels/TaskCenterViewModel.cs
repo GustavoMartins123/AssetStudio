@@ -495,15 +495,15 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         _service.TaskChanged -= OnServiceTaskChanged;
         _localization.CultureChanged -= OnLocalizationCultureChanged;
 
-        Timer? timerToDispose;
         lock (_timerLock)
         {
-            timerToDispose = _trailingFlushTimer;
-            _trailingFlushTimer = null;
+            if (_trailingFlushTimer != null)
+            {
+                _trailingFlushTimer.Dispose();
+                _trailingFlushTimer = null;
+            }
             Interlocked.Exchange(ref _trailingFlushScheduled, 0);
         }
-
-        timerToDispose?.Dispose();
 
         CopyToClipboardAsync = null;
 

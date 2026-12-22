@@ -295,6 +295,14 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
     }
 
+    public void CancelPendingActivation()
+    {
+        Interlocked.Increment(ref _activationVersion);
+        _pendingPostLoadRestore = null;
+        _pendingScrollRestore = null;
+        _activationGate.CancelCurrent();
+    }
+
     public void Teardown()
     {
         var viewModel = _host.ViewModel;

@@ -77,8 +77,16 @@ public partial class MainWindow
         AssetNavigation.HandleLeftTabSelected(selectedIndex);
     }
 
+    private bool _sceneHierarchyHandlersWired;
+
     private void WireSceneHierarchyViewModelHandlers()
     {
+        if (_sceneHierarchyHandlersWired)
+        {
+            return;
+        }
+
+        _sceneHierarchyHandlersWired = true;
         SceneHierarchy.ModeActivatedAsync = mode => AssetNavigation.OnSceneHierarchyModeActivatedAsync(mode, treeSearch?.Text);
         SceneHierarchy.ExpandLazySceneHandlerAsync = ExpandLazySceneNodeAsync;
         SceneHierarchy.RefreshHandlerAsync = () => AssetNavigation.RefreshActiveSceneHierarchyModeAsync(treeSearch?.Text);
@@ -95,6 +103,21 @@ public partial class MainWindow
         SceneHierarchy.VisibleNodesRebuilt += OnSceneHierarchyVisibleNodesRebuilt;
         SceneHierarchy.VisibleContainerNodesRebuilding += OnContainerHierarchyVisibleNodesRebuilding;
         SceneHierarchy.VisibleContainerNodesRebuilt += OnContainerHierarchyVisibleNodesRebuilt;
+    }
+
+    private void UnwireSceneHierarchyViewModelHandlers()
+    {
+        if (!_sceneHierarchyHandlersWired)
+        {
+            return;
+        }
+
+        _sceneHierarchyHandlersWired = false;
+        SceneHierarchy.VisibleNodesRebuilding -= OnSceneHierarchyVisibleNodesRebuilding;
+        SceneHierarchy.VisibleNodesRebuilt -= OnSceneHierarchyVisibleNodesRebuilt;
+        SceneHierarchy.VisibleContainerNodesRebuilding -= OnContainerHierarchyVisibleNodesRebuilding;
+        SceneHierarchy.VisibleContainerNodesRebuilt -= OnContainerHierarchyVisibleNodesRebuilt;
+        SceneHierarchy.ClearHandlers();
     }
 
     private void OnSceneHierarchyVisibleNodesRebuilding()
@@ -316,8 +339,7 @@ public partial class MainWindow
             TextPreviewBox.IsVisible = false;
             if (ImagePreviewBox != null)
             {
-                ImagePreviewBox.Source = null;
-                ImagePreviewBox.IsVisible = false;
+                ClearImagePreviewBitmap();
             }
             if (GLPreviewControl != null)
             {

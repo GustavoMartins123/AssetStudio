@@ -200,12 +200,14 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private int _projectSessionTornDown;
     internal static readonly TimeSpan GpuPresentationShutdownTimeout = TimeSpan.FromSeconds(5);
     private Task _gpuPresentationShutdown = Task.CompletedTask;
+    private readonly TaskCompletionSource _gpuPresentationShutdownCompletionTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task _projectSessionTeardown = Task.CompletedTask;
     internal Task GpuPresentationShutdown
     {
         get => Volatile.Read(ref _gpuPresentationShutdown);
         private set => Volatile.Write(ref _gpuPresentationShutdown, value);
     }
+    internal Task GpuPresentationShutdownCompletion => _gpuPresentationShutdownCompletionTcs.Task;
     internal Task ProjectSessionTeardown
     {
         get => Volatile.Read(ref _projectSessionTeardown);
@@ -213,9 +215,74 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     }
     private bool _waitingForGpuShutdown;
     private bool _gpuShutdownTimedOut;
-    private bool _projectSessionTeardownTimedOut;
+    private int _gpuShutdownCompleted;
     private int _deferredGpuScopesReleased;
     private bool _scene3DCloseConfirmed;
+    private Bitmap? _windowIconBitmap;
+    private readonly object _windowInFlightTasksLock = new();
+    private readonly List<Task> _windowInFlightTasks = new();
+
+    private void TrackWindowInFlightTask(Task task, string operationName)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (task.IsCompleted)
+        {
+            AsyncTaskObserver.Observe(task, operationName);
+            return;
+        }
+
+        lock (_windowInFlightTasksLock)
+        {
+            for (var i = _windowInFlightTasks.Count - 1; i >= 0; i--)
+            {
+                if (_windowInFlightTasks[i].IsCompleted)
+                {
+                    _windowInFlightTasks.RemoveAt(i);
+                }
+            }
+            _windowInFlightTasks.Add(task);
+        }
+
+        var session = _projectSessionScope;
+        if (session != null && !session.IsTearingDownOrDisposed)
+        {
+            try
+            {
+                session.RegisterInFlightTask(task);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        AsyncTaskObserver.Observe(task, operationName);
+    }
+
+    private IReadOnlyList<Task> SnapshotWindowInFlightTasks()
+    {
+        var list = new List<Task>();
+        lock (_windowInFlightTasksLock)
+        {
+            for (var i = _windowInFlightTasks.Count - 1; i >= 0; i--)
+            {
+                if (_windowInFlightTasks[i].IsCompleted)
+                {
+                    _windowInFlightTasks.RemoveAt(i);
+                }
+                else
+                {
+                    list.Add(_windowInFlightTasks[i]);
+                }
+            }
+        }
+
+        if (_assetNavigationCoordinator != null)
+        {
+            list.AddRange(_assetNavigationCoordinator.GetInFlightTasksSnapshot());
+        }
+
+        return list;
+    }
     private bool _isReturningToProjectManager => _applicationLifecycleCoordinator?.IsReturningToProjectManager == true;
     private bool IsWindowClosingOrClosed => Volatile.Read(ref _projectSessionTornDown) != 0;
     private readonly Func<bool> _shouldYieldForUserInteractionDelegate;
@@ -506,7 +573,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         try
         {
             using var iconStream = AssetLoader.Open(new Uri("avares://AssetStudio.Avalonia/Assets/as.png"));
-            Icon = new WindowIcon(new Bitmap(iconStream));
+            _windowIconBitmap = new Bitmap(iconStream);
+            Icon = new WindowIcon(_windowIconBitmap);
         }
         catch { }
 
@@ -575,7 +643,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         try
         {
             _audioMediaPlayer = CreateAudioMediaPlayer();
-            _audioTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            _audioTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(AudioTimerIntervalMs) };
             _audioTimer.Tick += AudioTimer_Tick;
         }
         catch (Exception ex)
@@ -872,7 +940,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private Task LoadFolderEagerAsync(string folderPath, bool promptForDecryptionKey = true, bool forceProjectAnalysisRefresh = false) => GetLoadingCoordinator().LoadFolderEagerAsync(this, folderPath, promptForDecryptionKey, forceProjectAnalysisRefresh);
     private void CancelProgressiveScan() => GetLoadingCoordinator().CancelProgressiveScan();
     private Task BeginProgressiveLoadAsync(string[] paths, string statusPrefix, bool promptForDecryptionKey = true, bool forceProjectAnalysisRefresh = false) => GetLoadingCoordinator().BeginProgressiveLoadAsync(this, paths, statusPrefix, promptForDecryptionKey, forceProjectAnalysisRefresh);
-    private void LoadPathsProgressiveAsync(string[] paths, bool forceProjectAnalysisRefresh = false) => _ = GetLoadingCoordinator().LoadPathsProgressiveAsync(this, paths, forceProjectAnalysisRefresh);
+    private void LoadPathsProgressiveAsync(string[] paths, bool forceProjectAnalysisRefresh = false) =>
+        TrackWindowInFlightTask(
+            GetLoadingCoordinator().LoadPathsProgressiveAsync(this, paths, forceProjectAnalysisRefresh),
+            "load-paths-progressive");
     internal static List<string> ResolveColdIndexFiles(string folderPath, ProjectScanResult? scanResult, Action<string>? mergeSplitAssets = null, Func<string, string[]>? enumerateFiles = null) => ProjectLoadingCoordinator.ResolveColdIndexFiles(folderPath, scanResult, mergeSplitAssets, enumerateFiles);
     private int AppendNewLazyAssetsFromProjectIndex(int? maxHandlesToDrain = null) => GetLoadingCoordinator().AppendNewLazyAssetsFromProjectIndex(this, maxHandlesToDrain);
     private int AppendLazyArenaIndices(ReadOnlySpan<int> pendingIndices) => GetLoadingCoordinator().AppendLazyArenaIndices(this, pendingIndices);
@@ -968,33 +1039,15 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         _applicationLifecycleCoordinator?.CancelPendingPrompts();
-
         var lifetime = GetResourceLifetimeCoordinator();
-        var activeIndexing = ViewModel.LoadingService.ActiveIndexingTask;
-        if (activeIndexing != null && !activeIndexing.IsCompleted && Dispatcher.UIThread.CheckAccess())
-        {
-            try
-            {
-                ((IResourceLifetimeNavigationHost)this).StopMediaAndTimersForNavigation();
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Failed to stop media and timers during deferred close: {ex.Message}");
-            }
-
-            ProjectSessionTeardown = TeardownProjectSessionAfterIndexingAsync(lifetime);
-            return;
-        }
-
-        lifetime.ExecuteUnifiedTeardown(this);
-        ScheduleDeferredGpuScopesRelease();
+        ProjectSessionTeardown = TeardownProjectSessionAsync(lifetime);
     }
 
-    private async Task TeardownProjectSessionAfterIndexingAsync(ResourceLifetimeCoordinator lifetime)
+    private async Task TeardownProjectSessionAsync(ResourceLifetimeCoordinator lifetime)
     {
         try
         {
-            await lifetime.ExecuteUnifiedTeardownAsync(this).ConfigureAwait(true);
+            await lifetime.ExecuteUnifiedTeardownAsync(this, GpuPresentationShutdownTimeout).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1002,7 +1055,20 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
         finally
         {
-            ScheduleDeferredGpuScopesRelease();
+            var realShutdown = GpuPresentationShutdown;
+            if (realShutdown.IsCompleted)
+            {
+                _gpuPresentationShutdownCompletionTcs.TrySetResult();
+            }
+            else
+            {
+                _ = realShutdown.ContinueWith(
+                    static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                    _gpuPresentationShutdownCompletionTcs,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
     }
 
@@ -1023,16 +1089,16 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
-        if (!_scene3DCloseConfirmed && _scene3DSessionEdits.HasPendingEdits && IsVisible)
+        if (!_scene3DCloseConfirmed && _scene3DCoordinator?.State.SessionEdits.HasPendingEdits == true && IsVisible)
         {
             e.Cancel = true;
             base.OnClosing(e);
-            _ = ConfirmScene3DSessionBeforeClosingAsync();
+            TrackWindowInFlightTask(ConfirmScene3DSessionBeforeClosingAsync(), "confirm-scene3d-close");
             return;
         }
 
         TeardownProjectSession();
-        if (!_gpuShutdownTimedOut && !_projectSessionTeardownTimedOut && (!GpuPresentationShutdown.IsCompleted || !ProjectSessionTeardown.IsCompleted))
+        if (!_gpuShutdownTimedOut && (!GpuPresentationShutdownCompletion.IsCompleted || !ProjectSessionTeardown.IsCompleted))
         {
             // Keep the dispatcher alive for the compositor's in-flight update and active teardown drain.
             // Blocking here would prevent the producer from learning which
@@ -1054,13 +1120,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         {
             try
             {
-                await teardown.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(true);
-            }
-            catch (TimeoutException)
-            {
-                AsyncTaskObserver.Observe(teardown, "MainWindow.ProjectSessionTeardown");
-                _projectSessionTeardownTimedOut = true;
-                Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for project session teardown; proceeding with window close.");
+                await teardown.ConfigureAwait(true);
             }
             catch (Exception ex)
             {
@@ -1068,16 +1128,16 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             }
         }
 
-        var shutdown = GpuPresentationShutdown;
-        if (!shutdown.IsCompleted)
+        var shutdownCompletion = GpuPresentationShutdownCompletion;
+        if (!shutdownCompletion.IsCompleted)
         {
             try
             {
-                await shutdown.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(true);
+                await shutdownCompletion.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(true);
             }
             catch (TimeoutException)
             {
-                AsyncTaskObserver.Observe(shutdown, "MainWindow.GpuPresentationShutdown");
+                AsyncTaskObserver.Observe(shutdownCompletion, "MainWindow.GpuPresentationShutdown");
                 _gpuShutdownTimedOut = true;
                 Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown; proceeding with window close.");
             }
@@ -1119,12 +1179,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     {
         try
         {
-            await shutdown.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            AsyncTaskObserver.Observe(shutdown, "MainWindow.GpuPresentationShutdown.Deferred");
-            Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU shutdown before releasing deferred GPU scopes.");
+            await shutdown.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1133,10 +1188,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         {
             Logger.Warning($"Error awaiting GPU shutdown before releasing deferred GPU scopes: {ex.Message}");
         }
-        finally
-        {
-            ReleaseDeferredGpuScopes();
-        }
+
+        ReleaseDeferredGpuScopes();
     }
 
     private void ReleaseDeferredGpuScopes()
@@ -1372,8 +1425,261 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     WorkspaceScope? IResourceLifetimeTeardownHost.WorkspaceScope => _workspaceScope;
     RenderDeviceScope? IResourceLifetimeTeardownHost.RenderDeviceScope => null;
     ApplicationCompositionRoot? IResourceLifetimeTeardownHost.OwnedCompositionRoot => null;
+    bool IResourceLifetimeTeardownHost.UsesExplicitTeardownStages => true;
+
+    IReadOnlyList<Task> IResourceLifetimeTeardownHost.GetInFlightTasks() => SnapshotWindowInFlightTasks();
+
+    void IResourceLifetimeTeardownHost.StopStreamingForTeardown()
+    {
+        _scene3DCoordinator?.SuspendForHiddenTab();
+        Stop2DAnimation();
+        AudioReset(recreateAudioPlayer: false);
+        VideoReset(clearTempCache: true);
+    }
+
+    async Task IResourceLifetimeTeardownHost.DrainStreamingForTeardownAsync(TimeSpan timeout)
+    {
+        var cacheFolder = GetCurrentCacheFolderPath();
+        var clearAll = !ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope);
+        var drainTask = Task.Run(() =>
+        {
+            try
+            {
+                if (clearAll)
+                {
+                    AssetStudio.Modding.ProjectPreviewCache.CancelAndDrainAll();
+                }
+                else
+                {
+                    AssetStudio.Modding.ProjectPreviewCache.CancelAndDrainForProject(cacheFolder);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to drain project preview cache during teardown: {ex.Message}");
+            }
+        });
+
+        if (drainTask.IsCompleted)
+        {
+            await drainTask.ConfigureAwait(false);
+            return;
+        }
+
+        if (timeout <= TimeSpan.Zero)
+        {
+            AsyncTaskObserver.Observe(drainTask, "MainWindow.DrainProjectPreviewCache");
+            Logger.Warning("No remaining budget to wait for project preview cache drain during teardown.");
+            return;
+        }
+
+        try
+        {
+            await drainTask.WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            AsyncTaskObserver.Observe(drainTask, "MainWindow.DrainProjectPreviewCache");
+            Logger.Warning($"Timed out waiting {timeout.TotalSeconds:0.#}s for project preview cache drain during teardown.");
+        }
+    }
+
+    void IResourceLifetimeTeardownHost.SuspendRenderingForTeardown()
+    {
+        _tabSuspensionCoordinator.SuspendTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+        StopScene3DShaderFrameLoop();
+        StopParticleAnimationLoop();
+        _scene3DAnimationTimer?.Stop();
+        _scene3DShaderTimer?.Stop();
+        _live2DPreviewTimer?.Stop();
+        _particlePreviewTimer?.Stop();
+        _2dAnimTimer?.Stop();
+        _audioTimer?.Stop();
+        _ffmpegVideoTimer?.Stop();
+        avatarPreviewSettingsSaveTimer?.Stop();
+    }
+
+    async Task<bool> IResourceLifetimeTeardownHost.SynchronizeGraphicsAsync(TimeSpan timeout)
+    {
+        Task shutdownTask;
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            shutdownTask = ShutdownGpuPresentationAsync();
+            GpuPresentationShutdown = shutdownTask;
+        }
+        else
+        {
+            Task? dispatchedTask = null;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                var task = ShutdownGpuPresentationAsync();
+                GpuPresentationShutdown = task;
+                dispatchedTask = task;
+            });
+            shutdownTask = dispatchedTask ?? Task.CompletedTask;
+        }
+
+        if (shutdownTask.IsCompleted)
+        {
+            Volatile.Write(ref _gpuShutdownCompleted, 1);
+            _gpuPresentationShutdownCompletionTcs.TrySetResult();
+            return true;
+        }
+
+        _ = shutdownTask.ContinueWith(
+            static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+            _gpuPresentationShutdownCompletionTcs,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        try
+        {
+            await shutdownTask.WaitAsync(timeout).ConfigureAwait(false);
+            Volatile.Write(ref _gpuShutdownCompleted, 1);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            _gpuShutdownTimedOut = true;
+            AsyncTaskObserver.Observe(shutdownTask, "MainWindow.GpuPresentationShutdown");
+            Logger.Warning($"Timed out waiting {timeout.TotalSeconds:0.#}s for GPU presentation shutdown; deferring render device lease release until shutdown exits.");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"GPU presentation shutdown faulted: {ex.Message}");
+            Volatile.Write(ref _gpuShutdownCompleted, 1);
+            return true;
+        }
+    }
+
+    async ValueTask IResourceLifetimeTeardownHost.ReleasePreviewsForTeardownAsync()
+    {
+        TextureGLPreviewControl? textureGl = null;
+        Action releaseAction = () =>
+        {
+            _tabSuspensionCoordinator.ClearAllSnapshots();
+            TeardownWorkspaceTabs();
+            ClearPreview();
+            ClearMaterialShaderPreviewSession();
+            DisposeAssetGallery();
+            CloseAllDockedEditors(restoreLivePreview: false);
+            _previewResolutionCoordinator.ClearActivePreview();
+            DisposeLive2DDisplayBitmap();
+            Stop2DAnimation();
+            DisposePendingPostedBitmaps();
+            ReleaseGlPreviewResources();
+            textureGl = TextureGLPreview;
+            Interlocked.Exchange(ref _previewSurfaceHost, null)?.Dispose();
+            TeardownPreviewPipelineTelemetry();
+            _previewLifecycle.Dispose();
+            Interlocked.Exchange(ref _meshPreviewCoordinator, null)?.Dispose();
+            Interlocked.Exchange(ref _scene3DCoordinator, null)?.Dispose();
+            TeardownWorkspaceUx();
+            Interlocked.Exchange(ref _assetNavigationCoordinator, null)?.Dispose();
+        };
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            releaseAction();
+        }
+        else
+        {
+            await Dispatcher.UIThread.InvokeAsync(releaseAction);
+        }
+
+        if (textureGl != null)
+        {
+            try
+            {
+                await textureGl.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to dispose TextureGLPreview: {ex.Message}");
+            }
+        }
+    }
+
+    void IResourceLifetimeTeardownHost.UnregisterEventsForTeardown()
+    {
+        UnwireScene3DAndLive2DPreviewHooks();
+        UnwireSceneHierarchyViewModelHandlers();
+        UnwireViewModelOptions();
+        ViewModel.CommandHandlers.Clear();
+        ((IResourceLifetimeTeardownHost)this).DetachUiEventHandlersAndTimers();
+    }
+
+    void IResourceLifetimeTeardownHost.ReleaseNativeResourcesForTeardown(bool graphicsSynchronized)
+    {
+        CloseActiveGlobalSearchDialog();
+        if (_unreadableFilesWindow != null)
+        {
+            var unreadableWindow = _unreadableFilesWindow;
+            _unreadableFilesWindow = null;
+            try { unreadableWindow.Close(); } catch { }
+        }
+
+        ((IResourceLifetimeTeardownHost)this).DisposeMediaAndAudioServices();
+
+        Icon = null;
+        var iconBitmap = _windowIconBitmap;
+        _windowIconBitmap = null;
+        try { iconBitmap?.Dispose(); } catch { }
+
+        if (graphicsSynchronized || Volatile.Read(ref _gpuShutdownCompleted) != 0)
+        {
+            ReleaseDeferredGpuScopes();
+        }
+        else
+        {
+            AsyncTaskObserver.Observe(
+                ReleaseDeferredGpuScopesAfterShutdownAsync(GpuPresentationShutdown),
+                "MainWindow.ReleaseDeferredGpuScopes");
+        }
+    }
+
+    void IResourceLifetimeTeardownHost.CloseConnectionsForTeardown()
+    {
+        try { ViewModel.WorkspaceTabs.FlushPendingSave(); } catch { }
+        try { ViewModel.SessionRecoveryService.FlushPendingCheckpoint(); } catch { }
+    }
+
+    async Task IResourceLifetimeTeardownHost.ReleaseFilesForTeardownAsync()
+    {
+        try
+        {
+            await ViewModel.SessionRecoveryService.DrainActiveWritesAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to drain session recovery writes during teardown: {ex.Message}");
+        }
+    }
+
+    void IResourceLifetimeTeardownHost.ReleaseFilesForTeardown()
+    {
+    }
+
+    void IResourceLifetimeTeardownHost.DisposeProjectContextForTeardown()
+    {
+        _workspaceTabCoordinator = null;
+        _workspaceCoordinator = null;
+        _assetNavigationCoordinator = null;
+        _assetSearchCoordinator = null;
+        _scene3DCoordinator = null;
+        _scene3DInteractionCoordinator = null;
+        _live2DAndEditCoordinator = null;
+        _meshPreviewCoordinator = null;
+        _audioVideoPreviewCoordinator = null;
+        _previewSurfaceHost = null;
+        _previewControlsCoordinator = null;
+    }
+
     void IResourceLifetimeTeardownHost.CancelAdditionalTeardownWork()
     {
+        _workspaceTabCoordinator?.CancelPendingActivation();
         _assetSelectionCoordinator?.CancelAndDisposeSearchDebounce();
         _previewControlsCoordinator?.CancelCandidateSelection();
         (_previewControlsCoordinator as IDisposable)?.Dispose();
@@ -1393,6 +1699,9 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         TeardownWorkspaceTabs();
         ClearPreview();
         ClearMaterialShaderPreviewSession();
+        DisposeLive2DDisplayBitmap();
+        Stop2DAnimation();
+        DisposePendingPostedBitmaps();
         GpuPresentationShutdown = ShutdownGpuPresentationAsync();
         ReleaseGlPreviewResources();
         TextureGLPreview?.Dispose();
@@ -1402,6 +1711,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         Interlocked.Exchange(ref _meshPreviewCoordinator, null)?.Dispose();
         Interlocked.Exchange(ref _scene3DCoordinator, null)?.Dispose();
         TeardownWorkspaceUx();
+        UnwireScene3DAndLive2DPreviewHooks();
+        UnwireSceneHierarchyViewModelHandlers();
         UnwireViewModelOptions();
         ViewModel.CommandHandlers.Clear();
         CloseAllDockedEditors(restoreLivePreview: false);
@@ -1434,6 +1745,9 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         if (GLPreviewControl != null)
         {
             UnwireScene3DPickingHooks();
+            UnwireScene3DShaderGlHooks();
+            GLPreviewControl.ReadPreviewGenerationCallback = null;
+            GLPreviewControl.IsMeshPreviewSurfaceActiveCallback = null;
             GLPreviewControl.GpuErrorOccurred -= _glGpuErrorHandler;
             GLPreviewControl.AnimationFrameChanged -= _glAnimationFrameChangedHandler;
             GLPreviewControl.AnimationPlaybackStateChanged -= _glAnimationPlaybackStateChangedHandler;
@@ -1444,6 +1758,11 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             GLPreviewControl.SaveMeshPreviewGeometryCache = null;
             GLPreviewControl.GetNativeMeshSurface = null;
         }
+        StopAndDetachLive2DPreviewTimer();
+        StopAndDetachParticlePreviewTimer();
+        StopAndDetachScene3DAnimationTimer();
+        StopAndDetachScene3DShaderTimer();
+        if (_2dAnimTimer != null) { _2dAnimTimer.Stop(); _2dAnimTimer.Tick -= On2DAnimTimerTick; _2dAnimTimer = null; }
         if (_audioTimer != null) { _audioTimer.Stop(); _audioTimer.Tick -= AudioTimer_Tick; _audioTimer = null; }
         if (_ffmpegVideoTimer != null) { _ffmpegVideoTimer.Stop(); _ffmpegVideoTimer.Tick -= FfmpegVideoTimer_Tick; _ffmpegVideoTimer = null; }
         if (avatarPreviewSettingsSaveTimer != null) { avatarPreviewSettingsSaveTimer.Stop(); avatarPreviewSettingsSaveTimer.Tick -= AvatarPreviewSettingsSaveTimer_Tick; avatarPreviewSettingsSaveTimer = null; }

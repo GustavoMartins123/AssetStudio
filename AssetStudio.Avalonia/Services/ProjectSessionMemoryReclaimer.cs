@@ -1,10 +1,13 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Controls;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Avalonia.Services;
@@ -26,7 +29,9 @@ public static class ProjectSessionMemoryReclaimer
 {
     private static readonly object s_scheduleLock = new();
     private static readonly object s_reclaimExecutionLock = new();
+    private static readonly List<Task> s_inFlightScheduledTasks = new();
     private static Task<MemoryReclaimResult>? s_pendingScheduledTask;
+    private static CancellationTokenSource? s_pendingReclaimCts;
     private static bool s_pendingClearSharedCaches;
     private static bool s_pendingTrimOsWorkingSet;
 
@@ -59,6 +64,55 @@ public static class ProjectSessionMemoryReclaimer
             forceGlobalCaches: forceGlobalCaches);
     }
 
+    internal static void CancelPendingReclaim()
+    {
+        CancellationTokenSource? ctsToCancel;
+        lock (s_scheduleLock)
+        {
+            ctsToCancel = s_pendingReclaimCts;
+            s_pendingReclaimCts = null;
+            s_pendingScheduledTask = null;
+        }
+
+        if (ctsToCancel != null)
+        {
+            try { ctsToCancel.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    internal static async Task CancelAndDrainPendingReclaimAsync()
+    {
+        CancellationTokenSource? ctsToCancel;
+        Task[] tasksToAwait;
+        lock (s_scheduleLock)
+        {
+            ctsToCancel = s_pendingReclaimCts;
+            s_pendingReclaimCts = null;
+            s_pendingScheduledTask = null;
+            tasksToAwait = s_inFlightScheduledTasks.Count == 0
+                ? Array.Empty<Task>()
+                : s_inFlightScheduledTasks.ToArray();
+        }
+
+        if (ctsToCancel != null)
+        {
+            try { ctsToCancel.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        if (tasksToAwait.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.WhenAll(tasksToAwait).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
     private static MemoryReclaimResult ReclaimAfterProjectCloseCore(
         bool clearSharedCaches,
         bool trimOsWorkingSet,
@@ -68,14 +122,41 @@ public static class ProjectSessionMemoryReclaimer
         {
             var before = CaptureMemorySnapshot();
 
+            if (!forceGlobalCaches && ActiveSessionRegistry.HasActiveSessions)
+            {
+                return new MemoryReclaimResult(
+                    ManagedHeapBytesBefore: before.ManagedBytes,
+                    ManagedHeapBytesAfter: before.ManagedBytes,
+                    WorkingSetBytesBefore: before.WorkingSetBytes,
+                    WorkingSetBytesAfter: before.WorkingSetBytes,
+                    PrivateBytesBefore: before.PrivateBytes,
+                    PrivateBytesAfter: before.PrivateBytes,
+                    TrimmedOsWorkingSet: false);
+            }
+
             if (clearSharedCaches && (forceGlobalCaches || !ActiveSessionRegistry.HasActiveSessions))
             {
                 ClearSharedSessionCaches();
             }
 
+            if (!forceGlobalCaches && ActiveSessionRegistry.HasActiveSessions)
+            {
+                var skipped = CaptureMemorySnapshot();
+                return new MemoryReclaimResult(
+                    ManagedHeapBytesBefore: before.ManagedBytes,
+                    ManagedHeapBytesAfter: skipped.ManagedBytes,
+                    WorkingSetBytesBefore: before.WorkingSetBytes,
+                    WorkingSetBytesAfter: skipped.WorkingSetBytes,
+                    PrivateBytesBefore: before.PrivateBytes,
+                    PrivateBytesAfter: skipped.PrivateBytes,
+                    TrimmedOsWorkingSet: false);
+            }
+
             RunAggressiveCompactingGc();
 
-            bool trimmedWorkingSet = trimOsWorkingSet && TryTrimOsWorkingSet();
+            bool trimmedWorkingSet = trimOsWorkingSet
+                && (forceGlobalCaches || !ActiveSessionRegistry.HasActiveSessions)
+                && TryTrimOsWorkingSet();
 
             var after = CaptureMemorySnapshot();
 
@@ -99,7 +180,10 @@ public static class ProjectSessionMemoryReclaimer
 
         lock (s_scheduleLock)
         {
-            if (s_pendingScheduledTask != null)
+            if (s_pendingScheduledTask != null
+                && !s_pendingScheduledTask.IsCompleted
+                && s_pendingReclaimCts != null
+                && !s_pendingReclaimCts.IsCancellationRequested)
             {
                 s_pendingClearSharedCaches |= clearSharedCaches;
                 s_pendingTrimOsWorkingSet |= trimOsWorkingSet;
@@ -108,41 +192,93 @@ public static class ProjectSessionMemoryReclaimer
 
             s_pendingClearSharedCaches = clearSharedCaches;
             s_pendingTrimOsWorkingSet = trimOsWorkingSet;
+            var cts = new CancellationTokenSource();
+            s_pendingReclaimCts = cts;
+            var token = cts.Token;
 
             Task<MemoryReclaimResult>? createdTask = null;
             createdTask = Task.Run(async () =>
             {
-                if (effectiveDelayMs > 0)
-                {
-                    await Task.Delay(effectiveDelayMs).ConfigureAwait(false);
-                }
-
-                bool runClearSharedCaches;
-                bool runTrimOsWorkingSet;
-                lock (s_scheduleLock)
-                {
-                    runClearSharedCaches = s_pendingClearSharedCaches;
-                    runTrimOsWorkingSet = s_pendingTrimOsWorkingSet;
-                    if (ReferenceEquals(s_pendingScheduledTask, createdTask))
-                    {
-                        s_pendingScheduledTask = null;
-                    }
-                }
-
                 try
                 {
+                    if (effectiveDelayMs > 0)
+                    {
+                        await Task.Delay(effectiveDelayMs, token).ConfigureAwait(false);
+                    }
+
+                    bool runClearSharedCaches;
+                    bool runTrimOsWorkingSet;
+                    lock (s_scheduleLock)
+                    {
+                        runClearSharedCaches = s_pendingClearSharedCaches;
+                        runTrimOsWorkingSet = s_pendingTrimOsWorkingSet;
+                        if (ReferenceEquals(s_pendingScheduledTask, createdTask))
+                        {
+                            s_pendingScheduledTask = null;
+                        }
+                        if (ReferenceEquals(s_pendingReclaimCts, cts))
+                        {
+                            s_pendingReclaimCts = null;
+                        }
+                    }
+
+                    if (token.IsCancellationRequested || ActiveSessionRegistry.HasActiveSessions)
+                    {
+                        var snap = CaptureMemorySnapshot();
+                        return new MemoryReclaimResult(
+                            ManagedHeapBytesBefore: snap.ManagedBytes,
+                            ManagedHeapBytesAfter: snap.ManagedBytes,
+                            WorkingSetBytesBefore: snap.WorkingSetBytes,
+                            WorkingSetBytesAfter: snap.WorkingSetBytes,
+                            PrivateBytesBefore: snap.PrivateBytes,
+                            PrivateBytesAfter: snap.PrivateBytes,
+                            TrimmedOsWorkingSet: false);
+                    }
+
                     return ReclaimAfterProjectClose(
                         clearSharedCaches: runClearSharedCaches,
                         trimOsWorkingSet: runTrimOsWorkingSet);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (OperationCanceledException)
+                {
+                    var snap = CaptureMemorySnapshot();
+                    return new MemoryReclaimResult(
+                        ManagedHeapBytesBefore: snap.ManagedBytes,
+                        ManagedHeapBytesAfter: snap.ManagedBytes,
+                        WorkingSetBytesBefore: snap.WorkingSetBytes,
+                        WorkingSetBytesAfter: snap.WorkingSetBytes,
+                        PrivateBytesBefore: snap.PrivateBytes,
+                        PrivateBytesAfter: snap.PrivateBytes,
+                        TrimmedOsWorkingSet: false);
+                }
+                catch (Exception ex)
                 {
                     Logger.Warning($"Post-close memory reclaim failed: {ex.Message}");
                     throw;
                 }
+                finally
+                {
+                    lock (s_scheduleLock)
+                    {
+                        if (createdTask != null)
+                        {
+                            s_inFlightScheduledTasks.Remove(createdTask);
+                        }
+                        if (ReferenceEquals(s_pendingScheduledTask, createdTask))
+                        {
+                            s_pendingScheduledTask = null;
+                        }
+                        if (ReferenceEquals(s_pendingReclaimCts, cts))
+                        {
+                            s_pendingReclaimCts = null;
+                        }
+                    }
+                    try { cts.Dispose(); } catch (ObjectDisposedException) { }
+                }
             });
 
             s_pendingScheduledTask = createdTask;
+            s_inFlightScheduledTasks.Add(createdTask);
             return createdTask;
         }
     }
@@ -158,6 +294,9 @@ public static class ProjectSessionMemoryReclaimer
         TryExecute(static () => Scene3DSceneBuilder.ClearStaticLightingCache());
         TryExecute(static () => DecryptionHelper.ClearSessionCaches());
         TryExecute(static () => AssetHandle.ClearSourceHashCache());
+        TryExecute(static () => PngBytesToBitmapConverter.ClearDecodedBitmapCache());
+        TryExecute(static () => MaterialEditorPanel.ClearDecodedThumbnailCache());
+        TryExecute(static () => ImportHelper.CleanupSessionTempArtifacts());
         TryExecute(static () => SqliteConnection.ClearAllPools());
     }
 

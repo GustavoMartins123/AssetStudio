@@ -11,6 +11,7 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
+    private const int AudioTimerIntervalMs = 50;
     private DispatcherTimer? _audioTimer;
     private bool _audioProgressHandlersAttached;
     private bool _isUpdatingAudioProgress;
@@ -24,8 +25,8 @@ public partial class MainWindow
     {
         EnsureAudioProgressHandlersAttached();
         EnsureAudioPlaybackService();
-        if (_audioTimer == null) { _audioTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) }; _audioTimer.Tick += AudioTimer_Tick; }
-        else if (_audioTimer.Interval != TimeSpan.FromMilliseconds(50)) _audioTimer.Interval = TimeSpan.FromMilliseconds(50);
+        if (_audioTimer == null) { _audioTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(AudioTimerIntervalMs) }; _audioTimer.Tick += AudioTimer_Tick; }
+        else if (_audioTimer.Interval != TimeSpan.FromMilliseconds(AudioTimerIntervalMs)) _audioTimer.Interval = TimeSpan.FromMilliseconds(AudioTimerIntervalMs);
     }
 
     private void EnsureAudioProgressHandlersAttached()

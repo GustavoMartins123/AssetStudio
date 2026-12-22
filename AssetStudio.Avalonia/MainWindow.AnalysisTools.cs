@@ -11,6 +11,24 @@ public partial class MainWindow
 {
     private GlobalSearchDialog? _activeGlobalSearchDialog;
 
+    private void CloseActiveGlobalSearchDialog()
+    {
+        var dialog = _activeGlobalSearchDialog;
+        _activeGlobalSearchDialog = null;
+        if (dialog == null)
+        {
+            return;
+        }
+
+        try
+        {
+            dialog.Close();
+        }
+        catch
+        {
+        }
+    }
+
     internal async Task OpenBuildDiffDialogCommandHandlerAsync()
     {
         if (IsWindowClosingOrClosed)

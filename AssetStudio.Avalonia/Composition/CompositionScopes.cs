@@ -776,6 +776,17 @@ public sealed class ProjectSessionScope : CompositionScopeBase
     private long _previewGenerationCounter;
     private long _operationGenerationCounter;
     private int _teardownStarted;
+    private int _teardownBlockIssued;
+    private int _teardownCancelIssued;
+    private int _teardownAwaitCompleted;
+    private int _teardownPreviewsDisposed;
+    private int _teardownCachesCleared;
+    private int _teardownConnectionsClosed;
+    private int _teardownFilesReleased;
+    private List<OperationScope>? _pendingTeardownOperations;
+    private List<PreviewScope>? _pendingTeardownPreviews;
+    private List<WorkspaceScope>? _pendingTeardownWorkspaces;
+    private List<Task>? _pendingTeardownTasks;
     private Task? _teardownTask;
 
     public ProjectSessionScope(
@@ -835,6 +846,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
 
         _applicationScope.RegisterChildScope(this);
         _applicationScope.ActiveSessionRegistry.Register(this);
+        ProjectSessionMemoryReclaimer.CancelPendingReclaim();
     }
 
     public string SessionId => ScopeId;
@@ -1084,13 +1096,26 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         await base.DisposeAsync().ConfigureAwait(false);
     }
 
-    private async Task ExecuteTeardownCoreAsync(TimeSpan? awaitTimeoutOverride)
+    internal void BlockNewOperationsForTeardown()
     {
-        // Block new operations, previews, and cache allocations.
+        if (Interlocked.Exchange(ref _teardownBlockIssued, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _teardownStarted, 1);
         AdvanceSessionGeneration();
         _onTeardownStage?.Invoke("block-new-ops");
+    }
 
-        // Cancel session token, active operations, indexing, and active previews.
+    internal void CancelPendingOperationsForTeardown()
+    {
+        BlockNewOperationsForTeardown();
+        if (Interlocked.Exchange(ref _teardownCancelIssued, 1) != 0)
+        {
+            return;
+        }
+
         _onTeardownStage?.Invoke("cancel");
         CancelScopeToken();
         try
@@ -1125,6 +1150,10 @@ public sealed class ProjectSessionScope : CompositionScopeBase
             _attachedWorkspaces.Clear();
             tasksToAwait = _inFlightTasks.Where(static t => !t.IsCompleted).ToList();
             _inFlightTasks.Clear();
+            _pendingTeardownOperations = operations;
+            _pendingTeardownPreviews = previews;
+            _pendingTeardownWorkspaces = workspaces;
+            _pendingTeardownTasks = tasksToAwait;
         }
 
         var indexingTask = AssetLoadingService.ActiveIndexingTask;
@@ -1142,69 +1171,142 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         {
             previews[i].Cancel();
         }
+    }
 
-        // Await in-flight tasks with bounded graceful timeout.
+    internal async Task AwaitInFlightTasksForTeardownAsync(TimeSpan? awaitTimeoutOverride)
+    {
+        if (Interlocked.Exchange(ref _teardownAwaitCompleted, 1) != 0)
+        {
+            return;
+        }
+
+        List<Task>? tasksToAwait;
+        lock (_lifecycleLock)
+        {
+            tasksToAwait = _pendingTeardownTasks;
+            _pendingTeardownTasks = null;
+        }
+
         _onTeardownStage?.Invoke("await");
-        if (tasksToAwait.Count > 0)
+        if (tasksToAwait == null || tasksToAwait.Count == 0)
         {
-            var effectiveTimeout = awaitTimeoutOverride ?? _teardownAwaitTimeout;
-            var allTasks = Task.WhenAll(tasksToAwait);
-            if (awaitTimeoutOverride.HasValue && effectiveTimeout <= TimeSpan.Zero)
+            return;
+        }
+
+        var effectiveTimeout = awaitTimeoutOverride ?? _teardownAwaitTimeout;
+        var allTasks = Task.WhenAll(tasksToAwait);
+        if (awaitTimeoutOverride.HasValue && effectiveTimeout <= TimeSpan.Zero)
+        {
+            AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
+        }
+        else if (effectiveTimeout > TimeSpan.Zero)
+        {
+            using var delayCts = new CancellationTokenSource();
+            try
             {
-                AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
-            }
-            else if (effectiveTimeout > TimeSpan.Zero)
-            {
-                using var delayCts = new CancellationTokenSource();
-                try
+                var delayTask = Task.Delay(effectiveTimeout, delayCts.Token);
+                var completed = await Task.WhenAny(allTasks, delayTask).ConfigureAwait(false);
+                if (!ReferenceEquals(completed, allTasks))
                 {
-                    var delayTask = Task.Delay(effectiveTimeout, delayCts.Token);
-                    var completed = await Task.WhenAny(allTasks, delayTask).ConfigureAwait(false);
-                    if (!ReferenceEquals(completed, allTasks))
-                    {
-                        AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
-                    }
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    try { delayCts.Cancel(); } catch (ObjectDisposedException) { }
+                    AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
                 }
             }
-            else
+            catch
             {
-                try
-                {
-                    await allTasks.ConfigureAwait(false);
-                }
-                catch
-                {
-                }
+            }
+            finally
+            {
+                try { delayCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+        }
+        else
+        {
+            try
+            {
+                await allTasks.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    internal async ValueTask DisposePreviewsAndOperationsForTeardownAsync(bool disposeWorkspaces = true)
+    {
+        if (Interlocked.Exchange(ref _teardownPreviewsDisposed, 1) != 0)
+        {
+            return;
+        }
+
+        List<OperationScope>? operations;
+        List<PreviewScope>? previews;
+        List<WorkspaceScope>? workspaces = null;
+        lock (_lifecycleLock)
+        {
+            operations = _pendingTeardownOperations;
+            previews = _pendingTeardownPreviews;
+            _pendingTeardownOperations = null;
+            _pendingTeardownPreviews = null;
+            if (disposeWorkspaces)
+            {
+                workspaces = _pendingTeardownWorkspaces;
+                _pendingTeardownWorkspaces = null;
             }
         }
 
-        // Dispose previews, active operations, and attached workspaces.
         _onTeardownStage?.Invoke("dispose-previews");
-        for (var i = previews.Count - 1; i >= 0; i--)
+        if (previews != null)
         {
-            try { await previews[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            for (var i = previews.Count - 1; i >= 0; i--)
+            {
+                try { await previews[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            }
         }
 
-        for (var i = operations.Count - 1; i >= 0; i--)
+        if (operations != null)
         {
-            try { await operations[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            for (var i = operations.Count - 1; i >= 0; i--)
+            {
+                try { await operations[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            }
         }
 
-        for (var i = workspaces.Count - 1; i >= 0; i--)
+        if (workspaces != null)
         {
-            try { await workspaces[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            for (var i = workspaces.Count - 1; i >= 0; i--)
+            {
+                try { await workspaces[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            }
         }
 
         try { PreviewCoordinator.ClearActivePreview(); } catch (Exception ex) { ReportDisposalError(ex); }
+    }
 
-        // Clear per-project caches & navigation/selection state.
+    internal async ValueTask DisposeWorkspacesForTeardownAsync()
+    {
+        List<WorkspaceScope>? workspaces;
+        lock (_lifecycleLock)
+        {
+            workspaces = _pendingTeardownWorkspaces;
+            _pendingTeardownWorkspaces = null;
+        }
+
+        if (workspaces != null)
+        {
+            for (var i = workspaces.Count - 1; i >= 0; i--)
+            {
+                try { await workspaces[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+            }
+        }
+    }
+
+    internal void ClearSessionCachesForTeardown()
+    {
+        if (Interlocked.Exchange(ref _teardownCachesCleared, 1) != 0)
+        {
+            return;
+        }
+
         _onTeardownStage?.Invoke("clear-caches");
         LazySourcePathBySerializedFile.Clear();
         LazySourceFileSearchCache.Clear();
@@ -1216,13 +1318,37 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         RelationCaches.Clear();
         SceneHierarchyState.Reset();
         NavigationHistory.Clear();
-        try { ShaderSceneCache.Clear(); } catch (Exception ex) { ReportDisposalError(ex); }
+        var canResetGlobalState = !ActiveSessionRegistry.HasOtherActiveSessions(this);
+        try { ShaderSceneCache.Clear(clearSharedSegmentCache: canResetGlobalState); } catch (Exception ex) { ReportDisposalError(ex); }
         lock (AssemblyLoader)
         {
             try { AssemblyLoader.Clear(); } catch (Exception ex) { ReportDisposalError(ex); }
         }
+    }
 
-        // Release file handles & dispose coordinators, SQLite index, and AssetsManager.
+    internal void CloseConnectionsForTeardown()
+    {
+        if (Interlocked.Exchange(ref _teardownConnectionsClosed, 1) != 0)
+        {
+            return;
+        }
+
+        _applicationScope.ActiveSessionRegistry.Unregister(this);
+        DisposeSafely(SqliteIndexCache);
+        if (!ActiveSessionRegistry.HasActiveSessions)
+        {
+            try { SqliteConnection.ClearAllPools(); } catch (Exception ex) { ReportDisposalError(ex); }
+            try { AssetStudio.Avalonia.Services.Lifecycle.OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions(); } catch (Exception ex) { ReportDisposalError(ex); }
+        }
+    }
+
+    internal void ReleaseFilesAndDisposeContextForTeardown()
+    {
+        if (Interlocked.Exchange(ref _teardownFilesReleased, 1) != 0)
+        {
+            return;
+        }
+
         _onTeardownStage?.Invoke("release-handles");
         _applicationScope.ActiveSessionRegistry.Unregister(this);
         var canResetGlobalState = !ActiveSessionRegistry.HasActiveSessions;
@@ -1230,7 +1356,6 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         Resources.Dispose();
         DisposeSafely(PreviewCoordinator);
         DisposeSafely(SessionCoordinator);
-        DisposeSafely(SqliteIndexCache);
         try
         {
             AssetsManager.Dispose(resetSharedState: canResetGlobalState);
@@ -1238,11 +1363,6 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         catch (Exception ex)
         {
             ReportDisposalError(ex);
-        }
-
-        if (canResetGlobalState)
-        {
-            try { SqliteConnection.ClearAllPools(); } catch (Exception ex) { ReportDisposalError(ex); }
         }
 
         _applicationScope.UnregisterChildScope(this);
@@ -1257,9 +1377,25 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         }
     }
 
+    private async Task ExecuteTeardownCoreAsync(TimeSpan? awaitTimeoutOverride)
+    {
+        BlockNewOperationsForTeardown();
+        CancelPendingOperationsForTeardown();
+        await AwaitInFlightTasksForTeardownAsync(awaitTimeoutOverride).ConfigureAwait(false);
+        await DisposePreviewsAndOperationsForTeardownAsync(disposeWorkspaces: true).ConfigureAwait(false);
+        await DisposeWorkspacesForTeardownAsync().ConfigureAwait(false);
+        ClearSessionCachesForTeardown();
+        CloseConnectionsForTeardown();
+        ReleaseFilesAndDisposeContextForTeardown();
+    }
+
     protected override void OnAfterDispose()
     {
         _applicationScope.ActiveSessionRegistry.Unregister(this);
+        if (!ActiveSessionRegistry.HasActiveSessions)
+        {
+            try { AssetStudio.Avalonia.Services.Lifecycle.OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions(); } catch (Exception ex) { ReportDisposalError(ex); }
+        }
     }
 
     private void ThrowIfBlockingNewWork()
@@ -1420,6 +1556,8 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
     private readonly object _lifecycleLock = new();
     private readonly object _leaseLock = new();
     private readonly List<IDisposable> _sharedLeases = new();
+    private readonly Queue<(TabLifecycleState Previous, TabLifecycleState Next, Action<TabLifecycleState, TabLifecycleState> Handlers)> _lifecycleNotifications = new();
+    private bool _isDispatchingLifecycleNotifications;
     private ProjectSessionScope? _projectSession;
     private PreviewScope? _activePreviewScope;
     private long _tabGeneration;
@@ -1531,6 +1669,7 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
     public bool Suspend()
     {
+        bool shouldDrain;
         lock (_lifecycleLock)
         {
             if (IsDisposed || _lifecycleState == TabLifecycleState.Suspended || _lifecycleState == TabLifecycleState.Disposed)
@@ -1540,23 +1679,24 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
             var previous = _lifecycleState;
             _lifecycleState = TabLifecycleState.Suspending;
-            LifecycleStateChanged?.Invoke(previous, TabLifecycleState.Suspending);
-
-            if (IsDisposed)
-            {
-                _lifecycleState = TabLifecycleState.Disposed;
-                return false;
-            }
+            shouldDrain = EnqueueLifecycleTransitionLocked(LifecycleStateChanged, previous, TabLifecycleState.Suspending);
 
             Interlocked.Increment(ref _tabGeneration);
             _lifecycleState = TabLifecycleState.Suspended;
-            LifecycleStateChanged?.Invoke(TabLifecycleState.Suspending, TabLifecycleState.Suspended);
-            return true;
+            shouldDrain |= EnqueueLifecycleTransitionLocked(LifecycleStateChanged, TabLifecycleState.Suspending, TabLifecycleState.Suspended);
         }
+
+        if (shouldDrain)
+        {
+            DrainLifecycleTransitions();
+        }
+
+        return true;
     }
 
     public bool Resume()
     {
+        bool shouldDrain;
         lock (_lifecycleLock)
         {
             if (IsDisposed || _lifecycleState == TabLifecycleState.Active || _lifecycleState == TabLifecycleState.Disposed)
@@ -1566,17 +1706,96 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
             var previous = _lifecycleState;
             _lifecycleState = TabLifecycleState.Resuming;
-            LifecycleStateChanged?.Invoke(previous, TabLifecycleState.Resuming);
-
-            if (IsDisposed)
-            {
-                _lifecycleState = TabLifecycleState.Disposed;
-                return false;
-            }
+            shouldDrain = EnqueueLifecycleTransitionLocked(LifecycleStateChanged, previous, TabLifecycleState.Resuming);
 
             _lifecycleState = TabLifecycleState.Active;
-            LifecycleStateChanged?.Invoke(TabLifecycleState.Resuming, TabLifecycleState.Active);
-            return true;
+            shouldDrain |= EnqueueLifecycleTransitionLocked(LifecycleStateChanged, TabLifecycleState.Resuming, TabLifecycleState.Active);
+        }
+
+        if (shouldDrain)
+        {
+            DrainLifecycleTransitions();
+        }
+
+        return true;
+    }
+
+    private bool EnqueueLifecycleTransitionLocked(
+        Action<TabLifecycleState, TabLifecycleState>? handlers,
+        TabLifecycleState previousState,
+        TabLifecycleState nextState)
+    {
+        if (handlers == null)
+        {
+            return false;
+        }
+
+        _lifecycleNotifications.Enqueue((previousState, nextState, handlers));
+        if (_isDispatchingLifecycleNotifications)
+        {
+            return false;
+        }
+
+        _isDispatchingLifecycleNotifications = true;
+        return true;
+    }
+
+    private void DrainLifecycleTransitions()
+    {
+        var completed = false;
+        try
+        {
+            while (true)
+            {
+                (TabLifecycleState Previous, TabLifecycleState Next, Action<TabLifecycleState, TabLifecycleState> Handlers) entry;
+                lock (_lifecycleLock)
+                {
+                    if (_lifecycleNotifications.Count == 0)
+                    {
+                        _isDispatchingLifecycleNotifications = false;
+                        completed = true;
+                        return;
+                    }
+
+                    entry = _lifecycleNotifications.Dequeue();
+                }
+
+                InvokeLifecycleStateChangedSafely(entry.Handlers, entry.Previous, entry.Next);
+            }
+        }
+        finally
+        {
+            if (!completed)
+            {
+                lock (_lifecycleLock)
+                {
+                    _isDispatchingLifecycleNotifications = false;
+                }
+            }
+        }
+    }
+
+    private void InvokeLifecycleStateChangedSafely(
+        Action<TabLifecycleState, TabLifecycleState>? handlers,
+        TabLifecycleState previousState,
+        TabLifecycleState nextState)
+    {
+        if (handlers == null)
+        {
+            return;
+        }
+
+        var invocationList = handlers.GetInvocationList();
+        for (var i = 0; i < invocationList.Length; i++)
+        {
+            try
+            {
+                ((Action<TabLifecycleState, TabLifecycleState>)invocationList[i])(previousState, nextState);
+            }
+            catch (Exception ex)
+            {
+                ReportDisposalError(ex);
+            }
         }
     }
 
@@ -1692,6 +1911,7 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
     protected override void OnBeforeDispose()
     {
+        bool shouldDrain = false;
         lock (_lifecycleLock)
         {
             var previousState = _lifecycleState;
@@ -1699,8 +1919,14 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
             Interlocked.Increment(ref _tabGeneration);
             if (previousState != TabLifecycleState.Disposed)
             {
-                LifecycleStateChanged?.Invoke(previousState, TabLifecycleState.Disposed);
+                shouldDrain = EnqueueLifecycleTransitionLocked(LifecycleStateChanged, previousState, TabLifecycleState.Disposed);
             }
+            LifecycleStateChanged = null;
+        }
+
+        if (shouldDrain)
+        {
+            DrainLifecycleTransitions();
         }
 
         List<IDisposable> leasesToRelease;

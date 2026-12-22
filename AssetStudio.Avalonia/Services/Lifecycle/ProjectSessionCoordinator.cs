@@ -78,8 +78,9 @@ public sealed class ProjectSessionCoordinator
     {
         _sessionService.TeardownCurrentSession();
         Volatile.Write(ref _lazyIndexingSessionId, _sessionService.ActiveGeneration);
-        _sessionScope?.ShaderSceneCache.Clear();
-        if (!ActiveSessionRegistry.HasOtherActiveSessions(_sessionScope))
+        var hasOtherSessions = ActiveSessionRegistry.HasOtherActiveSessions(_sessionScope);
+        _sessionScope?.ShaderSceneCache.Clear(clearSharedSegmentCache: !hasOtherSessions);
+        if (!hasOtherSessions)
         {
             ShaderPreviewSceneCache.Shared.Clear();
         }

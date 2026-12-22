@@ -61,29 +61,114 @@ public partial class MainWindow
     private void SuspendUiAndParticlePreviewForHiddenTab() => GetUiParticleCoordinator().SuspendForHiddenTab(StopParticleAnimationLoop);
     private void ResumeUiAndParticlePreviewAfterHiddenTab() => GetUiParticleCoordinator().ResumeAfterHiddenTab(RenderUiCanvasPreviewFrame, RenderParticlePreviewFrame);
 
+    private bool _uiAndParticleHooksAttached;
+
     private void InitializeUiAndParticlePreviewHooks()
     {
+        if (_uiAndParticleHooksAttached)
+        {
+            return;
+        }
+
+        _uiAndParticleHooksAttached = true;
         var coordinator = GetUiParticleCoordinator();
-        coordinator.AttachViewModelHooks(RenderUiCanvasPreviewFrame, () => { UiCanvasPreviewCanvas?.InvalidateVisual(); PreviewLabel.IsVisible = true; }, RenderParticlePreviewFrame, StopParticleAnimationLoop, () => PreviewLabel.IsVisible = true);
+        coordinator.AttachViewModelHooks(RenderUiCanvasPreviewFrame, OnUiCanvasPreviewClosed, RenderParticlePreviewFrame, StopParticleAnimationLoop, OnParticlePreviewClosed);
         if (UiCanvasPreviewViewport != null)
         {
             UiCanvasPreviewViewport.PointerPressed += UiCanvasPreviewViewport_PointerPressed;
-            UiCanvasPreviewViewport.PointerReleased += (_, e) => { if (!_uiCanvasIsPanning) return; _uiCanvasIsPanning = false; e.Pointer.Capture(null); e.Handled = true; };
+            UiCanvasPreviewViewport.PointerReleased += UiCanvasPreviewViewport_PointerReleased;
             UiCanvasPreviewViewport.PointerMoved += UiCanvasPreviewViewport_PointerMoved;
             UiCanvasPreviewViewport.PointerWheelChanged += UiCanvasPreviewViewport_PointerWheelChanged;
-            UiCanvasPreviewViewport.SizeChanged += (_, _) => RenderUiCanvasPreviewFrame();
+            UiCanvasPreviewViewport.SizeChanged += UiCanvasPreviewViewport_SizeChanged;
         }
         if (ParticlePreviewViewport != null)
         {
             ParticlePreviewViewport.PointerPressed += ParticlePreviewViewport_PointerPressed;
-            ParticlePreviewViewport.PointerReleased += (_, e) => { if (!_particleIsOrbiting && !_particleIsPanning) return; _particleIsOrbiting = _particleIsPanning = false; e.Pointer.Capture(null); e.Handled = true; };
+            ParticlePreviewViewport.PointerReleased += ParticlePreviewViewport_PointerReleased;
             ParticlePreviewViewport.PointerMoved += ParticlePreviewViewport_PointerMoved;
-            ParticlePreviewViewport.PointerWheelChanged += (_, e) => { if (!ViewModel.ParticleSystemPreview.IsActive) return; ViewModel.ParticleSystemPreview.ZoomDelta((float)e.Delta.Y); e.Handled = true; };
-            ParticlePreviewViewport.SizeChanged += (_, _) => RenderParticlePreviewFrame();
+            ParticlePreviewViewport.PointerWheelChanged += ParticlePreviewViewport_PointerWheelChanged;
+            ParticlePreviewViewport.SizeChanged += ParticlePreviewViewport_SizeChanged;
         }
-        _particlePreviewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _particlePreviewTimer.Tick += (_, _) => coordinator.HandleFallbackTimerTick(IsWindowClosingOrClosed, StopParticleAnimationLoop);
+        _particlePreviewTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        _particlePreviewTimer.Tick -= OnParticlePreviewTimerTick;
+        _particlePreviewTimer.Tick += OnParticlePreviewTimerTick;
     }
+
+    private void UnwireUiAndParticlePreviewHooks()
+    {
+        if (_uiAndParticleHooksAttached)
+        {
+            _uiAndParticleHooksAttached = false;
+            if (UiCanvasPreviewViewport != null)
+            {
+                UiCanvasPreviewViewport.PointerPressed -= UiCanvasPreviewViewport_PointerPressed;
+                UiCanvasPreviewViewport.PointerReleased -= UiCanvasPreviewViewport_PointerReleased;
+                UiCanvasPreviewViewport.PointerMoved -= UiCanvasPreviewViewport_PointerMoved;
+                UiCanvasPreviewViewport.PointerWheelChanged -= UiCanvasPreviewViewport_PointerWheelChanged;
+                UiCanvasPreviewViewport.SizeChanged -= UiCanvasPreviewViewport_SizeChanged;
+            }
+            if (ParticlePreviewViewport != null)
+            {
+                ParticlePreviewViewport.PointerPressed -= ParticlePreviewViewport_PointerPressed;
+                ParticlePreviewViewport.PointerReleased -= ParticlePreviewViewport_PointerReleased;
+                ParticlePreviewViewport.PointerMoved -= ParticlePreviewViewport_PointerMoved;
+                ParticlePreviewViewport.PointerWheelChanged -= ParticlePreviewViewport_PointerWheelChanged;
+                ParticlePreviewViewport.SizeChanged -= ParticlePreviewViewport_SizeChanged;
+            }
+        }
+
+        StopAndDetachParticlePreviewTimer();
+        Interlocked.Exchange(ref _uiAndParticlePreviewCoordinator, null)?.Dispose();
+    }
+
+    private void StopAndDetachParticlePreviewTimer()
+    {
+        Volatile.Write(ref _activeParticleRafGeneration, 0L);
+        if (_particlePreviewTimer != null)
+        {
+            _particlePreviewTimer.Stop();
+            _particlePreviewTimer.Tick -= OnParticlePreviewTimerTick;
+            _particlePreviewTimer = null;
+        }
+    }
+
+    private void OnUiCanvasPreviewClosed()
+    {
+        UiCanvasPreviewCanvas?.InvalidateVisual();
+        PreviewLabel.IsVisible = true;
+    }
+
+    private void OnParticlePreviewClosed() => PreviewLabel.IsVisible = true;
+
+    private void UiCanvasPreviewViewport_PointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_uiCanvasIsPanning) return;
+        _uiCanvasIsPanning = false;
+        e.Pointer.Capture(null);
+        e.Handled = true;
+    }
+
+    private void UiCanvasPreviewViewport_SizeChanged(object? sender, global::Avalonia.Controls.SizeChangedEventArgs e) => RenderUiCanvasPreviewFrame();
+
+    private void ParticlePreviewViewport_PointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_particleIsOrbiting && !_particleIsPanning) return;
+        _particleIsOrbiting = _particleIsPanning = false;
+        e.Pointer.Capture(null);
+        e.Handled = true;
+    }
+
+    private void ParticlePreviewViewport_PointerWheelChanged(object? sender, PointerWheelEventArgs e)
+    {
+        if (!ViewModel.ParticleSystemPreview.IsActive) return;
+        ViewModel.ParticleSystemPreview.ZoomDelta((float)e.Delta.Y);
+        e.Handled = true;
+    }
+
+    private void ParticlePreviewViewport_SizeChanged(object? sender, global::Avalonia.Controls.SizeChangedEventArgs e) => RenderParticlePreviewFrame();
+
+    private void OnParticlePreviewTimerTick(object? sender, EventArgs e) =>
+        _uiAndParticlePreviewCoordinator?.HandleFallbackTimerTick(IsWindowClosingOrClosed, StopParticleAnimationLoop);
 
     private void StartParticleAnimationLoop()
     {
@@ -135,9 +220,11 @@ public partial class MainWindow
 
     internal void ClearUiAndParticlePreviewState()
     {
-        StopParticleAnimationLoop(); _uiCanvasIsPanning = _particleIsOrbiting = _particleIsPanning = false;
-        GetUiParticleCoordinator().ClearAllState();
-        UiCanvasPreviewCanvas?.InvalidateVisual(); ParticlePreviewCanvas?.InvalidateVisual();
+        StopParticleAnimationLoop();
+        _uiCanvasIsPanning = _particleIsOrbiting = _particleIsPanning = false;
+        _uiAndParticlePreviewCoordinator?.ClearAllState();
+        UiCanvasPreviewCanvas?.InvalidateVisual();
+        ParticlePreviewCanvas?.InvalidateVisual();
     }
 
     private void HideStandardPreviewSurfacesForInteractivePanel()
@@ -201,18 +288,29 @@ public partial class MainWindow
         var coordinator = GetUiParticleCoordinator();
         var prepared = await coordinator.PrepareSceneHierarchyUiPreviewAsync(selectedNode, SceneTreeView?.SelectedItem as GameObjectNode);
         if (prepared == null) return;
-        if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+        bool committed = false;
+        try
         {
-            prepared.Document.Dispose();
-            return;
+            if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+            {
+                return;
+            }
+            PrepareScenePreviewTabSwitch();
+            CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
+            VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
+            PreviewSession.ClearGameObjectInspector(); PreviewSession.ClearMonoBehaviourTree(); ClearPreviewOverlaysAndControls(); ClearCurrentPreviewAssetPins();
+            ActivateInteractivePreviewSurface(PreviewSurfaceKind.UiCanvas, null);
+            coordinator.CommitSceneHierarchyUiPreview(prepared);
+            committed = true;
+            TryApplyPendingWorkspaceTabPostLoadState();
         }
-        PrepareScenePreviewTabSwitch();
-        CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
-        VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
-        PreviewSession.ClearGameObjectInspector(); PreviewSession.ClearMonoBehaviourTree(); ClearPreviewOverlaysAndControls(); ClearCurrentPreviewAssetPins();
-        ActivateInteractivePreviewSurface(PreviewSurfaceKind.UiCanvas, null);
-        coordinator.CommitSceneHierarchyUiPreview(prepared);
-        TryApplyPendingWorkspaceTabPostLoadState();
+        finally
+        {
+            if (!committed)
+            {
+                prepared.Document.Dispose();
+            }
+        }
     }
 
     internal async Task PreviewSceneHierarchyNodeParticlesAsync(GameObjectNode? selectedNode)
@@ -221,18 +319,29 @@ public partial class MainWindow
         var coordinator = GetUiParticleCoordinator();
         var prepared = await coordinator.PrepareSceneHierarchyParticlePreviewAsync(selectedNode, SceneTreeView?.SelectedItem as GameObjectNode);
         if (prepared == null) return;
-        if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+        bool committed = false;
+        try
         {
-            prepared.Document.Dispose();
-            return;
+            if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+            {
+                return;
+            }
+            PrepareScenePreviewTabSwitch();
+            CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
+            VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
+            PreviewSession.ClearGameObjectInspector(); PreviewSession.ClearMonoBehaviourTree(); ClearPreviewOverlaysAndControls(); ClearCurrentPreviewAssetPins();
+            ActivateInteractivePreviewSurface(PreviewSurfaceKind.ParticleSystem, null);
+            coordinator.CommitSceneHierarchyParticlePreview(prepared);
+            committed = true;
+            TryApplyPendingWorkspaceTabPostLoadState();
         }
-        PrepareScenePreviewTabSwitch();
-        CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
-        VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
-        PreviewSession.ClearGameObjectInspector(); PreviewSession.ClearMonoBehaviourTree(); ClearPreviewOverlaysAndControls(); ClearCurrentPreviewAssetPins();
-        ActivateInteractivePreviewSurface(PreviewSurfaceKind.ParticleSystem, null);
-        coordinator.CommitSceneHierarchyParticlePreview(prepared);
-        TryApplyPendingWorkspaceTabPostLoadState();
+        finally
+        {
+            if (!committed)
+            {
+                prepared.Document.Dispose();
+            }
+        }
     }
 
     private async Task<bool> TryOpenUiOrParticlePreviewForNonMeshGameObjectBackgroundAsync(

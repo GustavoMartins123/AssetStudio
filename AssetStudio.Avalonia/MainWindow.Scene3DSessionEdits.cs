@@ -18,6 +18,7 @@ using Vector3 = System.Numerics.Vector3;
 public partial class MainWindow
 {
     private bool _scene3DSessionHooksAttached;
+    private Scene3DSessionEditStore? _wiredScene3DSessionEdits;
 
     private Scene3DSessionEditStore _scene3DSessionEdits => Scene3D.State.SessionEdits;
 
@@ -77,13 +78,45 @@ public partial class MainWindow
 
         _scene3DSessionHooksAttached = true;
         var edits = Scene3D.State.SessionEdits;
+        _wiredScene3DSessionEdits = edits;
         edits.Changed += OnScene3DSessionEditsChanged;
-        edits.TransformStateApplied += (edit, fromHistory) => Scene3D.OnTransformStateApplied(edit, fromHistory);
-        edits.MaterialStateApplied += (edit, fromHistory) => Scene3D.OnMaterialStateApplied(edit, fromHistory);
-        ViewModel.Scene3DPreview.QueueAllEditsRequested += () => _ = Scene3D.QueueAllSessionEditsAsync(promptToOpenHub: true);
+        edits.TransformStateApplied += OnScene3DTransformStateApplied;
+        edits.MaterialStateApplied += OnScene3DMaterialStateApplied;
+        ViewModel.Scene3DPreview.QueueAllEditsRequested += OnScene3DQueueAllEditsRequested;
         ViewModel.Scene3DPreview.LeaveSceneGuardAsync = ConfirmLeaveScene3DSessionAsync;
         AddHandler(KeyDownEvent, OnScene3DSessionKeyDown, RoutingStrategies.Tunnel);
         InitializeEditHistoryHooks();
+    }
+
+    private void UnwireScene3DSessionEditHooks()
+    {
+        if (!_scene3DSessionHooksAttached)
+        {
+            return;
+        }
+
+        _scene3DSessionHooksAttached = false;
+        var edits = _wiredScene3DSessionEdits ?? _scene3DCoordinator?.State.SessionEdits;
+        _wiredScene3DSessionEdits = null;
+        if (edits != null)
+        {
+            edits.Changed -= OnScene3DSessionEditsChanged;
+            edits.TransformStateApplied -= OnScene3DTransformStateApplied;
+            edits.MaterialStateApplied -= OnScene3DMaterialStateApplied;
+        }
+        ViewModel.Scene3DPreview.QueueAllEditsRequested -= OnScene3DQueueAllEditsRequested;
+        ViewModel.Scene3DPreview.LeaveSceneGuardAsync = null;
+        RemoveHandler(KeyDownEvent, OnScene3DSessionKeyDown);
+    }
+
+    private void OnScene3DTransformStateApplied(Scene3DTransformSessionEdit edit, bool fromHistory) => _scene3DCoordinator?.OnTransformStateApplied(edit, fromHistory);
+    private void OnScene3DMaterialStateApplied(Scene3DMaterialSessionEdit edit, bool fromHistory) => _scene3DCoordinator?.OnMaterialStateApplied(edit, fromHistory);
+    private void OnScene3DQueueAllEditsRequested()
+    {
+        if (!IsWindowClosingOrClosed && _scene3DCoordinator is { } coordinator)
+        {
+            TrackWindowInFlightTask(coordinator.QueueAllSessionEditsAsync(promptToOpenHub: true), "scene3d-queue-all-edits");
+        }
     }
 
     private void OnScene3DSessionEditsChanged() => Scene3D.OnSessionEditsChanged();

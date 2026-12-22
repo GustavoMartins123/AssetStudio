@@ -37,12 +37,18 @@ public partial class MainWindow
     {
         if (_operationCoordinator is null)
         {
+            if (IsWindowClosingOrClosed)
+            {
+                OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions();
+            }
             return;
         }
 
         if (IsWindowClosingOrClosed)
         {
-            _operationCoordinator.Dispose();
+            var coordinator = System.Threading.Interlocked.Exchange(ref _operationCoordinator, null);
+            coordinator?.Dispose();
+            OperationCoordinator.DrainDeferredPluginManagersIfNoActiveSessions();
             return;
         }
 

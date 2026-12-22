@@ -177,7 +177,7 @@ public partial class MainWindow
         bool useGpu = useGpuTexturePreview && TextureGLPreview != null;
         var glCaps = TextureGLPreview?.CurrentGlCapabilities ?? default;
 
-        _ = Task.Run(() =>
+        var decodeTask = Task.Run(() =>
         {
             try
             {
@@ -259,9 +259,8 @@ public partial class MainWindow
                         try
                         {
                             if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
-                            ImagePreviewBox.Source = wb;
+                            ReplaceImagePreviewBitmap(wb, showImageBox: true);
                             assigned = true;
-                            ImagePreviewBox.IsVisible = true;
                             ApplyDockedTexture2DLivePreviewSurface(filePath, width, height);
                         }
                         catch (Exception ex)
@@ -294,6 +293,7 @@ public partial class MainWindow
                 });
             }
         }, decodeCt);
+        TrackWindowInFlightTask(decodeTask, "docked-texture-live-preview");
     }
 
     private void OnDockedTexture2DEditorRequestClose(bool confirmed)

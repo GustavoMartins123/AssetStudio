@@ -59,6 +59,9 @@ public partial class App : Application
     private readonly object _compositionLock = new();
     private int _windowTransitionGate;
     private int _startupUpdateCheckScheduled;
+    private int _isExiting;
+    private DispatcherUnhandledExceptionEventHandler? _dispatcherUnhandledExceptionHandler;
+    private IClassicDesktopStyleApplicationLifetime? _subscribedDesktopLifetime;
     private ApplicationCompositionRoot? _compositionRoot;
     private AppUpdateDialog? _activeUpdateDialog;
 
@@ -106,12 +109,8 @@ public partial class App : Application
         MessageBox.ConfigureDispatcher(root.UiDispatcher);
         UnexpectedErrorDialog.AttachPresenter(root.UnexpectedErrors);
 
-        Dispatcher.UIThread.UnhandledException += (_, e) =>
-        {
-            var logPath = Program.WriteCrashLog("Dispatcher unhandled exception", e.Exception);
-            e.Handled = true;
-            root.UnexpectedErrors.Report("Dispatcher unhandled exception", e.Exception, logPath);
-        };
+        _dispatcherUnhandledExceptionHandler = OnDispatcherUnhandledException;
+        Dispatcher.UIThread.UnhandledException += _dispatcherUnhandledExceptionHandler;
 
         try
         {
@@ -126,11 +125,25 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+            _subscribedDesktopLifetime = desktop;
             desktop.Exit += OnDesktopExit;
             desktop.MainWindow = CreateProjectManagerWindow(initialSelectedProjectId: null, autoRefresh: true);
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private void OnDispatcherUnhandledException(object? sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        var logPath = Program.WriteCrashLog("Dispatcher unhandled exception", e.Exception);
+        e.Handled = true;
+        ApplicationCompositionRoot? activeRoot;
+        lock (_compositionLock)
+        {
+            activeRoot = _compositionRoot;
+        }
+
+        activeRoot?.UnexpectedErrors.Report("Dispatcher unhandled exception", e.Exception, logPath);
     }
 
     internal void EnsureStartupUpdateCheckStarted()
@@ -171,17 +184,27 @@ public partial class App : Application
 
     internal Task ShowUpdateDialogAsync(Window? owner = null, bool checkIfIdle = false)
     {
+        if (Volatile.Read(ref _isExiting) != 0)
+        {
+            return Task.CompletedTask;
+        }
+
         var root = EnsureCompositionRoot();
         var vm = EnsureUpdateViewModel();
         vm.LoadPreferencesFromSettings();
 
         if (checkIfIdle && vm.Stage is AppUpdateSessionStage.Idle or AppUpdateSessionStage.UpToDate or AppUpdateSessionStage.Error)
         {
-            _ = vm.CheckForUpdatesAsync();
+            AsyncTaskObserver.Observe(vm.CheckForUpdatesAsync(), "update-check-for-updates");
         }
 
         return root.UiDispatcher.InvokeAsync(async () =>
         {
+            if (Volatile.Read(ref _isExiting) != 0)
+            {
+                return;
+            }
+
             if (_activeUpdateDialog != null)
             {
                 try
@@ -272,22 +295,28 @@ public partial class App : Application
 
     private void OnStartupUpdatePromptRequested(AppUpdateSnapshot snapshot)
     {
+        if (Volatile.Read(ref _isExiting) != 0)
+        {
+            return;
+        }
+
         CompositionRoot.UiDispatcher.Post(() =>
         {
-            if (_activeUpdateDialog != null)
+            if (Volatile.Read(ref _isExiting) != 0 || _activeUpdateDialog != null)
             {
                 return;
             }
 
-            _ = ShowUpdateDialogAsync(owner: null, checkIfIdle: false);
+            AsyncTaskObserver.Observe(ShowUpdateDialogAsync(owner: null, checkIfIdle: false), "startup-update-dialog");
         }, UiDispatchPriority.Background);
     }
 
     private async Task PrepareForUpdateShutdownAsync()
     {
+        Interlocked.Exchange(ref _isExiting, 1);
         var root = EnsureCompositionRoot();
-        var mainWindows = new List<MainWindow>();
         var teardownTasks = new List<Task>();
+        var gpuShutdownTasks = new List<Task>();
         await root.UiDispatcher.InvokeAsync(() =>
         {
             if (_activeUpdateDialog != null)
@@ -308,8 +337,8 @@ public partial class App : Application
                     if (window is MainWindow mainWindow)
                     {
                         mainWindow.TeardownProjectSession();
-                        mainWindows.Add(mainWindow);
                         teardownTasks.Add(mainWindow.ProjectSessionTeardown);
+                        gpuShutdownTasks.Add(mainWindow.GpuPresentationShutdownCompletion);
                     }
                 }
             }
@@ -333,35 +362,41 @@ public partial class App : Application
             }
         }
 
-        if (mainWindows.Count > 0)
+        var pendingGpuShutdowns = new List<Task>(gpuShutdownTasks.Count);
+        for (var i = 0; i < gpuShutdownTasks.Count; i++)
         {
-            var gpuShutdowns = new List<Task>(mainWindows.Count);
-            foreach (var mainWindow in mainWindows)
+            if (!gpuShutdownTasks[i].IsCompleted)
             {
-                var gpuTask = mainWindow.GpuPresentationShutdown;
-                if (!gpuTask.IsCompleted)
-                {
-                    gpuShutdowns.Add(gpuTask);
-                }
+                pendingGpuShutdowns.Add(gpuShutdownTasks[i]);
             }
+        }
 
-            if (gpuShutdowns.Count > 0)
+        if (pendingGpuShutdowns.Count > 0)
+        {
+            var allGpuShutdowns = Task.WhenAll(pendingGpuShutdowns);
+            try
             {
-                var allGpuShutdowns = Task.WhenAll(gpuShutdowns);
-                try
-                {
-                    await allGpuShutdowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
-                }
-                catch (TimeoutException)
-                {
-                    AsyncTaskObserver.Observe(allGpuShutdowns, "update-shutdown-gpu-drain");
-                    Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown before update exit.");
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Error while waiting for GPU presentation shutdown before update exit: {ex.Message}");
-                }
+                await allGpuShutdowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
             }
+            catch (TimeoutException)
+            {
+                AsyncTaskObserver.Observe(allGpuShutdowns, "update-shutdown-gpu-drain");
+                Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown before update exit.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Error while waiting for GPU presentation shutdown before update exit: {ex.Message}");
+            }
+        }
+
+        try
+        {
+            using var videoDrainCts = new CancellationTokenSource(MainWindow.GpuPresentationShutdownTimeout);
+            await Controls.VideoPlayerControl.ShutdownSharedTeardownQueueAsync(videoDrainCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Error draining shared video teardown queue before update exit: {ex.Message}");
         }
 
         await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
@@ -369,6 +404,7 @@ public partial class App : Application
 
     private void ShutdownForUpdate()
     {
+        Interlocked.Exchange(ref _isExiting, 1);
         var root = EnsureCompositionRoot();
         if (root.WindowHost != null)
         {
@@ -412,6 +448,20 @@ public partial class App : Application
 
     private void OnDesktopExit(object? sender, ControlledApplicationLifetimeExitEventArgs e)
     {
+        Interlocked.Exchange(ref _isExiting, 1);
+
+        if (_dispatcherUnhandledExceptionHandler != null)
+        {
+            Dispatcher.UIThread.UnhandledException -= _dispatcherUnhandledExceptionHandler;
+            _dispatcherUnhandledExceptionHandler = null;
+        }
+
+        if (_subscribedDesktopLifetime != null)
+        {
+            _subscribedDesktopLifetime.Exit -= OnDesktopExit;
+            _subscribedDesktopLifetime = null;
+        }
+
         ApplicationCompositionRoot? rootToDispose;
         lock (_compositionLock)
         {
@@ -424,6 +474,45 @@ public partial class App : Application
             rootToDispose.UpdateCoordinator.StartupUpdatePromptRequested -= OnStartupUpdatePromptRequested;
         }
 
+        var videoDrainCts = new CancellationTokenSource(MainWindow.GpuPresentationShutdownTimeout);
+        Task? drainTask = null;
+        try
+        {
+            var token = videoDrainCts.Token;
+            drainTask = Task.Run(() => Controls.VideoPlayerControl.ShutdownSharedTeardownQueueAsync(token));
+            if (drainTask.Wait(MainWindow.GpuPresentationShutdownTimeout))
+            {
+                videoDrainCts.Dispose();
+            }
+            else
+            {
+                AsyncTaskObserver.Observe(drainTask, "desktop-exit-video-teardown-drain");
+                _ = drainTask.ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                    videoDrainCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Error draining shared video teardown queue on exit: {ex.Message}");
+            if (drainTask == null || drainTask.IsCompleted)
+            {
+                videoDrainCts.Dispose();
+            }
+            else
+            {
+                _ = drainTask.ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                    videoDrainCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+
         UnexpectedErrorDialog.AttachPresenter(null);
         rootToDispose?.Dispose();
     }
@@ -431,6 +520,7 @@ public partial class App : Application
     internal bool NavigateToMainWindow(ProjectManagerWindow currentWindow, ProjectLaunchContext? context)
     {
         ArgumentNullException.ThrowIfNull(currentWindow);
+        ProjectSessionMemoryReclaimer.CancelPendingReclaim();
 
         return AppWindowNavigation.TryTransition(
             ref _windowTransitionGate,
@@ -449,6 +539,8 @@ public partial class App : Application
     internal bool NavigateToProjectManager(MainWindow currentWindow, string? selectedProjectId = null)
     {
         ArgumentNullException.ThrowIfNull(currentWindow);
+        Task teardownTask = Task.CompletedTask;
+        Task gpuShutdownTask = Task.CompletedTask;
 
         return AppWindowNavigation.TryTransition(
             ref _windowTransitionGate,
@@ -462,21 +554,21 @@ public partial class App : Application
             teardownCurrentWindow: () =>
             {
                 currentWindow.TeardownProjectSession();
-                currentWindow.DataContext = null;
+                teardownTask = currentWindow.ProjectSessionTeardown;
+                gpuShutdownTask = currentWindow.GpuPresentationShutdownCompletion;
             },
             closeCurrentWindow: currentWindow.Close,
             onAfterTransition: nextWindow =>
             {
                 nextWindow.BeginRefreshProjects(selectedProjectId);
                 AsyncTaskObserver.Observe(
-                    ReclaimAfterWindowTeardownAsync(currentWindow),
+                    ReclaimAfterWindowTeardownAsync(teardownTask, gpuShutdownTask),
                     "post-close-memory-reclaim");
             });
     }
 
-    private static async Task ReclaimAfterWindowTeardownAsync(MainWindow window)
+    private static async Task ReclaimAfterWindowTeardownAsync(Task teardown, Task gpuShutdown)
     {
-        var teardown = window.ProjectSessionTeardown;
         if (!teardown.IsCompleted)
         {
             try
@@ -492,7 +584,6 @@ public partial class App : Application
             }
         }
 
-        var gpuShutdown = window.GpuPresentationShutdown;
         if (!gpuShutdown.IsCompleted)
         {
             try

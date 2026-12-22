@@ -357,6 +357,19 @@ public sealed partial class OperationCoordinator : IDisposable
         CancelProjectAnalysis();
         CancelActiveOperations();
         DisposePluginRuntime();
+        ClearRetainedReferences();
+    }
+
+    private void ClearRetainedReferences()
+    {
+        ClearProjectAnalysisState();
+        ClearGlobalSearchContext();
+        ExecutionContextProvider = null;
+        DescriptorOperationScopeFactory = null;
+        ProjectAnalysisReportUpdated = null;
+        ProjectSessionScope = null;
+        _lastLoadedPaths = null;
+        _lastDetectedBarriers.Clear();
     }
 
     private void TrackActiveScope(OperationScope scope)

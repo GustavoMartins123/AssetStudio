@@ -122,6 +122,15 @@ public sealed partial class OperationCoordinator
         CancelCtsSafely(previousCts);
     }
 
+    private void ClearProjectAnalysisState()
+    {
+        lock (_projectAnalysisLock)
+        {
+            _currentProjectAnalysis = null;
+            _currentProjectAnalysisReport = null;
+        }
+    }
+
     public static string FormatProjectAnalysisStatusText(ProjectAnalysisReport report)
     {
         return ProjectSessionViewModel.FormatRuntimeBannerText(report);

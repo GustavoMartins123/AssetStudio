@@ -29,6 +29,9 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     private WriteableBitmap? _live2DDisplayBitmap;
     private bool _live2DWasPlayingBeforeTabSwitch;
 
+    private bool _scene3DPreviewHooksAttached;
+    private bool _live2DPreviewHooksAttached;
+
     private Live2DAndEditPreviewCoordinator Live2DAndEdit => _live2DAndEditCoordinator ??= new Live2DAndEditPreviewCoordinator(this);
 
     private Scene3DCoordinator Scene3D =>
@@ -44,27 +47,57 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         InitializeScene3DShaderViewHooks();
         InitializeUiAndParticlePreviewHooks();
 
-        ViewModel.Scene3DPreview.FiltersChanged += () =>
+        if (!_scene3DPreviewHooksAttached)
         {
-            GLPreviewControl.SyncScene3DSettingsFromViewModel();
-            if (!_deferScene3DShaderViewStartDuringSceneLoad
-                && ViewModel.Scene3DPreview.IsSceneModeActive
-                && ViewModel.Scene3DPreview.IsShaderViewEnabled
-                && !IsWindowClosingOrClosed)
-            {
-                TickScene3DShaderView();
-            }
-        };
-        ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
-        ViewModel.Scene3DPreview.CameraChanged += () => GLPreviewControl.ApplySelectedSceneCamera();
-        ViewModel.Scene3DPreview.CancelLoadingRequested += () =>
-        {
-            CancelPendingScene3DPreview();
-            ResumeScene3DShaderViewAfterAbortedTransition();
-        };
-        ViewModel.Scene3DPreview.ExitSceneModeRequested += OnExitScene3DModeRequested;
+            _scene3DPreviewHooksAttached = true;
+            ViewModel.Scene3DPreview.FiltersChanged += OnScene3DFiltersChanged;
+            ViewModel.Scene3DPreview.ResetCameraRequested += OnScene3DResetCameraRequested;
+            ViewModel.Scene3DPreview.CameraChanged += OnScene3DCameraChanged;
+            ViewModel.Scene3DPreview.CancelLoadingRequested += OnScene3DCancelLoadingRequested;
+            ViewModel.Scene3DPreview.ExitSceneModeRequested += OnExitScene3DModeRequested;
+        }
 
         InitializeLive2DPreviewHooks();
+    }
+
+    private void UnwireScene3DAndLive2DPreviewHooks()
+    {
+        UnwireScene3DSessionEditHooks();
+        UnwireScene3DAnimationHooks();
+        UnwireScene3DShaderViewHooks();
+        UnwireUiAndParticlePreviewHooks();
+        UnwireLive2DPreviewHooks();
+
+        if (_scene3DPreviewHooksAttached)
+        {
+            _scene3DPreviewHooksAttached = false;
+            ViewModel.Scene3DPreview.FiltersChanged -= OnScene3DFiltersChanged;
+            ViewModel.Scene3DPreview.ResetCameraRequested -= OnScene3DResetCameraRequested;
+            ViewModel.Scene3DPreview.CameraChanged -= OnScene3DCameraChanged;
+            ViewModel.Scene3DPreview.CancelLoadingRequested -= OnScene3DCancelLoadingRequested;
+            ViewModel.Scene3DPreview.ExitSceneModeRequested -= OnExitScene3DModeRequested;
+        }
+    }
+
+    private void OnScene3DFiltersChanged()
+    {
+        GLPreviewControl?.SyncScene3DSettingsFromViewModel();
+        if (!_deferScene3DShaderViewStartDuringSceneLoad
+            && ViewModel.Scene3DPreview.IsSceneModeActive
+            && ViewModel.Scene3DPreview.IsShaderViewEnabled
+            && !IsWindowClosingOrClosed)
+        {
+            TickScene3DShaderView();
+        }
+    }
+
+    private void OnScene3DResetCameraRequested() => GLPreviewControl?.ResetSceneFreeCamera();
+    private void OnScene3DCameraChanged() => GLPreviewControl?.ApplySelectedSceneCamera();
+
+    private void OnScene3DCancelLoadingRequested()
+    {
+        CancelPendingScene3DPreview();
+        ResumeScene3DShaderViewAfterAbortedTransition();
     }
 
     private void OnExitScene3DModeRequested()
@@ -86,22 +119,81 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
 
     private void InitializeLive2DPreviewHooks()
     {
+        if (_live2DPreviewHooksAttached)
+        {
+            return;
+        }
+
+        _live2DPreviewHooksAttached = true;
         ViewModel.Live2DPreview.FrameInvalidated += RenderLive2DPreviewFrame;
-        ViewModel.Live2DPreview.CloseRequested += () => { _live2DPreviewTimer?.Stop(); Live2DPreviewImage.Source = null; _live2DDisplayBitmap?.Dispose(); _live2DDisplayBitmap = null; PreviewLabel.IsVisible = true; };
+        ViewModel.Live2DPreview.CloseRequested += OnLive2DCloseRequested;
         if (Live2DPreviewViewport != null)
         {
-            Live2DPreviewViewport.PointerPressed += Live2DPreviewViewport_PointerPressed; Live2DPreviewViewport.PointerReleased += Live2DPreviewViewport_PointerReleased;
-            Live2DPreviewViewport.PointerMoved += Live2DPreviewViewport_PointerMoved; Live2DPreviewViewport.PointerWheelChanged += Live2DPreviewViewport_PointerWheelChanged;
+            Live2DPreviewViewport.PointerPressed += Live2DPreviewViewport_PointerPressed;
+            Live2DPreviewViewport.PointerReleased += Live2DPreviewViewport_PointerReleased;
+            Live2DPreviewViewport.PointerMoved += Live2DPreviewViewport_PointerMoved;
+            Live2DPreviewViewport.PointerWheelChanged += Live2DPreviewViewport_PointerWheelChanged;
         }
-        _live2DPreviewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
-        _live2DPreviewTimer.Tick += (_, _) =>
+        _live2DPreviewTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+        _live2DPreviewTimer.Tick -= OnLive2DPreviewTimerTick;
+        _live2DPreviewTimer.Tick += OnLive2DPreviewTimerTick;
+    }
+
+    private void UnwireLive2DPreviewHooks()
+    {
+        if (_live2DPreviewHooksAttached)
         {
-            if (_tabSuspensionCoordinator.IsSuspended
-                || !Live2DAndEdit.TryStepLive2DAnimationFrame(IsWindowClosingOrClosed, ViewModel.Live2DPreview, ref _live2DLastTickUtc))
+            _live2DPreviewHooksAttached = false;
+            ViewModel.Live2DPreview.FrameInvalidated -= RenderLive2DPreviewFrame;
+            ViewModel.Live2DPreview.CloseRequested -= OnLive2DCloseRequested;
+            if (Live2DPreviewViewport != null)
             {
-                _live2DPreviewTimer.Stop();
+                Live2DPreviewViewport.PointerPressed -= Live2DPreviewViewport_PointerPressed;
+                Live2DPreviewViewport.PointerReleased -= Live2DPreviewViewport_PointerReleased;
+                Live2DPreviewViewport.PointerMoved -= Live2DPreviewViewport_PointerMoved;
+                Live2DPreviewViewport.PointerWheelChanged -= Live2DPreviewViewport_PointerWheelChanged;
             }
-        };
+        }
+
+        StopAndDetachLive2DPreviewTimer();
+    }
+
+    private void StopAndDetachLive2DPreviewTimer()
+    {
+        if (_live2DPreviewTimer != null)
+        {
+            _live2DPreviewTimer.Stop();
+            _live2DPreviewTimer.Tick -= OnLive2DPreviewTimerTick;
+            _live2DPreviewTimer = null;
+        }
+    }
+
+    private void OnLive2DCloseRequested()
+    {
+        _live2DPreviewTimer?.Stop();
+        DisposeLive2DDisplayBitmap();
+        PreviewLabel.IsVisible = true;
+    }
+
+    private void OnLive2DPreviewTimerTick(object? sender, EventArgs e)
+    {
+        if (_tabSuspensionCoordinator.IsSuspended
+            || !Live2DAndEdit.TryStepLive2DAnimationFrame(IsWindowClosingOrClosed, ViewModel.Live2DPreview, ref _live2DLastTickUtc))
+        {
+            _live2DPreviewTimer?.Stop();
+        }
+    }
+
+    private void DisposeLive2DDisplayBitmap()
+    {
+        if (Live2DPreviewImage != null)
+        {
+            Live2DPreviewImage.Source = null;
+        }
+
+        var bitmap = _live2DDisplayBitmap;
+        _live2DDisplayBitmap = null;
+        bitmap?.Dispose();
     }
 
     private void CancelPendingScene3DPreview() => _scene3DCoordinator?.CancelPendingPreview();
@@ -129,6 +221,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             ViewModel.Live2DPreview.IsActive = false;
             _live2DPreviewTimer?.Stop();
         }
+        DisposeLive2DDisplayBitmap();
         ClearUiAndParticlePreviewState();
     }
 
@@ -255,7 +348,8 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
 
             if ((useStreaming && snapshot.UniqueMeshCount > 0) || snapshot.UniqueTextureCount > 0)
             {
-                _ = Scene3D.Streaming.StreamScenePreviewAssetsAsync(snapshot, buildReq.Title, cacheSuffix, streamMeshes: useStreaming, token, cts);
+                var streamTask = Scene3D.Streaming.StreamScenePreviewAssetsAsync(snapshot, buildReq.Title, cacheSuffix, streamMeshes: useStreaming, token, cts);
+                TrackWindowInFlightTask(streamTask, "stream-scene-preview-assets");
                 cts = null!;
             }
         }
@@ -343,8 +437,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         PreviewLabel.IsVisible = false;
         if (ImagePreviewBox != null)
         {
-            ImagePreviewBox.Source = null;
-            ImagePreviewBox.IsVisible = false;
+            ClearImagePreviewBitmap();
         }
         TextureGLPreview.IsVisible = false;
         PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, isLoading: false);
@@ -550,10 +643,23 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     {
         var capturedToken = CaptureCurrentExecutionToken();
         var models = await Live2DAndEdit.DiscoverLive2DModelsAsync(assetsManager.assetsFileList.ToList());
-        if (models == null || IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken) || !await ConfirmLeaveScene3DSessionAsync()) return;
-        if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
+        if (models == null)
+        {
+            return;
+        }
+
+        bool ownershipTransferred = false;
         try
         {
+            if (IsWindowClosingOrClosed
+                || !IsExecutionTokenCurrentForActiveContext(capturedToken)
+                || !await ConfirmLeaveScene3DSessionAsync()
+                || IsWindowClosingOrClosed
+                || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+            {
+                return;
+            }
+
             _lastPreviewedAssetUniqueId = null; _2dAnimWasPlayingBeforeTabSwitch = false; _scene3DAnimWasPlayingBeforeTabSwitch = false; _live2DWasPlayingBeforeTabSwitch = false;
             CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ResetScene3DSessionEdits(stopShaderView: false);
             CancelPendingScene3DPreview(); ViewModel.Scene3DPreview.ClearScene(); GLPreviewControl.ClearScene3DMode(); GLPreviewControl.StopAnimation();
@@ -562,9 +668,10 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             TextPreviewBox.Text = string.Empty; TextPreviewBox.IsVisible = false; GLPreviewControl.IsVisible = false; TextureGLPreview.IsVisible = false;
             if (SceneGpuPreviewHost != null) SceneGpuPreviewHost.IsVisible = false;
             if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
-            if (ImagePreviewBox != null) { ImagePreviewBox.Source = null; ImagePreviewBox.IsVisible = false; }
+            if (ImagePreviewBox != null) { ClearImagePreviewBitmap(); }
             PreviewLabel.IsVisible = false; PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, isLoading: false);
             ViewModel.Live2DPreview.LoadModels(models);
+            ownershipTransferred = true;
             if (RightTabControl != null && RightTabControl.SelectedIndex != 0) { _suppressNextRightTabSelectionPreview = true; RightTabControl.SelectedIndex = 0; }
             PreviewSession.ActiveRightTab = RightPanelTab.Preview; RenderLive2DPreviewFrame();
             _live2DLastTickUtc = DateTime.UtcNow;
@@ -575,7 +682,20 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             TryApplyPendingWorkspaceTabPostLoadState();
             StatusStripUpdate($"Interactive Live2D Preview loaded: {models.Count} model(s). Move pointer to steer gaze or use parameter sliders.");
         }
-        catch (Exception ex) { await Live2DAndEdit.HandleLive2DPreviewFailureAsync(ex); }
+        catch (Exception ex)
+        {
+            await Live2DAndEdit.HandleLive2DPreviewFailureAsync(ex);
+        }
+        finally
+        {
+            if (!ownershipTransferred)
+            {
+                for (int i = 0; i < models.Count; i++)
+                {
+                    try { models[i].Dispose(); } catch { }
+                }
+            }
+        }
     }
 
     private void RenderLive2DPreviewFrame()

@@ -3224,6 +3224,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Live2DPreview.Dispose();
             UiCanvasPreview.Dispose();
             ParticleSystemPreview.Dispose();
+            SceneHierarchy.ClearHandlers();
             SceneHierarchy.Reset();
             ProjectSession.ResetSession();
             MediaPlayback.Reset();

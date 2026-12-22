@@ -1940,13 +1940,13 @@ internal sealed class ProjectLoadingCoordinator
         {
             var clearResult = new CacheObservabilityService(host.SqliteCache.CacheDirectory)
                 .SafeClearProjectCache(host.SqliteCache, folderPath);
-            host.SessionShaderSceneCache?.Clear();
-            host.ClearPreviewSessionCachesAfterCacheClear();
-
             var currentSessionId = host.CaptureExecutionContextToken().SessionId;
             var hasOtherSessions = host.ProjectSessionScope != null
                 ? ActiveSessionRegistry.HasOtherActiveSessions(host.ProjectSessionScope)
                 : ActiveSessionRegistry.HasOtherActiveSessions(currentSessionId);
+            host.SessionShaderSceneCache?.Clear(clearSharedSegmentCache: !hasOtherSessions);
+            host.ClearPreviewSessionCachesAfterCacheClear();
+
             if (!hasOtherSessions)
             {
                 SpriteHelper.ClearAtlasCache();
