@@ -21,6 +21,8 @@ namespace AssetStudio
         private const int DefaultInitialSlabBytes = 4096;
         private const int MaxSlabBytes = 1024 * 1024;
         private const int MinSlabTrimSlackBytes = 65_536;
+        private const long MaxFlatSlabBudgetBytes = 64L * 1024 * 1024;
+        private const int FallbackChunkSlabBytes = 1024 * 1024;
 
         // Packed _nodeMeta layout:
         // bits 0..23: total UTF-8 byte length (or LengthOverflowSentinel if >= 16 MiB)
@@ -212,6 +214,16 @@ namespace AssetStudio
             return (_nodeMeta[pathNodeId] & MetaFlagHasFbx) != 0;
         }
 
+        internal bool HasTrailingSeparator(int pathNodeId)
+        {
+            if (pathNodeId <= 0 || pathNodeId >= _nodeCount)
+            {
+                return false;
+            }
+
+            return (_nodeMeta[pathNodeId] & SepMask) != 0;
+        }
+
         private byte GetNodeSeparator(int pathNodeId)
         {
             uint encoded = _nodeMeta[pathNodeId] & SepMask;
@@ -352,6 +364,25 @@ namespace AssetStudio
             bool isAsciiNeedle,
             bool leafGuaranteedNoSeparators = false)
         {
+            return ContainsTwoPartOrdinalIgnoreCase(
+                dirNodeId,
+                leafUtf8,
+                upperAsciiNeedle,
+                charNeedle,
+                isAsciiNeedle,
+                leafGuaranteedNoSeparators,
+                canMatchPureAscii: isAsciiNeedle || AssetIndexArena.CanNeedleMatchPureAscii(charNeedle));
+        }
+
+        public bool ContainsTwoPartOrdinalIgnoreCase(
+            int dirNodeId,
+            ReadOnlySpan<byte> leafUtf8,
+            ReadOnlySpan<byte> upperAsciiNeedle,
+            ReadOnlySpan<char> charNeedle,
+            bool isAsciiNeedle,
+            bool leafGuaranteedNoSeparators,
+            bool canMatchPureAscii)
+        {
             if (charNeedle.IsEmpty)
             {
                 return false;
@@ -366,13 +397,34 @@ namespace AssetStudio
 
             if (dirLen == 0)
             {
-                return isAsciiNeedle && IsAsciiSpan(leafUtf8)
-                    ? ContainsAsciiIgnoreCase(leafUtf8, upperAsciiNeedle)
-                    : ContainsUtf16Fallback(ReadOnlySpan<byte>.Empty, leafUtf8, charNeedle);
+                if (leafUtf8.IsEmpty)
+                {
+                    return false;
+                }
+
+                if (IsAsciiSpan(leafUtf8))
+                {
+                    if (isAsciiNeedle)
+                    {
+                        return ContainsAsciiIgnoreCase(leafUtf8, upperAsciiNeedle);
+                    }
+
+                    if (!canMatchPureAscii)
+                    {
+                        return false;
+                    }
+                }
+
+                return ContainsUtf16Fallback(ReadOnlySpan<byte>.Empty, leafUtf8, charNeedle);
             }
 
             bool dirAscii = IsAscii(dirNodeId);
             bool leafAscii = leafUtf8.IsEmpty || IsAsciiSpan(leafUtf8);
+
+            if (!isAsciiNeedle && !canMatchPureAscii && dirAscii && leafAscii)
+            {
+                return false;
+            }
 
             if (isAsciiNeedle && dirAscii && leafAscii)
             {
@@ -568,6 +620,850 @@ namespace AssetStudio
                     ArrayPool<byte>.Shared.Return(rentedFallback);
                 }
             }
+        }
+
+        public bool ContainsTwoPartPathNormalizedOrdinalIgnoreCase(
+            int dirNodeId,
+            ReadOnlySpan<byte> leafUtf8,
+            ReadOnlySpan<byte> upperAsciiNormalizedNeedle,
+            ReadOnlySpan<char> normalizedCharNeedle,
+            bool isAsciiNeedle,
+            bool leafGuaranteedNoSeparators,
+            bool canMatchPureAscii)
+        {
+            if (normalizedCharNeedle.IsEmpty)
+            {
+                return false;
+            }
+
+            int dirLen = GetUtf8Length(dirNodeId);
+            int totalLen = dirLen + leafUtf8.Length;
+            if (totalLen < normalizedCharNeedle.Length)
+            {
+                return false;
+            }
+
+            if (dirLen == 0)
+            {
+                if (leafUtf8.IsEmpty)
+                {
+                    return false;
+                }
+
+                if (IsAsciiSpan(leafUtf8))
+                {
+                    if (isAsciiNeedle)
+                    {
+                        return ContainsAsciiNormalizedIgnoreCase(leafUtf8, upperAsciiNormalizedNeedle);
+                    }
+
+                    if (!canMatchPureAscii)
+                    {
+                        return false;
+                    }
+                }
+
+                return ContainsUtf16NormalizedFallback(ReadOnlySpan<byte>.Empty, leafUtf8, normalizedCharNeedle);
+            }
+
+            bool dirAscii = IsAscii(dirNodeId);
+            bool leafAscii = leafUtf8.IsEmpty || IsAsciiSpan(leafUtf8);
+
+            if (!isAsciiNeedle && !canMatchPureAscii && dirAscii && leafAscii)
+            {
+                return false;
+            }
+
+            if (isAsciiNeedle && dirAscii && leafAscii)
+            {
+                byte[]? rentedNeedle = null;
+                Span<byte> normStack = stackalloc byte[256];
+                scoped ReadOnlySpan<byte> normNeedle = upperAsciiNormalizedNeedle;
+                if (upperAsciiNormalizedNeedle.IndexOf((byte)'\\') >= 0)
+                {
+                    int nLen = upperAsciiNormalizedNeedle.Length;
+                    if (nLen <= normStack.Length)
+                    {
+                        for (int i = 0; i < nLen; i++)
+                        {
+                            normStack[i] = NormalizeSepAndUpperAscii(upperAsciiNormalizedNeedle[i]);
+                        }
+                        normNeedle = normStack.Slice(0, nLen);
+                    }
+                    else
+                    {
+                        rentedNeedle = ArrayPool<byte>.Shared.Rent(nLen);
+                        for (int i = 0; i < nLen; i++)
+                        {
+                            rentedNeedle[i] = NormalizeSepAndUpperAscii(upperAsciiNormalizedNeedle[i]);
+                        }
+                        normNeedle = rentedNeedle.AsSpan(0, nLen);
+                    }
+                }
+
+                try
+                {
+                    int needleLen = normNeedle.Length;
+                    int lastSep = normNeedle.LastIndexOf((byte)'/');
+                    bool leafNoSep = leafGuaranteedNoSeparators || leafUtf8.IsEmpty || leafUtf8.IndexOfAny((byte)'/', (byte)'\\') < 0;
+
+                    if (lastSep < 0 || !leafNoSep)
+                    {
+                        if (leafUtf8.Length >= needleLen && ContainsAsciiNormalizedIgnoreCase(leafUtf8, normNeedle))
+                        {
+                            return true;
+                        }
+                    }
+
+                    if ((_nodeMeta[dirNodeId] & SepMask) != 0 && leafNoSep)
+                    {
+                        int[] parentIds = _nodeParentIds;
+                        int[] segIds = _nodeSegmentIds;
+                        uint[] metas = _nodeMeta;
+                        int[] segLengths = _segLengths;
+
+                        if (lastSep < 0)
+                        {
+                            int current = dirNodeId;
+                            while (current > 0)
+                            {
+                                uint meta = metas[current];
+                                int curLen = (int)(meta & LengthMask);
+                                if (curLen != LengthOverflowSentinel && curLen < needleLen)
+                                {
+                                    break;
+                                }
+
+                                int segId = segIds[current];
+                                if (segId > 0 && segLengths[segId] >= needleLen)
+                                {
+                                    if (ContainsAsciiIgnoreCase(GetSegmentUtf8SpanFast(segId), normNeedle))
+                                    {
+                                        return true;
+                                    }
+                                }
+
+                                current = parentIds[current];
+                            }
+
+                            return false;
+                        }
+
+                        ReadOnlySpan<byte> prefixWithSep = normNeedle.Slice(0, lastSep + 1);
+                        ReadOnlySpan<byte> tail = normNeedle.Slice(lastSep + 1);
+                        int tailLen = tail.Length;
+
+                        if (tailLen > 0
+                            && tailLen <= leafUtf8.Length
+                            && ToUpperAscii(leafUtf8[0]) == tail[0]
+                            && ToUpperAscii(leafUtf8[tailLen - 1]) == tail[tailLen - 1]
+                            && StartsWithAsciiIgnoreCase(leafUtf8, tail)
+                            && NodePathEndsWithUpperAsciiNormalized(dirNodeId, prefixWithSep))
+                        {
+                            return true;
+                        }
+
+                        if (tailLen == 0)
+                        {
+                            int current = dirNodeId;
+                            while (current > 0)
+                            {
+                                uint meta = metas[current];
+                                int curLen = (int)(meta & LengthMask);
+                                if (curLen != LengthOverflowSentinel && curLen < needleLen)
+                                {
+                                    break;
+                                }
+
+                                if ((meta & SepMask) != 0 && NodePathEndsWithUpperAsciiNormalized(current, normNeedle))
+                                {
+                                    return true;
+                                }
+
+                                current = parentIds[current];
+                            }
+
+                            return false;
+                        }
+
+                        byte tailFirst = tail[0];
+                        byte tailLast = tail[tailLen - 1];
+                        int node = dirNodeId;
+                        while (node > 0)
+                        {
+                            uint meta = metas[node];
+                            int curLen = (int)(meta & LengthMask);
+                            if (curLen != LengthOverflowSentinel && curLen < needleLen)
+                            {
+                                break;
+                            }
+
+                            int segId = segIds[node];
+                            if (segId > 0 && segLengths[segId] >= tailLen)
+                            {
+                                ReadOnlySpan<byte> segBytes = GetSegmentUtf8SpanFast(segId);
+                                if (ToUpperAscii(segBytes[0]) == tailFirst
+                                    && ToUpperAscii(segBytes[tailLen - 1]) == tailLast
+                                    && StartsWithAsciiIgnoreCase(segBytes, tail))
+                                {
+                                    int parent = parentIds[node];
+                                    if (parent > 0 && NodePathEndsWithUpperAsciiNormalized(parent, prefixWithSep))
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+
+                            node = parentIds[node];
+                        }
+
+                        return false;
+                    }
+
+                    byte[]? rentedDir = null;
+                    Span<byte> dirBuf = dirLen <= 512
+                        ? stackalloc byte[512]
+                        : (rentedDir = ArrayPool<byte>.Shared.Rent(dirLen));
+                    try
+                    {
+                        WritePathUtf8(dirNodeId, dirBuf.Slice(0, dirLen));
+                        ReadOnlySpan<byte> dirSpan = dirBuf.Slice(0, dirLen);
+                        if (dirSpan.Length >= needleLen && ContainsAsciiNormalizedIgnoreCase(dirSpan, normNeedle))
+                        {
+                            return true;
+                        }
+
+                        if (leafUtf8.IsEmpty)
+                        {
+                            return false;
+                        }
+
+                        int startMin = Math.Max(0, dirSpan.Length - needleLen + 1);
+                        int startMax = Math.Min(dirSpan.Length - 1, totalLen - needleLen);
+                        for (int start = startMin; start <= startMax; start++)
+                        {
+                            bool matched = true;
+                            for (int j = 0; j < needleLen; j++)
+                            {
+                                int pos = start + j;
+                                byte b = pos < dirSpan.Length ? dirSpan[pos] : leafUtf8[pos - dirSpan.Length];
+                                if (NormalizeSepAndUpperAscii(b) != normNeedle[j])
+                                {
+                                    matched = false;
+                                    break;
+                                }
+                            }
+
+                            if (matched)
+                            {
+                                return true;
+                            }
+                        }
+
+                        return false;
+                    }
+                    finally
+                    {
+                        if (rentedDir != null)
+                        {
+                            ArrayPool<byte>.Shared.Return(rentedDir);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (rentedNeedle != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rentedNeedle);
+                    }
+                }
+            }
+
+            byte[]? rentedFallback = null;
+            Span<byte> fallbackBuf = dirLen <= 512
+                ? stackalloc byte[512]
+                : (rentedFallback = ArrayPool<byte>.Shared.Rent(dirLen));
+            try
+            {
+                WritePathUtf8(dirNodeId, fallbackBuf.Slice(0, dirLen));
+                return ContainsUtf16NormalizedFallback(fallbackBuf.Slice(0, dirLen), leafUtf8, normalizedCharNeedle);
+            }
+            finally
+            {
+                if (rentedFallback != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedFallback);
+                }
+            }
+        }
+
+        public bool[] BuildDirMatchMaskNormalized(ReadOnlySpan<char> normalizedNeedle)
+        {
+            return BuildDirMatchMaskNormalized(normalizedNeedle, out _);
+        }
+
+        public bool[] BuildDirMatchMaskNormalized(ReadOnlySpan<char> normalizedNeedle, out int dirCount)
+        {
+            if (normalizedNeedle.IsEmpty || _nodeCount <= 1)
+            {
+                dirCount = Math.Max(0, _nodeCount - 1);
+                return new bool[_nodeCount];
+            }
+
+            bool isAscii = true;
+            bool hasBackslash = false;
+            for (int i = 0; i < normalizedNeedle.Length; i++)
+            {
+                char c = normalizedNeedle[i];
+                if (c >= 0x80)
+                {
+                    isAscii = false;
+                }
+                else if (c == '\\')
+                {
+                    hasBackslash = true;
+                }
+            }
+
+            char[]? rentedChars = null;
+            Span<char> charStack = stackalloc char[256];
+            scoped ReadOnlySpan<char> effChars = normalizedNeedle;
+            if (hasBackslash)
+            {
+                int nLen = normalizedNeedle.Length;
+                if (nLen <= charStack.Length)
+                {
+                    for (int i = 0; i < nLen; i++)
+                    {
+                        char c = normalizedNeedle[i];
+                        charStack[i] = c == '\\' ? '/' : c;
+                    }
+                    effChars = charStack.Slice(0, nLen);
+                }
+                else
+                {
+                    rentedChars = ArrayPool<char>.Shared.Rent(nLen);
+                    for (int i = 0; i < nLen; i++)
+                    {
+                        char c = normalizedNeedle[i];
+                        rentedChars[i] = c == '\\' ? '/' : c;
+                    }
+                    effChars = rentedChars.AsSpan(0, nLen);
+                }
+            }
+
+            try
+            {
+                if (isAscii)
+                {
+                    byte[]? rented = null;
+                    Span<byte> upper = effChars.Length <= 256
+                        ? stackalloc byte[256]
+                        : (rented = ArrayPool<byte>.Shared.Rent(effChars.Length));
+                    try
+                    {
+                        for (int i = 0; i < effChars.Length; i++)
+                        {
+                            char c = effChars[i];
+                            upper[i] = (uint)(c - 'a') <= ('z' - 'a') ? (byte)(c - 32) : (byte)c;
+                        }
+
+                        return BuildDirMatchMaskNormalized(upper.Slice(0, effChars.Length), effChars, isAsciiNeedle: true, canMatchPureAscii: true, out dirCount);
+                    }
+                    finally
+                    {
+                        if (rented != null)
+                        {
+                            ArrayPool<byte>.Shared.Return(rented);
+                        }
+                    }
+                }
+
+                bool canMatchPureAscii = AssetIndexArena.CanNeedleMatchPureAscii(effChars);
+                return BuildDirMatchMaskNormalized(ReadOnlySpan<byte>.Empty, effChars, isAsciiNeedle: false, canMatchPureAscii, out dirCount);
+            }
+            finally
+            {
+                if (rentedChars != null)
+                {
+                    ArrayPool<char>.Shared.Return(rentedChars);
+                }
+            }
+        }
+
+        public bool[] BuildDirMatchMaskNormalized(
+            ReadOnlySpan<byte> upperAsciiNormalizedNeedle,
+            ReadOnlySpan<char> normalizedCharNeedle,
+            bool isAsciiNeedle,
+            bool canMatchPureAscii,
+            out int dirCount)
+        {
+            int nodeCount = _nodeCount;
+            dirCount = Math.Max(0, nodeCount - 1);
+            bool[] mask = new bool[nodeCount];
+            if (normalizedCharNeedle.IsEmpty || nodeCount <= 1)
+            {
+                return mask;
+            }
+
+            byte[]? rentedNeedle = null;
+            Span<byte> normStack = stackalloc byte[256];
+            scoped ReadOnlySpan<byte> normNeedle = upperAsciiNormalizedNeedle;
+            if (isAsciiNeedle && upperAsciiNormalizedNeedle.IndexOf((byte)'\\') >= 0)
+            {
+                int nLen = upperAsciiNormalizedNeedle.Length;
+                if (nLen <= normStack.Length)
+                {
+                    for (int i = 0; i < nLen; i++)
+                    {
+                        normStack[i] = NormalizeSepAndUpperAscii(upperAsciiNormalizedNeedle[i]);
+                    }
+                    normNeedle = normStack.Slice(0, nLen);
+                }
+                else
+                {
+                    rentedNeedle = ArrayPool<byte>.Shared.Rent(nLen);
+                    for (int i = 0; i < nLen; i++)
+                    {
+                        rentedNeedle[i] = NormalizeSepAndUpperAscii(upperAsciiNormalizedNeedle[i]);
+                    }
+                    normNeedle = rentedNeedle.AsSpan(0, nLen);
+                }
+            }
+
+            try
+            {
+                int needleLen = normalizedCharNeedle.Length;
+                int lastSep = isAsciiNeedle ? normNeedle.LastIndexOf((byte)'/') : -1;
+                int[] parentIds = _nodeParentIds;
+                int[] segIds = _nodeSegmentIds;
+                uint[] metas = _nodeMeta;
+                int[] segLengths = _segLengths;
+
+                for (int id = 1; id < nodeCount; id++)
+                {
+                    int parentId = parentIds[id];
+                    if (mask[parentId])
+                    {
+                        mask[id] = true;
+                        continue;
+                    }
+
+                    uint meta = metas[id];
+                    int totalLen = (int)(meta & LengthMask);
+                    if (totalLen != LengthOverflowSentinel && totalLen < needleLen)
+                    {
+                        continue;
+                    }
+
+                    bool isAscii = (meta & MetaFlagAscii) != 0;
+                    if (!isAsciiNeedle && !canMatchPureAscii && isAscii)
+                    {
+                        continue;
+                    }
+
+                    if (isAsciiNeedle && isAscii && (parentId == 0 || (metas[parentId] & SepMask) != 0))
+                    {
+                        if (lastSep < 0)
+                        {
+                            int segId = segIds[id];
+                            if (segId > 0 && segLengths[segId] >= needleLen)
+                            {
+                                if (ContainsAsciiIgnoreCase(GetSegmentUtf8SpanFast(segId), normNeedle))
+                                {
+                                    mask[id] = true;
+                                }
+                            }
+
+                            continue;
+                        }
+
+                        ReadOnlySpan<byte> prefixWithSep = normNeedle.Slice(0, lastSep + 1);
+                        ReadOnlySpan<byte> tail = normNeedle.Slice(lastSep + 1);
+                        if (tail.Length == 0)
+                        {
+                            if ((meta & SepMask) != 0 && NodePathEndsWithUpperAsciiNormalized(id, normNeedle))
+                            {
+                                mask[id] = true;
+                            }
+
+                            continue;
+                        }
+
+                        int tailSegId = segIds[id];
+                        if (parentId > 0 && tailSegId > 0 && segLengths[tailSegId] >= tail.Length)
+                        {
+                            ReadOnlySpan<byte> segBytes = GetSegmentUtf8SpanFast(tailSegId);
+                            if (ToUpperAscii(segBytes[0]) == tail[0]
+                                && ToUpperAscii(segBytes[tail.Length - 1]) == tail[tail.Length - 1]
+                                && StartsWithAsciiIgnoreCase(segBytes, tail)
+                                && NodePathEndsWithUpperAsciiNormalized(parentId, prefixWithSep))
+                            {
+                                mask[id] = true;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    if (ContainsTwoPartPathNormalizedOrdinalIgnoreCase(
+                        id,
+                        ReadOnlySpan<byte>.Empty,
+                        normNeedle,
+                        normalizedCharNeedle,
+                        isAsciiNeedle,
+                        leafGuaranteedNoSeparators: true,
+                        canMatchPureAscii))
+                    {
+                        mask[id] = true;
+                    }
+                }
+
+                return mask;
+            }
+            finally
+            {
+                if (rentedNeedle != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedNeedle);
+                }
+            }
+        }
+
+        private bool NodePathEndsWithUpperAsciiNormalized(int nodeId, ReadOnlySpan<byte> upperNormalizedSuffix)
+        {
+            int rem = upperNormalizedSuffix.Length;
+            int current = nodeId;
+            while (rem > 0)
+            {
+                if (current <= 0 || GetUtf8Length(current) < rem)
+                {
+                    return false;
+                }
+
+                byte sep = GetNodeSeparator(current);
+                if (sep != 0)
+                {
+                    byte normSep = sep == (byte)'\\' ? (byte)'/' : sep;
+                    if (normSep != upperNormalizedSuffix[rem - 1])
+                    {
+                        return false;
+                    }
+
+                    rem--;
+                    if (rem == 0)
+                    {
+                        return true;
+                    }
+                }
+
+                int segId = _nodeSegmentIds[current];
+                if (segId > 0)
+                {
+                    ReadOnlySpan<byte> seg = GetSegmentUtf8Span(segId);
+                    int toCompare = Math.Min(rem, seg.Length);
+                    int segStart = seg.Length - toCompare;
+                    int sufStart = rem - toCompare;
+                    for (int k = 0; k < toCompare; k++)
+                    {
+                        if (ToUpperAscii(seg[segStart + k]) != upperNormalizedSuffix[sufStart + k])
+                        {
+                            return false;
+                        }
+                    }
+
+                    rem -= toCompare;
+                }
+
+                current = _nodeParentIds[current];
+            }
+
+            return true;
+        }
+
+        private static byte NormalizeSepAndUpperAscii(byte b) =>
+            b == (byte)'\\' ? (byte)'/' : ToUpperAscii(b);
+
+        private static bool ContainsAsciiNormalizedIgnoreCase(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> upperNormalizedNeedle)
+        {
+            int needleLen = upperNormalizedNeedle.Length;
+            int limit = haystack.Length - needleLen;
+            if (limit < 0)
+            {
+                return false;
+            }
+
+            byte firstNorm = NormalizeSepAndUpperAscii(upperNormalizedNeedle[0]);
+            bool firstIsSep = firstNorm == (byte)'/';
+            byte firstLower = (uint)(firstNorm - 'A') <= ('Z' - 'A') ? (byte)(firstNorm + 32) : firstNorm;
+
+            int i = 0;
+            while (i <= limit)
+            {
+                ReadOnlySpan<byte> window = haystack.Slice(i, limit - i + 1);
+                int rel = firstIsSep
+                    ? window.IndexOfAny((byte)'/', (byte)'\\')
+                    : (firstNorm == firstLower
+                        ? window.IndexOf(firstNorm)
+                        : window.IndexOfAny(firstNorm, firstLower));
+                if (rel < 0)
+                {
+                    return false;
+                }
+
+                int pos = i + rel;
+                bool match = true;
+                for (int j = 1; j < needleLen; j++)
+                {
+                    if (NormalizeSepAndUpperAscii(haystack[pos + j]) != NormalizeSepAndUpperAscii(upperNormalizedNeedle[j]))
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+
+                if (match)
+                {
+                    return true;
+                }
+
+                i = pos + 1;
+            }
+
+            return false;
+        }
+
+        private static bool ContainsUtf16NormalizedFallback(
+            ReadOnlySpan<byte> first,
+            ReadOnlySpan<byte> second,
+            ReadOnlySpan<char> normalizedNeedle)
+        {
+            int maxChars = first.Length + second.Length;
+            char[]? rented = null;
+            char[]? rentedNeedle = null;
+            Span<char> needleStack = stackalloc char[256];
+            Span<char> charBuf = maxChars <= 512
+                ? stackalloc char[512]
+                : (rented = ArrayPool<char>.Shared.Rent(maxChars));
+            try
+            {
+                int written = Encoding.UTF8.GetChars(first, charBuf);
+                if (!second.IsEmpty)
+                {
+                    written += Encoding.UTF8.GetChars(second, charBuf.Slice(written));
+                }
+
+                Span<char> haystack = charBuf.Slice(0, written);
+                for (int i = 0; i < haystack.Length; i++)
+                {
+                    if (haystack[i] == '\\')
+                    {
+                        haystack[i] = '/';
+                    }
+                }
+
+                scoped ReadOnlySpan<char> effNeedle = normalizedNeedle;
+                if (normalizedNeedle.IndexOf('\\') >= 0)
+                {
+                    int nLen = normalizedNeedle.Length;
+                    if (nLen <= needleStack.Length)
+                    {
+                        for (int i = 0; i < nLen; i++)
+                        {
+                            char c = normalizedNeedle[i];
+                            needleStack[i] = c == '\\' ? '/' : c;
+                        }
+                        effNeedle = needleStack.Slice(0, nLen);
+                    }
+                    else
+                    {
+                        rentedNeedle = ArrayPool<char>.Shared.Rent(nLen);
+                        for (int i = 0; i < nLen; i++)
+                        {
+                            char c = normalizedNeedle[i];
+                            rentedNeedle[i] = c == '\\' ? '/' : c;
+                        }
+                        effNeedle = rentedNeedle.AsSpan(0, nLen);
+                    }
+                }
+
+                return haystack.Contains(effNeedle, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                if (rented != null)
+                {
+                    ArrayPool<char>.Shared.Return(rented);
+                }
+
+                if (rentedNeedle != null)
+                {
+                    ArrayPool<char>.Shared.Return(rentedNeedle);
+                }
+            }
+        }
+
+        public bool[] BuildDirMatchMask(ReadOnlySpan<char> needle)
+        {
+            return BuildDirMatchMask(needle, out _);
+        }
+
+        public bool[] BuildDirMatchMask(ReadOnlySpan<char> needle, out int dirCount)
+        {
+            if (needle.IsEmpty || _nodeCount <= 1)
+            {
+                dirCount = Math.Max(0, _nodeCount - 1);
+                return new bool[_nodeCount];
+            }
+
+            bool isAscii = true;
+            for (int i = 0; i < needle.Length; i++)
+            {
+                if (needle[i] >= 0x80)
+                {
+                    isAscii = false;
+                    break;
+                }
+            }
+
+            if (isAscii)
+            {
+                byte[]? rented = null;
+                Span<byte> upper = needle.Length <= 256
+                    ? stackalloc byte[256]
+                    : (rented = ArrayPool<byte>.Shared.Rent(needle.Length));
+                try
+                {
+                    for (int i = 0; i < needle.Length; i++)
+                    {
+                        char c = needle[i];
+                        upper[i] = (uint)(c - 'a') <= ('z' - 'a') ? (byte)(c - 32) : (byte)c;
+                    }
+
+                    return BuildDirMatchMask(upper.Slice(0, needle.Length), needle, isAsciiNeedle: true, canMatchPureAscii: true, out dirCount);
+                }
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+            }
+
+            bool canMatchPureAscii = AssetIndexArena.CanNeedleMatchPureAscii(needle);
+            return BuildDirMatchMask(ReadOnlySpan<byte>.Empty, needle, isAsciiNeedle: false, canMatchPureAscii, out dirCount);
+        }
+
+        public bool[] BuildDirMatchMask(
+            ReadOnlySpan<byte> upperAsciiNeedle,
+            ReadOnlySpan<char> charNeedle,
+            bool isAsciiNeedle,
+            bool canMatchPureAscii,
+            out int dirCount)
+        {
+            int nodeCount = _nodeCount;
+            dirCount = Math.Max(0, nodeCount - 1);
+            bool[] mask = new bool[nodeCount];
+            if (charNeedle.IsEmpty || nodeCount <= 1)
+            {
+                return mask;
+            }
+
+            int needleLen = charNeedle.Length;
+            int lastSep = isAsciiNeedle ? upperAsciiNeedle.LastIndexOfAny((byte)'/', (byte)'\\') : -1;
+            int[] parentIds = _nodeParentIds;
+            int[] segIds = _nodeSegmentIds;
+            uint[] metas = _nodeMeta;
+            int[] segLengths = _segLengths;
+
+            for (int id = 1; id < nodeCount; id++)
+            {
+                int parentId = parentIds[id];
+                if (mask[parentId])
+                {
+                    mask[id] = true;
+                    continue;
+                }
+
+                uint meta = metas[id];
+                int totalLen = (int)(meta & LengthMask);
+                if (totalLen != LengthOverflowSentinel && totalLen < needleLen)
+                {
+                    continue;
+                }
+
+                bool isAscii = (meta & MetaFlagAscii) != 0;
+                if (!isAsciiNeedle && !canMatchPureAscii && isAscii)
+                {
+                    continue;
+                }
+
+                if (isAsciiNeedle && isAscii && (parentId == 0 || (metas[parentId] & SepMask) != 0))
+                {
+                    if (lastSep < 0)
+                    {
+                        int segId = segIds[id];
+                        if (segId > 0 && segLengths[segId] >= needleLen)
+                        {
+                            if (ContainsAsciiIgnoreCase(GetSegmentUtf8SpanFast(segId), upperAsciiNeedle))
+                            {
+                                mask[id] = true;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    ReadOnlySpan<byte> prefixWithSep = upperAsciiNeedle.Slice(0, lastSep + 1);
+                    ReadOnlySpan<byte> tail = upperAsciiNeedle.Slice(lastSep + 1);
+                    if (tail.Length == 0)
+                    {
+                        uint targetSepEncoded = EncodeSeparator(upperAsciiNeedle[lastSep]);
+                        if ((meta & SepMask) == targetSepEncoded && NodePathEndsWithUpperAscii(id, upperAsciiNeedle))
+                        {
+                            mask[id] = true;
+                        }
+
+                        continue;
+                    }
+
+                    int tailSegId = segIds[id];
+                    if (parentId > 0 && tailSegId > 0 && segLengths[tailSegId] >= tail.Length)
+                    {
+                        ReadOnlySpan<byte> segBytes = GetSegmentUtf8SpanFast(tailSegId);
+                        if (ToUpperAscii(segBytes[0]) == tail[0]
+                            && ToUpperAscii(segBytes[tail.Length - 1]) == tail[tail.Length - 1]
+                            && StartsWithAsciiIgnoreCase(segBytes, tail)
+                            && NodePathEndsWithUpperAscii(parentId, prefixWithSep))
+                        {
+                            mask[id] = true;
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (ContainsTwoPartOrdinalIgnoreCase(
+                    id,
+                    ReadOnlySpan<byte>.Empty,
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle,
+                    leafGuaranteedNoSeparators: true,
+                    canMatchPureAscii))
+                {
+                    mask[id] = true;
+                }
+            }
+
+            return mask;
+        }
+
+        public (int[] DirRanks, int[] PrefixRangeEnds) GetLexRankIndexSnapshot()
+        {
+            LexRankIndex index = GetOrBuildLexRankIndex();
+            return ((int[])index.Ranks.Clone(), (int[])index.PrefixRangeEnds.Clone());
         }
 
         private bool NodePathEndsWithUpperAscii(int nodeId, ReadOnlySpan<byte> upperSuffix)
@@ -771,22 +1667,136 @@ namespace AssetStudio
             public int Compare(int a, int b) => _table.CompareNodeSegmentAndSepOrdinalIgnoreCase(a, b);
         }
 
-        private readonly struct FlatUtf8NodeComparer : IComparer<int>
+        private readonly struct ChunkedUtf8NodeComparer : IComparer<int>
         {
-            private readonly byte[] _flatBytes;
+            private readonly List<byte[]> _slabs;
+            private readonly int[] _slabIndices;
             private readonly int[] _offsets;
             private readonly int[] _lengths;
 
-            public FlatUtf8NodeComparer(byte[] flatBytes, int[] offsets, int[] lengths)
+            public ChunkedUtf8NodeComparer(List<byte[]> slabs, int[] slabIndices, int[] offsets, int[] lengths)
             {
-                _flatBytes = flatBytes;
+                _slabs = slabs;
+                _slabIndices = slabIndices;
                 _offsets = offsets;
                 _lengths = lengths;
             }
 
-            public int Compare(int a, int b) => CompareUtf8OrdinalIgnoreCase(
-                _flatBytes.AsSpan(_offsets[a], _lengths[a]),
-                _flatBytes.AsSpan(_offsets[b], _lengths[b]));
+            public int Compare(int a, int b)
+            {
+                int la = _lengths[a];
+                int lb = _lengths[b];
+                ReadOnlySpan<byte> left = la == 0 ? ReadOnlySpan<byte>.Empty : _slabs[_slabIndices[a]].AsSpan(_offsets[a], la);
+                ReadOnlySpan<byte> right = lb == 0 ? ReadOnlySpan<byte>.Empty : _slabs[_slabIndices[b]].AsSpan(_offsets[b], lb);
+                return CompareUtf8OrdinalIgnoreCase(left, right);
+            }
+        }
+
+        private readonly struct DirectPathNodeComparer : IComparer<int>
+        {
+            private readonly CompactPathSegmentTable _table;
+
+            public DirectPathNodeComparer(CompactPathSegmentTable table)
+            {
+                _table = table;
+            }
+
+            public int Compare(int a, int b) => _table.CompareFullPathsOrdinalIgnoreCase(a, b);
+        }
+
+        private int CompareFullPathsOrdinalIgnoreCase(int leftNodeId, int rightNodeId)
+        {
+            if (leftNodeId == rightNodeId)
+            {
+                return 0;
+            }
+
+            int leftLen = GetUtf8Length(leftNodeId);
+            int rightLen = GetUtf8Length(rightNodeId);
+            byte[]? rentedLeft = null;
+            byte[]? rentedRight = null;
+            Span<byte> leftStack = stackalloc byte[512];
+            Span<byte> rightStack = stackalloc byte[512];
+            Span<byte> leftBuf = leftLen == 0
+                ? Span<byte>.Empty
+                : (leftLen <= leftStack.Length
+                    ? leftStack.Slice(0, leftLen)
+                    : (rentedLeft = ArrayPool<byte>.Shared.Rent(leftLen)).AsSpan(0, leftLen));
+            Span<byte> rightBuf = rightLen == 0
+                ? Span<byte>.Empty
+                : (rightLen <= rightStack.Length
+                    ? rightStack.Slice(0, rightLen)
+                    : (rentedRight = ArrayPool<byte>.Shared.Rent(rightLen)).AsSpan(0, rightLen));
+            try
+            {
+                if (leftLen > 0)
+                {
+                    WritePathUtf8(leftNodeId, leftBuf);
+                }
+
+                if (rightLen > 0)
+                {
+                    WritePathUtf8(rightNodeId, rightBuf);
+                }
+
+                return CompareUtf8OrdinalIgnoreCase(leftBuf, rightBuf);
+            }
+            finally
+            {
+                if (rentedLeft != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedLeft);
+                }
+
+                if (rentedRight != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedRight);
+                }
+            }
+        }
+
+        private bool IsFullPathPrefixOrdinalIgnoreCase(int prefixNodeId, int candidateNodeId)
+        {
+            int prefLen = GetUtf8Length(prefixNodeId);
+            if (prefLen == 0)
+            {
+                return true;
+            }
+
+            int candLen = GetUtf8Length(candidateNodeId);
+            if (candLen < prefLen)
+            {
+                return false;
+            }
+
+            byte[]? rentedPref = null;
+            byte[]? rentedCand = null;
+            Span<byte> prefStack = stackalloc byte[512];
+            Span<byte> candStack = stackalloc byte[512];
+            Span<byte> prefBuf = prefLen <= prefStack.Length
+                ? prefStack.Slice(0, prefLen)
+                : (rentedPref = ArrayPool<byte>.Shared.Rent(prefLen)).AsSpan(0, prefLen);
+            Span<byte> candBuf = candLen <= candStack.Length
+                ? candStack.Slice(0, candLen)
+                : (rentedCand = ArrayPool<byte>.Shared.Rent(candLen)).AsSpan(0, candLen);
+            try
+            {
+                WritePathUtf8(prefixNodeId, prefBuf);
+                WritePathUtf8(candidateNodeId, candBuf);
+                return IsUtf8PrefixOrdinalIgnoreCase(prefBuf, candBuf);
+            }
+            finally
+            {
+                if (rentedPref != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedPref);
+                }
+
+                if (rentedCand != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedCand);
+                }
+            }
         }
 
         private int CompareNodeSegmentAndSepOrdinalIgnoreCase(int leftNodeId, int rightNodeId)
@@ -965,20 +1975,23 @@ namespace AssetStudio
                 totalBytesLong += GetUtf8Length(id);
             }
 
-            int[] offsets = ArrayPool<int>.Shared.Rent(nodeCount);
-            int[] lengths = ArrayPool<int>.Shared.Rent(nodeCount);
+            bool useChunked = totalBytesLong > 0 && totalBytesLong <= MaxFlatSlabBudgetBytes;
             int[] order = ArrayPool<int>.Shared.Rent(pathCount);
-            byte[] flatBytes = totalBytesLong > 0 && totalBytesLong <= int.MaxValue
-                ? ArrayPool<byte>.Shared.Rent((int)totalBytesLong)
-                : Array.Empty<byte>();
+            int[]? slabIndices = useChunked ? ArrayPool<int>.Shared.Rent(nodeCount) : null;
+            int[]? offsets = useChunked ? ArrayPool<int>.Shared.Rent(nodeCount) : null;
+            int[]? lengths = useChunked ? ArrayPool<int>.Shared.Rent(nodeCount) : null;
+            List<byte[]>? chunkSlabs = useChunked ? new List<byte[]>() : null;
             try
             {
-                offsets[0] = 0;
-                lengths[0] = 0;
-                int cursor = 0;
-                bool useFlat = totalBytesLong <= int.MaxValue;
-                if (useFlat)
+                if (useChunked)
                 {
+                    slabIndices![0] = 0;
+                    offsets![0] = 0;
+                    lengths![0] = 0;
+                    int activeSlab = -1;
+                    int activeCursor = 0;
+                    int activeCap = 0;
+
                     for (int id = 1; id < nodeCount; id++)
                     {
                         int parentId = _nodeParentIds[id];
@@ -986,26 +1999,67 @@ namespace AssetStudio
                         int segId = _nodeSegmentIds[id];
                         ReadOnlySpan<byte> seg = segId > 0 ? GetSegmentUtf8SpanFast(segId) : ReadOnlySpan<byte>.Empty;
                         byte sep = GetNodeSeparator(id);
+                        int nodeLen = parentLen + seg.Length + (sep != 0 ? 1 : 0);
 
-                        offsets[id] = cursor;
+                        if (nodeLen == 0)
+                        {
+                            slabIndices[id] = 0;
+                            offsets[id] = 0;
+                            lengths[id] = 0;
+                            order[id - 1] = id;
+                            continue;
+                        }
+
+                        byte[] targetSlab;
+                        int targetOffset;
+                        int targetSlabIndex;
+                        if (nodeLen > FallbackChunkSlabBytes)
+                        {
+                            targetSlab = ArrayPool<byte>.Shared.Rent(nodeLen);
+                            targetSlabIndex = chunkSlabs!.Count;
+                            chunkSlabs.Add(targetSlab);
+                            targetOffset = 0;
+                        }
+                        else
+                        {
+                            if (activeSlab < 0 || activeCap - activeCursor < nodeLen)
+                            {
+                                byte[] nextSlab = ArrayPool<byte>.Shared.Rent(FallbackChunkSlabBytes);
+                                activeSlab = chunkSlabs!.Count;
+                                chunkSlabs.Add(nextSlab);
+                                activeCursor = 0;
+                                activeCap = nextSlab.Length;
+                            }
+
+                            targetSlab = chunkSlabs![activeSlab];
+                            targetSlabIndex = activeSlab;
+                            targetOffset = activeCursor;
+                            activeCursor += nodeLen;
+                        }
+
+                        int writePos = targetOffset;
                         if (parentLen > 0)
                         {
-                            Buffer.BlockCopy(flatBytes, offsets[parentId], flatBytes, cursor, parentLen);
-                            cursor += parentLen;
+                            Buffer.BlockCopy(chunkSlabs![slabIndices[parentId]], offsets[parentId], targetSlab, writePos, parentLen);
+                            writePos += parentLen;
                         }
                         if (!seg.IsEmpty)
                         {
-                            seg.CopyTo(flatBytes.AsSpan(cursor, seg.Length));
-                            cursor += seg.Length;
+                            seg.CopyTo(targetSlab.AsSpan(writePos, seg.Length));
+                            writePos += seg.Length;
                         }
                         if (sep != 0)
                         {
-                            flatBytes[cursor++] = sep;
+                            targetSlab[writePos++] = sep;
                         }
 
-                        lengths[id] = cursor - offsets[id];
+                        slabIndices[id] = targetSlabIndex;
+                        offsets[id] = targetOffset;
+                        lengths[id] = nodeLen;
                         order[id - 1] = id;
                     }
+
+                    Array.Sort(order, 0, pathCount, new ChunkedUtf8NodeComparer(chunkSlabs!, slabIndices, offsets, lengths));
                 }
                 else
                 {
@@ -1013,16 +2067,8 @@ namespace AssetStudio
                     {
                         order[id - 1] = id;
                     }
-                }
 
-                if (useFlat)
-                {
-                    Array.Sort(order, 0, pathCount, new FlatUtf8NodeComparer(flatBytes, offsets, lengths));
-                }
-                else
-                {
-                    Array.Sort(order, 0, pathCount, Comparer<int>.Create((a, b) =>
-                        StringComparer.OrdinalIgnoreCase.Compare(GetPathString(a), GetPathString(b))));
+                    Array.Sort(order, 0, pathCount, new DirectPathNodeComparer(this));
                 }
 
                 int[] ranks = new int[nodeCount];
@@ -1039,11 +2085,24 @@ namespace AssetStudio
                     for (int k = 1; k < pathCount; k++)
                     {
                         int nodeId = order[k];
-                        bool equal = useFlat
-                            ? CompareUtf8OrdinalIgnoreCase(
-                                flatBytes.AsSpan(offsets[prevNode], lengths[prevNode]),
-                                flatBytes.AsSpan(offsets[nodeId], lengths[nodeId])) == 0
-                            : string.Equals(GetPathString(prevNode), GetPathString(nodeId), StringComparison.OrdinalIgnoreCase);
+                        bool equal;
+                        if (useChunked)
+                        {
+                            int prevLen = lengths![prevNode];
+                            int curLen = lengths[nodeId];
+                            ReadOnlySpan<byte> prevSpan = prevLen == 0
+                                ? ReadOnlySpan<byte>.Empty
+                                : chunkSlabs![slabIndices![prevNode]].AsSpan(offsets![prevNode], prevLen);
+                            ReadOnlySpan<byte> curSpan = curLen == 0
+                                ? ReadOnlySpan<byte>.Empty
+                                : chunkSlabs![slabIndices![nodeId]].AsSpan(offsets![nodeId], curLen);
+                            equal = CompareUtf8OrdinalIgnoreCase(prevSpan, curSpan) == 0;
+                        }
+                        else
+                        {
+                            equal = CompareFullPathsOrdinalIgnoreCase(prevNode, nodeId) == 0;
+                        }
+
                         if (equal)
                         {
                             ranks[nodeId] = distinctRanks - 1;
@@ -1065,11 +2124,24 @@ namespace AssetStudio
                         {
                             int topRank = stack[sp - 1];
                             int topNode = repNodeByRank[topRank];
-                            bool isPrefix = useFlat
-                                ? IsUtf8PrefixOrdinalIgnoreCase(
-                                    flatBytes.AsSpan(offsets[topNode], lengths[topNode]),
-                                    flatBytes.AsSpan(offsets[curNode], lengths[curNode]))
-                                : GetPathString(curNode).StartsWith(GetPathString(topNode), StringComparison.OrdinalIgnoreCase);
+                            bool isPrefix;
+                            if (useChunked)
+                            {
+                                int topLen = lengths![topNode];
+                                int curLen = lengths[curNode];
+                                ReadOnlySpan<byte> topSpan = topLen == 0
+                                    ? ReadOnlySpan<byte>.Empty
+                                    : chunkSlabs![slabIndices![topNode]].AsSpan(offsets![topNode], topLen);
+                                ReadOnlySpan<byte> curSpan = curLen == 0
+                                    ? ReadOnlySpan<byte>.Empty
+                                    : chunkSlabs![slabIndices![curNode]].AsSpan(offsets![curNode], curLen);
+                                isPrefix = IsUtf8PrefixOrdinalIgnoreCase(topSpan, curSpan);
+                            }
+                            else
+                            {
+                                isPrefix = IsFullPathPrefixOrdinalIgnoreCase(topNode, curNode);
+                            }
+
                             if (isPrefix)
                             {
                                 break;
@@ -1104,12 +2176,25 @@ namespace AssetStudio
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(offsets);
-                ArrayPool<int>.Shared.Return(lengths);
                 ArrayPool<int>.Shared.Return(order);
-                if (flatBytes.Length > 0)
+                if (slabIndices != null)
                 {
-                    ArrayPool<byte>.Shared.Return(flatBytes);
+                    ArrayPool<int>.Shared.Return(slabIndices);
+                }
+                if (offsets != null)
+                {
+                    ArrayPool<int>.Shared.Return(offsets);
+                }
+                if (lengths != null)
+                {
+                    ArrayPool<int>.Shared.Return(lengths);
+                }
+                if (chunkSlabs != null)
+                {
+                    for (int i = 0; i < chunkSlabs.Count; i++)
+                    {
+                        ArrayPool<byte>.Shared.Return(chunkSlabs[i]);
+                    }
                 }
             }
         }
@@ -1499,7 +2584,7 @@ namespace AssetStudio
         }
 
         private static bool IsAsciiSpan(ReadOnlySpan<byte> bytes) =>
-            bytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0;
+            Ascii.IsValid(bytes);
 
         private static byte ToUpperAscii(byte b) =>
             (uint)(b - 'a') <= ('z' - 'a') ? (byte)(b - 32) : b;

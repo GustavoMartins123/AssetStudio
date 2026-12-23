@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -160,6 +161,66 @@ namespace AssetStudio
     }
 
     /// <summary>
+    /// Immutable column snapshot captured under <see cref="AssetIndexArena"/>'s lock
+    /// so sorting can execute entirely lock-free outside the arena monitor.
+    /// </summary>
+    public sealed class ArenaSortSnapshot
+    {
+        public int Count { get; }
+        public long MutationVersion { get; }
+        public long[]? PathIds { get; }
+        public long[]? ByteSizes { get; }
+        public int[]? ClassIds { get; }
+        public bool[]? FbxFlags { get; }
+        public int[]? NameIds { get; }
+        public int[]? NameLexRanks { get; }
+        public int[]? ContainerDirIds { get; }
+        public int[]? ContainerLeafIds { get; }
+        public int[]? ContainerDirRanks { get; }
+        public int[]? ContainerPrefixRangeEnds { get; }
+        public int[]? ContainerLeafRanks { get; }
+        public int[]? OriginIds { get; }
+        public string[]? OriginFileNames { get; }
+        public string[]? OriginPaths { get; }
+
+        public ArenaSortSnapshot(
+            int count,
+            long mutationVersion,
+            long[]? pathIds,
+            long[]? byteSizes,
+            int[]? classIds,
+            bool[]? fbxFlags,
+            int[]? nameIds,
+            int[]? nameLexRanks,
+            int[]? containerDirIds,
+            int[]? containerLeafIds,
+            int[]? containerDirRanks,
+            int[]? containerPrefixRangeEnds,
+            int[]? containerLeafRanks,
+            int[]? originIds,
+            string[]? originFileNames,
+            string[]? originPaths)
+        {
+            Count = count;
+            MutationVersion = mutationVersion;
+            PathIds = pathIds;
+            ByteSizes = byteSizes;
+            ClassIds = classIds;
+            FbxFlags = fbxFlags;
+            NameIds = nameIds;
+            NameLexRanks = nameLexRanks;
+            ContainerDirIds = containerDirIds;
+            ContainerLeafIds = containerLeafIds;
+            ContainerDirRanks = containerDirRanks;
+            ContainerPrefixRangeEnds = containerPrefixRangeEnds;
+            ContainerLeafRanks = containerLeafRanks;
+            OriginIds = originIds;
+            OriginFileNames = originFileNames;
+            OriginPaths = originPaths;
+        }
+    }
+
+    /// <summary>
     /// Struct-of-Arrays (SoA) columnar arena for indexed assets with origin deduplication
     /// and a packed UTF-8 byte-slab string pool (directory prefix + leaf splitting).
     /// Eliminates per-asset managed object and string overhead in Gen2 while keeping O(1) lookups.
@@ -182,6 +243,14 @@ namespace AssetStudio
         private byte[]? _containerPriorities;
         private int _count;
         private int _generation;
+        private long _mutationVersion;
+
+        // Lazy secondary indexes (null until queried, invalidated on relevant mutations)
+        private int[]? _pathIdBuckets;
+        private int[]? _pathIdNext;
+        private Dictionary<ClassIDType, int[]>? _indicesByClass;
+
+        private static ulong[]? s_asciiFoldableNonAsciiBitmap;
 
         // Interned origin tables
         private readonly List<SourceOriginRecord> _origins;
@@ -327,6 +396,325 @@ namespace AssetStudio
                 {
                     return _containerPathTable.UniquePathCount;
                 }
+            }
+        }
+
+        public long MutationVersion => Interlocked.Read(ref _mutationVersion);
+
+        public bool HasPerIndexSourceFileOverrides
+        {
+            get
+            {
+                lock (_syncRoot)
+                {
+                    return _sourceFilesByIndex != null && _sourceFilesByIndex.Count > 0;
+                }
+            }
+        }
+
+        public static bool CanNeedleMatchPureAscii(ReadOnlySpan<char> needle)
+        {
+            for (int i = 0; i < needle.Length; i++)
+            {
+                char c = needle[i];
+                if (c < 0x80)
+                {
+                    continue;
+                }
+
+                if (!CanNonAsciiCharMatchAscii(c))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool CanNonAsciiCharMatchAscii(char c)
+        {
+            ulong[]? bitmap = Volatile.Read(ref s_asciiFoldableNonAsciiBitmap);
+            if (bitmap == null)
+            {
+                ulong[] built = BuildAsciiFoldableNonAsciiBitmap();
+                bitmap = Interlocked.CompareExchange(ref s_asciiFoldableNonAsciiBitmap, built, null) ?? built;
+            }
+
+            int code = c;
+            return (bitmap[code >> 6] & (1UL << (code & 63))) != 0;
+        }
+
+        private static ulong[] BuildAsciiFoldableNonAsciiBitmap()
+        {
+            ulong[] bitmap = new ulong[1024];
+            for (int code = 0x80; code <= 0xFFFF; code++)
+            {
+                char c = (char)code;
+                if (char.IsSurrogate(c))
+                {
+                    continue;
+                }
+
+                if (MatchesAnyAsciiOrdinalIgnoreCase(c))
+                {
+                    bitmap[code >> 6] |= 1UL << (code & 63);
+                }
+            }
+
+            return bitmap;
+        }
+
+        private static bool MatchesAnyAsciiOrdinalIgnoreCase(char c)
+        {
+            ReadOnlySpan<char> cSpan = MemoryMarshal.CreateReadOnlySpan(ref c, 1);
+            char upper = char.ToUpperInvariant(c);
+            if (upper < 0x80 && cSpan.Equals(MemoryMarshal.CreateReadOnlySpan(ref upper, 1), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            char lower = char.ToLowerInvariant(c);
+            if (lower < 0x80 && cSpan.Equals(MemoryMarshal.CreateReadOnlySpan(ref lower, 1), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            for (char a = 'A'; a <= 'Z'; a++)
+            {
+                char candidate = a;
+                if (cSpan.Equals(MemoryMarshal.CreateReadOnlySpan(ref candidate, 1), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public int[] GetIndicesByPathIdSnapshot(long pathId)
+        {
+            lock (_syncRoot)
+            {
+                if (_count == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                if (_pathIdBuckets == null || _pathIdBuckets.Length == 0 || _pathIdNext == null || _pathIdNext.Length != _count)
+                {
+                    BuildPathIdIndexUnlocked();
+                }
+
+                int mask = _pathIdBuckets!.Length - 1;
+                int bucket = HashPathId(pathId) & mask;
+                int[] next = _pathIdNext!;
+                long[] pathIds = _pathIds;
+                int firstMatch = -1;
+                int matchCount = 0;
+
+                for (int i = _pathIdBuckets[bucket]; i != -1; i = next[i])
+                {
+                    if (pathIds[i] == pathId)
+                    {
+                        if (matchCount == 0)
+                        {
+                            firstMatch = i;
+                        }
+
+                        matchCount++;
+                    }
+                }
+
+                if (matchCount == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                if (matchCount == 1)
+                {
+                    return new[] { firstMatch };
+                }
+
+                int[] result = new int[matchCount];
+                int write = 0;
+                for (int i = firstMatch; i != -1; i = next[i])
+                {
+                    if (pathIds[i] == pathId)
+                    {
+                        result[write++] = i;
+                    }
+                }
+
+                return result;
+            }
+        }
+
+        public int[] GetIndicesForClassSnapshot(ClassIDType type)
+        {
+            lock (_syncRoot)
+            {
+                return GetIndicesForClassUnlocked(type);
+            }
+        }
+
+        public int[] GetIndicesForClassesSnapshot(IReadOnlyCollection<ClassIDType> types)
+        {
+            ArgumentNullException.ThrowIfNull(types);
+            lock (_syncRoot)
+            {
+                return GetIndicesForClassesUnlocked(types);
+            }
+        }
+
+        public bool[] BuildContainerDirMatchMask(ReadOnlySpan<char> needle)
+        {
+            lock (_syncRoot)
+            {
+                return _containerPathTable.BuildDirMatchMask(needle);
+            }
+        }
+
+        public bool[] BuildContainerDirMatchMask(ReadOnlySpan<char> needle, out int dirCount)
+        {
+            lock (_syncRoot)
+            {
+                return _containerPathTable.BuildDirMatchMask(needle, out dirCount);
+            }
+        }
+
+        public bool[] BuildContainerDirMatchMaskNormalized(ReadOnlySpan<char> needle)
+        {
+            lock (_syncRoot)
+            {
+                return _containerPathTable.BuildDirMatchMaskNormalized(needle);
+            }
+        }
+
+        public bool[] BuildContainerDirMatchMaskNormalized(ReadOnlySpan<char> needle, out int dirCount)
+        {
+            lock (_syncRoot)
+            {
+                return _containerPathTable.BuildDirMatchMaskNormalized(needle, out dirCount);
+            }
+        }
+
+        public int[] GetNameLexRanksSnapshot()
+        {
+            lock (_syncRoot)
+            {
+                return _stringPool.GetLexRanksSnapshot();
+            }
+        }
+
+        public (int[] DirRanks, int[] PrefixRangeEnds, int[] LeafRanks) GetContainerLexRanksSnapshot()
+        {
+            lock (_syncRoot)
+            {
+                var (dirRanks, prefixRangeEnds) = _containerPathTable.GetLexRankIndexSnapshot();
+                int[] leafRanks = _stringPool.GetLeafLexRanksSnapshot();
+                return (dirRanks, prefixRangeEnds, leafRanks);
+            }
+        }
+
+        public int CompareContainerIdsOrdinalIgnoreCase(int leftDirId, int leftLeafId, int rightDirId, int rightLeafId)
+        {
+            lock (_syncRoot)
+            {
+                return _containerPathTable.CompareTwoPartOrdinalIgnoreCase(
+                    leftDirId,
+                    _stringPool.GetValidUtf8Span(leftLeafId),
+                    rightDirId,
+                    _stringPool.GetValidUtf8Span(rightLeafId));
+            }
+        }
+
+        public ArenaSortSnapshot CaptureSortSnapshot(
+            ReadOnlySpan<int> indices,
+            bool needPathIds = false,
+            bool needSizes = false,
+            bool needTypes = false,
+            bool needFbxFlags = false,
+            bool needNameIds = false,
+            bool needNameRanks = false,
+            bool needContainerIds = false,
+            bool needContainerRanks = false,
+            bool needOriginIds = false)
+        {
+            lock (_syncRoot)
+            {
+                int len = indices.Length;
+                long[]? pathIds = needPathIds ? (len == 0 ? Array.Empty<long>() : new long[len]) : null;
+                long[]? byteSizes = needSizes ? (len == 0 ? Array.Empty<long>() : new long[len]) : null;
+                int[]? classIds = needTypes ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                bool[]? fbxFlags = needFbxFlags ? (len == 0 ? Array.Empty<bool>() : new bool[len]) : null;
+                int[]? nameIds = needNameIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                int[]? containerDirIds = needContainerIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                int[]? containerLeafIds = needContainerIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                int[]? originIds = needOriginIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+
+                for (int i = 0; i < len; i++)
+                {
+                    int idx = indices[i];
+                    ValidateIndexUnlocked(idx);
+                    if (pathIds != null) pathIds[i] = _pathIds[idx];
+                    if (byteSizes != null) byteSizes[i] = _byteSizes[idx];
+                    if (classIds != null) classIds[i] = _classIds[idx];
+                    if (fbxFlags != null)
+                    {
+                        fbxFlags[i] = _containerPathTable.HasFbxSegment(_containerDirIds[idx])
+                            || _stringPool.ContainerContainsFbxSegment(0, _containerLeafIds[idx]);
+                    }
+                    if (nameIds != null) nameIds[i] = _nameIds[idx];
+                    if (containerDirIds != null)
+                    {
+                        containerDirIds[i] = _containerDirIds[idx];
+                        containerLeafIds![i] = _containerLeafIds[idx];
+                    }
+                    if (originIds != null) originIds[i] = _originIds[idx];
+                }
+
+                int[]? nameLexRanks = needNameRanks ? _stringPool.GetLexRanksSnapshot() : null;
+                int[]? containerDirRanks = null;
+                int[]? containerPrefixRangeEnds = null;
+                int[]? containerLeafRanks = null;
+                if (needContainerRanks)
+                {
+                    (containerDirRanks, containerPrefixRangeEnds) = _containerPathTable.GetLexRankIndexSnapshot();
+                    containerLeafRanks = _stringPool.GetLeafLexRanksSnapshot();
+                }
+
+                string[]? originFileNames = null;
+                string[]? originPaths = null;
+                if (needOriginIds)
+                {
+                    int originTotal = _origins.Count;
+                    originFileNames = new string[originTotal];
+                    originPaths = new string[originTotal];
+                    for (int o = 0; o < originTotal; o++)
+                    {
+                        SourceOriginRecord rec = _origins[o];
+                        originFileNames[o] = rec.SerializedFileName;
+                        originPaths[o] = rec.OriginalPath;
+                    }
+                }
+
+                return new ArenaSortSnapshot(
+                    len,
+                    _mutationVersion,
+                    pathIds,
+                    byteSizes,
+                    classIds,
+                    fbxFlags,
+                    nameIds,
+                    nameLexRanks,
+                    containerDirIds,
+                    containerLeafIds,
+                    containerDirRanks,
+                    containerPrefixRangeEnds,
+                    containerLeafRanks,
+                    originIds,
+                    originFileNames,
+                    originPaths);
             }
         }
 
@@ -502,6 +890,11 @@ namespace AssetStudio
             int target = (int)classId;
             lock (_syncRoot)
             {
+                if (_indicesByClass != null)
+                {
+                    return _indicesByClass.TryGetValue(classId, out int[]? bucket) ? bucket.Length : 0;
+                }
+
                 int total = 0;
                 int count = _count;
                 int[] classIds = _classIds;
@@ -521,6 +914,17 @@ namespace AssetStudio
         {
             lock (_syncRoot)
             {
+                if (_indicesByClass != null)
+                {
+                    var indexedCounts = new Dictionary<ClassIDType, int>(_indicesByClass.Count);
+                    foreach (var kvp in _indicesByClass)
+                    {
+                        indexedCounts[kvp.Key] = kvp.Value.Length;
+                    }
+
+                    return indexedCounts;
+                }
+
                 var counts = new Dictionary<ClassIDType, int>();
                 int count = _count;
                 int[] classIds = _classIds;
@@ -874,6 +1278,7 @@ namespace AssetStudio
         /// </summary>
         public readonly struct ArenaReadView
         {
+            private readonly AssetIndexArena _arena;
             private readonly int[] _originIds;
             private readonly long[] _pathIds;
             private readonly long[] _byteStarts;
@@ -889,9 +1294,11 @@ namespace AssetStudio
             private readonly Utf8StringPool _stringPool;
             private readonly CompactPathSegmentTable _containerPathTable;
             private readonly int _count;
+            private readonly long _mutationVersion;
 
             internal ArenaReadView(AssetIndexArena arena)
             {
+                _arena = arena;
                 _originIds = arena._originIds;
                 _pathIds = arena._pathIds;
                 _byteStarts = arena._byteStarts;
@@ -907,10 +1314,57 @@ namespace AssetStudio
                 _stringPool = arena._stringPool;
                 _containerPathTable = arena._containerPathTable;
                 _count = arena._count;
+                _mutationVersion = arena._mutationVersion;
             }
 
             public int Count => _count;
             public int OriginCount => _origins.Count - 1;
+            public long MutationVersion => _mutationVersion;
+            public bool HasPerIndexSourceFileOverrides => _sourceFilesByIndex != null && _sourceFilesByIndex.Count > 0;
+
+            public int[] GetNameLexRanksSnapshot() => _stringPool.GetLexRanksSnapshot();
+
+            public (int[] DirRanks, int[] PrefixRangeEnds, int[] LeafRanks) GetContainerLexRanksSnapshot()
+            {
+                var (dirRanks, prefixRangeEnds) = _containerPathTable.GetLexRankIndexSnapshot();
+                int[] leafRanks = _stringPool.GetLeafLexRanksSnapshot();
+                return (dirRanks, prefixRangeEnds, leafRanks);
+            }
+
+            public int[] GetIndicesForClass(ClassIDType type) => _arena.GetIndicesForClassUnlocked(type);
+
+            public int[] GetIndicesForClasses(IReadOnlyCollection<ClassIDType> types) => _arena.GetIndicesForClassesUnlocked(types);
+
+            public bool TryGetPerIndexSourceFileOverride(int index, out SerializedFile? file)
+            {
+                ValidateIndex(index);
+                if (_sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(index, out file))
+                {
+                    return true;
+                }
+
+                file = null;
+                return false;
+            }
+
+            public string[] GetOriginSourceFileUnityVersionsSnapshot()
+            {
+                int originTotal = _origins.Count;
+                string[] versions = new string[originTotal];
+                Array.Fill(versions, string.Empty);
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.Count > 0)
+                {
+                    foreach (var kvp in _sourceFileByOriginId)
+                    {
+                        if ((uint)kvp.Key < (uint)originTotal)
+                        {
+                            versions[kvp.Key] = kvp.Value?.unityVersion ?? string.Empty;
+                        }
+                    }
+                }
+
+                return versions;
+            }
 
             public SourceOriginRecord GetOriginById(int originId)
             {
@@ -1159,7 +1613,28 @@ namespace AssetStudio
                 bool isAsciiNeedle)
             {
                 ValidateIndex(index);
-                return _stringPool.ContainsOrdinalIgnoreCase(_nameIds[index], upperAsciiNeedle, charNeedle, isAsciiNeedle);
+                return _stringPool.ContainsOrdinalIgnoreCase(
+                    _nameIds[index],
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle,
+                    canMatchPureAscii: isAsciiNeedle || CanNeedleMatchPureAscii(charNeedle));
+            }
+
+            public bool NameContainsOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii)
+            {
+                ValidateIndex(index);
+                return _stringPool.ContainsOrdinalIgnoreCase(
+                    _nameIds[index],
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle,
+                    canMatchPureAscii);
             }
 
             public bool ContainerContainsOrdinalIgnoreCase(
@@ -1175,8 +1650,153 @@ namespace AssetStudio
                     upperAsciiNeedle,
                     charNeedle,
                     isAsciiNeedle,
-                    leafGuaranteedNoSeparators: true);
+                    leafGuaranteedNoSeparators: true,
+                    canMatchPureAscii: isAsciiNeedle || CanNeedleMatchPureAscii(charNeedle));
             }
+
+            public bool ContainerContainsOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii)
+            {
+                ValidateIndex(index);
+                return _containerPathTable.ContainsTwoPartOrdinalIgnoreCase(
+                    _containerDirIds[index],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[index]),
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle,
+                    leafGuaranteedNoSeparators: true,
+                    canMatchPureAscii);
+            }
+
+            public bool ContainerContainsOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<bool> dirMatchMask,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii)
+            {
+                ValidateIndex(index);
+                int dirId = _containerDirIds[index];
+                bool dirInMask = (uint)dirId < (uint)dirMatchMask.Length;
+                if (dirInMask && dirMatchMask[dirId])
+                {
+                    return true;
+                }
+
+                int leafId = _containerLeafIds[index];
+                if (leafId <= 0 && dirInMask)
+                {
+                    return false;
+                }
+
+                bool needleHasNoSeparator = isAsciiNeedle
+                    ? upperAsciiNeedle.IndexOfAny((byte)'/', (byte)'\\') < 0
+                    : charNeedle.IndexOfAny('/', '\\') < 0;
+                if (dirId <= 0 || (dirInMask && _containerPathTable.HasTrailingSeparator(dirId) && needleHasNoSeparator))
+                {
+                    return _stringPool.ContainsOrdinalIgnoreCase(leafId, upperAsciiNeedle, charNeedle, isAsciiNeedle, canMatchPureAscii);
+                }
+
+                return _containerPathTable.ContainsTwoPartOrdinalIgnoreCase(
+                    dirId,
+                    _stringPool.GetValidUtf8Span(leafId),
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle,
+                    leafGuaranteedNoSeparators: true,
+                    canMatchPureAscii);
+            }
+
+            public bool[] BuildContainerDirMatchMask(ReadOnlySpan<char> needle) =>
+                _containerPathTable.BuildDirMatchMask(needle);
+
+            public bool[] BuildContainerDirMatchMask(ReadOnlySpan<char> needle, out int dirCount) =>
+                _containerPathTable.BuildDirMatchMask(needle, out dirCount);
+
+            public bool[] BuildContainerDirMatchMask(
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii,
+                out int dirCount) =>
+                _containerPathTable.BuildDirMatchMask(upperAsciiNeedle, charNeedle, isAsciiNeedle, canMatchPureAscii, out dirCount);
+
+            public bool ContainerContainsPathNormalizedOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<byte> upperAsciiNormalizedNeedle,
+                ReadOnlySpan<char> normalizedCharNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii)
+            {
+                ValidateIndex(index);
+                return _containerPathTable.ContainsTwoPartPathNormalizedOrdinalIgnoreCase(
+                    _containerDirIds[index],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[index]),
+                    upperAsciiNormalizedNeedle,
+                    normalizedCharNeedle,
+                    isAsciiNeedle,
+                    leafGuaranteedNoSeparators: true,
+                    canMatchPureAscii);
+            }
+
+            public bool ContainerContainsPathNormalizedOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<bool> dirMatchMask,
+                ReadOnlySpan<byte> upperAsciiNormalizedNeedle,
+                ReadOnlySpan<char> normalizedCharNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii)
+            {
+                ValidateIndex(index);
+                int dirId = _containerDirIds[index];
+                bool dirInMask = (uint)dirId < (uint)dirMatchMask.Length;
+                if (dirInMask && dirMatchMask[dirId])
+                {
+                    return true;
+                }
+
+                int leafId = _containerLeafIds[index];
+                if (leafId <= 0 && dirInMask)
+                {
+                    return false;
+                }
+
+                bool needleHasNoSeparator = isAsciiNeedle
+                    ? upperAsciiNormalizedNeedle.IndexOfAny((byte)'/', (byte)'\\') < 0
+                    : normalizedCharNeedle.IndexOfAny('/', '\\') < 0;
+                if (dirId <= 0 || (dirInMask && _containerPathTable.HasTrailingSeparator(dirId) && needleHasNoSeparator))
+                {
+                    return _stringPool.ContainsOrdinalIgnoreCase(leafId, upperAsciiNormalizedNeedle, normalizedCharNeedle, isAsciiNeedle, canMatchPureAscii);
+                }
+
+                return _containerPathTable.ContainsTwoPartPathNormalizedOrdinalIgnoreCase(
+                    dirId,
+                    _stringPool.GetValidUtf8Span(leafId),
+                    upperAsciiNormalizedNeedle,
+                    normalizedCharNeedle,
+                    isAsciiNeedle,
+                    leafGuaranteedNoSeparators: true,
+                    canMatchPureAscii);
+            }
+
+            public bool[] BuildContainerDirMatchMaskNormalized(ReadOnlySpan<char> needle) =>
+                _containerPathTable.BuildDirMatchMaskNormalized(needle);
+
+            public bool[] BuildContainerDirMatchMaskNormalized(ReadOnlySpan<char> needle, out int dirCount) =>
+                _containerPathTable.BuildDirMatchMaskNormalized(needle, out dirCount);
+
+            public bool[] BuildContainerDirMatchMaskNormalized(
+                ReadOnlySpan<byte> upperAsciiNormalizedNeedle,
+                ReadOnlySpan<char> normalizedCharNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii,
+                out int dirCount) =>
+                _containerPathTable.BuildDirMatchMaskNormalized(upperAsciiNormalizedNeedle, normalizedCharNeedle, isAsciiNeedle, canMatchPureAscii, out dirCount);
 
             public bool ContainerContainsFbxSegment(int index)
             {
@@ -1741,6 +2361,10 @@ namespace AssetStudio
                 _tagsByIndex = null;
                 _customUniqueIdsByIndex = null;
                 _indexByCustomUniqueId = null;
+                _pathIdBuckets = null;
+                _pathIdNext = null;
+                _indicesByClass = null;
+                BumpMutationVersionUnlocked();
             }
         }
 
@@ -1828,6 +2452,25 @@ namespace AssetStudio
                     bytes += EstimateDictionaryBytes(_indexByCustomUniqueId.Count, entryBytes: 20);
                 }
 
+                if (_pathIdBuckets != null && _pathIdBuckets.Length > 0)
+                {
+                    bytes += 24 + (long)_pathIdBuckets.Length * sizeof(int);
+                }
+
+                if (_pathIdNext != null && _pathIdNext.Length > 0)
+                {
+                    bytes += 24 + (long)_pathIdNext.Length * sizeof(int);
+                }
+
+                if (_indicesByClass != null)
+                {
+                    bytes += EstimateDictionaryBytes(_indicesByClass.Count, entryBytes: 16);
+                    foreach (var arr in _indicesByClass.Values)
+                    {
+                        bytes += 24 + (long)arr.Length * sizeof(int);
+                    }
+                }
+
                 return bytes;
             }
         }
@@ -1849,7 +2492,12 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 if ((uint)index >= (uint)_count) return;
-                _nameIds[index] = _stringPool.GetOrAdd((value ?? string.Empty).AsSpan());
+                int newNameId = _stringPool.GetOrAdd((value ?? string.Empty).AsSpan());
+                if (_nameIds[index] != newNameId)
+                {
+                    _nameIds[index] = newNameId;
+                    BumpMutationVersionUnlocked();
+                }
             }
         }
 
@@ -1859,11 +2507,17 @@ namespace AssetStudio
             {
                 if ((uint)index >= (uint)_count) return;
                 SplitAndInternContainerUnlocked((value ?? string.Empty).AsSpan(), out int dirId, out int leafId);
-                _containerDirIds[index] = dirId;
-                _containerLeafIds[index] = leafId;
-                if (_containerPriorities != null)
+                bool priorityChanged = _containerPriorities != null && _containerPriorities[index] != 0;
+                if (_containerDirIds[index] != dirId || _containerLeafIds[index] != leafId || priorityChanged)
                 {
-                    _containerPriorities[index] = 0;
+                    _containerDirIds[index] = dirId;
+                    _containerLeafIds[index] = leafId;
+                    if (_containerPriorities != null)
+                    {
+                        _containerPriorities[index] = 0;
+                    }
+
+                    BumpMutationVersionUnlocked();
                 }
             }
         }
@@ -1873,7 +2527,13 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 if ((uint)index >= (uint)_count) return;
-                _classIds[index] = (int)value;
+                int target = (int)value;
+                if (_classIds[index] != target)
+                {
+                    _classIds[index] = target;
+                    _indicesByClass = null;
+                    BumpMutationVersionUnlocked();
+                }
             }
         }
 
@@ -1897,6 +2557,9 @@ namespace AssetStudio
                 }
 
                 _pathIds[index] = value;
+                _pathIdBuckets = null;
+                _pathIdNext = null;
+                BumpMutationVersionUnlocked();
             }
         }
 
@@ -1905,7 +2568,11 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 if ((uint)index >= (uint)_count) return;
-                _byteStarts[index] = value;
+                if (_byteStarts[index] != value)
+                {
+                    _byteStarts[index] = value;
+                    BumpMutationVersionUnlocked();
+                }
             }
         }
 
@@ -1914,7 +2581,11 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 if ((uint)index >= (uint)_count) return;
-                _byteSizes[index] = value;
+                if (_byteSizes[index] != value)
+                {
+                    _byteSizes[index] = value;
+                    BumpMutationVersionUnlocked();
+                }
             }
         }
 
@@ -1939,6 +2610,7 @@ namespace AssetStudio
                     current.UniqueIdPrefix);
 
                 MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
+                BumpMutationVersionUnlocked();
             }
         }
 
@@ -1963,6 +2635,7 @@ namespace AssetStudio
                     current.UniqueIdPrefix);
 
                 MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
+                BumpMutationVersionUnlocked();
             }
         }
 
@@ -1987,6 +2660,7 @@ namespace AssetStudio
                     current.UniqueIdPrefix);
 
                 MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
+                BumpMutationVersionUnlocked();
             }
         }
 
@@ -2042,6 +2716,8 @@ namespace AssetStudio
                     int syntheticKeyOriginId = GetOrAddKeyOriginIdUnlocked(newUid);
                     _indexByKey[new AssetHandleKey(syntheticKeyOriginId, _pathIds[index])] = index;
                 }
+
+                BumpMutationVersionUnlocked();
             }
         }
 
@@ -2058,7 +2734,10 @@ namespace AssetStudio
                 {
                     if (_sourceFilesByIndex != null)
                     {
-                        _sourceFilesByIndex.Remove(index);
+                        if (_sourceFilesByIndex.Remove(index))
+                        {
+                            BumpMutationVersionUnlocked();
+                        }
                         if (_sourceFilesByIndex.Count == 0)
                         {
                             _sourceFilesByIndex = null;
@@ -2069,11 +2748,20 @@ namespace AssetStudio
 
                 if (value != null || hasOriginFile)
                 {
-                    (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = value;
+                    var map = _sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>();
+                    bool existed = map.TryGetValue(index, out SerializedFile? prev);
+                    map[index] = value;
+                    if (!existed || !ReferenceEquals(prev, value))
+                    {
+                        BumpMutationVersionUnlocked();
+                    }
                 }
                 else if (_sourceFilesByIndex != null)
                 {
-                    _sourceFilesByIndex.Remove(index);
+                    if (_sourceFilesByIndex.Remove(index))
+                    {
+                        BumpMutationVersionUnlocked();
+                    }
                     if (_sourceFilesByIndex.Count == 0)
                     {
                         _sourceFilesByIndex = null;
@@ -2236,6 +2924,7 @@ namespace AssetStudio
                     }
                 }
 
+                BumpMutationVersionUnlocked();
                 return true;
             }
         }
@@ -2359,17 +3048,27 @@ namespace AssetStudio
                     hasCompleteOrigin |= indices.Count >= assetsFile.m_Objects.Count;
                     if (attachSourceFile)
                     {
-                        (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[effectiveOriginId] = assetsFile;
+                        var originMap = _sourceFileByOriginId ??= new Dictionary<int, SerializedFile>();
+                        bool hadPrev = originMap.TryGetValue(effectiveOriginId, out SerializedFile? prevOriginSf);
+                        originMap[effectiveOriginId] = assetsFile;
+                        bool changed = !hadPrev || !ReferenceEquals(prevOriginSf, assetsFile);
                         if (_sourceFilesByIndex != null && _sourceFilesByIndex.Count > 0)
                         {
                             for (int i = 0; i < indices.Count; i++)
                             {
-                                _sourceFilesByIndex.Remove(indices[i]);
+                                if (_sourceFilesByIndex.Remove(indices[i]))
+                                {
+                                    changed = true;
+                                }
                             }
                             if (_sourceFilesByIndex.Count == 0)
                             {
                                 _sourceFilesByIndex = null;
                             }
+                        }
+                        if (changed)
+                        {
+                            BumpMutationVersionUnlocked();
                         }
                     }
                 }
@@ -2427,6 +3126,7 @@ namespace AssetStudio
                 }
 
                 HashSet<int>? detachedOriginIds = null;
+                bool sourceFileChanged = false;
                 for (int o = 0; o < originIds.Count; o++)
                 {
                     int oid = originIds[o];
@@ -2437,6 +3137,7 @@ namespace AssetStudio
                     {
                         _sourceFileByOriginId.Remove(oid);
                         originDetached = true;
+                        sourceFileChanged = true;
                         (detachedOriginIds ??= new HashSet<int>()).Add(oid);
                     }
 
@@ -2457,6 +3158,7 @@ namespace AssetStudio
                             if (ReferenceEquals(sf, assetsFile))
                             {
                                 _sourceFilesByIndex.Remove(index);
+                                sourceFileChanged = true;
                                 matchedSource = true;
                             }
                             else if (originDetached && sf == null)
@@ -2464,6 +3166,7 @@ namespace AssetStudio
                                 // Explicit null override is now redundant after removing the origin binding,
                                 // but this index did not belong to assetsFile so do not clear its RealObject/tag.
                                 _sourceFilesByIndex.Remove(index);
+                                sourceFileChanged = true;
                                 matchedSource = false;
                             }
                             else if (originDetached)
@@ -2519,6 +3222,11 @@ namespace AssetStudio
                 if (_realObjectsByIndex != null && _realObjectsByIndex.Count == 0)
                 {
                     _realObjectsByIndex = null;
+                }
+
+                if (sourceFileChanged)
+                {
+                    BumpMutationVersionUnlocked();
                 }
             }
 
@@ -3013,6 +3721,18 @@ namespace AssetStudio
                 _indicesByOriginId[origin.OriginId].Add(index);
             }
 
+            bool hadPathIdChange = isExisting && _pathIds[index] != pathId;
+            bool hadClassChange = isExisting && _classIds[index] != (int)type;
+            if (!isExisting || hadPathIdChange)
+            {
+                _pathIdBuckets = null;
+                _pathIdNext = null;
+            }
+            if (!isExisting || hadClassChange)
+            {
+                _indicesByClass = null;
+            }
+
             _pathIds[index] = pathId;
             _byteStarts[index] = byteStart;
             _byteSizes[index] = byteSize;
@@ -3024,6 +3744,8 @@ namespace AssetStudio
             {
                 _containerPriorities[index] = 0;
             }
+
+            BumpMutationVersionUnlocked();
 
             if (!string.IsNullOrEmpty(customUniqueId))
             {
@@ -3293,6 +4015,204 @@ namespace AssetStudio
             {
                 _sourceFilesByIndex = null;
             }
+
+            BumpMutationVersionUnlocked();
+        }
+
+        private void BumpMutationVersionUnlocked()
+        {
+            Interlocked.Increment(ref _mutationVersion);
+        }
+
+        private void BuildPathIdIndexUnlocked()
+        {
+            int count = _count;
+            if (count == 0)
+            {
+                _pathIdBuckets = Array.Empty<int>();
+                _pathIdNext = Array.Empty<int>();
+                return;
+            }
+
+            long targetBuckets = ((long)count * 4L + 2L) / 3L;
+            int bucketCount = 16;
+            while (bucketCount < targetBuckets && bucketCount < 0x40000000)
+            {
+                bucketCount <<= 1;
+            }
+
+            int[] buckets = new int[bucketCount];
+            Array.Fill(buckets, -1);
+            int[] next = new int[count];
+            int mask = bucketCount - 1;
+            long[] pathIds = _pathIds;
+
+            for (int i = count - 1; i >= 0; i--)
+            {
+                int bucket = HashPathId(pathIds[i]) & mask;
+                next[i] = buckets[bucket];
+                buckets[bucket] = i;
+            }
+
+            _pathIdBuckets = buckets;
+            _pathIdNext = next;
+        }
+
+        private static int HashPathId(long pathId)
+        {
+            unchecked
+            {
+                ulong z = (ulong)pathId;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
+                z ^= z >> 31;
+                return (int)(z & 0x7FFFFFFFUL);
+            }
+        }
+
+        private int[] GetIndicesForClassUnlocked(ClassIDType type)
+        {
+            if (_count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (_indicesByClass == null)
+            {
+                BuildClassIndexUnlocked();
+            }
+
+            if (_indicesByClass!.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
+            {
+                return (int[])bucket.Clone();
+            }
+
+            return Array.Empty<int>();
+        }
+
+        private int[] GetIndicesForClassesUnlocked(IReadOnlyCollection<ClassIDType> types)
+        {
+            ArgumentNullException.ThrowIfNull(types);
+            if (_count == 0 || types.Count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (_indicesByClass == null)
+            {
+                BuildClassIndexUnlocked();
+            }
+
+            HashSet<ClassIDType>? seen = types.Count > 1 ? new HashSet<ClassIDType>(types.Count) : null;
+            int total = 0;
+            int nonEmptyBuckets = 0;
+            int[]? singleBucket = null;
+
+            foreach (ClassIDType type in types)
+            {
+                if (seen != null && !seen.Add(type))
+                {
+                    continue;
+                }
+
+                if (_indicesByClass!.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
+                {
+                    singleBucket = bucket;
+                    total += bucket.Length;
+                    nonEmptyBuckets++;
+                }
+            }
+
+            if (total == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (nonEmptyBuckets == 1)
+            {
+                return (int[])singleBucket!.Clone();
+            }
+
+            int[] result = new int[total];
+            int offset = 0;
+            foreach (ClassIDType type in seen!)
+            {
+                if (_indicesByClass!.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
+                {
+                    Array.Copy(bucket, 0, result, offset, bucket.Length);
+                    offset += bucket.Length;
+                }
+            }
+
+            Array.Sort(result);
+            return result;
+        }
+
+        private void BuildClassIndexUnlocked()
+        {
+            int count = _count;
+            var map = new Dictionary<ClassIDType, int[]>();
+            if (count == 0)
+            {
+                _indicesByClass = map;
+                return;
+            }
+
+            var slotByClass = new Dictionary<int, int>(32);
+            var classIdsList = new List<int>(32);
+            var countsList = new List<int>(32);
+            int[] classIds = _classIds;
+
+            int lastClass = 0;
+            int lastSlot = -1;
+            for (int i = 0; i < count; i++)
+            {
+                int c = classIds[i];
+                int slot;
+                if (c == lastClass && lastSlot >= 0)
+                {
+                    slot = lastSlot;
+                    countsList[slot]++;
+                }
+                else if (slotByClass.TryGetValue(c, out slot))
+                {
+                    lastClass = c;
+                    lastSlot = slot;
+                    countsList[slot]++;
+                }
+                else
+                {
+                    slot = classIdsList.Count;
+                    slotByClass[c] = slot;
+                    classIdsList.Add(c);
+                    countsList.Add(1);
+                    lastClass = c;
+                    lastSlot = slot;
+                }
+            }
+
+            int numClasses = classIdsList.Count;
+            int[][] buckets = new int[numClasses][];
+            int[] cursors = new int[numClasses];
+            for (int s = 0; s < numClasses; s++)
+            {
+                int[] arr = new int[countsList[s]];
+                buckets[s] = arr;
+                map[(ClassIDType)classIdsList[s]] = arr;
+            }
+
+            lastClass = 0;
+            lastSlot = -1;
+            for (int i = 0; i < count; i++)
+            {
+                int c = classIds[i];
+                int slot = (c == lastClass && lastSlot >= 0) ? lastSlot : slotByClass[c];
+                lastClass = c;
+                lastSlot = slot;
+                buckets[slot][cursors[slot]++] = i;
+            }
+
+            _indicesByClass = map;
         }
 
         private SourceOriginRecord GetOrAddOriginUnlocked(
@@ -3551,8 +4471,34 @@ namespace AssetStudio
             private int[] _lengths;
             private int[] _hashes;
             private int[] _next;
+            private sealed class LexRankIndex
+            {
+                public readonly int StringCount;
+                public readonly int[] Ranks;
+
+                public LexRankIndex(int stringCount, int[] ranks)
+                {
+                    StringCount = stringCount;
+                    Ranks = ranks;
+                }
+            }
+
+            private readonly struct StringRankComparer : IComparer<int>
+            {
+                private readonly Utf8StringPool _pool;
+
+                public StringRankComparer(Utf8StringPool pool)
+                {
+                    _pool = pool;
+                }
+
+                public int Compare(int a, int b) =>
+                    CompareUtf8OrdinalIgnoreCase(_pool.GetValidUtf8Span(a), _pool.GetValidUtf8Span(b));
+            }
+
             private int[] _buckets;
             private int _count;
+            private LexRankIndex? _lexRankIndex;
 
             public int Count => _count;
 
@@ -3582,6 +4528,7 @@ namespace AssetStudio
                 _hashes[0] = 0;
                 _next[0] = -1;
                 _count = 1;
+                Volatile.Write(ref _lexRankIndex, null);
             }
 
             public int GetOrAdd(ReadOnlySpan<char> chars)
@@ -3650,6 +4597,7 @@ namespace AssetStudio
 
                 _next[newId] = _buckets[bucket];
                 _buckets[bucket] = newId;
+                Volatile.Write(ref _lexRankIndex, null);
                 return newId;
             }
 
@@ -3729,7 +4677,8 @@ namespace AssetStudio
                 int id,
                 ReadOnlySpan<byte> upperAsciiNeedle,
                 ReadOnlySpan<char> charNeedle,
-                bool isAsciiNeedle)
+                bool isAsciiNeedle,
+                bool canMatchPureAscii = true)
             {
                 if (id <= 0 || id >= _count || charNeedle.IsEmpty)
                 {
@@ -3742,9 +4691,17 @@ namespace AssetStudio
                     return false;
                 }
 
-                if (isAsciiNeedle && bytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
+                if (Ascii.IsValid(bytes))
                 {
-                    return ContainsAsciiIgnoreCase(bytes, upperAsciiNeedle);
+                    if (isAsciiNeedle)
+                    {
+                        return ContainsAsciiIgnoreCase(bytes, upperAsciiNeedle);
+                    }
+
+                    if (!canMatchPureAscii)
+                    {
+                        return false;
+                    }
                 }
 
                 return ContainsUtf16Fallback(bytes, ReadOnlySpan<byte>.Empty, charNeedle);
@@ -3755,7 +4712,8 @@ namespace AssetStudio
                 int leafId,
                 ReadOnlySpan<byte> upperAsciiNeedle,
                 ReadOnlySpan<char> charNeedle,
-                bool isAsciiNeedle)
+                bool isAsciiNeedle,
+                bool canMatchPureAscii = true)
             {
                 if (charNeedle.IsEmpty)
                 {
@@ -3771,9 +4729,20 @@ namespace AssetStudio
                         return false;
                     }
 
-                    return isAsciiNeedle && leafBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
-                        ? ContainsAsciiIgnoreCase(leafBytes, upperAsciiNeedle)
-                        : ContainsUtf16Fallback(leafBytes, ReadOnlySpan<byte>.Empty, charNeedle);
+                    if (Ascii.IsValid(leafBytes))
+                    {
+                        if (isAsciiNeedle)
+                        {
+                            return ContainsAsciiIgnoreCase(leafBytes, upperAsciiNeedle);
+                        }
+
+                        if (!canMatchPureAscii)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return ContainsUtf16Fallback(leafBytes, ReadOnlySpan<byte>.Empty, charNeedle);
                 }
 
                 if (leafBytes.IsEmpty)
@@ -3783,9 +4752,20 @@ namespace AssetStudio
                         return false;
                     }
 
-                    return isAsciiNeedle && prefixBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
-                        ? ContainsAsciiIgnoreCase(prefixBytes, upperAsciiNeedle)
-                        : ContainsUtf16Fallback(prefixBytes, ReadOnlySpan<byte>.Empty, charNeedle);
+                    if (Ascii.IsValid(prefixBytes))
+                    {
+                        if (isAsciiNeedle)
+                        {
+                            return ContainsAsciiIgnoreCase(prefixBytes, upperAsciiNeedle);
+                        }
+
+                        if (!canMatchPureAscii)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return ContainsUtf16Fallback(prefixBytes, ReadOnlySpan<byte>.Empty, charNeedle);
                 }
 
                 int totalLen = prefixBytes.Length + leafBytes.Length;
@@ -3794,9 +4774,13 @@ namespace AssetStudio
                     return false;
                 }
 
-                if (isAsciiNeedle
-                    && prefixBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
-                    && leafBytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
+                bool bothAscii = Ascii.IsValid(prefixBytes) && Ascii.IsValid(leafBytes);
+                if (!isAsciiNeedle && !canMatchPureAscii && bothAscii)
+                {
+                    return false;
+                }
+
+                if (isAsciiNeedle && bothAscii)
                 {
                     int needleLen = upperAsciiNeedle.Length;
                     if (prefixBytes.Length >= needleLen && ContainsAsciiIgnoreCase(prefixBytes, upperAsciiNeedle))
@@ -3860,11 +4844,94 @@ namespace AssetStudio
                 return false;
             }
 
+            public int[] GetLexRanksSnapshot()
+            {
+                return (int[])GetOrBuildLexRankIndex().Ranks.Clone();
+            }
+
+            public int[] GetLeafLexRanksSnapshot()
+            {
+                int[] clone = (int[])GetOrBuildLexRankIndex().Ranks.Clone();
+                if (clone.Length > 0)
+                {
+                    clone[0] = -1;
+                }
+
+                return clone;
+            }
+
+            private LexRankIndex GetOrBuildLexRankIndex()
+            {
+                LexRankIndex? existing = Volatile.Read(ref _lexRankIndex);
+                if (existing != null && existing.StringCount == _count)
+                {
+                    return existing;
+                }
+
+                LexRankIndex built = BuildLexRankIndex();
+                Volatile.Write(ref _lexRankIndex, built);
+                return built;
+            }
+
+            private LexRankIndex BuildLexRankIndex()
+            {
+                int count = _count;
+                if (count <= 1)
+                {
+                    return new LexRankIndex(count, new int[count]);
+                }
+
+                int nonEmptyCount = count - 1;
+                int[] order = ArrayPool<int>.Shared.Rent(nonEmptyCount);
+                try
+                {
+                    for (int id = 1; id < count; id++)
+                    {
+                        order[id - 1] = id;
+                    }
+
+                    order.AsSpan(0, nonEmptyCount).Sort(new StringRankComparer(this));
+
+                    int[] ranks = new int[count];
+                    int prevId = order[0];
+                    ranks[prevId] = 0;
+                    int distinctRanks = 1;
+
+                    for (int k = 1; k < nonEmptyCount; k++)
+                    {
+                        int curId = order[k];
+                        if (CompareUtf8OrdinalIgnoreCase(GetValidUtf8Span(prevId), GetValidUtf8Span(curId)) == 0)
+                        {
+                            ranks[curId] = distinctRanks - 1;
+                        }
+                        else
+                        {
+                            ranks[curId] = distinctRanks++;
+                            prevId = curId;
+                        }
+                    }
+
+                    // Empty string (ID 0) sorts strictly after all non-empty entries.
+                    ranks[0] = distinctRanks;
+                    return new LexRankIndex(count, ranks);
+                }
+                finally
+                {
+                    ArrayPool<int>.Shared.Return(order);
+                }
+            }
+
             public int CompareOrdinalIgnoreCase(int leftId, int rightId)
             {
                 if (leftId == rightId)
                 {
                     return 0;
+                }
+
+                LexRankIndex? lex = Volatile.Read(ref _lexRankIndex);
+                if (lex != null && lex.StringCount == _count && (uint)leftId < (uint)lex.StringCount && (uint)rightId < (uint)lex.StringCount)
+                {
+                    return lex.Ranks[leftId].CompareTo(lex.Ranks[rightId]);
                 }
 
                 ReadOnlySpan<byte> left = GetValidUtf8Span(leftId);
@@ -3934,7 +5001,7 @@ namespace AssetStudio
             }
 
             public static bool IsAscii(ReadOnlySpan<byte> bytes) =>
-                bytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0;
+                Ascii.IsValid(bytes);
 
             public static bool ContainsAsciiIgnoreCaseMixedNeedle(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
             {
@@ -4386,6 +5453,7 @@ namespace AssetStudio
                 _hashes[0] = 0;
                 _next[0] = -1;
                 _count = 1;
+                Volatile.Write(ref _lexRankIndex, null);
             }
 
             public void TrimExcess()
@@ -4429,6 +5497,11 @@ namespace AssetStudio
                 total += (long)_hashes.Length * sizeof(int);
                 total += (long)_next.Length * sizeof(int);
                 total += (long)_buckets.Length * sizeof(int);
+                LexRankIndex? lex = Volatile.Read(ref _lexRankIndex);
+                if (lex != null)
+                {
+                    total += 24L + (long)lex.Ranks.Length * sizeof(int);
+                }
                 return total;
             }
 
