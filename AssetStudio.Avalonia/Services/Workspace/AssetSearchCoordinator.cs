@@ -147,14 +147,29 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
         public void ApplyTreeSearchMatches(GameObjectNode[] matches)
         {
-            if (_host.TreeSearchResults.Count == matches.Length
-                && (matches.Length == 0 || ReferenceEquals(_host.TreeSearchResults[0], matches[0])))
+            ArgumentNullException.ThrowIfNull(matches);
+
+            var existing = _host.TreeSearchResults;
+            if (existing.Count == matches.Length)
             {
-                return;
+                var identical = true;
+                for (var i = 0; i < matches.Length; i++)
+                {
+                    if (!ReferenceEquals(existing[i], matches[i]))
+                    {
+                        identical = false;
+                        break;
+                    }
+                }
+
+                if (identical)
+                {
+                    return;
+                }
             }
 
-            _host.TreeSearchResults.Clear();
-            _host.TreeSearchResults.AddRange(matches);
+            existing.Clear();
+            existing.AddRange(matches);
             _host.NextGameObjectSearchIndex = 0;
         }
     }
@@ -223,15 +238,18 @@ namespace AssetStudio.Avalonia
         private readonly object gate = new();
         private CancellationTokenSource? activeCts;
         private bool _disposed;
+        private long currentStructureVersion;
         private Task<GameObjectNode[]?>? activeTask;
         private string? activeQuery;
         private IReadOnlyList<GameObjectNode>? activeRoots;
         private int activeRootCount;
+        private long activeStructureVersion;
 
         private bool hasCache;
         private string? cachedQuery;
         private IReadOnlyList<GameObjectNode>? cachedRoots;
         private int cachedRootCount;
+        private long cachedStructureVersion;
         private GameObjectNode[] cachedMatches = Array.Empty<GameObjectNode>();
 
         private int traversalCount;
@@ -250,18 +268,52 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        internal long CurrentStructureVersion
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return currentStructureVersion;
+                }
+            }
+        }
+
         public bool TryGetCached(IReadOnlyList<GameObjectNode> roots, string query, out GameObjectNode[] matches)
         {
             lock (gate)
             {
-                if (hasCache
-                    && ReferenceEquals(roots, cachedRoots)
-                    && roots.Count == cachedRootCount
-                    && string.Equals(query, cachedQuery, StringComparison.Ordinal))
-                {
-                    matches = cachedMatches;
-                    return true;
-                }
+                return TryGetCachedLocked(roots, query, currentStructureVersion, out matches);
+            }
+        }
+
+        internal bool TryGetCached(
+            IReadOnlyList<GameObjectNode> roots,
+            string query,
+            long treeStructureVersion,
+            out GameObjectNode[] matches)
+        {
+            lock (gate)
+            {
+                return TryGetCachedLocked(roots, query, treeStructureVersion, out matches);
+            }
+        }
+
+        private bool TryGetCachedLocked(
+            IReadOnlyList<GameObjectNode> roots,
+            string query,
+            long treeStructureVersion,
+            out GameObjectNode[] matches)
+        {
+            if (hasCache
+                && treeStructureVersion == currentStructureVersion
+                && ReferenceEquals(roots, cachedRoots)
+                && roots.Count == cachedRootCount
+                && treeStructureVersion == cachedStructureVersion
+                && string.Equals(query, cachedQuery, StringComparison.Ordinal))
+            {
+                matches = cachedMatches;
+                return true;
             }
 
             matches = Array.Empty<GameObjectNode>();
@@ -273,12 +325,19 @@ namespace AssetStudio.Avalonia
         {
             lock (gate)
             {
+                currentStructureVersion++;
                 CancelActiveLocked();
-                hasCache = false;
-                cachedQuery = null;
-                cachedRoots = null;
-                cachedRootCount = 0;
-                cachedMatches = Array.Empty<GameObjectNode>();
+                ClearCacheLocked();
+            }
+        }
+
+        internal void NotifyStructureChanged()
+        {
+            lock (gate)
+            {
+                currentStructureVersion++;
+                CancelActiveLocked();
+                ClearCacheLocked();
             }
         }
 
@@ -294,54 +353,80 @@ namespace AssetStudio.Avalonia
 
             lock (gate)
             {
-                if (_disposed)
-                {
-                    return Task.FromResult<GameObjectNode[]?>(null);
-                }
-
-                if (hasCache
-                    && ReferenceEquals(roots, cachedRoots)
-                    && roots.Count == cachedRootCount
-                    && string.Equals(query, cachedQuery, StringComparison.Ordinal))
-                {
-                    return Task.FromResult<GameObjectNode[]?>(cachedMatches);
-                }
-
-                if (activeTask != null
-                    && ReferenceEquals(roots, activeRoots)
-                    && roots.Count == activeRootCount
-                    && string.Equals(query, activeQuery, StringComparison.Ordinal))
-                {
-                    return activeTask;
-                }
-
-                CancelActiveLocked();
-                var cts = new CancellationTokenSource();
-                var snapshot = new GameObjectNode[roots.Count];
-                for (int i = 0; i < snapshot.Length; i++)
-                {
-                    snapshot[i] = roots[i];
-                }
-
-                activeCts = cts;
-                activeQuery = query;
-                activeRoots = roots;
-                activeRootCount = snapshot.Length;
-                var task = RunSearchAsync(cts, snapshot, roots, query);
-                if (ReferenceEquals(activeCts, cts))
-                {
-                    activeTask = task;
-                }
-
-                return task;
+                return SearchAsyncLocked(roots, query, currentStructureVersion);
             }
+        }
+
+        internal Task<GameObjectNode[]?> SearchAsync(
+            IReadOnlyList<GameObjectNode> roots,
+            string query,
+            long treeStructureVersion)
+        {
+            ArgumentNullException.ThrowIfNull(roots);
+            ArgumentNullException.ThrowIfNull(query);
+
+            lock (gate)
+            {
+                return SearchAsyncLocked(roots, query, treeStructureVersion);
+            }
+        }
+
+        private Task<GameObjectNode[]?> SearchAsyncLocked(
+            IReadOnlyList<GameObjectNode> roots,
+            string query,
+            long treeStructureVersion)
+        {
+            if (_disposed || treeStructureVersion != currentStructureVersion)
+            {
+                return Task.FromResult<GameObjectNode[]?>(null);
+            }
+
+            if (hasCache
+                && ReferenceEquals(roots, cachedRoots)
+                && roots.Count == cachedRootCount
+                && treeStructureVersion == cachedStructureVersion
+                && string.Equals(query, cachedQuery, StringComparison.Ordinal))
+            {
+                return Task.FromResult<GameObjectNode[]?>(cachedMatches);
+            }
+
+            if (activeTask != null
+                && ReferenceEquals(roots, activeRoots)
+                && roots.Count == activeRootCount
+                && treeStructureVersion == activeStructureVersion
+                && string.Equals(query, activeQuery, StringComparison.Ordinal))
+            {
+                return activeTask;
+            }
+
+            CancelActiveLocked();
+            var cts = new CancellationTokenSource();
+            var snapshot = new GameObjectNode[roots.Count];
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                snapshot[i] = roots[i];
+            }
+
+            activeCts = cts;
+            activeQuery = query;
+            activeRoots = roots;
+            activeRootCount = snapshot.Length;
+            activeStructureVersion = treeStructureVersion;
+            var task = RunSearchAsync(cts, snapshot, roots, query, treeStructureVersion);
+            if (ReferenceEquals(activeCts, cts))
+            {
+                activeTask = task;
+            }
+
+            return task;
         }
 
         private async Task<GameObjectNode[]?> RunSearchAsync(
             CancellationTokenSource cts,
             GameObjectNode[] snapshot,
             IReadOnlyList<GameObjectNode> roots,
-            string query)
+            string query,
+            long treeStructureVersion)
         {
             var token = cts.Token;
             try
@@ -354,7 +439,10 @@ namespace AssetStudio.Avalonia
 
                 lock (gate)
                 {
-                    if (token.IsCancellationRequested || !ReferenceEquals(activeCts, cts))
+                    if (token.IsCancellationRequested
+                        || !ReferenceEquals(activeCts, cts)
+                        || activeStructureVersion != treeStructureVersion
+                        || currentStructureVersion != treeStructureVersion)
                     {
                         return null;
                     }
@@ -363,6 +451,7 @@ namespace AssetStudio.Avalonia
                     cachedQuery = query;
                     cachedRoots = roots;
                     cachedRootCount = snapshot.Length;
+                    cachedStructureVersion = treeStructureVersion;
                     cachedMatches = matches;
                     return matches;
                 }
@@ -382,6 +471,7 @@ namespace AssetStudio.Avalonia
                         activeQuery = null;
                         activeRoots = null;
                         activeRootCount = 0;
+                        activeStructureVersion = 0;
                     }
 
                     // CancelActiveLocked cancels under gate and clears activeCts, so this
@@ -402,12 +492,18 @@ namespace AssetStudio.Avalonia
 
                 _disposed = true;
                 CancelActiveLocked();
-                hasCache = false;
-                cachedQuery = null;
-                cachedRoots = null;
-                cachedRootCount = 0;
-                cachedMatches = Array.Empty<GameObjectNode>();
+                ClearCacheLocked();
             }
+        }
+
+        private void ClearCacheLocked()
+        {
+            hasCache = false;
+            cachedQuery = null;
+            cachedRoots = null;
+            cachedRootCount = 0;
+            cachedStructureVersion = 0;
+            cachedMatches = Array.Empty<GameObjectNode>();
         }
 
         private void CancelActiveLocked()
@@ -418,6 +514,7 @@ namespace AssetStudio.Avalonia
             activeQuery = null;
             activeRoots = null;
             activeRootCount = 0;
+            activeStructureVersion = 0;
             cts?.Cancel();
         }
     }

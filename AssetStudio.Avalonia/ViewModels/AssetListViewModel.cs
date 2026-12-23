@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
@@ -24,6 +25,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private string _searchText = string.Empty;
         private string _classSearchText = string.Empty;
+        private string _lastAppliedClassFilterTrimmed = string.Empty;
         private string? _sortColumn;
         private bool _sortAscending = true;
         private bool _isArenaMode;
@@ -52,11 +54,28 @@ namespace AssetStudio.Avalonia.ViewModels
         private Func<int, AssetItem>? _customArenaMaterializer;
         private readonly List<int> _exportableArenaIndices = new();
         private ulong[] _exportableArenaBitset = Array.Empty<ulong>();
+        private int[]? _cachedExportableSubsetSnapshot;
+        private int _cachedExportableSnapshotCount = -1;
+        private long _exportableVersion;
+        private bool _exportableIsFullIdentity;
         private int[] _visibleArenaIndices = Array.Empty<int>();
         private int _visibleArenaCount;
         private bool _visibleArenaIsIdentity;
         private bool _visibleArenaIsStrictlyIncreasing;
         private WeakReference<Dictionary<int, int>>? _visibleArenaRowByArenaIndex;
+        private AssetIndexArena? _lastFilteredArena;
+        private long _lastFilteredArenaMutationVersion;
+        private long _lastFilteredExportableVersion;
+        private int _lastFilteredArenaCount;
+        private string _lastFilteredTextTrimmed = string.Empty;
+        private AssetClassItem? _lastFilteredClassOverride;
+        private bool _lastFilteredAllTypes = true;
+        private ClassIDType[] _lastFilteredSelectedTypes = Array.Empty<ClassIDType>();
+        private int[] _lastFilteredIndices = Array.Empty<int>();
+        private int _lastFilteredCount;
+        private string? _lastFilteredSortColumn;
+        private bool _lastFilteredSortDescending;
+        private bool _hasLastFilterState;
 
         private readonly List<AssetItem> _selectedItems = new();
         private readonly HashSet<AssetSelectionKey> _selectedKeys = new();
@@ -141,9 +160,17 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _classSearchText;
             set
             {
-                if (SetProperty(ref _classSearchText, value ?? string.Empty))
+                var normalized = value ?? string.Empty;
+                if (SetProperty(ref _classSearchText, normalized))
                 {
-                    FilterAssetClasses();
+                    var trimmed = normalized.Trim();
+                    lock (_uiApplyLock)
+                    {
+                        if (!string.Equals(trimmed, _lastAppliedClassFilterTrimmed, StringComparison.Ordinal))
+                        {
+                            FilterAssetClassesCore();
+                        }
+                    }
                 }
             }
         }
@@ -276,6 +303,18 @@ namespace AssetStudio.Avalonia.ViewModels
         internal int VisibleArenaCount => _visibleArenaCount;
 
         internal bool HasPendingArenaCoalescedSort => _arenaCoalescedSortCts != null;
+
+        internal int CurrentQueryVersion => Volatile.Read(ref _queryVersion);
+
+        internal bool IsQueryVersionCurrent(int queryVersion) => Volatile.Read(ref _queryVersion) == queryVersion;
+
+        internal bool HasAppliedClassSearchFilter(string trimmedFilter)
+        {
+            lock (_uiApplyLock)
+            {
+                return string.Equals(_lastAppliedClassFilterTrimmed, trimmedFilter, StringComparison.Ordinal);
+            }
+        }
 
         internal Dictionary<AssetHandleKey, AssetItem> LazyAssetItemsByHandleId
         {
@@ -675,6 +714,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 _exportableAssetHandleIds = new HashSet<AssetHandleKey>();
 
                 _exportableArenaIndices.Clear();
+                InvalidateExportableSnapshotCacheCore();
+                InvalidateLastArenaFilterStateCore();
                 var arenaCount = arena.Count;
                 if (exportableIndices != null)
                 {
@@ -687,6 +728,8 @@ namespace AssetStudio.Avalonia.ViewModels
                             _exportableArenaIndices.Add(idx);
                         }
                     }
+
+                    _exportableIsFullIdentity = IsIdentityExportableList(_exportableArenaIndices, arenaCount);
                 }
                 else
                 {
@@ -695,6 +738,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         _exportableArenaIndices.Add(i);
                     }
+
+                    _exportableIsFullIdentity = true;
                 }
 
                 if (exportableBitset != null)
@@ -731,6 +776,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (applyFilterImmediately)
                 {
                     var selectedTypes = GetEffectiveSelectedClassTypesSnapshot();
+                    var trimmedFilter = _searchText?.Trim() ?? string.Empty;
+                    var mutationVersion = arena.MutationVersion;
                     var sourceSnapshot = _exportableArenaIndices.ToArray();
                     var visible = AssetListQuery.FilterArena(
                         arena,
@@ -738,7 +785,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         sourceSnapshot.Length,
                         _classFilterOverride,
                         selectedTypes,
-                        _searchText?.Trim(),
+                        trimmedFilter,
                         CancellationToken.None);
                     AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, _sortColumn, SortDescending);
 
@@ -746,6 +793,18 @@ namespace AssetStudio.Avalonia.ViewModels
                     var isIdentity = !isSorted && IsIdentityArenaIndices(visible, visible.Length);
                     var isStrictlyIncreasing = !isSorted && (isIdentity || IsStrictlyIncreasingIndices(visible, visible.Length));
                     ApplyVisibleArenaIndicesCore(visible, visible.Length, isStrictlyIncreasing, isIdentity);
+                    RecordLastArenaFilterStateCore(
+                        arena,
+                        mutationVersion,
+                        _exportableVersion,
+                        arenaCount,
+                        trimmedFilter,
+                        _classFilterOverride,
+                        selectedTypes,
+                        visible,
+                        visible.Length,
+                        _sortColumn,
+                        SortDescending);
                 }
                 else
                 {
@@ -777,6 +836,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 _exportableArenaIndices.Clear();
                 _exportableArenaIndices.AddRange(exportableIndices);
+                InvalidateExportableSnapshotCacheCore();
+                InvalidateLastArenaFilterStateCore();
+                _exportableIsFullIdentity = IsIdentityExportableList(_exportableArenaIndices, projectIndex.Arena.Count);
                 _exportableArenaBitset = exportableBitset ?? Array.Empty<ulong>();
                 _exportableAssetTypes = exportableTypes ?? new HashSet<ClassIDType>();
                 OnPropertyChanged(nameof(AvailableClassTypes));
@@ -791,6 +853,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ArgumentNullException.ThrowIfNull(indices);
             lock (_uiApplyLock)
             {
+                InvalidateLastArenaFilterStateCore();
                 ApplyVisibleArenaIndicesCore(indices, count, isStrictlyIncreasing, isIdentity);
             }
         }
@@ -847,6 +910,50 @@ namespace AssetStudio.Avalonia.ViewModels
                 return _exportableArenaIndices.Count == 0
                     ? Array.Empty<int>()
                     : _exportableArenaIndices.ToArray();
+            }
+        }
+
+        internal bool TryGetExportableArenaIndicesForPalette(
+            AssetIndexArena arena,
+            out int[]? subsetSnapshot,
+            out bool isFullArenaIdentity)
+        {
+            lock (_uiApplyLock)
+            {
+                if (!_isArenaMode || !ReferenceEquals(Arena, arena) || _exportableArenaIndices.Count == 0)
+                {
+                    subsetSnapshot = null;
+                    isFullArenaIdentity = false;
+                    return false;
+                }
+
+                var arenaCount = arena.Count;
+                if (_exportableIsFullIdentity && _exportableArenaIndices.Count == arenaCount)
+                {
+                    subsetSnapshot = null;
+                    isFullArenaIdentity = true;
+                    return true;
+                }
+
+                if (_cachedExportableSubsetSnapshot == null || _cachedExportableSnapshotCount != _exportableArenaIndices.Count)
+                {
+                    if (IsIdentityExportableList(_exportableArenaIndices, arenaCount))
+                    {
+                        _exportableIsFullIdentity = true;
+                        _cachedExportableSubsetSnapshot = null;
+                        _cachedExportableSnapshotCount = arenaCount;
+                        subsetSnapshot = null;
+                        isFullArenaIdentity = true;
+                        return true;
+                    }
+
+                    _cachedExportableSubsetSnapshot = _exportableArenaIndices.ToArray();
+                    _cachedExportableSnapshotCount = _exportableArenaIndices.Count;
+                }
+
+                subsetSnapshot = _cachedExportableSubsetSnapshot;
+                isFullArenaIdentity = false;
+                return true;
             }
         }
 
@@ -1178,6 +1285,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
 
                     _exportableArenaIndices.Add(idx);
+                    InvalidateExportableSnapshotCacheCore();
                     newExportableIndices.Add(idx);
                     if (_exportableAssetTypes.Add(type))
                     {
@@ -1226,6 +1334,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         }
 
                         _exportableArenaIndices.Add(idx);
+                        InvalidateExportableSnapshotCacheCore();
                         added.Add(idx);
                         if (_exportableAssetTypes.Add(arena.GetType(idx)))
                         {
@@ -1247,6 +1356,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void AppendFilteredArenaIndicesToVisibleCore(IReadOnlyList<int> newArenaIndices, bool updateClasses)
         {
+            InvalidateLastArenaFilterStateCore();
             var arena = Arena;
             if (arena == null)
             {
@@ -1478,9 +1588,14 @@ namespace AssetStudio.Avalonia.ViewModels
             int queryVersion;
             bool isArena;
             AssetIndexArena? arena;
+            long arenaMutationVersion = 0;
+            long exportableVersion = 0;
+            int arenaCount = 0;
             int[]? arenaSourceSnapshot = null;
+            int arenaSourceCount = 0;
+            bool skipSortAfterNarrow = false;
             AssetItem[]? eagerSourceSnapshot = null;
-            string? filterText;
+            string filterText;
             AssetClassItem? classFilter;
             HashSet<ClassIDType>? selectedTypes;
             string? sortMember;
@@ -1502,20 +1617,45 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 isArena = _isArenaMode;
                 arena = Arena;
+                filterText = _searchText?.Trim() ?? string.Empty;
+                classFilter = _classFilterOverride;
+                selectedTypes = GetEffectiveSelectedClassTypesSnapshot();
+                sortMember = _sortColumn;
+                sortDescending = SortDescending;
+
                 if (isArena)
                 {
-                    arenaSourceSnapshot = _exportableArenaIndices.ToArray();
+                    if (arena != null)
+                    {
+                        arenaMutationVersion = arena.MutationVersion;
+                        exportableVersion = _exportableVersion;
+                        arenaCount = arena.Count;
+                        if (CanSafelyNarrowArenaFilterCore(
+                            arena,
+                            arenaMutationVersion,
+                            exportableVersion,
+                            arenaCount,
+                            classFilter,
+                            selectedTypes,
+                            filterText))
+                        {
+                            arenaSourceSnapshot = _lastFilteredIndices;
+                            arenaSourceCount = _lastFilteredCount;
+                            skipSortAfterNarrow = string.IsNullOrEmpty(sortMember)
+                                || (string.Equals(_lastFilteredSortColumn, sortMember, StringComparison.Ordinal)
+                                    && _lastFilteredSortDescending == sortDescending);
+                        }
+                        else
+                        {
+                            arenaSourceSnapshot = _exportableArenaIndices.ToArray();
+                            arenaSourceCount = arenaSourceSnapshot.Length;
+                        }
+                    }
                 }
                 else
                 {
                     eagerSourceSnapshot = _eagerExportableAssets.ToArray();
                 }
-
-                filterText = _searchText?.Trim();
-                classFilter = _classFilterOverride;
-                selectedTypes = GetEffectiveSelectedClassTypesSnapshot();
-                sortMember = _sortColumn;
-                sortDescending = SortDescending;
             }
 
             try
@@ -1532,15 +1672,17 @@ namespace AssetStudio.Avalonia.ViewModels
                         localToken.ThrowIfCancellationRequested();
                         var matches = AssetListQuery.FilterArena(
                             arena,
-                            arenaSourceSnapshot,
-                            arenaSourceSnapshot.Length,
+                            arenaSourceSnapshot.AsSpan(0, arenaSourceCount),
                             classFilter,
                             selectedTypes,
                             filterText,
                             localToken);
                         localToken.ThrowIfCancellationRequested();
-                        AssetListQuery.SortArenaInPlace(arena, matches, matches.Length, sortMember, sortDescending);
-                        localToken.ThrowIfCancellationRequested();
+                        if (!skipSortAfterNarrow)
+                        {
+                            AssetListQuery.SortArenaInPlace(arena, matches, matches.Length, sortMember, sortDescending);
+                            localToken.ThrowIfCancellationRequested();
+                        }
                         return matches;
                     }, localToken);
 
@@ -1549,7 +1691,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         lock (_uiApplyLock)
                         {
-                            if (localToken.IsCancellationRequested || queryVersion != Volatile.Read(ref _queryVersion) || !_isArenaMode)
+                            if (localToken.IsCancellationRequested
+                                || queryVersion != Volatile.Read(ref _queryVersion)
+                                || exportableVersion != _exportableVersion
+                                || !_isArenaMode)
                             {
                                 return;
                             }
@@ -1562,6 +1707,18 @@ namespace AssetStudio.Avalonia.ViewModels
                             try
                             {
                                 ApplyVisibleArenaIndicesCore(arenaResult, arenaResult.Length, isStrictlyIncreasing, isIdentity);
+                                RecordLastArenaFilterStateCore(
+                                    arena,
+                                    arenaMutationVersion,
+                                    exportableVersion,
+                                    arenaCount,
+                                    filterText,
+                                    classFilter,
+                                    selectedTypes,
+                                    arenaResult,
+                                    arenaResult.Length,
+                                    sortMember,
+                                    sortDescending);
                                 applied = true;
                             }
                             finally
@@ -1747,6 +1904,21 @@ namespace AssetStudio.Avalonia.ViewModels
                             try
                             {
                                 ApplyVisibleArenaIndicesCore(currentArenaIndices, currentArenaIndices.Length, isStrictlyIncreasing, isIdentity);
+                                if (_hasLastFilterState
+                                    && ReferenceEquals(_lastFilteredArena, arena)
+                                    && _lastFilteredArenaMutationVersion == arena.MutationVersion
+                                    && _lastFilteredExportableVersion == _exportableVersion
+                                    && _lastFilteredArenaCount == arena.Count
+                                    && _lastFilteredCount == currentArenaIndices.Length)
+                                {
+                                    _lastFilteredIndices = currentArenaIndices;
+                                    _lastFilteredSortColumn = sortMember;
+                                    _lastFilteredSortDescending = sortDescending;
+                                }
+                                else
+                                {
+                                    InvalidateLastArenaFilterStateCore();
+                                }
                                 applied = true;
                             }
                             finally
@@ -1844,9 +2016,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void FilterAssetClassesCore()
         {
-            var filter = _classSearchText?.Trim();
+            var filter = _classSearchText?.Trim() ?? string.Empty;
+            _lastAppliedClassFilterTrimmed = filter;
             IReadOnlyList<AssetClassItem> filtered;
-            if (string.IsNullOrEmpty(filter))
+            if (filter.Length == 0)
             {
                 filtered = _allAssetClasses;
             }
@@ -2280,6 +2453,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ResetArenaStateCore()
         {
             CancelPendingArenaCoalescedSort();
+            InvalidateExportableSnapshotCacheCore();
+            InvalidateLastArenaFilterStateCore();
             _projectIndex = null;
             _arena = null;
             _customArenaMaterializer = null;
@@ -2291,6 +2466,124 @@ namespace AssetStudio.Avalonia.ViewModels
             _visibleArenaIsIdentity = false;
             _visibleArenaIsStrictlyIncreasing = false;
             _visibleArenaRowByArenaIndex = null;
+        }
+
+        private void InvalidateExportableSnapshotCacheCore()
+        {
+            _exportableVersion++;
+            _cachedExportableSubsetSnapshot = null;
+            _cachedExportableSnapshotCount = -1;
+            _exportableIsFullIdentity = false;
+            var queryCts = _activeQueryCts;
+            _activeQueryCts = null;
+            CancelCtsQuietly(queryCts);
+        }
+
+        private void InvalidateLastArenaFilterStateCore()
+        {
+            _hasLastFilterState = false;
+            _lastFilteredArena = null;
+            _lastFilteredArenaMutationVersion = 0;
+            _lastFilteredExportableVersion = 0;
+            _lastFilteredArenaCount = 0;
+            _lastFilteredTextTrimmed = string.Empty;
+            _lastFilteredClassOverride = null;
+            _lastFilteredAllTypes = true;
+            _lastFilteredSelectedTypes = Array.Empty<ClassIDType>();
+            _lastFilteredIndices = Array.Empty<int>();
+            _lastFilteredCount = 0;
+            _lastFilteredSortColumn = null;
+            _lastFilteredSortDescending = false;
+        }
+
+        private void RecordLastArenaFilterStateCore(
+            AssetIndexArena arena,
+            long mutationVersion,
+            long exportableVersion,
+            int arenaCount,
+            string filterTextTrimmed,
+            AssetClassItem? classFilter,
+            HashSet<ClassIDType>? selectedTypes,
+            int[] indices,
+            int count,
+            string? sortColumn,
+            bool sortDescending)
+        {
+            _hasLastFilterState = true;
+            _lastFilteredArena = arena;
+            _lastFilteredArenaMutationVersion = mutationVersion;
+            _lastFilteredExportableVersion = exportableVersion;
+            _lastFilteredArenaCount = arenaCount;
+            _lastFilteredTextTrimmed = filterTextTrimmed;
+            _lastFilteredClassOverride = classFilter;
+            if (selectedTypes == null)
+            {
+                _lastFilteredAllTypes = true;
+                _lastFilteredSelectedTypes = Array.Empty<ClassIDType>();
+            }
+            else
+            {
+                _lastFilteredAllTypes = false;
+                _lastFilteredSelectedTypes = selectedTypes.Count == 0
+                    ? Array.Empty<ClassIDType>()
+                    : selectedTypes.ToArray();
+            }
+
+            _lastFilteredIndices = indices;
+            _lastFilteredCount = count;
+            _lastFilteredSortColumn = sortColumn;
+            _lastFilteredSortDescending = sortDescending;
+        }
+
+        private bool CanSafelyNarrowArenaFilterCore(
+            AssetIndexArena arena,
+            long mutationVersion,
+            long exportableVersion,
+            int arenaCount,
+            AssetClassItem? nextClassFilter,
+            HashSet<ClassIDType>? nextSelectedTypes,
+            string nextFilterTextTrimmed)
+        {
+            if (!_hasLastFilterState
+                || !ReferenceEquals(_lastFilteredArena, arena)
+                || _lastFilteredArenaMutationVersion != mutationVersion
+                || _lastFilteredExportableVersion != exportableVersion
+                || _lastFilteredArenaCount != arenaCount
+                || _lastFilteredCount < 0
+                || _lastFilteredIndices.Length < _lastFilteredCount)
+            {
+                return false;
+            }
+
+            var prevSelectedTypes = _lastFilteredAllTypes
+                ? null
+                : new HashSet<ClassIDType>(_lastFilteredSelectedTypes);
+
+            return AssetListQuery.CanNarrowFilterQuery(
+                _lastFilteredClassOverride,
+                prevSelectedTypes,
+                _lastFilteredTextTrimmed,
+                nextClassFilter,
+                nextSelectedTypes,
+                nextFilterTextTrimmed);
+        }
+
+        private static bool IsIdentityExportableList(List<int> list, int arenaCount)
+        {
+            if (list.Count != arenaCount)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < arenaCount; i++)
+            {
+                if (list[i] != i)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public void Clear()

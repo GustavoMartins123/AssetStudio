@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Analysis;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -75,7 +76,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly string? _folderPath;
         private readonly string? _signature;
         private readonly Func<GlobalSearchQuery, CancellationToken, GlobalSearchResult>? _searchRunner;
+        private readonly BulkObservableCollection<GlobalSearchResultItem> _results;
         private readonly AsyncRelayCommand _executeQueryCommand;
+        private readonly AsyncRelayCommand _loadMoreCommand;
         private readonly RelayCommand _cancelQueryCommand;
         private readonly RelayCommand _clearCommand;
         private readonly RelayCommand _goToSelectedCommand;
@@ -102,6 +105,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _notExaminedText = string.Empty;
         private GlobalSearchResultItem? _selectedResult;
         private CancellationTokenSource? _activeQueryCts;
+        private long _queryGeneration;
+        private int _currentMaxResults = GlobalSearchQuery.DefaultMaxResults;
+        private bool _canLoadMore;
         private bool _disposed;
 
         // Context preservation when toggling between Global Asset Search and Semantic Usage Graph
@@ -109,6 +115,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private GlobalSearchResultItem? _savedSearchSelectedResult;
         private string? _savedSearchStatusText;
         private GlobalSearchCoverage? _savedSearchCoverage;
+        private bool _savedCanLoadMore;
+        private int _savedCurrentMaxResults = GlobalSearchQuery.DefaultMaxResults;
 
         public GlobalSearchDialogViewModel()
             : this(projectIndex: null, assetsManager: null, sqliteCache: null, folderPath: null, signature: null)
@@ -130,9 +138,10 @@ namespace AssetStudio.Avalonia.ViewModels
             _signature = signature;
             _searchRunner = searchRunner;
 
-            Results = new ObservableCollection<GlobalSearchResultItem>();
+            _results = new BulkObservableCollection<GlobalSearchResultItem>();
 
             _executeQueryCommand = new AsyncRelayCommand(ExecuteQueryInternalAsync, allowConcurrentExecutions: true);
+            _loadMoreCommand = new AsyncRelayCommand(LoadMoreResultsAsync, () => IsSearchMode && CanLoadMore && !IsBusy);
             _cancelQueryCommand = new RelayCommand(CancelQuery, () => IsBusy);
             _clearCommand = new RelayCommand(Clear);
             _goToSelectedCommand = new RelayCommand(GoToSelected, () => SelectedResult?.IsNavigable == true);
@@ -154,7 +163,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<string> GraphQueryKindOptions => GraphQueryKindChoices;
 
-        public ObservableCollection<GlobalSearchResultItem> Results { get; }
+        public ObservableCollection<GlobalSearchResultItem> Results => _results;
 
         public GlobalSearchDialogMode SelectedMode
         {
@@ -164,10 +173,15 @@ namespace AssetStudio.Avalonia.ViewModels
                 var previous = _selectedMode;
                 if (SetProperty(ref _selectedMode, value))
                 {
+                    Interlocked.Increment(ref _queryGeneration);
+                    CancelActiveQueryNoThrow();
+                    IsBusy = false;
+
                     if (previous == GlobalSearchDialogMode.GlobalAssetSearch
                         && value == GlobalSearchDialogMode.SemanticUsageGraph)
                     {
                         SaveSearchContextSnapshot();
+                        CanLoadMore = false;
                     }
                     else if (previous == GlobalSearchDialogMode.SemanticUsageGraph
                         && value == GlobalSearchDialogMode.GlobalAssetSearch)
@@ -180,6 +194,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     OnPropertyChanged(nameof(IsGraphMode));
                     OnPropertyChanged(nameof(ExecuteButtonText));
                     OnPropertyChanged(nameof(IsSearchCoverageVisible));
+                    _loadMoreCommand.NotifyCanExecuteChanged();
                 }
             }
         }
@@ -275,6 +290,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _isBusy, value))
                 {
                     _cancelQueryCommand.NotifyCanExecuteChanged();
+                    _loadMoreCommand.NotifyCanExecuteChanged();
                 }
             }
         }
@@ -340,7 +356,19 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool HasError => !string.IsNullOrWhiteSpace(_errorText);
 
-        public bool HasNoResults => Results.Count == 0;
+        public bool HasNoResults => _results.Count == 0;
+
+        public bool CanLoadMore
+        {
+            get => _canLoadMore;
+            private set
+            {
+                if (SetProperty(ref _canLoadMore, value))
+                {
+                    _loadMoreCommand.NotifyCanExecuteChanged();
+                }
+            }
+        }
 
         public GlobalSearchResultItem? SelectedResult
         {
@@ -356,6 +384,7 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public AsyncRelayCommand ExecuteQueryCommand => _executeQueryCommand;
+        public AsyncRelayCommand LoadMoreCommand => _loadMoreCommand;
         public RelayCommand CancelQueryCommand => _cancelQueryCommand;
         public RelayCommand ClearCommand => _clearCommand;
         public RelayCommand GoToSelectedCommand => _goToSelectedCommand;
@@ -382,34 +411,64 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             _disposed = true;
+            Interlocked.Increment(ref _queryGeneration);
             CancelActiveQueryNoThrow();
         }
 
-        private async Task ExecuteQueryInternalAsync(CancellationToken commandToken)
+        private Task ExecuteQueryInternalAsync(CancellationToken commandToken)
         {
+            return RunQueryAsync(commandToken, GlobalSearchQuery.DefaultMaxResults);
+        }
+
+        private Task LoadMoreResultsAsync(CancellationToken commandToken)
+        {
+            if (!IsSearchMode || !CanLoadMore)
+            {
+                return Task.CompletedTask;
+            }
+
+            var nextLimit = _currentMaxResults <= int.MaxValue - GlobalSearchQuery.DefaultMaxResults
+                ? _currentMaxResults + GlobalSearchQuery.DefaultMaxResults
+                : int.MaxValue;
+            return RunQueryAsync(commandToken, nextLimit);
+        }
+
+        private async Task RunQueryAsync(CancellationToken commandToken, int maxResults)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var startedMode = SelectedMode;
+            var generation = Interlocked.Increment(ref _queryGeneration);
             CancelActiveQueryNoThrow();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(commandToken);
             _activeQueryCts = cts;
             IsBusy = true;
             ErrorText = string.Empty;
+            CanLoadMore = false;
 
             try
             {
-                if (SelectedMode == GlobalSearchDialogMode.GlobalAssetSearch)
+                if (startedMode == GlobalSearchDialogMode.GlobalAssetSearch)
                 {
-                    await ExecuteGlobalSearchAsync(cts.Token);
+                    await ExecuteGlobalSearchAsync(cts, cts.Token, generation, startedMode, maxResults);
                 }
                 else
                 {
-                    await ExecuteGraphUsageAsync(cts.Token);
+                    await ExecuteGraphUsageAsync(cts, cts.Token, generation, startedMode);
                 }
             }
             catch (OperationCanceledException)
             {
-                if (ReferenceEquals(_activeQueryCts, cts))
+                if (!_disposed
+                    && startedMode == SelectedMode
+                    && generation == Volatile.Read(ref _queryGeneration)
+                    && ReferenceEquals(_activeQueryCts, cts))
                 {
                     StatusText = "Query cancelled.";
-                    if (SelectedMode == GlobalSearchDialogMode.GlobalAssetSearch)
+                    if (startedMode == GlobalSearchDialogMode.GlobalAssetSearch)
                     {
                         LastSearchCoverage = new GlobalSearchCoverage
                         {
@@ -425,8 +484,14 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             catch (Exception ex)
             {
-                ErrorText = ex.Message;
-                StatusText = $"Query failed: {ex.Message}";
+                if (!_disposed
+                    && startedMode == SelectedMode
+                    && generation == Volatile.Read(ref _queryGeneration)
+                    && ReferenceEquals(_activeQueryCts, cts))
+                {
+                    ErrorText = ex.Message;
+                    StatusText = $"Query failed: {ex.Message}";
+                }
             }
             finally
             {
@@ -440,7 +505,12 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        private async Task ExecuteGlobalSearchAsync(CancellationToken ct)
+        private async Task ExecuteGlobalSearchAsync(
+            CancellationTokenSource cts,
+            CancellationToken ct,
+            long generation,
+            GlobalSearchDialogMode startedMode,
+            int maxResults)
         {
             var query = new GlobalSearchQuery
             {
@@ -448,13 +518,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 TypeFilter = SelectedTypeFilter,
                 UseRegex = _useRegex,
                 SearchTextAssetContents = _searchTextAssetContents,
-                MaxResults = GlobalSearchQuery.DefaultMaxResults,
+                MaxResults = maxResults,
+                UnlimitedResults = maxResults == int.MaxValue,
                 ReturnPartialOnCancellation = true
             };
 
             StatusText = "Searching project assets...";
-            var result = await Task.Run(() =>
-                _searchRunner != null
+            var (result, items) = await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var searchResult = _searchRunner != null
                     ? _searchRunner(query, ct)
                     : GlobalProjectQueryService.SearchAssets(
                         query,
@@ -463,9 +536,41 @@ namespace AssetStudio.Avalonia.ViewModels
                         _sqliteCache,
                         _folderPath,
                         _signature,
-                        ct), CancellationToken.None);
+                        ct);
 
-            if (_disposed)
+                if (!string.IsNullOrWhiteSpace(searchResult.ErrorMessage) || searchResult.Hits.Count == 0)
+                {
+                    return (searchResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>());
+                }
+
+                var list = new List<GlobalSearchResultItem>(searchResult.Hits.Count);
+                for (var i = 0; i < searchResult.Hits.Count; i++)
+                {
+                    var hit = searchResult.Hits[i];
+                    list.Add(new GlobalSearchResultItem
+                    {
+                        AssetUniqueId = hit.AssetUniqueId,
+                        AssetType = hit.AssetType,
+                        TypeName = hit.TypeName,
+                        Name = hit.Name,
+                        Container = hit.Container,
+                        SourceFile = hit.SerializedFileName,
+                        OriginalPath = hit.OriginalPath,
+                        Detail = hit.Detail,
+                        MatchReason = hit.MatchReason,
+                        PathId = hit.PathId,
+                        ByteSize = hit.ByteSize,
+                        MatchByteOffset = hit.MatchByteOffset
+                    });
+                }
+
+                return (searchResult, (IReadOnlyList<GlobalSearchResultItem>)list);
+            }, ct);
+
+            if (_disposed
+                || startedMode != SelectedMode
+                || generation != Volatile.Read(ref _queryGeneration)
+                || !ReferenceEquals(_activeQueryCts, cts))
             {
                 return;
             }
@@ -476,50 +581,43 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            Results.Clear();
             SelectedResult = null;
 
             if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
+                _results.ReplaceAll(Array.Empty<GlobalSearchResultItem>());
                 ErrorText = result.ErrorMessage;
                 StatusText = result.ErrorMessage;
                 LastSearchCoverage = GlobalSearchCoverage.Empty;
+                CanLoadMore = false;
                 OnPropertyChanged(nameof(HasNoResults));
                 return;
             }
 
-            for (var i = 0; i < result.Hits.Count; i++)
+            if (!result.WasCancelled)
             {
-                var hit = result.Hits[i];
-                Results.Add(new GlobalSearchResultItem
-                {
-                    AssetUniqueId = hit.AssetUniqueId,
-                    AssetType = hit.AssetType,
-                    TypeName = hit.TypeName,
-                    Name = hit.Name,
-                    Container = hit.Container,
-                    SourceFile = hit.SerializedFileName,
-                    OriginalPath = hit.OriginalPath,
-                    Detail = hit.Detail,
-                    MatchReason = hit.MatchReason,
-                    PathId = hit.PathId,
-                    ByteSize = hit.ByteSize,
-                    MatchByteOffset = hit.MatchByteOffset
-                });
+                _currentMaxResults = maxResults;
             }
 
+            _results.ReplaceAll(items);
             LastSearchCoverage = result.Coverage;
+            CanLoadMore = result.IsTruncated && !result.WasCancelled;
             StatusText = result.Summary;
             OnPropertyChanged(nameof(HasNoResults));
         }
 
-        private async Task ExecuteGraphUsageAsync(CancellationToken ct)
+        private async Task ExecuteGraphUsageAsync(
+            CancellationTokenSource cts,
+            CancellationToken ct,
+            long generation,
+            GlobalSearchDialogMode startedMode)
         {
             var input = _graphQueryInput.Trim();
             if (string.IsNullOrWhiteSpace(input))
             {
-                Results.Clear();
+                _results.ReplaceAll(Array.Empty<GlobalSearchResultItem>());
                 SelectedResult = null;
+                CanLoadMore = false;
                 StatusText = "Enter an Asset UniqueID or Shader name to query the Semantic Usage Graph.";
                 OnPropertyChanged(nameof(HasNoResults));
                 return;
@@ -530,53 +628,63 @@ namespace AssetStudio.Avalonia.ViewModels
             var targetName = _graphTargetName;
 
             StatusText = "Querying semantic usage graph...";
-            var usage = await Task.Run(() =>
+            var (usage, items) = await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
-                if (_sqliteCache == null || string.IsNullOrWhiteSpace(_folderPath) || string.IsNullOrWhiteSpace(_signature))
+                var graphResult = (_sqliteCache == null || string.IsNullOrWhiteSpace(_folderPath) || string.IsNullOrWhiteSpace(_signature))
+                    ? GlobalProjectQueryService.FindWhoUsesAsset(_sqliteCache, _folderPath, _signature, input, targetType, targetName)
+                    : modeIdx switch
+                    {
+                        1 => _sqliteCache.FindMaterialsUsingShader(_folderPath, _signature, input, ct),
+                        2 => _sqliteCache.FindUsagesOfTexture(_folderPath, _signature, input, ct),
+                        3 => _sqliteCache.FindModelsUsingMaterial(_folderPath, _signature, input, ct),
+                        4 => _sqliteCache.FindAnimationsForAvatarOrRig(_folderPath, _signature, input, ct),
+                        _ => _sqliteCache.GetAssetUsageSummary(_folderPath, _signature, input, targetType, targetName, ct)
+                    };
+
+                ct.ThrowIfCancellationRequested();
+                if (graphResult.Items.Count == 0)
                 {
-                    return GlobalProjectQueryService.FindWhoUsesAsset(_sqliteCache, _folderPath, _signature, input, targetType, targetName);
+                    return (graphResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>());
                 }
 
-                return modeIdx switch
+                var list = new List<GlobalSearchResultItem>(graphResult.Items.Count);
+                for (var i = 0; i < graphResult.Items.Count; i++)
                 {
-                    1 => _sqliteCache.FindMaterialsUsingShader(_folderPath, _signature, input),
-                    2 => _sqliteCache.FindUsagesOfTexture(_folderPath, _signature, input),
-                    3 => _sqliteCache.FindModelsUsingMaterial(_folderPath, _signature, input),
-                    4 => _sqliteCache.FindAnimationsForAvatarOrRig(_folderPath, _signature, input),
-                    _ => _sqliteCache.GetAssetUsageSummary(_folderPath, _signature, input, targetType, targetName)
-                };
+                    var item = graphResult.Items[i];
+                    var detailText = string.IsNullOrWhiteSpace(item.Detail)
+                        ? item.Relation
+                        : $"{item.Relation} — {item.Detail}";
+                    list.Add(new GlobalSearchResultItem
+                    {
+                        AssetUniqueId = item.AssetUniqueId,
+                        AssetType = item.AssetType,
+                        TypeName = item.TypeName,
+                        Name = item.Name,
+                        Container = item.Relation,
+                        SourceFile = item.SerializedFileName,
+                        OriginalPath = item.OriginalPath,
+                        Detail = detailText,
+                        MatchReason = graphResult.QueryKind,
+                        PathId = item.PathId
+                    });
+                }
+
+                return (graphResult, (IReadOnlyList<GlobalSearchResultItem>)list);
             }, ct);
 
-            if (ct.IsCancellationRequested || _disposed)
+            if (_disposed
+                || startedMode != SelectedMode
+                || ct.IsCancellationRequested
+                || generation != Volatile.Read(ref _queryGeneration)
+                || !ReferenceEquals(_activeQueryCts, cts))
             {
                 return;
             }
 
-            Results.Clear();
             SelectedResult = null;
-
-            for (var i = 0; i < usage.Items.Count; i++)
-            {
-                var item = usage.Items[i];
-                var detailText = string.IsNullOrWhiteSpace(item.Detail)
-                    ? item.Relation
-                    : $"{item.Relation} — {item.Detail}";
-                Results.Add(new GlobalSearchResultItem
-                {
-                    AssetUniqueId = item.AssetUniqueId,
-                    AssetType = item.AssetType,
-                    TypeName = item.TypeName,
-                    Name = item.Name,
-                    Container = item.Relation,
-                    SourceFile = item.SerializedFileName,
-                    OriginalPath = item.OriginalPath,
-                    Detail = detailText,
-                    MatchReason = usage.QueryKind,
-                    PathId = item.PathId
-                });
-            }
-
+            _results.ReplaceAll(items);
+            CanLoadMore = false;
             StatusText = usage.Summary;
             OnPropertyChanged(nameof(HasNoResults));
         }
@@ -595,7 +703,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void Clear()
         {
+            Interlocked.Increment(ref _queryGeneration);
             CancelActiveQueryNoThrow();
+            IsBusy = false;
+            CanLoadMore = false;
+            _currentMaxResults = GlobalSearchQuery.DefaultMaxResults;
             if (IsSearchMode)
             {
                 QueryText = string.Empty;
@@ -605,6 +717,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 _savedSearchSelectedResult = null;
                 _savedSearchStatusText = null;
                 _savedSearchCoverage = null;
+                _savedCanLoadMore = false;
+                _savedCurrentMaxResults = GlobalSearchQuery.DefaultMaxResults;
             }
             else
             {
@@ -615,7 +729,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             ErrorText = string.Empty;
-            Results.Clear();
+            _results.ReplaceAll(Array.Empty<GlobalSearchResultItem>());
             SelectedResult = null;
             StatusText = "Cleared.";
             OnPropertyChanged(nameof(HasNoResults));
@@ -629,10 +743,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SaveSearchContextSnapshot()
         {
-            _savedSearchResults = new List<GlobalSearchResultItem>(Results);
+            _savedSearchResults = new List<GlobalSearchResultItem>(_results);
             _savedSearchSelectedResult = SelectedResult;
             _savedSearchStatusText = StatusText;
             _savedSearchCoverage = LastSearchCoverage;
+            _savedCanLoadMore = CanLoadMore;
+            _savedCurrentMaxResults = _currentMaxResults;
         }
 
         private void RestoreSearchContextSnapshot()
@@ -642,15 +758,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            Results.Clear();
-            for (var i = 0; i < _savedSearchResults.Count; i++)
-            {
-                Results.Add(_savedSearchResults[i]);
-            }
-
+            _results.ReplaceAll(_savedSearchResults);
             SelectedResult = _savedSearchSelectedResult;
             StatusText = _savedSearchStatusText ?? StatusText;
             LastSearchCoverage = _savedSearchCoverage ?? GlobalSearchCoverage.Empty;
+            CanLoadMore = _savedCanLoadMore;
+            _currentMaxResults = _savedCurrentMaxResults;
             ErrorText = string.Empty;
             OnPropertyChanged(nameof(HasNoResults));
         }
@@ -672,6 +785,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void Close()
         {
+            Interlocked.Increment(ref _queryGeneration);
             CancelActiveQueryNoThrow();
             RequestClose?.Invoke();
         }

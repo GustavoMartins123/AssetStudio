@@ -4,9 +4,11 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Models;
 using AssetStudio.ProjectStorage;
 
 namespace AssetStudio.Avalonia.ViewModels;
@@ -75,6 +77,25 @@ public interface ICommandPaletteAssetSource
     string GetUniqueId(int index);
     bool GetIsModified(int index);
     CommandPaletteAssetDescriptor Materialize(int index);
+}
+
+internal interface IArenaCommandPaletteScanSource : ICommandPaletteAssetSource
+{
+    int ScanMatches(
+        string rankingQuery,
+        string[] queryTokens,
+        bool queryHasDigits,
+        bool hasExactPathIdQuery,
+        long exactPathId,
+        AssetAdvancedFilterSpec? advancedSpec,
+        ParsedAssetFilterQuery? parsedAdvanced,
+        CommandPaletteScope scope,
+        HashSet<string> bookmarkedUniqueIds,
+        HashSet<string>? emittedAssetIds,
+        int maxResults,
+        List<(int AssetIndex, int Score, int Sequence, bool IsBookmarked)> results,
+        ref int nextSequence,
+        CancellationToken cancellationToken);
 }
 
 public sealed class ListCommandPaletteAssetSource : ICommandPaletteAssetSource
@@ -180,9 +201,10 @@ public sealed class CommandPaletteItemViewModel : ViewModelBase
     public RelayCommand? DeleteSavedFilterCommand { get; init; }
 }
 
-public sealed class CommandPaletteViewModel : ViewModelBase
+public sealed class CommandPaletteViewModel : ViewModelBase, IDisposable
 {
     public const int MaxResultCount = 80;
+    private const int AsyncRefreshAssetThreshold = 2_000;
 
     private const int FavoritePriorityBoost = 420;
     private const int RecentPriorityBoost = 240;
@@ -192,6 +214,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     private readonly WorkspaceProductivityStore? _store;
     private readonly KeyboardShortcutRegistry? _shortcutRegistry;
     private readonly LocalizationService? _localization;
+    private readonly SynchronizationContext? _uiSyncContext;
     private readonly string _projectKey;
     private readonly IReadOnlyList<CommandPaletteCommandDescriptor> _commands;
     private readonly ICommandPaletteAssetSource _assetSource;
@@ -200,6 +223,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     private readonly List<SavedFilterQueryEntry> _savedFilters;
     private readonly HashSet<string> _bookmarkedUniqueIds;
     private readonly Dictionary<string, int> _recentOrderByUniqueId;
+    private readonly BulkObservableCollection<CommandPaletteItemViewModel> _results;
+    private readonly object _refreshCtsLock = new();
 
     private readonly RelayCommand _executeSelectedCommand;
     private readonly RelayCommand _toggleSelectedBookmarkCommand;
@@ -217,6 +242,10 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     private CommandPaletteItemViewModel? _selectedItem;
     private string _statusText = string.Empty;
     private string _filterDiagnosticText = string.Empty;
+    private bool _isSearching;
+    private CancellationTokenSource? _activeRefreshCts;
+    private long _refreshGeneration;
+    private bool _disposed;
     private CommandPaletteSelectionResult _result = CommandPaletteSelectionResult.Cancelled();
 
     public CommandPaletteViewModel()
@@ -240,6 +269,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         _store = store;
         _shortcutRegistry = shortcutRegistry;
         _localization = localization;
+        _uiSyncContext = SynchronizationContext.Current;
         _projectKey = projectKey ?? string.Empty;
         _commands = commands ?? Array.Empty<CommandPaletteCommandDescriptor>();
         _assetSource = assetSource ?? new ListCommandPaletteAssetSource(assets);
@@ -260,7 +290,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         _recentOrderByUniqueId = new Dictionary<string, int>(StringComparer.Ordinal);
         RebuildLookupTables();
 
-        Results = new ObservableCollection<CommandPaletteItemViewModel>();
+        _results = new BulkObservableCollection<CommandPaletteItemViewModel>();
 
         _executeSelectedCommand = new RelayCommand(() => ExecuteSelected(), () => SelectedItem != null);
         _toggleSelectedBookmarkCommand = new RelayCommand(ToggleSelectedBookmark, () => SelectedItem?.CanToggleBookmark == true);
@@ -282,7 +312,13 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
     public string DialogTitle => "Quick Search & Command Palette";
 
-    public ObservableCollection<CommandPaletteItemViewModel> Results { get; }
+    public ObservableCollection<CommandPaletteItemViewModel> Results => _results;
+
+    public bool IsSearching
+    {
+        get => _isSearching;
+        private set => SetProperty(ref _isSearching, value);
+    }
 
     public CommandPaletteSelectionResult Result => _result;
 
@@ -510,6 +546,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         }
 
         _result = selection;
+        CancelPendingRefresh();
         SelectionCompleted?.Invoke(selection);
         RequestClose?.Invoke();
         return selection;
@@ -517,9 +554,21 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
     public void Cancel()
     {
+        CancelPendingRefresh();
         _result = CommandPaletteSelectionResult.Cancelled();
         SelectionCompleted?.Invoke(_result);
         RequestClose?.Invoke();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        CancelPendingRefresh();
     }
 
     public void ToggleSelectedBookmark()
@@ -585,7 +634,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
         if (EffectiveScope is CommandPaletteScope.Favorites or CommandPaletteScope.All)
         {
-            RefreshResults(preserveUniqueId: previousUniqueId, fallbackIndex: previousIndex);
+            RefreshResults(preserveUniqueId: previousUniqueId, fallbackIndex: previousIndex, forceSync: true);
         }
 
         StatusText = nowBookmarked
@@ -626,7 +675,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         }
 
         var previousIndex = Results.IndexOf(item);
-        RefreshResults(preserveUniqueId: null, fallbackIndex: previousIndex);
+        RefreshResults(preserveUniqueId: null, fallbackIndex: previousIndex, forceSync: true);
         StatusText = $"Deleted saved filter: {filterName}";
         RequestFocusSearchBox?.Invoke();
         return true;
@@ -634,7 +683,27 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
     public void RefreshResults()
     {
-        RefreshResults(preserveUniqueId: null, fallbackIndex: 0);
+        RefreshResults(preserveUniqueId: null, fallbackIndex: 0, forceSync: false);
+    }
+
+    public static int ComputeAdaptiveDebounceMilliseconds(int assetCount)
+    {
+        if (assetCount <= 25_000)
+        {
+            return 40;
+        }
+
+        if (assetCount <= 250_000)
+        {
+            return 90;
+        }
+
+        if (assetCount <= 2_000_000)
+        {
+            return 160;
+        }
+
+        return 240;
     }
 
     /// <summary>
@@ -960,13 +1029,191 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         }
     }
 
-    private void RefreshResults(string? preserveUniqueId, int fallbackIndex)
+    private void CancelPendingRefresh()
     {
+        CancellationTokenSource? previous;
+        long generation;
+        lock (_refreshCtsLock)
+        {
+            generation = Interlocked.Increment(ref _refreshGeneration);
+            previous = _activeRefreshCts;
+            _activeRefreshCts = null;
+        }
+
+        if (previous != null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        if (_uiSyncContext != null && !ReferenceEquals(SynchronizationContext.Current, _uiSyncContext))
+        {
+            _uiSyncContext.Post(_ =>
+            {
+                if (generation == Volatile.Read(ref _refreshGeneration))
+                {
+                    IsSearching = false;
+                }
+            }, null);
+        }
+        else
+        {
+            IsSearching = false;
+        }
+    }
+
+    private void RefreshResults(string? preserveUniqueId, int fallbackIndex, bool forceSync)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
         var (scope, term) = ResolveScopeAndTerm(_queryText, _selectedScope);
         EffectiveScope = scope;
 
         var trimmedTerm = term.Trim();
         var hasTerm = trimmedTerm.Length > 0;
+        var shouldRunAsync = !forceSync
+            && _uiSyncContext != null
+            && _assetSource is IArenaCommandPaletteScanSource
+            && _assetSource.Count > AsyncRefreshAssetThreshold
+            && scope is CommandPaletteScope.All or CommandPaletteScope.Assets
+            && hasTerm;
+
+        if (!shouldRunAsync)
+        {
+            CancelPendingRefresh();
+            var generation = Volatile.Read(ref _refreshGeneration);
+            var syncResult = ExecuteRefreshComputation(
+                scope,
+                trimmedTerm,
+                hasTerm,
+                _bookmarks,
+                _recentAssets,
+                _savedFilters,
+                _commands,
+                _bookmarkedUniqueIds,
+                _recentOrderByUniqueId,
+                CancellationToken.None);
+            ApplyRefreshResult(syncResult, scope, hasTerm, preserveUniqueId, fallbackIndex, generation);
+            return;
+        }
+
+        CancellationTokenSource cts;
+        CancellationTokenSource? previous;
+        long asyncGeneration;
+        lock (_refreshCtsLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            asyncGeneration = Interlocked.Increment(ref _refreshGeneration);
+            previous = _activeRefreshCts;
+            cts = new CancellationTokenSource();
+            _activeRefreshCts = cts;
+        }
+
+        if (previous != null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        var ct = cts.Token;
+        var debounceMs = ComputeAdaptiveDebounceMilliseconds(_assetSource.Count);
+        var bookmarksSnapshot = _bookmarks.ToArray();
+        var recentSnapshot = _recentAssets.ToArray();
+        var savedFiltersSnapshot = _savedFilters.ToArray();
+        var commandsSnapshot = _commands.ToArray();
+        var bookmarkedIdsSnapshot = new HashSet<string>(_bookmarkedUniqueIds, StringComparer.Ordinal);
+        var recentOrderSnapshot = new Dictionary<string, int>(_recentOrderByUniqueId, StringComparer.Ordinal);
+        var syncCtx = _uiSyncContext!;
+
+        IsSearching = true;
+        StatusText = "Searching project assets...";
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(debounceMs, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+
+                var computed = ExecuteRefreshComputation(
+                    scope,
+                    trimmedTerm,
+                    hasTerm,
+                    bookmarksSnapshot,
+                    recentSnapshot,
+                    savedFiltersSnapshot,
+                    commandsSnapshot,
+                    bookmarkedIdsSnapshot,
+                    recentOrderSnapshot,
+                    ct);
+                ct.ThrowIfCancellationRequested();
+
+                syncCtx.Post(_ =>
+                {
+                    if (_disposed || ct.IsCancellationRequested || asyncGeneration != Volatile.Read(ref _refreshGeneration))
+                    {
+                        return;
+                    }
+
+                    ApplyRefreshResult(computed, scope, hasTerm, preserveUniqueId, fallbackIndex, asyncGeneration);
+                }, null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                syncCtx.Post(_ =>
+                {
+                    if (_disposed || ct.IsCancellationRequested || asyncGeneration != Volatile.Read(ref _refreshGeneration))
+                    {
+                        return;
+                    }
+
+                    IsSearching = false;
+                    FilterDiagnosticText = ex.Message;
+                    StatusText = $"Search failed: {ex.Message}";
+                }, null);
+            }
+            finally
+            {
+                lock (_refreshCtsLock)
+                {
+                    if (ReferenceEquals(_activeRefreshCts, cts))
+                    {
+                        _activeRefreshCts = null;
+                    }
+                }
+
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        });
+    }
+
+    private readonly record struct RefreshComputationResult(
+        string DiagnosticText,
+        List<ScoredCandidate> Ranked,
+        int MatchedTotal);
+
+    private RefreshComputationResult ExecuteRefreshComputation(
+        CommandPaletteScope scope,
+        string trimmedTerm,
+        bool hasTerm,
+        IReadOnlyList<AssetBookmarkEntry> bookmarks,
+        IReadOnlyList<RecentAssetEntry> recentAssets,
+        IReadOnlyList<SavedFilterQueryEntry> savedFilters,
+        IReadOnlyList<CommandPaletteCommandDescriptor> commands,
+        HashSet<string> bookmarkedUniqueIds,
+        Dictionary<string, int> recentOrderByUniqueId,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
         var hasAdvancedSyntax = hasTerm
             && (scope is CommandPaletteScope.All or CommandPaletteScope.Assets or CommandPaletteScope.Favorites or CommandPaletteScope.Recent)
             && LooksLikeAdvancedAssetFilter(trimmedTerm);
@@ -974,19 +1221,16 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         AssetAdvancedFilterSpec? advancedSpec = null;
         ParsedAssetFilterQuery? parsedAdvanced = null;
         var rankingQuery = trimmedTerm;
+        var diagnosticText = string.Empty;
 
         if (hasAdvancedSyntax)
         {
             advancedSpec = new AssetAdvancedFilterSpec { QueryText = trimmedTerm };
             parsedAdvanced = advancedSpec.GetParsed();
-            FilterDiagnosticText = parsedAdvanced.DiagnosticError ?? string.Empty;
+            diagnosticText = parsedAdvanced.DiagnosticError ?? string.Empty;
             rankingQuery = parsedAdvanced.IncludeTerms.Count > 0
                 ? string.Join(' ', parsedAdvanced.IncludeTerms)
                 : string.Empty;
-        }
-        else
-        {
-            FilterDiagnosticText = string.Empty;
         }
 
         var queryTokens = SplitQueryTokens(rankingQuery);
@@ -1000,12 +1244,11 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             ? new HashSet<string>(StringComparer.Ordinal)
             : null;
 
-        // 1. Favorites
         if (scope is CommandPaletteScope.All or CommandPaletteScope.Favorites)
         {
-            for (var i = 0; i < _bookmarks.Count; i++)
+            for (var i = 0; i < bookmarks.Count; i++)
             {
-                var bookmark = _bookmarks[i];
+                var bookmark = bookmarks[i];
                 if (advancedSpec != null && !MatchesAdvancedFilter(advancedSpec, bookmark.UniqueId, bookmark.Name, bookmark.TypeName, bookmark.SourceFile, bookmark.Container, bookmark.PathId, 0, isBookmarked: true, isModified: false))
                 {
                     continue;
@@ -1020,7 +1263,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                 if (scope == CommandPaletteScope.All)
                 {
                     score += FavoritePriorityBoost;
-                    if (_recentOrderByUniqueId.ContainsKey(bookmark.UniqueId))
+                    if (recentOrderByUniqueId.ContainsKey(bookmark.UniqueId))
                     {
                         score += 40;
                     }
@@ -1036,18 +1279,17 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             }
         }
 
-        // 2. Recent assets
         if (scope is CommandPaletteScope.All or CommandPaletteScope.Recent)
         {
-            for (var i = 0; i < _recentAssets.Count; i++)
+            for (var i = 0; i < recentAssets.Count; i++)
             {
-                var recent = _recentAssets[i];
+                var recent = recentAssets[i];
                 if (emittedAssetIds != null && emittedAssetIds.Contains(recent.UniqueId))
                 {
                     continue;
                 }
 
-                var isBookmarked = _bookmarkedUniqueIds.Contains(recent.UniqueId);
+                var isBookmarked = bookmarkedUniqueIds.Contains(recent.UniqueId);
                 if (advancedSpec != null && !MatchesAdvancedFilter(advancedSpec, recent.UniqueId, recent.Name, recent.TypeName, recent.SourceFile, recent.Container, recent.PathId, 0, isBookmarked, isModified: false))
                 {
                     continue;
@@ -1073,14 +1315,13 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             }
         }
 
-        // 3. Saved filters
         if (scope is CommandPaletteScope.All or CommandPaletteScope.SavedFilters)
         {
             if (advancedSpec == null || scope == CommandPaletteScope.SavedFilters)
             {
-                for (var i = 0; i < _savedFilters.Count; i++)
+                for (var i = 0; i < savedFilters.Count; i++)
                 {
-                    var filter = _savedFilters[i];
+                    var filter = savedFilters[i];
                     var score = ScoreSavedFilter(filter, rankingQuery, queryTokens, i);
                     if (score <= 0)
                     {
@@ -1101,14 +1342,13 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             }
         }
 
-        // 4. Commands
         if (scope is CommandPaletteScope.All or CommandPaletteScope.Commands)
         {
             if (advancedSpec == null || scope == CommandPaletteScope.Commands)
             {
-                for (var i = 0; i < _commands.Count; i++)
+                for (var i = 0; i < commands.Count; i++)
                 {
-                    var command = _commands[i];
+                    var command = commands[i];
                     var score = ScoreCommand(command, rankingQuery, queryTokens, i);
                     if (score <= 0)
                     {
@@ -1129,7 +1369,6 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             }
         }
 
-        // 5. Project Assets (bounded zero-waste scan)
         if (scope is CommandPaletteScope.All or CommandPaletteScope.Assets)
         {
             var assetCount = _assetSource.Count;
@@ -1152,102 +1391,136 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     var baseScore = Math.Max(1, 100 - i);
                     PushBounded(
                         topHeap,
-                        ScoredCandidate.FromAssetIndex(i, _bookmarkedUniqueIds.Contains(uid), baseScore, sequence++),
+                        ScoredCandidate.FromAssetIndex(i, bookmarkedUniqueIds.Contains(uid), baseScore, sequence++),
                         MaxResultCount);
                 }
             }
             else if (parsedAdvanced == null || !parsedAdvanced.HasError)
             {
-                var querySpan = rankingQuery.AsSpan();
-                var pathIdNeedle = queryHasDigits ? rankingQuery : string.Empty;
-
-                for (var i = 0; i < assetCount; i++)
+                if (_assetSource is IArenaCommandPaletteScanSource scanSource)
                 {
-                    var name = _assetSource.GetName(i);
-                    var typeName = _assetSource.GetTypeName(i);
-                    var pathId = _assetSource.GetPathId(i);
-
-                    int score;
-                    if (advancedSpec != null)
+                    var scanned = new List<(int AssetIndex, int Score, int Sequence, bool IsBookmarked)>(MaxResultCount);
+                    var arenaMatches = scanSource.ScanMatches(
+                        rankingQuery,
+                        queryTokens,
+                        queryHasDigits,
+                        hasExactPathIdQuery,
+                        exactPathId,
+                        advancedSpec,
+                        parsedAdvanced,
+                        scope,
+                        bookmarkedUniqueIds,
+                        emittedAssetIds,
+                        MaxResultCount,
+                        scanned,
+                        ref sequence,
+                        cancellationToken);
+                    matchedTotal += arenaMatches;
+                    for (var i = 0; i < scanned.Count; i++)
                     {
-                        var sourceFile = _assetSource.GetSourceFile(i);
-                        var container = _assetSource.GetContainer(i);
-                        var uid = _assetSource.GetUniqueId(i);
-                        if (emittedAssetIds != null && emittedAssetIds.Contains(uid))
-                        {
-                            continue;
-                        }
-
-                        var isBookmarked = _bookmarkedUniqueIds.Contains(uid);
-                        var isModified = _assetSource.GetIsModified(i);
-                        var byteSize = _assetSource.GetByteSize(i);
-
-                        if (!MatchesAdvancedFilter(advancedSpec, uid, name, typeName, sourceFile, container, pathId, byteSize, isBookmarked, isModified))
-                        {
-                            continue;
-                        }
-
-                        score = querySpan.IsEmpty
-                            ? 500
-                            : ScoreAssetFields(name, typeName, sourceFile, container, pathId, querySpan, queryTokens, queryHasDigits, hasExactPathIdQuery, exactPathId, pathIdNeedle);
-                        if (score <= 0)
-                        {
-                            score = 450;
-                        }
-
-                        if (scope == CommandPaletteScope.Assets && isBookmarked)
-                        {
-                            score += 80;
-                        }
-
-                        matchedTotal++;
+                        var match = scanned[i];
                         PushBounded(
                             topHeap,
-                            ScoredCandidate.FromAssetIndex(i, isBookmarked, score, sequence++),
+                            ScoredCandidate.FromAssetIndex(match.AssetIndex, match.IsBookmarked, match.Score, match.Sequence),
                             MaxResultCount);
                     }
-                    else
+                }
+                else
+                {
+                    var querySpan = rankingQuery.AsSpan();
+                    var pathIdNeedle = queryHasDigits ? rankingQuery : string.Empty;
+
+                    for (var i = 0; i < assetCount; i++)
                     {
-                        // Fast path: check name & pathId first before touching container/sourceFile/uniqueId.
-                        score = ScoreAssetFast(
-                            i,
-                            name,
-                            typeName,
-                            pathId,
-                            querySpan,
-                            queryTokens,
-                            queryHasDigits,
-                            hasExactPathIdQuery,
-                            exactPathId,
-                            pathIdNeedle);
-                        if (score <= 0)
+                        if ((i & 1023) == 0)
                         {
-                            continue;
+                            cancellationToken.ThrowIfCancellationRequested();
                         }
 
-                        var uid = _assetSource.GetUniqueId(i);
-                        if (emittedAssetIds != null && emittedAssetIds.Contains(uid))
-                        {
-                            continue;
-                        }
+                        var name = _assetSource.GetName(i);
+                        var typeName = _assetSource.GetTypeName(i);
+                        var pathId = _assetSource.GetPathId(i);
 
-                        var isBookmarked = _bookmarkedUniqueIds.Contains(uid);
-                        if (scope == CommandPaletteScope.Assets && isBookmarked)
+                        int score;
+                        if (advancedSpec != null)
                         {
-                            score += 80;
-                        }
+                            var sourceFile = _assetSource.GetSourceFile(i);
+                            var container = _assetSource.GetContainer(i);
+                            var uid = _assetSource.GetUniqueId(i);
+                            if (emittedAssetIds != null && emittedAssetIds.Contains(uid))
+                            {
+                                continue;
+                            }
 
-                        matchedTotal++;
-                        PushBounded(
-                            topHeap,
-                            ScoredCandidate.FromAssetIndex(i, isBookmarked, score, sequence++),
-                            MaxResultCount);
+                            var isBookmarked = bookmarkedUniqueIds.Contains(uid);
+                            var isModified = _assetSource.GetIsModified(i);
+                            var byteSize = _assetSource.GetByteSize(i);
+
+                            if (!MatchesAdvancedFilter(advancedSpec, uid, name, typeName, sourceFile, container, pathId, byteSize, isBookmarked, isModified))
+                            {
+                                continue;
+                            }
+
+                            score = querySpan.IsEmpty
+                                ? 500
+                                : ScoreAssetFields(name, typeName, sourceFile, container, pathId, querySpan, queryTokens, queryHasDigits, hasExactPathIdQuery, exactPathId, pathIdNeedle);
+                            if (score <= 0)
+                            {
+                                score = 450;
+                            }
+
+                            if (scope == CommandPaletteScope.Assets && isBookmarked)
+                            {
+                                score += 80;
+                            }
+
+                            matchedTotal++;
+                            PushBounded(
+                                topHeap,
+                                ScoredCandidate.FromAssetIndex(i, isBookmarked, score, sequence++),
+                                MaxResultCount);
+                        }
+                        else
+                        {
+                            score = ScoreAssetFast(
+                                i,
+                                name,
+                                typeName,
+                                pathId,
+                                querySpan,
+                                queryTokens,
+                                queryHasDigits,
+                                hasExactPathIdQuery,
+                                exactPathId,
+                                pathIdNeedle);
+                            if (score <= 0)
+                            {
+                                continue;
+                            }
+
+                            var uid = _assetSource.GetUniqueId(i);
+                            if (emittedAssetIds != null && emittedAssetIds.Contains(uid))
+                            {
+                                continue;
+                            }
+
+                            var isBookmarked = bookmarkedUniqueIds.Contains(uid);
+                            if (scope == CommandPaletteScope.Assets && isBookmarked)
+                            {
+                                score += 80;
+                            }
+
+                            matchedTotal++;
+                            PushBounded(
+                                topHeap,
+                                ScoredCandidate.FromAssetIndex(i, isBookmarked, score, sequence++),
+                                MaxResultCount);
+                        }
                     }
                 }
             }
         }
 
-        // Drain min-heap into descending ranked order
         var ranked = new List<ScoredCandidate>(topHeap.Count);
         while (topHeap.Count > 0)
         {
@@ -1260,30 +1533,50 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             return cmp != 0 ? cmp : a.Sequence.CompareTo(b.Sequence);
         });
 
-        Results.Clear();
-        for (var i = 0; i < ranked.Count; i++)
+        return new RefreshComputationResult(diagnosticText, ranked, matchedTotal);
+    }
+
+    private void ApplyRefreshResult(
+        RefreshComputationResult computation,
+        CommandPaletteScope scope,
+        bool hasTerm,
+        string? preserveUniqueId,
+        int fallbackIndex,
+        long expectedGeneration)
+    {
+        if (_disposed || expectedGeneration != Volatile.Read(ref _refreshGeneration))
         {
-            Results.Add(MaterializeViewModel(ranked[i]));
+            return;
         }
 
+        FilterDiagnosticText = computation.DiagnosticText;
+        var ranked = computation.Ranked;
+        var materialized = new List<CommandPaletteItemViewModel>(ranked.Count);
+        for (var i = 0; i < ranked.Count; i++)
+        {
+            materialized.Add(MaterializeViewModel(ranked[i]));
+        }
+
+        _results.ReplaceAll(materialized);
         OnPropertyChanged(nameof(HasNoResults));
 
         CommandPaletteItemViewModel? nextSelection = null;
         if (!string.IsNullOrEmpty(preserveUniqueId))
         {
-            nextSelection = Results.FirstOrDefault(r =>
+            nextSelection = _results.FirstOrDefault(r =>
                 r.AssetDescriptor != null
                 && string.Equals(r.AssetDescriptor.UniqueId, preserveUniqueId, StringComparison.Ordinal));
         }
 
-        if (nextSelection == null && Results.Count > 0)
+        if (nextSelection == null && _results.Count > 0)
         {
-            var clamped = Math.Clamp(fallbackIndex, 0, Results.Count - 1);
-            nextSelection = Results[clamped];
+            var clamped = Math.Clamp(fallbackIndex, 0, _results.Count - 1);
+            nextSelection = _results[clamped];
         }
 
         SelectedItem = nextSelection;
-        StatusText = BuildStatusSummary(scope, Results.Count, matchedTotal, hasTerm);
+        StatusText = BuildStatusSummary(scope, _results.Count, computation.MatchedTotal, hasTerm);
+        IsSearching = false;
     }
 
     private CommandPaletteItemViewModel MaterializeViewModel(ScoredCandidate candidate)
@@ -1746,15 +2039,31 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         return total / tokens.Length;
     }
 
-    private static int ScorePathId(long pathId, string needle)
+    internal static int ScorePathId(long pathId, string needle)
     {
         if (string.IsNullOrEmpty(needle))
         {
             return 0;
         }
 
-        var text = pathId.ToString(CultureInfo.InvariantCulture);
-        if (string.Equals(text, needle, StringComparison.Ordinal))
+        return ScorePathId(pathId, needle.AsSpan());
+    }
+
+    internal static int ScorePathId(long pathId, ReadOnlySpan<char> needle)
+    {
+        if (needle.IsEmpty)
+        {
+            return 0;
+        }
+
+        Span<char> buffer = stackalloc char[32];
+        if (!pathId.TryFormat(buffer, out var written, provider: CultureInfo.InvariantCulture))
+        {
+            return 0;
+        }
+
+        var text = buffer.Slice(0, written);
+        if (text.Equals(needle, StringComparison.Ordinal))
         {
             return 1350;
         }
@@ -1771,6 +2080,20 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
         return 0;
     }
+
+    internal static int ScoreAssetFieldsForScan(
+        string? name,
+        string? typeName,
+        string? sourceFile,
+        string? container,
+        long pathId,
+        ReadOnlySpan<char> querySpan,
+        string[] tokens,
+        bool queryHasDigits,
+        bool hasExactPathIdQuery,
+        long exactPathId,
+        string pathIdNeedle)
+        => ScoreAssetFields(name, typeName, sourceFile, container, pathId, querySpan, tokens, queryHasDigits, hasExactPathIdQuery, exactPathId, pathIdNeedle);
 
     private static bool MatchesAdvancedFilter(
         AssetAdvancedFilterSpec spec,
@@ -1800,17 +2123,28 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
     private static bool LooksLikeAdvancedAssetFilter(string trimmed)
     {
-        if (trimmed.Contains("type:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("file:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("container:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("pathid:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("minsize:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("maxsize:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("fav:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("bookmarked:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("mod:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("modified:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains('"'))
+        if (trimmed.Contains('"')
+            || ContainsFilterPrefix(trimmed, "type:")
+            || ContainsFilterPrefix(trimmed, "t:")
+            || ContainsFilterPrefix(trimmed, "file:")
+            || ContainsFilterPrefix(trimmed, "source:")
+            || ContainsFilterPrefix(trimmed, "f:")
+            || ContainsFilterPrefix(trimmed, "container:")
+            || ContainsFilterPrefix(trimmed, "path:")
+            || ContainsFilterPrefix(trimmed, "c:")
+            || ContainsFilterPrefix(trimmed, "pathid:")
+            || ContainsFilterPrefix(trimmed, "pid:")
+            || ContainsFilterPrefix(trimmed, "minsize:")
+            || ContainsFilterPrefix(trimmed, "min:")
+            || ContainsFilterPrefix(trimmed, "maxsize:")
+            || ContainsFilterPrefix(trimmed, "max:")
+            || ContainsFilterPrefix(trimmed, "fav:")
+            || ContainsFilterPrefix(trimmed, "favorite:")
+            || ContainsFilterPrefix(trimmed, "bookmarked:")
+            || ContainsFilterPrefix(trimmed, "bookmark:")
+            || ContainsFilterPrefix(trimmed, "mod:")
+            || ContainsFilterPrefix(trimmed, "modified:")
+            || ContainsFilterPrefix(trimmed, "edited:"))
         {
             return true;
         }
@@ -1821,6 +2155,43 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         }
 
         return trimmed.Contains(" -", StringComparison.Ordinal);
+    }
+
+    private static bool ContainsFilterPrefix(string text, string prefix)
+    {
+        var span = text.AsSpan();
+        var prefixSpan = prefix.AsSpan();
+        var searchStart = 0;
+
+        while (searchStart < span.Length)
+        {
+            var found = span.Slice(searchStart).IndexOf(prefixSpan, StringComparison.OrdinalIgnoreCase);
+            if (found < 0)
+            {
+                return false;
+            }
+
+            var index = searchStart + found;
+            if (index == 0)
+            {
+                return true;
+            }
+
+            var prev = span[index - 1];
+            if (char.IsWhiteSpace(prev))
+            {
+                return true;
+            }
+
+            if (prev == '-' && (index == 1 || char.IsWhiteSpace(span[index - 2])))
+            {
+                return true;
+            }
+
+            searchStart = index + 1;
+        }
+
+        return false;
     }
 
     private static (CommandPaletteScope Scope, string Term) ResolveScopeAndTerm(string? rawQuery, CommandPaletteScope selectedScope)

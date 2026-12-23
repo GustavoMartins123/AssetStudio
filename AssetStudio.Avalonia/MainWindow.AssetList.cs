@@ -73,7 +73,7 @@ public partial class MainWindow
 
     private async void ListSearch_TextChanged(object? sender, TextChangedEventArgs e)
         => await AsyncTaskObserver.RunGuardedUiEventAsync(
-            () => SelectionCoordinator.ScheduleSearchDebounceAsync(FilterAssetListAsync),
+            () => SelectionCoordinator.ScheduleAdaptiveSearchDebounceAsync(FilterAssetListAsync),
             "MainWindow.ListSearch_TextChanged");
 
     private async void AssetListDataGrid_Sorting(object? sender, DataGridColumnEventArgs e)
@@ -165,6 +165,7 @@ public partial class MainWindow
         try
         {
             if (await TryApplyAdvancedInlineAssetListFilterAsync(ViewModel.AssetList.SearchText, token)) return;
+            Workspace.CancelPendingAdvancedFilterQuery();
             if (!await ViewModel.AssetList.FilterAsync(token)) return;
             if (token.IsCancellationRequested || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
 

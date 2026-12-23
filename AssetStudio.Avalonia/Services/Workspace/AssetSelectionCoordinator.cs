@@ -104,19 +104,21 @@ public sealed class AssetSelectionCoordinator : IDisposable
     private readonly ConcurrentDictionary<string, long> _galleryInFlightKeys = new(StringComparer.Ordinal);
     private readonly object _gallerySessionLock = new();
     private readonly object _galleryCtsLock = new();
+    private readonly object _sortCtsLock = new();
     private static readonly object s_loopOwnedSearchDebounceMarker = new();
     private readonly ConditionalWeakTable<CancellationTokenSource, object> _loopOwnedSearchDebounces = new();
     private CancellationTokenSource? _listSearchDebounce;
     private CancellationTokenSource? _galleryDecodeCts = new();
+    private CancellationTokenSource? _activeSortCts;
     private VirtualAssetGalleryRowList? _galleryRowList;
     private long _galleryDecodeGeneration;
+    private long _sortGeneration;
     private string _lastGallerySessionId = string.Empty;
     private long _lastGallerySessionGeneration;
     private int _activeGalleryDecodeCount;
     private int _disposed;
     private volatile bool _isAssetListTabActive;
     private volatile bool _isGallerySuspendedForHiddenTab;
-    private bool _isSorting;
 
     public AssetSelectionCoordinator(
         AssetSelectionHostContext host,
@@ -203,6 +205,32 @@ public sealed class AssetSelectionCoordinator : IDisposable
         && _isAssetListTabActive
         && _host.GetAssetListViewModel().IsGalleryViewMode;
 
+    public static int ComputeAdaptiveSearchDebounceMilliseconds(int itemCount)
+    {
+        if (itemCount <= 25_000)
+        {
+            return 60;
+        }
+
+        if (itemCount <= 250_000)
+        {
+            return 140;
+        }
+
+        if (itemCount <= 2_000_000)
+        {
+            return 250;
+        }
+
+        return 360;
+    }
+
+    public Task ScheduleAdaptiveSearchDebounceAsync(Func<CancellationToken, Task> filterAsync)
+    {
+        var delay = ComputeAdaptiveSearchDebounceMilliseconds(_host.GetAssetListViewModel().TotalAssetCount);
+        return ScheduleSearchDebounceAsync(filterAsync, delay);
+    }
+
     public async Task ScheduleSearchDebounceAsync(
         Func<CancellationToken, Task> filterAsync,
         int delayMilliseconds = DefaultSearchDebounceMilliseconds)
@@ -240,20 +268,33 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
     public async Task SortByColumnAsync(string? sortMember)
     {
-        if (_isSorting)
+        if (string.IsNullOrEmpty(sortMember) || IsDisposed)
         {
             return;
         }
 
         _host.PrioritizeUserInteraction();
-        _isSorting = true;
-        try
+
+        CancellationTokenSource cts;
+        CancellationTokenSource? previous;
+        long generation;
+        lock (_sortCtsLock)
         {
-            if (string.IsNullOrEmpty(sortMember))
+            if (IsDisposed)
             {
                 return;
             }
 
+            generation = Interlocked.Increment(ref _sortGeneration);
+            previous = _activeSortCts;
+            cts = new CancellationTokenSource();
+            _activeSortCts = cts;
+        }
+
+        CancelQuietly(previous);
+
+        try
+        {
             var assetList = _host.GetAssetListViewModel();
             if (assetList.SortColumn == sortMember)
             {
@@ -265,32 +306,55 @@ public sealed class AssetSelectionCoordinator : IDisposable
                 assetList.SortDescending = false;
             }
 
-            await ApplyAssetListSortAsync();
-            _host.UpdateSortHeaderIndicators();
-            SyncSelectionStateToSession();
+            var applied = await ApplyAssetListSortCoreAsync(cts.Token, generation);
+            if (applied && !cts.IsCancellationRequested && generation == Volatile.Read(ref _sortGeneration))
+            {
+                _host.UpdateSortHeaderIndicators();
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {
-            _host.LogError("Error sorting asset list", ex);
-            _host.UpdateStatus("Error sorting asset list. See error log.");
+            if (!cts.IsCancellationRequested && generation == Volatile.Read(ref _sortGeneration))
+            {
+                _host.LogError("Error sorting asset list", ex);
+                _host.UpdateStatus("Error sorting asset list. See error log.");
+            }
         }
         finally
         {
-            _isSorting = false;
+            lock (_sortCtsLock)
+            {
+                if (ReferenceEquals(_activeSortCts, cts))
+                {
+                    _activeSortCts = null;
+                }
+            }
+
+            try { cts.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
 
     public async Task ApplyAssetListSortAsync()
+    {
+        _ = await ApplyAssetListSortCoreAsync(CancellationToken.None, expectedGeneration: null);
+    }
+
+    private async Task<bool> ApplyAssetListSortCoreAsync(CancellationToken cancellationToken, long? expectedGeneration)
     {
         _host.CaptureSelectionToViewModel();
 
         try
         {
             var assetList = _host.GetAssetListViewModel();
-            var applied = await assetList.ApplySortAsync();
-            if (!applied)
+            var applied = await assetList.ApplySortAsync(cancellationToken);
+            if (!applied
+                || cancellationToken.IsCancellationRequested
+                || (expectedGeneration.HasValue && expectedGeneration.Value != Volatile.Read(ref _sortGeneration)))
             {
-                return;
+                return false;
             }
 
             assetList.IsRefreshing = true;
@@ -300,16 +364,27 @@ public sealed class AssetSelectionCoordinator : IDisposable
                 _host.RestoreSelectionFromViewModel();
                 _host.UpdateStatus(assetList.StatusSummary);
                 SyncSelectionStateToSession();
+                return true;
             }
             finally
             {
                 assetList.IsRefreshing = false;
             }
         }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
         catch (Exception ex)
         {
-            _host.LogError("Error sorting asset list", ex);
-            _host.UpdateStatus("Error sorting asset list. See error log.");
+            if (!cancellationToken.IsCancellationRequested
+                && (!expectedGeneration.HasValue || expectedGeneration.Value == Volatile.Read(ref _sortGeneration)))
+            {
+                _host.LogError("Error sorting asset list", ex);
+                _host.UpdateStatus("Error sorting asset list. See error log.");
+            }
+
+            return false;
         }
     }
 
@@ -681,6 +756,15 @@ public sealed class AssetSelectionCoordinator : IDisposable
             try { ctsToDispose.Dispose(); } catch (ObjectDisposedException) { }
         }
 
+        CancellationTokenSource? sortCtsToCancel;
+        lock (_sortCtsLock)
+        {
+            Interlocked.Increment(ref _sortGeneration);
+            sortCtsToCancel = _activeSortCts;
+            _activeSortCts = null;
+        }
+
+        CancelQuietly(sortCtsToCancel);
         CancelAndDisposeSearchDebounce();
         Interlocked.Exchange(ref _thumbnailRecoveryRegistration, null)?.Dispose();
 
@@ -1210,9 +1294,18 @@ public sealed class AssetSelectionCoordinator : IDisposable
             ? AssetClassSelectionKey.From(selectedItem)
             : null;
 
+        var rawText = classSearchText ?? string.Empty;
+        var trimmed = rawText.Trim();
         var assetList = _host.GetAssetListViewModel();
-        assetList.ClassSearchText = classSearchText?.Trim() ?? string.Empty;
-        assetList.FilterAssetClasses();
+        if (!string.Equals(assetList.ClassSearchText, rawText, StringComparison.Ordinal))
+        {
+            assetList.ClassSearchText = rawText;
+        }
+
+        if (!assetList.HasAppliedClassSearchFilter(trimmed))
+        {
+            assetList.FilterAssetClasses();
+        }
 
         return FindMatchingAssetClass(assetList.AssetClasses, selectedKey);
     }

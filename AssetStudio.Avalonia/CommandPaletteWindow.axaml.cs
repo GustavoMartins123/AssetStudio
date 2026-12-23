@@ -50,6 +50,10 @@ public sealed partial class CommandPaletteWindow : Window
         ViewModel.RequestFocusSearchBox -= OnRequestFocusSearchBox;
         ResultsListBox.DoubleTapped -= OnResultsListBoxDoubleTapped;
         RemoveHandler(KeyDownEvent, OnWindowPreviewKeyDown);
+        if (DataContext is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
         base.OnClosed(e);
     }
 

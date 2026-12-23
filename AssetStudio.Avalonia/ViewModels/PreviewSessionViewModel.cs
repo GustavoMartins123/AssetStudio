@@ -859,8 +859,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _activeReferencesTypeFilter, value))
                 {
                     NotifyReferencesFilterChipStates();
-                    if (_referenceBrowser != null) _ = LoadReferencePagesAsync(0, 0);
-                    else if (!IsReferencesLoading) ApplyReferencesFilterCore();
+                    if (_referenceBrowser != null) AsyncTaskObserver.Observe(LoadReferencePagesAsync(0, 0), "filter-reference-pages-by-type");
+                    else if (!IsReferencesLoading || _allReferencedBy.Count > 0 || _allReferences.Count > 0) ScheduleFallbackReferencesFilter(debounce: false);
                 }
             }
         }
@@ -936,8 +936,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 var normalized = value ?? string.Empty;
                 if (SetProperty(ref _referencesFilterText, normalized))
                 {
-                    if (_referenceBrowser != null) _ = LoadReferencePagesAsync(0, 0, debounce: true);
-                    else if (!IsReferencesLoading) ApplyReferencesFilterCore();
+                    if (_referenceBrowser != null) AsyncTaskObserver.Observe(LoadReferencePagesAsync(0, 0, debounce: true), "filter-reference-pages-by-text");
+                    else if (!IsReferencesLoading || _allReferencedBy.Count > 0 || _allReferences.Count > 0) ScheduleFallbackReferencesFilter(debounce: true);
                 }
             }
         }
@@ -1898,6 +1898,7 @@ namespace AssetStudio.Avalonia.ViewModels
             DispatchIfAlive(() =>
             {
                 if (!IsCoordinatorCurrent(_referencesCoordinator, generation)) return;
+                CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
                 CloseReferenceBrowser();
                 _allReferencedBy = Array.Empty<AssetReferenceItem>();
                 _allReferences = Array.Empty<AssetReferenceItem>();
@@ -1934,6 +1935,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
+                CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
                 _allReferencedBy = snapshot.ReferencedBy ?? Array.Empty<AssetReferenceItem>();
                 _allReferences = snapshot.References ?? Array.Empty<AssetReferenceItem>();
                 SelectedReferenceItem = null;
@@ -2044,6 +2046,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
+                CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
                 CloseReferenceBrowser();
                 _allReferencedBy = Array.Empty<AssetReferenceItem>();
                 _allReferences = Array.Empty<AssetReferenceItem>();
@@ -2068,8 +2071,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
             CancelCoordinatorSafely(_referencePageCoordinator);
             CancelCoordinatorSafely(_referencesCoordinator);
+            _pendingIncomingOffset = null;
+            _pendingOutgoingOffset = null;
             DispatchIfAlive(() =>
             {
                 IsReferencesLoading = false;
@@ -2092,6 +2098,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearReferencesCore()
         {
+            CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
             CloseReferenceBrowser();
             _allReferencedBy = Array.Empty<AssetReferenceItem>();
             _allReferences = Array.Empty<AssetReferenceItem>();
@@ -2152,6 +2159,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 _activeReferencesTypeFilter,
                 _isReferencesLoading);
 
+            ApplyReferencesProjectionCore(projection);
+        }
+
+        private void ApplyReferencesProjectionCore(ReferencesFilterProjection projection)
+        {
             ApplyReferenceChipLabelsCore(projection.ChipLabels);
             FilteredReferencedByItems.ReplaceAll(projection.FilteredUsedBy);
             FilteredReferencesItems.ReplaceAll(projection.FilteredUses);
@@ -2188,8 +2200,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
             CancelCoordinatorSafely(_previewCoordinator);
             CancelCoordinatorSafely(_dumpCoordinator);
+            CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
             CancelCoordinatorSafely(_referencePageCoordinator);
             CancelCoordinatorSafely(_referencesCoordinator);
+            _pendingIncomingOffset = null;
+            _pendingOutgoingOffset = null;
             CancelCoordinatorSafely(_inspectorCoordinator);
             CancelCoordinatorSafely(_scriptCoordinator);
             CancelCoordinatorSafely(_assemblyExplorerCoordinator);
@@ -3636,6 +3651,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ComputeShaderPreview.Clear();
             _previewCoordinator.Dispose();
             _dumpCoordinator.Dispose();
+            _fallbackReferenceFilterCoordinator.Dispose();
             _referencePageCoordinator.Dispose();
             _referenceBrowser?.Dispose();
             _referenceBrowser = null;

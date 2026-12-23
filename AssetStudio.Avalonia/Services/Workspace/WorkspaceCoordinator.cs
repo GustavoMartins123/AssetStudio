@@ -1,10 +1,12 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
@@ -662,7 +664,9 @@ public sealed class WorkspaceCoordinator : IDisposable
             return false;
         }
 
-        var parsed = AssetAdvancedFilterEngine.Parse(rawSearchText);
+        var trimmed = rawSearchText.Trim();
+        var spec = new AssetAdvancedFilterSpec { QueryText = trimmed };
+        var parsed = spec.GetParsed();
         if (!parsed.HasStructuredTokens)
         {
             return false;
@@ -674,25 +678,56 @@ public sealed class WorkspaceCoordinator : IDisposable
             return true;
         }
 
-        var activeTypeNames = FormatActiveTypeFilterString(_host.GetSelectedFilterTypes());
+        var selectedTypes = _host.GetSelectedFilterTypes();
+        HashSet<ClassIDType>? activeTypeSet = selectedTypes != null && selectedTypes.Count > 0
+            ? new HashSet<ClassIDType>(selectedTypes)
+            : null;
+        var activeTypeNames = FormatActiveTypeFilterString(selectedTypes ?? Array.Empty<ClassIDType>());
         var inlineQuery = new SavedFilterQueryEntry
         {
-            Name = rawSearchText.Trim(),
-            QueryText = rawSearchText.Trim(),
+            Name = trimmed,
+            QueryText = trimmed,
             TypeFilter = activeTypeNames
         };
-        var spec = AssetAdvancedFilterEngine.FromSavedQuery(inlineQuery);
+        var assetList = _host.ViewModel.AssetList;
         token.ThrowIfCancellationRequested();
-        await ApplyAdvancedSavedFilterQueryAsync(inlineQuery, spec, token);
+        await ApplyAdvancedSavedFilterQueryCoreAsync(
+            inlineQuery,
+            spec,
+            activeTypeSet,
+            assetList.ClassFilterOverride,
+            assetList.SortColumn,
+            assetList.SortDescending,
+            token);
         return true;
     }
 
     public Task ApplyAdvancedSavedFilterQueryAsync(SavedFilterQueryEntry query, AssetAdvancedFilterSpec spec) =>
         ApplyAdvancedSavedFilterQueryAsync(query, spec, CancellationToken.None);
 
-    public async Task ApplyAdvancedSavedFilterQueryAsync(
+    public Task ApplyAdvancedSavedFilterQueryAsync(
         SavedFilterQueryEntry query,
         AssetAdvancedFilterSpec spec,
+        CancellationToken externalCancellationToken)
+    {
+        var assetList = _host.ViewModel.AssetList;
+        return ApplyAdvancedSavedFilterQueryCoreAsync(
+            query,
+            spec,
+            activeTypeSet: null,
+            classFilterOverride: assetList.ClassFilterOverride,
+            sortColumn: assetList.SortColumn,
+            sortDescending: assetList.SortDescending,
+            externalCancellationToken);
+    }
+
+    private async Task ApplyAdvancedSavedFilterQueryCoreAsync(
+        SavedFilterQueryEntry query,
+        AssetAdvancedFilterSpec spec,
+        HashSet<ClassIDType>? activeTypeSet,
+        AssetClassItem? classFilterOverride,
+        string? sortColumn,
+        bool sortDescending,
         CancellationToken externalCancellationToken)
     {
         ArgumentNullException.ThrowIfNull(query);
@@ -702,6 +737,10 @@ public sealed class WorkspaceCoordinator : IDisposable
         {
             return;
         }
+
+        var assetList = _host.ViewModel.AssetList;
+        assetList.CancelPendingOperations();
+        var listQueryVersion = assetList.CurrentQueryVersion;
 
         var baseToken = _host.CaptureExecutionContextToken();
         var (opToken, ct) = _advancedFilterGate.BeginNext(
@@ -716,7 +755,11 @@ public sealed class WorkspaceCoordinator : IDisposable
 
         bool IsQueryCurrent()
         {
-            if (_disposed || _host.IsClosingOrClosed || ct.IsCancellationRequested || !_advancedFilterGate.IsCurrent(opToken, ct))
+            if (_disposed
+                || _host.IsClosingOrClosed
+                || ct.IsCancellationRequested
+                || !_advancedFilterGate.IsCurrent(opToken, ct)
+                || !assetList.IsQueryVersionCurrent(listQueryVersion))
             {
                 return false;
             }
@@ -745,6 +788,7 @@ public sealed class WorkspaceCoordinator : IDisposable
             var projectKey = GetCurrentProductivityProjectKey();
             var bookmarkedIds = _host.ProductivityStore.GetBookmarkedUniqueIds(projectKey);
             var modifiedTargets = SnapshotModifiedAssetTargets(_host.SessionModBatchQueue);
+            var parsed = spec.GetParsed();
 
             if (_host.IsArenaAssetListMode)
             {
@@ -753,165 +797,99 @@ public sealed class WorkspaceCoordinator : IDisposable
 
                 var matchedIndices = await Task.Run(() =>
                 {
-                    var parsed = spec.GetParsed();
                     if (parsed.HasError)
                     {
                         return Array.Empty<int>();
                     }
 
-                    bool hasIncludePattern = spec.UseRegex
-                        ? parsed.CompiledIncludeRegexes.Count > 0
-                        : parsed.IncludeTerms.Count > 0;
-                    bool hasExcludePattern = spec.UseRegex
-                        ? parsed.CompiledExcludeRegexes.Count > 0
-                        : parsed.ExcludeTerms.Count > 0;
-                    bool needsName = hasIncludePattern || hasExcludePattern;
-                    bool needsUniqueId = hasIncludePattern || spec.FavoritesOnly || parsed.FavoritesFilter.HasValue;
-                    bool needsContainer = needsName
-                        || !string.IsNullOrWhiteSpace(spec.ContainerFilter)
-                        || parsed.ContainerTokens.Count > 0
-                        || parsed.ExcludeContainerTokens.Count > 0;
-                    bool needsFile = needsName
-                        || !string.IsNullOrWhiteSpace(spec.FileFilter)
-                        || parsed.FileTokens.Count > 0
-                        || parsed.ExcludeFileTokens.Count > 0
-                        || spec.ModifiedOnly
-                        || parsed.ModifiedFilter.HasValue;
-
-                    long? effectiveMin = spec.MinByteSize.HasValue && parsed.MinByteSize.HasValue
-                        ? Math.Max(spec.MinByteSize.Value, parsed.MinByteSize.Value)
-                        : spec.MinByteSize ?? parsed.MinByteSize;
-                    long? effectiveMax = spec.MaxByteSize.HasValue && parsed.MaxByteSize.HasValue
-                        ? Math.Min(spec.MaxByteSize.Value, parsed.MaxByteSize.Value)
-                        : spec.MaxByteSize ?? parsed.MaxByteSize;
-                    HashSet<long>? pathIdSet = parsed.PathIds.Count > 0
-                        ? new HashSet<long>(parsed.PathIds)
-                        : null;
-                    var structuredTypes = spec.GetStructuredTypes();
-
-                    var matched = new List<int>(Math.Min(exportableIndices.Length, 1024));
-                    var candidates = new List<(int ArenaIndex, int OriginId, ClassIDType Type, long PathId, long ByteSize, string Name, string Container)>(256);
-                    var originCache = needsFile ? new Dictionary<int, SourceOriginRecord>(64) : null;
-                    const int chunkSize = 16384;
-
-                    for (var chunkStart = 0; chunkStart < exportableIndices.Length; chunkStart += chunkSize)
+                    bool needsFavorites = spec.FavoritesOnly || parsed.FavoritesFilter.HasValue;
+                    Func<int, bool>? favoritePredicate = null;
+                    if (needsFavorites)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        candidates.Clear();
-                        var chunkEnd = Math.Min(chunkStart + chunkSize, exportableIndices.Length);
-
-                        arena.ExecuteReadLocked(
-                            (
-                                Start: chunkStart,
-                                End: chunkEnd,
-                                Indices: exportableIndices,
-                                Parsed: parsed,
-                                StructuredTypes: structuredTypes,
-                                EffectiveMin: effectiveMin,
-                                EffectiveMax: effectiveMax,
-                                PathIdSet: pathIdSet,
-                                NeedsName: needsName,
-                                NeedsContainer: needsContainer,
-                                Candidates: candidates
-                            ),
-                            static (view, state) =>
-                            {
-                                var arenaCount = view.Count;
-                                for (var i = state.Start; i < state.End; i++)
-                                {
-                                    var arenaIndex = state.Indices[i];
-                                    if ((uint)arenaIndex >= (uint)arenaCount)
-                                    {
-                                        continue;
-                                    }
-
-                                    var byteSize = view.GetByteSize(arenaIndex);
-                                    if (state.EffectiveMin.HasValue && byteSize < state.EffectiveMin.Value)
-                                    {
-                                        continue;
-                                    }
-
-                                    if (state.EffectiveMax.HasValue && byteSize > state.EffectiveMax.Value)
-                                    {
-                                        continue;
-                                    }
-
-                                    var pathId = view.GetPathId(arenaIndex);
-                                    if (state.PathIdSet != null && !state.PathIdSet.Contains(pathId))
-                                    {
-                                        continue;
-                                    }
-
-                                    var type = view.GetType(arenaIndex);
-                                    if (state.StructuredTypes.Count > 0 || state.Parsed.TypeTokens.Count > 0 || state.Parsed.ExcludeTypeTokens.Count > 0)
-                                    {
-                                        var typeName = AssetItem.GetCachedTypeString(type);
-                                        if (state.StructuredTypes.Count > 0 && !MatchesAnyTypeTokenFast(typeName, state.StructuredTypes))
-                                        {
-                                            continue;
-                                        }
-
-                                        if (state.Parsed.TypeTokens.Count > 0 && !MatchesAnyTypeTokenFast(typeName, state.Parsed.TypeTokens))
-                                        {
-                                            continue;
-                                        }
-
-                                        if (state.Parsed.ExcludeTypeTokens.Count > 0 && MatchesAnyTypeTokenFast(typeName, state.Parsed.ExcludeTypeTokens))
-                                        {
-                                            continue;
-                                        }
-                                    }
-
-                                    var originId = view.GetOriginId(arenaIndex);
-                                    var name = state.NeedsName ? view.GetName(arenaIndex) : string.Empty;
-                                    var container = state.NeedsContainer ? view.GetContainer(arenaIndex) : string.Empty;
-                                    state.Candidates.Add((arenaIndex, originId, type, pathId, byteSize, name, container));
-                                }
-                            });
-
-                        for (var c = 0; c < candidates.Count; c++)
+                        if (bookmarkedIds.Count == 0)
                         {
-                            if ((c & 255) == 0)
+                            favoritePredicate = static _ => false;
+                        }
+                        else
+                        {
+                            var bookmarkedArenaIndices = new HashSet<int>(bookmarkedIds.Count);
+                            var hasUnresolved = false;
+                            foreach (var uid in bookmarkedIds)
                             {
-                                ct.ThrowIfCancellationRequested();
-                            }
-
-                            var cand = candidates[c];
-                            var sourceFile = string.Empty;
-                            if (needsFile && originCache != null)
-                            {
-                                if (!originCache.TryGetValue(cand.OriginId, out var origin))
+                                if (arena.TryGetIndexByUniqueId(uid, out var resolvedIdx))
                                 {
-                                    origin = arena.GetOrigin(cand.ArenaIndex);
-                                    originCache[cand.OriginId] = origin;
+                                    bookmarkedArenaIndices.Add(resolvedIdx);
                                 }
-
-                                sourceFile = origin.SerializedFileName;
+                                else
+                                {
+                                    hasUnresolved = true;
+                                }
                             }
 
-                            var uniqueId = needsUniqueId ? arena.GetUniqueId(cand.ArenaIndex) : string.Empty;
-                            var isBookmarked = needsUniqueId && bookmarkedIds.Count > 0 && bookmarkedIds.Contains(uniqueId);
-                            var isModified = needsFile && modifiedTargets.Count > 0 && IsAssetModified(modifiedTargets, sourceFile, cand.PathId);
-
-                            var target = new AssetFilterTarget(
-                                UniqueId: uniqueId,
-                                Name: cand.Name,
-                                TypeName: AssetItem.GetCachedTypeString(cand.Type),
-                                SourceFile: sourceFile,
-                                Container: cand.Container,
-                                PathId: cand.PathId,
-                                ByteSize: cand.ByteSize,
-                                IsBookmarked: isBookmarked,
-                                IsModified: isModified);
-
-                            if (AssetAdvancedFilterEngine.Matches(spec, target))
-                            {
-                                matched.Add(cand.ArenaIndex);
-                            }
+                            favoritePredicate = hasUnresolved
+                                ? idx => bookmarkedArenaIndices.Contains(idx) || bookmarkedIds.Contains(arena.GetUniqueId(idx))
+                                : idx => bookmarkedArenaIndices.Contains(idx);
                         }
                     }
 
-                    return matched.ToArray();
+                    bool needsModified = spec.ModifiedOnly || parsed.ModifiedFilter.HasValue;
+                    Func<int, bool>? modifiedPredicate = null;
+                    if (needsModified)
+                    {
+                        if (modifiedTargets.Count == 0)
+                        {
+                            modifiedPredicate = static _ => false;
+                        }
+                        else
+                        {
+                            var modifiedPathIds = new HashSet<long>(modifiedTargets.Count);
+                            foreach (var target in modifiedTargets)
+                            {
+                                modifiedPathIds.Add(target.PathId);
+                            }
+
+                            modifiedPredicate = idx =>
+                            {
+                                var pathId = arena.GetPathId(idx);
+                                if (!modifiedPathIds.Contains(pathId))
+                                {
+                                    return false;
+                                }
+
+                                var origin = arena.GetOrigin(idx);
+                                return IsAssetModified(modifiedTargets, origin.SerializedFileName, pathId);
+                            };
+                        }
+                    }
+
+                    var matches = AssetAdvancedFilterEngine.FilterArena(
+                        arena,
+                        exportableIndices,
+                        spec,
+                        favoritePredicate,
+                        modifiedPredicate,
+                        ct);
+                    ct.ThrowIfCancellationRequested();
+
+                    if (matches.Length > 0 && (classFilterOverride != null || activeTypeSet != null))
+                    {
+                        matches = AssetListQuery.FilterArena(
+                            arena,
+                            matches.AsSpan(),
+                            classFilterOverride,
+                            activeTypeSet,
+                            filterText: null,
+                            ct);
+                        ct.ThrowIfCancellationRequested();
+                    }
+
+                    if (matches.Length > 1 && !string.IsNullOrEmpty(sortColumn))
+                    {
+                        AssetListQuery.SortArenaInPlace(arena, matches, matches.Length, sortColumn, sortDescending);
+                        ct.ThrowIfCancellationRequested();
+                    }
+
+                    return matches;
                 }, ct);
 
                 if (!IsQueryCurrent())
@@ -936,6 +914,18 @@ public sealed class WorkspaceCoordinator : IDisposable
                     }
 
                     var item = eagerSnapshot[i];
+                    if (classFilterOverride != null)
+                    {
+                        if (!AssetListQuery.MatchesClassFilter(item, classFilterOverride))
+                        {
+                            continue;
+                        }
+                    }
+                    else if (activeTypeSet != null && !activeTypeSet.Contains(item.Type))
+                    {
+                        continue;
+                    }
+
                     var uniqueId = ResolveCanonicalAssetUniqueId(item);
                     var sourceFile = ResolveAssetSourceFileName(item);
                     var target = new AssetFilterTarget(
@@ -953,6 +943,11 @@ public sealed class WorkspaceCoordinator : IDisposable
                     {
                         matched.Add(item);
                     }
+                }
+
+                if (matched.Count > 1 && !string.IsNullOrEmpty(sortColumn))
+                {
+                    matched = AssetListQuery.SortInPlace(matched, sortColumn, sortDescending);
                 }
 
                 return matched;
@@ -986,8 +981,14 @@ public sealed class WorkspaceCoordinator : IDisposable
         var projectIndex = _host.AssetsManager.ProjectIndex;
         if (_host.IsArenaAssetListMode && projectIndex.Count > 0)
         {
+            var arena = projectIndex.Arena;
+            if (_host.ViewModel.AssetList.TryGetExportableArenaIndicesForPalette(arena, out var subsetSnapshot, out var isFullArenaIdentity))
+            {
+                return new ArenaCommandPaletteAssetSource(arena, isFullArenaIdentity ? null : subsetSnapshot, modifiedTargets);
+            }
+
             var exportableIndices = _host.SnapshotExportableArenaIndices();
-            return new ArenaCommandPaletteAssetSource(projectIndex.Arena, exportableIndices, modifiedTargets);
+            return new ArenaCommandPaletteAssetSource(arena, exportableIndices, modifiedTargets);
         }
 
         var eager = _host.EagerExportableAssets;
@@ -1762,7 +1763,7 @@ public sealed class WorkspaceCoordinator : IDisposable
         return false;
     }
 
-    private sealed class ArenaCommandPaletteAssetSource : ICommandPaletteAssetSource
+    private sealed class ArenaCommandPaletteAssetSource : IArenaCommandPaletteScanSource
     {
         private readonly AssetIndexArena _arena;
         private readonly int[]? _exportableIndices;
@@ -1789,6 +1790,1225 @@ public sealed class WorkspaceCoordinator : IDisposable
         public int Count => _exportableIndices?.Length ?? _arena.Count;
 
         private int MapIndex(int index) => _exportableIndices != null ? _exportableIndices[index] : index;
+
+        public int ScanMatches(
+            string rankingQuery,
+            string[] queryTokens,
+            bool queryHasDigits,
+            bool hasExactPathIdQuery,
+            long exactPathId,
+            AssetAdvancedFilterSpec? advancedSpec,
+            ParsedAssetFilterQuery? parsedAdvanced,
+            CommandPaletteScope scope,
+            HashSet<string> bookmarkedUniqueIds,
+            HashSet<string>? emittedAssetIds,
+            int maxResults,
+            List<(int AssetIndex, int Score, int Sequence, bool IsBookmarked)> results,
+            ref int nextSequence,
+            CancellationToken cancellationToken)
+        {
+            var totalCount = Count;
+            if (totalCount == 0 || maxResults <= 0)
+            {
+                return 0;
+            }
+
+            var bookmarkedArenaIndices = ResolveArenaIndices(bookmarkedUniqueIds, out var unresolvedBookmarks);
+            bool unresolvedEmitted = false;
+            var emittedArenaIndices = emittedAssetIds is { Count: > 0 }
+                ? ResolveArenaIndices(emittedAssetIds, out unresolvedEmitted)
+                : null;
+            bool hasUnresolvedEmitted = emittedAssetIds is { Count: > 0 } && unresolvedEmitted;
+
+            var heap = new PriorityQueue<(int AssetIndex, int Score, int Sequence, bool IsBookmarked), (int Score, int NegSeq)>(maxResults + 1);
+            var matchedTotal = 0;
+
+            if (advancedSpec != null && parsedAdvanced != null)
+            {
+                matchedTotal = ScanAdvanced(
+                    rankingQuery,
+                    queryTokens,
+                    queryHasDigits,
+                    hasExactPathIdQuery,
+                    exactPathId,
+                    advancedSpec,
+                    parsedAdvanced,
+                    scope,
+                    bookmarkedUniqueIds,
+                    bookmarkedArenaIndices,
+                    unresolvedBookmarks,
+                    emittedAssetIds,
+                    emittedArenaIndices,
+                    hasUnresolvedEmitted,
+                    maxResults,
+                    heap,
+                    ref nextSequence,
+                    cancellationToken);
+            }
+            else
+            {
+                matchedTotal = ScanPlain(
+                    rankingQuery,
+                    queryTokens,
+                    queryHasDigits,
+                    hasExactPathIdQuery,
+                    exactPathId,
+                    scope,
+                    bookmarkedUniqueIds,
+                    bookmarkedArenaIndices,
+                    unresolvedBookmarks,
+                    emittedAssetIds,
+                    emittedArenaIndices,
+                    hasUnresolvedEmitted,
+                    maxResults,
+                    heap,
+                    ref nextSequence,
+                    cancellationToken);
+            }
+
+            while (heap.Count > 0)
+            {
+                results.Add(heap.Dequeue());
+            }
+
+            return matchedTotal;
+        }
+
+        private HashSet<int> ResolveArenaIndices(HashSet<string> uniqueIds, out bool hasUnresolved)
+        {
+            hasUnresolved = false;
+            if (uniqueIds.Count == 0)
+            {
+                return new HashSet<int>();
+            }
+
+            var set = new HashSet<int>(uniqueIds.Count);
+            foreach (var uid in uniqueIds)
+            {
+                if (_arena.TryGetIndexByUniqueId(uid, out var idx))
+                {
+                    set.Add(idx);
+                }
+                else
+                {
+                    hasUnresolved = true;
+                }
+            }
+
+            return set;
+        }
+
+        private int ScanPlain(
+            string rankingQuery,
+            string[] queryTokens,
+            bool queryHasDigits,
+            bool hasExactPathIdQuery,
+            long exactPathId,
+            CommandPaletteScope scope,
+            HashSet<string> bookmarkedUniqueIds,
+            HashSet<int> bookmarkedArenaIndices,
+            bool hasUnresolvedBookmarks,
+            HashSet<string>? emittedAssetIds,
+            HashSet<int>? emittedArenaIndices,
+            bool hasUnresolvedEmitted,
+            int maxResults,
+            PriorityQueue<(int AssetIndex, int Score, int Sequence, bool IsBookmarked), (int Score, int NegSeq)> heap,
+            ref int nextSequence,
+            CancellationToken cancellationToken)
+        {
+            var totalCount = Count;
+            var isSingleToken = queryTokens.Length <= 1;
+            var querySpan = rankingQuery.AsSpan();
+            var pathIdNeedle = queryHasDigits ? rankingQuery : string.Empty;
+
+            var preparedTokens = PrepareNeedles(isSingleToken ? new[] { rankingQuery } : queryTokens);
+            var typeScoreCache = new Dictionary<ClassIDType, int>(64);
+            var originScoreCache = new Dictionary<int, int>(64);
+            var originNameCache = new Dictionary<int, string>(64);
+
+            var candidateIndices = new List<int>(256);
+            var candidateSlots = new List<int>(256);
+            var matchedArenaIndices = new HashSet<int>(Math.Min(maxResults, 128));
+            var matchedTotal = 0;
+            const int chunkSize = 4096;
+
+            for (var chunkStart = 0; chunkStart < totalCount; chunkStart += chunkSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunkEnd = Math.Min(chunkStart + chunkSize, totalCount);
+                candidateIndices.Clear();
+                candidateSlots.Clear();
+
+                _arena.ExecuteReadLocked(
+                    (
+                        Start: chunkStart,
+                        End: chunkEnd,
+                        Indices: _exportableIndices,
+                        Tokens: preparedTokens,
+                        IsSingleToken: isSingleToken,
+                        HasExactPathId: hasExactPathIdQuery,
+                        ExactPathId: exactPathId,
+                        QueryHasDigits: queryHasDigits,
+                        PathIdNeedle: pathIdNeedle,
+                        TypeScores: typeScoreCache,
+                        OriginScores: originScoreCache,
+                        OriginNames: originNameCache,
+                        OutArena: candidateIndices,
+                        OutSlots: candidateSlots
+                    ),
+                    static (view, state) =>
+                    {
+                        var arenaCount = view.Count;
+                        for (var slot = state.Start; slot < state.End; slot++)
+                        {
+                            var arenaIndex = state.Indices != null ? state.Indices[slot] : slot;
+                            if ((uint)arenaIndex >= (uint)arenaCount)
+                            {
+                                continue;
+                            }
+
+                            var pathId = view.GetPathId(arenaIndex);
+                            var type = view.GetType(arenaIndex);
+                            var originId = view.GetOriginId(arenaIndex);
+
+                            bool matches;
+                            if (state.IsSingleToken)
+                            {
+                                var tok = state.Tokens[0];
+                                matches = (state.HasExactPathId && pathId == state.ExactPathId)
+                                    || (state.QueryHasDigits && pathId != 0 && CommandPaletteViewModel.ScorePathId(pathId, tok.Chars.AsSpan()) > 0)
+                                    || GetOrComputeTypeScore(type, state.Tokens, state.TypeScores) > 0
+                                    || GetOrComputeOriginScore(view, arenaIndex, originId, state.Tokens, state.OriginScores, state.OriginNames) > 0
+                                    || view.NameContainsOrdinalIgnoreCase(arenaIndex, tok.UpperAscii, tok.Chars, tok.IsAscii)
+                                    || view.ContainerContainsOrdinalIgnoreCase(arenaIndex, tok.UpperAscii, tok.Chars, tok.IsAscii);
+                            }
+                            else
+                            {
+                                matches = true;
+                                for (var t = 0; t < state.Tokens.Length; t++)
+                                {
+                                    var tok = state.Tokens[t];
+                                    var tokenHit = (tok.HasDigits && pathId != 0 && CommandPaletteViewModel.ScorePathId(pathId, tok.Chars.AsSpan()) > 0)
+                                        || TokenMatchesTypeOrOrigin(view, arenaIndex, type, originId, tok, state.OriginNames)
+                                        || view.NameContainsOrdinalIgnoreCase(arenaIndex, tok.UpperAscii, tok.Chars, tok.IsAscii)
+                                        || view.ContainerContainsOrdinalIgnoreCase(arenaIndex, tok.UpperAscii, tok.Chars, tok.IsAscii);
+                                    if (!tokenHit)
+                                    {
+                                        matches = false;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (matches)
+                            {
+                                state.OutArena.Add(arenaIndex);
+                                state.OutSlots.Add(slot);
+                            }
+                        }
+                    });
+
+                for (var c = 0; c < candidateIndices.Count; c++)
+                {
+                    if ((c & 255) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var arenaIndex = candidateIndices[c];
+                    var slot = candidateSlots[c];
+
+                    if (emittedArenaIndices != null && emittedArenaIndices.Contains(arenaIndex))
+                    {
+                        continue;
+                    }
+
+                    if (hasUnresolvedEmitted && emittedAssetIds != null && emittedAssetIds.Contains(_arena.GetUniqueId(arenaIndex)))
+                    {
+                        continue;
+                    }
+
+                    var (type, pathId, originId, name, container) = _arena.ExecuteReadLocked(
+                        arenaIndex,
+                        static (view, idx) => (
+                            view.GetType(idx),
+                            view.GetPathId(idx),
+                            view.GetOriginId(idx),
+                            view.GetName(idx),
+                            view.GetContainer(idx)));
+
+                    if (!originNameCache.TryGetValue(originId, out var sourceFile))
+                    {
+                        sourceFile = _arena.GetOrigin(arenaIndex).SerializedFileName;
+                        originNameCache[originId] = sourceFile;
+                    }
+
+                    var typeName = AssetItem.GetCachedTypeString(type);
+                    var score = CommandPaletteViewModel.ScoreAssetFieldsForScan(
+                        name,
+                        typeName,
+                        sourceFile,
+                        container,
+                        pathId,
+                        querySpan,
+                        queryTokens,
+                        queryHasDigits,
+                        hasExactPathIdQuery,
+                        exactPathId,
+                        pathIdNeedle);
+                    if (score <= 0)
+                    {
+                        continue;
+                    }
+
+                    var isBookmarked = bookmarkedArenaIndices.Contains(arenaIndex)
+                        || (hasUnresolvedBookmarks && bookmarkedUniqueIds.Contains(_arena.GetUniqueId(arenaIndex)));
+                    if (scope == CommandPaletteScope.Assets && isBookmarked)
+                    {
+                        score += 80;
+                    }
+
+                    matchedTotal++;
+                    if (matchedTotal <= maxResults)
+                    {
+                        matchedArenaIndices.Add(arenaIndex);
+                    }
+                    PushHeap(heap, (slot, score, nextSequence++, isBookmarked), maxResults);
+                }
+            }
+
+            if (matchedTotal < maxResults && rankingQuery.Length > 0 && !cancellationToken.IsCancellationRequested)
+            {
+                matchedTotal += ScanFuzzyFallback(
+                    rankingQuery,
+                    queryTokens,
+                    preparedTokens,
+                    queryHasDigits,
+                    hasExactPathIdQuery,
+                    exactPathId,
+                    scope,
+                    bookmarkedUniqueIds,
+                    bookmarkedArenaIndices,
+                    hasUnresolvedBookmarks,
+                    emittedAssetIds,
+                    emittedArenaIndices,
+                    hasUnresolvedEmitted,
+                    matchedArenaIndices,
+                    maxResults,
+                    heap,
+                    ref nextSequence,
+                    originNameCache,
+                    cancellationToken);
+            }
+
+            return matchedTotal;
+        }
+
+        private int ScanFuzzyFallback(
+            string rankingQuery,
+            string[] queryTokens,
+            PreparedNeedle[] preparedTokens,
+            bool queryHasDigits,
+            bool hasExactPathIdQuery,
+            long exactPathId,
+            CommandPaletteScope scope,
+            HashSet<string> bookmarkedUniqueIds,
+            HashSet<int> bookmarkedArenaIndices,
+            bool hasUnresolvedBookmarks,
+            HashSet<string>? emittedAssetIds,
+            HashSet<int>? emittedArenaIndices,
+            bool hasUnresolvedEmitted,
+            HashSet<int> alreadyMatchedArenaIndices,
+            int maxResults,
+            PriorityQueue<(int AssetIndex, int Score, int Sequence, bool IsBookmarked), (int Score, int NegSeq)> heap,
+            ref int nextSequence,
+            Dictionary<int, string> originNameCache,
+            CancellationToken cancellationToken)
+        {
+            var totalCount = Count;
+            var querySpan = rankingQuery.AsSpan();
+            var pathIdNeedle = queryHasDigits ? rankingQuery : string.Empty;
+            var nameIdBitmaskCache = preparedTokens.Length <= 32 ? new Dictionary<int, uint>(1024) : null;
+            var nameIdArrayCache = preparedTokens.Length > 32 ? new Dictionary<int, bool[]>(256) : null;
+            var typeTokenMaskCache = new Dictionary<ClassIDType, uint>(64);
+            var typeTokenArrayCache = preparedTokens.Length > 32 ? new Dictionary<ClassIDType, bool[]>(64) : null;
+            var originTokenMaskCache = new Dictionary<int, uint>(64);
+            var originTokenArrayCache = preparedTokens.Length > 32 ? new Dictionary<int, bool[]>(64) : null;
+            var dirTokenMaskCache = preparedTokens.Length <= 32 ? new Dictionary<int, uint>(256) : null;
+            var dirTokenArrayCache = preparedTokens.Length > 32 ? new Dictionary<int, bool[]>(256) : null;
+            var matchedTotal = 0;
+            var candidateIndices = new List<int>(64);
+            var candidateSlots = new List<int>(64);
+            const int chunkSize = 4096;
+
+            using var scratch = new ScanUtf8Scratch();
+
+            for (var chunkStart = 0; chunkStart < totalCount; chunkStart += chunkSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunkEnd = Math.Min(chunkStart + chunkSize, totalCount);
+                candidateIndices.Clear();
+                candidateSlots.Clear();
+
+                _arena.ExecuteReadLocked(
+                    (
+                        Start: chunkStart,
+                        End: chunkEnd,
+                        Indices: _exportableIndices,
+                        Tokens: preparedTokens,
+                        AlreadyMatched: alreadyMatchedArenaIndices,
+                        NameMasks: nameIdBitmaskCache,
+                        NameArrays: nameIdArrayCache,
+                        TypeMasks: typeTokenMaskCache,
+                        TypeArrays: typeTokenArrayCache,
+                        OriginMasks: originTokenMaskCache,
+                        OriginArrays: originTokenArrayCache,
+                        DirMasks: dirTokenMaskCache,
+                        DirArrays: dirTokenArrayCache,
+                        OriginNames: originNameCache,
+                        Scratch: scratch,
+                        OutArena: candidateIndices,
+                        OutSlots: candidateSlots
+                    ),
+                    static (view, state) =>
+                    {
+                        var arenaCount = view.Count;
+                        var tokenCount = state.Tokens.Length;
+                        var useBitmask = tokenCount <= 32;
+                        var allMask = useBitmask
+                            ? (tokenCount == 32 ? uint.MaxValue : ((1u << tokenCount) - 1u))
+                            : 0u;
+
+                        for (var slot = state.Start; slot < state.End; slot++)
+                        {
+                            var arenaIndex = state.Indices != null ? state.Indices[slot] : slot;
+                            if ((uint)arenaIndex >= (uint)arenaCount || state.AlreadyMatched.Contains(arenaIndex))
+                            {
+                                continue;
+                            }
+
+                            var type = view.GetType(arenaIndex);
+                            var originId = view.GetOriginId(arenaIndex);
+                            var nameId = view.GetNameId(arenaIndex);
+                            var pathId = view.GetPathId(arenaIndex);
+
+                            if (useBitmask)
+                            {
+                                if (!state.TypeMasks.TryGetValue(type, out var typeMask))
+                                {
+                                    var typeName = AssetItem.GetCachedTypeString(type).AsSpan();
+                                    typeMask = 0u;
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        if (CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), typeName) > 0)
+                                        {
+                                            typeMask |= 1u << t;
+                                        }
+                                    }
+
+                                    state.TypeMasks[type] = typeMask;
+                                }
+
+                                if (!state.OriginMasks.TryGetValue(originId, out var originMask))
+                                {
+                                    if (!state.OriginNames.TryGetValue(originId, out var sourceFile))
+                                    {
+                                        sourceFile = view.GetOrigin(arenaIndex).SerializedFileName;
+                                        state.OriginNames[originId] = sourceFile;
+                                    }
+
+                                    var fileSpan = sourceFile.AsSpan();
+                                    originMask = 0u;
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        if (CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), fileSpan) > 0)
+                                        {
+                                            originMask |= 1u << t;
+                                        }
+                                    }
+
+                                    state.OriginMasks[originId] = originMask;
+                                }
+
+                                if (!state.NameMasks!.TryGetValue(nameId, out var nameMask))
+                                {
+                                    var nameSpan = state.Scratch.DecodeUtf8(view.GetNameUtf8(arenaIndex));
+                                    nameMask = 0u;
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        if (CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), nameSpan) > 0)
+                                        {
+                                            nameMask |= 1u << t;
+                                        }
+                                    }
+
+                                    state.NameMasks[nameId] = nameMask;
+                                }
+
+                                var remaining = allMask & ~(typeMask | originMask | nameMask);
+                                if (remaining != 0u)
+                                {
+                                    var dirId = view.GetContainerDirId(arenaIndex);
+                                    if (dirId > 0)
+                                    {
+                                        if (!state.DirMasks!.TryGetValue(dirId, out var dirMask))
+                                        {
+                                            var dirSpan = state.Scratch.DecodeContainerDir(view, dirId);
+                                            dirMask = 0u;
+                                            for (var t = 0; t < tokenCount; t++)
+                                            {
+                                                if (CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), dirSpan) > 0)
+                                                {
+                                                    dirMask |= 1u << t;
+                                                }
+                                            }
+
+                                            state.DirMasks[dirId] = dirMask;
+                                        }
+
+                                        remaining &= ~dirMask;
+                                    }
+
+                                    if (remaining != 0u)
+                                    {
+                                        var containerDecoded = false;
+                                        var containerSpan = ReadOnlySpan<char>.Empty;
+                                        for (var t = 0; t < tokenCount; t++)
+                                        {
+                                            var bit = 1u << t;
+                                            if ((remaining & bit) == 0u)
+                                            {
+                                                continue;
+                                            }
+
+                                            var tok = state.Tokens[t];
+                                            if (tok.HasDigits && pathId != 0 && CommandPaletteViewModel.ScorePathId(pathId, tok.Chars.AsSpan()) > 0)
+                                            {
+                                                remaining &= ~bit;
+                                                continue;
+                                            }
+
+                                            if (!containerDecoded)
+                                            {
+                                                containerSpan = state.Scratch.DecodeContainer(view, arenaIndex, dirId);
+                                                containerDecoded = true;
+                                            }
+
+                                            if (CommandPaletteViewModel.ScoreText(tok.Chars.AsSpan(), containerSpan) > 0)
+                                            {
+                                                remaining &= ~bit;
+                                            }
+                                            else
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (remaining == 0u)
+                                {
+                                    state.OutArena.Add(arenaIndex);
+                                    state.OutSlots.Add(slot);
+                                }
+                            }
+                            else
+                            {
+                                if (!state.TypeArrays!.TryGetValue(type, out var typeHits))
+                                {
+                                    var typeName = AssetItem.GetCachedTypeString(type).AsSpan();
+                                    typeHits = new bool[tokenCount];
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        typeHits[t] = CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), typeName) > 0;
+                                    }
+
+                                    state.TypeArrays[type] = typeHits;
+                                }
+
+                                if (!state.OriginArrays!.TryGetValue(originId, out var originHits))
+                                {
+                                    if (!state.OriginNames.TryGetValue(originId, out var sourceFile))
+                                    {
+                                        sourceFile = view.GetOrigin(arenaIndex).SerializedFileName;
+                                        state.OriginNames[originId] = sourceFile;
+                                    }
+
+                                    var fileSpan = sourceFile.AsSpan();
+                                    originHits = new bool[tokenCount];
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        originHits[t] = CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), fileSpan) > 0;
+                                    }
+
+                                    state.OriginArrays[originId] = originHits;
+                                }
+
+                                if (!state.NameArrays!.TryGetValue(nameId, out var nameHits))
+                                {
+                                    var nameSpan = state.Scratch.DecodeUtf8(view.GetNameUtf8(arenaIndex));
+                                    nameHits = new bool[tokenCount];
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        nameHits[t] = CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), nameSpan) > 0;
+                                    }
+
+                                    state.NameArrays[nameId] = nameHits;
+                                }
+
+                                var dirId = view.GetContainerDirId(arenaIndex);
+                                bool[]? dirHits = null;
+                                if (dirId > 0 && !state.DirArrays!.TryGetValue(dirId, out dirHits))
+                                {
+                                    var dirSpan = state.Scratch.DecodeContainerDir(view, dirId);
+                                    dirHits = new bool[tokenCount];
+                                    for (var t = 0; t < tokenCount; t++)
+                                    {
+                                        dirHits[t] = CommandPaletteViewModel.ScoreText(state.Tokens[t].Chars.AsSpan(), dirSpan) > 0;
+                                    }
+
+                                    state.DirArrays[dirId] = dirHits;
+                                }
+
+                                var containerDecoded = false;
+                                var containerSpan = ReadOnlySpan<char>.Empty;
+                                var allMatched = true;
+                                for (var t = 0; t < tokenCount; t++)
+                                {
+                                    if (typeHits[t] || originHits[t] || nameHits[t] || (dirHits != null && dirHits[t]))
+                                    {
+                                        continue;
+                                    }
+
+                                    var tok = state.Tokens[t];
+                                    if (tok.HasDigits && pathId != 0 && CommandPaletteViewModel.ScorePathId(pathId, tok.Chars.AsSpan()) > 0)
+                                    {
+                                        continue;
+                                    }
+
+                                    if (!containerDecoded)
+                                    {
+                                        containerSpan = state.Scratch.DecodeContainer(view, arenaIndex, dirId);
+                                        containerDecoded = true;
+                                    }
+
+                                    if (CommandPaletteViewModel.ScoreText(tok.Chars.AsSpan(), containerSpan) <= 0)
+                                    {
+                                        allMatched = false;
+                                        break;
+                                    }
+                                }
+
+                                if (allMatched)
+                                {
+                                    state.OutArena.Add(arenaIndex);
+                                    state.OutSlots.Add(slot);
+                                }
+                            }
+                        }
+                    });
+
+                for (var c = 0; c < candidateIndices.Count; c++)
+                {
+                    if ((c & 255) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var arenaIndex = candidateIndices[c];
+                    var slot = candidateSlots[c];
+
+                    if (emittedArenaIndices != null && emittedArenaIndices.Contains(arenaIndex))
+                    {
+                        continue;
+                    }
+
+                    if (hasUnresolvedEmitted && emittedAssetIds != null && emittedAssetIds.Contains(_arena.GetUniqueId(arenaIndex)))
+                    {
+                        continue;
+                    }
+
+                    var (type, pathId, originId, name, container) = _arena.ExecuteReadLocked(
+                        arenaIndex,
+                        static (view, idx) => (
+                            view.GetType(idx),
+                            view.GetPathId(idx),
+                            view.GetOriginId(idx),
+                            view.GetName(idx),
+                            view.GetContainer(idx)));
+
+                    if (!originNameCache.TryGetValue(originId, out var sourceFile))
+                    {
+                        sourceFile = _arena.GetOrigin(arenaIndex).SerializedFileName;
+                        originNameCache[originId] = sourceFile;
+                    }
+
+                    var score = CommandPaletteViewModel.ScoreAssetFieldsForScan(
+                        name,
+                        AssetItem.GetCachedTypeString(type),
+                        sourceFile,
+                        container,
+                        pathId,
+                        querySpan,
+                        queryTokens,
+                        queryHasDigits,
+                        hasExactPathIdQuery,
+                        exactPathId,
+                        pathIdNeedle);
+                    if (score <= 0)
+                    {
+                        continue;
+                    }
+
+                    var isBookmarked = bookmarkedArenaIndices.Contains(arenaIndex)
+                        || (hasUnresolvedBookmarks && bookmarkedUniqueIds.Contains(_arena.GetUniqueId(arenaIndex)));
+                    if (scope == CommandPaletteScope.Assets && isBookmarked)
+                    {
+                        score += 80;
+                    }
+
+                    matchedTotal++;
+                    PushHeap(heap, (slot, score, nextSequence++, isBookmarked), maxResults);
+                }
+            }
+
+            return matchedTotal;
+        }
+
+        private int ScanAdvanced(
+            string rankingQuery,
+            string[] queryTokens,
+            bool queryHasDigits,
+            bool hasExactPathIdQuery,
+            long exactPathId,
+            AssetAdvancedFilterSpec advancedSpec,
+            ParsedAssetFilterQuery parsed,
+            CommandPaletteScope scope,
+            HashSet<string> bookmarkedUniqueIds,
+            HashSet<int> bookmarkedArenaIndices,
+            bool hasUnresolvedBookmarks,
+            HashSet<string>? emittedAssetIds,
+            HashSet<int>? emittedArenaIndices,
+            bool hasUnresolvedEmitted,
+            int maxResults,
+            PriorityQueue<(int AssetIndex, int Score, int Sequence, bool IsBookmarked), (int Score, int NegSeq)> heap,
+            ref int nextSequence,
+            CancellationToken cancellationToken)
+        {
+            var totalCount = Count;
+            var querySpan = rankingQuery.AsSpan();
+            var pathIdNeedle = queryHasDigits ? rankingQuery : string.Empty;
+
+            var structuredTypes = advancedSpec.GetStructuredTypes();
+            long? effectiveMin = advancedSpec.MinByteSize.HasValue && parsed.MinByteSize.HasValue
+                ? Math.Max(advancedSpec.MinByteSize.Value, parsed.MinByteSize.Value)
+                : advancedSpec.MinByteSize ?? parsed.MinByteSize;
+            long? effectiveMax = advancedSpec.MaxByteSize.HasValue && parsed.MaxByteSize.HasValue
+                ? Math.Min(advancedSpec.MaxByteSize.Value, parsed.MaxByteSize.Value)
+                : advancedSpec.MaxByteSize ?? parsed.MaxByteSize;
+            HashSet<long>? pathIdSet = parsed.PathIds.Count > 0 ? new HashSet<long>(parsed.PathIds) : null;
+            var typeMatchCache = new Dictionary<ClassIDType, bool>(64);
+            var originNameCache = new Dictionary<int, string>(64);
+            var containerNeedles = parsed.ContainerTokens.Count > 0 ? PrepareNeedles(parsed.ContainerTokens) : Array.Empty<PreparedNeedle>();
+            var excludeContainerNeedles = parsed.ExcludeContainerTokens.Count > 0 ? PrepareNeedles(parsed.ExcludeContainerTokens) : Array.Empty<PreparedNeedle>();
+            var containerDirMasks = containerNeedles.Length > 0 ? new bool[containerNeedles.Length][] : Array.Empty<bool[]>();
+            for (var k = 0; k < containerNeedles.Length; k++)
+            {
+                containerDirMasks[k] = _arena.BuildContainerDirMatchMaskNormalized(containerNeedles[k].Chars);
+            }
+
+            var excludeContainerDirMasks = excludeContainerNeedles.Length > 0 ? new bool[excludeContainerNeedles.Length][] : Array.Empty<bool[]>();
+            for (var k = 0; k < excludeContainerNeedles.Length; k++)
+            {
+                excludeContainerDirMasks[k] = _arena.BuildContainerDirMatchMaskNormalized(excludeContainerNeedles[k].Chars);
+            }
+
+            bool requiresFav = advancedSpec.FavoritesOnly || parsed.FavoritesFilter == true;
+            bool excludesFav = parsed.FavoritesFilter == false;
+            bool requiresMod = advancedSpec.ModifiedOnly || parsed.ModifiedFilter == true;
+            bool excludesMod = parsed.ModifiedFilter == false;
+            HashSet<long>? modifiedPathIds = null;
+            if (_modifiedTargets.Count > 0)
+            {
+                modifiedPathIds = new HashSet<long>(_modifiedTargets.Count);
+                foreach (var entry in _modifiedTargets)
+                {
+                    modifiedPathIds.Add(entry.PathId);
+                }
+            }
+
+            var candidateIndices = new List<int>(256);
+            var candidateSlots = new List<int>(256);
+            var matchedTotal = 0;
+            const int chunkSize = 4096;
+
+            for (var chunkStart = 0; chunkStart < totalCount; chunkStart += chunkSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunkEnd = Math.Min(chunkStart + chunkSize, totalCount);
+                candidateIndices.Clear();
+                candidateSlots.Clear();
+
+                _arena.ExecuteReadLocked(
+                    (
+                        Start: chunkStart,
+                        End: chunkEnd,
+                        Indices: _exportableIndices,
+                        Parsed: parsed,
+                        StructuredTypes: structuredTypes,
+                        EffectiveMin: effectiveMin,
+                        EffectiveMax: effectiveMax,
+                        PathIdSet: pathIdSet,
+                        TypeCache: typeMatchCache,
+                        ContainerNeedles: containerNeedles,
+                        ContainerDirMasks: containerDirMasks,
+                        ExcludeContainerNeedles: excludeContainerNeedles,
+                        ExcludeContainerDirMasks: excludeContainerDirMasks,
+                        RequiresFav: requiresFav,
+                        ExcludesFav: excludesFav,
+                        RequiresMod: requiresMod,
+                        BookmarkedIndices: bookmarkedArenaIndices,
+                        HasUnresolvedBookmarks: hasUnresolvedBookmarks,
+                        ModifiedPathIds: modifiedPathIds,
+                        OutArena: candidateIndices,
+                        OutSlots: candidateSlots
+                    ),
+                    static (view, state) =>
+                    {
+                        var arenaCount = view.Count;
+                        for (var slot = state.Start; slot < state.End; slot++)
+                        {
+                            var arenaIndex = state.Indices != null ? state.Indices[slot] : slot;
+                            if ((uint)arenaIndex >= (uint)arenaCount)
+                            {
+                                continue;
+                            }
+
+                            var byteSize = view.GetByteSize(arenaIndex);
+                            if (state.EffectiveMin.HasValue && byteSize < state.EffectiveMin.Value)
+                            {
+                                continue;
+                            }
+
+                            if (state.EffectiveMax.HasValue && byteSize > state.EffectiveMax.Value)
+                            {
+                                continue;
+                            }
+
+                            var pathId = view.GetPathId(arenaIndex);
+                            if (state.PathIdSet != null && !state.PathIdSet.Contains(pathId))
+                            {
+                                continue;
+                            }
+
+                            if (state.RequiresFav && !state.HasUnresolvedBookmarks && !state.BookmarkedIndices.Contains(arenaIndex))
+                            {
+                                continue;
+                            }
+
+                            if (state.ExcludesFav && state.BookmarkedIndices.Contains(arenaIndex))
+                            {
+                                continue;
+                            }
+
+                            if (state.RequiresMod && (state.ModifiedPathIds == null || !state.ModifiedPathIds.Contains(pathId)))
+                            {
+                                continue;
+                            }
+
+                            var type = view.GetType(arenaIndex);
+                            if (!state.TypeCache.TryGetValue(type, out var typeOk))
+                            {
+                                var typeName = AssetItem.GetCachedTypeString(type);
+                                typeOk = (state.StructuredTypes.Count == 0 || MatchesAnyTypeTokenFast(typeName, state.StructuredTypes))
+                                    && (state.Parsed.TypeTokens.Count == 0 || MatchesAnyTypeTokenFast(typeName, state.Parsed.TypeTokens))
+                                    && (state.Parsed.ExcludeTypeTokens.Count == 0 || !MatchesAnyTypeTokenFast(typeName, state.Parsed.ExcludeTypeTokens));
+                                state.TypeCache[type] = typeOk;
+                            }
+
+                            if (!typeOk)
+                            {
+                                continue;
+                            }
+
+                            var containerOk = true;
+                            for (var k = 0; k < state.ContainerNeedles.Length; k++)
+                            {
+                                var cn = state.ContainerNeedles[k];
+                                if (!view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, state.ContainerDirMasks[k], cn.UpperAscii, cn.Chars, cn.IsAscii, cn.CanMatchPureAscii))
+                                {
+                                    containerOk = false;
+                                    break;
+                                }
+                            }
+
+                            if (!containerOk)
+                            {
+                                continue;
+                            }
+
+                            for (var k = 0; k < state.ExcludeContainerNeedles.Length; k++)
+                            {
+                                var cn = state.ExcludeContainerNeedles[k];
+                                if (view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, state.ExcludeContainerDirMasks[k], cn.UpperAscii, cn.Chars, cn.IsAscii, cn.CanMatchPureAscii))
+                                {
+                                    containerOk = false;
+                                    break;
+                                }
+                            }
+
+                            if (!containerOk)
+                            {
+                                continue;
+                            }
+
+                            state.OutArena.Add(arenaIndex);
+                            state.OutSlots.Add(slot);
+                        }
+                    });
+
+                for (var c = 0; c < candidateIndices.Count; c++)
+                {
+                    if ((c & 255) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var arenaIndex = candidateIndices[c];
+                    var slot = candidateSlots[c];
+
+                    if (emittedArenaIndices != null && emittedArenaIndices.Contains(arenaIndex))
+                    {
+                        continue;
+                    }
+
+                    var uniqueId = _arena.GetUniqueId(arenaIndex);
+                    if (hasUnresolvedEmitted && emittedAssetIds != null && emittedAssetIds.Contains(uniqueId))
+                    {
+                        continue;
+                    }
+
+                    var (type, pathId, byteSize, originId, name, container) = _arena.ExecuteReadLocked(
+                        arenaIndex,
+                        static (view, idx) => (
+                            view.GetType(idx),
+                            view.GetPathId(idx),
+                            view.GetByteSize(idx),
+                            view.GetOriginId(idx),
+                            view.GetName(idx),
+                            view.GetContainer(idx)));
+
+                    if (!originNameCache.TryGetValue(originId, out var sourceFile))
+                    {
+                        sourceFile = _arena.GetOrigin(arenaIndex).SerializedFileName;
+                        originNameCache[originId] = sourceFile;
+                    }
+
+                    var isBookmarked = bookmarkedArenaIndices.Contains(arenaIndex)
+                        || (hasUnresolvedBookmarks && bookmarkedUniqueIds.Contains(uniqueId));
+                    var isModified = modifiedPathIds != null
+                        && modifiedPathIds.Contains(pathId)
+                        && IsAssetModified(_modifiedTargets, sourceFile, pathId);
+
+                    if (excludesMod && isModified)
+                    {
+                        continue;
+                    }
+
+                    var typeName = AssetItem.GetCachedTypeString(type);
+                    var target = new AssetFilterTarget(
+                        uniqueId,
+                        name,
+                        typeName,
+                        sourceFile,
+                        container,
+                        pathId,
+                        byteSize,
+                        isBookmarked,
+                        isModified);
+
+                    if (!AssetAdvancedFilterEngine.Matches(advancedSpec, target))
+                    {
+                        continue;
+                    }
+
+                    var score = querySpan.IsEmpty
+                        ? 500
+                        : CommandPaletteViewModel.ScoreAssetFieldsForScan(
+                            name,
+                            typeName,
+                            sourceFile,
+                            container,
+                            pathId,
+                            querySpan,
+                            queryTokens,
+                            queryHasDigits,
+                            hasExactPathIdQuery,
+                            exactPathId,
+                            pathIdNeedle);
+                    if (score <= 0)
+                    {
+                        score = 450;
+                    }
+
+                    if (scope == CommandPaletteScope.Assets && isBookmarked)
+                    {
+                        score += 80;
+                    }
+
+                    matchedTotal++;
+                    PushHeap(heap, (slot, score, nextSequence++, isBookmarked), maxResults);
+                }
+            }
+
+            return matchedTotal;
+        }
+
+        private sealed class ScanUtf8Scratch : IDisposable
+        {
+            private byte[]? _utf8Buffer = ArrayPool<byte>.Shared.Rent(512);
+            private char[]? _charBuffer = ArrayPool<char>.Shared.Rent(512);
+
+            private byte[] EnsureUtf8Capacity(int required)
+            {
+                var buffer = _utf8Buffer!;
+                if (buffer.Length >= required)
+                {
+                    return buffer;
+                }
+
+                var next = ArrayPool<byte>.Shared.Rent(required);
+                ArrayPool<byte>.Shared.Return(buffer);
+                _utf8Buffer = next;
+                return next;
+            }
+
+            private char[] EnsureCharCapacity(int required)
+            {
+                var buffer = _charBuffer!;
+                if (buffer.Length >= required)
+                {
+                    return buffer;
+                }
+
+                var next = ArrayPool<char>.Shared.Rent(required);
+                ArrayPool<char>.Shared.Return(buffer);
+                _charBuffer = next;
+                return next;
+            }
+
+            public ReadOnlySpan<char> DecodeUtf8(ReadOnlySpan<byte> utf8)
+            {
+                if (utf8.IsEmpty)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                var charCount = Encoding.UTF8.GetCharCount(utf8);
+                var chars = EnsureCharCapacity(charCount);
+                var written = Encoding.UTF8.GetChars(utf8, chars.AsSpan(0, charCount));
+                return chars.AsSpan(0, written);
+            }
+
+            public ReadOnlySpan<char> DecodeContainerDir(AssetIndexArena.ArenaReadView view, int dirId)
+            {
+                if (dirId <= 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                var dirLen = view.GetContainerDirUtf8Length(dirId);
+                if (dirLen <= 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                var utf8 = EnsureUtf8Capacity(dirLen);
+                var copied = view.CopyContainerDirUtf8(dirId, utf8.AsSpan(0, dirLen));
+                if (copied <= 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                return DecodeUtf8(utf8.AsSpan(0, copied));
+            }
+
+            public ReadOnlySpan<char> DecodeContainer(AssetIndexArena.ArenaReadView view, int arenaIndex, int dirId)
+            {
+                var leafUtf8 = view.GetContainerLeafUtf8(arenaIndex);
+                var dirLen = dirId > 0 ? view.GetContainerDirUtf8Length(dirId) : 0;
+                if (dirLen <= 0)
+                {
+                    return DecodeUtf8(leafUtf8);
+                }
+
+                var totalLen = checked(dirLen + leafUtf8.Length);
+                var utf8 = EnsureUtf8Capacity(totalLen);
+                var copied = view.CopyContainerDirUtf8(dirId, utf8.AsSpan(0, dirLen));
+                if (copied != dirLen)
+                {
+                    return view.GetContainer(arenaIndex).AsSpan();
+                }
+
+                if (!leafUtf8.IsEmpty)
+                {
+                    leafUtf8.CopyTo(utf8.AsSpan(copied, leafUtf8.Length));
+                }
+
+                return DecodeUtf8(utf8.AsSpan(0, copied + leafUtf8.Length));
+            }
+
+            public void Dispose()
+            {
+                var utf8 = _utf8Buffer;
+                _utf8Buffer = null;
+                if (utf8 != null)
+                {
+                    ArrayPool<byte>.Shared.Return(utf8);
+                }
+
+                var chars = _charBuffer;
+                _charBuffer = null;
+                if (chars != null)
+                {
+                    ArrayPool<char>.Shared.Return(chars);
+                }
+            }
+        }
+
+        private readonly struct PreparedNeedle
+        {
+            public readonly string Text;
+            public readonly char[] Chars;
+            public readonly byte[] UpperAscii;
+            public readonly bool IsAscii;
+            public readonly bool CanMatchPureAscii;
+            public readonly bool HasDigits;
+
+            public PreparedNeedle(string text)
+            {
+                Text = text;
+                Chars = text.ToCharArray();
+                IsAscii = Ascii.IsValid(Chars);
+                CanMatchPureAscii = IsAscii || AssetIndexArena.CanNeedleMatchPureAscii(Chars);
+                if (IsAscii)
+                {
+                    UpperAscii = new byte[Chars.Length];
+                    for (var i = 0; i < Chars.Length; i++)
+                    {
+                        var ch = Chars[i];
+                        UpperAscii[i] = (byte)(ch is >= 'a' and <= 'z' ? ch - ('a' - 'A') : ch);
+                    }
+                }
+                else
+                {
+                    UpperAscii = Array.Empty<byte>();
+                }
+
+                var hasDigits = false;
+                for (var i = 0; i < Chars.Length; i++)
+                {
+                    if (Chars[i] is >= '0' and <= '9')
+                    {
+                        hasDigits = true;
+                        break;
+                    }
+                }
+
+                HasDigits = hasDigits;
+            }
+        }
+
+        private static PreparedNeedle[] PrepareNeedles(IReadOnlyList<string> tokens)
+        {
+            var prepared = new PreparedNeedle[tokens.Count];
+            for (var i = 0; i < tokens.Count; i++)
+            {
+                prepared[i] = new PreparedNeedle(tokens[i]);
+            }
+
+            return prepared;
+        }
+
+        private static int GetOrComputeTypeScore(
+            ClassIDType type,
+            PreparedNeedle[] tokens,
+            Dictionary<ClassIDType, int> cache)
+        {
+            if (cache.TryGetValue(type, out var cached))
+            {
+                return cached;
+            }
+
+            var typeName = AssetItem.GetCachedTypeString(type);
+            var score = typeName.AsSpan().IndexOf(tokens[0].Chars, StringComparison.OrdinalIgnoreCase) >= 0 ? 1 : 0;
+            cache[type] = score;
+            return score;
+        }
+
+        private static int GetOrComputeOriginScore(
+            AssetIndexArena.ArenaReadView view,
+            int arenaIndex,
+            int originId,
+            PreparedNeedle[] tokens,
+            Dictionary<int, int> scoreCache,
+            Dictionary<int, string> nameCache)
+        {
+            if (scoreCache.TryGetValue(originId, out var cached))
+            {
+                return cached;
+            }
+
+            if (!nameCache.TryGetValue(originId, out var sourceFile))
+            {
+                sourceFile = view.GetOrigin(arenaIndex).SerializedFileName;
+                nameCache[originId] = sourceFile;
+            }
+
+            var score = sourceFile.AsSpan().IndexOf(tokens[0].Chars, StringComparison.OrdinalIgnoreCase) >= 0 ? 1 : 0;
+            scoreCache[originId] = score;
+            return score;
+        }
+
+        private static bool TokenMatchesTypeOrOrigin(
+            AssetIndexArena.ArenaReadView view,
+            int arenaIndex,
+            ClassIDType type,
+            int originId,
+            PreparedNeedle token,
+            Dictionary<int, string> originNameCache)
+        {
+            if (AssetItem.GetCachedTypeString(type).AsSpan().IndexOf(token.Chars, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            if (!originNameCache.TryGetValue(originId, out var sourceFile))
+            {
+                sourceFile = view.GetOrigin(arenaIndex).SerializedFileName;
+                originNameCache[originId] = sourceFile;
+            }
+
+            return sourceFile.AsSpan().IndexOf(token.Chars, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static void PushHeap(
+            PriorityQueue<(int AssetIndex, int Score, int Sequence, bool IsBookmarked), (int Score, int NegSeq)> heap,
+            (int AssetIndex, int Score, int Sequence, bool IsBookmarked) item,
+            int limit)
+        {
+            var key = (item.Score, -item.Sequence);
+            if (heap.Count < limit)
+            {
+                heap.Enqueue(item, key);
+                return;
+            }
+
+            if (heap.TryPeek(out _, out var worst) && key.CompareTo(worst) > 0)
+            {
+                heap.DequeueEnqueue(item, key);
+            }
+        }
 
         private void EnsureRowMetadata(int arenaIndex)
         {

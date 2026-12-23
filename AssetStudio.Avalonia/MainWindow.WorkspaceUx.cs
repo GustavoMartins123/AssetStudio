@@ -81,15 +81,19 @@ public partial class MainWindow : IWorkspaceHost
         CommandPaletteSelectionResult? selection;
         if (IsVisible)
         {
-            selection = await window.ShowDialog<CommandPaletteSelectionResult?>(this);
+            using (vm)
+            {
+                selection = await window.ShowDialog<CommandPaletteSelectionResult?>(this);
+                selection ??= vm.Result;
+            }
         }
         else
         {
+            window.Closed += (_, _) => vm.Dispose();
             window.Show();
             return;
         }
 
-        selection ??= vm.Result;
         if (selection == null || selection.Kind == CommandPaletteResultKind.Cancelled || IsWindowClosingOrClosed)
         {
             return;

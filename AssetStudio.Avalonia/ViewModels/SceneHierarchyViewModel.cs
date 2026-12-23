@@ -22,12 +22,21 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _suppressVisibleContainerRebuild;
 
         private IReadOnlyList<GameObjectNode> _rootNodesSource = Array.Empty<GameObjectNode>();
+        private long _treeStructureVersion;
         private GameObjectNode[]? _appliedMatches;
         private string? _activeOrCachedQuery;
 
         private VirtualContainerTreeIndex? _containerIndex;
         private CancellationTokenSource? _containerFilterCts;
         private long _containerFilterRequestId;
+        private string _activeContainerSearchQuery = string.Empty;
+        private int _activeContainerSearchTotalMatches;
+        private int _activeContainerSearchDisplayedMatches;
+        private ContainerTreeNode? _activeContainerSearchLoadMoreNode;
+        private bool _isLoadingMoreContainerSearchMatches;
+        private string _loadingMoreContainerSearchQuery = string.Empty;
+        private int _loadingMoreContainerSearchLimit;
+        private long _containerSearchLoadMoreId;
 
         private SceneHierarchyViewMode _activeMode = SceneHierarchyViewMode.Scenes;
         private string _searchQuery = string.Empty;
@@ -219,6 +228,21 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _isFilteringContainers, value);
         }
 
+        public bool HasMoreContainerSearchMatches
+        {
+            get
+            {
+                lock (_stateLock)
+                {
+                    return HasMoreContainerSearchMatchesLocked();
+                }
+            }
+        }
+
+        private bool HasMoreContainerSearchMatchesLocked() =>
+            !string.IsNullOrEmpty(_activeContainerSearchQuery)
+            && _activeContainerSearchTotalMatches > _activeContainerSearchDisplayedMatches;
+
         public bool CanLoadSelectedScene =>
             _selectedNode is { IsLazySceneRoot: true, IsSceneLoaded: false, IsSceneLoading: false };
 
@@ -371,6 +395,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 lock (_stateLock)
                 {
                     _rootNodesSource = effectiveRoots;
+                    Interlocked.Increment(ref _treeStructureVersion);
                     _realGeometrySceneCount = realGeometrySceneCount;
                     IsLazyMode = isLazyMode;
                     InvalidateSearchStateLocked(clearStatus: true);
@@ -417,8 +442,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
             foreach (var oldNode in _observedVisibleNodes)
             {
-                oldNode.ExpansionChanged -= OnObservedNodeStructureChanged;
-                oldNode.ChildrenChanged -= OnObservedNodeStructureChanged;
+                oldNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
+                oldNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
             }
             _observedVisibleNodes.Clear();
 
@@ -446,8 +471,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     flat.Add(node);
                     if (_observedVisibleNodes.Add(node))
                     {
-                        node.ExpansionChanged += OnObservedNodeStructureChanged;
-                        node.ChildrenChanged += OnObservedNodeStructureChanged;
+                        node.ExpansionChanged += OnObservedNodeExpansionChanged;
+                        node.ChildrenChanged += OnObservedNodeChildrenChanged;
                     }
 
                     if (node.IsExpanded && node.ChildCount > 0)
@@ -489,7 +514,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        private void OnObservedNodeStructureChanged(GameObjectNode _)
+        private void OnObservedNodeExpansionChanged(GameObjectNode _)
         {
             if (_suppressVisibleRebuild)
             {
@@ -500,7 +525,34 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 lock (_stateLock)
                 {
+                    if (_disposed)
+                    {
+                        return;
+                    }
                     RebuildVisibleNodesInternal();
+                }
+            });
+        }
+
+        private void OnObservedNodeChildrenChanged(GameObjectNode _)
+        {
+            Interlocked.Increment(ref _treeStructureVersion);
+            _searchSession.NotifyStructureChanged();
+
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    InvalidateSearchStateLocked(clearStatus: false);
+                    if (!_suppressVisibleRebuild)
+                    {
+                        RebuildVisibleNodesInternal();
+                    }
                 }
             });
         }
@@ -510,25 +562,29 @@ namespace AssetStudio.Avalonia.ViewModels
             CancelActiveContainerFilter();
             _dispatchToUi(() =>
             {
-                _containerIndex = index;
-                IsFilteringContainers = false;
-                SelectedContainerNode = null;
-
-                if (index == null || index.RootFolderCount == 0)
+                lock (_stateLock)
                 {
-                    if (ContainerNodes.Count > 0)
+                    _containerIndex = index;
+                    ClearActiveContainerSearchStateLocked();
+                    IsFilteringContainers = false;
+                    SelectedContainerNode = null;
+
+                    if (index == null || index.RootFolderCount == 0)
                     {
-                        ContainerNodes.Clear();
+                        if (ContainerNodes.Count > 0)
+                        {
+                            ContainerNodes.Clear();
+                        }
                     }
-                }
-                else
-                {
-                    var roots = index.CreateRootNodes(0, HandleContainerFolderExpanded);
-                    ContainerNodes.ReplaceAll(roots);
-                }
+                    else
+                    {
+                        var roots = index.CreateRootNodes(0, HandleContainerFolderExpanded);
+                        ContainerNodes.ReplaceAll(roots);
+                    }
 
-                RebuildVisibleContainerNodesInternal();
-                UpdateModeSummaryText();
+                    RebuildVisibleContainerNodesInternal();
+                    UpdateModeSummaryText();
+                }
             });
         }
 
@@ -624,14 +680,44 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool TryLoadMoreContainerNodes(ContainerTreeNode? loadMoreNode)
         {
-            if (loadMoreNode == null || !loadMoreNode.IsLoadMoreNode || _containerIndex == null)
+            if (loadMoreNode == null || !loadMoreNode.IsLoadMoreNode)
             {
                 return false;
             }
 
+            bool isSearchLoadMore;
+            bool canLoadMoreSearch;
+            VirtualContainerTreeIndex? containerIndex;
+            lock (_stateLock)
+            {
+                containerIndex = _containerIndex;
+                isSearchLoadMore = ReferenceEquals(loadMoreNode, _activeContainerSearchLoadMoreNode);
+                canLoadMoreSearch = isSearchLoadMore
+                    && HasMoreContainerSearchMatchesLocked()
+                    && !_isLoadingMoreContainerSearchMatches;
+            }
+
+            if (containerIndex == null)
+            {
+                return false;
+            }
+
+            if (isSearchLoadMore)
+            {
+                if (!canLoadMoreSearch)
+                {
+                    return false;
+                }
+
+                AssetStudio.AsyncTaskObserver.Observe(
+                    TryLoadMoreContainerSearchMatchesAsync(),
+                    "load-more-container-search-matches");
+                return true;
+            }
+
             if (loadMoreNode.Parent == null)
             {
-                var nextPage = _containerIndex.CreateRootNodes(loadMoreNode.NextPageStartIndex, HandleContainerFolderExpanded);
+                var nextPage = containerIndex.CreateRootNodes(loadMoreNode.NextPageStartIndex, HandleContainerFolderExpanded);
                 if (nextPage.Count == 0)
                 {
                     return false;
@@ -653,7 +739,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var parent = loadMoreNode.Parent;
-            var nextChildren = _containerIndex.LoadNextFolderPage(parent, loadMoreNode.NextPageStartIndex, HandleContainerFolderExpanded);
+            var nextChildren = containerIndex.LoadNextFolderPage(parent, loadMoreNode.NextPageStartIndex, HandleContainerFolderExpanded);
             if (nextChildren.Count == 0)
             {
                 return false;
@@ -674,11 +760,65 @@ namespace AssetStudio.Avalonia.ViewModels
             return true;
         }
 
+        public async Task<ContainerSearchResult> TryLoadMoreContainerSearchMatchesAsync(
+            int additionalMatches = SceneHierarchyBuilderService.DefaultContainerSearchCap)
+        {
+            string query;
+            int nextLimit;
+            long loadMoreId;
+            lock (_stateLock)
+            {
+                query = _activeContainerSearchQuery;
+                var displayed = _activeContainerSearchDisplayedMatches;
+                var total = _activeContainerSearchTotalMatches;
+                if (string.IsNullOrEmpty(query) || displayed >= total)
+                {
+                    return new ContainerSearchResult();
+                }
+
+                var increment = additionalMatches > 0 ? additionalMatches : SceneHierarchyBuilderService.DefaultContainerSearchCap;
+                nextLimit = (int)Math.Min(int.MaxValue, (long)displayed + increment);
+                if (_isLoadingMoreContainerSearchMatches
+                    && string.Equals(_loadingMoreContainerSearchQuery, query, StringComparison.Ordinal)
+                    && _loadingMoreContainerSearchLimit == nextLimit)
+                {
+                    return new ContainerSearchResult();
+                }
+
+                _isLoadingMoreContainerSearchMatches = true;
+                _loadingMoreContainerSearchQuery = query;
+                _loadingMoreContainerSearchLimit = nextLimit;
+                loadMoreId = ++_containerSearchLoadMoreId;
+            }
+
+            try
+            {
+                return await FilterContainersAsync(query, nextLimit).ConfigureAwait(true);
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    if (loadMoreId == _containerSearchLoadMoreId)
+                    {
+                        _isLoadingMoreContainerSearchMatches = false;
+                        _loadingMoreContainerSearchQuery = string.Empty;
+                        _loadingMoreContainerSearchLimit = 0;
+                    }
+                }
+            }
+        }
+
         public async Task<ContainerSearchResult> FilterContainersAsync(
             string? query,
             int maxLeafMatches = SceneHierarchyBuilderService.DefaultContainerSearchCap)
         {
-            var indexSnapshot = _containerIndex;
+            VirtualContainerTreeIndex? indexSnapshot;
+            lock (_stateLock)
+            {
+                indexSnapshot = _containerIndex;
+            }
+
             var trimmed = query?.Trim() ?? string.Empty;
 
             CancelActiveContainerFilter();
@@ -703,7 +843,7 @@ namespace AssetStudio.Avalonia.ViewModels
             long requestId;
             lock (_stateLock)
             {
-                if (_disposed)
+                if (_disposed || !ReferenceEquals(indexSnapshot, _containerIndex))
                 {
                     cts.Dispose();
                     return new ContainerSearchResult();
@@ -719,8 +859,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 var token = cts.Token;
                 _dispatchToUi(() =>
                 {
-                    IsFilteringContainers = true;
-                    SearchStatusText = $"Filtering containers for '{trimmed}'...";
+                    lock (_stateLock)
+                    {
+                        if (_disposed || requestId != _containerFilterRequestId || !ReferenceEquals(indexSnapshot, _containerIndex))
+                        {
+                            return;
+                        }
+
+                        IsFilteringContainers = true;
+                        SearchStatusText = $"Filtering containers for '{trimmed}'...";
+                    }
                 });
 
                 result = await Task.Run(() => indexSnapshot.Search(trimmed, maxLeafMatches, token), token).ConfigureAwait(true);
@@ -749,27 +897,67 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _dispatchToUi(() =>
             {
-                IsFilteringContainers = false;
-                if (result.RootNodes.Count == 0)
+                lock (_stateLock)
                 {
-                    if (ContainerNodes.Count > 0)
+                    if (_disposed || requestId != _containerFilterRequestId || !ReferenceEquals(indexSnapshot, _containerIndex))
                     {
-                        ContainerNodes.Clear();
+                        return;
                     }
-                    SearchStatusText = $"No container match for '{trimmed}'.";
-                    ModeSummaryText = $"0 matches for '{trimmed}'";
+
+                    IsFilteringContainers = false;
+                    if (result.RootNodes.Count == 0)
+                    {
+                        ClearActiveContainerSearchStateLocked();
+                        if (ContainerNodes.Count > 0)
+                        {
+                            ContainerNodes.Clear();
+                        }
+                        SearchStatusText = $"No container match for '{trimmed}'.";
+                        ModeSummaryText = $"0 matches for '{trimmed}'";
+                    }
+                    else
+                    {
+                        var hadMore = HasMoreContainerSearchMatchesLocked();
+                        _activeContainerSearchQuery = trimmed;
+                        _activeContainerSearchTotalMatches = result.TotalMatchedAssets;
+                        _activeContainerSearchDisplayedMatches = result.DisplayedMatchedAssets;
+                        if (result.WasTruncated)
+                        {
+                            var remaining = result.TotalMatchedAssets - result.DisplayedMatchedAssets;
+                            var loadMore = new ContainerTreeNode(
+                                name: string.Create(CultureInfo.InvariantCulture, $"Load more matches ({remaining:N0} remaining)"),
+                                fullPath: string.Empty,
+                                isFolder: false,
+                                totalAssetCount: remaining,
+                                isLoadMoreNode: true,
+                                depth: 0,
+                                nextPageStartIndex: result.DisplayedMatchedAssets);
+                            _activeContainerSearchLoadMoreNode = loadMore;
+                            var nodesWithLoadMore = new List<ContainerTreeNode>(result.RootNodes.Count + 1);
+                            nodesWithLoadMore.AddRange(result.RootNodes);
+                            nodesWithLoadMore.Add(loadMore);
+                            ContainerNodes.ReplaceAll(nodesWithLoadMore);
+                        }
+                        else
+                        {
+                            _activeContainerSearchLoadMoreNode = null;
+                            ContainerNodes.ReplaceAll(result.RootNodes);
+                        }
+
+                        if (hadMore != HasMoreContainerSearchMatchesLocked())
+                        {
+                            OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
+                        }
+
+                        SearchStatusText = result.WasTruncated
+                            ? string.Create(CultureInfo.InvariantCulture, $"Showing {result.DisplayedMatchedAssets:N0} of {result.TotalMatchedAssets:N0} container matches for '{trimmed}'.")
+                            : string.Create(CultureInfo.InvariantCulture, $"Found {result.TotalMatchedAssets:N0} container {(result.TotalMatchedAssets == 1 ? "match" : "matches")} for '{trimmed}'.");
+                        ModeSummaryText = result.WasTruncated
+                            ? string.Create(CultureInfo.InvariantCulture, $"{result.DisplayedMatchedAssets:N0}/{result.TotalMatchedAssets:N0} matches")
+                            : string.Create(CultureInfo.InvariantCulture, $"{result.TotalMatchedAssets:N0} {(result.TotalMatchedAssets == 1 ? "match" : "matches")}");
+                    }
+                    RebuildVisibleContainerNodesInternal();
                 }
-                else
-                {
-                    ContainerNodes.ReplaceAll(result.RootNodes);
-                    SearchStatusText = result.WasTruncated
-                        ? string.Create(CultureInfo.InvariantCulture, $"Showing {result.DisplayedMatchedAssets:N0} of {result.TotalMatchedAssets:N0} container matches for '{trimmed}'.")
-                        : string.Create(CultureInfo.InvariantCulture, $"Found {result.TotalMatchedAssets:N0} container {(result.TotalMatchedAssets == 1 ? "match" : "matches")} for '{trimmed}'.");
-                    ModeSummaryText = result.WasTruncated
-                        ? string.Create(CultureInfo.InvariantCulture, $"{result.DisplayedMatchedAssets:N0}/{result.TotalMatchedAssets:N0} matches")
-                        : string.Create(CultureInfo.InvariantCulture, $"{result.TotalMatchedAssets:N0} {(result.TotalMatchedAssets == 1 ? "match" : "matches")}");
-                }
-                RebuildVisibleContainerNodesInternal();
             });
 
             return result;
@@ -777,25 +965,46 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ClearContainerFilter()
         {
-            CancelActiveContainerFilter();
-            var indexSnapshot = _containerIndex;
-            _dispatchToUi(() =>
+            long requestId;
+            VirtualContainerTreeIndex? indexSnapshot;
+            lock (_stateLock)
             {
-                IsFilteringContainers = false;
-                if (indexSnapshot == null || indexSnapshot.RootFolderCount == 0)
+                CancelActiveContainerFilterLocked();
+                if (_disposed)
                 {
-                    if (ContainerNodes.Count > 0)
-                    {
-                        ContainerNodes.Clear();
-                    }
-                }
-                else
-                {
-                    ContainerNodes.ReplaceAll(indexSnapshot.CreateRootNodes(0, HandleContainerFolderExpanded));
+                    return;
                 }
 
-                RebuildVisibleContainerNodesInternal();
-                UpdateModeSummaryText();
+                requestId = _containerFilterRequestId;
+                indexSnapshot = _containerIndex;
+            }
+
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    if (_disposed || requestId != _containerFilterRequestId || !ReferenceEquals(indexSnapshot, _containerIndex))
+                    {
+                        return;
+                    }
+
+                    ClearActiveContainerSearchStateLocked();
+                    IsFilteringContainers = false;
+                    if (indexSnapshot == null || indexSnapshot.RootFolderCount == 0)
+                    {
+                        if (ContainerNodes.Count > 0)
+                        {
+                            ContainerNodes.Clear();
+                        }
+                    }
+                    else
+                    {
+                        ContainerNodes.ReplaceAll(indexSnapshot.CreateRootNodes(0, HandleContainerFolderExpanded));
+                    }
+
+                    RebuildVisibleContainerNodesInternal();
+                    UpdateModeSummaryText();
+                }
             });
         }
 
@@ -852,6 +1061,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 if (!sameReference || !sameCount)
                 {
+                    Interlocked.Increment(ref _treeStructureVersion);
+                    _searchSession.NotifyStructureChanged();
                     _appliedMatches = null;
                     _activeOrCachedQuery = null;
                     _nextMatchZeroBasedIndex = 0;
@@ -870,7 +1081,15 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            return _searchSession.TryGetCached(_rootNodesSource, query.Trim(), out matches);
+            IReadOnlyList<GameObjectNode> rootsSnapshot;
+            long sessionVersionSnapshot;
+            lock (_stateLock)
+            {
+                rootsSnapshot = _rootNodesSource;
+                sessionVersionSnapshot = _searchSession.CurrentStructureVersion;
+            }
+
+            return _searchSession.TryGetCached(rootsSnapshot, query.Trim(), sessionVersionSnapshot, out matches);
         }
 
         public Task<GameObjectNode?> SearchNextAsync(string? query = null)
@@ -887,6 +1106,8 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             string trimmedQuery;
             IReadOnlyList<GameObjectNode> rootsSnapshot;
+            long structureVersionSnapshot;
+            long sessionVersionSnapshot;
 
             lock (_stateLock)
             {
@@ -926,6 +1147,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 rootsSnapshot = _rootNodesSource;
+                structureVersionSnapshot = Volatile.Read(ref _treeStructureVersion);
+                sessionVersionSnapshot = _searchSession.CurrentStructureVersion;
                 TotalRootCount = rootsSnapshot.Count;
             }
 
@@ -934,25 +1157,44 @@ namespace AssetStudio.Avalonia.ViewModels
                 return null;
             }
 
-            if (!_searchSession.TryGetCached(rootsSnapshot, trimmedQuery, out var matches))
+            if (!_searchSession.TryGetCached(rootsSnapshot, trimmedQuery, sessionVersionSnapshot, out var matches))
             {
                 _dispatchToUi(() =>
                 {
-                    IsSearching = true;
-                    SearchStatusText = $"Searching scene hierarchy for '{trimmedQuery}'...";
+                    lock (_stateLock)
+                    {
+                        if (_disposed
+                            || structureVersionSnapshot != Volatile.Read(ref _treeStructureVersion)
+                            || sessionVersionSnapshot != _searchSession.CurrentStructureVersion
+                            || !ReferenceEquals(rootsSnapshot, _rootNodesSource)
+                            || !string.Equals(trimmedQuery, _searchQuery.Trim(), StringComparison.Ordinal))
+                        {
+                            return;
+                        }
+
+                        IsSearching = true;
+                        SearchStatusText = $"Searching scene hierarchy for '{trimmedQuery}'...";
+                    }
                 });
 
                 GameObjectNode[]? searched;
                 try
                 {
-                    searched = await _searchSession.SearchAsync(rootsSnapshot, trimmedQuery).ConfigureAwait(true);
+                    searched = await _searchSession.SearchAsync(rootsSnapshot, trimmedQuery, sessionVersionSnapshot).ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
                     _dispatchToUi(() =>
                     {
-                        IsSearching = _searchSession.IsSearching;
-                        SearchStatusText = $"Scene hierarchy search failed: {ex.Message}";
+                        lock (_stateLock)
+                        {
+                            if (_disposed)
+                            {
+                                return;
+                            }
+                            IsSearching = _searchSession.IsSearching;
+                            SearchStatusText = $"Scene hierarchy search failed: {ex.Message}";
+                        }
                     });
                     return null;
                 }
@@ -961,6 +1203,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 lock (_stateLock)
                 {
                     isStillCurrent = searched != null
+                        && !_disposed
+                        && structureVersionSnapshot == Volatile.Read(ref _treeStructureVersion)
+                        && sessionVersionSnapshot == _searchSession.CurrentStructureVersion
                         && ReferenceEquals(rootsSnapshot, _rootNodesSource)
                         && rootsSnapshot.Count == _rootNodesSource.Count
                         && string.Equals(trimmedQuery, _searchQuery.Trim(), StringComparison.Ordinal);
@@ -984,6 +1229,22 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 lock (_stateLock)
                 {
+                    if (_disposed
+                        || structureVersionSnapshot != Volatile.Read(ref _treeStructureVersion)
+                        || sessionVersionSnapshot != _searchSession.CurrentStructureVersion
+                        || !ReferenceEquals(rootsSnapshot, _rootNodesSource)
+                        || rootsSnapshot.Count != _rootNodesSource.Count
+                        || !string.Equals(trimmedQuery, _searchQuery.Trim(), StringComparison.Ordinal))
+                    {
+                        _wasLastSearchSuperseded = true;
+                        if (!_searchSession.IsSearching)
+                        {
+                            IsSearching = false;
+                        }
+                        selectedMatch = null;
+                        return;
+                    }
+
                     IsSearching = false;
                     ApplyMatchesLocked(matches, trimmedQuery);
 
@@ -1242,7 +1503,9 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
 
                     _rootNodesSource = Array.Empty<GameObjectNode>();
+                    Interlocked.Increment(ref _treeStructureVersion);
                     _containerIndex = null;
+                    ClearActiveContainerSearchStateLocked();
                     _realGeometrySceneCount = 0;
                     InvalidateSearchStateLocked(clearStatus: true);
                     if (Nodes.Count > 0)
@@ -1252,8 +1515,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
                     foreach (var oldNode in _observedVisibleNodes)
                     {
-                        oldNode.ExpansionChanged -= OnObservedNodeStructureChanged;
-                        oldNode.ChildrenChanged -= OnObservedNodeStructureChanged;
+                        oldNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
+                        oldNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
                     }
                     _observedVisibleNodes.Clear();
                     if (VisibleNodes.Count > 0)
@@ -1430,6 +1693,22 @@ namespace AssetStudio.Avalonia.ViewModels
             lock (_stateLock)
             {
                 CancelActiveContainerFilterLocked();
+            }
+        }
+
+        private void ClearActiveContainerSearchStateLocked()
+        {
+            var hadMore = HasMoreContainerSearchMatchesLocked();
+            _activeContainerSearchQuery = string.Empty;
+            _activeContainerSearchTotalMatches = 0;
+            _activeContainerSearchDisplayedMatches = 0;
+            _activeContainerSearchLoadMoreNode = null;
+            _isLoadingMoreContainerSearchMatches = false;
+            _loadingMoreContainerSearchQuery = string.Empty;
+            _loadingMoreContainerSearchLimit = 0;
+            if (hadMore)
+            {
+                OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
             }
         }
 
