@@ -73,7 +73,7 @@ namespace AssetStudio
         public QuaternionCurve(ObjectReader reader)
         {
             curve = new AnimationCurve<Quaternion>(reader, reader.ReadQuaternion);
-            path = reader.ReadAlignedString();
+            path = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
         }
     }
 
@@ -380,7 +380,7 @@ namespace AssetStudio
 
         public CompressedAnimationCurve(ObjectReader reader)
         {
-            m_Path = reader.ReadAlignedString();
+            m_Path = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             m_Times = new PackedIntVector(reader);
             m_Values = new PackedQuatVector(reader);
             m_Slopes = new PackedFloatVector(reader);
@@ -399,7 +399,7 @@ namespace AssetStudio
         public Vector3Curve(ObjectReader reader)
         {
             curve = new AnimationCurve<Vector3>(reader, reader.ReadVector3);
-            path = reader.ReadAlignedString();
+            path = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
         }
     }
 
@@ -421,8 +421,8 @@ namespace AssetStudio
         {
             var version = reader.version;
             curve = new AnimationCurve<float>(reader, reader.ReadSingle);
-            attribute = reader.ReadAlignedString();
-            path = reader.ReadAlignedString();
+            attribute = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            path = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             classID = (ClassIDType)reader.ReadInt32();
             script = new PPtr<MonoScript>(reader);
             if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 2)) //2022.2 and up
@@ -465,8 +465,8 @@ namespace AssetStudio
             reader.CheckArrayLength(count, 8);
             Keys = new (float, int)[count];
             for (int i = 0; i < count; i++) Keys[i] = (reader.ReadSingle(), reader.ReadInt32());
-            Attribute = reader.ReadAlignedString();
-            Path = reader.ReadAlignedString();
+            Attribute = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            Path = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             ClassId = (ClassIDType)reader.ReadInt32();
             Script = new PPtr<MonoScript>(reader);
             Flags = reader.ReadInt32();
@@ -495,8 +495,8 @@ namespace AssetStudio
                 curve[i] = new PPtrKeyframe(reader);
             }
 
-            attribute = reader.ReadAlignedString();
-            path = reader.ReadAlignedString();
+            attribute = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            path = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             classID = reader.ReadInt32();
             script = new PPtr<MonoScript>(reader);
             if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 2)) //2022.2 and up
@@ -1541,8 +1541,8 @@ namespace AssetStudio
             var version = reader.version;
 
             time = reader.ReadSingle();
-            functionName = reader.ReadAlignedString();
-            data = reader.ReadAlignedString();
+            functionName = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            data = reader.ReadAlignedStringInterned(SessionStringCategory.General);
             objectReferenceParameter = new PPtr<Object>(reader);
             floatParameter = reader.ReadSingle();
             if (version[0] >= 3) //3 and up
@@ -1578,7 +1578,7 @@ namespace AssetStudio
 
         public TuanjieAnimationInterval(ObjectReader reader)
         {
-            name = reader.ReadAlignedString();
+            name = reader.ReadAlignedStringInterned(SessionStringCategory.AssetName);
             startTime = reader.ReadSingle();
             endTime = reader.ReadSingle();
             motionWarpModifierType = reader.ReadInt32();
@@ -2285,7 +2285,7 @@ namespace AssetStudio
                             idx => { int tmp = idx; return TypeTreeLayoutHelper.ReadQuaternion(nodes, nextSibling, reader, ref tmp, depth: 5); },
                             depth: 3);
                         break;
-                    case "path": qc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "path": qc.path = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.BoneName); break;
                     default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
                 }
             }
@@ -2309,7 +2309,7 @@ namespace AssetStudio
                             idx => { int tmp = idx; return TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref tmp, depth: 5); },
                             depth: 3);
                         break;
-                    case "path": vc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "path": vc.path = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.BoneName); break;
                     default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
                 }
             }
@@ -2333,8 +2333,8 @@ namespace AssetStudio
                             idx => { int tmp = idx; return TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref tmp, depth: 5); },
                             depth: 3);
                         break;
-                    case "attribute": fc.attribute = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
-                    case "path": fc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "attribute": fc.attribute = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.PropertyName); break;
+                    case "path": fc.path = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.BoneName); break;
                     case "classID": fc.classID = (ClassIDType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
                     case "script": fc.script = TypeTreeLayoutHelper.ReadPPtr<MonoScript>(nodes, nextSibling, reader, ref c, assetsFile, depth: 3); break;
                     case "flags": fc.flags = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
@@ -2383,8 +2383,8 @@ namespace AssetStudio
                             minElementBytes: 12,
                             depth: 3);
                         break;
-                    case "attribute": pc.attribute = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
-                    case "path": pc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "attribute": pc.attribute = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.PropertyName); break;
+                    case "path": pc.path = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.BoneName); break;
                     case "classID": pc.classID = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
                     case "script": pc.script = TypeTreeLayoutHelper.ReadPPtr<MonoScript>(nodes, nextSibling, reader, ref c, assetsFile, depth: 3); break;
                     case "flags": pc.flags = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
@@ -2405,7 +2405,7 @@ namespace AssetStudio
             {
                 switch (nodes[c].m_Name)
                 {
-                    case "m_Path": cac.m_Path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "m_Path": cac.m_Path = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3), SessionStringCategory.BoneName); break;
                     case "m_Times": cac.m_Times = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref c); break;
                     case "m_Values": cac.m_Values = ReadPackedQuatVectorFromTypeTree(nodes, nextSibling, reader, ref c); break;
                     case "m_Slopes": cac.m_Slopes = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref c); break;

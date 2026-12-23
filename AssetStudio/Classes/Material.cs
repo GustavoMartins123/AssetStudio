@@ -43,7 +43,7 @@ namespace AssetStudio
             m_TexEnvs = new KeyValuePair<string, UnityTexEnv>[m_TexEnvsSize];
             for (int i = 0; i < m_TexEnvsSize; i++)
             {
-                m_TexEnvs[i] = new KeyValuePair<string, UnityTexEnv>(reader.ReadAlignedString(), new UnityTexEnv(reader));
+                m_TexEnvs[i] = new KeyValuePair<string, UnityTexEnv>(reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName), new UnityTexEnv(reader));
             }
 
             if (version[0] >= 2021) //2021.1 and up
@@ -53,7 +53,7 @@ namespace AssetStudio
                 m_Ints = new KeyValuePair<string, int>[m_IntsSize];
                 for (int i = 0; i < m_IntsSize; i++)
                 {
-                    m_Ints[i] = new KeyValuePair<string, int>(reader.ReadAlignedString(), reader.ReadInt32());
+                    m_Ints[i] = new KeyValuePair<string, int>(reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName), reader.ReadInt32());
                 }
             }
 
@@ -62,7 +62,7 @@ namespace AssetStudio
             m_Floats = new KeyValuePair<string, float>[m_FloatsSize];
             for (int i = 0; i < m_FloatsSize; i++)
             {
-                m_Floats[i] = new KeyValuePair<string, float>(reader.ReadAlignedString(), reader.ReadSingle());
+                m_Floats[i] = new KeyValuePair<string, float>(reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName), reader.ReadSingle());
             }
 
             int m_ColorsSize = reader.ReadInt32();
@@ -70,7 +70,7 @@ namespace AssetStudio
             m_Colors = new KeyValuePair<string, Color>[m_ColorsSize];
             for (int i = 0; i < m_ColorsSize; i++)
             {
-                m_Colors[i] = new KeyValuePair<string, Color>(reader.ReadAlignedString(), reader.ReadColor4());
+                m_Colors[i] = new KeyValuePair<string, Color>(reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName), reader.ReadColor4());
             }
         }
     }
@@ -82,8 +82,8 @@ namespace AssetStudio
 
         public BuildTextureStackReference(ObjectReader reader)
         {
-            groupName = reader.ReadAlignedString();
-            itemName = reader.ReadAlignedString();
+            groupName = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            itemName = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
         }
     }
 
@@ -115,24 +115,24 @@ namespace AssetStudio
             m_Parent = new PPtr<Material>(0, 0, reader.assetsFile);
             if (version[0] == 4 && version[1] >= 1) //4.x
             {
-                m_ValidKeywords = reader.ReadStringArray();
+                m_ValidKeywords = reader.ReadInternedStringArray(SessionStringCategory.Keyword);
             }
 
             if (version[0] >= 2021) //2021.1 and up
             {
                 if (version[0] > 2021 || (version[0] == 2021 && version[1] >= 3)) //2021.3 and up
                 {
-                    m_ValidKeywords = reader.ReadStringArray();
-                    m_InvalidKeywords = reader.ReadStringArray();
+                    m_ValidKeywords = reader.ReadInternedStringArray(SessionStringCategory.Keyword);
+                    m_InvalidKeywords = reader.ReadInternedStringArray(SessionStringCategory.Keyword);
                 }
                 else //2021.1 ~ 2021.2
                 {
-                    m_ValidKeywords = SplitShaderKeywords(reader.ReadAlignedString());
+                    m_ValidKeywords = SplitShaderKeywords(reader.ReadAlignedString(), reader);
                 }
             }
             else if (version[0] >= 5 && version[0] < 2021) //5.0 ~ 2020.3
             {
-                m_ValidKeywords = SplitShaderKeywords(reader.ReadAlignedString());
+                m_ValidKeywords = SplitShaderKeywords(reader.ReadAlignedString(), reader);
             }
 
             if (version[0] >= 5) //5.0 and up
@@ -162,15 +162,15 @@ namespace AssetStudio
                 stringTagMap = new KeyValuePair<string, string>[stringTagMapSize];
                 for (int i = 0; i < stringTagMapSize; i++)
                 {
-                    var first = reader.ReadAlignedString();
-                    var second = reader.ReadAlignedString();
+                    var first = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+                    var second = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
                     stringTagMap[i] = new KeyValuePair<string, string>(first, second);
                 }
             }
 
             if (version[0] > 5 || (version[0] == 5 && version[1] >= 6)) //5.6 and up
             {
-                disabledShaderPasses = reader.ReadStringArray();
+                disabledShaderPasses = reader.ReadInternedStringArray(SessionStringCategory.ShaderName);
             }
 
             m_SavedProperties = new UnityPropertySheet(reader);
@@ -229,16 +229,16 @@ namespace AssetStudio
                             {
                                 throw new InvalidDataException("Invalid Material.m_ShaderKeywords node.");
                             }
-                            validKeywords = SplitShaderKeywords(keywords);
+                            validKeywords = SplitShaderKeywords(keywords, reader);
                             break;
                         case "m_ShaderKeywords":
-                            validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i, SessionStringCategory.Keyword);
                             break;
                         case "m_ValidKeywords":
-                            validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i, SessionStringCategory.Keyword);
                             break;
                         case "m_InvalidKeywords":
-                            invalidKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            invalidKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i, SessionStringCategory.Keyword);
                             break;
                         case "m_LightmapFlags":
                             lightmapFlags = reader.ReadUInt32();
@@ -264,7 +264,7 @@ namespace AssetStudio
                             stringTags = ReadStringMapStreaming(nodes, nextSibling, reader, ref i);
                             break;
                         case "disabledShaderPasses":
-                            disabledPasses = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            disabledPasses = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i, SessionStringCategory.ShaderName);
                             break;
                         case "m_SavedProperties":
                             savedProperties = ReadUnityPropertySheetStreaming(nodes, nextSibling, reader, ref i, reader.assetsFile);
@@ -303,7 +303,8 @@ namespace AssetStudio
             List<TypeTreeNode> nodes,
             int[] nextSibling,
             ObjectReader reader,
-            ref int index)
+            ref int index,
+            SessionStringCategory category)
         {
             bool outerAlign = (nodes[index].m_MetaFlag & 0x4000) != 0;
             int childStart = index + 1;
@@ -322,7 +323,7 @@ namespace AssetStudio
             var result = count == 0 ? Array.Empty<string>() : new string[count];
             for (int k = 0; k < count; k++)
             {
-                result[k] = reader.ReadAlignedString();
+                result[k] = reader.ReadAlignedStringInterned(category);
             }
 
             if (arrayAlign || outerAlign)
@@ -333,7 +334,45 @@ namespace AssetStudio
             return result;
         }
 
-        private static string[] SplitShaderKeywords(string keywords) => keywords.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        private static string[] SplitShaderKeywords(string keywords, ObjectReader? reader = null)
+        {
+            if (string.IsNullOrWhiteSpace(keywords))
+            {
+                return Array.Empty<string>();
+            }
+
+            var pool = reader?.assetsFile?.assetsManager?.SessionStrings;
+            if (pool == null)
+            {
+                return keywords.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            }
+
+            ReadOnlySpan<char> span = keywords.AsSpan();
+            var list = new List<string>(8);
+            int idx = 0;
+            while (idx < span.Length)
+            {
+                while (idx < span.Length && char.IsWhiteSpace(span[idx]))
+                {
+                    idx++;
+                }
+
+                if (idx >= span.Length)
+                {
+                    break;
+                }
+
+                int start = idx;
+                while (idx < span.Length && !char.IsWhiteSpace(span[idx]))
+                {
+                    idx++;
+                }
+
+                list.Add(pool.Intern(span.Slice(start, idx - start), SessionStringCategory.Keyword));
+            }
+
+            return list.Count == 0 ? Array.Empty<string>() : list.ToArray();
+        }
 
         private static KeyValuePair<string, string>[] ReadStringMapStreaming(
             List<TypeTreeNode> nodes,
@@ -360,13 +399,13 @@ namespace AssetStudio
             for (int j = 0; j < size; j++)
             {
                 int keyIndex = firstIndex;
-                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref keyIndex, out string key, depth: 3))
+                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref keyIndex, out string key, depth: 3, SessionStringCategory.PropertyName))
                 {
                     throw new InvalidDataException("Invalid stringTagMap key node.");
                 }
 
                 int valueIndex = secondIndex;
-                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref valueIndex, out string value, depth: 3))
+                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref valueIndex, out string value, depth: 3, SessionStringCategory.PropertyName))
                 {
                     throw new InvalidDataException("Invalid stringTagMap value node.");
                 }
@@ -514,7 +553,7 @@ namespace AssetStudio
             for (int j = 0; j < size; j++)
             {
                 int kIdx = firstIndex;
-                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3);
+                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3, SessionStringCategory.PropertyName);
                 int vIdx = secondIndex;
                 var value = ReadUnityTexEnvStreaming(nodes, nextSibling, reader, ref vIdx, assetsFile);
                 result[j] = new KeyValuePair<string, UnityTexEnv>(key, value);
@@ -585,7 +624,7 @@ namespace AssetStudio
             for (int j = 0; j < size; j++)
             {
                 int kIdx = firstIndex;
-                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3);
+                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3, SessionStringCategory.PropertyName);
                 int vIdx = secondIndex;
                 if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref vIdx, out int value, depth: 3))
                     throw new InvalidDataException("Invalid m_Ints map value node.");
@@ -618,7 +657,7 @@ namespace AssetStudio
             for (int j = 0; j < size; j++)
             {
                 int kIdx = firstIndex;
-                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3);
+                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3, SessionStringCategory.PropertyName);
                 int vIdx = secondIndex;
                 if (!TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref vIdx, out float value, depth: 3))
                     throw new InvalidDataException("Invalid m_Floats map value node.");
@@ -651,7 +690,7 @@ namespace AssetStudio
             for (int j = 0; j < size; j++)
             {
                 int kIdx = firstIndex;
-                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3);
+                TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref kIdx, out string key, depth: 3, SessionStringCategory.PropertyName);
                 int vIdx = secondIndex;
                 var value = ReadColorStreaming(nodes, nextSibling, reader, ref vIdx);
                 result[j] = new KeyValuePair<string, Color>(key, value);

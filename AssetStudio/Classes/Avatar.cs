@@ -315,8 +315,8 @@ namespace AssetStudio
 
         public HumanBone(ObjectReader reader)
         {
-            m_BoneName = reader.ReadAlignedString();
-            m_HumanName = reader.ReadAlignedString();
+            m_BoneName = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
+            m_HumanName = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             m_Limit = new SkeletonBoneLimit(reader);
         }
     }
@@ -331,8 +331,8 @@ namespace AssetStudio
 
         public SkeletonBone(ObjectReader reader)
         {
-            m_Name = reader.ReadAlignedString();
-            m_ParentName = reader.ReadAlignedString();
+            m_Name = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
+            m_ParentName = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             m_Position = reader.ReadVector3();
             m_Rotation = reader.ReadQuaternion();
             m_Scale = reader.ReadVector3();
@@ -382,7 +382,7 @@ namespace AssetStudio
             m_LegStretch = reader.ReadSingle();
             m_FeetSpacing = reader.ReadSingle();
             m_GlobalScale = reader.ReadSingle();
-            m_RootMotionBoneName = reader.ReadAlignedString();
+            m_RootMotionBoneName = reader.ReadAlignedStringInterned(SessionStringCategory.BoneName);
             m_HasTranslationDoF = reader.ReadBoolean();
             m_HasExtraRoot = reader.ReadBoolean();
             m_SkeletonHasParents = reader.ReadBoolean();
@@ -407,7 +407,7 @@ namespace AssetStudio
             m_TOS = new KeyValuePair<uint, string>[numTOS];
             for (int i = 0; i < numTOS; i++)
             {
-                m_TOS[i] = new KeyValuePair<uint, string>(reader.ReadUInt32(), reader.ReadAlignedString());
+                m_TOS[i] = new KeyValuePair<uint, string>(reader.ReadUInt32(), reader.ReadAlignedStringInterned(SessionStringCategory.BoneName));
             }
 
             if (version[0] >= 2019) //2019 and up

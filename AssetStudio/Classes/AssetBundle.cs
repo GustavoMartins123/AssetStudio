@@ -63,7 +63,7 @@ namespace AssetStudio
             m_Container = new KeyValuePair<string, AssetInfo>[m_ContainerSize];
             for (int i = 0; i < m_ContainerSize; i++)
             {
-                m_Container[i] = new KeyValuePair<string, AssetInfo>(reader.ReadAlignedString(), new AssetInfo(reader));
+                m_Container[i] = new KeyValuePair<string, AssetInfo>(reader.ReadAlignedStringInterned(SessionStringCategory.Container), new AssetInfo(reader));
             }
 
             var remaining = reader.byteSize - (reader.Position - reader.byteStart);
@@ -113,7 +113,7 @@ namespace AssetStudio
 
                 if (hasAssetBundleName)
                 {
-                    m_AssetBundleName = reader.ReadAlignedString();
+                    m_AssetBundleName = reader.ReadAlignedStringInterned(SessionStringCategory.FileIdentifier);
                 }
 
                 if (hasDependencies)
@@ -123,7 +123,7 @@ namespace AssetStudio
                     m_Dependencies = new string[depCount];
                     for (int i = 0; i < depCount; i++)
                     {
-                        m_Dependencies[i] = reader.ReadAlignedString();
+                        m_Dependencies[i] = reader.ReadAlignedStringInterned(SessionStringCategory.FileIdentifier);
                     }
                 }
 
@@ -152,8 +152,8 @@ namespace AssetStudio
                         var pairs = new KeyValuePair<string, string>[sceneHashCount];
                         for (int i = 0; i < sceneHashCount; i++)
                         {
-                            var sceneKey = reader.ReadAlignedString();
-                            var cabName = reader.ReadAlignedString();
+                            var sceneKey = reader.ReadAlignedStringInterned(SessionStringCategory.Path);
+                            var cabName = reader.ReadAlignedStringInterned(SessionStringCategory.FileIdentifier);
                             pairs[i] = new KeyValuePair<string, string>(sceneKey, cabName);
                         }
                         m_SceneHashes = pairs;
@@ -200,7 +200,7 @@ namespace AssetStudio
                                     switch (nodes[p].m_Name)
                                     {
                                         case "first":
-                                            key = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref p, depth: 2);
+                                            key = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref p, depth: 2), SessionStringCategory.Container);
                                             break;
                                         case "second":
                                             info = ReadAssetInfoFromTypeTree(nodes, nextSibling, reader, ref p, assetsFile, depth: 2);
@@ -224,10 +224,14 @@ namespace AssetStudio
                         m_RuntimeCompatibility = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i);
                         break;
                     case "m_AssetBundleName":
-                        m_AssetBundleName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        m_AssetBundleName = reader.InternSessionString(TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i), SessionStringCategory.FileIdentifier);
                         break;
                     case "m_Dependencies":
                         m_Dependencies = TypeTreeLayoutHelper.ReadStringArray(nodes, nextSibling, reader, ref i);
+                        for (int d = 0; d < m_Dependencies.Length; d++)
+                        {
+                            m_Dependencies[d] = reader.InternSessionString(m_Dependencies[d], SessionStringCategory.FileIdentifier);
+                        }
                         break;
                     case "m_IsStreamedSceneAssetBundle":
                         m_IsStreamedSceneAssetBundle = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);

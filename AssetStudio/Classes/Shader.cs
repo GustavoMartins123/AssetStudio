@@ -103,7 +103,7 @@ namespace AssetStudio
 
         public SerializedTextureProperty(BinaryReader reader)
         {
-            m_DefaultName = reader.ReadAlignedString();
+            m_DefaultName = reader.ReadAlignedStringInterned(SessionStringCategory.AssetName);
             m_TexDim = (TextureDimension)reader.ReadInt32();
         }
     }
@@ -132,9 +132,9 @@ namespace AssetStudio
 
         public SerializedProperty(BinaryReader reader)
         {
-            m_Name = reader.ReadAlignedString();
-            m_Description = reader.ReadAlignedString();
-            m_Attributes = reader.ReadStringArray();
+            m_Name = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            m_Description = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
+            m_Attributes = reader.ReadInternedStringArray(SessionStringCategory.Keyword);
             m_Type = (SerializedPropertyType)reader.ReadInt32();
             m_Flags = reader.ReadUInt32();
             m_DefValue = reader.ReadSingleArray(4);
@@ -170,7 +170,7 @@ namespace AssetStudio
         public SerializedShaderFloatValue(BinaryReader reader)
         {
             val = reader.ReadSingle();
-            name = reader.ReadAlignedString();
+            name = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
         }
     }
 
@@ -232,7 +232,7 @@ namespace AssetStudio
             y = new SerializedShaderFloatValue(reader);
             z = new SerializedShaderFloatValue(reader);
             w = new SerializedShaderFloatValue(reader);
-            name = reader.ReadAlignedString();
+            name = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
         }
     }
 
@@ -286,7 +286,7 @@ namespace AssetStudio
         {
             var version = reader.version;
 
-            m_Name = reader.ReadAlignedString();
+            m_Name = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
             rtBlend = new SerializedShaderRTBlendState[8];
             for (int i = 0; i < 8; i++)
             {
@@ -978,7 +978,7 @@ namespace AssetStudio
             m_NameIndices = new KeyValuePair<string, int>[numIndices];
             for (int i = 0; i < numIndices; i++)
             {
-                m_NameIndices[i] = new KeyValuePair<string, int>(reader.ReadAlignedString(), reader.ReadInt32());
+                m_NameIndices[i] = new KeyValuePair<string, int>(reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName), reader.ReadInt32());
             }
 
             m_Type = (PassType)reader.ReadInt32();
@@ -999,9 +999,9 @@ namespace AssetStudio
                 m_HasProceduralInstancingVariant = reader.ReadBoolean();
             }
             reader.AlignStream();
-            m_UseName = reader.ReadAlignedString();
-            m_Name = reader.ReadAlignedString();
-            m_TextureName = reader.ReadAlignedString();
+            m_UseName = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
+            m_Name = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
+            m_TextureName = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
             m_Tags = new SerializedTagMap(reader);
             if (reader.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
             {
@@ -1029,7 +1029,9 @@ namespace AssetStudio
             tags = new KeyValuePair<string, string>[numTags];
             for (int i = 0; i < numTags; i++)
             {
-                tags[i] = new KeyValuePair<string, string>(reader.ReadAlignedString(), reader.ReadAlignedString());
+                tags[i] = new KeyValuePair<string, string>(
+                    reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName),
+                    reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName));
             }
         }
     }
@@ -1069,8 +1071,8 @@ namespace AssetStudio
 
         public SerializedShaderDependency(BinaryReader reader)
         {
-            from = reader.ReadAlignedString();
-            to = reader.ReadAlignedString();
+            from = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
+            to = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
         }
     }
 
@@ -1083,8 +1085,8 @@ namespace AssetStudio
 
         public SerializedCustomEditorForRenderPipeline(BinaryReader reader)
         {
-            customEditorName = reader.ReadAlignedString();
-            renderPipelineType = reader.ReadAlignedString();
+            customEditorName = reader.ReadAlignedStringInterned(SessionStringCategory.ClassName);
+            renderPipelineType = reader.ReadAlignedStringInterned(SessionStringCategory.ClassName);
         }
     }
 
@@ -1119,14 +1121,14 @@ namespace AssetStudio
 
             if (version[0] > 2021 || (version[0] == 2021 && version[1] >= 2)) //2021.2 and up
             {
-                m_KeywordNames = reader.ReadStringArray();
+                m_KeywordNames = reader.ReadInternedStringArray(SessionStringCategory.Keyword);
                 m_KeywordFlags = reader.ReadUInt8Array();
                 reader.AlignStream();
             }
 
-            m_Name = reader.ReadAlignedString();
-            m_CustomEditorName = reader.ReadAlignedString();
-            m_FallbackName = reader.ReadAlignedString();
+            m_Name = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
+            m_CustomEditorName = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
+            m_FallbackName = reader.ReadAlignedStringInterned(SessionStringCategory.ShaderName);
 
             int numDependencies = reader.ReadInt32();
             reader.CheckArrayLength(numDependencies);
@@ -1269,7 +1271,7 @@ namespace AssetStudio
                     m_NonModifiableTextures = new KeyValuePair<string, PPtr<Texture>>[m_NonModifiableTexturesCount];
                     for (int i = 0; i < m_NonModifiableTexturesCount; i++)
                     {
-                        var first = reader.ReadAlignedString();
+                        var first = reader.ReadAlignedStringInterned(SessionStringCategory.PropertyName);
                         m_NonModifiableTextures[i] = new KeyValuePair<string, PPtr<Texture>>(first, new PPtr<Texture>(reader));
                     }
                 }
@@ -2713,8 +2715,8 @@ namespace AssetStudio
 
         public SerializedPackageRequirement(BinaryReader reader)
         {
-            name = reader.ReadAlignedString();
-            version = reader.ReadAlignedString();
+            name = reader.ReadAlignedStringInterned(SessionStringCategory.General);
+            version = reader.ReadAlignedStringInterned(SessionStringCategory.General);
             status = reader.ReadSByte();
             reader.AlignStream();
         }
@@ -2735,7 +2737,7 @@ namespace AssetStudio
             {
                 m_Requirements[i] = new SerializedPackageRequirement(reader);
             }
-            m_StatusMessage = reader.ReadAlignedString();
+            m_StatusMessage = reader.ReadAlignedStringInterned(SessionStringCategory.General);
             m_CombinedStatus = reader.ReadSByte();
             reader.AlignStream();
         }

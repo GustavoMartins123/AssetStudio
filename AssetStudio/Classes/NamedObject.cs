@@ -11,7 +11,13 @@ namespace AssetStudio
 
         protected NamedObject(ObjectReader reader) : base(reader)
         {
-            m_Name = reader.ReadAlignedString();
+            var category = reader.type switch
+            {
+                ClassIDType.Material => SessionStringCategory.MaterialName,
+                ClassIDType.Shader or ClassIDType.ComputeShader or ClassIDType.RayTracingShader => SessionStringCategory.ShaderName,
+                _ => SessionStringCategory.AssetName
+            };
+            m_Name = reader.ReadAlignedStringInterned(category);
         }
     }
 }

@@ -41,7 +41,7 @@ namespace AssetStudio
                 _ = reader.ReadBoolean(); // m_HasEditorInfo
                 reader.AlignStream();
             }
-            m_Name = reader.ReadAlignedString();
+            m_Name = reader.ReadAlignedStringInterned(SessionStringCategory.AssetName);
             m_Tag = reader.ReadUInt16();
             m_IsActive = reader.ReadBoolean();
         }

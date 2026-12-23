@@ -401,6 +401,11 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
                 int evicted = manager.LruCache.TrimUnpinnedToFraction(context.CacheRetentionFactor);
                 long bytesAfter = Math.Max(0L, manager.LruCache.EstimatedBytes);
                 long delta = Math.Max(0L, bytesBefore - bytesAfter);
+                if (context.PressureLevel is MemoryPressureLevel.Elevated or MemoryPressureLevel.Critical)
+                {
+                    long metadataFreed = manager.TrimSessionMetadataCaches();
+                    delta = SaturatingAdd(delta, metadataFreed);
+                }
                 totalReclaimedBytes = SaturatingAdd(totalReclaimedBytes, delta);
                 totalItemsEvicted += evicted;
                 totalSkippedPinned += Math.Max(0, manager.LruCache.PinnedCount);
