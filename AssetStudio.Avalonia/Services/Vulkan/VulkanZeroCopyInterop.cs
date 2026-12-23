@@ -395,15 +395,17 @@ internal static unsafe class VulkanZeroCopyInterop
                 PNext = useDedicated ? &dedicatedAlloc : null,
                 HandleTypes = vkHandleBit
             };
+            uint memoryTypeIndex = ctx.FindMemoryType(memReq.MemoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             var allocInfo = new VkMemoryAllocateInfo
             {
                 SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 PNext = &exportAlloc,
                 AllocationSize = memReq.Size,
-                MemoryTypeIndex = ctx.FindMemoryType(memReq.MemoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                MemoryTypeIndex = memoryTypeIndex
             };
 
-            CheckResult(ctx.Api.AllocateMemory(ctx.Device, &allocInfo, null, &memory), "vkAllocateMemory(ExportableImage)");
+            _ = ctx.MemoryAllocator.AllocateRawMemoryWithRecovery(&allocInfo, memReq.Size, out memory);
+            ctx.MemoryAllocator.RegisterExternalAllocation(memory, memReq.Size, memoryTypeIndex);
             CheckResult(ctx.Api.BindImageMemory(ctx.Device, image, memory, 0), "vkBindImageMemory(ExportableImage)");
 
             ulong memoryOffset = 0UL;
@@ -445,6 +447,7 @@ internal static unsafe class VulkanZeroCopyInterop
                 image: image,
                 memory: memory,
                 allocationSize: memReq.Size,
+                memoryTypeIndex: memoryTypeIndex,
                 memoryOffset: memoryOffset,
                 rowPitchBytes: rowPitchBytes,
                 width: width,
@@ -463,7 +466,11 @@ internal static unsafe class VulkanZeroCopyInterop
             if (presentCompleteSem != 0) ctx.Api.DestroySemaphore(ctx.Device, presentCompleteSem, null);
             if (renderFinishedSem != 0) ctx.Api.DestroySemaphore(ctx.Device, renderFinishedSem, null);
             if (image != 0) ctx.Api.DestroyImage(ctx.Device, image, null);
-            if (memory != 0) ctx.Api.FreeMemory(ctx.Device, memory, null);
+            if (memory != 0)
+            {
+                ctx.MemoryAllocator.UnregisterExternalAllocation(memory);
+                ctx.Api.FreeMemory(ctx.Device, memory, null);
+            }
             throw;
         }
     }

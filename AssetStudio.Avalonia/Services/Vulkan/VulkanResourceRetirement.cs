@@ -30,7 +30,9 @@ internal readonly struct DeferredDestroyEntry
 internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, VulkanCommandBatch batch)
 {
     internal int Pending => _deferredDestroys.Count;
+    internal long PendingBytes => (long)Math.Min(_pendingBytes, (ulong)long.MaxValue);
     private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
+    private ulong _pendingBytes;
 
     internal int Enqueued { get; private set; }
     internal int Reclaimed { get; private set; }
@@ -56,6 +58,7 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             return;
         }
         _deferredDestroys.Add(entry);
+        _pendingBytes = SaturatingAdd(_pendingBytes, GetEntryBytes(in entry));
     }
 
     internal void Drain(bool forceAll)
@@ -77,6 +80,8 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             }
             else
             {
+                ulong bytes = GetEntryBytes(in entry);
+                _pendingBytes = _pendingBytes > bytes ? _pendingBytes - bytes : 0UL;
                 ExecuteDeferredDestroy(in entry);
                 Reclaimed++;
             }
@@ -86,6 +91,16 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             _deferredDestroys.RemoveRange(write, _deferredDestroys.Count - write);
         }
     }
+
+    private static ulong GetEntryBytes(in DeferredDestroyEntry entry) => entry.Kind switch
+    {
+        DeferredDestroyKind.Buffer => entry.Allocation.Size,
+        DeferredDestroyKind.Texture => entry.Texture?.Allocation.Size ?? 0UL,
+        _ => 0UL
+    };
+
+    private static ulong SaturatingAdd(ulong a, ulong b) =>
+        ulong.MaxValue - a < b ? ulong.MaxValue : a + b;
 
     private void ExecuteDeferredDestroy(in DeferredDestroyEntry entry)
     {
@@ -219,6 +234,7 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
         {
             if (allocation.Memory != 0)
             {
+                context.MemoryAllocator.UnregisterExternalAllocation(allocation.Memory);
                 context.Api.FreeMemory(context.Device, allocation.Memory, null);
             }
         }

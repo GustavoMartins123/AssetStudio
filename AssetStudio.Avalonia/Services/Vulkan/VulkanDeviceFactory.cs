@@ -212,6 +212,12 @@ internal static unsafe class VulkanDeviceFactory
             {
                 enabledDeviceExts.Add(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
             }
+            bool supportsMemoryBudget = false;
+            if (deviceExtensions.Contains(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) && inst.GetPhysicalDeviceMemoryProperties2 != null)
+            {
+                enabledDeviceExts.Add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+                supportsMemoryBudget = true;
+            }
             bool supportsMirrorClamp = false;
             bool supportsVulkan12 = targetApiVersion >= VK_API_VERSION_1_2 && selectedProps.ApiVersion >= VK_API_VERSION_1_2;
 
@@ -507,7 +513,7 @@ internal static unsafe class VulkanDeviceFactory
             var caps = VulkanPhysicalDeviceProbe.BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
                 supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
                 partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer,
-                zeroCopyCaps);
+                zeroCopyCaps, supportsMemoryBudget, memProps);
 
             var ctx = new VulkanContext(
                 instance,
@@ -527,7 +533,8 @@ internal static unsafe class VulkanDeviceFactory
                 pipelineCacheUuid,
                 memProps,
                 caps,
-                zeroCopyCaps)
+                zeroCopyCaps,
+                selectedProps.Limits)
             {
                 TimestampValidBits = families[queueFamilyIndex].TimestampValidBits
             };

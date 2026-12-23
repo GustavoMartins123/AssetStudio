@@ -38,6 +38,43 @@ internal sealed class VkTextureResource(
     public bool PendingDepthClearStencil { get; set; }
     public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }
     public Dictionary<int, ulong>? SingleMipViews { get; set; }
+    public GpuMemoryCategory? CategoryOverride { get; set; }
+    public GpuMemoryCategory Category => CategoryOverride ?? InferCategory(Desc, ExportedImage != null);
+    private ulong _computeUseSequence;
+
+    internal void RecordDescriptorUse(ulong graphicsSequence, ulong computeSequence)
+    {
+        if (computeSequence == 0)
+        {
+            LastUsedInBatchSeq = graphicsSequence;
+            return;
+        }
+        _computeUseSequence = computeSequence;
+    }
+
+    internal bool IsUsedByCompute(ulong pendingSequence) =>
+        pendingSequence != 0 && _computeUseSequence == pendingSequence;
+
+    internal static GpuMemoryCategory InferCategory(in PreviewTextureDesc desc, bool isExported)
+    {
+        if (isExported || desc.SharedKeyedMutex)
+        {
+            return GpuMemoryCategory.SharedResources;
+        }
+        if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0 || PreviewTextureFormatInfo.IsDepthFormat(desc.Format))
+        {
+            return GpuMemoryCategory.DepthBuffers;
+        }
+        if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0)
+        {
+            return GpuMemoryCategory.ComputeResources;
+        }
+        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0)
+        {
+            return GpuMemoryCategory.RenderTargets;
+        }
+        return GpuMemoryCategory.Textures;
+    }
 }
 
 internal sealed record VkSamplerResource(ulong Sampler, PreviewSamplerDesc Desc);

@@ -21,6 +21,7 @@ internal sealed unsafe class VulkanExportedImageResource
         ulong image,
         ulong memory,
         ulong allocationSize,
+        uint memoryTypeIndex,
         ulong memoryOffset,
         uint rowPitchBytes,
         int width,
@@ -38,6 +39,7 @@ internal sealed unsafe class VulkanExportedImageResource
         Image = image;
         Memory = memory;
         AllocationSize = allocationSize;
+        MemoryTypeIndex = memoryTypeIndex;
         MemoryOffset = memoryOffset;
         RowPitchBytes = rowPitchBytes;
         Width = width;
@@ -57,6 +59,7 @@ internal sealed unsafe class VulkanExportedImageResource
     internal ulong Image { get; }
     internal ulong Memory { get; }
     internal ulong AllocationSize { get; }
+    internal uint MemoryTypeIndex { get; }
     internal ulong MemoryOffset { get; }
     internal uint RowPitchBytes { get; }
     internal int Width { get; }

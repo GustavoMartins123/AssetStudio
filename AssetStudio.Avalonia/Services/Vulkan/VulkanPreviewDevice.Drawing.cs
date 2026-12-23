@@ -90,66 +90,41 @@ internal sealed unsafe partial class VulkanPreviewDevice
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawAppendPoints.");
         var append = _resources.GetAppendBuffer(appendBuffer);
 
-        _context.CreateBufferSuballocated(
-            sizeof(uint),
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            out ulong stageBuf,
-            out var stageAlloc,
-            preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        uint count;
-        bool completed = false;
-        ulong stageLastUse = 0;
-        try
+        _appendCounterReadback.EnsureCapacity(_context, sizeof(uint), "vkMapMemory(AppendCounter)");
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        var pre = new VkBufferMemoryBarrier
         {
-            nint cmd = EnsureBatchRecording();
-            EndActiveRenderPass();
-            stageLastUse = _batch.Sequence;
-            var pre = new VkBufferMemoryBarrier
-            {
-                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                DstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                Buffer = append.CounterBuffer,
-                Offset = 0,
-                Size = sizeof(uint)
-            };
-            _dev.CmdPipelineBarrier(cmd,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 0, null, 1, &pre, 0, null);
-            var copy = new VkBufferCopy { SrcOffset = 0, DstOffset = 0, Size = sizeof(uint) };
-            _dev.CmdCopyBuffer(cmd, append.CounterBuffer, stageBuf, 1, &copy);
-            var post = new VkBufferMemoryBarrier
-            {
-                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                DstAccessMask = VK_ACCESS_HOST_READ_BIT,
-                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                Buffer = stageBuf,
-                Offset = 0,
-                Size = sizeof(uint)
-            };
-            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                0, 0, null, 1, &post, 0, null);
-            FlushPendingCommands();
-            completed = true;
-            count = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(stageAlloc.MappedPtr, sizeof(uint)));
-        }
-        finally
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = append.CounterBuffer,
+            Offset = 0,
+            Size = sizeof(uint)
+        };
+        _dev.CmdPipelineBarrier(cmd,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, null, 1, &pre, 0, null);
+        var copy = new VkBufferCopy { SrcOffset = 0, DstOffset = 0, Size = sizeof(uint) };
+        _dev.CmdCopyBuffer(cmd, append.CounterBuffer, _appendCounterReadback.Buffer, 1, &copy);
+        var post = new VkBufferMemoryBarrier
         {
-            if (completed)
-            {
-                _retirement.DestroyBuffer(stageBuf, stageAlloc);
-            }
-            else
-            {
-                _retirement.RetireBuffer(stageBuf, stageAlloc, stageLastUse);
-            }
-        }
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = _appendCounterReadback.Buffer,
+            Offset = 0,
+            Size = sizeof(uint)
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            0, 0, null, 1, &post, 0, null);
+        FlushPendingCommands();
+        uint count = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(_appendCounterReadback.Mapped, sizeof(uint)));
 
         int drawCount = (int)Math.Min(count, (uint)append.Capacity);
         if (drawCount <= 0)

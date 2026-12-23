@@ -39,6 +39,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     private readonly uint _deviceId;
     private readonly byte[] _pipelineCacheUuid;
     private readonly VkPhysicalDeviceMemoryProperties _memoryProperties;
+    private readonly VkPhysicalDeviceLimits _limits;
     private readonly VulkanMemoryAllocator _memoryAllocator;
     private readonly InstanceDispatch _inst;
     private readonly DeviceDispatch _dev;
@@ -59,8 +60,18 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal ulong PipelineCache => _pipelineCache;
     internal bool IsPipelineCacheDirty => Volatile.Read(ref _pipelineCacheDirty) != 0;
     internal void MarkPipelineCacheDirty() => Volatile.Write(ref _pipelineCacheDirty, 1);
-    internal int TrimEmptyMemorySlabs() => _memoryAllocator.TrimEmptySlabs();
+    internal int TrimEmptyMemorySlabs() => _memoryAllocator.TrimEmptySlabs(includeLastSlab: true);
+    internal (int FreedCount, long ReclaimedBytes) TrimEmptyMemorySlabsWithBytes(bool includeLastSlab = true) =>
+        _memoryAllocator.TrimEmptySlabsWithBytes(includeLastSlab);
     internal long AllocatedMemoryBytes => _memoryAllocator.TotalAllocatedBytes;
+    internal VkPhysicalDeviceMemoryProperties MemoryProperties => _memoryProperties;
+    internal VkPhysicalDeviceLimits Limits => _limits;
+    internal bool IsUnifiedMemory => Capabilities.IsUnifiedMemory;
+    internal GpuMemoryArchitecture MemoryArchitecture => Capabilities.MemoryArchitecture;
+    internal bool SupportsMemoryBudget => Capabilities.SupportsMemoryBudget;
+    internal int DescriptorPoolCount => _pools.PoolCount;
+    internal int TrimIdleDescriptorPools() => _pools.TrimIdlePools(slot => _slotInFlight[slot]);
+    internal bool IsSlotInFlight(int slot) => (uint)slot < CommandRingSlots && _slotInFlight[slot];
     internal int ActiveCommandSlot => _activeCommandSlot;
     internal VulkanMemoryAllocator MemoryAllocator => _memoryAllocator;
     internal InstanceDispatch InstanceApi => _inst;
@@ -89,7 +100,8 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         byte[] pipelineCacheUuid,
         VkPhysicalDeviceMemoryProperties memoryProperties,
         VulkanContextCapabilities capabilities,
-        VulkanZeroCopyCapabilities zeroCopyCapabilities)
+        VulkanZeroCopyCapabilities zeroCopyCapabilities,
+        VkPhysicalDeviceLimits limits = default)
     {
         _instance = instance;
         _inst = inst;
@@ -107,7 +119,8 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         _deviceId = deviceId;
         _pipelineCacheUuid = pipelineCacheUuid;
         _memoryProperties = memoryProperties;
-        _memoryAllocator = new VulkanMemoryAllocator(device, dev);
+        _limits = limits;
+        _memoryAllocator = new VulkanMemoryAllocator(device, dev, memoryProperties: memoryProperties, limits: limits);
         Capabilities = capabilities;
         ZeroCopyCapabilities = zeroCopyCapabilities;
         _pools = new VulkanDescriptorPools(device, dev);

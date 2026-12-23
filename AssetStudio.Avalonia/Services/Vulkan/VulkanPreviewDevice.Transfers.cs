@@ -48,9 +48,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 return;
             }
 
-            // Format/size mismatch during MSAA resolve: resolve to temp 1x image of src format, then blit to dst.
-            var tempDesc = new PreviewTextureDesc(src.Desc.Width, src.Desc.Height, src.Desc.Format, PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination);
-            var temp = CreateTextureResourceInternal(tempDesc, default, default);
+            // Format/size mismatch during MSAA resolve: resolve to pooled temp 1x image of src format, then blit to dst.
+            var tempKey = new TempTexturePoolKey(
+                src.Desc.Width,
+                src.Desc.Height,
+                src.Desc.Format,
+                PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
+                SampleCount: 1);
+            VkTextureResource temp = _targets.TryRentTempTexture(tempKey, IsBatchSequenceInUse, out var pooledTemp)
+                ? pooledTemp
+                : CreateTextureResourceInternal(
+                    new PreviewTextureDesc(tempKey.Width, tempKey.Height, tempKey.Format, tempKey.Usage),
+                    default,
+                    default);
             try
             {
                 var resolve2 = new VkImageResolve
@@ -84,9 +94,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     dst.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
                 src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 dst.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                temp.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 src.LastUsedInBatchSeq = _batch.Sequence;
                 dst.LastUsedInBatchSeq = _batch.Sequence;
-                _deferredDestroyTextures.Add(temp);
+                _targets.ReturnTempTexture(temp);
             }
             catch
             {
@@ -119,7 +130,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (byteCount <= 0) return;
         var src = _resources.GetComputeBuffer(srcBuffer);
         var dst = _resources.GetBuffer(dstBuffer);
-        if (srcByteOffset < 0 || dstByteOffset < 0 || srcByteOffset + byteCount > src.ByteSize || (ulong)(dstByteOffset + byteCount) > dst.AllocatedSize)
+        if (srcByteOffset < 0 || dstByteOffset < 0
+            || byteCount > src.ByteSize - srcByteOffset
+            || (ulong)dstByteOffset > dst.AllocatedSize
+            || (ulong)byteCount > dst.AllocatedSize - (ulong)dstByteOffset)
         {
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Buffer copy region exceeds buffer bounds.");
         }
@@ -274,15 +288,24 @@ internal sealed unsafe partial class VulkanPreviewDevice
         VkTextureResource readSource = tex;
         VkTextureResource? tempResolved = null;
         VkTextureResource? tempBlit = null;
+        int readbackBytesUsed = 0;
 
         try
         {
             if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
             {
-                tempResolved = CreateTextureResourceInternal(
-                    new PreviewTextureDesc(tex.Desc.Width, tex.Desc.Height, tex.Desc.Format, PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination),
-                    default,
-                    default);
+                var resolveKey = new TempTexturePoolKey(
+                    tex.Desc.Width,
+                    tex.Desc.Height,
+                    tex.Desc.Format,
+                    PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
+                    SampleCount: 1);
+                tempResolved = _targets.TryRentTempTexture(resolveKey, IsBatchSequenceInUse, out var pooledResolve)
+                    ? pooledResolve
+                    : CreateTextureResourceInternal(
+                        new PreviewTextureDesc(resolveKey.Width, resolveKey.Height, resolveKey.Format, resolveKey.Usage),
+                        default,
+                        default);
                 var resolve = new VkImageResolve
                 {
                     SrcSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
@@ -307,6 +330,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 // Preserve A8Unorm swizzle semantics (0, 0, 0, R) on direct CPU readback.
                 CopyImageToStagingBuffer(readSource, width, height, 1, VK_IMAGE_ASPECT_COLOR_BIT, out int r8Bytes);
+                readbackBytesUsed = r8Bytes;
                 var r8 = new ReadOnlySpan<byte>(_readback.Mapped, r8Bytes);
                 destination[..outputBytes].Clear();
                 for (int i = 0; i < r8.Length; i++)
@@ -321,6 +345,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 if (readSource.Format.VkFormat == VK_FORMAT_D24_UNORM_S8_UINT)
                 {
                     CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT, out int rawBytes);
+                    readbackBytesUsed = rawBytes;
                     var srcU32 = MemoryMarshal.Cast<byte, uint>(new ReadOnlySpan<byte>(_readback.Mapped, rawBytes));
                     var dstF32 = MemoryMarshal.Cast<byte, float>(destination[..outputBytes]);
                     for (int i = 0; i < dstF32.Length; i++)
@@ -331,6 +356,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 }
 
                 CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT, out int depthBytes);
+                readbackBytesUsed = depthBytes;
                 new ReadOnlySpan<byte>(_readback.Mapped, depthBytes).CopyTo(destination);
                 return;
             }
@@ -338,6 +364,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (format == PreviewTextureFormat.R32Float && readSource.Format.VkFormat == VK_FORMAT_R32_SFLOAT)
             {
                 CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int r32Bytes);
+                readbackBytesUsed = r32Bytes;
                 new ReadOnlySpan<byte>(_readback.Mapped, r32Bytes).CopyTo(destination);
                 return;
             }
@@ -347,6 +374,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
                 CopyImageToStagingBuffer(readSource, width, height, bytesPerPixel, VK_IMAGE_ASPECT_COLOR_BIT, out int floatBytes);
+                readbackBytesUsed = floatBytes;
                 new ReadOnlySpan<byte>(_readback.Mapped, floatBytes).CopyTo(destination);
                 return;
             }
@@ -355,6 +383,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             {
                 var profiler = ActiveProfiler is { IsFinalCopy: true } active ? active : null;
                 CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaBytes);
+                readbackBytesUsed = rgbaBytes;
                 long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
                 new ReadOnlySpan<byte>(_readback.Mapped, rgbaBytes).CopyTo(destination);
                 if (profiler != null)
@@ -369,11 +398,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 throw new NotSupportedException($"Vulkan cannot read {readSource.Desc.Format} as {format} without an explicit conversion path.");
             }
 
-            // General color conversion via vkCmdBlitImage to temporary VK_FORMAT_R8G8B8A8_UNORM image
-            tempBlit = CreateTextureResourceInternal(
-                new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination),
-                default,
-                default);
+            // General color conversion via vkCmdBlitImage to pooled temporary VK_FORMAT_R8G8B8A8_UNORM image
+            var blitKey = new TempTexturePoolKey(
+                width,
+                height,
+                PreviewTextureFormat.Rgba8Unorm,
+                PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
+                SampleCount: 1);
+            tempBlit = _targets.TryRentTempTexture(blitKey, IsBatchSequenceInUse, out var pooledBlit)
+                ? pooledBlit
+                : CreateTextureResourceInternal(
+                    new PreviewTextureDesc(blitKey.Width, blitKey.Height, blitKey.Format, blitKey.Usage),
+                    default,
+                    default);
             var blit = new VkImageBlit
             {
                 SrcSubresource = new VkImageSubresourceLayers { AspectMask = VK_IMAGE_ASPECT_COLOR_BIT, MipLevel = 0, BaseArrayLayer = 0, LayerCount = 1 },
@@ -394,27 +431,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
             tempBlit.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
             CopyImageToStagingBuffer(tempBlit, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int blitBytes);
+            readbackBytesUsed = blitBytes;
             new ReadOnlySpan<byte>(_readback.Mapped, blitBytes).CopyTo(destination);
         }
         finally
         {
+            if (readbackBytesUsed > 0)
+            {
+                _readback.RecordCompletedUse(_context, readbackBytesUsed, "vkMapMemory(ReadbackShrink)");
+            }
             if (tempBlit != null)
             {
-                _retirement.Enqueue(new DeferredDestroyEntry
-                {
-                    Kind = DeferredDestroyKind.Texture,
-                    LastUsedBatchSeq = tempBlit.LastUsedInBatchSeq,
-                    Texture = tempBlit
-                });
+                _targets.ReturnTempTexture(tempBlit);
             }
             if (tempResolved != null)
             {
-                _retirement.Enqueue(new DeferredDestroyEntry
-                {
-                    Kind = DeferredDestroyKind.Texture,
-                    LastUsedBatchSeq = tempResolved.LastUsedInBatchSeq,
-                    Texture = tempResolved
-                });
+                _targets.ReturnTempTexture(tempResolved);
             }
         }
     }
@@ -455,5 +487,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         FlushPendingCommands();
     }
 
-    internal void ReleaseReadback() => _readback.Release(_context);
+    internal void ReleaseReadback()
+    {
+        _readback.Release(_context);
+        _computeReadback.Release(_context);
+        _appendCounterReadback.Release(_context);
+    }
 }

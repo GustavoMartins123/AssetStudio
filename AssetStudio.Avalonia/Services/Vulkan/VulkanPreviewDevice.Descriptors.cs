@@ -30,6 +30,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             indirectBuffers[i].RecordDescriptorUse(graphicsSequence, computeSequence);
         }
+        var sampledTextures = _descriptors.ScratchSampledTextures;
+        for (int i = 0; i < sampledTextures.Count; i++)
+        {
+            sampledTextures[i].RecordDescriptorUse(graphicsSequence, computeSequence);
+        }
+        var storageTextures = _descriptors.ScratchStorageTextures;
+        for (int i = 0; i < storageTextures.Count; i++)
+        {
+            storageTextures[i].RecordDescriptorUse(graphicsSequence, computeSequence);
+        }
         if (computeSequence == 0)
         {
             var bindlessSets = _descriptors.ScratchPersistentBindlessSets;
@@ -426,8 +436,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             bool baseBusy = (_batch.IsOpen && res.LastUsedInBatchSeq == _batch.Sequence) || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq);
             if (!baseBusy && res.MappedPtr != null && res.RingMappedPtr != null && res.RingDataBytes > 0)
             {
-                int copyLen = Math.Min(res.RingDataBytes, checked((int)res.AllocatedSize));
-                new ReadOnlySpan<byte>(res.RingMappedPtr, copyLen).CopyTo(new Span<byte>(res.MappedPtr, copyLen));
+                ulong copyLen = Math.Min((ulong)res.RingDataBytes, res.AllocatedSize);
+                Buffer.MemoryCopy(res.RingMappedPtr, res.MappedPtr, res.AllocatedSize, copyLen);
                 res.RingActiveSlot = -1;
                 res.RingActiveBuffer = 0;
                 res.RingActiveOffset = 0;
@@ -440,8 +450,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (res.RingMappedPtr != null && res.RingDataBytes > 0)
             {
                 ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
-                var copied = _uploads.Allocate((ulong)res.RingDataBytes, align);
-                new ReadOnlySpan<byte>(res.RingMappedPtr, res.RingDataBytes).CopyTo(new Span<byte>(copied.MappedPtr, res.RingDataBytes));
+                ulong ringBytes = (ulong)res.RingDataBytes;
+                var copied = _uploads.Allocate(ringBytes, align);
+                Buffer.MemoryCopy(res.RingMappedPtr, copied.MappedPtr, ringBytes, ringBytes);
                 res.RingActiveSlot = copied.Slot;
                 res.RingActiveBuffer = copied.Buffer;
                 res.RingActiveOffset = copied.Offset;
@@ -467,9 +478,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _descriptors.ScratchBuffers.Add((res, activeBuf));
             buffer = activeBuf;
             offset = baseOffset + (ulong)Math.Max(0, bound.ByteOffset);
-            int remaining = Math.Max(0, res.ByteSize - bound.ByteOffset);
+            long remaining = Math.Max(0L, res.ByteSize - bound.ByteOffset);
             range = bound.ByteSize > 0
-                ? (ulong)Math.Min(bound.ByteSize, remaining)
+                ? (ulong)Math.Min((long)bound.ByteSize, remaining)
                 : (ulong)remaining;
             return;
         }

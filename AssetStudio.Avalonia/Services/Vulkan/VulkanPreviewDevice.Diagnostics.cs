@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -18,19 +19,91 @@ internal readonly record struct VulkanDeviceStats(
     long FramebuffersCreated,
     long ShaderTranslations,
     long ShaderTranslationCacheHits,
-    long NativeSpirVModulesLoaded);
+    long NativeSpirVModulesLoaded,
+    long AllocatedDeviceBytes = 0,
+    int SlabCount = 0,
+    double FragmentationRatio = 0.0,
+    long BudgetBytes = 0,
+    long BudgetUsageBytes = 0,
+    long UploadRingBytes = 0,
+    int UploadRingChunkCount = 0,
+    long PipelineCacheBytes = 0,
+    long DeferredRetirementBytes = 0,
+    int DeferredRetirementCount = 0,
+    long PooledTempTextureBytes = 0,
+    int PooledTempTextureCount = 0,
+    int DescriptorPoolCount = 0,
+    int QueryPoolCount = 0);
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
-    internal PreviewMemoryMetrics CaptureMemoryMetrics()
+    public GpuMemoryBudgetInfo QueryMemoryBudget()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        long buffers = _resources.DummyBuffer == 0 ? 0 : DummyBufferBytes;
-        long mapped = 0;
+        return _context.QueryMemoryBudget();
+    }
+
+    public GpuFragmentationMetrics QueryFragmentationMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _context.MemoryAllocator.QueryFragmentationMetrics();
+    }
+
+    public void RegisterOomEvictionCallback(Func<long, long>? callback)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _context.MemoryAllocator.RegisterOomEvictionCallback(callback);
+    }
+
+    public void TagBufferCategory(GpuBufferHandle buffer, GpuMemoryCategory category)
+    {
+        if (!GpuMemoryCategoryInfo.IsValid(category))
+        {
+            throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown GPU memory category.");
+        }
+        if (_disposed || !buffer.IsValid)
+        {
+            return;
+        }
+        if (_resources.Buffers.TryGetValue(buffer.Id, out var res))
+        {
+            res.CategoryOverride = category;
+        }
+    }
+
+    public void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category)
+    {
+        if (!GpuMemoryCategoryInfo.IsValid(category))
+        {
+            throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown GPU memory category.");
+        }
+        if (_disposed || !texture.IsValid)
+        {
+            return;
+        }
+        if (_resources.Textures.TryGetValue(texture.Id, out var res))
+        {
+            res.CategoryOverride = category;
+        }
+    }
+
+    public GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var breakdown = default(GpuMemoryCategoryBreakdown);
+        long mapped = 0L;
+        long computeTextureBytes = 0L;
+
+        if (_resources.DummyBuffer != 0)
+        {
+            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.ConstantBuffers, DummyBufferBytes);
+        }
+
         foreach (var buffer in _resources.Buffers.Values)
         {
             long bytes = checked((long)buffer.AllocatedSize);
-            buffers += bytes;
+            var category = buffer.Category;
+            breakdown = breakdown.WithCategoryDelta(category, bytes);
             if (buffer.MappedPtr != null) mapped += bytes;
             if (buffer.BackingRing != null)
             {
@@ -39,38 +112,81 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     var slice = buffer.BackingRing[i];
                     if (slice.Buffer != buffer.Buffer)
                     {
-                        buffers += checked((long)slice.AllocatedSize);
-                        if (slice.MappedPtr != null) mapped += checked((long)slice.AllocatedSize);
+                        long sliceBytes = checked((long)slice.AllocatedSize);
+                        breakdown = breakdown.WithCategoryDelta(category, sliceBytes);
+                        if (slice.MappedPtr != null) mapped += sliceBytes;
                     }
                 }
             }
         }
+
         foreach (var buffer in _resources.ComputeBuffers.Values)
         {
-            buffers += buffer.ByteSize;
+            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.ComputeResources, buffer.ByteSize);
             if (buffer.MappedPtr != null) mapped += buffer.ByteSize;
         }
+
         foreach (var buffer in _resources.IndirectBuffers.Values)
         {
             long bytes = (long)buffer.Capacity * IndirectStride;
-            buffers += bytes;
+            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.StorageBuffers, bytes);
             if (buffer.MappedPtr != null) mapped += bytes;
         }
-        foreach (var buffer in _resources.AppendBuffers.Values)
-            buffers += (long)buffer.Capacity * buffer.ElementStride + sizeof(uint);
 
-        long textures = _resources.DummyStorageTexture == null ? 0 : TextureBytes(_resources.DummyStorageTexture);
-        foreach (var texture in _resources.DummyTextures.Values) textures += TextureBytes(texture);
-        foreach (var texture in _resources.Textures.Values) textures += TextureBytes(texture);
-        foreach (var texture in _deferredDestroyTextures) textures += TextureBytes(texture);
+        foreach (var buffer in _resources.AppendBuffers.Values)
+        {
+            long bytes = (long)buffer.Capacity * buffer.ElementStride + sizeof(uint);
+            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.ComputeResources, bytes);
+        }
+
+        void AccumulateTexture(VkTextureResource texture)
+        {
+            long bytes = TextureBytes(texture);
+            var category = texture.Category;
+            breakdown = breakdown.WithCategoryDelta(category, bytes);
+            if (category == GpuMemoryCategory.ComputeResources)
+            {
+                computeTextureBytes += bytes;
+            }
+        }
+
+        if (_resources.DummyStorageTexture != null) AccumulateTexture(_resources.DummyStorageTexture);
+        foreach (var texture in _resources.DummyTextures.Values) AccumulateTexture(texture);
+        foreach (var texture in _resources.Textures.Values) AccumulateTexture(texture);
+        foreach (var texture in _deferredDestroyTextures) AccumulateTexture(texture);
+
         long staging = _readback.Capacity;
+        long readbackSlack = Math.Max(0L, _readback.BackingCapacity - _readback.Capacity);
         foreach (var slot in _asyncReadbacks)
         {
             staging += slot.Staging.Capacity;
+            readbackSlack += Math.Max(0L, slot.Staging.BackingCapacity - slot.Staging.Capacity);
             if (slot.TemporaryTextures != null)
-                foreach (var texture in slot.TemporaryTextures) textures += TextureBytes(texture);
+            {
+                foreach (var texture in slot.TemporaryTextures) AccumulateTexture(texture);
+            }
         }
-        return new(buffers, textures, staging, mapped + staging, 0);
+
+        long pipelineCacheBytes = _context.QueryPipelineCacheSizeBytes();
+        long pooledIdleBytes = _uploads.TotalAllocatedBytes
+            + _targets.TempPoolBytes
+            + _computeReadback.BackingCapacity
+            + _appendCounterReadback.BackingCapacity
+            + readbackSlack;
+        long managedBytes = Math.Max(0L, Volatile.Read(ref _managedFallbackBufferBytes));
+
+        breakdown = breakdown
+            .WithCategoryDelta(GpuMemoryCategory.StagingBuffers, Math.Max(0L, staging))
+            .WithCategoryDelta(GpuMemoryCategory.PipelineCaches, Math.Max(0L, pipelineCacheBytes));
+
+        return breakdown with
+        {
+            PersistentlyMappedBytes = Math.Max(0L, mapped + staging),
+            ManagedBufferBytes = managedBytes,
+            DeferredRetirementBytes = _retirement.PendingBytes,
+            PooledIdleBytes = Math.Max(0L, pooledIdleBytes),
+            ComputeTextureBytes = Math.Max(0L, computeTextureBytes)
+        };
 
         static long TextureBytes(VkTextureResource texture)
         {
@@ -83,6 +199,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
     }
 
+    public PreviewMemoryMetrics CaptureMemoryMetrics() =>
+        CaptureDetailedMemoryMetrics().ToPreviewMemoryMetrics();
+
     // Performance & verification telemetry
     private long _drawCalls;
     private long _multiDrawIndirectCalls;
@@ -94,22 +213,44 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private long _descriptorSetsReused;
     private long _bindlessDescriptorUpdates;
 
-    internal VulkanDeviceStats Stats => new(
-        Submissions: _context.SubmissionCount,
-        GpuWaits: _context.GpuWaitCount,
-        DrawCalls: _drawCalls,
-        MultiDrawIndirectCalls: _multiDrawIndirectCalls,
-        IndirectDrawsSubmitted: _indirectDrawsSubmitted,
-        ComputeDispatches: _computeDispatches,
-        RenderPassesBegun: _renderPassesBegun,
-        PipelinesCreatedDuringDraw: _pipelines.PipelinesCreatedDuringDraw,
-        DescriptorSetsAllocated: _descriptorSetsAllocated,
-        DescriptorSetsReused: _descriptorSetsReused,
-        BindlessDescriptorUpdates: _bindlessDescriptorUpdates,
-        FramebuffersCreated: _targets.FramebuffersCreated,
-        ShaderTranslations: _translator.TranslationCount,
-        ShaderTranslationCacheHits: _translator.CacheHitCount,
-        NativeSpirVModulesLoaded: _translator.NativeSpirVCount);
+    internal VulkanDeviceStats Stats
+    {
+        get
+        {
+            var frag = _disposed ? default : _context.MemoryAllocator.QueryFragmentationMetrics();
+            var budget = _disposed ? default : _context.QueryMemoryBudget();
+            return new VulkanDeviceStats(
+                Submissions: _context.SubmissionCount,
+                GpuWaits: _context.GpuWaitCount,
+                DrawCalls: _drawCalls,
+                MultiDrawIndirectCalls: _multiDrawIndirectCalls,
+                IndirectDrawsSubmitted: _indirectDrawsSubmitted,
+                ComputeDispatches: _computeDispatches,
+                RenderPassesBegun: _renderPassesBegun,
+                PipelinesCreatedDuringDraw: _pipelines.PipelinesCreatedDuringDraw,
+                DescriptorSetsAllocated: _descriptorSetsAllocated,
+                DescriptorSetsReused: _descriptorSetsReused,
+                BindlessDescriptorUpdates: _bindlessDescriptorUpdates,
+                FramebuffersCreated: _targets.FramebuffersCreated,
+                ShaderTranslations: _translator.TranslationCount,
+                ShaderTranslationCacheHits: _translator.CacheHitCount,
+                NativeSpirVModulesLoaded: _translator.NativeSpirVCount,
+                AllocatedDeviceBytes: frag.AllocatedDeviceBytes,
+                SlabCount: frag.SlabCount,
+                FragmentationRatio: frag.FragmentationRatio,
+                BudgetBytes: budget.EffectiveBudgetBytes,
+                BudgetUsageBytes: budget.EffectiveUsageBytes,
+                UploadRingBytes: _uploads.TotalAllocatedBytes,
+                UploadRingChunkCount: _uploads.ChunkCount,
+                PipelineCacheBytes: _disposed ? 0L : _context.QueryPipelineCacheSizeBytes(),
+                DeferredRetirementBytes: _retirement.PendingBytes,
+                DeferredRetirementCount: _retirement.Pending,
+                PooledTempTextureBytes: _targets.TempPoolBytes,
+                PooledTempTextureCount: _targets.TempPoolCount,
+                DescriptorPoolCount: _disposed ? 0 : _context.DescriptorPoolCount,
+                QueryPoolCount: ActiveProfiler is VulkanFrameProfiler ? 1 : 0);
+        }
+    }
 
     internal void ResetStats()
     {

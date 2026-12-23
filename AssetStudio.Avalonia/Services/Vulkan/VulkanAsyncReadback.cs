@@ -96,8 +96,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         new ReadOnlySpan<byte>(slot.Staging.Mapped, ticket.ByteCount).CopyTo(destination);
         ReleaseTemporaryTextures(slot);
+        slot.Staging.RecordCompletedUse(_context, ticket.ByteCount, "vkMapMemory(AsyncReadbackShrink)");
         slot.Batch = 0;
         return true;
+    }
+
+    private (long ReclaimedBytes, int ReleasedCount) TrimAsyncReadbackSlots(bool releaseCompletely)
+    {
+        long reclaimed = 0L;
+        int released = 0;
+        for (int i = 0; i < _asyncReadbacks.Length; i++)
+        {
+            var slot = _asyncReadbacks[i];
+            if (slot.Batch != 0)
+            {
+                continue;
+            }
+            var (bytes, count) = slot.Staging.Trim(_context, releaseCompletely);
+            reclaimed += bytes;
+            released += count;
+        }
+        return (reclaimed, released);
     }
 
     private void ReleaseTemporaryTextures(ReadbackSlot slot)

@@ -35,19 +35,160 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     internal long AllocatedMemoryBytes => _disposed ? 0L : _context.AllocatedMemoryBytes;
 
-    internal int TrimUnusedMemory()
+    public void PollDeferredDestructions()
     {
         if (_disposed)
         {
-            return 0;
+            return;
         }
 
         using (_context.EnterScope())
         {
-            _context.PollCompletedSlots();
-            _retirement.Drain(forceAll: false);
-            return _context.TrimEmptyMemorySlabs();
+            PollDeferredDestructionsCore(submitIfStranded: false);
         }
+    }
+
+    private void PollDeferredDestructionsForRecovery()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _context.PollCompletedSlots();
+        FlushEligibleDeferredDestroyTextures();
+        _retirement.Drain(forceAll: false);
+    }
+
+    private void PollDeferredDestructionsCore(bool submitIfStranded)
+    {
+        _context.PollCompletedSlots();
+        FlushEligibleDeferredDestroyTextures();
+        if (submitIfStranded && _deferredDestroyTextures.Count > 0 && !_batch.IsOpen && _texturesWithPendingClear.Count == 0)
+        {
+            // Attach a real fence to stranded fence-less waits so they can retire without blocking forever.
+            EnsureBatchRecording();
+            EndActiveRenderPass();
+            _batch.Submit(waitForCompletion: false);
+            RetireBatch();
+            return;
+        }
+        _retirement.Drain(forceAll: false);
+    }
+
+    private void FlushEligibleDeferredDestroyTextures()
+    {
+        if (_deferredDestroyTextures.Count == 0)
+        {
+            return;
+        }
+        int write = 0;
+        for (int i = 0; i < _deferredDestroyTextures.Count; i++)
+        {
+            var dt = _deferredDestroyTextures[i];
+            bool coveredByCurrentUnfencedWait = dt.ExportedImage is { } exp && exp.ExternalWaitBatch == _batch.Sequence;
+            if (coveredByCurrentUnfencedWait)
+            {
+                _deferredDestroyTextures[write++] = dt;
+            }
+            else
+            {
+                _retirement.Enqueue(new DeferredDestroyEntry
+                {
+                    Kind = DeferredDestroyKind.Texture,
+                    LastUsedBatchSeq = Math.Max(dt.LastUsedInBatchSeq, dt.ExportedImage?.ExternalWaitBatch ?? 0UL),
+                    Texture = dt
+                });
+            }
+        }
+        if (write < _deferredDestroyTextures.Count)
+        {
+            _deferredDestroyTextures.RemoveRange(write, _deferredDestroyTextures.Count - write);
+        }
+    }
+
+    private bool IsBatchSequenceInUse(ulong batchSeq) =>
+        batchSeq != 0 && ((_batch.IsOpen && batchSeq == _batch.Sequence) || _context.IsBatchSeqInFlight(batchSeq));
+
+    public GpuMemoryTrimResult TrimUnusedMemory(GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Idle)
+    {
+        if (_disposed)
+        {
+            return default;
+        }
+
+        using (_context.EnterScope())
+        {
+            return TrimUnusedMemoryCore(level);
+        }
+    }
+
+    private GpuMemoryTrimResult TrimForOomRecovery(GpuMemoryTrimLevel level) =>
+        _disposed ? default : TrimUnusedMemoryCore(level);
+
+    private bool IsCommandSlotInUse(int slot) =>
+        _context.IsSlotInFlight(slot) || (_batch.IsOpen && slot == _context.ActiveCommandSlot);
+
+    private GpuMemoryTrimResult TrimUnusedMemoryCore(GpuMemoryTrimLevel level)
+    {
+        int retiredBefore = _retirement.Reclaimed;
+        long allocatedBytesBefore = _context.AllocatedMemoryBytes;
+        bool releaseAllIdle = level >= GpuMemoryTrimLevel.Moderate;
+        bool aggressive = level >= GpuMemoryTrimLevel.Aggressive;
+        bool isEmergencyOom = level == GpuMemoryTrimLevel.EmergencyOom;
+
+        PollDeferredDestructionsCore(submitIfStranded: aggressive && !isEmergencyOom);
+
+        int releasedResources = 0;
+
+        var (_, ringChunks) = _uploads.TrimIdleChunks(
+            releaseAllIdle,
+            PersistRingBackedBuffersForSlot,
+            IsCommandSlotInUse,
+            HasLiveRingBackedBufferForSlot);
+        releasedResources += ringChunks;
+
+        var (_, tempCount) = _targets.TrimTempTexturePool(releaseAllIdle, IsBatchSequenceInUse);
+        releasedResources += tempCount;
+
+        if (releaseAllIdle)
+        {
+            var (_, bufCount) = TrimIdleDynamicBufferResources(aggressive, allowShrinkReallocation: !isEmergencyOom);
+            releasedResources += bufCount;
+
+            if (!_batch.IsOpen)
+            {
+                var (_, syncCount) = _readback.Trim(_context, releaseCompletely: aggressive);
+                releasedResources += syncCount;
+            }
+            var (_, asyncCount) = TrimAsyncReadbackSlots(releaseCompletely: aggressive);
+            releasedResources += asyncCount;
+
+            if (!_compute.IsPending)
+            {
+                var (_, compCount) = _computeReadback.Trim(_context, releaseCompletely: aggressive);
+                releasedResources += compCount;
+            }
+            var (_, appendCount) = _appendCounterReadback.Trim(_context, releaseCompletely: aggressive);
+            releasedResources += appendCount;
+        }
+
+        if (aggressive)
+        {
+            releasedResources += _context.TrimIdleDescriptorPools();
+        }
+
+        _retirement.Drain(forceAll: false);
+        var (reclaimedSlabs, _) = _context.TrimEmptyMemorySlabsWithBytes(includeLastSlab: true);
+        long allocatedBytesAfter = _context.AllocatedMemoryBytes;
+        long reclaimedBytes = Math.Max(0L, allocatedBytesBefore - allocatedBytesAfter);
+        int drainedRetired = Math.Max(0, _retirement.Reclaimed - retiredBefore);
+
+        return new GpuMemoryTrimResult(
+            ReclaimedBytes: reclaimedBytes,
+            ReleasedResources: releasedResources,
+            ReclaimedSlabs: reclaimedSlabs,
+            DrainedRetiredResources: drainedRetired,
+            TrimmedDriverMemory: reclaimedSlabs > 0 || releasedResources > 0 || reclaimedBytes > 0);
     }
 
     private void OnContextSlotCompleted(int completedSlot, ulong completedBatchSeq)
@@ -56,21 +197,41 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (_uploads.HasChunks(completedSlot))
         {
             PersistRingBackedBuffersForSlot(completedSlot);
-            _uploads.Rewind(completedSlot);
+            if (!HasLiveRingBackedBufferForSlot(completedSlot))
+            {
+                _uploads.Rewind(completedSlot);
+            }
         }
         _retirement.Drain(forceAll: false);
     }
 
+    private bool HasLiveRingBackedBufferForSlot(int slot)
+    {
+        foreach (var buf in _resources.Buffers.Values)
+        {
+            if (buf.RingActiveSlot == slot && buf.RingActiveBuffer != 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void PersistRingBackedBuffersForSlot(int completedSlot)
     {
+        ulong pendingCompute = _compute.PendingBufferSequence;
         foreach (var buf in _resources.Buffers.Values)
         {
             if (buf.RingActiveSlot == completedSlot && buf.RingActiveBuffer != 0)
             {
+                if (IsBatchSequenceInUse(buf.LastUsedInBatchSeq) || IsBufferUsedByCompute(buf, pendingCompute))
+                {
+                    continue;
+                }
                 if (buf.MappedPtr != null && buf.RingMappedPtr != null && buf.RingDataBytes > 0)
                 {
-                    int copyLen = Math.Min(buf.RingDataBytes, checked((int)buf.AllocatedSize));
-                    new ReadOnlySpan<byte>(buf.RingMappedPtr, copyLen).CopyTo(new Span<byte>(buf.MappedPtr, copyLen));
+                    ulong copyLen = Math.Min((ulong)buf.RingDataBytes, buf.AllocatedSize);
+                    Buffer.MemoryCopy(buf.RingMappedPtr, buf.MappedPtr, buf.AllocatedSize, copyLen);
                 }
                 buf.RingActiveSlot = -1;
                 buf.RingActiveBuffer = 0;
@@ -86,6 +247,18 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         if (!_batch.IsOpen && _texturesWithPendingClear.Count == 0)
         {
+            if (_deferredDestroyTextures.Count > 0)
+            {
+                FlushEligibleDeferredDestroyTextures();
+                if (_deferredDestroyTextures.Count > 0)
+                {
+                    EnsureBatchRecording();
+                    EndActiveRenderPass();
+                    _batch.Submit(waitForCompletion);
+                    RetireBatch();
+                    return;
+                }
+            }
             _context.PollCompletedSlots();
             _retirement.Drain(forceAll: false);
             return;

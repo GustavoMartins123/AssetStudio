@@ -52,6 +52,7 @@ internal static unsafe class VulkanApi
     internal const int VK_ERROR_FEATURE_NOT_PRESENT = -8;
     internal const int VK_ERROR_INCOMPATIBLE_DRIVER = -9;
     internal const int VK_ERROR_FORMAT_NOT_SUPPORTED = -11;
+    internal const int VK_ERROR_FRAGMENTED_POOL = -12;
     internal const int VK_ERROR_OUT_OF_POOL_MEMORY = -1000069000;
 
     // VkStructureType
@@ -106,6 +107,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 = 1000059003;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 = 1000059004;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 = 1000059006;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO = 1000071000;
     internal const uint VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES = 1000071001;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004;
@@ -120,8 +122,10 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR = 1000079001;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS = 1000127000;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO = 1000127001;
+    internal const uint VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 = 1000146000;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 = 1000146001;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 = 1000146003;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 1000237000;
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO = 1000161000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES = 1000161001;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES = 1000161002;
@@ -148,6 +152,7 @@ internal static unsafe class VulkanApi
     internal const string VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME = "VK_EXT_descriptor_indexing";
     internal const string VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME = "VK_KHR_draw_indirect_count";
     internal const string VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME = "VK_EXT_shader_viewport_index_layer";
+    internal const string VK_EXT_MEMORY_BUDGET_EXTENSION_NAME = "VK_EXT_memory_budget";
 
     // External memory & external semaphore handle/feature flags
     internal const uint VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT = 0x00000001;
@@ -178,6 +183,8 @@ internal static unsafe class VulkanApi
     internal const uint VK_QUEUE_GRAPHICS_BIT = 0x00000001;
     internal const uint VK_QUEUE_COMPUTE_BIT = 0x00000002;
     internal const uint VK_QUEUE_TRANSFER_BIT = 0x00000004;
+
+    internal const uint VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 0x00000001;
 
     // VkMemoryPropertyFlagBits
     internal const uint VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001;
@@ -596,6 +603,7 @@ internal static unsafe class VulkanApi
         VK_ERROR_FEATURE_NOT_PRESENT => "VK_ERROR_FEATURE_NOT_PRESENT",
         VK_ERROR_INCOMPATIBLE_DRIVER => "VK_ERROR_INCOMPATIBLE_DRIVER",
         VK_ERROR_FORMAT_NOT_SUPPORTED => "VK_ERROR_FORMAT_NOT_SUPPORTED",
+        VK_ERROR_FRAGMENTED_POOL => "VK_ERROR_FRAGMENTED_POOL",
         VK_ERROR_OUT_OF_POOL_MEMORY => "VK_ERROR_OUT_OF_POOL_MEMORY",
         _ => $"VK_RESULT_{result}"
     };
@@ -615,6 +623,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceFeatures*, void> GetPhysicalDeviceFeatures;
         internal readonly delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void> GetPhysicalDeviceQueueFamilyProperties;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void> GetPhysicalDeviceMemoryProperties;
+        internal readonly delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties2*, void> GetPhysicalDeviceMemoryProperties2;
         internal readonly delegate* unmanaged<nint, uint, VkFormatProperties*, void> GetPhysicalDeviceFormatProperties;
         internal readonly delegate* unmanaged<nint, uint, uint, uint, uint, uint, VkImageFormatProperties*, int> GetPhysicalDeviceImageFormatProperties;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceImageFormatInfo2*, VkImageFormatProperties2*, int> GetPhysicalDeviceImageFormatProperties2;
@@ -648,6 +657,9 @@ internal static unsafe class VulkanApi
             GetPhysicalDeviceFeatures = (delegate* unmanaged<nint, VkPhysicalDeviceFeatures*, void>)Load("vkGetPhysicalDeviceFeatures");
             GetPhysicalDeviceQueueFamilyProperties = (delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void>)Load("vkGetPhysicalDeviceQueueFamilyProperties");
             GetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Load("vkGetPhysicalDeviceMemoryProperties");
+            nint memProps2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceMemoryProperties2");
+            if (memProps2 == 0) memProps2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceMemoryProperties2KHR");
+            GetPhysicalDeviceMemoryProperties2 = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties2*, void>)memProps2;
             GetPhysicalDeviceFormatProperties = (delegate* unmanaged<nint, uint, VkFormatProperties*, void>)Load("vkGetPhysicalDeviceFormatProperties");
             GetPhysicalDeviceImageFormatProperties = (delegate* unmanaged<nint, uint, uint, uint, uint, uint, VkImageFormatProperties*, int>)Load("vkGetPhysicalDeviceImageFormatProperties");
             nint imgFmtProps2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceImageFormatProperties2");
@@ -683,6 +695,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, VkBufferCreateInfo*, void*, ulong*, int> CreateBuffer;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyBuffer;
         internal readonly delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void> GetBufferMemoryRequirements;
+        internal readonly delegate* unmanaged<nint, VkBufferMemoryRequirementsInfo2*, VkMemoryRequirements2*, void> GetBufferMemoryRequirements2;
         internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, int> BindBufferMemory;
 
         // Images, Views & Samplers
@@ -804,6 +817,9 @@ internal static unsafe class VulkanApi
             CreateBuffer = (delegate* unmanaged<nint, VkBufferCreateInfo*, void*, ulong*, int>)Load("vkCreateBuffer");
             DestroyBuffer = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyBuffer");
             GetBufferMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Load("vkGetBufferMemoryRequirements");
+            nint bufMemReq2 = GetDeviceProc(getDeviceProcAddr, device, "vkGetBufferMemoryRequirements2");
+            if (bufMemReq2 == 0) bufMemReq2 = GetDeviceProc(getDeviceProcAddr, device, "vkGetBufferMemoryRequirements2KHR");
+            GetBufferMemoryRequirements2 = (delegate* unmanaged<nint, VkBufferMemoryRequirementsInfo2*, VkMemoryRequirements2*, void>)bufMemReq2;
             BindBufferMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Load("vkBindBufferMemory");
 
             CreateImage = (delegate* unmanaged<nint, VkImageCreateInfo*, void*, ulong*, int>)Load("vkCreateImage");
@@ -1321,6 +1337,12 @@ internal static unsafe class VulkanApi
         private VkMemoryHeap _element0;
     }
 
+    [InlineArray(16)]
+    internal struct VkUInt64Array16
+    {
+        private ulong _element0;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct VkPhysicalDeviceMemoryProperties
     {
@@ -1328,6 +1350,23 @@ internal static unsafe class VulkanApi
         public VkMemoryTypeArray32 MemoryTypes;
         public uint MemoryHeapCount;
         public VkMemoryHeapArray16 MemoryHeaps;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceMemoryProperties2
+    {
+        public uint SType;
+        public void* PNext;
+        public VkPhysicalDeviceMemoryProperties MemoryProperties;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceMemoryBudgetPropertiesEXT
+    {
+        public uint SType;
+        public void* PNext;
+        public VkUInt64Array16 HeapBudget;
+        public VkUInt64Array16 HeapUsage;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2225,6 +2264,14 @@ internal static unsafe class VulkanApi
         public uint SType;
         public void* PNext;
         public ulong Image;
+        public ulong Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkBufferMemoryRequirementsInfo2
+    {
+        public uint SType;
+        public void* PNext;
         public ulong Buffer;
     }
 

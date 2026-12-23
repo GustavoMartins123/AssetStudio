@@ -63,6 +63,27 @@ internal sealed unsafe partial class VulkanContext
         }
     }
 
+    private nuint _observedPipelineCacheSize;
+
+    internal long QueryPipelineCacheSizeBytes()
+    {
+        if (_device == 0 || _pipelineCache == 0 || _dev.GetPipelineCacheData == null)
+        {
+            return 0L;
+        }
+        if (Volatile.Read(ref _pipelineCacheDirty) == 0 && _observedPipelineCacheSize > 0)
+        {
+            return (long)Math.Min((ulong)_observedPipelineCacheSize, (ulong)long.MaxValue);
+        }
+        nuint dataSize = 0;
+        if (_dev.GetPipelineCacheData(_device, _pipelineCache, &dataSize, null) == VK_SUCCESS)
+        {
+            _observedPipelineCacheSize = dataSize;
+            return (long)Math.Min((ulong)dataSize, (ulong)long.MaxValue);
+        }
+        return (long)Math.Min((ulong)_loadedPipelineCacheSize, (ulong)long.MaxValue);
+    }
+
     private byte[]? ExtractPipelineCacheData(bool onlyIfDirtyOrGrown)
     {
         if (_device == 0 || _pipelineCache == 0 || _dev.GetPipelineCacheData == null)
@@ -124,6 +145,7 @@ internal sealed unsafe partial class VulkanContext
         {
             Interlocked.Exchange(ref _pipelineCacheDirty, 0);
             _loadedPipelineCacheSize = (nuint)data.Length;
+            _observedPipelineCacheSize = (nuint)data.Length;
         }
         return saved;
     }

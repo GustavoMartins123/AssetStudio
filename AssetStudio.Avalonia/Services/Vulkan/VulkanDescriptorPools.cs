@@ -17,16 +17,33 @@ internal readonly record struct VulkanDescriptorCounts(
 /// <summary>Owns persistent, update-after-bind and per-command-slot descriptor pools.</summary>
 internal sealed unsafe class VulkanDescriptorPools : IDisposable
 {
-    private const int VK_ERROR_FRAGMENTED_POOL = -12;
+    private sealed class PersistentPoolEntry(ulong handle)
+    {
+        public ulong Handle { get; } = handle;
+        public int LiveSets;
+    }
 
-    private readonly List<ulong> _descriptorPools = new();
+    private readonly List<PersistentPoolEntry> _descriptorPools = new();
     private readonly List<ulong>[] _transientDescriptorPoolsBySlot;
-    private readonly List<ulong> _updateAfterBindPools = new();
+    private readonly List<PersistentPoolEntry> _updateAfterBindPools = new();
     private readonly int[] _activeTransientPoolIndexBySlot = new int[VulkanContext.CommandRingSlots];
     private readonly int[] _usedTransientPoolCountBySlot = new int[VulkanContext.CommandRingSlots];
 
     private readonly nint _device;
     private readonly DeviceDispatch _dev;
+
+    internal int PoolCount
+    {
+        get
+        {
+            int count = _descriptorPools.Count + _updateAfterBindPools.Count;
+            for (int i = 0; i < _transientDescriptorPoolsBySlot.Length; i++)
+            {
+                count += _transientDescriptorPoolsBySlot[i].Count;
+            }
+            return count;
+        }
+    }
 
     internal VulkanDescriptorPools(nint device, DeviceDispatch dev)
     {
@@ -60,12 +77,12 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            ulong pool = poolList[^1];
+            var entry = poolList[^1];
             ulong layoutLocal = setLayout;
             var allocInfo = new VkDescriptorSetAllocateInfo
             {
                 SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                DescriptorPool = pool,
+                DescriptorPool = entry.Handle,
                 DescriptorSetCount = 1,
                 PSetLayouts = &layoutLocal
             };
@@ -74,7 +91,8 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
             int res = _dev.AllocateDescriptorSets(_device, &allocInfo, &set);
             if (res == VK_SUCCESS)
             {
-                return (pool, set);
+                entry.LiveSets++;
+                return (entry.Handle, set);
             }
             if ((res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL) && attempt == 0)
             {
@@ -148,6 +166,69 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
         }
         ulong local = set;
         _ = _dev.FreeDescriptorSets(_device, pool, 1, &local);
+        DecrementLiveSets(_descriptorPools, pool);
+        DecrementLiveSets(_updateAfterBindPools, pool);
+    }
+
+    internal int TrimIdlePools(Func<int, bool> isSlotInFlight)
+    {
+        int trimmed = 0;
+        trimmed += TrimPersistentList(_descriptorPools, keepMinimum: 1);
+        trimmed += TrimPersistentList(_updateAfterBindPools, keepMinimum: 0);
+        for (int slot = 0; slot < _transientDescriptorPoolsBySlot.Length; slot++)
+        {
+            if (isSlotInFlight(slot) || _usedTransientPoolCountBySlot[slot] > 0)
+            {
+                continue;
+            }
+            var pools = _transientDescriptorPoolsBySlot[slot];
+            for (int i = pools.Count - 1; i >= 1; i--)
+            {
+                ulong handle = pools[i];
+                pools.RemoveAt(i);
+                if (handle != 0)
+                {
+                    _dev.DestroyDescriptorPool(_device, handle, null);
+                    trimmed++;
+                }
+            }
+            _activeTransientPoolIndexBySlot[slot] = 0;
+        }
+        return trimmed;
+    }
+
+    private int TrimPersistentList(List<PersistentPoolEntry> pools, int keepMinimum)
+    {
+        int trimmed = 0;
+        for (int i = pools.Count - 1; i >= 0 && pools.Count > keepMinimum; i--)
+        {
+            if (pools[i].LiveSets <= 0)
+            {
+                ulong handle = pools[i].Handle;
+                pools.RemoveAt(i);
+                if (handle != 0)
+                {
+                    _dev.DestroyDescriptorPool(_device, handle, null);
+                    trimmed++;
+                }
+            }
+        }
+        return trimmed;
+    }
+
+    private static void DecrementLiveSets(List<PersistentPoolEntry> pools, ulong poolHandle)
+    {
+        for (int i = 0; i < pools.Count; i++)
+        {
+            if (pools[i].Handle == poolHandle)
+            {
+                if (pools[i].LiveSets > 0)
+                {
+                    pools[i].LiveSets--;
+                }
+                return;
+            }
+        }
     }
 
     private ulong CreateDescriptorPoolWithFlags(uint flags, uint maxSets, VulkanDescriptorCounts required)
@@ -176,21 +257,31 @@ internal sealed unsafe class VulkanDescriptorPools : IDisposable
     }
 
     private void CreateDescriptorPoolInternal(VulkanDescriptorCounts required) =>
-        _descriptorPools.Add(CreateDescriptorPoolWithFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 512u, required));
+        _descriptorPools.Add(new PersistentPoolEntry(
+            CreateDescriptorPoolWithFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 512u, required)));
 
     private void CreateTransientDescriptorPoolInternal(int slot, VulkanDescriptorCounts required) =>
         _transientDescriptorPoolsBySlot[slot].Add(CreateDescriptorPoolWithFlags(0u, 1024u, required));
 
     private void CreateUpdateAfterBindPoolInternal(VulkanDescriptorCounts required) =>
-        _updateAfterBindPools.Add(CreateDescriptorPoolWithFlags(
-            VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
-            256u,
-            required));
+        _updateAfterBindPools.Add(new PersistentPoolEntry(
+            CreateDescriptorPoolWithFlags(
+                VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+                256u,
+                required)));
+
     public void Dispose()
     {
-        DestroyPools(_descriptorPools);
+        DestroyPersistentPools(_descriptorPools);
         foreach (var slot in _transientDescriptorPoolsBySlot) DestroyPools(slot);
-        DestroyPools(_updateAfterBindPools);
+        DestroyPersistentPools(_updateAfterBindPools);
+    }
+
+    private void DestroyPersistentPools(List<PersistentPoolEntry> pools)
+    {
+        foreach (var entry in pools)
+            if (entry.Handle != 0) _dev.DestroyDescriptorPool(_device, entry.Handle, null);
+        pools.Clear();
     }
 
     private void DestroyPools(List<ulong> pools)

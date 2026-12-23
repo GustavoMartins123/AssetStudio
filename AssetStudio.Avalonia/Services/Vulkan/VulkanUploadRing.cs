@@ -34,6 +34,11 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
 
     private const ulong DefaultUploadRingChunkBytes = 4UL * 1024UL * 1024UL;
     private readonly SlotUploadRing[] _uploadRingsBySlot = CreateSlots();
+    private ulong _totalAllocatedBytes;
+    private int _chunkCount;
+
+    internal long TotalAllocatedBytes => (long)Math.Min(_totalAllocatedBytes, (ulong)long.MaxValue);
+    internal int ChunkCount => _chunkCount;
 
     private static SlotUploadRing[] CreateSlots()
     {
@@ -51,6 +56,55 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
         ring.ActiveChunkIndex = 0;
     }
 
+    internal (long ReclaimedBytes, int ReleasedChunks) TrimIdleChunks(
+        bool releaseAllIdle,
+        Action<int>? persistSlot = null,
+        Func<int, bool>? isSlotInUse = null,
+        Func<int, bool>? hasLiveRingUsers = null)
+    {
+        ulong reclaimed = 0UL;
+        int released = 0;
+        for (int slot = 0; slot < _uploadRingsBySlot.Length; slot++)
+        {
+            if (context.IsSlotInFlight(slot) || (isSlotInUse?.Invoke(slot) ?? false))
+            {
+                continue;
+            }
+            var ring = _uploadRingsBySlot[slot];
+            if (ring.Chunks.Count == 0)
+            {
+                continue;
+            }
+
+            persistSlot?.Invoke(slot);
+            if (hasLiveRingUsers?.Invoke(slot) ?? false)
+            {
+                continue;
+            }
+            int keepCount = releaseAllIdle ? 0 : 1;
+            for (int i = ring.Chunks.Count - 1; i >= keepCount; i--)
+            {
+                var chunk = ring.Chunks[i];
+                ring.Chunks.RemoveAt(i);
+                reclaimed = ulong.MaxValue - reclaimed < chunk.Size ? ulong.MaxValue : reclaimed + chunk.Size;
+                _totalAllocatedBytes = _totalAllocatedBytes > chunk.Size ? _totalAllocatedBytes - chunk.Size : 0UL;
+                if (_chunkCount > 0)
+                {
+                    _chunkCount--;
+                }
+                released++;
+                retirement.DestroyBuffer(chunk.Buffer, chunk.Allocation);
+            }
+
+            foreach (var remaining in ring.Chunks)
+            {
+                remaining.Cursor = 0;
+            }
+            ring.ActiveChunkIndex = 0;
+        }
+        return ((long)Math.Min(reclaimed, (ulong)long.MaxValue), released);
+    }
+
     internal void Release()
     {
         foreach (var ring in _uploadRingsBySlot)
@@ -58,7 +112,10 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
             foreach (var chunk in ring.Chunks)
                 retirement.DestroyBuffer(chunk.Buffer, chunk.Allocation);
             ring.Chunks.Clear();
+            ring.ActiveChunkIndex = 0;
         }
+        _totalAllocatedBytes = 0UL;
+        _chunkCount = 0;
     }
 
     internal UploadRingSlice Allocate(ulong byteCount, ulong alignment)
@@ -71,8 +128,9 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
         for (int i = ring.ActiveChunkIndex; i < ring.Chunks.Count; i++)
         {
             var chunk = ring.Chunks[i];
-            ulong aligned = VulkanTextureFormats.AlignUp(chunk.Cursor, reqAlign);
-            if (aligned + reqSize <= chunk.Size)
+            if (VulkanMemoryAllocator.TryAlignUp(chunk.Cursor, reqAlign, out ulong aligned) &&
+                aligned <= chunk.Size &&
+                reqSize <= chunk.Size - aligned)
             {
                 chunk.Cursor = aligned + reqSize;
                 ring.ActiveChunkIndex = i;
@@ -80,12 +138,11 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
             }
         }
 
-        ulong chunkBytes = Math.Max(DefaultUploadRingChunkBytes, VulkanTextureFormats.AlignUp(reqSize, reqAlign));
-        if (ring.Chunks.Count > 0)
-        {
-            ulong prev = ring.Chunks[^1].Size;
-            chunkBytes = Math.Max(chunkBytes, Math.Min(prev * 2UL, 64UL * 1024UL * 1024UL));
-        }
+        ulong alignedReq = VulkanMemoryAllocator.AlignUp(reqSize, reqAlign);
+        ulong minChunkBytes = Math.Max(DefaultUploadRingChunkBytes, alignedReq);
+        ulong chunkBytes = ring.Chunks.Count > 0
+            ? ComputeAutoGrowTargetBytes(ring.Chunks[^1].Size, minChunkBytes)
+            : minChunkBytes;
 
         const uint ringUsage =
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -93,18 +150,76 @@ internal sealed unsafe class VulkanUploadRing(VulkanContext context, VulkanResou
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-        context.CreateBufferSuballocated(
-            chunkBytes,
-            ringUsage,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            out ulong buf,
-            out var alloc);
+        ulong attemptBytes = chunkBytes;
+        ulong buf = 0UL;
+        VulkanMemoryAllocation alloc = default;
+        while (true)
+        {
+            try
+            {
+                context.CreateBufferSuballocated(
+                    attemptBytes,
+                    ringUsage,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    out buf,
+                    out alloc);
+                chunkBytes = attemptBytes;
+                break;
+            }
+            catch (GpuMemoryAllocationException) when (attemptBytes > minChunkBytes)
+            {
+                ulong halved = attemptBytes / 2UL;
+                attemptBytes = halved < minChunkBytes ? minChunkBytes : halved;
+            }
+        }
         var newChunk = new UploadRingChunk(buf, alloc, chunkBytes)
         {
             Cursor = reqSize
         };
         ring.Chunks.Add(newChunk);
         ring.ActiveChunkIndex = ring.Chunks.Count - 1;
+        _totalAllocatedBytes = ulong.MaxValue - _totalAllocatedBytes < chunkBytes ? ulong.MaxValue : _totalAllocatedBytes + chunkBytes;
+        _chunkCount++;
         return new UploadRingSlice(newChunk.Buffer, 0UL, (nint)newChunk.MappedPtr, slot);
+    }
+
+    private ulong ComputeAutoGrowTargetBytes(ulong prevChunkBytes, ulong minChunkBytes)
+    {
+        if (prevChunkBytes == 0UL)
+        {
+            return minChunkBytes;
+        }
+
+        ulong doubled = prevChunkBytes <= ulong.MaxValue / 2UL ? prevChunkBytes * 2UL : ulong.MaxValue;
+        ulong heapSize = ResolveHostVisibleHeapSize();
+        if (heapSize > 0UL)
+        {
+            ulong heapTarget = VulkanMemoryAllocator.RoundDownPowerOfTwo(Math.Max(DefaultUploadRingChunkBytes, heapSize / 16UL));
+            ulong autoGrow = Math.Min(doubled, heapTarget);
+            return Math.Max(minChunkBytes, autoGrow);
+        }
+
+        return Math.Max(minChunkBytes, doubled);
+    }
+
+    private ulong ResolveHostVisibleHeapSize()
+    {
+        var props = context.MemoryProperties;
+        uint typeCount = Math.Min(props.MemoryTypeCount, 32u);
+        uint heapCount = Math.Min(props.MemoryHeapCount, 16u);
+        const uint requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint i = 0; i < typeCount; i++)
+        {
+            var memType = props.MemoryTypes[(int)i];
+            if ((memType.PropertyFlags & requiredFlags) == requiredFlags && memType.HeapIndex < heapCount)
+            {
+                ulong size = props.MemoryHeaps[(int)memType.HeapIndex].Size;
+                if (size > 0UL)
+                {
+                    return size;
+                }
+            }
+        }
+        return 0UL;
     }
 }

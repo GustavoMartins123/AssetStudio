@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -32,6 +33,19 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanDescriptorWorkspace _descriptors = new();
     private readonly VulkanRenderPassState _passState = new();
     private readonly VulkanReadbackBuffer _readback = new();
+    private readonly VulkanReadbackBuffer _computeReadback = new();
+    private readonly VulkanReadbackBuffer _appendCounterReadback = new();
+    private long _managedFallbackBufferBytes;
+    internal void AdjustManagedFallbackBufferBytes(long delta)
+    {
+        if (delta == 0L) return;
+        long updated = Interlocked.Add(ref _managedFallbackBufferBytes, delta);
+        if (updated < 0L)
+        {
+            Interlocked.CompareExchange(ref _managedFallbackBufferBytes, 0L, updated);
+        }
+    }
+
     private readonly VulkanCommandBatch _batch;
     private readonly VulkanComputeSubmission _compute;
     private readonly VulkanImageBarriers _barriers;
@@ -73,6 +87,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _formats = new VulkanTextureFormats(_caps);
         _uploads = new VulkanUploadRing(_context, _retirement);
         _context.OnSlotCompleted = OnContextSlotCompleted;
+        _context.MemoryAllocator.SetRecoveryHooks(PollDeferredDestructionsForRecovery, TrimForOomRecovery);
 
         VkPhysicalDeviceProperties physProps = default;
         _context.InstanceApi.GetPhysicalDeviceProperties(_context.PhysicalDevice, &physProps);
@@ -284,6 +299,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 RunCleanup(_compute.ReleaseAfterDeviceIdle);
                 RunCleanup(ReleaseReadback);
                 RunCleanup(_targets.ReleaseFramebuffers);
+                RunCleanup(_targets.ReleaseTempTexturePool);
                 foreach (var slot in _asyncReadbacks)
                 {
                     var currentSlot = slot;

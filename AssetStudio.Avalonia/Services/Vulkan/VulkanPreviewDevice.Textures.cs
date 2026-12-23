@@ -139,7 +139,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 effectiveFormat,
                 zeroCopyHandleTypeOverride);
             image = exportedImage.Image;
-            memoryAlloc = new VulkanMemoryAllocation(exportedImage.Memory, 0UL, exportedImage.AllocationSize, 0u, null, null, isDedicated: true);
+            memoryAlloc = new VulkanMemoryAllocation(exportedImage.Memory, 0UL, exportedImage.AllocationSize, exportedImage.MemoryTypeIndex, null, null, isDedicated: true);
         }
         else
         {
@@ -243,7 +243,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
             _dev.DestroyImage(_context.Device, image, null);
             if (exportedImage != null)
             {
-                if (memoryAlloc.Memory != 0) _dev.FreeMemory(_context.Device, memoryAlloc.Memory, null);
+                if (memoryAlloc.Memory != 0)
+                {
+                    _context.MemoryAllocator.UnregisterExternalAllocation(memoryAlloc.Memory);
+                    _dev.FreeMemory(_context.Device, memoryAlloc.Memory, null);
+                }
             }
             else if (memoryAlloc.IsValid)
             {
@@ -905,15 +909,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             InvalidatePersistentBindlessView(resource.AttachmentView);
         }
+        if (resource.SingleMipViews != null)
+        {
+            foreach (ulong mipView in resource.SingleMipViews.Values)
+            {
+                _targets.InvalidateCachedFramebuffersForView(mipView, retireSeq);
+                InvalidatePersistentBindlessView(mipView);
+            }
+        }
     }
 
     internal void DestroyExportedTextureDeferred(GpuTextureHandle handle, bool queuedFenceLessWait)
     {
-        WaitForCompute();
-        if (_disposed || !handle.IsValid || !_resources.Textures.Remove(handle.Id, out var resource))
+        if (_disposed || !handle.IsValid || !_resources.Textures.TryGetValue(handle.Id, out var resource))
         {
             return;
         }
+        if (resource.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
+        _resources.Textures.Remove(handle.Id);
 
         DetachTextureFromActiveState(handle, resource);
         ulong externalWait = resource.ExportedImage?.ExternalWaitBatch ?? 0;
@@ -938,11 +954,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void DestroyTexture(GpuTextureHandle handle)
     {
-        WaitForCompute();
-        if (_disposed || !handle.IsValid || !_resources.Textures.Remove(handle.Id, out var resource))
+        if (_disposed || !handle.IsValid || !_resources.Textures.TryGetValue(handle.Id, out var resource))
         {
             return;
         }
+        if (resource.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
+        _resources.Textures.Remove(handle.Id);
 
         DetachTextureFromActiveState(handle, resource);
         ulong retireSeq = resource.LastUsedInBatchSeq;
@@ -951,12 +971,21 @@ internal sealed unsafe partial class VulkanPreviewDevice
         // covers it, transfer ownership to the deferred queue instead of destroying early.
         if (resource.ExportedImage is { } export)
         {
-            FlushPendingCommands();
+            if (retireSeq == _batch.Sequence || export.ExternalWaitBatch == _batch.Sequence)
+            {
+                FlushPendingCommands();
+            }
             if (export.ExternalWaitBatch == _batch.Sequence)
+            {
                 _deferredDestroyTextures.Add(resource);
+            }
             else
             {
-                _context.WaitAllInFlightSubmits();
+                ulong waitSeq = Math.Max(retireSeq, export.ExternalWaitBatch);
+                if (waitSeq > 0)
+                {
+                    _context.WaitForBatchSeqIfInFlight(waitSeq);
+                }
                 _retirement.DestroyTextureResource(resource);
             }
         }

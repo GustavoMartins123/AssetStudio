@@ -111,6 +111,31 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         RingBufferAllocations: Volatile.Read(ref _ringBufferAllocations),
         Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot());
 
+    private void ClearAllFallbackBuffers()
+    {
+        for (int i = 0; i < _fallbackBuffers.Length; i++)
+        {
+            if (_fallbackBuffers[i] is { } existing)
+            {
+                _device.AdjustManagedFallbackBufferBytes(-existing.Length);
+                _fallbackBuffers[i] = null;
+            }
+        }
+    }
+
+    private void ReplaceFallbackBuffer(int slotIndex, byte[]? next)
+    {
+        if (_fallbackBuffers[slotIndex] is { } existing)
+        {
+            _device.AdjustManagedFallbackBufferBytes(-existing.Length);
+        }
+        _fallbackBuffers[slotIndex] = next;
+        if (next != null)
+        {
+            _device.AdjustManagedFallbackBufferBytes(next.Length);
+        }
+    }
+
     internal void EnsureSize(
         int width,
         int height,
@@ -140,7 +165,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         int requiredFallbackBytes = checked(width * height * 4);
         if (wantZeroCopy)
         {
-            Array.Clear(_fallbackBuffers);
+            ClearAllFallbackBuffers();
         }
         else
         {
@@ -148,7 +173,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             {
                 if (_fallbackBuffers[i]?.Length != requiredFallbackBytes)
                 {
-                    _fallbackBuffers[i] = null;
+                    ReplaceFallbackBuffer(i, null);
                 }
             }
         }
@@ -279,7 +304,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         int requiredFallbackBytes = checked(_width * _height * 4);
         if (_fallbackBuffers[slotIndex] == null || _fallbackBuffers[slotIndex]!.Length != requiredFallbackBytes)
         {
-            _fallbackBuffers[slotIndex] = GC.AllocateUninitializedArray<byte>(requiredFallbackBytes);
+            ReplaceFallbackBuffer(slotIndex, GC.AllocateUninitializedArray<byte>(requiredFallbackBytes));
             _ringBufferAllocations++;
         }
         byte[] buffer = _fallbackBuffers[slotIndex]!;
@@ -520,7 +545,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         }
         finally
         {
-            Array.Clear(_fallbackBuffers);
+            ClearAllFallbackBuffers();
         }
     }
 }

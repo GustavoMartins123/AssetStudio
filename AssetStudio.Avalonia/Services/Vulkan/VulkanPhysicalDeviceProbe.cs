@@ -48,7 +48,10 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsZeroCopyExternalSemaphores = false,
     bool SupportsDmaBufExport = false,
     bool SupportsTextureCompressionEtc2 = false,
-    bool SupportsTextureCompressionAstcLdr = false);
+    bool SupportsTextureCompressionAstcLdr = false,
+    bool SupportsMemoryBudget = false,
+    bool IsUnifiedMemory = false,
+    GpuMemoryArchitecture MemoryArchitecture = GpuMemoryArchitecture.Unknown);
 
 internal static unsafe class VulkanPhysicalDeviceProbe
 {
@@ -209,10 +212,13 @@ internal static unsafe class VulkanPhysicalDeviceProbe
         in VkPhysicalDeviceDescriptorIndexingProperties indexingProps,
         bool hasIndexingProps,
         bool supportsShaderOutputLayer,
-        VulkanZeroCopyCapabilities zeroCopyCaps)
+        VulkanZeroCopyCapabilities zeroCopyCaps,
+        bool supportsMemoryBudget = false,
+        VkPhysicalDeviceMemoryProperties? memoryProperties = null)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
+        var (architecture, isUnifiedMemory) = ClassifyMemoryArchitecture(props.DeviceType, isSoftware, memoryProperties);
 
         uint msaaMask = props.Limits.FramebufferColorSampleCounts & props.Limits.FramebufferDepthSampleCounts;
         int maxMsaa = 1;
@@ -277,7 +283,69 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             SupportsZeroCopyExternalSemaphores: zeroCopyCaps.SupportsExternalSemaphores,
             SupportsDmaBufExport: zeroCopyCaps.SupportsDmaBufExport,
             SupportsTextureCompressionEtc2: enabledFeatures.TextureCompressionETC2 != 0,
-            SupportsTextureCompressionAstcLdr: enabledFeatures.TextureCompressionASTC_LDR != 0);
+            SupportsTextureCompressionAstcLdr: enabledFeatures.TextureCompressionASTC_LDR != 0,
+            SupportsMemoryBudget: supportsMemoryBudget,
+            IsUnifiedMemory: isUnifiedMemory,
+            MemoryArchitecture: architecture);
+    }
+
+    internal static (GpuMemoryArchitecture Architecture, bool IsUnifiedMemory) ClassifyMemoryArchitecture(
+        uint deviceType,
+        bool isSoftware,
+        VkPhysicalDeviceMemoryProperties? memoryProperties)
+    {
+        if (isSoftware)
+        {
+            return (GpuMemoryArchitecture.Software, false);
+        }
+
+        if (deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        {
+            return (GpuMemoryArchitecture.UnifiedMemory, true);
+        }
+
+        if (deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        {
+            return (GpuMemoryArchitecture.Discrete, false);
+        }
+
+        if (memoryProperties is { } memProps)
+        {
+            bool hasPureDeviceLocalHeap = false;
+            uint heapCount = Math.Min(memProps.MemoryHeapCount, 16u);
+            uint typeCount = Math.Min(memProps.MemoryTypeCount, 32u);
+            for (uint heapIdx = 0; heapIdx < heapCount; heapIdx++)
+            {
+                if ((memProps.MemoryHeaps[(int)heapIdx].Flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0)
+                {
+                    continue;
+                }
+
+                bool hasHostVisibleType = false;
+                for (uint typeIdx = 0; typeIdx < typeCount; typeIdx++)
+                {
+                    var mt = memProps.MemoryTypes[(int)typeIdx];
+                    if (mt.HeapIndex == heapIdx && (mt.PropertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+                    {
+                        hasHostVisibleType = true;
+                        break;
+                    }
+                }
+
+                if (!hasHostVisibleType)
+                {
+                    hasPureDeviceLocalHeap = true;
+                    break;
+                }
+            }
+
+            if (!hasPureDeviceLocalHeap && heapCount > 0)
+            {
+                return (GpuMemoryArchitecture.UnifiedMemory, true);
+            }
+        }
+
+        return (GpuMemoryArchitecture.Discrete, false);
     }
 
     private static int ComputeMaxBindlessTextures(

@@ -70,13 +70,148 @@ internal readonly record struct FramebufferKey(
         (AttachmentCount > 8 && Att8 == view);
 }
 
-/// <summary>Owns render passes and framebuffer references to borrowed attachment views.</summary>
+internal readonly record struct TempTexturePoolKey(
+    int Width,
+    int Height,
+    PreviewTextureFormat Format,
+    PreviewTextureUsage Usage,
+    int SampleCount);
+
+/// <summary>Owns render passes, reusable temporary textures and framebuffer references to borrowed attachment views.</summary>
 internal sealed unsafe class VulkanRenderTargetCache(VulkanContext context, VulkanResourceRetirement retirement)
 {
+    private const int IdleTempPoolTrimGenerations = 3;
+
+    private sealed class PooledTempTexture(VkTextureResource texture, long lastTrimGeneration)
+    {
+        public VkTextureResource Texture { get; } = texture;
+        public long LastTrimGeneration { get; set; } = lastTrimGeneration;
+    }
+
     internal long FramebuffersCreated { get; set; }
     private readonly List<FramebufferKey> _invalidated = new();
     private readonly Dictionary<RenderPassKey, ulong> _renderPasses = new();
     private readonly Dictionary<FramebufferKey, ulong> _framebufferCache = new();
+    private readonly Dictionary<TempTexturePoolKey, List<PooledTempTexture>> _tempTexturePool = new();
+    private long _tempPoolBytes;
+    private int _tempPoolCount;
+    private long _trimGeneration;
+
+    internal long TempPoolBytes => Math.Max(0L, _tempPoolBytes);
+    internal int TempPoolCount => _tempPoolCount;
+
+    internal bool TryRentTempTexture(in TempTexturePoolKey key, Func<ulong, bool> isBatchInUse, out VkTextureResource texture)
+    {
+        if (_tempTexturePool.TryGetValue(key, out var list))
+        {
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                var entry = list[i];
+                if (isBatchInUse(entry.Texture.LastUsedInBatchSeq))
+                {
+                    continue;
+                }
+                list.RemoveAt(i);
+                long estBytes = EstimatePooledTextureBytes(entry.Texture);
+                _tempPoolBytes = _tempPoolBytes > estBytes ? _tempPoolBytes - estBytes : 0L;
+                if (_tempPoolCount > 0)
+                {
+                    _tempPoolCount--;
+                }
+                texture = entry.Texture;
+                return true;
+            }
+        }
+        texture = null!;
+        return false;
+    }
+
+    internal void ReturnTempTexture(VkTextureResource texture)
+    {
+        texture.HasPendingColorClear = false;
+        texture.HasPendingDepthClear = false;
+        var key = new TempTexturePoolKey(
+            texture.Desc.Width,
+            texture.Desc.Height,
+            texture.Desc.Format,
+            texture.Desc.Usage,
+            texture.Desc.SampleCount);
+        if (!_tempTexturePool.TryGetValue(key, out var list))
+        {
+            list = new List<PooledTempTexture>(2);
+            _tempTexturePool[key] = list;
+        }
+        list.Add(new PooledTempTexture(texture, _trimGeneration));
+        _tempPoolBytes += EstimatePooledTextureBytes(texture);
+        _tempPoolCount++;
+    }
+
+    internal (long ReclaimedBytes, int ReleasedCount) TrimTempTexturePool(bool releaseAll, Func<ulong, bool> isBatchInUse)
+    {
+        _trimGeneration++;
+        long reclaimed = 0L;
+        int released = 0;
+        List<TempTexturePoolKey>? emptyKeys = null;
+        foreach (var (key, list) in _tempTexturePool)
+        {
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                var entry = list[i];
+                if (isBatchInUse(entry.Texture.LastUsedInBatchSeq))
+                {
+                    continue;
+                }
+                if (!releaseAll && _trimGeneration - entry.LastTrimGeneration < IdleTempPoolTrimGenerations)
+                {
+                    continue;
+                }
+                list.RemoveAt(i);
+                long estBytes = EstimatePooledTextureBytes(entry.Texture);
+                _tempPoolBytes = _tempPoolBytes > estBytes ? _tempPoolBytes - estBytes : 0L;
+                if (_tempPoolCount > 0)
+                {
+                    _tempPoolCount--;
+                }
+                reclaimed += estBytes;
+                released++;
+                retirement.DestroyTextureResource(entry.Texture);
+            }
+            if (list.Count == 0)
+            {
+                (emptyKeys ??= []).Add(key);
+            }
+        }
+        if (emptyKeys != null)
+        {
+            foreach (var key in emptyKeys) _tempTexturePool.Remove(key);
+        }
+        return (reclaimed, released);
+    }
+
+    internal void ReleaseTempTexturePool()
+    {
+        foreach (var list in _tempTexturePool.Values)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                retirement.DestroyTextureResource(list[i].Texture);
+            }
+            list.Clear();
+        }
+        _tempTexturePool.Clear();
+        _tempPoolBytes = 0L;
+        _tempPoolCount = 0;
+    }
+
+    private static long EstimatePooledTextureBytes(VkTextureResource texture)
+    {
+        var desc = texture.Desc with { IncludeStencil = false };
+        if (texture.Format.UploadTransform != CpuUploadTransform.None)
+            desc = desc with { Format = PreviewTextureFormat.Rgba8Unorm };
+        if (texture.Format.VkFormat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            desc = desc with { Format = PreviewTextureFormat.Depth32Float, IncludeStencil = true };
+        return PreviewMemoryMetrics.EstimateTextureBytes(desc);
+    }
 
     internal ulong GetOrCreateRenderPass(RenderPassKey key)
     {
