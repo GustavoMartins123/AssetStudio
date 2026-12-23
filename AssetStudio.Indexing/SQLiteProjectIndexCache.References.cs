@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Indexing
@@ -88,8 +89,10 @@ namespace AssetStudio.Indexing
             List<AssetReferenceItem> referencedByOut,
             List<AssetReferenceItem> referencesOut,
             int maxPerDirection,
-            ClassIDType? knownAssetType = null)
+            ClassIDType? knownAssetType = null,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(assetUniqueId) || maxPerDirection <= 0)
             {
                 return;
@@ -110,7 +113,8 @@ namespace AssetStudio.Indexing
                     WHERE ProjectId = @projectId
                       AND UniqueID = @assetId
                     LIMIT 1";
-                var rawType = cmd.ExecuteScalar();
+                using var typeCancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                var rawType = ExecuteScalarCancelable(cmd, cancellationToken);
                 if (rawType != null && rawType != DBNull.Value)
                 {
                     var candidate = (ClassIDType)Convert.ToInt32(rawType, CultureInfo.InvariantCulture);
@@ -151,10 +155,12 @@ namespace AssetStudio.Indexing
                   AND ae.TargetAssetUniqueID <> ''
                   AND ae.TargetAssetUniqueID <> @assetId
                 LIMIT @limit";
-            using (var reader = cmd.ExecuteReader())
+            using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+            using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
             {
                 while (reader.Read())
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var targetId = reader.GetString(0);
                     var edgeKind = reader.GetString(1);
                     var slotName = reader.GetString(2);
@@ -200,10 +206,12 @@ namespace AssetStudio.Indexing
                   AND ae.SourceAssetUniqueID <> ''
                   AND ae.SourceAssetUniqueID <> @assetId
                 LIMIT @limit";
-            using (var reader = cmd.ExecuteReader())
+            using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+            using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
             {
                 while (reader.Read())
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var sourceId = reader.GetString(0);
                     var edgeKind = reader.GetString(1);
                     var slotName = reader.GetString(2);
@@ -249,10 +257,12 @@ namespace AssetStudio.Indexing
                       AND mt.MaterialAssetUniqueID = @assetId
                       AND mt.TextureAssetUniqueID <> ''
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var texId = reader.GetString(0);
                         var slot = reader.GetString(1);
                         var isMain = reader.GetInt32(2) != 0;
@@ -294,10 +304,12 @@ namespace AssetStudio.Indexing
                       AND mrc.MaterialAssetUniqueID = @assetId
                       AND mrc.MeshAssetUniqueID <> ''
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var meshId = reader.GetString(0);
                         var subMesh = reader.GetInt32(1);
                         var name = reader.GetString(2);
@@ -341,10 +353,12 @@ namespace AssetStudio.Indexing
                       AND mc.MainTextureAssetUniqueID = @assetId
                       AND mc.MaterialAssetUniqueID <> ''
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var matId = reader.GetString(0);
                         var slot = reader.GetString(1);
                         var name = reader.GetString(2);
@@ -389,10 +403,12 @@ namespace AssetStudio.Indexing
                       AND mrc.MaterialAssetUniqueID <> ''
                     ORDER BY mrc.SubMeshIndex
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var matId = reader.GetString(0);
                         var subMesh = reader.GetInt32(1);
                         var name = reader.GetString(2);
@@ -441,10 +457,12 @@ namespace AssetStudio.Indexing
                     WHERE mr.ProjectId = @projectId
                       AND mr.MeshAssetUniqueID = @assetId
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var rendererId = reader.GetString(0);
                         var rendererType = reader.GetString(1);
                         var goId = reader.GetString(2);
@@ -539,10 +557,12 @@ namespace AssetStudio.Indexing
                     WHERE cap.ProjectId = @projectId
                       AND cap.MeshAssetUniqueID = @assetId
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var displayName = reader.GetString(1);
                         var kind = reader.GetString(2);
                         var partCount = reader.GetInt32(3);
@@ -630,10 +650,12 @@ namespace AssetStudio.Indexing
                       AND t.MeshAssetUniqueID = @assetId
                     ORDER BY t.MatchScore DESC
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var clipId = reader.GetString(0);
                         var relKind = reader.GetString(1);
                         var score = reader.GetInt32(2);
@@ -700,10 +722,12 @@ namespace AssetStudio.Indexing
                       AND t.ClipAssetUniqueID = @assetId
                     ORDER BY t.MatchScore DESC
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var avatarId = reader.GetString(0);
                         var meshId = reader.GetString(1);
                         var animatorId = reader.GetString(2);
@@ -790,10 +814,12 @@ namespace AssetStudio.Indexing
                       AND t.AvatarAssetUniqueID = @assetId
                     ORDER BY t.MatchScore DESC
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var clipId = reader.GetString(0);
                         var relKind = reader.GetString(1);
                         var score = reader.GetInt32(2);
@@ -859,10 +885,12 @@ namespace AssetStudio.Indexing
                     WHERE ca.ProjectId = @projectId
                       AND ca.AvatarAssetUniqueID = @assetId
                     LIMIT @limit";
-                using (var reader = cmd.ExecuteReader())
+                using (var cancelReg = RegisterCommandCancellation(cmd, cancellationToken))
+                using (var reader = ExecuteReaderCancelable(cmd, cancellationToken))
                 {
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var displayName = reader.GetString(0);
                         var partCount = reader.GetInt32(1);
                         var animatorId = reader.GetString(2);

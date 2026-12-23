@@ -12,9 +12,11 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Indexing;
+using AssetStudio.Models;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Analysis
@@ -309,6 +311,11 @@ namespace AssetStudio.Analysis
         public BenchmarkStageMetrics? ColdOpenAndIndex { get; init; }
         public BenchmarkStageMetrics? WarmReopenFromCache { get; init; }
         public BenchmarkStageMetrics? QuerySearch { get; init; }
+        public BenchmarkStageMetrics? ArenaFilter { get; init; }
+        public BenchmarkStageMetrics? ArenaIncrementalRefinement { get; init; }
+        public BenchmarkStageMetrics? ArenaSort { get; init; }
+        public BenchmarkStageMetrics? QueryUnicode { get; init; }
+        public BenchmarkStageMetrics? QueryRegex { get; init; }
         public BenchmarkStageMetrics? BatchExport { get; init; }
         public double ColdToWarmSpeedup { get; init; }
         public BenchmarkMemoryMetrics? Memory { get; init; }
@@ -501,8 +508,19 @@ namespace AssetStudio.Analysis
                 var warmAlloc = new List<long>(measuredIterations);
                 var queryMs = new List<double>(measuredIterations);
                 var queryAlloc = new List<long>(measuredIterations);
+                var arenaFilterMs = new List<double>(measuredIterations);
+                var arenaFilterAlloc = new List<long>(measuredIterations);
+                var arenaIncrementalMs = new List<double>(measuredIterations);
+                var arenaIncrementalAlloc = new List<long>(measuredIterations);
+                var arenaSortMs = new List<double>(measuredIterations);
+                var arenaSortAlloc = new List<long>(measuredIterations);
+                var unicodeQueryMs = new List<double>(measuredIterations);
+                var unicodeQueryAlloc = new List<long>(measuredIterations);
+                var regexQueryMs = new List<double>(measuredIterations);
+                var regexQueryAlloc = new List<long>(measuredIterations);
                 var exportMs = options.IncludeBatchExport ? new List<double>(measuredIterations) : null;
                 var exportAlloc = options.IncludeBatchExport ? new List<long>(measuredIterations) : null;
+                var arenaQueryDelegates = CachedAssetListQueryDelegates.Value;
 
                 var observability = new CacheObservabilityService(cacheDir, previewCacheDir, decompressedCacheDir);
                 using var budgetTracker = new MemoryBudgetTracker(options.MemoryBudgetPolicy ?? MemoryBudgetPolicy.Default);
@@ -556,7 +574,7 @@ namespace AssetStudio.Analysis
                     SqliteConnection.ClearAllPools();
                     observability.SafeClearCache(clearIndexCache: true, clearPreviewCache: true, clearDecompressedCache: true);
 
-                    long allocBeforeCold = GC.GetAllocatedBytesForCurrentThread();
+                    long allocBeforeCold = GC.GetTotalAllocatedBytes(precise: false);
                     var swCold = Stopwatch.StartNew();
                     var coldScan = ProjectScanner.ScanFolder(options.DatasetDirectory, cancellationToken);
                     int roundColdCount;
@@ -579,9 +597,9 @@ namespace AssetStudio.Analysis
                             manager.LoadFolder(options.DatasetDirectory, cancellationToken);
                         }
 
-                        var handles = manager.ProjectIndex.GetHandles().ToList();
-                        roundColdCount = handles.Count;
-                        discoveredAssetName = handles.FirstOrDefault(static h => !string.IsNullOrWhiteSpace(h.Name))?.Name;
+                        var arena = manager.ProjectIndex.Arena;
+                        roundColdCount = arena.Count;
+                        discoveredAssetName = FindFirstNonEmptyAssetName(arena);
                         coldSignature = cache.GetFolderSignature(coldScan);
                         var unityVer = manager.assetsFileList.FirstOrDefault()?.unityVersion ?? string.Empty;
                         bool saved = cache.SaveIndexCache(
@@ -589,7 +607,7 @@ namespace AssetStudio.Analysis
                             coldSignature,
                             coldScan,
                             unityVer,
-                            handles,
+                            arena,
                             preserveSemanticRelations: false,
                             markIndexingCompleted: true);
                         if (!saved)
@@ -598,7 +616,7 @@ namespace AssetStudio.Analysis
                         }
                     }
                     swCold.Stop();
-                    long allocColdDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocBeforeCold);
+                    long allocColdDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeCold);
 
                     if (string.IsNullOrEmpty(resolvedQueryText))
                     {
@@ -636,7 +654,7 @@ namespace AssetStudio.Analysis
 
                     // --- Stage 2: Warm Reopen from SQLite/mmap Cache ---
                     SqliteConnection.ClearAllPools();
-                    long allocBeforeWarm = GC.GetAllocatedBytesForCurrentThread();
+                    long allocBeforeWarm = GC.GetTotalAllocatedBytes(precise: false);
                     var swWarm = Stopwatch.StartNew();
                     var warmScan = ProjectScanner.ScanFolder(options.DatasetDirectory, cancellationToken);
                     var warmIndex = new ProjectIndex();
@@ -653,7 +671,7 @@ namespace AssetStudio.Analysis
                         }
                     }
                     swWarm.Stop();
-                    long allocWarmDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocBeforeWarm);
+                    long allocWarmDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeWarm);
 
                     verifiedWarmCount = roundWarmCount;
                     if (roundWarmCount != roundColdCount)
@@ -667,8 +685,8 @@ namespace AssetStudio.Analysis
                         warmAlloc.Add(allocWarmDelta);
                     }
 
-                    // --- Stage 3: Query / Search on Hydrated ProjectIndex ---
-                    long allocBeforeQuery = GC.GetAllocatedBytesForCurrentThread();
+                    // Query and search on hydrated ProjectIndex
+                    long allocBeforeQuery = GC.GetTotalAllocatedBytes(precise: false);
                     var swQuery = Stopwatch.StartNew();
                     var queryResult = GlobalProjectQueryService.SearchAssets(
                         new GlobalSearchQuery
@@ -679,13 +697,113 @@ namespace AssetStudio.Analysis
                         warmIndex,
                         ct: cancellationToken);
                     swQuery.Stop();
-                    long allocQueryDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocBeforeQuery);
+                    long allocQueryDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeQuery);
 
                     if (!string.IsNullOrEmpty(queryResult.ErrorMessage))
                     {
                         integrityFailure ??= $"Query stage returned error: {queryResult.ErrorMessage}";
                     }
                     verifiedQueryHits = queryResult.Hits.Count;
+
+                    if (warmIndex.Count > 0)
+                    {
+                        var warmArena = warmIndex.Arena;
+                        var arenaProbeQuery = !string.IsNullOrWhiteSpace(discoveredAssetName)
+                            ? discoveredAssetName.Trim()
+                            : (resolvedQueryText.StartsWith("type:", StringComparison.OrdinalIgnoreCase) ? "a" : resolvedQueryText);
+                        var unicodeProbeQuery = ContainsNonAscii(arenaProbeQuery) ? arenaProbeQuery : "café_日本語";
+                        var regexProbePattern = BuildRegexProbePattern(arenaProbeQuery);
+
+                        if (arenaQueryDelegates != null)
+                        {
+                            var allIndices = new int[warmArena.Count];
+                            for (int i = 0; i < allIndices.Length; i++)
+                            {
+                                allIndices[i] = i;
+                            }
+
+                            long allocBeforeArenaFilter = GC.GetTotalAllocatedBytes(precise: false);
+                            var swArenaFilter = Stopwatch.StartNew();
+                            _ = arenaQueryDelegates.FilterArena(warmArena, allIndices, allIndices.Length, null, null, arenaProbeQuery, cancellationToken);
+                            swArenaFilter.Stop();
+                            long allocArenaFilterDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeArenaFilter);
+
+                            var prefixLengths = BuildArenaPrefixLengths(arenaProbeQuery);
+                            long allocBeforeIncremental = GC.GetTotalAllocatedBytes(precise: false);
+                            var swIncremental = Stopwatch.StartNew();
+                            int[] narrowed = allIndices;
+                            for (int i = 0; i < prefixLengths.Count; i++)
+                            {
+                                var prefix = arenaProbeQuery.Substring(0, prefixLengths[i]);
+                                narrowed = arenaQueryDelegates.FilterArena(warmArena, narrowed, narrowed.Length, null, null, prefix, cancellationToken);
+                            }
+                            swIncremental.Stop();
+                            long allocIncrementalDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeIncremental);
+
+                            var sortByNameIndices = (int[])allIndices.Clone();
+                            var sortByPathIdIndices = (int[])allIndices.Clone();
+                            long allocBeforeSort = GC.GetTotalAllocatedBytes(precise: false);
+                            var swSort = Stopwatch.StartNew();
+                            arenaQueryDelegates.SortArenaInPlace(warmArena, sortByNameIndices, sortByNameIndices.Length, "Name", false);
+                            arenaQueryDelegates.SortArenaInPlace(warmArena, sortByPathIdIndices, sortByPathIdIndices.Length, "PathID", true);
+                            swSort.Stop();
+                            long allocSortDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeSort);
+
+                            if (isMeasured)
+                            {
+                                arenaFilterMs.Add(swArenaFilter.Elapsed.TotalMilliseconds);
+                                arenaFilterAlloc.Add(allocArenaFilterDelta);
+                                arenaIncrementalMs.Add(swIncremental.Elapsed.TotalMilliseconds);
+                                arenaIncrementalAlloc.Add(allocIncrementalDelta);
+                                arenaSortMs.Add(swSort.Elapsed.TotalMilliseconds);
+                                arenaSortAlloc.Add(allocSortDelta);
+                            }
+                        }
+
+                        long allocBeforeUnicode = GC.GetTotalAllocatedBytes(precise: false);
+                        var swUnicode = Stopwatch.StartNew();
+                        var unicodeResult = GlobalProjectQueryService.SearchAssets(
+                            new GlobalSearchQuery
+                            {
+                                QueryText = unicodeProbeQuery,
+                                MaxResults = 500
+                            },
+                            warmIndex,
+                            ct: cancellationToken);
+                        swUnicode.Stop();
+                        long allocUnicodeDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeUnicode);
+                        if (!string.IsNullOrEmpty(unicodeResult.ErrorMessage))
+                        {
+                            integrityFailure ??= $"Unicode query probe returned error: {unicodeResult.ErrorMessage}";
+                        }
+
+                        long allocBeforeRegex = GC.GetTotalAllocatedBytes(precise: false);
+                        var swRegex = Stopwatch.StartNew();
+                        var regexResult = GlobalProjectQueryService.SearchAssets(
+                            new GlobalSearchQuery
+                            {
+                                QueryText = regexProbePattern,
+                                UseRegex = true,
+                                MaxResults = 500
+                            },
+                            warmIndex,
+                            ct: cancellationToken);
+                        swRegex.Stop();
+                        long allocRegexDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeRegex);
+                        if (!string.IsNullOrEmpty(regexResult.ErrorMessage))
+                        {
+                            integrityFailure ??= $"Regex query probe returned error: {regexResult.ErrorMessage}";
+                        }
+
+                        if (isMeasured)
+                        {
+                            unicodeQueryMs.Add(swUnicode.Elapsed.TotalMilliseconds);
+                            unicodeQueryAlloc.Add(allocUnicodeDelta);
+                            regexQueryMs.Add(swRegex.Elapsed.TotalMilliseconds);
+                            regexQueryAlloc.Add(allocRegexDelta);
+                        }
+                    }
+
                     warmIndex.Clear();
 
                     if (isMeasured)
@@ -694,14 +812,13 @@ namespace AssetStudio.Analysis
                         queryAlloc.Add(allocQueryDelta);
                     }
 
-                    // --- Stage 4: Batch Decode & Export with Checksum Verification ---
                     if (options.IncludeBatchExport)
                     {
                         var exportOutDir = Path.Combine(tempRoot, $"Export_{round}");
                         Directory.CreateDirectory(exportOutDir);
                         try
                         {
-                            long allocBeforeExport = GC.GetAllocatedBytesForCurrentThread();
+                            long allocBeforeExport = GC.GetTotalAllocatedBytes(precise: false);
                             var swExport = Stopwatch.StartNew();
                             var exportOutcome = RunVerifiedBatchExport(
                                 options.DatasetDirectory,
@@ -711,7 +828,7 @@ namespace AssetStudio.Analysis
                                 budgetTracker,
                                 cancellationToken);
                             swExport.Stop();
-                            long allocExportDelta = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - allocBeforeExport);
+                            long allocExportDelta = Math.Max(0L, GC.GetTotalAllocatedBytes(precise: false) - allocBeforeExport);
 
                             verifiedExportedFiles = exportOutcome.ExportedFileCount;
                             verifiedDecodedTextures = exportOutcome.DecodedTextureCount;
@@ -823,6 +940,11 @@ namespace AssetStudio.Analysis
                 var coldMetrics = BenchmarkStageMetrics.Compute("Cold open and index", coldMs, coldAlloc);
                 var warmMetrics = BenchmarkStageMetrics.Compute("Warm reopen from cache", warmMs, warmAlloc);
                 var queryMetrics = BenchmarkStageMetrics.Compute("Query search", queryMs, queryAlloc);
+                var arenaFilterMetrics = ComputeOptionalStage("Arena filter", arenaFilterMs, arenaFilterAlloc);
+                var arenaIncrementalMetrics = ComputeOptionalStage("Arena incremental refinement", arenaIncrementalMs, arenaIncrementalAlloc);
+                var arenaSortMetrics = ComputeOptionalStage("Arena sort", arenaSortMs, arenaSortAlloc);
+                var unicodeQueryMetrics = ComputeOptionalStage("Unicode query search", unicodeQueryMs, unicodeQueryAlloc);
+                var regexQueryMetrics = ComputeOptionalStage("Regex query search", regexQueryMs, regexQueryAlloc);
                 var exportMetrics = exportMs != null
                     ? BenchmarkStageMetrics.Compute("Batch decode and export", exportMs, exportAlloc!)
                     : null;
@@ -861,6 +983,11 @@ namespace AssetStudio.Analysis
                     ColdOpenAndIndex = coldMetrics,
                     WarmReopenFromCache = warmMetrics,
                     QuerySearch = queryMetrics,
+                    ArenaFilter = arenaFilterMetrics,
+                    ArenaIncrementalRefinement = arenaIncrementalMetrics,
+                    ArenaSort = arenaSortMetrics,
+                    QueryUnicode = unicodeQueryMetrics,
+                    QueryRegex = regexQueryMetrics,
                     BatchExport = exportMetrics,
                     ColdToWarmSpeedup = speedup,
                     Memory = memoryMetrics
@@ -921,6 +1048,11 @@ namespace AssetStudio.Analysis
             CompareStage(deltas, "ColdOpenAndIndex", baseline.ColdOpenAndIndex, candidate.ColdOpenAndIndex, tolerance);
             CompareStage(deltas, "WarmReopenFromCache", baseline.WarmReopenFromCache, candidate.WarmReopenFromCache, tolerance);
             CompareStage(deltas, "QuerySearch", baseline.QuerySearch, candidate.QuerySearch, tolerance);
+            CompareStage(deltas, "ArenaFilter", baseline.ArenaFilter, candidate.ArenaFilter, tolerance);
+            CompareStage(deltas, "ArenaIncrementalRefinement", baseline.ArenaIncrementalRefinement, candidate.ArenaIncrementalRefinement, tolerance);
+            CompareStage(deltas, "ArenaSort", baseline.ArenaSort, candidate.ArenaSort, tolerance);
+            CompareStage(deltas, "QueryUnicode", baseline.QueryUnicode, candidate.QueryUnicode, tolerance);
+            CompareStage(deltas, "QueryRegex", baseline.QueryRegex, candidate.QueryRegex, tolerance);
             CompareStage(deltas, "BatchExport", baseline.BatchExport, candidate.BatchExport, tolerance);
 
             if (baseline.Memory != null && candidate.Memory != null)
@@ -1160,6 +1292,164 @@ namespace AssetStudio.Analysis
                 DecodedTextureCount: decodedTextures,
                 EmptyFileCount: emptyFiles,
                 AggregateSha256: Convert.ToHexStringLower(aggHash.GetHashAndReset()));
+        }
+
+        private sealed record AssetListQueryProbeDelegates(
+            Func<AssetIndexArena, int[], int, AssetClassItem?, HashSet<ClassIDType>?, string?, CancellationToken, int[]> FilterArena,
+            Action<AssetIndexArena, int[], int, string?, bool> SortArenaInPlace);
+
+        private static readonly Lazy<AssetListQueryProbeDelegates?> CachedAssetListQueryDelegates = new(BindAssetListQueryDelegates);
+
+        private static AssetListQueryProbeDelegates? BindAssetListQueryDelegates()
+        {
+            var queryType = typeof(AssetItem).Assembly.GetType("AssetStudio.Models.AssetListQuery", throwOnError: false);
+            if (queryType == null)
+            {
+                Logger.Warning("Benchmark suite could not resolve AssetStudio.Models.AssetListQuery; skipping arena filter/sort probes.");
+                return null;
+            }
+
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+            var filterMethod = queryType.GetMethod(
+                "FilterArena",
+                flags,
+                binder: null,
+                types: new[]
+                {
+                    typeof(AssetIndexArena),
+                    typeof(int[]),
+                    typeof(int),
+                    typeof(AssetClassItem),
+                    typeof(HashSet<ClassIDType>),
+                    typeof(string),
+                    typeof(CancellationToken)
+                },
+                modifiers: null);
+            var sortMethod = queryType.GetMethod(
+                "SortArenaInPlace",
+                flags,
+                binder: null,
+                types: new[]
+                {
+                    typeof(AssetIndexArena),
+                    typeof(int[]),
+                    typeof(int),
+                    typeof(string),
+                    typeof(bool)
+                },
+                modifiers: null);
+
+            if (filterMethod == null || sortMethod == null)
+            {
+                Logger.Warning("Benchmark suite could not bind AssetListQuery.FilterArena/SortArenaInPlace; skipping arena filter/sort probes.");
+                return null;
+            }
+
+            return new AssetListQueryProbeDelegates(
+                filterMethod.CreateDelegate<Func<AssetIndexArena, int[], int, AssetClassItem?, HashSet<ClassIDType>?, string?, CancellationToken, int[]>>(),
+                sortMethod.CreateDelegate<Action<AssetIndexArena, int[], int, string?, bool>>());
+        }
+
+        private static string? FindFirstNonEmptyAssetName(AssetIndexArena arena)
+        {
+            return arena.ExecuteReadLocked(
+                0,
+                static (view, _) =>
+                {
+                    var count = view.Count;
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (view.GetNameUtf8(i).IsEmpty)
+                        {
+                            continue;
+                        }
+
+                        var name = view.GetName(i);
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            return name;
+                        }
+                    }
+
+                    return null;
+                });
+        }
+
+        private static BenchmarkStageMetrics? ComputeOptionalStage(
+            string stageName,
+            List<double> samplesMs,
+            List<long> allocatedBytesSamples)
+        {
+            return samplesMs.Count > 0
+                ? BenchmarkStageMetrics.Compute(stageName, samplesMs, allocatedBytesSamples)
+                : null;
+        }
+
+        private static bool ContainsNonAscii(string text)
+        {
+            for (var i = 0; i < text.Length; i++)
+            {
+                if (text[i] > 127)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static List<int> BuildArenaPrefixLengths(string query)
+        {
+            var lengths = new List<int>(4);
+            if (string.IsNullOrEmpty(query))
+            {
+                return lengths;
+            }
+
+            static int AdjustForSurrogateBoundary(string text, int length)
+            {
+                if (length <= 0 || length >= text.Length)
+                {
+                    return Math.Clamp(length, 0, text.Length);
+                }
+
+                return char.IsHighSurrogate(text[length - 1]) ? length + 1 : length;
+            }
+
+            var first = AdjustForSurrogateBoundary(query, 1);
+            if (first > 0)
+            {
+                lengths.Add(first);
+            }
+
+            var mid = AdjustForSurrogateBoundary(query, query.Length / 2);
+            if (mid > first && mid < query.Length)
+            {
+                lengths.Add(mid);
+            }
+
+            if (query.Length > (lengths.Count > 0 ? lengths[^1] : 0))
+            {
+                lengths.Add(query.Length);
+            }
+
+            return lengths;
+        }
+
+        private static string BuildRegexProbePattern(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                return ".*(Texture|Mesh|Material).*";
+            }
+
+            var prefixLen = Math.Min(4, query.Length);
+            if (prefixLen < query.Length && char.IsHighSurrogate(query[prefixLen - 1]))
+            {
+                prefixLen++;
+            }
+
+            return "^" + Regex.Escape(query.Substring(0, prefixLen)) + ".*";
         }
 
         private static void ForceFullGc()

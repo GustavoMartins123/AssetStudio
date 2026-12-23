@@ -115,6 +115,36 @@ namespace AssetStudio.Indexing
             string shaderNameOrAssetId,
             int maxResults = DefaultAnalysisGraphMaxResults)
         {
+            return FindMaterialsUsingShaderCore(folderPath, signature, shaderNameOrAssetId, maxResults, CancellationToken.None);
+        }
+
+        public SemanticGraphUsageResult FindMaterialsUsingShader(
+            string folderPath,
+            string signature,
+            string shaderNameOrAssetId,
+            CancellationToken cancellationToken)
+        {
+            return FindMaterialsUsingShaderCore(folderPath, signature, shaderNameOrAssetId, DefaultAnalysisGraphMaxResults, cancellationToken);
+        }
+
+        public SemanticGraphUsageResult FindMaterialsUsingShader(
+            string folderPath,
+            string signature,
+            string shaderNameOrAssetId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            return FindMaterialsUsingShaderCore(folderPath, signature, shaderNameOrAssetId, maxResults, cancellationToken);
+        }
+
+        private SemanticGraphUsageResult FindMaterialsUsingShaderCore(
+            string folderPath,
+            string signature,
+            string shaderNameOrAssetId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
                 || string.IsNullOrWhiteSpace(shaderNameOrAssetId))
@@ -143,7 +173,7 @@ namespace AssetStudio.Indexing
             var resolvedTargetName = queryKey;
             var truncated = false;
 
-            ExecuteProjectReadQuery(folderPath, signature, "materials using shader", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "materials using shader", cancellationToken, (conn, transaction, projectId) =>
             {
                 var shaderIds = new HashSet<string>(StringComparer.Ordinal);
                 var shaderNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -160,7 +190,8 @@ namespace AssetStudio.Indexing
                         LIMIT 1";
                     lookupCmd.Parameters.AddWithValue("@projectId", projectId);
                     lookupCmd.Parameters.AddWithValue("@key", queryKey);
-                    using var reader = lookupCmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(lookupCmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(lookupCmd, cancellationToken);
                     if (reader.Read())
                     {
                         var uid = reader.GetString(0);
@@ -191,9 +222,11 @@ namespace AssetStudio.Indexing
                     nameLookupCmd.Parameters.AddWithValue("@projectId", projectId);
                     nameLookupCmd.Parameters.AddWithValue("@shaderType", (int)ClassIDType.Shader);
                     nameLookupCmd.Parameters.AddWithValue("@name", queryKey);
-                    using var reader = nameLookupCmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(nameLookupCmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(nameLookupCmd, cancellationToken);
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var uid = reader.GetString(0);
                         var name = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
                         if (!string.IsNullOrWhiteSpace(uid))
@@ -218,9 +251,11 @@ namespace AssetStudio.Indexing
                     if (shaderNameList.Count <= shaderNameChunkSize)
                     {
                         using var cmd = CreateMaterialShaderNameCommand(conn, transaction, projectId, shaderNameList, 0, shaderNameList.Count, includeOrderAndLimit: true, fetchLimit);
-                        using var reader = cmd.ExecuteReader();
+                        using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                        using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                         while (reader.Read())
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var matId = reader.GetString(0);
                             if (string.IsNullOrWhiteSpace(matId))
                             {
@@ -246,11 +281,14 @@ namespace AssetStudio.Indexing
                         var candidates = new Dictionary<string, (int MatchRank, string SortName, SemanticGraphUsageItem Item)>(StringComparer.Ordinal);
                         for (var offset = 0; offset < shaderNameList.Count; offset += shaderNameChunkSize)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var count = Math.Min(shaderNameChunkSize, shaderNameList.Count - offset);
                             using var cmd = CreateMaterialShaderNameCommand(conn, transaction, projectId, shaderNameList, offset, count, includeOrderAndLimit: false, fetchLimit);
-                            using var reader = cmd.ExecuteReader();
+                            using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                            using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                             while (reader.Read())
                             {
+                                cancellationToken.ThrowIfCancellationRequested();
                                 var matId = reader.GetString(0);
                                 if (string.IsNullOrWhiteSpace(matId))
                                 {
@@ -319,9 +357,11 @@ namespace AssetStudio.Indexing
                             idParams[i].Value = shaderIdList[i];
                         }
 
-                        using var reader = cmd.ExecuteReader();
+                        using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                        using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                         while (reader.Read())
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var sourceId = reader.GetString(0);
                             if (string.IsNullOrWhiteSpace(sourceId) || !seen.Add($"MAT|{sourceId}"))
                             {
@@ -346,6 +386,7 @@ namespace AssetStudio.Indexing
                         {
                             for (var offset = 0; offset < shaderIdList.Count; offset += shaderIdChunkSize)
                             {
+                                cancellationToken.ThrowIfCancellationRequested();
                                 var chunkCount = Math.Min(shaderIdChunkSize, shaderIdList.Count - offset);
                                 if (chunkCount == shaderIdChunkSize)
                                 {
@@ -360,9 +401,11 @@ namespace AssetStudio.Indexing
                                         fullChunkParams![i].Value = shaderIdList[offset + i];
                                     }
 
-                                    using var reader = fullChunkCmd.ExecuteReader();
+                                    using var cancelReg = RegisterCommandCancellation(fullChunkCmd, cancellationToken);
+                                    using var reader = ExecuteReaderCancelable(fullChunkCmd, cancellationToken);
                                     while (reader.Read())
                                     {
+                                        cancellationToken.ThrowIfCancellationRequested();
                                         var sourceId = reader.GetString(0);
                                         if (!string.IsNullOrWhiteSpace(sourceId) && !edgeCandidates.ContainsKey(sourceId))
                                         {
@@ -378,9 +421,11 @@ namespace AssetStudio.Indexing
                                         tailParams[i].Value = shaderIdList[offset + i];
                                     }
 
-                                    using var reader = tailCmd.ExecuteReader();
+                                    using var cancelReg = RegisterCommandCancellation(tailCmd, cancellationToken);
+                                    using var reader = ExecuteReaderCancelable(tailCmd, cancellationToken);
                                     while (reader.Read())
                                     {
+                                        cancellationToken.ThrowIfCancellationRequested();
                                         var sourceId = reader.GetString(0);
                                         if (!string.IsNullOrWhiteSpace(sourceId) && !edgeCandidates.ContainsKey(sourceId))
                                         {
@@ -644,6 +689,36 @@ namespace AssetStudio.Indexing
             string textureAssetUniqueId,
             int maxResults = DefaultAnalysisGraphMaxResults)
         {
+            return FindUsagesOfTextureCore(folderPath, signature, textureAssetUniqueId, maxResults, CancellationToken.None);
+        }
+
+        public SemanticGraphUsageResult FindUsagesOfTexture(
+            string folderPath,
+            string signature,
+            string textureAssetUniqueId,
+            CancellationToken cancellationToken)
+        {
+            return FindUsagesOfTextureCore(folderPath, signature, textureAssetUniqueId, DefaultAnalysisGraphMaxResults, cancellationToken);
+        }
+
+        public SemanticGraphUsageResult FindUsagesOfTexture(
+            string folderPath,
+            string signature,
+            string textureAssetUniqueId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            return FindUsagesOfTextureCore(folderPath, signature, textureAssetUniqueId, maxResults, cancellationToken);
+        }
+
+        private SemanticGraphUsageResult FindUsagesOfTextureCore(
+            string folderPath,
+            string signature,
+            string textureAssetUniqueId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
                 || string.IsNullOrWhiteSpace(textureAssetUniqueId))
@@ -675,11 +750,11 @@ namespace AssetStudio.Indexing
             var targetType = ClassIDType.Texture2D;
             var truncated = false;
 
-            ExecuteProjectReadQuery(folderPath, signature, "usages of texture", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "usages of texture", cancellationToken, (conn, transaction, projectId) =>
             {
-                ResolveAssetHeader(conn, transaction, projectId, targetId, ref targetName, ref targetType);
+                ResolveAssetHeader(conn, transaction, projectId, targetId, ref targetName, ref targetType, cancellationToken);
 
-                // 1) Direct Materials via MaterialCache (idx_material_cache_main_tex).
+                // Direct Materials via MaterialCache (idx_material_cache_main_tex).
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.Transaction = transaction;
@@ -708,9 +783,11 @@ namespace AssetStudio.Indexing
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@texId", targetId);
                     cmd.Parameters.AddWithValue("@limit", fetchLimit);
-                    using var reader = cmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var matId = reader.GetString(0);
                         if (string.IsNullOrWhiteSpace(matId))
                         {
@@ -758,7 +835,7 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                // 2) Direct Materials via MaterialTextures (catches non-main texture slots like _BumpMap / _EmissionMap).
+                // Direct Materials via MaterialTextures (catches non-main texture slots like _BumpMap / _EmissionMap).
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.Transaction = transaction;
@@ -787,9 +864,11 @@ namespace AssetStudio.Indexing
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@texId", targetId);
                     cmd.Parameters.AddWithValue("@limit", fetchLimit);
-                    using var reader = cmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var matId = reader.GetString(0);
                         if (string.IsNullOrWhiteSpace(matId))
                         {
@@ -836,7 +915,7 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                // 3) Direct incoming AssetEdges (e.g. Sprite -> Texture2D, SpriteAtlas, or Material edge).
+                // Direct incoming AssetEdges (e.g. Sprite -> Texture2D, SpriteAtlas, or Material edge).
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.Transaction = transaction;
@@ -865,9 +944,11 @@ namespace AssetStudio.Indexing
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@texId", targetId);
                     cmd.Parameters.AddWithValue("@limit", fetchLimit);
-                    using var reader = cmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         var sourceId = reader.GetString(0);
                         if (string.IsNullOrWhiteSpace(sourceId))
                         {
@@ -916,7 +997,7 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                // 4) Downstream Meshes & Models using those Materials (MeshMaterialResolvedCache + CompositeAssetParts + ModelGroups).
+                // Downstream Meshes & Models using those Materials (MeshMaterialResolvedCache + CompositeAssetParts + ModelGroups).
                 if (materialIds.Count > 0 && items.Count < limit)
                 {
                     CollectDownstreamMeshesAndModelsForMaterials(
@@ -928,7 +1009,8 @@ namespace AssetStudio.Indexing
                         items,
                         seen,
                         limit,
-                        ref truncated);
+                        ref truncated,
+                        cancellationToken);
                 }
             });
 
@@ -958,6 +1040,36 @@ namespace AssetStudio.Indexing
             string materialAssetUniqueId,
             int maxResults = DefaultAnalysisGraphMaxResults)
         {
+            return FindModelsUsingMaterialCore(folderPath, signature, materialAssetUniqueId, maxResults, CancellationToken.None);
+        }
+
+        public SemanticGraphUsageResult FindModelsUsingMaterial(
+            string folderPath,
+            string signature,
+            string materialAssetUniqueId,
+            CancellationToken cancellationToken)
+        {
+            return FindModelsUsingMaterialCore(folderPath, signature, materialAssetUniqueId, DefaultAnalysisGraphMaxResults, cancellationToken);
+        }
+
+        public SemanticGraphUsageResult FindModelsUsingMaterial(
+            string folderPath,
+            string signature,
+            string materialAssetUniqueId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            return FindModelsUsingMaterialCore(folderPath, signature, materialAssetUniqueId, maxResults, cancellationToken);
+        }
+
+        private SemanticGraphUsageResult FindModelsUsingMaterialCore(
+            string folderPath,
+            string signature,
+            string materialAssetUniqueId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
                 || string.IsNullOrWhiteSpace(materialAssetUniqueId))
@@ -985,9 +1097,9 @@ namespace AssetStudio.Indexing
             var targetType = ClassIDType.Material;
             var truncated = false;
 
-            ExecuteProjectReadQuery(folderPath, signature, "models using material", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "models using material", cancellationToken, (conn, transaction, projectId) =>
             {
-                ResolveAssetHeader(conn, transaction, projectId, targetId, ref targetName, ref targetType);
+                ResolveAssetHeader(conn, transaction, projectId, targetId, ref targetName, ref targetType, cancellationToken);
 
                 var materialNamesById = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
@@ -1003,7 +1115,8 @@ namespace AssetStudio.Indexing
                     items,
                     seen,
                     limit,
-                    ref truncated);
+                    ref truncated,
+                    cancellationToken);
             });
 
             var summary = items.Count == 0
@@ -1030,6 +1143,36 @@ namespace AssetStudio.Indexing
             string avatarOrModelGroupId,
             int maxResults = DefaultAnalysisGraphMaxResults)
         {
+            return FindAnimationsForAvatarOrRigCore(folderPath, signature, avatarOrModelGroupId, maxResults, CancellationToken.None);
+        }
+
+        public SemanticGraphUsageResult FindAnimationsForAvatarOrRig(
+            string folderPath,
+            string signature,
+            string avatarOrModelGroupId,
+            CancellationToken cancellationToken)
+        {
+            return FindAnimationsForAvatarOrRigCore(folderPath, signature, avatarOrModelGroupId, DefaultAnalysisGraphMaxResults, cancellationToken);
+        }
+
+        public SemanticGraphUsageResult FindAnimationsForAvatarOrRig(
+            string folderPath,
+            string signature,
+            string avatarOrModelGroupId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            return FindAnimationsForAvatarOrRigCore(folderPath, signature, avatarOrModelGroupId, maxResults, cancellationToken);
+        }
+
+        private SemanticGraphUsageResult FindAnimationsForAvatarOrRigCore(
+            string folderPath,
+            string signature,
+            string avatarOrModelGroupId,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
                 || string.IsNullOrWhiteSpace(avatarOrModelGroupId))
@@ -1058,9 +1201,9 @@ namespace AssetStudio.Indexing
             var targetType = ClassIDType.Avatar;
             var truncated = false;
 
-            ExecuteProjectReadQuery(folderPath, signature, "animations for avatar or rig", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "animations for avatar or rig", cancellationToken, (conn, transaction, projectId) =>
             {
-                ResolveAssetHeader(conn, transaction, projectId, targetId, ref targetName, ref targetType);
+                ResolveAssetHeader(conn, transaction, projectId, targetId, ref targetName, ref targetType, cancellationToken);
 
                 var avatarIds = new HashSet<string>(StringComparer.Ordinal) { targetId };
                 var meshIds = new HashSet<string>(StringComparer.Ordinal) { targetId };
@@ -1082,9 +1225,11 @@ namespace AssetStudio.Indexing
                         LIMIT 32";
                     grpCmd.Parameters.AddWithValue("@projectId", projectId);
                     grpCmd.Parameters.AddWithValue("@id", targetId);
-                    using var reader = grpCmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(grpCmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(grpCmd, cancellationToken);
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         AddNonEmpty(modelGroupIds, reader.IsDBNull(0) ? string.Empty : reader.GetString(0));
                         AddNonEmpty(avatarIds, reader.IsDBNull(1) ? string.Empty : reader.GetString(1));
                         AddNonEmpty(animatorIds, reader.IsDBNull(2) ? string.Empty : reader.GetString(2));
@@ -1113,9 +1258,11 @@ namespace AssetStudio.Indexing
                         LIMIT 32";
                     compCmd.Parameters.AddWithValue("@projectId", projectId);
                     compCmd.Parameters.AddWithValue("@id", targetId);
-                    using var reader = compCmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(compCmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(compCmd, cancellationToken);
                     while (reader.Read())
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         AddNonEmpty(modelGroupIds, reader.IsDBNull(0) ? string.Empty : reader.GetString(0));
                         AddNonEmpty(avatarIds, reader.IsDBNull(1) ? string.Empty : reader.GetString(1));
                         AddNonEmpty(animatorIds, reader.IsDBNull(2) ? string.Empty : reader.GetString(2));
@@ -1159,9 +1306,11 @@ namespace AssetStudio.Indexing
 
                     void ExecuteTargetChunk(SqliteCommand cmd)
                     {
-                        using var reader = cmd.ExecuteReader();
+                        using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                        using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                         while (reader.Read())
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             rawCandidates.Add((
                                 reader.GetString(0),
                                 reader.GetString(1),
@@ -1224,6 +1373,7 @@ namespace AssetStudio.Indexing
                     {
                         for (var offset = 0; offset < idList.Count; offset += chunkSize)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var chunkCount = Math.Min(chunkSize, idList.Count - offset);
                             if (chunkCount == chunkSize)
                             {
@@ -1341,6 +1491,42 @@ namespace AssetStudio.Indexing
             string? assetName = null,
             int maxResults = DefaultAnalysisGraphMaxResults)
         {
+            return GetAssetUsageSummaryCore(folderPath, signature, assetUniqueId, assetType, assetName, maxResults, CancellationToken.None);
+        }
+
+        public SemanticGraphUsageResult GetAssetUsageSummary(
+            string folderPath,
+            string signature,
+            string assetUniqueId,
+            ClassIDType assetType,
+            string? assetName,
+            CancellationToken cancellationToken)
+        {
+            return GetAssetUsageSummaryCore(folderPath, signature, assetUniqueId, assetType, assetName, DefaultAnalysisGraphMaxResults, cancellationToken);
+        }
+
+        public SemanticGraphUsageResult GetAssetUsageSummary(
+            string folderPath,
+            string signature,
+            string assetUniqueId,
+            ClassIDType assetType,
+            string? assetName,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            return GetAssetUsageSummaryCore(folderPath, signature, assetUniqueId, assetType, assetName, maxResults, cancellationToken);
+        }
+
+        private SemanticGraphUsageResult GetAssetUsageSummaryCore(
+            string folderPath,
+            string signature,
+            string assetUniqueId,
+            ClassIDType assetType,
+            string? assetName,
+            int maxResults,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
                 || (string.IsNullOrWhiteSpace(assetUniqueId) && string.IsNullOrWhiteSpace(assetName)))
@@ -1358,12 +1544,12 @@ namespace AssetStudio.Indexing
                 case ClassIDType.Shader:
                 {
                     var key = !string.IsNullOrWhiteSpace(effectiveId) ? effectiveId : effectiveName;
-                    primaryResult = FindMaterialsUsingShader(folderPath, signature, key, limit);
+                    primaryResult = FindMaterialsUsingShaderCore(folderPath, signature, key, limit, cancellationToken);
                     if (primaryResult.Items.Count == 0
                         && !string.IsNullOrWhiteSpace(assetName)
                         && !string.Equals(key, assetName.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
-                        primaryResult = FindMaterialsUsingShader(folderPath, signature, assetName.Trim(), limit);
+                        primaryResult = FindMaterialsUsingShaderCore(folderPath, signature, assetName.Trim(), limit, cancellationToken);
                     }
                     break;
                 }
@@ -1372,29 +1558,29 @@ namespace AssetStudio.Indexing
                 case ClassIDType.Sprite:
                 case ClassIDType.Texture2DArray:
                 case ClassIDType.Cubemap:
-                    primaryResult = FindUsagesOfTexture(folderPath, signature, effectiveId, limit);
+                    primaryResult = FindUsagesOfTextureCore(folderPath, signature, effectiveId, limit, cancellationToken);
                     break;
 
                 case ClassIDType.Material:
-                    primaryResult = FindModelsUsingMaterial(folderPath, signature, effectiveId, limit);
+                    primaryResult = FindModelsUsingMaterialCore(folderPath, signature, effectiveId, limit, cancellationToken);
                     break;
 
                 case ClassIDType.Avatar:
                 case ClassIDType.Animator:
                 case ClassIDType.GameObject:
-                    primaryResult = FindAnimationsForAvatarOrRig(folderPath, signature, effectiveId, limit);
+                    primaryResult = FindAnimationsForAvatarOrRigCore(folderPath, signature, effectiveId, limit, cancellationToken);
                     break;
 
                 case ClassIDType.Mesh:
                 {
-                    var anims = FindAnimationsForAvatarOrRig(folderPath, signature, effectiveId, limit);
-                    var fallbackRefs = BuildFallbackUsageFromReferences(folderPath, signature, effectiveId, assetType, effectiveName, limit);
+                    var anims = FindAnimationsForAvatarOrRigCore(folderPath, signature, effectiveId, limit, cancellationToken);
+                    var fallbackRefs = BuildFallbackUsageFromReferences(folderPath, signature, effectiveId, assetType, effectiveName, limit, cancellationToken);
                     primaryResult = MergeUsageResults("Mesh", effectiveId, effectiveName, assetType, fallbackRefs, anims, limit);
                     break;
                 }
 
                 default:
-                    return BuildFallbackUsageFromReferences(folderPath, signature, effectiveId, assetType, effectiveName, limit);
+                    return BuildFallbackUsageFromReferences(folderPath, signature, effectiveId, assetType, effectiveName, limit, cancellationToken);
             }
 
             if (primaryResult.Items.Count > 0 || string.IsNullOrWhiteSpace(effectiveId))
@@ -1402,7 +1588,7 @@ namespace AssetStudio.Indexing
                 return primaryResult;
             }
 
-            var referencesFallback = BuildFallbackUsageFromReferences(folderPath, signature, effectiveId, assetType, effectiveName, limit);
+            var referencesFallback = BuildFallbackUsageFromReferences(folderPath, signature, effectiveId, assetType, effectiveName, limit, cancellationToken);
             return referencesFallback.Items.Count > 0 ? referencesFallback : primaryResult;
         }
 
@@ -1684,7 +1870,8 @@ namespace AssetStudio.Indexing
             List<SemanticGraphUsageItem> items,
             HashSet<string> seen,
             int limit,
-            ref bool truncated)
+            ref bool truncated,
+            CancellationToken cancellationToken)
         {
             if (materialIds.Count == 0 || items.Count >= limit)
             {
@@ -1704,7 +1891,8 @@ namespace AssetStudio.Indexing
                 string paramPrefix,
                 Func<SqliteConnection, SqliteTransaction, long, string, int, bool, (SqliteCommand Cmd, SqliteParameter[] Params)> factory,
                 bool singleChunkOrder,
-                Action<SqliteCommand> consume)
+                Action<SqliteCommand> consume,
+                CancellationToken ct)
             {
                 SqliteCommand? fullCmd = null;
                 SqliteParameter[]? fullParams = null;
@@ -1712,6 +1900,7 @@ namespace AssetStudio.Indexing
                 {
                     for (var offset = 0; offset < source.Count; offset += chunkSize)
                     {
+                        ct.ThrowIfCancellationRequested();
                         var count = Math.Min(chunkSize, source.Count - offset);
                         if (count == chunkSize)
                         {
@@ -1855,9 +2044,11 @@ namespace AssetStudio.Indexing
                     singleChunk,
                     cmd =>
                     {
-                        using var reader = cmd.ExecuteReader();
+                        using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                        using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                         while (reader.Read())
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var meshId = reader.GetString(0);
                             if (string.IsNullOrWhiteSpace(meshId))
                             {
@@ -1887,7 +2078,8 @@ namespace AssetStudio.Indexing
                                 }
                             }
                         }
-                    });
+                    },
+                    cancellationToken);
 
                 if (pending != null)
                 {
@@ -1991,9 +2183,11 @@ namespace AssetStudio.Indexing
                     singleChunk,
                     cmd =>
                     {
-                        using var reader = cmd.ExecuteReader();
+                        using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                        using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                         while (reader.Read())
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var meshId = reader.GetString(0);
                             if (string.IsNullOrWhiteSpace(meshId))
                             {
@@ -2024,7 +2218,8 @@ namespace AssetStudio.Indexing
                                 }
                             }
                         }
-                    });
+                    },
+                    cancellationToken);
 
                 if (pending != null)
                 {
@@ -2095,7 +2290,8 @@ namespace AssetStudio.Indexing
                                 LIMIT @limit",
                             fetchLimit),
                         singleChunkOrder: true,
-                        cmd => ReadCompositeModelRows(cmd, items, seen, limit, ref localTruncated));
+                        cmd => ReadCompositeModelRows(cmd, items, seen, limit, ref localTruncated, cancellationToken),
+                        cancellationToken);
                     truncated = localTruncated;
                 }
                 else
@@ -2136,7 +2332,8 @@ namespace AssetStudio.Indexing
                                   AND cap.PrimaryMaterialAssetUniqueID IN ({ph})",
                             null),
                         singleChunkOrder: false,
-                        cmd => CollectCompositeModelRows(cmd, compRows));
+                        cmd => CollectCompositeModelRows(cmd, compRows, cancellationToken),
+                        cancellationToken);
                     EmitOrderedCompositeModelRows(compRows, items, seen, limit, ref truncated);
                 }
             }
@@ -2184,7 +2381,8 @@ namespace AssetStudio.Indexing
                                 LIMIT @limit",
                             fetchLimit),
                         singleChunkOrder: true,
-                        cmd => ReadCompositeModelRows(cmd, items, seen, limit, ref localTruncated));
+                        cmd => ReadCompositeModelRows(cmd, items, seen, limit, ref localTruncated, cancellationToken),
+                        cancellationToken);
                     truncated = localTruncated;
                 }
                 else
@@ -2224,7 +2422,8 @@ namespace AssetStudio.Indexing
                                   AND cap.MeshAssetUniqueID IN ({ph})",
                             null),
                         singleChunkOrder: false,
-                        cmd => CollectCompositeModelRows(cmd, compRows));
+                        cmd => CollectCompositeModelRows(cmd, compRows, cancellationToken),
+                        cancellationToken);
                     EmitOrderedCompositeModelRows(compRows, items, seen, limit, ref truncated);
                 }
             }
@@ -2299,9 +2498,11 @@ namespace AssetStudio.Indexing
                     singleChunk,
                     cmd =>
                     {
-                        using var reader = cmd.ExecuteReader();
+                        using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                        using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                         while (reader.Read())
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var groupId = reader.GetString(0);
                             if (string.IsNullOrWhiteSpace(groupId))
                             {
@@ -2330,7 +2531,8 @@ namespace AssetStudio.Indexing
                                 }
                             }
                         }
-                    });
+                    },
+                    cancellationToken);
 
                 if (groupRows != null)
                 {
@@ -2363,11 +2565,14 @@ namespace AssetStudio.Indexing
 
         private static void CollectCompositeModelRows(
             SqliteCommand cmd,
-            Dictionary<string, (string Kind, string DisplayName, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)> target)
+            Dictionary<string, (string Kind, string DisplayName, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)> target,
+            CancellationToken cancellationToken)
         {
-            using var reader = cmd.ExecuteReader();
+            using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+            using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
             while (reader.Read())
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var compId = reader.GetString(0);
                 if (string.IsNullOrWhiteSpace(compId) || target.ContainsKey(compId))
                 {
@@ -2439,11 +2644,14 @@ namespace AssetStudio.Indexing
             List<SemanticGraphUsageItem> items,
             HashSet<string> seen,
             int limit,
-            ref bool truncated)
+            ref bool truncated,
+            CancellationToken cancellationToken)
         {
-            using var reader = cmd.ExecuteReader();
+            using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+            using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
             while (reader.Read())
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var compId = reader.GetString(0);
                 if (string.IsNullOrWhiteSpace(compId))
                 {
@@ -2491,8 +2699,10 @@ namespace AssetStudio.Indexing
             string assetUniqueId,
             ClassIDType assetType,
             string targetName,
-            int limit)
+            int limit,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(assetUniqueId) || !File.Exists(GetDbPath(folderPath)))
             {
                 return new SemanticGraphUsageResult
@@ -2507,7 +2717,21 @@ namespace AssetStudio.Indexing
 
             var referencedBy = new List<AssetReferenceItem>();
             var references = new List<AssetReferenceItem>();
-            LoadAssetReferencesFromSemanticCache(folderPath, signature, assetUniqueId, referencedBy, references, limit);
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "asset references", cancellationToken, (conn, transaction, projectId) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                LoadAssetReferencesFromSemanticCacheCore(
+                    conn,
+                    transaction,
+                    projectId,
+                    assetUniqueId,
+                    referencedBy,
+                    references,
+                    limit,
+                    knownAssetType: assetType,
+                    cancellationToken: cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+            });
 
             var items = new List<SemanticGraphUsageItem>(Math.Min(limit, referencedBy.Count + references.Count));
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -2624,7 +2848,8 @@ namespace AssetStudio.Indexing
             long projectId,
             string assetUniqueId,
             ref string targetName,
-            ref ClassIDType targetType)
+            ref ClassIDType targetType,
+            CancellationToken cancellationToken)
         {
             using var cmd = conn.CreateCommand();
             cmd.Transaction = transaction;
@@ -2636,7 +2861,8 @@ namespace AssetStudio.Indexing
                 LIMIT 1";
             cmd.Parameters.AddWithValue("@projectId", projectId);
             cmd.Parameters.AddWithValue("@uid", assetUniqueId);
-            using var reader = cmd.ExecuteReader();
+            using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+            using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
             if (reader.Read())
             {
                 var name = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
@@ -2776,7 +3002,7 @@ namespace AssetStudio.Indexing
             string likePattern = $"%{EscapeLikePattern(trimmed)}%";
             bool hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedPathId);
 
-            ExecuteProjectReadQuery(folderPath, signature, "assets using term", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "assets using term", cancellationToken, (conn, transaction, projectId) =>
             {
                 var matchedTargets = preMatchedAssetIds != null
                     ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
@@ -2795,7 +3021,8 @@ namespace AssetStudio.Indexing
                           AND LOWER(ShaderName) LIKE LOWER(@likePattern) ESCAPE '\'";
                     shaderCmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
                     shaderCmd.Parameters.Add("@likePattern", SqliteType.Text).Value = likePattern;
-                    using var reader = shaderCmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(shaderCmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(shaderCmd, cancellationToken);
                     while (reader.Read())
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -2854,7 +3081,7 @@ namespace AssetStudio.Indexing
             string likePattern = $"%{EscapeLikePattern(trimmed)}%";
             bool hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedPathId);
 
-            ExecuteProjectReadQuery(folderPath, signature, "assets used by term", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "assets used by term", cancellationToken, (conn, transaction, projectId) =>
             {
                 var matchedSources = preMatchedAssetIds != null
                     ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
@@ -2981,7 +3208,8 @@ namespace AssetStudio.Indexing
             HashSet<string> results,
             CancellationToken cancellationToken)
         {
-            using var reader = cmd.ExecuteReader();
+            using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+            using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
             while (reader.Read())
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -3006,7 +3234,7 @@ namespace AssetStudio.Indexing
             IndexedAssetProvenanceRecord? record = null;
             string uid = assetUniqueId.Trim();
 
-            ExecuteProjectReadQuery(folderPath, signature, "asset provenance metadata", (conn, transaction, projectId) =>
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "asset provenance metadata", cancellationToken, (conn, transaction, projectId) =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -3016,7 +3244,8 @@ namespace AssetStudio.Indexing
                     projCmd.Transaction = transaction;
                     projCmd.CommandText = "SELECT COALESCE(UnityVersion, '') FROM Projects WHERE Id = @projectId LIMIT 1;";
                     projCmd.Parameters.AddWithValue("@projectId", projectId);
-                    unityVersion = projCmd.ExecuteScalar()?.ToString() ?? string.Empty;
+                    using var cancelReg = RegisterCommandCancellation(projCmd, cancellationToken);
+                    unityVersion = ExecuteScalarCancelable(projCmd, cancellationToken)?.ToString() ?? string.Empty;
                 }
 
                 string foundUid;
@@ -3054,7 +3283,8 @@ namespace AssetStudio.Indexing
                         LIMIT 1;";
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@uid", uid);
-                    using var reader = cmd.ExecuteReader();
+                    using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                    using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
                     if (!reader.Read())
                     {
                         return;
@@ -3082,7 +3312,8 @@ namespace AssetStudio.Indexing
                     incoming,
                     outgoing,
                     int.MaxValue,
-                    knownAssetType: assetType);
+                    knownAssetType: assetType,
+                    cancellationToken: cancellationToken);
 
                 record = new IndexedAssetProvenanceRecord
                 {
@@ -3142,7 +3373,8 @@ namespace AssetStudio.Indexing
                 cmd.Parameters.AddWithValue("@pathId", parsedPathId);
             }
 
-            using var reader = cmd.ExecuteReader();
+            using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+            using var reader = ExecuteReaderCancelable(cmd, cancellationToken);
             while (reader.Read())
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -3151,6 +3383,176 @@ namespace AssetStudio.Indexing
 
             matched.Add(exactTerm);
             return matched;
+        }
+
+        private void ExecuteProjectReadQueryCancelable(
+            string folderPath,
+            string signature,
+            string errorContext,
+            CancellationToken cancellationToken,
+            Action<SqliteConnection, SqliteTransaction, long> query)
+        {
+            if (!cancellationToken.CanBeCanceled)
+            {
+                ExecuteProjectReadQuery(folderPath, signature, errorContext, query);
+                return;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var dbPath = GetDbPath(folderPath);
+            if (!IsDatabaseInitializedTracked(dbPath))
+            {
+                EnsureInitializedByDbPath(dbPath);
+            }
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                SqliteException? recoveryCause = null;
+                var inspectedInnerError = false;
+                try
+                {
+                    using var lease = RentReadConnection(dbPath);
+                    var conn = lease.Connection;
+                    try
+                    {
+                        using var transaction = conn.BeginTransaction(deferred: true);
+                        var projectId = TryGetOrResolveProjectId(conn, transaction, dbPath, folderPath, signature, out _);
+                        if (projectId == null)
+                        {
+                            return;
+                        }
+
+                        query(conn, transaction, projectId.Value);
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        lease.MarkUnhealthy();
+                        throw;
+                    }
+                    catch (SqliteException ex) when (cancellationToken.IsCancellationRequested)
+                    {
+                        lease.MarkUnhealthy();
+                        throw new OperationCanceledException($"SQLite query '{errorContext}' was cancelled.", ex, cancellationToken);
+                    }
+                    catch (SqliteException ex)
+                    {
+                        lease.MarkUnhealthy();
+                        inspectedInnerError = true;
+                        if (attempt == 0 && ShouldRecoverDatabaseAfterReadError(dbPath, conn, ex))
+                        {
+                            recoveryCause = ex;
+                        }
+                        else
+                        {
+                            throw;
+                        }
+                    }
+                    catch
+                    {
+                        lease.MarkUnhealthy();
+                        throw;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (SqliteException ex) when (attempt == 0 && !inspectedInnerError && IsRecoverableReadOpenException(dbPath, ex))
+                {
+                    recoveryCause = ex;
+                }
+                catch (Exception ex)
+                {
+                    EvictProjectIdCacheEntry(dbPath, folderPath, signature);
+                    Logger.Warning($"Failed to load {errorContext} from SQLite: {ex.Message}");
+                    return;
+                }
+
+                if (recoveryCause != null)
+                {
+                    RecoverDatabaseForReadRetry(dbPath, errorContext, recoveryCause);
+                }
+            }
+        }
+
+        private static CancellationTokenRegistration RegisterCommandCancellation(SqliteCommand cmd, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!cancellationToken.CanBeCanceled)
+            {
+                return default;
+            }
+
+            return cancellationToken.Register(static state =>
+            {
+                try
+                {
+                    ((SqliteCommand)state!).Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }, cmd);
+        }
+
+        internal long GetCompletedAssetCountForSignature(
+            string folderPath,
+            string signature,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || !File.Exists(GetDbPath(folderPath)))
+            {
+                return -1;
+            }
+
+            long count = -1;
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "completed asset count", cancellationToken, (conn, transaction, projectId) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = "SELECT COUNT(1) FROM Assets WHERE ProjectId = @projectId;";
+                cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                using var cancelReg = RegisterCommandCancellation(cmd, cancellationToken);
+                var scalar = ExecuteScalarCancelable(cmd, cancellationToken);
+                if (scalar != null && scalar != DBNull.Value)
+                {
+                    count = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+                }
+            });
+
+            return count;
+        }
+
+        private static SqliteDataReader ExecuteReaderCancelable(SqliteCommand cmd, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return cmd.ExecuteReader();
+            }
+            catch (SqliteException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("SQLite reader execution was cancelled.", ex, cancellationToken);
+            }
+        }
+
+        private static object? ExecuteScalarCancelable(SqliteCommand cmd, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return cmd.ExecuteScalar();
+            }
+            catch (SqliteException ex) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("SQLite scalar execution was cancelled.", ex, cancellationToken);
+            }
         }
 
         private static int ClampAnalysisLimit(int maxResults)

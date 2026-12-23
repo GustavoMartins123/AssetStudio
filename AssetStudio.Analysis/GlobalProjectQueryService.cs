@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -113,6 +114,7 @@ namespace AssetStudio.Analysis
         public bool IsTruncated { get; init; }
         public bool WasCancelled { get; init; }
         public long ElapsedMs { get; init; }
+        public int NextStartAfterArenaIndex { get; init; } = -1;
         public string? ErrorMessage { get; init; }
         public string Summary { get; init; } = "Enter a query to search project assets.";
         public GlobalSearchCoverage Coverage { get; init; } = GlobalSearchCoverage.Empty;
@@ -123,6 +125,93 @@ namespace AssetStudio.Analysis
         public const long MaxTextAssetBytes = GlobalSearchQuery.DefaultMaxTextAssetBytes;
         public const int MaxTextAssetsScanned = GlobalSearchQuery.DefaultMaxTextAssetsScanned;
         private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
+        private const int RegexCacheCapacity = 128;
+        private const int TypeMaskTableSize = 2048;
+
+        private readonly record struct RegexCacheKey(string Pattern, long TimeoutTicks);
+        private static readonly object RegexCacheLock = new();
+        private static readonly Dictionary<RegexCacheKey, LinkedListNode<(RegexCacheKey Key, Regex Value)>> RegexCacheMap = new();
+        private static readonly LinkedList<(RegexCacheKey Key, Regex Value)> RegexCacheLru = new();
+        private static readonly (ClassIDType Type, string Name)[] KnownClassTypes = BuildKnownClassTypes();
+
+        private static (ClassIDType Type, string Name)[] BuildKnownClassTypes()
+        {
+            var values = Enum.GetValues<ClassIDType>();
+            var seen = new HashSet<int>(values.Length);
+            var list = new List<(ClassIDType Type, string Name)>(values.Length);
+            for (var i = 0; i < values.Length; i++)
+            {
+                var val = values[i];
+                if (seen.Add((int)val))
+                {
+                    list.Add((val, AssetItem.GetCachedTypeString(val)));
+                }
+            }
+
+            return list.ToArray();
+        }
+
+        private sealed class RegexEvaluationStats
+        {
+            private int _timeoutCount;
+
+            public int TimeoutCount => Volatile.Read(ref _timeoutCount);
+
+            public void RecordTimeout() => Interlocked.Increment(ref _timeoutCount);
+        }
+
+        private static Regex CreateSafeRegex(string pattern)
+        {
+            var key = new RegexCacheKey(pattern, RegexMatchTimeout.Ticks);
+            lock (RegexCacheLock)
+            {
+                if (RegexCacheMap.TryGetValue(key, out var node))
+                {
+                    RegexCacheLru.Remove(node);
+                    RegexCacheLru.AddFirst(node);
+                    return node.Value.Value;
+                }
+            }
+
+            Regex regex;
+            try
+            {
+                regex = new Regex(
+                    pattern,
+                    RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+                    RegexMatchTimeout);
+            }
+            catch (NotSupportedException)
+            {
+                regex = new Regex(
+                    pattern,
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+                    RegexMatchTimeout);
+            }
+
+            lock (RegexCacheLock)
+            {
+                if (RegexCacheMap.TryGetValue(key, out var existing))
+                {
+                    RegexCacheLru.Remove(existing);
+                    RegexCacheLru.AddFirst(existing);
+                    return existing.Value.Value;
+                }
+
+                var newNode = new LinkedListNode<(RegexCacheKey Key, Regex Value)>((key, regex));
+                RegexCacheLru.AddFirst(newNode);
+                RegexCacheMap[key] = newNode;
+
+                while (RegexCacheMap.Count > RegexCacheCapacity && RegexCacheLru.Last != null)
+                {
+                    var last = RegexCacheLru.Last;
+                    RegexCacheLru.RemoveLast();
+                    RegexCacheMap.Remove(last.Value.Key);
+                }
+            }
+
+            return regex;
+        }
 
         public static GlobalSearchResult SearchAssets(
             GlobalSearchQuery query,
@@ -133,7 +222,46 @@ namespace AssetStudio.Analysis
             string? signature = null,
             CancellationToken ct = default)
         {
-            return SearchAssetsCore(query, projectIndex, assetsManager, sqliteCache, folderPath, signature, textContentOverride: null, ct);
+            return SearchAssetsCore(
+                query,
+                projectIndex,
+                assetsManager,
+                sqliteCache,
+                folderPath,
+                signature,
+                textContentOverride: null,
+                startAfterArenaIndex: -1,
+                streamingPagination: false,
+                onBatch: null,
+                batchSize: 64,
+                ct);
+        }
+
+        public static GlobalSearchResult SearchAssetsStreaming(
+            GlobalSearchQuery query,
+            ProjectIndex? projectIndex,
+            AssetsManager? assetsManager = null,
+            SQLiteProjectIndexCache? sqliteCache = null,
+            string? folderPath = null,
+            string? signature = null,
+            int startAfterArenaIndex = -1,
+            Action<IReadOnlyList<GlobalSearchHit>>? onBatch = null,
+            int batchSize = 64,
+            CancellationToken ct = default)
+        {
+            return SearchAssetsCore(
+                query,
+                projectIndex,
+                assetsManager,
+                sqliteCache,
+                folderPath,
+                signature,
+                textContentOverride: null,
+                startAfterArenaIndex,
+                streamingPagination: true,
+                onBatch,
+                batchSize,
+                ct);
         }
 
         internal static GlobalSearchResult SearchAssetsWithContentReader(
@@ -143,7 +271,19 @@ namespace AssetStudio.Analysis
             Func<AssetHandle, byte[]?>? textContentOverride,
             CancellationToken ct = default)
         {
-            return SearchAssetsCore(query, projectIndex, assetsManager, null, null, null, textContentOverride, ct);
+            return SearchAssetsCore(
+                query,
+                projectIndex,
+                assetsManager,
+                null,
+                null,
+                null,
+                textContentOverride,
+                startAfterArenaIndex: -1,
+                streamingPagination: false,
+                onBatch: null,
+                batchSize: 64,
+                ct);
         }
 
         public static SemanticGraphUsageResult FindWhoUsesAsset(
@@ -186,6 +326,10 @@ namespace AssetStudio.Analysis
             string? folderPath,
             string? signature,
             Func<AssetHandle, byte[]?>? textContentOverride,
+            int startAfterArenaIndex,
+            bool streamingPagination,
+            Action<IReadOnlyList<GlobalSearchHit>>? onBatch,
+            int batchSize,
             CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
@@ -195,6 +339,7 @@ namespace AssetStudio.Analysis
                 : (query.MaxResults > 0 ? query.MaxResults : GlobalSearchQuery.DefaultMaxResults);
             var maxTextBytes = query.MaxTextAssetBytes > 0 ? query.MaxTextAssetBytes : MaxTextAssetBytes;
             var maxTextCount = query.MaxTextAssetsScanned > 0 ? query.MaxTextAssetsScanned : MaxTextAssetsScanned;
+            var effectiveBatchSize = Math.Max(1, batchSize);
 
             if (!TryParseQuery(query, out var parsed, out var parseError))
             {
@@ -217,10 +362,11 @@ namespace AssetStudio.Analysis
                 };
             }
 
-            var relationContext = BuildRelationFilterContext(parsed, query, assetsManager, sqliteCache, folderPath, signature, ct);
             var hashContext = BuildHashLookupContext(parsed, query);
+            var regexStats = new RegexEvaluationStats();
 
-            // Ensure we have a ProjectIndex or stream directly from a validated .idx sidecar when metadata-only search suffices.
+            // Resolve the effective index or sidecar snapshot before building relation filters
+            // so uses:/usedby: terms can pre-match UniqueIDs directly in the arena with full Unicode semantics.
             var indexSource = GlobalSearchIndexSource.None;
             var effectiveIndex = projectIndex ?? assetsManager?.ProjectIndex;
             MmapProjectIndexSnapshot? streamingSidecar = null;
@@ -249,9 +395,6 @@ namespace AssetStudio.Analysis
                 }
             }
 
-            var loadedAssetsCount = CountLoadedAssets(assetsManager);
-            var indexedAssetsCount = streamingSidecar?.RecordCount ?? effectiveIndex?.Count ?? 0;
-
             var hits = new List<GlobalSearchHit>(Math.Min(64, maxResults));
             var hitUniqueIds = new HashSet<string>(StringComparer.Ordinal);
             var totalScanned = 0;
@@ -263,9 +406,45 @@ namespace AssetStudio.Analysis
             var resultLimitReached = false;
             var textCountLimitReached = false;
             var wasCancelled = false;
+            var nextStartAfterArenaIndex = -1;
+            var emittedBatchCount = 0;
+
+            void FlushPendingBatch(bool force)
+            {
+                if (onBatch == null)
+                {
+                    return;
+                }
+
+                var pending = hits.Count - emittedBatchCount;
+                if (pending <= 0 || (!force && pending < effectiveBatchSize))
+                {
+                    return;
+                }
+
+                var batch = new GlobalSearchHit[pending];
+                hits.CopyTo(emittedBatchCount, batch, 0, pending);
+                emittedBatchCount = hits.Count;
+                onBatch(batch);
+            }
 
             try
             {
+                var relationContext = BuildRelationFilterContext(
+                    parsed,
+                    query,
+                    indexSource,
+                    effectiveIndex?.Arena,
+                    streamingSidecar,
+                    assetsManager,
+                    sqliteCache,
+                    folderPath,
+                    signature,
+                    ct);
+
+                var loadedAssetsCount = CountLoadedAssets(assetsManager);
+                var indexedAssetsCount = streamingSidecar?.RecordCount ?? effectiveIndex?.Count ?? 0;
+
                 if (streamingSidecar != null)
                 {
                     ScanSidecarSnapshot(
@@ -273,11 +452,15 @@ namespace AssetStudio.Analysis
                         parsed,
                         query,
                         relationContext,
+                        regexStats,
                         maxResults,
+                        startAfterArenaIndex,
                         hits,
                         hitUniqueIds,
                         ref totalScanned,
                         ref resultLimitReached,
+                        ref nextStartAfterArenaIndex,
+                        FlushPendingBatch,
                         ct);
                 }
                 else if (effectiveIndex != null && effectiveIndex.Count > 0)
@@ -289,10 +472,13 @@ namespace AssetStudio.Analysis
                         query,
                         relationContext,
                         hashContext,
+                        regexStats,
                         maxResults,
                         maxTextCount,
                         maxTextBytes,
                         textContentOverride,
+                        startAfterArenaIndex,
+                        streamingPagination,
                         hits,
                         hitUniqueIds,
                         ref totalScanned,
@@ -303,6 +489,8 @@ namespace AssetStudio.Analysis
                         ref textUnavailable,
                         ref resultLimitReached,
                         ref textCountLimitReached,
+                        ref nextStartAfterArenaIndex,
+                        FlushPendingBatch,
                         ct);
                 }
                 else if (assetsManager != null && assetsManager.assetsFileList.Count > 0)
@@ -314,9 +502,11 @@ namespace AssetStudio.Analysis
                         query,
                         relationContext,
                         hashContext,
+                        regexStats,
                         maxResults,
                         maxTextCount,
                         maxTextBytes,
+                        startAfterArenaIndex,
                         hits,
                         hitUniqueIds,
                         ref totalScanned,
@@ -326,27 +516,102 @@ namespace AssetStudio.Analysis
                         ref textSkippedByCountCap,
                         ref resultLimitReached,
                         ref textCountLimitReached,
+                        ref nextStartAfterArenaIndex,
+                        FlushPendingBatch,
                         ct);
                 }
+
+                FlushPendingBatch(force: true);
+                sw.Stop();
+
+                return FinalizeSearchResult(
+                    sw.ElapsedMilliseconds,
+                    indexSource,
+                    indexedAssetsCount,
+                    loadedAssetsCount,
+                    query.SearchTextAssetContents,
+                    maxResults,
+                    maxTextCount,
+                    maxTextBytes,
+                    hits,
+                    totalScanned,
+                    textEligible,
+                    textScanned,
+                    textSkippedByCap,
+                    textSkippedByCountCap,
+                    textUnavailable,
+                    resultLimitReached,
+                    textCountLimitReached,
+                    wasCancelled: false,
+                    nextStartAfterArenaIndex,
+                    regexStats.TimeoutCount);
             }
             catch (OperationCanceledException) when (query.ReturnPartialOnCancellation)
             {
                 wasCancelled = true;
+                FlushPendingBatch(force: true);
+                sw.Stop();
+
+                var loadedAssetsCount = CountLoadedAssets(assetsManager);
+                var indexedAssetsCount = streamingSidecar?.RecordCount ?? effectiveIndex?.Count ?? 0;
+
+                return FinalizeSearchResult(
+                    sw.ElapsedMilliseconds,
+                    indexSource,
+                    indexedAssetsCount,
+                    loadedAssetsCount,
+                    query.SearchTextAssetContents,
+                    maxResults,
+                    maxTextCount,
+                    maxTextBytes,
+                    hits,
+                    totalScanned,
+                    textEligible,
+                    textScanned,
+                    textSkippedByCap,
+                    textSkippedByCountCap,
+                    textUnavailable,
+                    resultLimitReached,
+                    textCountLimitReached,
+                    wasCancelled,
+                    nextStartAfterArenaIndex,
+                    regexStats.TimeoutCount);
             }
             finally
             {
                 streamingSidecar?.Dispose();
             }
+        }
 
-            sw.Stop();
-
+        private static GlobalSearchResult FinalizeSearchResult(
+            long elapsedMs,
+            GlobalSearchIndexSource indexSource,
+            int indexedAssetsCount,
+            int loadedAssetsCount,
+            bool searchTextAssetContents,
+            int maxResults,
+            int maxTextCount,
+            long maxTextBytes,
+            List<GlobalSearchHit> hits,
+            int totalScanned,
+            int textEligible,
+            int textScanned,
+            int textSkippedByCap,
+            int textSkippedByCountCap,
+            int textUnavailable,
+            bool resultLimitReached,
+            bool textCountLimitReached,
+            bool wasCancelled,
+            int nextStartAfterArenaIndex,
+            int regexTimeoutCount)
+        {
             var isTruncated = resultLimitReached || textCountLimitReached;
             var coverage = BuildCoverage(
                 indexSource,
                 indexedAssetsCount,
                 loadedAssetsCount,
                 totalScanned,
-                query.SearchTextAssetContents,
+                searchTextAssetContents,
                 maxResults,
                 maxTextCount,
                 maxTextBytes,
@@ -357,21 +622,22 @@ namespace AssetStudio.Analysis
                 textUnavailable,
                 resultLimitReached,
                 textCountLimitReached,
-                wasCancelled);
+                wasCancelled,
+                regexTimeoutCount);
 
-            var summaryParts = new List<string>(4);
+            var summaryParts = new List<string>(5);
             if (wasCancelled)
             {
-                summaryParts.Add($"Search cancelled after scanning {totalScanned:N0} asset(s) ({hits.Count:N0} partial match(es) in {sw.ElapsedMilliseconds:N0} ms)");
+                summaryParts.Add($"Search cancelled after scanning {totalScanned:N0} asset(s) ({hits.Count:N0} partial match(es) in {elapsedMs:N0} ms)");
             }
             else
             {
                 summaryParts.Add(isTruncated
-                    ? $"Showing {hits.Count:N0} matches (truncated at limit {maxResults:N0}; scanned {totalScanned:N0} assets in {sw.ElapsedMilliseconds:N0} ms)"
-                    : $"Found {hits.Count:N0} match(es) across {totalScanned:N0} asset(s) in {sw.ElapsedMilliseconds:N0} ms");
+                    ? $"Showing {hits.Count:N0} matches (truncated at limit {maxResults:N0}; scanned {totalScanned:N0} assets in {elapsedMs:N0} ms)"
+                    : $"Found {hits.Count:N0} match(es) across {totalScanned:N0} asset(s) in {elapsedMs:N0} ms");
             }
 
-            if (query.SearchTextAssetContents)
+            if (searchTextAssetContents)
             {
                 summaryParts.Add($"TextAssets examined: {textScanned:N0}");
                 if (textSkippedByCap > 0)
@@ -388,6 +654,11 @@ namespace AssetStudio.Analysis
                 }
             }
 
+            if (regexTimeoutCount > 0)
+            {
+                summaryParts.Add($"regex timeouts: {regexTimeoutCount:N0} (negative matches fail-closed)");
+            }
+
             return new GlobalSearchResult
             {
                 Hits = hits,
@@ -396,7 +667,8 @@ namespace AssetStudio.Analysis
                 TextAssetsSkippedBySizeCap = textSkippedByCap,
                 IsTruncated = isTruncated,
                 WasCancelled = wasCancelled,
-                ElapsedMs = sw.ElapsedMilliseconds,
+                ElapsedMs = elapsedMs,
+                NextStartAfterArenaIndex = nextStartAfterArenaIndex,
                 Summary = string.Join(" • ", summaryParts),
                 Coverage = coverage
             };
@@ -464,21 +736,35 @@ namespace AssetStudio.Analysis
             ParsedQuery parsed,
             GlobalSearchQuery query,
             RelationFilterContext? relationContext,
+            RegexEvaluationStats regexStats,
             int maxResults,
+            int startAfterArenaIndex,
             List<GlobalSearchHit> hits,
             HashSet<string> hitUniqueIds,
             ref int totalScanned,
             ref bool resultLimitReached,
+            ref int nextStartAfterArenaIndex,
+            Action<bool> flushBatch,
             CancellationToken ct)
         {
             var typeFilter = query.TypeFilter;
             byte[] fileAllowedBySourceIndex = Array.Empty<byte>();
+            var hasRegex = parsed.PositiveRegexes.Count > 0 || parsed.ExcludeRegexes.Count > 0;
+            var cancelMask = hasRegex ? 0xFF : 0x3FF;
+            var cursor = -1;
+            var lastHitCursor = -1;
 
             foreach (var rec in snapshot.EnumerateAssets(ct))
             {
-                if ((totalScanned & 0x3FF) == 0)
+                cursor++;
+                if ((cursor & cancelMask) == 0)
                 {
                     ct.ThrowIfCancellationRequested();
+                }
+
+                if (cursor <= startAfterArenaIndex)
+                {
+                    continue;
                 }
 
                 totalScanned++;
@@ -543,12 +829,12 @@ namespace AssetStudio.Analysis
                 }
 
                 var typeName = AssetItem.GetCachedTypeString(assetType);
-                if (MatchesNegativeTerms(rec.Name, rec.Container, rec.SerializedFileName, typeName, parsed))
+                if (MatchesNegativeTerms(rec.Name, rec.Container, rec.SerializedFileName, typeName, parsed, regexStats))
                 {
                     continue;
                 }
 
-                if (!MatchesPositiveMetadata(rec.Name, rec.Container, rec.SerializedFileName, typeName, rec.PathId, parsed, out var matchReason))
+                if (!MatchesPositiveMetadata(rec.Name, rec.Container, rec.SerializedFileName, typeName, rec.PathId, parsed, regexStats, out var matchReason))
                 {
                     continue;
                 }
@@ -556,6 +842,7 @@ namespace AssetStudio.Analysis
                 if (hits.Count >= maxResults)
                 {
                     resultLimitReached = true;
+                    nextStartAfterArenaIndex = lastHitCursor;
                     return;
                 }
 
@@ -577,6 +864,8 @@ namespace AssetStudio.Analysis
                         MatchReason = reason,
                         Detail = detail
                     });
+                    lastHitCursor = cursor;
+                    flushBatch(false);
                 }
             }
         }
@@ -617,7 +906,8 @@ namespace AssetStudio.Analysis
             int textUnavailable,
             bool resultLimitReached,
             bool textCountLimitReached,
-            bool wasCancelled)
+            bool wasCancelled,
+            int regexTimeoutCount)
         {
             var status = wasCancelled
                 ? GlobalSearchCoverageStatus.Cancelled
@@ -680,6 +970,10 @@ namespace AssetStudio.Analysis
             }
             notExamined.Add("MonoBehaviour serialized fields");
             notExamined.Add("Decompiled C# script bodies (use Script tab)");
+            if (regexTimeoutCount > 0)
+            {
+                notExamined.Add($"{regexTimeoutCount:N0} regex evaluation(s) timed out (exclude patterns failed closed)");
+            }
 
             var badgeParts = new List<string>(4);
             var scopeStateLabel = status switch
@@ -703,6 +997,10 @@ namespace AssetStudio.Analysis
             if (searchTextAssetContents)
             {
                 badgeParts.Add($"TextAssets examined: {textScanned:N0}/{textEligible:N0}");
+            }
+            if (regexTimeoutCount > 0)
+            {
+                badgeParts.Add($"Regex timeouts: {regexTimeoutCount:N0}");
             }
 
             var detailsSb = new StringBuilder();
@@ -746,6 +1044,7 @@ namespace AssetStudio.Analysis
             public readonly string Original;
             public readonly byte[] UpperAsciiBytes;
             public readonly bool IsAscii;
+            public readonly bool CanMatchPureAscii;
 
             public CompiledTerm(string original)
             {
@@ -761,6 +1060,7 @@ namespace AssetStudio.Analysis
                 }
 
                 IsAscii = isAscii;
+                CanMatchPureAscii = isAscii || AssetIndexArena.CanNeedleMatchPureAscii(original.AsSpan());
                 if (isAscii)
                 {
                     var upper = new byte[original.Length];
@@ -800,51 +1100,251 @@ namespace AssetStudio.Analysis
             public readonly ParsedQuery Parsed;
             public readonly GlobalSearchQuery Query;
             public readonly RelationFilterContext? RelationContext;
+            public readonly RegexEvaluationStats RegexStats;
+            public readonly CancellationToken CancellationToken;
             public readonly CompiledTerm[] PositiveTerms;
             public readonly CompiledTerm[] ExcludeTerms;
             public readonly CompiledTerm[] IncludeContainers;
             public readonly CompiledTerm[] ExcludeContainers;
+            public readonly bool[][] IncludeContainerDirMasks;
+            public readonly bool[][] ExcludeContainerDirMasks;
             public readonly bool NeedDeferredCheck;
             public readonly bool HasRegex;
             public readonly bool CanSearchTextContent;
             public readonly int MaxResults;
             public readonly List<GlobalSearchHit> Hits;
+            public readonly List<int>? HitArenaIndices;
             public readonly HashSet<string> HitUniqueIds;
             public readonly List<int>? CandidateTextIndices;
             public readonly List<int>? DeferredIndices;
-            public byte[] FileAllowedByOriginId = Array.Empty<byte>();
+            public readonly int[]? CandidateIndices;
+            public bool[]? OriginFileAllowedMask;
+            public byte[] TypeAllowedTable = Array.Empty<byte>();
+            public bool[][] PositiveTermOriginMasks = Array.Empty<bool[]>();
+            public bool[][] PositiveTermTypeTables = Array.Empty<bool[]>();
+            public bool[][] ExcludeTermOriginMasks = Array.Empty<bool[]>();
+            public bool[][] ExcludeTermTypeTables = Array.Empty<bool[]>();
+            public bool[][] PositiveRegexOriginMasks = Array.Empty<bool[]>();
+            public bool[][] PositiveRegexTypeTables = Array.Empty<bool[]>();
+            public bool[][] ExcludeRegexOriginMasks = Array.Empty<bool[]>();
+            public bool[][] ExcludeRegexTypeTables = Array.Empty<bool[]>();
+            public int PreparedOriginCount = -1;
             public int Start;
             public int End;
             public int TotalScanned;
+            public int LastHitArenaIndex = -1;
             public bool ResultLimitReached;
 
             public ArenaScanState(
+                AssetIndexArena arena,
                 ParsedQuery parsed,
                 GlobalSearchQuery query,
                 RelationFilterContext? relationContext,
+                RegexEvaluationStats regexStats,
                 bool needDeferredCheck,
                 bool canSearchTextContent,
                 int maxResults,
+                int[]? candidateIndices,
                 List<GlobalSearchHit> hits,
+                List<int>? hitArenaIndices,
                 HashSet<string> hitUniqueIds,
                 List<int>? candidateTextIndices,
-                List<int>? deferredIndices)
+                List<int>? deferredIndices,
+                CancellationToken ct)
             {
                 Parsed = parsed;
                 Query = query;
                 RelationContext = relationContext;
+                RegexStats = regexStats;
+                CancellationToken = ct;
                 PositiveTerms = CompileTerms(parsed.PositiveTerms);
                 ExcludeTerms = CompileTerms(parsed.ExcludeTerms);
                 IncludeContainers = CompileTerms(parsed.IncludeContainers);
                 ExcludeContainers = CompileTerms(parsed.ExcludeContainers);
+                IncludeContainerDirMasks = BuildDirMasks(arena, IncludeContainers);
+                ExcludeContainerDirMasks = BuildDirMasks(arena, ExcludeContainers);
                 NeedDeferredCheck = needDeferredCheck;
                 HasRegex = parsed.PositiveRegexes.Count > 0 || parsed.ExcludeRegexes.Count > 0;
                 CanSearchTextContent = canSearchTextContent;
                 MaxResults = maxResults;
+                CandidateIndices = candidateIndices;
                 Hits = hits;
+                HitArenaIndices = hitArenaIndices;
                 HitUniqueIds = hitUniqueIds;
                 CandidateTextIndices = candidateTextIndices;
                 DeferredIndices = deferredIndices;
+            }
+
+            private static bool[][] BuildDirMasks(AssetIndexArena arena, CompiledTerm[] terms)
+            {
+                if (terms.Length == 0)
+                {
+                    return Array.Empty<bool[]>();
+                }
+
+                var masks = new bool[terms.Length][];
+                for (var i = 0; i < terms.Length; i++)
+                {
+                    masks[i] = arena.BuildContainerDirMatchMask(terms[i].Original.AsSpan());
+                }
+
+                return masks;
+            }
+
+            public void EnsureMasksPrepared(in AssetIndexArena.ArenaReadView view)
+            {
+                var originCount = view.OriginCount;
+                if (PreparedOriginCount == originCount)
+                {
+                    return;
+                }
+
+                var maskLen = originCount + 1;
+                if (Parsed.IncludeFiles.Count > 0 || Parsed.ExcludeFiles.Count > 0)
+                {
+                    var fileMask = new bool[maskLen];
+                    for (var originId = 1; originId <= originCount; originId++)
+                    {
+                        var origin = view.GetOriginById(originId);
+                        fileMask[originId] = MatchesFileConstraints(origin.SerializedFileName, origin.OriginalPath, Parsed);
+                    }
+                    OriginFileAllowedMask = fileMask;
+                }
+
+                if (TypeAllowedTable.Length == 0 && (Query.TypeFilter.HasValue || Parsed.IncludeTypes.Count > 0 || Parsed.ExcludeTypes.Count > 0))
+                {
+                    var typeTable = new byte[TypeMaskTableSize];
+                    for (var i = 0; i < KnownClassTypes.Length; i++)
+                    {
+                        var id = (int)KnownClassTypes[i].Type;
+                        if ((uint)id < TypeMaskTableSize)
+                        {
+                            typeTable[id] = MatchesTypeConstraints(KnownClassTypes[i].Type, Query.TypeFilter, Parsed) ? (byte)1 : (byte)2;
+                        }
+                    }
+                    TypeAllowedTable = typeTable;
+                }
+
+                if (PositiveTerms.Length > 0)
+                {
+                    PositiveTermOriginMasks = BuildTermOriginMasks(in view, originCount, PositiveTerms);
+                    if (PositiveTermTypeTables.Length == 0)
+                    {
+                        PositiveTermTypeTables = BuildTermTypeTables(PositiveTerms);
+                    }
+                }
+
+                if (ExcludeTerms.Length > 0)
+                {
+                    ExcludeTermOriginMasks = BuildTermOriginMasks(in view, originCount, ExcludeTerms);
+                    if (ExcludeTermTypeTables.Length == 0)
+                    {
+                        ExcludeTermTypeTables = BuildTermTypeTables(ExcludeTerms);
+                    }
+                }
+
+                if (Parsed.PositiveRegexes.Count > 0)
+                {
+                    PositiveRegexOriginMasks = BuildRegexOriginMasks(in view, originCount, Parsed.PositiveRegexes, failClosed: false, RegexStats);
+                    if (PositiveRegexTypeTables.Length == 0)
+                    {
+                        PositiveRegexTypeTables = BuildRegexTypeTables(Parsed.PositiveRegexes, failClosed: false, RegexStats);
+                    }
+                }
+
+                if (Parsed.ExcludeRegexes.Count > 0)
+                {
+                    ExcludeRegexOriginMasks = BuildRegexOriginMasks(in view, originCount, Parsed.ExcludeRegexes, failClosed: true, RegexStats);
+                    if (ExcludeRegexTypeTables.Length == 0)
+                    {
+                        ExcludeRegexTypeTables = BuildRegexTypeTables(Parsed.ExcludeRegexes, failClosed: true, RegexStats);
+                    }
+                }
+
+                PreparedOriginCount = originCount;
+            }
+
+            private static bool[][] BuildTermOriginMasks(in AssetIndexArena.ArenaReadView view, int originCount, CompiledTerm[] terms)
+            {
+                var masks = new bool[terms.Length][];
+                var maskLen = originCount + 1;
+                for (var t = 0; t < terms.Length; t++)
+                {
+                    var needle = terms[t].Original;
+                    var oMask = new bool[maskLen];
+                    for (var originId = 1; originId <= originCount; originId++)
+                    {
+                        oMask[originId] = view.GetOriginById(originId).SerializedFileName.Contains(needle, StringComparison.OrdinalIgnoreCase);
+                    }
+                    masks[t] = oMask;
+                }
+
+                return masks;
+            }
+
+            private static bool[][] BuildTermTypeTables(CompiledTerm[] terms)
+            {
+                var tables = new bool[terms.Length][];
+                for (var t = 0; t < terms.Length; t++)
+                {
+                    var needle = terms[t].Original;
+                    var tMask = new bool[TypeMaskTableSize];
+                    for (var k = 0; k < KnownClassTypes.Length; k++)
+                    {
+                        var id = (int)KnownClassTypes[k].Type;
+                        if ((uint)id < TypeMaskTableSize && KnownClassTypes[k].Name.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            tMask[id] = true;
+                        }
+                    }
+                    tables[t] = tMask;
+                }
+
+                return tables;
+            }
+
+            private static bool[][] BuildRegexOriginMasks(in AssetIndexArena.ArenaReadView view, int originCount, List<Regex> regexes, bool failClosed, RegexEvaluationStats stats)
+            {
+                var masks = new bool[regexes.Count][];
+                var maskLen = originCount + 1;
+                for (var r = 0; r < regexes.Count; r++)
+                {
+                    var rx = regexes[r];
+                    var oMask = new bool[maskLen];
+                    for (var originId = 1; originId <= originCount; originId++)
+                    {
+                        var sf = view.GetOriginById(originId).SerializedFileName;
+                        oMask[originId] = failClosed
+                            ? IsExcludeRegexMatchSafe(rx, sf, stats)
+                            : IsIncludeRegexMatchSafe(rx, sf, stats);
+                    }
+                    masks[r] = oMask;
+                }
+
+                return masks;
+            }
+
+            private static bool[][] BuildRegexTypeTables(List<Regex> regexes, bool failClosed, RegexEvaluationStats stats)
+            {
+                var tables = new bool[regexes.Count][];
+                for (var r = 0; r < regexes.Count; r++)
+                {
+                    var rx = regexes[r];
+                    var tMask = new bool[TypeMaskTableSize];
+                    for (var k = 0; k < KnownClassTypes.Length; k++)
+                    {
+                        var id = (int)KnownClassTypes[k].Type;
+                        if ((uint)id < TypeMaskTableSize)
+                        {
+                            tMask[id] = failClosed
+                                ? IsExcludeRegexMatchSafe(rx, KnownClassTypes[k].Name, stats)
+                                : IsIncludeRegexMatchSafe(rx, KnownClassTypes[k].Name, stats);
+                        }
+                    }
+                    tables[r] = tMask;
+                }
+
+                return tables;
             }
         }
 
@@ -852,12 +1352,21 @@ namespace AssetStudio.Analysis
             in AssetIndexArena.ArenaReadView view,
             int index,
             CompiledTerm[] includeContainers,
-            CompiledTerm[] excludeContainers)
+            bool[][] includeDirMasks,
+            CompiledTerm[] excludeContainers,
+            bool[][] excludeDirMasks)
         {
+            var dirId = view.GetContainerDirId(index);
             for (var i = 0; i < includeContainers.Length; i++)
             {
+                var mask = includeDirMasks[i];
+                if ((uint)dirId < (uint)mask.Length && mask[dirId])
+                {
+                    continue;
+                }
+
                 ref readonly var term = ref includeContainers[i];
-                if (!view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii))
+                if (!view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii, term.CanMatchPureAscii))
                 {
                     return false;
                 }
@@ -865,8 +1374,14 @@ namespace AssetStudio.Analysis
 
             for (var i = 0; i < excludeContainers.Length; i++)
             {
+                var mask = excludeDirMasks[i];
+                if ((uint)dirId < (uint)mask.Length && mask[dirId])
+                {
+                    return false;
+                }
+
                 ref readonly var term = ref excludeContainers[i];
-                if (view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii))
+                if (view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii, term.CanMatchPureAscii))
                 {
                     return false;
                 }
@@ -878,17 +1393,250 @@ namespace AssetStudio.Analysis
         private static bool MatchesNegativeTermsView(
             in AssetIndexArena.ArenaReadView view,
             int index,
-            string sfName,
-            string typeName,
-            CompiledTerm[] excludeTerms)
+            int originId,
+            ClassIDType assetType,
+            ArenaScanState state)
         {
+            var excludeTerms = state.ExcludeTerms;
+            var typeIdInt = (int)assetType;
             for (var i = 0; i < excludeTerms.Length; i++)
             {
+                if ((uint)originId < (uint)state.ExcludeTermOriginMasks[i].Length && state.ExcludeTermOriginMasks[i][originId])
+                {
+                    return true;
+                }
+
+                var tMask = state.ExcludeTermTypeTables[i];
+                if ((uint)typeIdInt < TypeMaskTableSize)
+                {
+                    if (tMask[typeIdInt])
+                    {
+                        return true;
+                    }
+                }
+                else if (AssetItem.GetCachedTypeString(assetType).Contains(excludeTerms[i].Original, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
                 ref readonly var term = ref excludeTerms[i];
-                if (sfName.Contains(term.Original, StringComparison.OrdinalIgnoreCase)
-                    || typeName.Contains(term.Original, StringComparison.OrdinalIgnoreCase)
-                    || view.NameContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii)
-                    || view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii))
+                if (view.NameContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii, term.CanMatchPureAscii)
+                    || view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii, term.CanMatchPureAscii))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private sealed class ArenaRegexScratch : IDisposable
+        {
+            private byte[]? _byteBuf;
+            private byte[]? _dirBytes;
+            private int _cachedDirId = -1;
+            private int _cachedDirLen;
+            private char[]? _nameChars;
+            private int _nameLen = -1;
+            private char[]? _containerChars;
+            private int _containerLen = -1;
+            private string? _cachedContainerFallback;
+
+            public void BeginRow()
+            {
+                _nameLen = -1;
+                _containerLen = -1;
+                _cachedContainerFallback = null;
+            }
+
+            public ReadOnlySpan<char> GetNameSpan(in AssetIndexArena.ArenaReadView view, int arenaIndex)
+            {
+                if (_nameLen >= 0)
+                {
+                    return _nameLen == 0 ? ReadOnlySpan<char>.Empty : _nameChars.AsSpan(0, _nameLen);
+                }
+
+                var utf8 = view.GetNameUtf8(arenaIndex);
+                if (utf8.IsEmpty)
+                {
+                    _nameLen = 0;
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                var requiredChars = Encoding.UTF8.GetMaxCharCount(utf8.Length);
+                EnsureCharBuffer(ref _nameChars, requiredChars, 256);
+
+                _nameLen = Encoding.UTF8.GetChars(utf8, _nameChars);
+                return _nameChars.AsSpan(0, _nameLen);
+            }
+
+            public ReadOnlySpan<char> GetContainerSpan(in AssetIndexArena.ArenaReadView view, int arenaIndex)
+            {
+                if (_containerLen >= 0)
+                {
+                    if (_cachedContainerFallback != null)
+                    {
+                        return _cachedContainerFallback.AsSpan();
+                    }
+
+                    return _containerLen == 0 ? ReadOnlySpan<char>.Empty : _containerChars.AsSpan(0, _containerLen);
+                }
+
+                var dirId = view.GetContainerDirId(arenaIndex);
+                var leafUtf8 = view.GetContainerLeafUtf8(arenaIndex);
+                int dirLen;
+                if (dirId <= 0)
+                {
+                    dirLen = 0;
+                }
+                else if (dirId == _cachedDirId)
+                {
+                    dirLen = _cachedDirLen;
+                }
+                else
+                {
+                    dirLen = view.GetContainerDirUtf8Length(dirId);
+                    if (dirLen > 0)
+                    {
+                        EnsureByteBuffer(ref _dirBytes, dirLen, 256);
+                        var copied = view.CopyContainerDirUtf8(dirId, _dirBytes.AsSpan(0, dirLen));
+                        if (copied != dirLen)
+                        {
+                            _cachedDirId = -1;
+                            _cachedContainerFallback = view.GetContainer(arenaIndex);
+                            _containerLen = _cachedContainerFallback.Length;
+                            return _cachedContainerFallback.AsSpan();
+                        }
+                    }
+
+                    _cachedDirId = dirId;
+                    _cachedDirLen = dirLen;
+                }
+
+                var totalBytes = checked(dirLen + leafUtf8.Length);
+                if (totalBytes == 0)
+                {
+                    _containerLen = 0;
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                ReadOnlySpan<byte> combinedUtf8;
+                if (dirLen == 0)
+                {
+                    combinedUtf8 = leafUtf8;
+                }
+                else if (leafUtf8.IsEmpty)
+                {
+                    combinedUtf8 = _dirBytes.AsSpan(0, dirLen);
+                }
+                else
+                {
+                    EnsureByteBuffer(ref _byteBuf, totalBytes, 512);
+                    _dirBytes.AsSpan(0, dirLen).CopyTo(_byteBuf.AsSpan(0, dirLen));
+                    leafUtf8.CopyTo(_byteBuf.AsSpan(dirLen, leafUtf8.Length));
+                    combinedUtf8 = _byteBuf.AsSpan(0, totalBytes);
+                }
+
+                var requiredChars = Encoding.UTF8.GetMaxCharCount(combinedUtf8.Length);
+                EnsureCharBuffer(ref _containerChars, requiredChars, 512);
+
+                _containerLen = Encoding.UTF8.GetChars(combinedUtf8, _containerChars);
+                return _containerChars.AsSpan(0, _containerLen);
+            }
+
+            private static void EnsureByteBuffer(ref byte[]? buffer, int required, int minimum)
+            {
+                if (buffer == null || buffer.Length < required)
+                {
+                    var rented = ArrayPool<byte>.Shared.Rent(Math.Max(minimum, required));
+                    var old = buffer;
+                    buffer = rented;
+                    if (old != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(old);
+                    }
+                }
+            }
+
+            private static void EnsureCharBuffer(ref char[]? buffer, int required, int minimum)
+            {
+                if (buffer == null || buffer.Length < required)
+                {
+                    var rented = ArrayPool<char>.Shared.Rent(Math.Max(minimum, required));
+                    var old = buffer;
+                    buffer = rented;
+                    if (old != null)
+                    {
+                        ArrayPool<char>.Shared.Return(old);
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_byteBuf != null)
+                {
+                    ArrayPool<byte>.Shared.Return(_byteBuf);
+                    _byteBuf = null;
+                }
+                if (_dirBytes != null)
+                {
+                    ArrayPool<byte>.Shared.Return(_dirBytes);
+                    _dirBytes = null;
+                }
+                if (_nameChars != null)
+                {
+                    ArrayPool<char>.Shared.Return(_nameChars);
+                    _nameChars = null;
+                }
+                if (_containerChars != null)
+                {
+                    ArrayPool<char>.Shared.Return(_containerChars);
+                    _containerChars = null;
+                }
+            }
+        }
+
+        private static bool MatchesExcludeRegexesView(
+            int originId,
+            ClassIDType assetType,
+            ArenaScanState state,
+            in AssetIndexArena.ArenaReadView view,
+            int index,
+            ArenaRegexScratch scratch)
+        {
+            var excludeRegexes = state.Parsed.ExcludeRegexes;
+            var typeIdInt = (int)assetType;
+            for (var r = 0; r < excludeRegexes.Count; r++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                if ((uint)originId < (uint)state.ExcludeRegexOriginMasks[r].Length && state.ExcludeRegexOriginMasks[r][originId])
+                {
+                    return true;
+                }
+
+                var tMask = state.ExcludeRegexTypeTables[r];
+                if ((uint)typeIdInt < TypeMaskTableSize)
+                {
+                    if (tMask[typeIdInt])
+                    {
+                        return true;
+                    }
+                }
+                else if (IsExcludeRegexMatchSafe(excludeRegexes[r], AssetItem.GetCachedTypeString(assetType), state.RegexStats))
+                {
+                    return true;
+                }
+
+                var rx = excludeRegexes[r];
+                var nameSpan = scratch.GetNameSpan(in view, index);
+                if (!nameSpan.IsEmpty && IsExcludeRegexMatchSafe(rx, nameSpan, state.RegexStats))
+                {
+                    return true;
+                }
+
+                var containerSpan = scratch.GetContainerSpan(in view, index);
+                if (!containerSpan.IsEmpty && IsExcludeRegexMatchSafe(rx, containerSpan, state.RegexStats))
                 {
                     return true;
                 }
@@ -900,13 +1648,14 @@ namespace AssetStudio.Analysis
         private static bool MatchesPositiveTermsView(
             in AssetIndexArena.ArenaReadView view,
             int index,
-            string sfName,
-            string typeName,
+            int originId,
+            ClassIDType assetType,
             long pathId,
-            CompiledTerm[] positiveTerms,
+            ArenaScanState state,
             out string matchReason)
         {
             matchReason = "Filter";
+            var positiveTerms = state.PositiveTerms;
             if (positiveTerms.Length == 0)
             {
                 return true;
@@ -914,31 +1663,107 @@ namespace AssetStudio.Analysis
 
             Span<char> pathIdBuf = stackalloc char[32];
             int pathIdLen = -1;
+            var typeIdInt = (int)assetType;
 
             for (var i = 0; i < positiveTerms.Length; i++)
             {
                 ref readonly var term = ref positiveTerms[i];
-                if (view.NameContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii))
+                if (view.NameContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii, term.CanMatchPureAscii))
                 {
                     matchReason = "Name";
                     continue;
                 }
 
-                if (view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii))
+                if (view.ContainerContainsOrdinalIgnoreCase(index, term.UpperAsciiBytes, term.Original.AsSpan(), term.IsAscii, term.CanMatchPureAscii))
                 {
                     matchReason = "Container";
                     continue;
                 }
 
-                if (sfName.Contains(term.Original, StringComparison.OrdinalIgnoreCase))
+                if ((uint)originId < (uint)state.PositiveTermOriginMasks[i].Length && state.PositiveTermOriginMasks[i][originId])
                 {
                     matchReason = "SourceFile";
                     continue;
                 }
 
-                if (typeName.Contains(term.Original, StringComparison.OrdinalIgnoreCase))
+                var tMask = state.PositiveTermTypeTables[i];
+                if ((uint)typeIdInt < TypeMaskTableSize)
+                {
+                    if (tMask[typeIdInt])
+                    {
+                        matchReason = "Type";
+                        continue;
+                    }
+                }
+                else if (AssetItem.GetCachedTypeString(assetType).Contains(term.Original, StringComparison.OrdinalIgnoreCase))
                 {
                     matchReason = "Type";
+                    continue;
+                }
+
+                if (term.CanMatchPureAscii)
+                {
+                    if (pathIdLen < 0)
+                    {
+                        pathId.TryFormat(pathIdBuf, out pathIdLen, default, CultureInfo.InvariantCulture);
+                    }
+
+                    if (pathIdLen > 0 && pathIdBuf.Slice(0, pathIdLen).Contains(term.Original.AsSpan(), StringComparison.Ordinal))
+                    {
+                        matchReason = "PathID";
+                        continue;
+                    }
+                }
+
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool MatchesPositiveRegexesView(
+            in AssetIndexArena.ArenaReadView view,
+            int index,
+            int originId,
+            ClassIDType assetType,
+            long pathId,
+            ArenaScanState state,
+            ArenaRegexScratch scratch,
+            ref string matchReason)
+        {
+            var positiveRegexes = state.Parsed.PositiveRegexes;
+            if (positiveRegexes.Count == 0)
+            {
+                return true;
+            }
+
+            Span<char> pathIdBuf = stackalloc char[32];
+            var pathIdLen = -1;
+            var typeIdInt = (int)assetType;
+
+            for (var r = 0; r < positiveRegexes.Count; r++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                var rx = positiveRegexes[r];
+
+                if ((uint)originId < (uint)state.PositiveRegexOriginMasks[r].Length && state.PositiveRegexOriginMasks[r][originId])
+                {
+                    matchReason = "SourceFile (Regex)";
+                    continue;
+                }
+
+                var tMask = state.PositiveRegexTypeTables[r];
+                if ((uint)typeIdInt < TypeMaskTableSize)
+                {
+                    if (tMask[typeIdInt])
+                    {
+                        matchReason = "Type (Regex)";
+                        continue;
+                    }
+                }
+                else if (IsIncludeRegexMatchSafe(rx, AssetItem.GetCachedTypeString(assetType), state.RegexStats))
+                {
+                    matchReason = "Type (Regex)";
                     continue;
                 }
 
@@ -947,9 +1772,23 @@ namespace AssetStudio.Analysis
                     pathId.TryFormat(pathIdBuf, out pathIdLen, default, CultureInfo.InvariantCulture);
                 }
 
-                if (pathIdLen > 0 && pathIdBuf.Slice(0, pathIdLen).Contains(term.Original.AsSpan(), StringComparison.Ordinal))
+                if (pathIdLen > 0 && IsIncludeRegexMatchSafe(rx, pathIdBuf.Slice(0, pathIdLen), state.RegexStats))
                 {
-                    matchReason = "PathID";
+                    matchReason = "PathID (Regex)";
+                    continue;
+                }
+
+                var nameSpan = scratch.GetNameSpan(in view, index);
+                if (!nameSpan.IsEmpty && IsIncludeRegexMatchSafe(rx, nameSpan, state.RegexStats))
+                {
+                    matchReason = "Name (Regex)";
+                    continue;
+                }
+
+                var containerSpan = scratch.GetContainerSpan(in view, index);
+                if (!containerSpan.IsEmpty && IsIncludeRegexMatchSafe(rx, containerSpan, state.RegexStats))
+                {
+                    matchReason = "Container (Regex)";
                     continue;
                 }
 
@@ -981,6 +1820,131 @@ namespace AssetStudio.Analysis
             return relationContext.Matches(view.GetUniqueId(index), sfName, origPath, pathId);
         }
 
+        private static int[]? TryBuildIndexedCandidateArray(
+            AssetIndexArena arena,
+            ParsedQuery parsed,
+            GlobalSearchQuery query,
+            int arenaCount,
+            CancellationToken ct)
+        {
+            if (parsed.HasInvalidPathIdFilter)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (parsed.IncludePathIds.Count > 0)
+            {
+                if (parsed.IncludePathIds.Count == 1)
+                {
+                    foreach (var pid in parsed.IncludePathIds)
+                    {
+                        return parsed.ExcludePathIds.Contains(pid)
+                            ? Array.Empty<int>()
+                            : arena.GetIndicesByPathIdSnapshot(pid);
+                    }
+                }
+
+                var collected = new List<int>();
+                foreach (var pid in parsed.IncludePathIds)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (parsed.ExcludePathIds.Contains(pid))
+                    {
+                        continue;
+                    }
+
+                    var bucket = arena.GetIndicesByPathIdSnapshot(pid);
+                    for (var b = 0; b < bucket.Length; b++)
+                    {
+                        collected.Add(bucket[b]);
+                    }
+                }
+
+                if (collected.Count == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                var arr = collected.ToArray();
+                Array.Sort(arr);
+                var write = 1;
+                for (var i = 1; i < arr.Length; i++)
+                {
+                    if (arr[i] != arr[write - 1])
+                    {
+                        arr[write++] = arr[i];
+                    }
+                }
+
+                if (write == arr.Length)
+                {
+                    return arr;
+                }
+
+                var deduped = new int[write];
+                Array.Copy(arr, deduped, write);
+                return deduped;
+            }
+
+            HashSet<ClassIDType>? allowedTypes = null;
+            if (query.TypeFilter.HasValue)
+            {
+                var explicitType = query.TypeFilter.Value;
+                if ((parsed.IncludeTypes.Count > 0 && !parsed.IncludeTypes.Contains(explicitType))
+                    || parsed.ExcludeTypes.Contains(explicitType))
+                {
+                    return Array.Empty<int>();
+                }
+
+                allowedTypes = new HashSet<ClassIDType> { explicitType };
+            }
+            else if (parsed.IncludeTypes.Count > 0)
+            {
+                allowedTypes = new HashSet<ClassIDType>();
+                foreach (var t in parsed.IncludeTypes)
+                {
+                    if (!parsed.ExcludeTypes.Contains(t))
+                    {
+                        allowedTypes.Add(t);
+                    }
+                }
+
+                if (allowedTypes.Count == 0)
+                {
+                    return Array.Empty<int>();
+                }
+            }
+
+            if (allowedTypes != null && allowedTypes.Count <= 16)
+            {
+                ct.ThrowIfCancellationRequested();
+                var merged = arena.GetIndicesForClassesSnapshot(allowedTypes);
+                return merged.Length <= arenaCount / 2 ? merged : null;
+            }
+
+            return null;
+        }
+
+        private static int FindFirstIndexGreaterThan(int[] sortedIndices, int value)
+        {
+            var lo = 0;
+            var hi = sortedIndices.Length;
+            while (lo < hi)
+            {
+                var mid = lo + ((hi - lo) >> 1);
+                if (sortedIndices[mid] <= value)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            return lo;
+        }
+
         private static void ScanArena(
             ProjectIndex projectIndex,
             AssetsManager? assetsManager,
@@ -988,10 +1952,13 @@ namespace AssetStudio.Analysis
             GlobalSearchQuery query,
             RelationFilterContext? relationContext,
             HashLookupContext? hashContext,
+            RegexEvaluationStats regexStats,
             int maxResults,
             int maxTextCount,
             long maxTextBytes,
             Func<AssetHandle, byte[]?>? textContentOverride,
+            int startAfterArenaIndex,
+            bool streamingPagination,
             List<GlobalSearchHit> hits,
             HashSet<string> hitUniqueIds,
             ref int totalScanned,
@@ -1002,64 +1969,120 @@ namespace AssetStudio.Analysis
             ref int textUnavailable,
             ref bool resultLimitReached,
             ref bool textCountLimitReached,
+            ref int nextStartAfterArenaIndex,
+            Action<bool> flushBatch,
             CancellationToken ct)
         {
             var arena = projectIndex.Arena;
             var count = arena.Count;
             var canSearchTextContent = query.SearchTextAssetContents
                 && (parsed.PositiveTerms.Count > 0 || parsed.PositiveRegexes.Count > 0);
+            var interleaveTextContentForCursor = streamingPagination && canSearchTextContent;
             var candidateTextIndices = canSearchTextContent ? new List<int>(Math.Min(maxTextCount, 64)) : null;
             var needDeferredCheck = hashContext != null || parsed.IncludeGuids.Count > 0;
             var deferredIndices = needDeferredCheck ? new List<int>(64) : null;
 
+            var candidateIndices = TryBuildIndexedCandidateArray(arena, parsed, query, count, ct);
+            var iterStart = 0;
+            var iterEnd = candidateIndices != null ? candidateIndices.Length : count;
+            if (startAfterArenaIndex >= 0)
+            {
+                iterStart = candidateIndices != null
+                    ? FindFirstIndexGreaterThan(candidateIndices, startAfterArenaIndex)
+                    : Math.Min(count, startAfterArenaIndex + 1);
+            }
+
             const int chunkSize = 4096;
+            var chunkHits = interleaveTextContentForCursor ? new List<(int ArenaIndex, GlobalSearchHit Hit)>(64) : null;
+            var chunkHitSink = interleaveTextContentForCursor ? new List<GlobalSearchHit>(64) : hits;
+            var chunkHitIndices = interleaveTextContentForCursor ? new List<int>(64) : null;
             var state = new ArenaScanState(
+                arena,
                 parsed,
                 query,
                 relationContext,
+                regexStats,
                 needDeferredCheck,
                 canSearchTextContent,
-                maxResults,
-                hits,
+                interleaveTextContentForCursor ? int.MaxValue : maxResults,
+                candidateIndices,
+                chunkHitSink,
+                chunkHitIndices,
                 hitUniqueIds,
                 candidateTextIndices,
-                deferredIndices);
+                deferredIndices,
+                ct);
+            var attemptedLazyLoadPaths = interleaveTextContentForCursor
+                ? new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                : null;
+            var lastEmittedArenaIndex = -1;
 
-            for (var start = 0; start < count && !state.ResultLimitReached; start += chunkSize)
+            using var regexScratch = state.HasRegex ? new ArenaRegexScratch() : null;
+
+            for (var start = iterStart; start < iterEnd && !state.ResultLimitReached && !resultLimitReached; start += chunkSize)
             {
                 ct.ThrowIfCancellationRequested();
                 state.Start = start;
-                state.End = Math.Min(count, start + chunkSize);
-
-                arena.ExecuteReadLocked(state, static (view, s) =>
+                state.End = Math.Min(iterEnd, start + chunkSize);
+                if (interleaveTextContentForCursor)
                 {
-                    var originCount = view.OriginCount;
-                    if (s.FileAllowedByOriginId.Length <= originCount)
-                    {
-                        var resized = new byte[originCount + 1];
-                        s.FileAllowedByOriginId.CopyTo(resized, 0);
-                        s.FileAllowedByOriginId = resized;
-                    }
+                    chunkHitSink.Clear();
+                    chunkHitIndices!.Clear();
+                    chunkHits!.Clear();
+                }
 
-                    var allowedOrigins = s.FileAllowedByOriginId;
+                arena.ExecuteReadLocked((State: state, RegexScratch: regexScratch), static (view, ctx) =>
+                {
+                    var s = ctx.State;
+                    s.EnsureMasksPrepared(in view);
+
+                    var allowedOrigins = s.OriginFileAllowedMask;
+                    var typeAllowedTable = s.TypeAllowedTable;
                     var parsedQ = s.Parsed;
                     var typeFilter = s.Query.TypeFilter;
                     var includeContainers = s.IncludeContainers;
+                    var includeDirMasks = s.IncludeContainerDirMasks;
                     var excludeContainers = s.ExcludeContainers;
+                    var excludeDirMasks = s.ExcludeContainerDirMasks;
                     var positiveTerms = s.PositiveTerms;
                     var excludeTerms = s.ExcludeTerms;
                     var hasRegex = s.HasRegex;
                     var relCtx = s.RelationContext;
                     var needDeferred = s.NeedDeferredCheck;
+                    var candidates = s.CandidateIndices;
+                    var viewCount = view.Count;
+                    var cancelCheckMask = hasRegex ? 0xFF : 0xFFF;
 
-                    for (var i = s.Start; i < s.End; i++)
+                    for (var pos = s.Start; pos < s.End; pos++)
                     {
+                        if (((pos - s.Start) & cancelCheckMask) == 0)
+                        {
+                            s.CancellationToken.ThrowIfCancellationRequested();
+                        }
+
+                        var i = candidates != null ? candidates[pos] : pos;
+                        if ((uint)i >= (uint)viewCount)
+                        {
+                            continue;
+                        }
+
                         s.TotalScanned++;
 
                         var assetType = view.GetType(i);
-                        if (!MatchesTypeConstraints(assetType, typeFilter, parsedQ))
+                        if (typeAllowedTable.Length > 0)
                         {
-                            continue;
+                            var typeIdInt = (int)assetType;
+                            if ((uint)typeIdInt < TypeMaskTableSize && typeAllowedTable[typeIdInt] != 0)
+                            {
+                                if (typeAllowedTable[typeIdInt] == 2)
+                                {
+                                    continue;
+                                }
+                            }
+                            else if (!MatchesTypeConstraints(assetType, typeFilter, parsedQ))
+                            {
+                                continue;
+                            }
                         }
 
                         var pathId = view.GetPathId(i);
@@ -1075,40 +2098,18 @@ namespace AssetStudio.Analysis
                         }
 
                         var originId = view.GetOriginId(i);
-                        SourceOriginRecord origin;
-                        if ((uint)originId < (uint)allowedOrigins.Length)
-                        {
-                            var cached = allowedOrigins[originId];
-                            if (cached == 2)
-                            {
-                                continue;
-                            }
-
-                            origin = view.GetOriginById(originId);
-                            if (cached == 0)
-                            {
-                                bool allowed = MatchesFileConstraints(origin.SerializedFileName, origin.OriginalPath, parsedQ);
-                                allowedOrigins[originId] = allowed ? (byte)1 : (byte)2;
-                                if (!allowed)
-                                {
-                                    continue;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            origin = view.GetOrigin(i);
-                            if (!MatchesFileConstraints(origin.SerializedFileName, origin.OriginalPath, parsedQ))
-                            {
-                                continue;
-                            }
-                        }
-
-                        if (!MatchesContainerConstraintsView(in view, i, includeContainers, excludeContainers))
+                        if (allowedOrigins != null && (uint)originId < (uint)allowedOrigins.Length && !allowedOrigins[originId])
                         {
                             continue;
                         }
 
+                        if ((includeContainers.Length > 0 || excludeContainers.Length > 0)
+                            && !MatchesContainerConstraintsView(in view, i, includeContainers, includeDirMasks, excludeContainers, excludeDirMasks))
+                        {
+                            continue;
+                        }
+
+                        var origin = view.GetOriginById(originId);
                         var sfName = origin.SerializedFileName;
                         var origPath = origin.OriginalPath;
 
@@ -1117,22 +2118,9 @@ namespace AssetStudio.Analysis
                             continue;
                         }
 
-                        var typeName = AssetItem.GetCachedTypeString(assetType);
-                        if (excludeTerms.Length > 0 && MatchesNegativeTermsView(in view, i, sfName, typeName, excludeTerms))
+                        if (excludeTerms.Length > 0 && MatchesNegativeTermsView(in view, i, originId, assetType, s))
                         {
                             continue;
-                        }
-
-                        string? name = null;
-                        string? container = null;
-                        if (hasRegex && parsedQ.ExcludeRegexes.Count > 0)
-                        {
-                            name = view.GetName(i);
-                            container = view.GetContainer(i);
-                            if (MatchesNegativeTerms(name, container, sfName, typeName, parsedQ))
-                            {
-                                continue;
-                            }
                         }
 
                         if (needDeferred)
@@ -1145,18 +2133,32 @@ namespace AssetStudio.Analysis
                         bool matchedPositive;
                         if (positiveTerms.Length > 0)
                         {
-                            matchedPositive = MatchesPositiveTermsView(in view, i, sfName, typeName, pathId, positiveTerms, out matchReason);
+                            matchedPositive = MatchesPositiveTermsView(in view, i, originId, assetType, pathId, s, out matchReason);
                         }
                         else
                         {
                             matchedPositive = true;
                         }
 
-                        if (matchedPositive && parsedQ.PositiveRegexes.Count > 0)
+                        var isTextCandidateSlot = !matchedPositive && s.CandidateTextIndices != null && assetType == ClassIDType.TextAsset;
+                        if (!matchedPositive && !isTextCandidateSlot)
                         {
-                            name ??= view.GetName(i);
-                            container ??= view.GetContainer(i);
-                            matchedPositive = MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsedQ, out matchReason);
+                            continue;
+                        }
+
+                        if (hasRegex && (parsedQ.ExcludeRegexes.Count > 0 || parsedQ.PositiveRegexes.Count > 0))
+                        {
+                            var scratch = ctx.RegexScratch!;
+                            scratch.BeginRow();
+                            if (parsedQ.ExcludeRegexes.Count > 0 && MatchesExcludeRegexesView(originId, assetType, s, in view, i, scratch))
+                            {
+                                continue;
+                            }
+
+                            if (matchedPositive && parsedQ.PositiveRegexes.Count > 0)
+                            {
+                                matchedPositive = MatchesPositiveRegexesView(in view, i, originId, assetType, pathId, s, scratch, ref matchReason);
+                            }
                         }
 
                         if (matchedPositive)
@@ -1170,8 +2172,9 @@ namespace AssetStudio.Analysis
                             var uid = view.GetUniqueId(i);
                             if (s.HitUniqueIds.Add(uid))
                             {
-                                name ??= view.GetName(i);
-                                container ??= view.GetContainer(i);
+                                var typeName = AssetItem.GetCachedTypeString(assetType);
+                                var name = view.GetName(i);
+                                var container = view.GetContainer(i);
                                 var reason = ResolveMatchReason(string.Empty, string.Empty, parsedQ, matchReason);
                                 var detail = BuildMetadataDetail(container, pathId, byteSize);
 
@@ -1189,6 +2192,8 @@ namespace AssetStudio.Analysis
                                     MatchReason = reason,
                                     Detail = detail
                                 });
+                                s.HitArenaIndices?.Add(i);
+                                s.LastHitArenaIndex = i;
                             }
                         }
                         else if (s.CandidateTextIndices != null && assetType == ClassIDType.TextAsset)
@@ -1197,6 +2202,20 @@ namespace AssetStudio.Analysis
                         }
                     }
                 });
+
+                if (interleaveTextContentForCursor)
+                {
+                    for (var k = 0; k < chunkHitSink.Count; k++)
+                    {
+                        chunkHits!.Add((chunkHitIndices![k], chunkHitSink[k]));
+                    }
+                    chunkHitSink.Clear();
+                    chunkHitIndices!.Clear();
+                }
+                else
+                {
+                    flushBatch(false);
+                }
 
                 if (deferredIndices != null && deferredIndices.Count > 0)
                 {
@@ -1219,6 +2238,11 @@ namespace AssetStudio.Analysis
                         var name = arena.GetName(idx);
                         var typeName = AssetItem.GetCachedTypeString(assetType);
 
+                        if (parsed.ExcludeRegexes.Count > 0 && MatchesNegativeTerms(name, container, sfName, typeName, parsed, regexStats))
+                        {
+                            continue;
+                        }
+
                         var hashDetail = string.Empty;
                         if (hashContext != null)
                         {
@@ -1240,9 +2264,9 @@ namespace AssetStudio.Analysis
                             }
                         }
 
-                        if (MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, out var matchReason))
+                        if (MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, regexStats, out var matchReason))
                         {
-                            if (hits.Count >= maxResults)
+                            if (!interleaveTextContentForCursor && hits.Count >= maxResults)
                             {
                                 state.ResultLimitReached = true;
                                 break;
@@ -1257,7 +2281,7 @@ namespace AssetStudio.Analysis
                                         ? hashDetail
                                         : BuildMetadataDetail(container, pathId, byteSize));
 
-                                hits.Add(new GlobalSearchHit
+                                var hit = new GlobalSearchHit
                                 {
                                     AssetUniqueId = uid,
                                     Name = string.IsNullOrWhiteSpace(name) ? $"{typeName} ({pathId})" : name,
@@ -1270,7 +2294,17 @@ namespace AssetStudio.Analysis
                                     ByteSize = byteSize,
                                     MatchReason = reason,
                                     Detail = detail
-                                });
+                                };
+                                if (interleaveTextContentForCursor)
+                                {
+                                    chunkHits!.Add((idx, hit));
+                                }
+                                else
+                                {
+                                    hits.Add(hit);
+                                    state.LastHitArenaIndex = idx;
+                                    flushBatch(false);
+                                }
                             }
                         }
                         else if (candidateTextIndices != null
@@ -1283,21 +2317,143 @@ namespace AssetStudio.Analysis
 
                     deferredIndices.Clear();
                 }
+
+                if (interleaveTextContentForCursor)
+                {
+                    if (chunkHits!.Count > 1)
+                    {
+                        chunkHits.Sort(static (a, b) => a.ArenaIndex.CompareTo(b.ArenaIndex));
+                    }
+
+                    var textCountInChunk = candidateTextIndices?.Count ?? 0;
+                    if (textCountInChunk > 1)
+                    {
+                        candidateTextIndices!.Sort();
+                    }
+
+                    var metaPos = 0;
+                    var textPos = 0;
+                    while (metaPos < chunkHits.Count || textPos < textCountInChunk)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var nextMetaIdx = metaPos < chunkHits.Count ? chunkHits[metaPos].ArenaIndex : int.MaxValue;
+                        var nextTextIdx = textPos < textCountInChunk ? candidateTextIndices![textPos] : int.MaxValue;
+
+                        if (nextMetaIdx <= nextTextIdx)
+                        {
+                            var entry = chunkHits[metaPos++];
+                            if (hits.Count >= maxResults)
+                            {
+                                resultLimitReached = true;
+                                nextStartAfterArenaIndex = lastEmittedArenaIndex;
+                                break;
+                            }
+
+                            hits.Add(entry.Hit);
+                            lastEmittedArenaIndex = entry.ArenaIndex;
+                            flushBatch(false);
+                        }
+                        else
+                        {
+                            var idx = candidateTextIndices![textPos++];
+                            textEligible++;
+                            if (textCountLimitReached)
+                            {
+                                textSkippedByCountCap++;
+                                continue;
+                            }
+
+                            if (textScanned >= maxTextCount)
+                            {
+                                textCountLimitReached = true;
+                                textSkippedByCountCap++;
+                                continue;
+                            }
+
+                            var byteSize = arena.GetByteSize(idx);
+                            if (byteSize > maxTextBytes)
+                            {
+                                textSkippedByCap++;
+                                continue;
+                            }
+
+                            var bytes = TryReadTextAssetBytesFromArena(projectIndex, idx, assetsManager, textContentOverride, attemptedLazyLoadPaths);
+                            if (bytes == null)
+                            {
+                                textUnavailable++;
+                                continue;
+                            }
+
+                            if (bytes.LongLength > maxTextBytes)
+                            {
+                                textSkippedByCap++;
+                                continue;
+                            }
+
+                            textScanned++;
+                            if (bytes.Length == 0)
+                            {
+                                continue;
+                            }
+
+                            if (TryMatchTextContent(bytes, parsed, ct, regexStats, out var byteOffset, out var snippet))
+                            {
+                                var uid = arena.GetUniqueId(idx);
+                                if (!hitUniqueIds.Add(uid))
+                                {
+                                    continue;
+                                }
+
+                                if (hits.Count >= maxResults)
+                                {
+                                    resultLimitReached = true;
+                                    nextStartAfterArenaIndex = lastEmittedArenaIndex;
+                                    break;
+                                }
+
+                                var origin = arena.GetOrigin(idx);
+                                var name = arena.GetName(idx);
+                                var pathId = arena.GetPathId(idx);
+                                var typeName = AssetItem.GetCachedTypeString(ClassIDType.TextAsset);
+                                hits.Add(new GlobalSearchHit
+                                {
+                                    AssetUniqueId = uid,
+                                    Name = string.IsNullOrWhiteSpace(name) ? $"TextAsset ({pathId})" : name,
+                                    AssetType = ClassIDType.TextAsset,
+                                    TypeName = typeName,
+                                    Container = arena.GetContainer(idx),
+                                    SerializedFileName = origin.SerializedFileName,
+                                    OriginalPath = origin.OriginalPath,
+                                    PathId = pathId,
+                                    ByteSize = byteSize > 0 ? byteSize : bytes.LongLength,
+                                    MatchReason = "TextAsset Content",
+                                    Detail = snippet,
+                                    MatchByteOffset = byteOffset
+                                });
+                                lastEmittedArenaIndex = idx;
+                                flushBatch(false);
+                            }
+                        }
+                    }
+
+                    candidateTextIndices?.Clear();
+                }
             }
 
             totalScanned += state.TotalScanned;
-            if (state.ResultLimitReached)
+            if (!interleaveTextContentForCursor && state.ResultLimitReached)
             {
                 resultLimitReached = true;
+                nextStartAfterArenaIndex = state.LastHitArenaIndex;
             }
 
             // Pass 2: Bounded TextAsset content search (never OOMs, strictly capped by size and count).
-            if (candidateTextIndices != null && candidateTextIndices.Count > 0)
+            if (!interleaveTextContentForCursor && candidateTextIndices != null && candidateTextIndices.Count > 0)
             {
                 textEligible = candidateTextIndices.Count;
                 if (hits.Count < maxResults)
                 {
-                    var attemptedLazyLoadPaths = new HashSet<string>(
+                    attemptedLazyLoadPaths ??= new HashSet<string>(
                         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
                     for (var c = 0; c < candidateTextIndices.Count; c++)
@@ -1344,7 +2500,7 @@ namespace AssetStudio.Analysis
                             continue;
                         }
 
-                        if (TryMatchTextContent(bytes, parsed, out var byteOffset, out var snippet))
+                        if (TryMatchTextContent(bytes, parsed, ct, regexStats, out var byteOffset, out var snippet))
                         {
                             var uid = arena.GetUniqueId(idx);
                             if (!hitUniqueIds.Add(uid))
@@ -1371,6 +2527,7 @@ namespace AssetStudio.Analysis
                                 Detail = snippet,
                                 MatchByteOffset = byteOffset
                             });
+                            flushBatch(false);
                         }
                     }
                 }
@@ -1383,9 +2540,11 @@ namespace AssetStudio.Analysis
             GlobalSearchQuery query,
             RelationFilterContext? relationContext,
             HashLookupContext? hashContext,
+            RegexEvaluationStats regexStats,
             int maxResults,
             int maxTextCount,
             long maxTextBytes,
+            int startAfterArenaIndex,
             List<GlobalSearchHit> hits,
             HashSet<string> hitUniqueIds,
             ref int totalScanned,
@@ -1395,11 +2554,17 @@ namespace AssetStudio.Analysis
             ref int textSkippedByCountCap,
             ref bool resultLimitReached,
             ref bool textCountLimitReached,
+            ref int nextStartAfterArenaIndex,
+            Action<bool> flushBatch,
             CancellationToken ct)
         {
             var canSearchTextContent = query.SearchTextAssetContents
                 && (parsed.PositiveTerms.Count > 0 || parsed.PositiveRegexes.Count > 0);
             var files = assetsManager.assetsFileList;
+            var hasRegex = parsed.PositiveRegexes.Count > 0 || parsed.ExcludeRegexes.Count > 0;
+            var cancelMask = hasRegex ? 0xFF : 0x3FF;
+            var cursor = -1;
+            var lastHitCursor = -1;
 
             for (var f = 0; f < files.Count; f++)
             {
@@ -1413,6 +2578,7 @@ namespace AssetStudio.Analysis
                 var origPath = sf.originalPath ?? string.Empty;
                 if (!MatchesFileConstraints(sfName, origPath, parsed))
                 {
+                    cursor += sf.Objects.Count;
                     continue;
                 }
 
@@ -1420,9 +2586,10 @@ namespace AssetStudio.Analysis
                 var objectsSnapshot = sf.SnapshotObjects();
                 for (var i = 0; i < objectsSnapshot.Length; i++)
                 {
-                    if ((i & 0x3FF) == 0) ct.ThrowIfCancellationRequested();
+                    cursor++;
+                    if ((cursor & cancelMask) == 0) ct.ThrowIfCancellationRequested();
                     var obj = objectsSnapshot[i];
-                    if (obj == null) continue;
+                    if (obj == null || cursor <= startAfterArenaIndex) continue;
 
                     totalScanned++;
                     var assetType = obj.type;
@@ -1457,7 +2624,7 @@ namespace AssetStudio.Analysis
 
                     var name = obj is NamedObject named ? (named.m_Name ?? string.Empty) : string.Empty;
                     var typeName = AssetItem.GetCachedTypeString(assetType);
-                    if (MatchesNegativeTerms(name, container, sfName, typeName, parsed))
+                    if (MatchesNegativeTerms(name, container, sfName, typeName, parsed, regexStats))
                     {
                         continue;
                     }
@@ -1480,11 +2647,12 @@ namespace AssetStudio.Analysis
                         }
                     }
 
-                    if (MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, out var matchReason))
+                    if (MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, regexStats, out var matchReason))
                     {
                         if (hits.Count >= maxResults)
                         {
                             resultLimitReached = true;
+                            nextStartAfterArenaIndex = lastHitCursor;
                             return;
                         }
 
@@ -1511,6 +2679,8 @@ namespace AssetStudio.Analysis
                                 MatchReason = reason,
                                 Detail = detail
                             });
+                            lastHitCursor = cursor;
+                            flushBatch(false);
                         }
                     }
                     else if (canSearchTextContent && obj is TextAsset textAsset && parsed.IncludeGuids.Count == 0)
@@ -1532,11 +2702,12 @@ namespace AssetStudio.Analysis
                         }
 
                         textScanned++;
-                        if (bytes.Length > 0 && TryMatchTextContent(bytes, parsed, out var byteOffset, out var snippet))
+                        if (bytes.Length > 0 && TryMatchTextContent(bytes, parsed, ct, regexStats, out var byteOffset, out var snippet))
                         {
                             if (hits.Count >= maxResults)
                             {
                                 resultLimitReached = true;
+                                nextStartAfterArenaIndex = lastHitCursor;
                                 return;
                             }
 
@@ -1557,6 +2728,8 @@ namespace AssetStudio.Analysis
                                     Detail = snippet,
                                     MatchByteOffset = byteOffset
                                 });
+                                lastHitCursor = cursor;
+                                flushBatch(false);
                             }
                         }
                     }
@@ -1634,11 +2807,14 @@ namespace AssetStudio.Analysis
         private static bool TryMatchTextContent(
             byte[] scriptBytes,
             ParsedQuery parsed,
+            CancellationToken ct,
+            RegexEvaluationStats regexStats,
             out long matchByteOffset,
             out string snippet)
         {
             matchByteOffset = -1;
             snippet = string.Empty;
+            ct.ThrowIfCancellationRequested();
 
             var text = DecodeTextBestEffort(scriptBytes);
             if (string.IsNullOrEmpty(text))
@@ -1646,9 +2822,10 @@ namespace AssetStudio.Analysis
                 return false;
             }
 
-            // Respect negative exclusions against content too.
+            // Respect negative exclusions against content too (fail closed on regex timeout).
             for (var i = 0; i < parsed.ExcludeTerms.Count; i++)
             {
+                ct.ThrowIfCancellationRequested();
                 if (text.Contains(parsed.ExcludeTerms[i], StringComparison.OrdinalIgnoreCase))
                 {
                     return false;
@@ -1656,7 +2833,8 @@ namespace AssetStudio.Analysis
             }
             for (var i = 0; i < parsed.ExcludeRegexes.Count; i++)
             {
-                if (IsRegexMatchSafe(parsed.ExcludeRegexes[i], text))
+                ct.ThrowIfCancellationRequested();
+                if (IsExcludeRegexMatchSafe(parsed.ExcludeRegexes[i], text, regexStats))
                 {
                     return false;
                 }
@@ -1666,6 +2844,7 @@ namespace AssetStudio.Analysis
 
             for (var i = 0; i < parsed.PositiveTerms.Count; i++)
             {
+                ct.ThrowIfCancellationRequested();
                 var idx = text.IndexOf(parsed.PositiveTerms[i], StringComparison.OrdinalIgnoreCase);
                 if (idx < 0)
                 {
@@ -1680,7 +2859,8 @@ namespace AssetStudio.Analysis
 
             for (var i = 0; i < parsed.PositiveRegexes.Count; i++)
             {
-                if (!TryRegexMatchSafe(parsed.PositiveRegexes[i], text, out var match) || !match.Success)
+                ct.ThrowIfCancellationRequested();
+                if (!TryRegexMatchSafe(parsed.PositiveRegexes[i], text, regexStats, out var match) || !match.Success)
                 {
                     return false;
                 }
@@ -1706,6 +2886,16 @@ namespace AssetStudio.Analysis
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
                 return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+            }
+
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            {
+                return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+            }
+
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            {
+                return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
             }
 
             return Encoding.UTF8.GetString(bytes);
@@ -1819,7 +3009,7 @@ namespace AssetStudio.Analysis
             return true;
         }
 
-        private static bool MatchesNegativeTerms(string name, string container, string sfName, string typeName, ParsedQuery parsed)
+        private static bool MatchesNegativeTerms(string name, string container, string sfName, string typeName, ParsedQuery parsed, RegexEvaluationStats regexStats)
         {
             for (var i = 0; i < parsed.ExcludeTerms.Count; i++)
             {
@@ -1836,10 +3026,10 @@ namespace AssetStudio.Analysis
             for (var i = 0; i < parsed.ExcludeRegexes.Count; i++)
             {
                 var rx = parsed.ExcludeRegexes[i];
-                if (IsRegexMatchSafe(rx, name)
-                    || IsRegexMatchSafe(rx, container)
-                    || IsRegexMatchSafe(rx, sfName)
-                    || IsRegexMatchSafe(rx, typeName))
+                if (IsExcludeRegexMatchSafe(rx, name, regexStats)
+                    || IsExcludeRegexMatchSafe(rx, container, regexStats)
+                    || IsExcludeRegexMatchSafe(rx, sfName, regexStats)
+                    || IsExcludeRegexMatchSafe(rx, typeName, regexStats))
                 {
                     return true;
                 }
@@ -1855,6 +3045,7 @@ namespace AssetStudio.Analysis
             string typeName,
             long pathId,
             ParsedQuery parsed,
+            RegexEvaluationStats regexStats,
             out string matchReason)
         {
             matchReason = "Filter";
@@ -1863,7 +3054,8 @@ namespace AssetStudio.Analysis
                 return true;
             }
 
-            string? pathIdText = null;
+            Span<char> pathIdBuf = stackalloc char[32];
+            int pathIdLen = -1;
             for (var i = 0; i < parsed.PositiveTerms.Count; i++)
             {
                 var term = parsed.PositiveTerms[i];
@@ -1888,11 +3080,18 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
-                pathIdText ??= pathId.ToString(CultureInfo.InvariantCulture);
-                if (pathIdText.Contains(term, StringComparison.Ordinal))
+                if (AssetIndexArena.CanNeedleMatchPureAscii(term.AsSpan()))
                 {
-                    matchReason = "PathID";
-                    continue;
+                    if (pathIdLen < 0)
+                    {
+                        pathId.TryFormat(pathIdBuf, out pathIdLen, default, CultureInfo.InvariantCulture);
+                    }
+
+                    if (pathIdLen > 0 && pathIdBuf.Slice(0, pathIdLen).Contains(term.AsSpan(), StringComparison.Ordinal))
+                    {
+                        matchReason = "PathID";
+                        continue;
+                    }
                 }
 
                 return false;
@@ -1901,29 +3100,33 @@ namespace AssetStudio.Analysis
             for (var i = 0; i < parsed.PositiveRegexes.Count; i++)
             {
                 var rx = parsed.PositiveRegexes[i];
-                if (IsRegexMatchSafe(rx, name))
+                if (IsIncludeRegexMatchSafe(rx, name, regexStats))
                 {
                     matchReason = "Name (Regex)";
                     continue;
                 }
-                if (IsRegexMatchSafe(rx, container))
+                if (IsIncludeRegexMatchSafe(rx, container, regexStats))
                 {
                     matchReason = "Container (Regex)";
                     continue;
                 }
-                if (IsRegexMatchSafe(rx, sfName))
+                if (IsIncludeRegexMatchSafe(rx, sfName, regexStats))
                 {
                     matchReason = "SourceFile (Regex)";
                     continue;
                 }
-                if (IsRegexMatchSafe(rx, typeName))
+                if (IsIncludeRegexMatchSafe(rx, typeName, regexStats))
                 {
                     matchReason = "Type (Regex)";
                     continue;
                 }
 
-                pathIdText ??= pathId.ToString(CultureInfo.InvariantCulture);
-                if (IsRegexMatchSafe(rx, pathIdText))
+                if (pathIdLen < 0)
+                {
+                    pathId.TryFormat(pathIdBuf, out pathIdLen, default, CultureInfo.InvariantCulture);
+                }
+
+                if (pathIdLen > 0 && IsIncludeRegexMatchSafe(rx, pathIdBuf.Slice(0, pathIdLen), regexStats))
                 {
                     matchReason = "PathID (Regex)";
                     continue;
@@ -2140,7 +3343,7 @@ namespace AssetStudio.Analysis
                 {
                     try
                     {
-                        var rx = new Regex(textToken, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexMatchTimeout);
+                        var rx = CreateSafeRegex(textToken);
                         if (isNegated) parsed.ExcludeRegexes.Add(rx);
                         else parsed.PositiveRegexes.Add(rx);
                     }
@@ -2174,6 +3377,13 @@ namespace AssetStudio.Analysis
             for (var i = 0; i < input.Length; i++)
             {
                 var c = input[i];
+                if (inQuotes && c == '\\' && i + 1 < input.Length && (input[i + 1] == '"' || input[i + 1] == '\\'))
+                {
+                    sb.Append(input[i + 1]);
+                    i++;
+                    continue;
+                }
+
                 if (c == '"')
                 {
                     inQuotes = !inQuotes;
@@ -2229,9 +3439,9 @@ namespace AssetStudio.Analysis
             return false;
         }
 
-        private static bool IsRegexMatchSafe(Regex regex, string input)
+        private static bool IsIncludeRegexMatchSafe(Regex regex, ReadOnlySpan<char> input, RegexEvaluationStats stats)
         {
-            if (string.IsNullOrEmpty(input))
+            if (input.IsEmpty)
             {
                 return false;
             }
@@ -2242,11 +3452,30 @@ namespace AssetStudio.Analysis
             }
             catch (RegexMatchTimeoutException)
             {
+                stats.RecordTimeout();
                 return false;
             }
         }
 
-        private static bool TryRegexMatchSafe(Regex regex, string input, out Match match)
+        private static bool IsExcludeRegexMatchSafe(Regex regex, ReadOnlySpan<char> input, RegexEvaluationStats stats)
+        {
+            if (input.IsEmpty)
+            {
+                return false;
+            }
+
+            try
+            {
+                return regex.IsMatch(input);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                stats.RecordTimeout();
+                return true;
+            }
+        }
+
+        private static bool TryRegexMatchSafe(Regex regex, string input, RegexEvaluationStats stats, out Match match)
         {
             try
             {
@@ -2255,6 +3484,7 @@ namespace AssetStudio.Analysis
             }
             catch (RegexMatchTimeoutException)
             {
+                stats.RecordTimeout();
                 match = Match.Empty;
                 return false;
             }
@@ -2499,6 +3729,9 @@ namespace AssetStudio.Analysis
         private static RelationFilterContext? BuildRelationFilterContext(
             ParsedQuery parsed,
             GlobalSearchQuery query,
+            GlobalSearchIndexSource indexSource,
+            AssetIndexArena? arena,
+            MmapProjectIndexSnapshot? streamingSidecar,
             AssetsManager? assetsManager,
             SQLiteProjectIndexCache? sqliteCache,
             string? folderPath,
@@ -2513,22 +3746,52 @@ namespace AssetStudio.Analysis
                 return null;
             }
 
+            var hasSqlite = sqliteCache != null
+                && !string.IsNullOrWhiteSpace(folderPath)
+                && !string.IsNullOrWhiteSpace(signature)
+                && System.IO.File.Exists(sqliteCache.GetDbPath(folderPath))
+                && sqliteCache.HasCompletedIndexForSignature(folderPath, signature);
+
+            var isIndexCompleteForSignature = hasSqlite
+                && (streamingSidecar != null
+                    || indexSource == GlobalSearchIndexSource.SqliteCacheHydrated
+                    || (arena != null
+                        && arena.Count > 0
+                        && sqliteCache!.GetCompletedAssetCountForSignature(folderPath!, signature!, ct) == arena.Count));
+
             AssetDependencyGraph? graph = query.DependencyGraph;
-            if (graph == null && assetsManager != null && assetsManager.assetsFileList.Count > 0)
+            if (graph == null && !hasSqlite && assetsManager != null && assetsManager.assetsFileList.Count > 0)
             {
                 graph = AssetDependencyGraph.Build(assetsManager.assetsFileList);
             }
-
-            bool hasSqlite = sqliteCache != null && !string.IsNullOrWhiteSpace(folderPath) && !string.IsNullOrWhiteSpace(signature);
 
             RelationMatchSet ResolveSet(string term, bool isUses)
             {
                 var set = new RelationMatchSet();
                 if (hasSqlite)
                 {
-                    var ids = isUses
-                        ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, ct)
-                        : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, ct);
+                    HashSet<string> ids;
+                    if (isIndexCompleteForSignature && arena != null && arena.Count > 0)
+                    {
+                        var preMatchedIds = FindArenaUniqueIdsMatchingTerm(arena, term, ct);
+                        ids = isUses
+                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedIds, ct)
+                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedIds, ct);
+                    }
+                    else if (isIndexCompleteForSignature && streamingSidecar != null)
+                    {
+                        var preMatchedIds = FindSidecarUniqueIdsMatchingTerm(streamingSidecar, term, ct);
+                        ids = isUses
+                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, preMatchedIds, ct)
+                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, preMatchedIds, ct);
+                    }
+                    else
+                    {
+                        ids = isUses
+                            ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, ct)
+                            : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, ct);
+                    }
+
                     foreach (var id in ids)
                     {
                         set.UniqueIds.Add(id);
@@ -2592,6 +3855,83 @@ namespace AssetStudio.Analysis
             }
 
             return new RelationFilterContext(includeSets, excludeSets);
+        }
+
+        private static List<string> FindArenaUniqueIdsMatchingTerm(AssetIndexArena arena, string term, CancellationToken ct)
+        {
+            var trimmed = term.Trim();
+            if (trimmed.Length == 0)
+            {
+                return new List<string>(0);
+            }
+
+            var compiled = new CompiledTerm(trimmed);
+            var utf8Needle = Encoding.UTF8.GetBytes(trimmed);
+            var hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPathId);
+            var dirMask = arena.BuildContainerDirMatchMask(trimmed.AsSpan());
+            var matched = new List<string>();
+
+            arena.ExecuteReadLocked(
+                (Compiled: compiled, Utf8Needle: utf8Needle, HasPathId: hasPathId, PathId: parsedPathId, DirMask: dirMask, Matched: matched, Token: ct),
+                static (view, s) =>
+                {
+                    var count = view.Count;
+                    var mask = s.DirMask;
+                    var cTerm = s.Compiled;
+                    var needleChars = cTerm.Original.AsSpan();
+                    for (var i = 0; i < count; i++)
+                    {
+                        if ((i & 0xFFF) == 0)
+                        {
+                            s.Token.ThrowIfCancellationRequested();
+                        }
+
+                        var dirId = view.GetContainerDirId(i);
+                        var isMatch = (s.HasPathId && view.GetPathId(i) == s.PathId)
+                            || ((uint)dirId < (uint)mask.Length && mask[dirId])
+                            || view.NameContainsOrdinalIgnoreCase(i, cTerm.UpperAsciiBytes, needleChars, cTerm.IsAscii, cTerm.CanMatchPureAscii)
+                            || view.ContainerContainsOrdinalIgnoreCase(i, cTerm.UpperAsciiBytes, needleChars, cTerm.IsAscii, cTerm.CanMatchPureAscii)
+                            || view.UniqueIdContainsOrdinalIgnoreCase(i, s.Utf8Needle);
+
+                        if (isMatch)
+                        {
+                            s.Matched.Add(view.GetUniqueId(i));
+                        }
+                    }
+                });
+
+            return matched;
+        }
+
+        private static List<string> FindSidecarUniqueIdsMatchingTerm(MmapProjectIndexSnapshot snapshot, string term, CancellationToken ct)
+        {
+            var trimmed = term.Trim();
+            if (trimmed.Length == 0)
+            {
+                return new List<string>(0);
+            }
+
+            var hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPathId);
+            var matched = new List<string>();
+            var scanned = 0;
+            foreach (var rec in snapshot.EnumerateAssets(ct))
+            {
+                if ((scanned++ & 0xFFF) == 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                if ((hasPathId && rec.PathId == parsedPathId)
+                    || string.Equals(rec.UniqueId, trimmed, StringComparison.Ordinal)
+                    || rec.UniqueId.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                    || rec.Name.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                    || rec.Container.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched.Add(rec.UniqueId);
+                }
+            }
+
+            return matched;
         }
 
         private static List<AssetGraphNode> FindGraphNodesMatchingTerm(AssetDependencyGraph graph, string term)
