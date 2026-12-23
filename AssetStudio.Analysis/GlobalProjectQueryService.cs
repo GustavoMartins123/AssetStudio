@@ -217,9 +217,14 @@ namespace AssetStudio.Analysis
                 };
             }
 
-            // Ensure we have a ProjectIndex to scan; if none was passed, try AssetsManager or SQLite cache.
+            var relationContext = BuildRelationFilterContext(parsed, query, assetsManager, sqliteCache, folderPath, signature, ct);
+            var hashContext = BuildHashLookupContext(parsed, query);
+
+            // Ensure we have a ProjectIndex or stream directly from a validated .idx sidecar when metadata-only search suffices.
             var indexSource = GlobalSearchIndexSource.None;
             var effectiveIndex = projectIndex ?? assetsManager?.ProjectIndex;
+            MmapProjectIndexSnapshot? streamingSidecar = null;
+            var requiresMaterializedIndex = query.SearchTextAssetContents || hashContext != null || parsed.IncludeGuids.Count > 0;
             if (effectiveIndex != null && effectiveIndex.Count > 0)
             {
                 indexSource = GlobalSearchIndexSource.ProjectIndex;
@@ -228,19 +233,24 @@ namespace AssetStudio.Analysis
                 && !string.IsNullOrWhiteSpace(folderPath)
                 && !string.IsNullOrWhiteSpace(signature))
             {
-                var hydrated = new ProjectIndex();
-                if (sqliteCache.LoadIndexCacheIntoProjectIndex(folderPath, signature, hydrated, out _))
+                if (!requiresMaterializedIndex
+                    && TryOpenValidatedSidecarSnapshot(sqliteCache, folderPath, signature, out streamingSidecar))
                 {
-                    effectiveIndex = hydrated;
                     indexSource = GlobalSearchIndexSource.SqliteCacheHydrated;
+                }
+                else
+                {
+                    var hydrated = new ProjectIndex();
+                    if (sqliteCache.LoadIndexCacheIntoProjectIndex(folderPath, signature, hydrated, out _))
+                    {
+                        effectiveIndex = hydrated;
+                        indexSource = GlobalSearchIndexSource.SqliteCacheHydrated;
+                    }
                 }
             }
 
             var loadedAssetsCount = CountLoadedAssets(assetsManager);
-            var indexedAssetsCount = effectiveIndex?.Count ?? 0;
-
-            var relationContext = BuildRelationFilterContext(parsed, query, assetsManager, sqliteCache, folderPath, signature, ct);
-            var hashContext = BuildHashLookupContext(parsed, query);
+            var indexedAssetsCount = streamingSidecar?.RecordCount ?? effectiveIndex?.Count ?? 0;
 
             var hits = new List<GlobalSearchHit>(Math.Min(64, maxResults));
             var hitUniqueIds = new HashSet<string>(StringComparer.Ordinal);
@@ -256,7 +266,21 @@ namespace AssetStudio.Analysis
 
             try
             {
-                if (effectiveIndex != null && effectiveIndex.Count > 0)
+                if (streamingSidecar != null)
+                {
+                    ScanSidecarSnapshot(
+                        streamingSidecar,
+                        parsed,
+                        query,
+                        relationContext,
+                        maxResults,
+                        hits,
+                        hitUniqueIds,
+                        ref totalScanned,
+                        ref resultLimitReached,
+                        ct);
+                }
+                else if (effectiveIndex != null && effectiveIndex.Count > 0)
                 {
                     ScanArena(
                         effectiveIndex,
@@ -308,6 +332,10 @@ namespace AssetStudio.Analysis
             catch (OperationCanceledException) when (query.ReturnPartialOnCancellation)
             {
                 wasCancelled = true;
+            }
+            finally
+            {
+                streamingSidecar?.Dispose();
             }
 
             sw.Stop();
@@ -372,6 +400,185 @@ namespace AssetStudio.Analysis
                 Summary = string.Join(" • ", summaryParts),
                 Coverage = coverage
             };
+        }
+
+        private static bool TryOpenValidatedSidecarSnapshot(
+            SQLiteProjectIndexCache sqliteCache,
+            string folderPath,
+            string signature,
+            out MmapProjectIndexSnapshot? snapshot)
+        {
+            snapshot = null;
+            try
+            {
+                if (!sqliteCache.HasCompletedIndexForSignature(folderPath, signature))
+                {
+                    return false;
+                }
+
+                var idxPath = sqliteCache.GetIdxPath(folderPath);
+                if (!MmapProjectIndexSidecar.TryOpenSnapshot(
+                    idxPath,
+                    signature,
+                    SQLiteProjectIndexCache.SemanticSchemaVersion,
+                    out var opened)
+                    || opened == null)
+                {
+                    return false;
+                }
+
+                if (opened.FormatVersion >= 2)
+                {
+                    long dbCommitGeneration = 0L;
+                    try
+                    {
+                        using var conn = sqliteCache.CreateReadConnection(folderPath);
+                        dbCommitGeneration = SQLiteProjectIndexCache.ReadCommitGeneration(conn);
+                    }
+                    catch
+                    {
+                        opened.Dispose();
+                        return false;
+                    }
+
+                    if (opened.CommitGeneration != dbCommitGeneration)
+                    {
+                        opened.Dispose();
+                        return false;
+                    }
+                }
+
+                snapshot = opened;
+                return true;
+            }
+            catch
+            {
+                snapshot?.Dispose();
+                snapshot = null;
+                return false;
+            }
+        }
+
+        private static void ScanSidecarSnapshot(
+            MmapProjectIndexSnapshot snapshot,
+            ParsedQuery parsed,
+            GlobalSearchQuery query,
+            RelationFilterContext? relationContext,
+            int maxResults,
+            List<GlobalSearchHit> hits,
+            HashSet<string> hitUniqueIds,
+            ref int totalScanned,
+            ref bool resultLimitReached,
+            CancellationToken ct)
+        {
+            var typeFilter = query.TypeFilter;
+            byte[] fileAllowedBySourceIndex = Array.Empty<byte>();
+
+            foreach (var rec in snapshot.EnumerateAssets(ct))
+            {
+                if ((totalScanned & 0x3FF) == 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                totalScanned++;
+
+                var assetType = (ClassIDType)rec.ClassId;
+                if (!MatchesTypeConstraints(assetType, typeFilter, parsed))
+                {
+                    continue;
+                }
+
+                if (!MatchesPathIdConstraints(rec.PathId, parsed))
+                {
+                    continue;
+                }
+
+                if (!MatchesSizeConstraints(rec.ByteSize, parsed))
+                {
+                    continue;
+                }
+
+                var sourceIndex = rec.SourceFileIndex;
+                if (sourceIndex >= 0)
+                {
+                    if (fileAllowedBySourceIndex.Length <= sourceIndex)
+                    {
+                        var newSize = Math.Max(sourceIndex + 1, Math.Max(64, fileAllowedBySourceIndex.Length * 2));
+                        var resized = new byte[newSize];
+                        fileAllowedBySourceIndex.CopyTo(resized, 0);
+                        fileAllowedBySourceIndex = resized;
+                    }
+
+                    var cached = fileAllowedBySourceIndex[sourceIndex];
+                    if (cached == 2)
+                    {
+                        continue;
+                    }
+
+                    if (cached == 0)
+                    {
+                        var allowed = MatchesFileConstraints(rec.SerializedFileName, rec.OriginalPath, parsed);
+                        fileAllowedBySourceIndex[sourceIndex] = allowed ? (byte)1 : (byte)2;
+                        if (!allowed)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                else if (!MatchesFileConstraints(rec.SerializedFileName, rec.OriginalPath, parsed))
+                {
+                    continue;
+                }
+
+                if (!MatchesContainerConstraints(rec.Container, parsed))
+                {
+                    continue;
+                }
+
+                if (relationContext != null
+                    && !relationContext.Matches(rec.UniqueId, rec.SerializedFileName, rec.OriginalPath, rec.PathId))
+                {
+                    continue;
+                }
+
+                var typeName = AssetItem.GetCachedTypeString(assetType);
+                if (MatchesNegativeTerms(rec.Name, rec.Container, rec.SerializedFileName, typeName, parsed))
+                {
+                    continue;
+                }
+
+                if (!MatchesPositiveMetadata(rec.Name, rec.Container, rec.SerializedFileName, typeName, rec.PathId, parsed, out var matchReason))
+                {
+                    continue;
+                }
+
+                if (hits.Count >= maxResults)
+                {
+                    resultLimitReached = true;
+                    return;
+                }
+
+                if (hitUniqueIds.Add(rec.UniqueId))
+                {
+                    var reason = ResolveMatchReason(string.Empty, string.Empty, parsed, matchReason);
+                    var detail = BuildMetadataDetail(rec.Container, rec.PathId, rec.ByteSize);
+                    hits.Add(new GlobalSearchHit
+                    {
+                        AssetUniqueId = rec.UniqueId,
+                        Name = string.IsNullOrWhiteSpace(rec.Name) ? $"{typeName} ({rec.PathId})" : rec.Name,
+                        AssetType = assetType,
+                        TypeName = typeName,
+                        Container = rec.Container,
+                        SerializedFileName = rec.SerializedFileName,
+                        OriginalPath = rec.OriginalPath,
+                        PathId = rec.PathId,
+                        ByteSize = rec.ByteSize,
+                        MatchReason = reason,
+                        Detail = detail
+                    });
+                }
+            }
         }
 
         private static int CountLoadedAssets(AssetsManager? assetsManager)
