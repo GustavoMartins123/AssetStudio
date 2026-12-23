@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Modding;
@@ -1990,6 +1991,58 @@ namespace AssetStudio.Avalonia.Services
             return nodes;
         }
 
+        public List<ContainerTreeNode> ComputeFolderChildren(
+            ContainerTreeNode folderNode,
+            Action<ContainerTreeNode>? onFolderExpanded = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(folderNode);
+            var entries = folderNode.EntryIndices;
+            if (!folderNode.IsFolder || entries == null || entries.Length == 0)
+            {
+                return new List<ContainerTreeNode>();
+            }
+
+            return BuildChildrenForEntries(
+                entries,
+                parentPath: folderNode.FullPath,
+                nextDepth: folderNode.Depth + 1,
+                isFallbackFolder: folderNode.IsFallbackRootFolder,
+                startIndex: 0,
+                onFolderExpanded,
+                cancellationToken);
+        }
+
+        public Task<List<ContainerTreeNode>> ComputeFolderChildrenAsync(
+            ContainerTreeNode folderNode,
+            Action<ContainerTreeNode>? onFolderExpanded = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(folderNode);
+            if (!folderNode.IsFolder || folderNode.ChildrenMaterialized)
+            {
+                return Task.FromResult(new List<ContainerTreeNode>());
+            }
+
+            var entries = folderNode.EntryIndices;
+            if (entries == null || entries.Length == 0)
+            {
+                return Task.FromResult(new List<ContainerTreeNode>());
+            }
+
+            var parentPath = folderNode.FullPath;
+            var nextDepth = folderNode.Depth + 1;
+            var isFallback = folderNode.IsFallbackRootFolder;
+            return Task.Run(() => BuildChildrenForEntries(
+                entries,
+                parentPath,
+                nextDepth,
+                isFallback,
+                startIndex: 0,
+                onFolderExpanded,
+                cancellationToken), cancellationToken);
+        }
+
         public void MaterializeFolderChildren(ContainerTreeNode folderNode, Action<ContainerTreeNode>? onFolderExpanded = null)
         {
             ArgumentNullException.ThrowIfNull(folderNode);
@@ -2012,7 +2065,8 @@ namespace AssetStudio.Avalonia.Services
                 nextDepth: folderNode.Depth + 1,
                 isFallbackFolder: folderNode.IsFallbackRootFolder,
                 startIndex: 0,
-                onFolderExpanded);
+                onFolderExpanded,
+                CancellationToken.None);
             folderNode.ReplaceChildren(children);
         }
 
@@ -2034,7 +2088,34 @@ namespace AssetStudio.Avalonia.Services
                 nextDepth: parentFolder.Depth + 1,
                 isFallbackFolder: parentFolder.IsFallbackRootFolder,
                 startIndex: startIndex,
-                onFolderExpanded);
+                onFolderExpanded,
+                CancellationToken.None);
+        }
+
+        public Task<List<ContainerTreeNode>> LoadNextFolderPageAsync(
+            ContainerTreeNode parentFolder,
+            int startIndex,
+            Action<ContainerTreeNode>? onFolderExpanded = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(parentFolder);
+            var entries = parentFolder.EntryIndices;
+            if (entries == null || entries.Length == 0)
+            {
+                return Task.FromResult(new List<ContainerTreeNode>());
+            }
+
+            var parentPath = parentFolder.FullPath;
+            var nextDepth = parentFolder.Depth + 1;
+            var isFallback = parentFolder.IsFallbackRootFolder;
+            return Task.Run(() => BuildChildrenForEntries(
+                entries,
+                parentPath,
+                nextDepth,
+                isFallback,
+                startIndex,
+                onFolderExpanded,
+                cancellationToken), cancellationToken);
         }
 
         public ContainerSearchResult Search(
@@ -2102,7 +2183,8 @@ namespace AssetStudio.Avalonia.Services
             int nextDepth,
             bool isFallbackFolder,
             int startIndex,
-            Action<ContainerTreeNode>? onFolderExpanded)
+            Action<ContainerTreeNode>? onFolderExpanded,
+            CancellationToken cancellationToken = default)
         {
             var sortedFolders = new List<KeyValuePair<string, List<int>>>();
             var directLeafEntries = new List<(int EntryIndex, string DisplayName)>();
@@ -2111,6 +2193,10 @@ namespace AssetStudio.Avalonia.Services
             {
                 for (var i = 0; i < entries.Length; i++)
                 {
+                    if ((i & 4095) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
                     var e = entries[i];
                     directLeafEntries.Add((e, GetAssetDisplayName(e)));
                 }
@@ -2121,6 +2207,10 @@ namespace AssetStudio.Avalonia.Services
                 var segmentEntriesLookup = segmentEntries.GetAlternateLookup<ReadOnlySpan<char>>();
                 for (var i = 0; i < entries.Length; i++)
                 {
+                    if ((i & 4095) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
                     var e = entries[i];
                     var path = _normalizedContainers[e];
                     if (string.IsNullOrEmpty(path))
@@ -2192,6 +2282,10 @@ namespace AssetStudio.Avalonia.Services
 
             for (var i = safeStart; i < end; i++)
             {
+                if ((i & 255) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
                 if (i < sortedFolders.Count)
                 {
                     var (segName, folderEntries) = (sortedFolders[i].Key, sortedFolders[i].Value);
@@ -2264,21 +2358,21 @@ namespace AssetStudio.Avalonia.Services
                 var seg = sortedRoots[i].Key;
                 var (entries, isFallback) = sortedRoots[i].Value;
                 var rootNode = CreateFolderNode(seg, seg, entries.ToArray(), depth: 0, isFallbackRoot: isFallback, onFolderExpanded: null);
-                MaterializeSubtreeRecursive(rootNode, autoExpand, maxDepth: 16);
+                MaterializeSubtreeIterative(rootNode, autoExpand);
                 roots.Add(rootNode);
             }
 
             return roots;
         }
 
-        private void MaterializeSubtreeRecursive(ContainerTreeNode folderNode, bool autoExpand, int maxDepth)
+        private void MaterializeSubtreeIterative(ContainerTreeNode folderNode, bool autoExpand)
         {
-            var stack = new Stack<(ContainerTreeNode Node, int RemainingDepth)>();
-            stack.Push((folderNode, maxDepth));
+            var stack = new Stack<ContainerTreeNode>();
+            stack.Push(folderNode);
 
             while (stack.Count > 0)
             {
-                var (node, remainingDepth) = stack.Pop();
+                var node = stack.Pop();
                 if (!node.IsFolder)
                 {
                     continue;
@@ -2290,17 +2384,12 @@ namespace AssetStudio.Avalonia.Services
                     node.IsExpanded = true;
                 }
 
-                if (remainingDepth <= 0)
-                {
-                    continue;
-                }
-
                 for (var i = node.Children.Count - 1; i >= 0; i--)
                 {
                     var child = node.Children[i];
                     if (child.IsFolder)
                     {
-                        stack.Push((child, remainingDepth - 1));
+                        stack.Push(child);
                     }
                 }
             }

@@ -85,9 +85,12 @@ namespace AssetStudio.Avalonia.ViewModels
     public sealed class VisualLinkedTextureCardViewModel : ViewModelBase, IDisposable
     {
         private byte[]? _thumbnailPngBytes;
+        private object? _decodedBitmap;
+        private Action<object?>? _bitmapDisposer;
         private string _resolutionText;
+        private bool _disposed;
 
-        public VisualLinkedTextureCardViewModel(VisualLinkedTextureItem item)
+        public VisualLinkedTextureCardViewModel(VisualLinkedTextureItem item, Action<object?>? bitmapDisposer = null)
         {
             ArgumentNullException.ThrowIfNull(item);
             TextureReference = item.TextureReference;
@@ -96,6 +99,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OwnerMaterialName = item.OwnerMaterialName ?? string.Empty;
             OwnerMaterialReference = item.OwnerMaterialReference;
             _resolutionText = item.ResolutionText ?? string.Empty;
+            _bitmapDisposer = bitmapDisposer;
         }
 
         public AssetReferenceItem TextureReference { get; }
@@ -115,49 +119,135 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public byte[]? ThumbnailPngBytes => _thumbnailPngBytes;
 
-        public bool HasThumbnail => _thumbnailPngBytes is { Length: > 0 };
+        public object? DecodedBitmap => _decodedBitmap;
+
+        public bool HasThumbnail => _decodedBitmap != null || _thumbnailPngBytes is { Length: > 0 };
+
+        public void SetBitmapDisposer(Action<object?>? disposer)
+        {
+            _bitmapDisposer = disposer;
+        }
 
         public void SetThumbnail(byte[]? pngBytes, string? resolutionText)
+            => SetThumbnail(pngBytes, resolutionText, decodedBitmap: null);
+
+        public void SetThumbnail(byte[]? pngBytes, string? resolutionText, object? decodedBitmap)
         {
+            if (_disposed)
+            {
+                DisposeBitmapObject(decodedBitmap);
+                return;
+            }
+
+            var prevHasThumbnail = HasThumbnail;
+            var resChanged = false;
+            var bytesChanged = false;
+            var bitmapChanged = false;
+            object? oldBitmapToDispose = null;
+
             if (!string.IsNullOrWhiteSpace(resolutionText)
                 && !string.Equals(_resolutionText, resolutionText, StringComparison.Ordinal))
             {
                 _resolutionText = resolutionText!;
+                resChanged = true;
+            }
+
+            if (pngBytes is { Length: > 0 } && !ReferenceEquals(_thumbnailPngBytes, pngBytes))
+            {
+                _thumbnailPngBytes = pngBytes;
+                bytesChanged = true;
+            }
+
+            if (decodedBitmap != null && !ReferenceEquals(_decodedBitmap, decodedBitmap))
+            {
+                oldBitmapToDispose = _decodedBitmap;
+                _decodedBitmap = decodedBitmap;
+                bitmapChanged = true;
+            }
+
+            if (resChanged)
+            {
                 OnPropertyChanged(nameof(ResolutionText));
                 OnPropertyChanged(nameof(MetaLine));
                 OnPropertyChanged(nameof(TooltipText));
             }
 
-            if (pngBytes is not { Length: > 0 })
+            if (bytesChanged)
             {
-                return;
+                OnPropertyChanged(nameof(ThumbnailPngBytes));
             }
 
-            if (ReferenceEquals(_thumbnailPngBytes, pngBytes))
+            if (bitmapChanged)
             {
-                return;
+                OnPropertyChanged(nameof(DecodedBitmap));
             }
 
-            _thumbnailPngBytes = pngBytes;
-            OnPropertyChanged(nameof(ThumbnailPngBytes));
-            OnPropertyChanged(nameof(HasThumbnail));
+            if (HasThumbnail != prevHasThumbnail)
+            {
+                OnPropertyChanged(nameof(HasThumbnail));
+            }
+
+            if (oldBitmapToDispose != null)
+            {
+                DisposeBitmapObject(oldBitmapToDispose);
+            }
         }
 
         public void ClearThumbnail()
         {
-            if (_thumbnailPngBytes == null)
+            var prevHasThumbnail = HasThumbnail;
+            var bytesChanged = _thumbnailPngBytes != null;
+            var oldBitmap = _decodedBitmap;
+            _thumbnailPngBytes = null;
+            _decodedBitmap = null;
+
+            if (bytesChanged)
             {
-                return;
+                OnPropertyChanged(nameof(ThumbnailPngBytes));
             }
 
-            _thumbnailPngBytes = null;
-            OnPropertyChanged(nameof(ThumbnailPngBytes));
-            OnPropertyChanged(nameof(HasThumbnail));
+            if (oldBitmap != null)
+            {
+                OnPropertyChanged(nameof(DecodedBitmap));
+            }
+
+            if (HasThumbnail != prevHasThumbnail)
+            {
+                OnPropertyChanged(nameof(HasThumbnail));
+            }
+
+            DisposeBitmapObject(oldBitmap);
         }
 
         public void Dispose()
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             _thumbnailPngBytes = null;
+            var oldBitmap = _decodedBitmap;
+            _decodedBitmap = null;
+            DisposeBitmapObject(oldBitmap);
+        }
+
+        private void DisposeBitmapObject(object? bitmap)
+        {
+            if (bitmap == null)
+            {
+                return;
+            }
+
+            if (_bitmapDisposer != null)
+            {
+                _bitmapDisposer(bitmap);
+            }
+            else if (bitmap is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
         }
     }
 
@@ -215,6 +305,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _hasReferencesItems;
         private bool _hasNoReferences;
         private AssetReferenceItem? _selectedReferenceItem;
+        private AssetReferenceItem? _selectedIncomingReferenceItem;
+        private AssetReferenceItem? _selectedOutgoingReferenceItem;
+        private bool _syncingReferenceSelection;
         private IReadOnlyList<AssetReferenceItem> _allReferencedBy = Array.Empty<AssetReferenceItem>();
         private IReadOnlyList<AssetReferenceItem> _allReferences = Array.Empty<AssetReferenceItem>();
         private ReferencesTypeFilter _activeReferencesTypeFilter = ReferencesTypeFilter.All;
@@ -271,6 +364,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private IReadOnlyList<GameObjectComponentInfo> _allInspectorComponents = Array.Empty<GameObjectComponentInfo>();
         private string _inspectorFilterText = string.Empty;
         private string _inspectorComponentsHeader = DefaultInspectorComponentsHeader;
+        private CancellationTokenSource? _inspectorFilterDebounceCts;
 
         // Back / Forward Navigation History
         private bool _canNavigateBack;
@@ -740,7 +834,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                     if (IsReferencesTabActive != prevReferences)
                     {
-                        if (!IsReferencesTabActive) ClearReferences();
+                        if (!IsReferencesTabActive) SuspendReferencesForHiddenTab();
                         OnPropertyChanged(nameof(IsReferencesTabActive));
                     }
 
@@ -987,7 +1081,129 @@ namespace AssetStudio.Avalonia.ViewModels
         public AssetReferenceItem? SelectedReferenceItem
         {
             get => _selectedReferenceItem;
-            set => SetProperty(ref _selectedReferenceItem, value);
+            set
+            {
+                if (_syncingReferenceSelection)
+                {
+                    SetProperty(ref _selectedReferenceItem, value);
+                    return;
+                }
+
+                _syncingReferenceSelection = true;
+                try
+                {
+                    var changed = SetProperty(ref _selectedReferenceItem, value);
+                    if (value == null)
+                    {
+                        SetProperty(ref _selectedIncomingReferenceItem, null, nameof(SelectedIncomingReferenceItem));
+                        SetProperty(ref _selectedOutgoingReferenceItem, null, nameof(SelectedOutgoingReferenceItem));
+                    }
+                    else if (changed)
+                    {
+                        if (value.Direction == AssetReferenceDirection.ReferencedBy)
+                        {
+                            SetProperty(ref _selectedIncomingReferenceItem, value, nameof(SelectedIncomingReferenceItem));
+                            SetProperty(ref _selectedOutgoingReferenceItem, null, nameof(SelectedOutgoingReferenceItem));
+                        }
+                        else
+                        {
+                            SetProperty(ref _selectedOutgoingReferenceItem, value, nameof(SelectedOutgoingReferenceItem));
+                            SetProperty(ref _selectedIncomingReferenceItem, null, nameof(SelectedIncomingReferenceItem));
+                        }
+                    }
+                }
+                finally
+                {
+                    _syncingReferenceSelection = false;
+                }
+            }
+        }
+
+        public AssetReferenceItem? SelectedIncomingReferenceItem
+        {
+            get => _selectedIncomingReferenceItem;
+            set
+            {
+                if (_syncingReferenceSelection)
+                {
+                    SetProperty(ref _selectedIncomingReferenceItem, value);
+                    return;
+                }
+
+                _syncingReferenceSelection = true;
+                try
+                {
+                    if (!SetProperty(ref _selectedIncomingReferenceItem, value))
+                    {
+                        return;
+                    }
+
+                    if (value != null)
+                    {
+                        SetProperty(ref _selectedOutgoingReferenceItem, null, nameof(SelectedOutgoingReferenceItem));
+                        SetProperty(ref _selectedReferenceItem, value, nameof(SelectedReferenceItem));
+                    }
+                    else if (_selectedOutgoingReferenceItem == null)
+                    {
+                        SetProperty(ref _selectedReferenceItem, null, nameof(SelectedReferenceItem));
+                    }
+                }
+                finally
+                {
+                    _syncingReferenceSelection = false;
+                }
+            }
+        }
+
+        public AssetReferenceItem? SelectedOutgoingReferenceItem
+        {
+            get => _selectedOutgoingReferenceItem;
+            set
+            {
+                if (_syncingReferenceSelection)
+                {
+                    SetProperty(ref _selectedOutgoingReferenceItem, value);
+                    return;
+                }
+
+                _syncingReferenceSelection = true;
+                try
+                {
+                    if (!SetProperty(ref _selectedOutgoingReferenceItem, value))
+                    {
+                        return;
+                    }
+
+                    if (value != null)
+                    {
+                        SetProperty(ref _selectedIncomingReferenceItem, null, nameof(SelectedIncomingReferenceItem));
+                        SetProperty(ref _selectedReferenceItem, value, nameof(SelectedReferenceItem));
+                    }
+                    else if (_selectedIncomingReferenceItem == null)
+                    {
+                        SetProperty(ref _selectedReferenceItem, null, nameof(SelectedReferenceItem));
+                    }
+                }
+                finally
+                {
+                    _syncingReferenceSelection = false;
+                }
+            }
+        }
+
+        private void ClearSelectedReferenceItemsCore()
+        {
+            _syncingReferenceSelection = true;
+            try
+            {
+                SetProperty(ref _selectedIncomingReferenceItem, null, nameof(SelectedIncomingReferenceItem));
+                SetProperty(ref _selectedOutgoingReferenceItem, null, nameof(SelectedOutgoingReferenceItem));
+                SetProperty(ref _selectedReferenceItem, null, nameof(SelectedReferenceItem));
+            }
+            finally
+            {
+                _syncingReferenceSelection = false;
+            }
         }
 
         public int TotalReferencedByCount => _referencePages?.Incoming.TotalCount ?? _allReferencedBy.Count;
@@ -1128,6 +1344,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
         // MonoBehaviour Searchable Tree / JSON Viewer properties
 
+        protected override void OnPropertyChanged(string? propertyName = null)
+        {
+            base.OnPropertyChanged(propertyName);
+            if (string.Equals(propertyName, nameof(MonoBehaviourFilterText), StringComparison.Ordinal))
+            {
+                base.OnPropertyChanged(nameof(MonoBehaviourFilterTextInput));
+            }
+        }
+
+        public string MonoBehaviourFilterTextInput
+        {
+            get => _monoBehaviourFilterText;
+            set
+            {
+                var normalized = value ?? string.Empty;
+                if (SetProperty(ref _monoBehaviourFilterText, normalized, nameof(MonoBehaviourFilterTextInput)))
+                {
+                    base.OnPropertyChanged(nameof(MonoBehaviourFilterText));
+                    ScheduleFilterFlatMonoBehaviourNodes(normalized);
+                }
+            }
+        }
+
         public string MonoBehaviourFilterText
         {
             get => _monoBehaviourFilterText;
@@ -1137,6 +1376,15 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _monoBehaviourFilterText, normalized))
                 {
                     ApplyMonoBehaviourFilterCore();
+                    if (_monoBehaviourFilterDebounceMs <= 0)
+                    {
+                        CancelMonoBehaviourVirtualizationWork();
+                        SyncFlatMonoBehaviourNodesFromRoots(MonoBehaviourTreeRoots, preserveSelection: true);
+                    }
+                    else
+                    {
+                        ScheduleFilterFlatMonoBehaviourNodes(normalized);
+                    }
                 }
             }
         }
@@ -1166,6 +1414,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     OnPropertyChanged(nameof(IsMonoBehaviourTreeViewVisible));
                     OnPropertyChanged(nameof(IsMonoBehaviourJsonViewVisible));
                     OnPropertyChanged(nameof(MonoBehaviourModeToggleLabel));
+                    OnMonoBehaviourViewModeChanged(value);
                 }
             }
         }
@@ -1904,7 +2153,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 _allReferences = Array.Empty<AssetReferenceItem>();
                 FilteredReferencedByItems.Clear();
                 FilteredReferencesItems.Clear();
-                SelectedReferenceItem = null;
+                ClearSelectedReferenceItemsCore();
                 HasReferencedByItems = false;
                 HasReferencesItems = false;
                 IsReferencesLoading = true;
@@ -1938,7 +2187,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
                 _allReferencedBy = snapshot.ReferencedBy ?? Array.Empty<AssetReferenceItem>();
                 _allReferences = snapshot.References ?? Array.Empty<AssetReferenceItem>();
-                SelectedReferenceItem = null;
+                ClearSelectedReferenceItemsCore();
                 IsReferencesLoading = false;
                 ReferencesTargetTitle = !string.IsNullOrWhiteSpace(snapshot.TargetName)
                     ? $"{AssetItem.GetCachedTypeString(snapshot.TargetType)}: {snapshot.TargetName}"
@@ -1963,6 +2212,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
+                CancelInspectorFilterDebounce();
                 DisposeVisualTextureCardsCore();
                 var cards = new List<VisualLinkedTextureCardViewModel>(visualSnapshot.LinkedTextures.Count);
                 for (int i = 0; i < visualSnapshot.LinkedTextures.Count; i++)
@@ -2003,6 +2253,77 @@ namespace AssetStudio.Avalonia.ViewModels
                     VisualLinkedTextures[cardIndex].SetThumbnail(pngBytes, resolutionText);
                 }
             });
+        }
+
+        public void UpdateVisualTextureThumbnailsBatch(
+            long requestId,
+            IReadOnlyList<(int CardIndex, byte[]? PngBytes, string? ResolutionText, object? DecodedBitmap)> updates,
+            Action<object?>? bitmapDisposer = null)
+        {
+            if (updates == null || updates.Count == 0)
+            {
+                return;
+            }
+
+            if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
+            {
+                DisposeBatchBitmaps(updates, bitmapDisposer);
+                return;
+            }
+
+            DispatchIfAlive(() =>
+            {
+                if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
+                {
+                    DisposeBatchBitmaps(updates, bitmapDisposer);
+                    return;
+                }
+
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    var update = updates[i];
+                    if ((uint)update.CardIndex < (uint)VisualLinkedTextures.Count)
+                    {
+                        var card = VisualLinkedTextures[update.CardIndex];
+                        if (bitmapDisposer != null)
+                        {
+                            card.SetBitmapDisposer(bitmapDisposer);
+                        }
+                        card.SetThumbnail(update.PngBytes, update.ResolutionText, update.DecodedBitmap);
+                    }
+                    else
+                    {
+                        DisposeSingleBitmap(update.DecodedBitmap, bitmapDisposer);
+                    }
+                }
+            });
+        }
+
+        private static void DisposeBatchBitmaps(
+            IReadOnlyList<(int CardIndex, byte[]? PngBytes, string? ResolutionText, object? DecodedBitmap)> updates,
+            Action<object?>? bitmapDisposer)
+        {
+            for (int i = 0; i < updates.Count; i++)
+            {
+                DisposeSingleBitmap(updates[i].DecodedBitmap, bitmapDisposer);
+            }
+        }
+
+        private static void DisposeSingleBitmap(object? bitmap, Action<object?>? bitmapDisposer)
+        {
+            if (bitmap == null)
+            {
+                return;
+            }
+
+            if (bitmapDisposer != null)
+            {
+                bitmapDisposer(bitmap);
+            }
+            else if (bitmap is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
         }
 
         private void DisposeVisualTextureCardsCore()
@@ -2050,7 +2371,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 CloseReferenceBrowser();
                 _allReferencedBy = Array.Empty<AssetReferenceItem>();
                 _allReferences = Array.Empty<AssetReferenceItem>();
-                SelectedReferenceItem = null;
+                ClearSelectedReferenceItemsCore();
                 if (FilteredReferencedByItems.Count > 0) FilteredReferencedByItems.Clear();
                 if (FilteredReferencesItems.Count > 0) FilteredReferencesItems.Clear();
                 HasReferencedByItems = false;
@@ -2096,13 +2417,15 @@ namespace AssetStudio.Avalonia.ViewModels
             });
         }
 
+        public void ReleaseReferencesForMemoryPressure() => ClearReferences();
+
         private void ClearReferencesCore()
         {
             CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
             CloseReferenceBrowser();
             _allReferencedBy = Array.Empty<AssetReferenceItem>();
             _allReferences = Array.Empty<AssetReferenceItem>();
-            SelectedReferenceItem = null;
+            ClearSelectedReferenceItemsCore();
             if (FilteredReferencedByItems.Count > 0)
             {
                 FilteredReferencedByItems.Clear();
@@ -2119,6 +2442,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 || !string.Equals(_visualTexturesSectionTitle, "Linked Textures", StringComparison.Ordinal)
                 || !string.Equals(_visualOutfitsSectionTitle, "Used On Models / Outfits", StringComparison.Ordinal);
 
+            CancelInspectorFilterDebounce();
             DisposeVisualTextureCardsCore();
             if (VisualOutfitTargets.Count > 0)
             {
@@ -2719,6 +3043,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             DispatchIfAlive(() =>
             {
+                ClearMonoBehaviourVirtualizationCore();
                 ClearGameObjectInspectorCore();
                 ClearComputeShaderPreviewCore();
                 ActiveKind = PreviewSurfaceKind.MonoBehaviour;
@@ -2734,6 +3059,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 MonoBehaviourScriptTitle = title;
                 MonoBehaviourSummaryText = treeResult.SummaryText ?? string.Empty;
                 MonoBehaviourPPtrCount = treeResult.PPtrCount;
+                Volatile.Write(ref _monoBehaviourJsonMaterialized, true);
                 MonoBehaviourFullJsonText = fullJson;
                 MonoBehaviourJsonText = displayJson;
                 HasDialoguePreview = false;
@@ -2745,6 +3071,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 IsMonoBehaviourJsonMode = false;
                 HasMonoBehaviourTree = true;
                 MonoBehaviourTreeRoots.ReplaceAll(_allMonoBehaviourTreeRoots);
+                SyncFlatMonoBehaviourNodesFromRoots(_allMonoBehaviourTreeRoots, preserveSelection: false);
                 IsLoading = false;
             });
         }
@@ -2769,6 +3096,7 @@ namespace AssetStudio.Avalonia.ViewModels
             DispatchIfAlive(() =>
             {
                 MonoBehaviourTreeBuilder.SetExpandedRecursive(MonoBehaviourTreeRoots, isExpanded: true);
+                ExpandAllFlatMonoBehaviourNodes();
             });
         }
 
@@ -2777,6 +3105,7 @@ namespace AssetStudio.Avalonia.ViewModels
             DispatchIfAlive(() =>
             {
                 MonoBehaviourTreeBuilder.SetExpandedRecursive(MonoBehaviourTreeRoots, isExpanded: false);
+                CollapseAllFlatMonoBehaviourNodes();
             });
         }
 
@@ -2790,6 +3119,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearMonoBehaviourTreeCore()
         {
+            ClearMonoBehaviourVirtualizationCore();
             _allMonoBehaviourTreeRoots = Array.Empty<AssetPropertyNode>();
             if (MonoBehaviourTreeRoots.Count > 0)
             {
@@ -2917,6 +3247,79 @@ namespace AssetStudio.Avalonia.ViewModels
 
             SetProperty(ref _inspectorFilterText, string.Empty, nameof(InspectorFilterText));
             InspectorComponentsHeader = DefaultInspectorComponentsHeader;
+        }
+
+        public void ScheduleInspectorFilter(string? filterText, int delayMs = 100)
+        {
+            var normalized = filterText ?? string.Empty;
+            if (!SetProperty(ref _inspectorFilterText, normalized, nameof(InspectorFilterText)))
+            {
+                return;
+            }
+
+            if (delayMs <= 0)
+            {
+                RefreshInspectorComponents();
+                return;
+            }
+
+            var cts = new CancellationTokenSource();
+            var previous = Interlocked.Exchange(ref _inspectorFilterDebounceCts, cts);
+            if (previous != null)
+            {
+                try { previous.Cancel(); } catch (ObjectDisposedException) { }
+                try { previous.Dispose(); } catch (ObjectDisposedException) { }
+            }
+
+            var token = cts.Token;
+            AsyncTaskObserver.Observe(RunDebouncedInspectorFilterAsync(cts, token, delayMs), "debounce-inspector-filter");
+        }
+
+        public void RefreshInspectorComponents()
+        {
+            CancelInspectorFilterDebounce();
+            ApplyInspectorFilterCore();
+        }
+
+        private void CancelInspectorFilterDebounce()
+        {
+            var previous = Interlocked.Exchange(ref _inspectorFilterDebounceCts, null);
+            if (previous != null)
+            {
+                try { previous.Cancel(); } catch (ObjectDisposedException) { }
+                try { previous.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        private async Task RunDebouncedInspectorFilterAsync(CancellationTokenSource cts, CancellationToken token, int delayMs)
+        {
+            try
+            {
+                await Task.Delay(delayMs, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || IsDisposed)
+                {
+                    return;
+                }
+
+                DispatchIfAlive(() =>
+                {
+                    if (!token.IsCancellationRequested && !IsDisposed)
+                    {
+                        ApplyInspectorFilterCore();
+                    }
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _inspectorFilterDebounceCts, null, cts);
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
+            }
         }
 
         private void ApplyInspectorFilterCore()
@@ -3633,6 +4036,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            CancelInspectorFilterDebounce();
+            DisposeMonoBehaviourVirtualization();
             DisposeVisualTextureCardsCore();
             TextureMipmap.ExportAllMipsHandler = null;
             TextureMipmap.ExportHdrExrHandler = null;

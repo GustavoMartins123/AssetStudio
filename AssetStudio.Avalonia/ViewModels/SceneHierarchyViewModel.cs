@@ -18,8 +18,17 @@ namespace AssetStudio.Avalonia.ViewModels
         private List<GameObjectNode>? _flatVisibleScratch = new();
         private Stack<GameObjectNode>? _visibleTraversalScratch = new();
         private readonly HashSet<ContainerTreeNode> _observedVisibleContainerNodes = new(ReferenceEqualityComparer.Instance);
-        private bool _suppressVisibleRebuild;
-        private bool _suppressVisibleContainerRebuild;
+        private List<ContainerTreeNode>? _flatVisibleContainerScratch = new();
+        private Stack<ContainerTreeNode>? _visibleContainerTraversalScratch = new();
+        private volatile bool _suppressVisibleRebuild;
+        private volatile bool _suppressVisibleContainerRebuild;
+        private bool _lastVisibleNodesUpdateWasIncremental;
+        private bool _lastVisibleContainerNodesUpdateWasIncremental;
+        private bool _preferAsyncContainerMaterialization;
+        private CancellationTokenSource? _containerMaterializationCts;
+        private long _containerMaterializationGeneration;
+        private CancellationTokenSource? _subtreeExpandCts;
+        private long _subtreeExpandGeneration;
 
         private IReadOnlyList<GameObjectNode> _rootNodesSource = Array.Empty<GameObjectNode>();
         private long _treeStructureVersion;
@@ -111,6 +120,41 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action? VisibleNodesRebuilt;
         public event Action? VisibleContainerNodesRebuilding;
         public event Action? VisibleContainerNodesRebuilt;
+
+        public bool LastVisibleNodesUpdateWasIncremental => _lastVisibleNodesUpdateWasIncremental;
+        public bool LastVisibleContainerNodesUpdateWasIncremental => _lastVisibleContainerNodesUpdateWasIncremental;
+
+        public bool PreferAsyncContainerMaterialization
+        {
+            get => _preferAsyncContainerMaterialization;
+            set => _preferAsyncContainerMaterialization = value;
+        }
+
+        public bool ContainsVisibleNode(GameObjectNode? node)
+        {
+            if (node == null)
+            {
+                return false;
+            }
+
+            lock (_stateLock)
+            {
+                return _observedVisibleNodes.Contains(node);
+            }
+        }
+
+        public bool ContainsVisibleContainerNode(ContainerTreeNode? node)
+        {
+            if (node == null)
+            {
+                return false;
+            }
+
+            lock (_stateLock)
+            {
+                return _observedVisibleContainerNodes.Contains(node);
+            }
+        }
 
         public IReadOnlyList<GameObjectNode> RootNodes => _rootNodesSource;
 
@@ -392,45 +436,43 @@ namespace AssetStudio.Avalonia.ViewModels
             var effectiveRoots = roots ?? Array.Empty<GameObjectNode>();
             _dispatchToUi(() =>
             {
+                CancellationTokenSource? canceledExpand;
                 lock (_stateLock)
                 {
+                    canceledExpand = DetachSubtreeExpandCtsLocked();
                     _rootNodesSource = effectiveRoots;
                     Interlocked.Increment(ref _treeStructureVersion);
                     _realGeometrySceneCount = realGeometrySceneCount;
-                    IsLazyMode = isLazyMode;
                     InvalidateSearchStateLocked(clearStatus: true);
-                    if (effectiveRoots.Count == 0)
-                    {
-                        if (Nodes.Count > 0)
-                        {
-                            Nodes.Clear();
-                        }
-                    }
-                    else
-                    {
-                        Nodes.ReplaceAll(effectiveRoots);
-                    }
+                }
 
-                    TotalRootCount = effectiveRoots.Count;
-                    SelectedNode = null;
-                    RebuildVisibleNodesInternal();
-                    if (updateSummary)
+                CancelAndDisposeCts(canceledExpand);
+                IsLazyMode = isLazyMode;
+                if (effectiveRoots.Count == 0)
+                {
+                    if (Nodes.Count > 0)
                     {
-                        UpdateModeSummaryText();
+                        Nodes.Clear();
                     }
+                }
+                else
+                {
+                    Nodes.ReplaceAll(effectiveRoots);
+                }
+
+                TotalRootCount = effectiveRoots.Count;
+                SelectedNode = null;
+                RebuildVisibleNodesInternal();
+                if (updateSummary)
+                {
+                    UpdateModeSummaryText();
                 }
             });
         }
 
         public void RebuildVisibleNodes()
         {
-            _dispatchToUi(() =>
-            {
-                lock (_stateLock)
-                {
-                    RebuildVisibleNodesInternal();
-                }
-            });
+            _dispatchToUi(RebuildVisibleNodesInternal);
         }
 
         private void RebuildVisibleNodesInternal()
@@ -440,27 +482,46 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            foreach (var oldNode in _observedVisibleNodes)
+            GameObjectNode[] oldObservedSnapshot;
+            List<GameObjectNode> flat;
+            Stack<GameObjectNode> stack;
+            lock (_stateLock)
             {
+                if (_disposed || _suppressVisibleRebuild)
+                {
+                    return;
+                }
+
+                oldObservedSnapshot = _observedVisibleNodes.Count > 0
+                    ? SnapshotNodes(_observedVisibleNodes)
+                    : Array.Empty<GameObjectNode>();
+                _observedVisibleNodes.Clear();
+
+                flat = _flatVisibleScratch ?? new List<GameObjectNode>(Math.Max(Nodes.Count, 16));
+                stack = _visibleTraversalScratch ?? new Stack<GameObjectNode>();
+                _flatVisibleScratch = null;
+                _visibleTraversalScratch = null;
+            }
+
+            for (var i = 0; i < oldObservedSnapshot.Length; i++)
+            {
+                var oldNode = oldObservedSnapshot[i];
                 oldNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
                 oldNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
             }
-            _observedVisibleNodes.Clear();
 
-            var flat = _flatVisibleScratch ?? new List<GameObjectNode>(Math.Max(Nodes.Count, 16));
-            var stack = _visibleTraversalScratch ?? new Stack<GameObjectNode>();
-            _flatVisibleScratch = null;
-            _visibleTraversalScratch = null;
             flat.Clear();
             stack.Clear();
-            int lastCount = 0;
+            var lastCount = 0;
             try
             {
+                var seen = new HashSet<GameObjectNode>(Math.Max(Nodes.Count, 16), ReferenceEqualityComparer.Instance);
                 if (flat.Capacity < Nodes.Count)
                 {
                     flat.Capacity = Nodes.Count;
                 }
-                for (int i = Nodes.Count - 1; i >= 0; i--)
+
+                for (var i = Nodes.Count - 1; i >= 0; i--)
                 {
                     stack.Push(Nodes[i]);
                 }
@@ -468,17 +529,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 while (stack.Count > 0)
                 {
                     var node = stack.Pop();
-                    flat.Add(node);
-                    if (_observedVisibleNodes.Add(node))
+                    if (!seen.Add(node))
                     {
-                        node.ExpansionChanged += OnObservedNodeExpansionChanged;
-                        node.ChildrenChanged += OnObservedNodeChildrenChanged;
+                        continue;
                     }
 
+                    flat.Add(node);
                     if (node.IsExpanded && node.ChildCount > 0)
                     {
                         var children = node.Children;
-                        for (int c = children.Count - 1; c >= 0; c--)
+                        for (var c = children.Count - 1; c >= 0; c--)
                         {
                             stack.Push(children[c]);
                         }
@@ -486,19 +546,46 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 lastCount = flat.Count;
-                VisibleNodesRebuilding?.Invoke();
-                if (lastCount == 0)
+                lock (_stateLock)
                 {
-                    if (VisibleNodes.Count > 0)
+                    if (_disposed)
                     {
-                        VisibleNodes.Clear();
+                        return;
+                    }
+
+                    for (var i = 0; i < flat.Count; i++)
+                    {
+                        _observedVisibleNodes.Add(flat[i]);
                     }
                 }
-                else
+
+                _lastVisibleNodesUpdateWasIncremental = false;
+                VisibleNodesRebuilding?.Invoke();
+                try
                 {
-                    VisibleNodes.ReplaceAll(flat);
+                    if (lastCount == 0)
+                    {
+                        if (VisibleNodes.Count > 0)
+                        {
+                            VisibleNodes.Clear();
+                        }
+                    }
+                    else
+                    {
+                        VisibleNodes.ReplaceAll(flat);
+                    }
+
+                    for (var i = 0; i < flat.Count; i++)
+                    {
+                        var node = flat[i];
+                        node.ExpansionChanged += OnObservedNodeExpansionChanged;
+                        node.ChildrenChanged += OnObservedNodeChildrenChanged;
+                    }
                 }
-                VisibleNodesRebuilt?.Invoke();
+                finally
+                {
+                    VisibleNodesRebuilt?.Invoke();
+                }
             }
             finally
             {
@@ -509,12 +596,384 @@ namespace AssetStudio.Avalonia.ViewModels
                     flat.TrimExcess();
                     stack.TrimExcess();
                 }
-                _flatVisibleScratch ??= flat;
-                _visibleTraversalScratch ??= stack;
+
+                lock (_stateLock)
+                {
+                    _flatVisibleScratch ??= flat;
+                    _visibleTraversalScratch ??= stack;
+                }
             }
         }
 
-        private void OnObservedNodeExpansionChanged(GameObjectNode _)
+        private void ApplyIncrementalNodeExpansion(GameObjectNode node)
+        {
+            if (_suppressVisibleRebuild)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                if (_disposed || _suppressVisibleRebuild || !_observedVisibleNodes.Contains(node))
+                {
+                    return;
+                }
+            }
+
+            var nodeIndex = FindVisibleNodeIndex(node);
+            if (nodeIndex < 0 || !node.IsExpanded || node.ChildCount == 0)
+            {
+                return;
+            }
+
+            if (nodeIndex + 1 < VisibleNodes.Count && VisibleNodes[nodeIndex + 1].Depth > node.Depth)
+            {
+                return;
+            }
+
+            List<GameObjectNode> added;
+            Stack<GameObjectNode> stack;
+            lock (_stateLock)
+            {
+                added = _flatVisibleScratch ?? new List<GameObjectNode>(node.ChildCount);
+                stack = _visibleTraversalScratch ?? new Stack<GameObjectNode>(node.ChildCount);
+                _flatVisibleScratch = null;
+                _visibleTraversalScratch = null;
+            }
+
+            added.Clear();
+            stack.Clear();
+            var lastCount = 0;
+            try
+            {
+                CollectVisibleDescendants(node, added, stack);
+                if (added.Count == 0)
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    if (_disposed || !_observedVisibleNodes.Contains(node))
+                    {
+                        return;
+                    }
+
+                    var write = 0;
+                    for (var i = 0; i < added.Count; i++)
+                    {
+                        var candidate = added[i];
+                        if (_observedVisibleNodes.Add(candidate))
+                        {
+                            added[write++] = candidate;
+                        }
+                    }
+
+                    if (write < added.Count)
+                    {
+                        added.RemoveRange(write, added.Count - write);
+                    }
+                }
+
+                lastCount = added.Count;
+                if (lastCount == 0)
+                {
+                    return;
+                }
+
+                _lastVisibleNodesUpdateWasIncremental = true;
+                VisibleNodesRebuilding?.Invoke();
+                try
+                {
+                    VisibleNodes.InsertRange(nodeIndex + 1, added);
+                    for (var i = 0; i < added.Count; i++)
+                    {
+                        var addedNode = added[i];
+                        addedNode.ExpansionChanged += OnObservedNodeExpansionChanged;
+                        addedNode.ChildrenChanged += OnObservedNodeChildrenChanged;
+                    }
+                }
+                finally
+                {
+                    VisibleNodesRebuilt?.Invoke();
+                }
+            }
+            finally
+            {
+                added.Clear();
+                stack.Clear();
+                if (added.Capacity > 65536 && added.Capacity > lastCount * 4)
+                {
+                    added.TrimExcess();
+                    stack.TrimExcess();
+                }
+
+                lock (_stateLock)
+                {
+                    _flatVisibleScratch ??= added;
+                    _visibleTraversalScratch ??= stack;
+                }
+            }
+        }
+
+        private void ApplyIncrementalNodeCollapse(GameObjectNode node)
+        {
+            if (_suppressVisibleRebuild)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                if (_disposed || _suppressVisibleRebuild)
+                {
+                    return;
+                }
+            }
+
+            var nodeIndex = FindVisibleNodeIndex(node);
+            if (nodeIndex < 0)
+            {
+                return;
+            }
+
+            var endIndex = FindSubtreeEndIndex(VisibleNodes, nodeIndex, node.Depth);
+            var removeCount = endIndex - (nodeIndex + 1);
+            if (removeCount <= 0)
+            {
+                return;
+            }
+
+            var removed = new GameObjectNode[removeCount];
+            for (var i = 0; i < removeCount; i++)
+            {
+                removed[i] = VisibleNodes[nodeIndex + 1 + i];
+            }
+
+            lock (_stateLock)
+            {
+                for (var i = 0; i < removed.Length; i++)
+                {
+                    _observedVisibleNodes.Remove(removed[i]);
+                }
+            }
+
+            for (var i = 0; i < removed.Length; i++)
+            {
+                var removedNode = removed[i];
+                removedNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
+                removedNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
+            }
+
+            _lastVisibleNodesUpdateWasIncremental = true;
+            VisibleNodesRebuilding?.Invoke();
+            try
+            {
+                VisibleNodes.RemoveRange(nodeIndex + 1, removeCount);
+            }
+            finally
+            {
+                VisibleNodesRebuilt?.Invoke();
+            }
+        }
+
+        private void ApplyIncrementalNodeSubtreeReplace(GameObjectNode node)
+        {
+            if (_suppressVisibleRebuild)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                if (_disposed || _suppressVisibleRebuild || !_observedVisibleNodes.Contains(node))
+                {
+                    return;
+                }
+            }
+
+            var nodeIndex = FindVisibleNodeIndex(node);
+            if (nodeIndex < 0)
+            {
+                return;
+            }
+
+            var endIndex = FindSubtreeEndIndex(VisibleNodes, nodeIndex, node.Depth);
+            var removeCount = endIndex - (nodeIndex + 1);
+            var removed = removeCount > 0 ? new GameObjectNode[removeCount] : Array.Empty<GameObjectNode>();
+            for (var i = 0; i < removeCount; i++)
+            {
+                removed[i] = VisibleNodes[nodeIndex + 1 + i];
+            }
+
+            List<GameObjectNode> added;
+            Stack<GameObjectNode> stack;
+            lock (_stateLock)
+            {
+                added = _flatVisibleScratch ?? new List<GameObjectNode>(Math.Max(node.ChildCount, 16));
+                stack = _visibleTraversalScratch ?? new Stack<GameObjectNode>(Math.Max(node.ChildCount, 16));
+                _flatVisibleScratch = null;
+                _visibleTraversalScratch = null;
+            }
+
+            added.Clear();
+            stack.Clear();
+            var lastCount = 0;
+            try
+            {
+                if (node.IsExpanded && node.ChildCount > 0)
+                {
+                    CollectVisibleDescendants(node, added, stack);
+                }
+
+                if (removeCount == 0 && added.Count == 0)
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    for (var i = 0; i < removed.Length; i++)
+                    {
+                        _observedVisibleNodes.Remove(removed[i]);
+                    }
+
+                    var write = 0;
+                    for (var i = 0; i < added.Count; i++)
+                    {
+                        var candidate = added[i];
+                        if (_observedVisibleNodes.Add(candidate))
+                        {
+                            added[write++] = candidate;
+                        }
+                    }
+
+                    if (write < added.Count)
+                    {
+                        added.RemoveRange(write, added.Count - write);
+                    }
+                }
+
+                for (var i = 0; i < removed.Length; i++)
+                {
+                    var removedNode = removed[i];
+                    removedNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
+                    removedNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
+                }
+
+                lastCount = added.Count;
+                _lastVisibleNodesUpdateWasIncremental = true;
+                VisibleNodesRebuilding?.Invoke();
+                try
+                {
+                    if (removeCount > 0)
+                    {
+                        VisibleNodes.RemoveRange(nodeIndex + 1, removeCount);
+                    }
+
+                    if (lastCount > 0)
+                    {
+                        VisibleNodes.InsertRange(nodeIndex + 1, added);
+                        for (var i = 0; i < added.Count; i++)
+                        {
+                            var addedNode = added[i];
+                            addedNode.ExpansionChanged += OnObservedNodeExpansionChanged;
+                            addedNode.ChildrenChanged += OnObservedNodeChildrenChanged;
+                        }
+                    }
+                }
+                finally
+                {
+                    VisibleNodesRebuilt?.Invoke();
+                }
+            }
+            finally
+            {
+                added.Clear();
+                stack.Clear();
+                if (added.Capacity > 65536 && added.Capacity > lastCount * 4)
+                {
+                    added.TrimExcess();
+                    stack.TrimExcess();
+                }
+
+                lock (_stateLock)
+                {
+                    _flatVisibleScratch ??= added;
+                    _visibleTraversalScratch ??= stack;
+                }
+            }
+        }
+
+        private static void CollectVisibleDescendants(
+            GameObjectNode parent,
+            List<GameObjectNode> output,
+            Stack<GameObjectNode> stack)
+        {
+            var rootChildren = parent.Children;
+            if (rootChildren.Count == 0)
+            {
+                return;
+            }
+
+            var visited = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance) { parent };
+            for (var c = rootChildren.Count - 1; c >= 0; c--)
+            {
+                stack.Push(rootChildren[c]);
+            }
+
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                if (!visited.Add(current))
+                {
+                    continue;
+                }
+
+                output.Add(current);
+                if (current.IsExpanded && current.ChildCount > 0)
+                {
+                    var children = current.Children;
+                    for (var c = children.Count - 1; c >= 0; c--)
+                    {
+                        stack.Push(children[c]);
+                    }
+                }
+            }
+        }
+
+        private int FindVisibleNodeIndex(GameObjectNode target)
+        {
+            for (var i = 0; i < VisibleNodes.Count; i++)
+            {
+                if (ReferenceEquals(VisibleNodes[i], target))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        private static int FindSubtreeEndIndex(IReadOnlyList<GameObjectNode> list, int nodeIndex, int targetDepth)
+        {
+            var end = nodeIndex + 1;
+            while (end < list.Count && list[end].Depth > targetDepth)
+            {
+                end++;
+            }
+
+            return end;
+        }
+
+        private static GameObjectNode[] SnapshotNodes(HashSet<GameObjectNode> set)
+        {
+            var arr = new GameObjectNode[set.Count];
+            set.CopyTo(arr);
+            return arr;
+        }
+
+        private void OnObservedNodeExpansionChanged(GameObjectNode node)
         {
             if (_suppressVisibleRebuild)
             {
@@ -523,18 +982,18 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _dispatchToUi(() =>
             {
-                lock (_stateLock)
+                if (node.IsExpanded)
                 {
-                    if (_disposed)
-                    {
-                        return;
-                    }
-                    RebuildVisibleNodesInternal();
+                    ApplyIncrementalNodeExpansion(node);
+                }
+                else
+                {
+                    ApplyIncrementalNodeCollapse(node);
                 }
             });
         }
 
-        private void OnObservedNodeChildrenChanged(GameObjectNode _)
+        private void OnObservedNodeChildrenChanged(GameObjectNode node)
         {
             Interlocked.Increment(ref _treeStructureVersion);
             _searchSession.NotifyStructureChanged();
@@ -549,10 +1008,11 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
 
                     InvalidateSearchStateLocked(clearStatus: false);
-                    if (!_suppressVisibleRebuild)
-                    {
-                        RebuildVisibleNodesInternal();
-                    }
+                }
+
+                if (!_suppressVisibleRebuild && node.IsExpanded)
+                {
+                    ApplyIncrementalNodeSubtreeReplace(node);
                 }
             });
         }
@@ -562,35 +1022,63 @@ namespace AssetStudio.Avalonia.ViewModels
             CancelActiveContainerFilter();
             _dispatchToUi(() =>
             {
+                CancellationTokenSource? canceledMat;
+                bool hadMoreChanged;
                 lock (_stateLock)
                 {
+                    canceledMat = RotateContainerMaterializationCtsLocked();
                     _containerIndex = index;
-                    ClearActiveContainerSearchStateLocked();
-                    IsFilteringContainers = false;
-                    SelectedContainerNode = null;
-
-                    if (index == null || index.RootFolderCount == 0)
-                    {
-                        if (ContainerNodes.Count > 0)
-                        {
-                            ContainerNodes.Clear();
-                        }
-                    }
-                    else
-                    {
-                        var roots = index.CreateRootNodes(0, HandleContainerFolderExpanded);
-                        ContainerNodes.ReplaceAll(roots);
-                    }
-
-                    RebuildVisibleContainerNodesInternal();
-                    UpdateModeSummaryText();
+                    hadMoreChanged = ClearActiveContainerSearchStateLocked();
                 }
+
+                CancelAndDisposeCts(canceledMat);
+                if (hadMoreChanged)
+                {
+                    OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
+                }
+                IsFilteringContainers = false;
+                SelectedContainerNode = null;
+
+                if (index == null || index.RootFolderCount == 0)
+                {
+                    if (ContainerNodes.Count > 0)
+                    {
+                        ContainerNodes.Clear();
+                    }
+                }
+                else
+                {
+                    var roots = index.CreateRootNodes(0, HandleContainerFolderExpanded);
+                    ContainerNodes.ReplaceAll(roots);
+                }
+
+                RebuildVisibleContainerNodesInternal();
+                UpdateModeSummaryText();
             });
         }
 
         public void HandleContainerFolderExpanded(ContainerTreeNode folderNode)
         {
-            if (folderNode == null || !folderNode.IsFolder || _containerIndex == null)
+            if (folderNode == null || !folderNode.IsFolder)
+            {
+                return;
+            }
+
+            if (_preferAsyncContainerMaterialization)
+            {
+                AssetStudio.AsyncTaskObserver.Observe(
+                    HandleContainerFolderExpandedAsync(folderNode),
+                    "materialize-container-folder");
+                return;
+            }
+
+            VirtualContainerTreeIndex? containerIndex;
+            lock (_stateLock)
+            {
+                containerIndex = _containerIndex;
+            }
+
+            if (containerIndex == null)
             {
                 return;
             }
@@ -598,11 +1086,85 @@ namespace AssetStudio.Avalonia.ViewModels
             _suppressVisibleContainerRebuild = true;
             try
             {
-                _containerIndex.MaterializeFolderChildren(folderNode, HandleContainerFolderExpanded);
+                containerIndex.MaterializeFolderChildren(folderNode, HandleContainerFolderExpanded);
             }
             finally
             {
                 _suppressVisibleContainerRebuild = false;
+            }
+        }
+
+        public async Task HandleContainerFolderExpandedAsync(
+            ContainerTreeNode folderNode,
+            CancellationToken externalToken = default)
+        {
+            if (folderNode == null || !folderNode.IsFolder || folderNode.ChildrenMaterialized || folderNode.ChildrenLoading)
+            {
+                return;
+            }
+
+            VirtualContainerTreeIndex? indexSnapshot;
+            long generation;
+            CancellationToken baseToken;
+            lock (_stateLock)
+            {
+                if (_disposed || _containerIndex == null)
+                {
+                    return;
+                }
+
+                indexSnapshot = _containerIndex;
+                generation = _containerMaterializationGeneration;
+                _containerMaterializationCts ??= new CancellationTokenSource();
+                baseToken = _containerMaterializationCts.Token;
+            }
+
+            folderNode.ChildrenLoading = true;
+            CancellationTokenSource? linked = null;
+            try
+            {
+                var token = baseToken;
+                if (externalToken.CanBeCanceled)
+                {
+                    linked = CancellationTokenSource.CreateLinkedTokenSource(baseToken, externalToken);
+                    token = linked.Token;
+                }
+
+                var children = await indexSnapshot
+                    .ComputeFolderChildrenAsync(folderNode, HandleContainerFolderExpanded, token)
+                    .ConfigureAwait(false);
+
+                _dispatchToUi(() =>
+                {
+                    lock (_stateLock)
+                    {
+                        if (_disposed
+                            || generation != _containerMaterializationGeneration
+                            || !ReferenceEquals(indexSnapshot, _containerIndex)
+                            || token.IsCancellationRequested)
+                        {
+                            folderNode.ChildrenLoading = false;
+                            return;
+                        }
+                    }
+
+                    folderNode.ChildrenMaterialized = true;
+                    folderNode.ChildrenLoading = false;
+                    folderNode.ReplaceChildren(children);
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                _dispatchToUi(() => folderNode.ChildrenLoading = false);
+            }
+            catch
+            {
+                _dispatchToUi(() => folderNode.ChildrenLoading = false);
+                throw;
+            }
+            finally
+            {
+                linked?.Dispose();
             }
         }
 
@@ -613,56 +1175,541 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            foreach (var oldNode in _observedVisibleContainerNodes)
+            ContainerTreeNode[] oldObservedSnapshot;
+            List<ContainerTreeNode> flat;
+            Stack<ContainerTreeNode> stack;
+            lock (_stateLock)
             {
-                oldNode.ExpansionChanged -= OnObservedContainerNodeStructureChanged;
-                oldNode.ChildrenChanged -= OnObservedContainerNodeStructureChanged;
-            }
-            _observedVisibleContainerNodes.Clear();
+                if (_disposed || _suppressVisibleContainerRebuild)
+                {
+                    return;
+                }
 
-            var flat = new List<ContainerTreeNode>(Math.Max(ContainerNodes.Count, 16));
-            var stack = new Stack<ContainerTreeNode>();
-            for (int i = ContainerNodes.Count - 1; i >= 0; i--)
+                oldObservedSnapshot = _observedVisibleContainerNodes.Count > 0
+                    ? SnapshotContainerNodes(_observedVisibleContainerNodes)
+                    : Array.Empty<ContainerTreeNode>();
+                _observedVisibleContainerNodes.Clear();
+
+                flat = _flatVisibleContainerScratch ?? new List<ContainerTreeNode>(Math.Max(ContainerNodes.Count, 16));
+                stack = _visibleContainerTraversalScratch ?? new Stack<ContainerTreeNode>();
+                _flatVisibleContainerScratch = null;
+                _visibleContainerTraversalScratch = null;
+            }
+
+            for (var i = 0; i < oldObservedSnapshot.Length; i++)
             {
-                stack.Push(ContainerNodes[i]);
+                var oldNode = oldObservedSnapshot[i];
+                oldNode.ExpansionChanged -= OnObservedContainerNodeExpansionChanged;
+                oldNode.ChildrenChanged -= OnObservedContainerNodeChildrenChanged;
+            }
+
+            flat.Clear();
+            stack.Clear();
+            var lastCount = 0;
+            try
+            {
+                var seen = new HashSet<ContainerTreeNode>(Math.Max(ContainerNodes.Count, 16), ReferenceEqualityComparer.Instance);
+                if (flat.Capacity < ContainerNodes.Count)
+                {
+                    flat.Capacity = ContainerNodes.Count;
+                }
+
+                for (var i = ContainerNodes.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(ContainerNodes[i]);
+                }
+
+                while (stack.Count > 0)
+                {
+                    var node = stack.Pop();
+                    if (!seen.Add(node))
+                    {
+                        continue;
+                    }
+
+                    flat.Add(node);
+                    if (node.IsExpanded && node.Children.Count > 0)
+                    {
+                        var children = node.Children;
+                        for (var c = children.Count - 1; c >= 0; c--)
+                        {
+                            stack.Push(children[c]);
+                        }
+                    }
+                }
+
+                lastCount = flat.Count;
+                lock (_stateLock)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    for (var i = 0; i < flat.Count; i++)
+                    {
+                        _observedVisibleContainerNodes.Add(flat[i]);
+                    }
+                }
+
+                _lastVisibleContainerNodesUpdateWasIncremental = false;
+                VisibleContainerNodesRebuilding?.Invoke();
+                try
+                {
+                    if (lastCount == 0)
+                    {
+                        if (VisibleContainerNodes.Count > 0)
+                        {
+                            VisibleContainerNodes.Clear();
+                        }
+                    }
+                    else
+                    {
+                        VisibleContainerNodes.ReplaceAll(flat);
+                    }
+
+                    for (var i = 0; i < flat.Count; i++)
+                    {
+                        var node = flat[i];
+                        node.ExpansionChanged += OnObservedContainerNodeExpansionChanged;
+                        node.ChildrenChanged += OnObservedContainerNodeChildrenChanged;
+                    }
+                }
+                finally
+                {
+                    VisibleContainerNodesRebuilt?.Invoke();
+                }
+            }
+            finally
+            {
+                flat.Clear();
+                stack.Clear();
+                if (flat.Capacity > 65536 && flat.Capacity > lastCount * 4)
+                {
+                    flat.TrimExcess();
+                    stack.TrimExcess();
+                }
+
+                lock (_stateLock)
+                {
+                    _flatVisibleContainerScratch ??= flat;
+                    _visibleContainerTraversalScratch ??= stack;
+                }
+            }
+        }
+
+        private void ApplyIncrementalContainerExpansion(ContainerTreeNode node)
+        {
+            if (_suppressVisibleContainerRebuild)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                if (_disposed || _suppressVisibleContainerRebuild || !_observedVisibleContainerNodes.Contains(node))
+                {
+                    return;
+                }
+            }
+
+            var nodeIndex = FindVisibleContainerNodeIndex(node);
+            if (nodeIndex < 0 || !node.IsExpanded || node.Children.Count == 0)
+            {
+                return;
+            }
+
+            if (nodeIndex + 1 < VisibleContainerNodes.Count && VisibleContainerNodes[nodeIndex + 1].Depth > node.Depth)
+            {
+                return;
+            }
+
+            List<ContainerTreeNode> added;
+            Stack<ContainerTreeNode> stack;
+            lock (_stateLock)
+            {
+                added = _flatVisibleContainerScratch ?? new List<ContainerTreeNode>(node.Children.Count);
+                stack = _visibleContainerTraversalScratch ?? new Stack<ContainerTreeNode>(node.Children.Count);
+                _flatVisibleContainerScratch = null;
+                _visibleContainerTraversalScratch = null;
+            }
+
+            added.Clear();
+            stack.Clear();
+            var lastCount = 0;
+            try
+            {
+                CollectVisibleContainerDescendants(node, added, stack);
+                if (added.Count == 0)
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    if (_disposed || !_observedVisibleContainerNodes.Contains(node))
+                    {
+                        return;
+                    }
+
+                    var write = 0;
+                    for (var i = 0; i < added.Count; i++)
+                    {
+                        var candidate = added[i];
+                        if (_observedVisibleContainerNodes.Add(candidate))
+                        {
+                            added[write++] = candidate;
+                        }
+                    }
+
+                    if (write < added.Count)
+                    {
+                        added.RemoveRange(write, added.Count - write);
+                    }
+                }
+
+                lastCount = added.Count;
+                if (lastCount == 0)
+                {
+                    return;
+                }
+
+                _lastVisibleContainerNodesUpdateWasIncremental = true;
+                VisibleContainerNodesRebuilding?.Invoke();
+                try
+                {
+                    VisibleContainerNodes.InsertRange(nodeIndex + 1, added);
+                    for (var i = 0; i < added.Count; i++)
+                    {
+                        var addedNode = added[i];
+                        addedNode.ExpansionChanged += OnObservedContainerNodeExpansionChanged;
+                        addedNode.ChildrenChanged += OnObservedContainerNodeChildrenChanged;
+                    }
+                }
+                finally
+                {
+                    VisibleContainerNodesRebuilt?.Invoke();
+                }
+            }
+            finally
+            {
+                added.Clear();
+                stack.Clear();
+                if (added.Capacity > 65536 && added.Capacity > lastCount * 4)
+                {
+                    added.TrimExcess();
+                    stack.TrimExcess();
+                }
+
+                lock (_stateLock)
+                {
+                    _flatVisibleContainerScratch ??= added;
+                    _visibleContainerTraversalScratch ??= stack;
+                }
+            }
+        }
+
+        private void ApplyIncrementalContainerCollapse(ContainerTreeNode node)
+        {
+            if (_suppressVisibleContainerRebuild)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                if (_disposed || _suppressVisibleContainerRebuild)
+                {
+                    return;
+                }
+            }
+
+            var nodeIndex = FindVisibleContainerNodeIndex(node);
+            if (nodeIndex < 0)
+            {
+                return;
+            }
+
+            var endIndex = FindContainerSubtreeEndIndex(VisibleContainerNodes, nodeIndex, node.Depth);
+            var removeCount = endIndex - (nodeIndex + 1);
+            if (removeCount <= 0)
+            {
+                return;
+            }
+
+            var removed = new ContainerTreeNode[removeCount];
+            for (var i = 0; i < removeCount; i++)
+            {
+                removed[i] = VisibleContainerNodes[nodeIndex + 1 + i];
+            }
+
+            lock (_stateLock)
+            {
+                for (var i = 0; i < removed.Length; i++)
+                {
+                    _observedVisibleContainerNodes.Remove(removed[i]);
+                }
+            }
+
+            for (var i = 0; i < removed.Length; i++)
+            {
+                var removedNode = removed[i];
+                removedNode.ExpansionChanged -= OnObservedContainerNodeExpansionChanged;
+                removedNode.ChildrenChanged -= OnObservedContainerNodeChildrenChanged;
+            }
+
+            _lastVisibleContainerNodesUpdateWasIncremental = true;
+            VisibleContainerNodesRebuilding?.Invoke();
+            try
+            {
+                VisibleContainerNodes.RemoveRange(nodeIndex + 1, removeCount);
+            }
+            finally
+            {
+                VisibleContainerNodesRebuilt?.Invoke();
+            }
+        }
+
+        private void ApplyIncrementalContainerSubtreeReplace(ContainerTreeNode node)
+        {
+            if (_suppressVisibleContainerRebuild)
+            {
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                if (_disposed || _suppressVisibleContainerRebuild || !_observedVisibleContainerNodes.Contains(node))
+                {
+                    return;
+                }
+            }
+
+            var nodeIndex = FindVisibleContainerNodeIndex(node);
+            if (nodeIndex < 0)
+            {
+                return;
+            }
+
+            var endIndex = FindContainerSubtreeEndIndex(VisibleContainerNodes, nodeIndex, node.Depth);
+            var removeCount = endIndex - (nodeIndex + 1);
+            var removed = removeCount > 0 ? new ContainerTreeNode[removeCount] : Array.Empty<ContainerTreeNode>();
+            for (var i = 0; i < removeCount; i++)
+            {
+                removed[i] = VisibleContainerNodes[nodeIndex + 1 + i];
+            }
+
+            List<ContainerTreeNode> added;
+            Stack<ContainerTreeNode> stack;
+            lock (_stateLock)
+            {
+                added = _flatVisibleContainerScratch ?? new List<ContainerTreeNode>(Math.Max(node.Children.Count, 16));
+                stack = _visibleContainerTraversalScratch ?? new Stack<ContainerTreeNode>(Math.Max(node.Children.Count, 16));
+                _flatVisibleContainerScratch = null;
+                _visibleContainerTraversalScratch = null;
+            }
+
+            added.Clear();
+            stack.Clear();
+            var lastCount = 0;
+            try
+            {
+                if (node.IsExpanded && node.Children.Count > 0)
+                {
+                    CollectVisibleContainerDescendants(node, added, stack);
+                }
+
+                if (removeCount == 0 && added.Count == 0)
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    for (var i = 0; i < removed.Length; i++)
+                    {
+                        _observedVisibleContainerNodes.Remove(removed[i]);
+                    }
+
+                    var write = 0;
+                    for (var i = 0; i < added.Count; i++)
+                    {
+                        var candidate = added[i];
+                        if (_observedVisibleContainerNodes.Add(candidate))
+                        {
+                            added[write++] = candidate;
+                        }
+                    }
+
+                    if (write < added.Count)
+                    {
+                        added.RemoveRange(write, added.Count - write);
+                    }
+                }
+
+                for (var i = 0; i < removed.Length; i++)
+                {
+                    var removedNode = removed[i];
+                    removedNode.ExpansionChanged -= OnObservedContainerNodeExpansionChanged;
+                    removedNode.ChildrenChanged -= OnObservedContainerNodeChildrenChanged;
+                }
+
+                lastCount = added.Count;
+                _lastVisibleContainerNodesUpdateWasIncremental = true;
+                VisibleContainerNodesRebuilding?.Invoke();
+                try
+                {
+                    if (removeCount > 0)
+                    {
+                        VisibleContainerNodes.RemoveRange(nodeIndex + 1, removeCount);
+                    }
+
+                    if (lastCount > 0)
+                    {
+                        VisibleContainerNodes.InsertRange(nodeIndex + 1, added);
+                        for (var i = 0; i < added.Count; i++)
+                        {
+                            var addedNode = added[i];
+                            addedNode.ExpansionChanged += OnObservedContainerNodeExpansionChanged;
+                            addedNode.ChildrenChanged += OnObservedContainerNodeChildrenChanged;
+                        }
+                    }
+                }
+                finally
+                {
+                    VisibleContainerNodesRebuilt?.Invoke();
+                }
+            }
+            finally
+            {
+                added.Clear();
+                stack.Clear();
+                if (added.Capacity > 65536 && added.Capacity > lastCount * 4)
+                {
+                    added.TrimExcess();
+                    stack.TrimExcess();
+                }
+
+                lock (_stateLock)
+                {
+                    _flatVisibleContainerScratch ??= added;
+                    _visibleContainerTraversalScratch ??= stack;
+                }
+            }
+        }
+
+        private void ReplaceVisibleLoadMoreContainerNode(ContainerTreeNode loadMoreNode, IReadOnlyList<ContainerTreeNode> nextPage)
+        {
+            var idx = FindVisibleContainerNodeIndex(loadMoreNode);
+            if (idx < 0)
+            {
+                RebuildVisibleContainerNodesInternal();
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                _observedVisibleContainerNodes.Remove(loadMoreNode);
+                for (var i = 0; i < nextPage.Count; i++)
+                {
+                    _observedVisibleContainerNodes.Add(nextPage[i]);
+                }
+            }
+
+            loadMoreNode.ExpansionChanged -= OnObservedContainerNodeExpansionChanged;
+            loadMoreNode.ChildrenChanged -= OnObservedContainerNodeChildrenChanged;
+
+            _lastVisibleContainerNodesUpdateWasIncremental = true;
+            VisibleContainerNodesRebuilding?.Invoke();
+            try
+            {
+                VisibleContainerNodes.RemoveRange(idx, 1);
+                if (nextPage.Count > 0)
+                {
+                    VisibleContainerNodes.InsertRange(idx, nextPage);
+                    for (var i = 0; i < nextPage.Count; i++)
+                    {
+                        var addedNode = nextPage[i];
+                        addedNode.ExpansionChanged += OnObservedContainerNodeExpansionChanged;
+                        addedNode.ChildrenChanged += OnObservedContainerNodeChildrenChanged;
+                    }
+                }
+            }
+            finally
+            {
+                VisibleContainerNodesRebuilt?.Invoke();
+            }
+        }
+
+        private static void CollectVisibleContainerDescendants(
+            ContainerTreeNode parent,
+            List<ContainerTreeNode> output,
+            Stack<ContainerTreeNode> stack)
+        {
+            var rootChildren = parent.Children;
+            if (rootChildren.Count == 0)
+            {
+                return;
+            }
+
+            var visited = new HashSet<ContainerTreeNode>(ReferenceEqualityComparer.Instance) { parent };
+            for (var c = rootChildren.Count - 1; c >= 0; c--)
+            {
+                stack.Push(rootChildren[c]);
             }
 
             while (stack.Count > 0)
             {
-                var node = stack.Pop();
-                flat.Add(node);
-                if (_observedVisibleContainerNodes.Add(node))
+                var current = stack.Pop();
+                if (!visited.Add(current))
                 {
-                    node.ExpansionChanged += OnObservedContainerNodeStructureChanged;
-                    node.ChildrenChanged += OnObservedContainerNodeStructureChanged;
+                    continue;
                 }
 
-                if (node.IsExpanded && node.Children.Count > 0)
+                output.Add(current);
+                if (current.IsExpanded && current.Children.Count > 0)
                 {
-                    var children = node.Children;
-                    for (int c = children.Count - 1; c >= 0; c--)
+                    var children = current.Children;
+                    for (var c = children.Count - 1; c >= 0; c--)
                     {
                         stack.Push(children[c]);
                     }
                 }
             }
-
-            VisibleContainerNodesRebuilding?.Invoke();
-            if (flat.Count == 0)
-            {
-                if (VisibleContainerNodes.Count > 0)
-                {
-                    VisibleContainerNodes.Clear();
-                }
-            }
-            else
-            {
-                VisibleContainerNodes.ReplaceAll(flat);
-            }
-            VisibleContainerNodesRebuilt?.Invoke();
         }
 
-        private void OnObservedContainerNodeStructureChanged(ContainerTreeNode _)
+        private int FindVisibleContainerNodeIndex(ContainerTreeNode target)
+        {
+            for (var i = 0; i < VisibleContainerNodes.Count; i++)
+            {
+                if (ReferenceEquals(VisibleContainerNodes[i], target))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        private static int FindContainerSubtreeEndIndex(IReadOnlyList<ContainerTreeNode> list, int nodeIndex, int targetDepth)
+        {
+            var end = nodeIndex + 1;
+            while (end < list.Count && list[end].Depth > targetDepth)
+            {
+                end++;
+            }
+
+            return end;
+        }
+
+        private static ContainerTreeNode[] SnapshotContainerNodes(HashSet<ContainerTreeNode> set)
+        {
+            var arr = new ContainerTreeNode[set.Count];
+            set.CopyTo(arr);
+            return arr;
+        }
+
+        private void OnObservedContainerNodeExpansionChanged(ContainerTreeNode node)
         {
             if (_suppressVisibleContainerRebuild)
             {
@@ -671,9 +1718,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _dispatchToUi(() =>
             {
-                lock (_stateLock)
+                if (node.IsExpanded)
                 {
-                    RebuildVisibleContainerNodesInternal();
+                    ApplyIncrementalContainerExpansion(node);
+                }
+                else
+                {
+                    ApplyIncrementalContainerCollapse(node);
+                }
+            });
+        }
+
+        private void OnObservedContainerNodeChildrenChanged(ContainerTreeNode node)
+        {
+            if (_suppressVisibleContainerRebuild)
+            {
+                return;
+            }
+
+            _dispatchToUi(() =>
+            {
+                if (!_suppressVisibleContainerRebuild && node.IsExpanded)
+                {
+                    ApplyIncrementalContainerSubtreeReplace(node);
                 }
             });
         }
@@ -715,6 +1782,14 @@ namespace AssetStudio.Avalonia.ViewModels
                 return true;
             }
 
+            if (_preferAsyncContainerMaterialization)
+            {
+                AssetStudio.AsyncTaskObserver.Observe(
+                    TryLoadMoreContainerNodesAsync(loadMoreNode),
+                    "load-more-container-nodes");
+                return true;
+            }
+
             if (loadMoreNode.Parent == null)
             {
                 var nextPage = containerIndex.CreateRootNodes(loadMoreNode.NextPageStartIndex, HandleContainerFolderExpanded);
@@ -723,18 +1798,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return false;
                 }
 
-                var updated = new List<ContainerTreeNode>(ContainerNodes.Count - 1 + nextPage.Count);
-                for (var i = 0; i < ContainerNodes.Count; i++)
-                {
-                    if (!ReferenceEquals(ContainerNodes[i], loadMoreNode))
-                    {
-                        updated.Add(ContainerNodes[i]);
-                    }
-                }
-
-                updated.AddRange(nextPage);
-                ContainerNodes.ReplaceAll(updated);
-                RebuildVisibleContainerNodesInternal();
+                ApplyLoadedMoreRootContainerPage(loadMoreNode, nextPage);
                 return true;
             }
 
@@ -745,6 +1809,162 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
+            ApplyLoadedMoreFolderContainerPage(parent, loadMoreNode, nextChildren);
+            return true;
+        }
+
+        public async Task<bool> TryLoadMoreContainerNodesAsync(
+            ContainerTreeNode? loadMoreNode,
+            CancellationToken externalToken = default)
+        {
+            if (loadMoreNode == null || !loadMoreNode.IsLoadMoreNode || loadMoreNode.ChildrenLoading)
+            {
+                return false;
+            }
+
+            bool isSearchLoadMore;
+            bool canLoadMoreSearch;
+            VirtualContainerTreeIndex? containerIndex;
+            long generation;
+            CancellationToken baseToken;
+            lock (_stateLock)
+            {
+                if (_disposed || _containerIndex == null)
+                {
+                    return false;
+                }
+
+                containerIndex = _containerIndex;
+                generation = _containerMaterializationGeneration;
+                _containerMaterializationCts ??= new CancellationTokenSource();
+                baseToken = _containerMaterializationCts.Token;
+                isSearchLoadMore = ReferenceEquals(loadMoreNode, _activeContainerSearchLoadMoreNode);
+                canLoadMoreSearch = isSearchLoadMore
+                    && HasMoreContainerSearchMatchesLocked()
+                    && !_isLoadingMoreContainerSearchMatches;
+            }
+
+            if (isSearchLoadMore)
+            {
+                if (!canLoadMoreSearch)
+                {
+                    return false;
+                }
+
+                await TryLoadMoreContainerSearchMatchesAsync().ConfigureAwait(false);
+                return true;
+            }
+
+            loadMoreNode.ChildrenLoading = true;
+            CancellationTokenSource? linked = null;
+            try
+            {
+                var token = baseToken;
+                if (externalToken.CanBeCanceled)
+                {
+                    linked = CancellationTokenSource.CreateLinkedTokenSource(baseToken, externalToken);
+                    token = linked.Token;
+                }
+
+                var parent = loadMoreNode.Parent;
+                var startIndex = loadMoreNode.NextPageStartIndex;
+                List<ContainerTreeNode> nextPage;
+                if (parent == null)
+                {
+                    nextPage = await Task.Run(() =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        return containerIndex.CreateRootNodes(startIndex, HandleContainerFolderExpanded);
+                    }, token).ConfigureAwait(false);
+                }
+                else
+                {
+                    nextPage = await containerIndex
+                        .LoadNextFolderPageAsync(parent, startIndex, HandleContainerFolderExpanded, token)
+                        .ConfigureAwait(false);
+                }
+
+                if (nextPage.Count == 0)
+                {
+                    _dispatchToUi(() => loadMoreNode.ChildrenLoading = false);
+                    return false;
+                }
+
+                var applied = false;
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var cancelReg = token.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), tcs);
+                _dispatchToUi(() =>
+                {
+                    try
+                    {
+                        loadMoreNode.ChildrenLoading = false;
+                        lock (_stateLock)
+                        {
+                            if (_disposed
+                                || generation != _containerMaterializationGeneration
+                                || !ReferenceEquals(containerIndex, _containerIndex))
+                            {
+                                return;
+                            }
+                        }
+
+                        if (parent == null)
+                        {
+                            ApplyLoadedMoreRootContainerPage(loadMoreNode, nextPage);
+                        }
+                        else
+                        {
+                            ApplyLoadedMoreFolderContainerPage(parent, loadMoreNode, nextPage);
+                        }
+
+                        applied = true;
+                    }
+                    finally
+                    {
+                        tcs.TrySetResult();
+                    }
+                });
+
+                await tcs.Task.ConfigureAwait(false);
+                return applied;
+            }
+            catch (OperationCanceledException)
+            {
+                _dispatchToUi(() => loadMoreNode.ChildrenLoading = false);
+                return false;
+            }
+            catch
+            {
+                _dispatchToUi(() => loadMoreNode.ChildrenLoading = false);
+                throw;
+            }
+            finally
+            {
+                linked?.Dispose();
+            }
+        }
+
+        private void ApplyLoadedMoreRootContainerPage(ContainerTreeNode loadMoreNode, List<ContainerTreeNode> nextPage)
+        {
+            var updated = new List<ContainerTreeNode>(ContainerNodes.Count - 1 + nextPage.Count);
+            for (var i = 0; i < ContainerNodes.Count; i++)
+            {
+                if (!ReferenceEquals(ContainerNodes[i], loadMoreNode))
+                {
+                    updated.Add(ContainerNodes[i]);
+                }
+            }
+
+            updated.AddRange(nextPage);
+            ContainerNodes.ReplaceAll(updated);
+            ReplaceVisibleLoadMoreContainerNode(loadMoreNode, nextPage);
+        }
+
+        private void ApplyLoadedMoreFolderContainerPage(
+            ContainerTreeNode parent,
+            ContainerTreeNode loadMoreNode,
+            List<ContainerTreeNode> nextChildren)
+        {
             var mergedChildren = new List<ContainerTreeNode>(parent.Children.Count - 1 + nextChildren.Count);
             for (var i = 0; i < parent.Children.Count; i++)
             {
@@ -755,9 +1975,17 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             mergedChildren.AddRange(nextChildren);
-            parent.ReplaceChildren(mergedChildren);
-            RebuildVisibleContainerNodesInternal();
-            return true;
+            _suppressVisibleContainerRebuild = true;
+            try
+            {
+                parent.ReplaceChildren(mergedChildren);
+            }
+            finally
+            {
+                _suppressVisibleContainerRebuild = false;
+            }
+
+            ReplaceVisibleLoadMoreContainerNode(loadMoreNode, nextChildren);
         }
 
         public async Task<ContainerSearchResult> TryLoadMoreContainerSearchMatchesAsync(
@@ -897,6 +2125,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _dispatchToUi(() =>
             {
+                var hadMoreChanged = false;
+                string? statusText = null;
+                string? summaryText = null;
+                List<ContainerTreeNode>? nodesToReplace = null;
+                var shouldClear = false;
                 lock (_stateLock)
                 {
                     if (_disposed || requestId != _containerFilterRequestId || !ReferenceEquals(indexSnapshot, _containerIndex))
@@ -904,16 +2137,12 @@ namespace AssetStudio.Avalonia.ViewModels
                         return;
                     }
 
-                    IsFilteringContainers = false;
                     if (result.RootNodes.Count == 0)
                     {
-                        ClearActiveContainerSearchStateLocked();
-                        if (ContainerNodes.Count > 0)
-                        {
-                            ContainerNodes.Clear();
-                        }
-                        SearchStatusText = $"No container match for '{trimmed}'.";
-                        ModeSummaryText = $"0 matches for '{trimmed}'";
+                        hadMoreChanged = ClearActiveContainerSearchStateLocked();
+                        shouldClear = true;
+                        statusText = $"No container match for '{trimmed}'.";
+                        summaryText = $"0 matches for '{trimmed}'";
                     }
                     else
                     {
@@ -936,28 +2165,53 @@ namespace AssetStudio.Avalonia.ViewModels
                             var nodesWithLoadMore = new List<ContainerTreeNode>(result.RootNodes.Count + 1);
                             nodesWithLoadMore.AddRange(result.RootNodes);
                             nodesWithLoadMore.Add(loadMore);
-                            ContainerNodes.ReplaceAll(nodesWithLoadMore);
+                            nodesToReplace = nodesWithLoadMore;
                         }
                         else
                         {
                             _activeContainerSearchLoadMoreNode = null;
-                            ContainerNodes.ReplaceAll(result.RootNodes);
+                            nodesToReplace = result.RootNodes as List<ContainerTreeNode> ?? new List<ContainerTreeNode>(result.RootNodes);
                         }
 
-                        if (hadMore != HasMoreContainerSearchMatchesLocked())
-                        {
-                            OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
-                        }
-
-                        SearchStatusText = result.WasTruncated
+                        hadMoreChanged = hadMore != HasMoreContainerSearchMatchesLocked();
+                        statusText = result.WasTruncated
                             ? string.Create(CultureInfo.InvariantCulture, $"Showing {result.DisplayedMatchedAssets:N0} of {result.TotalMatchedAssets:N0} container matches for '{trimmed}'.")
                             : string.Create(CultureInfo.InvariantCulture, $"Found {result.TotalMatchedAssets:N0} container {(result.TotalMatchedAssets == 1 ? "match" : "matches")} for '{trimmed}'.");
-                        ModeSummaryText = result.WasTruncated
+                        summaryText = result.WasTruncated
                             ? string.Create(CultureInfo.InvariantCulture, $"{result.DisplayedMatchedAssets:N0}/{result.TotalMatchedAssets:N0} matches")
                             : string.Create(CultureInfo.InvariantCulture, $"{result.TotalMatchedAssets:N0} {(result.TotalMatchedAssets == 1 ? "match" : "matches")}");
                     }
-                    RebuildVisibleContainerNodesInternal();
                 }
+
+                IsFilteringContainers = false;
+                if (shouldClear)
+                {
+                    if (ContainerNodes.Count > 0)
+                    {
+                        ContainerNodes.Clear();
+                    }
+                }
+                else if (nodesToReplace != null)
+                {
+                    ContainerNodes.ReplaceAll(nodesToReplace);
+                }
+
+                if (hadMoreChanged)
+                {
+                    OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
+                }
+
+                if (statusText != null)
+                {
+                    SearchStatusText = statusText;
+                }
+
+                if (summaryText != null)
+                {
+                    ModeSummaryText = summaryText;
+                }
+
+                RebuildVisibleContainerNodesInternal();
             });
 
             return result;
@@ -981,6 +2235,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _dispatchToUi(() =>
             {
+                bool hadMoreChanged;
                 lock (_stateLock)
                 {
                     if (_disposed || requestId != _containerFilterRequestId || !ReferenceEquals(indexSnapshot, _containerIndex))
@@ -988,23 +2243,29 @@ namespace AssetStudio.Avalonia.ViewModels
                         return;
                     }
 
-                    ClearActiveContainerSearchStateLocked();
-                    IsFilteringContainers = false;
-                    if (indexSnapshot == null || indexSnapshot.RootFolderCount == 0)
-                    {
-                        if (ContainerNodes.Count > 0)
-                        {
-                            ContainerNodes.Clear();
-                        }
-                    }
-                    else
-                    {
-                        ContainerNodes.ReplaceAll(indexSnapshot.CreateRootNodes(0, HandleContainerFolderExpanded));
-                    }
-
-                    RebuildVisibleContainerNodesInternal();
-                    UpdateModeSummaryText();
+                    hadMoreChanged = ClearActiveContainerSearchStateLocked();
                 }
+
+                if (hadMoreChanged)
+                {
+                    OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
+                }
+
+                IsFilteringContainers = false;
+                if (indexSnapshot == null || indexSnapshot.RootFolderCount == 0)
+                {
+                    if (ContainerNodes.Count > 0)
+                    {
+                        ContainerNodes.Clear();
+                    }
+                }
+                else
+                {
+                    ContainerNodes.ReplaceAll(indexSnapshot.CreateRootNodes(0, HandleContainerFolderExpanded));
+                }
+
+                RebuildVisibleContainerNodesInternal();
+                UpdateModeSummaryText();
             });
         }
 
@@ -1227,6 +2488,11 @@ namespace AssetStudio.Avalonia.ViewModels
             GameObjectNode? selectedMatch = null;
             _dispatchToUi(() =>
             {
+                GameObjectNode? nodeToReveal = null;
+                var matchTotal = 0;
+                var matchDisplayIndex = 0;
+                var superseded = false;
+                var noMatches = false;
                 lock (_stateLock)
                 {
                     if (_disposed
@@ -1237,66 +2503,84 @@ namespace AssetStudio.Avalonia.ViewModels
                         || !string.Equals(trimmedQuery, _searchQuery.Trim(), StringComparison.Ordinal))
                     {
                         _wasLastSearchSuperseded = true;
-                        if (!_searchSession.IsSearching)
-                        {
-                            IsSearching = false;
-                        }
-                        selectedMatch = null;
-                        return;
-                    }
-
-                    IsSearching = false;
-                    ApplyMatchesLocked(matches, trimmedQuery);
-
-                    if (matches.Length == 0)
-                    {
-                        SearchStatusText = $"No scene hierarchy match for '{trimmedQuery}'.";
-                        selectedMatch = null;
-                        return;
-                    }
-
-                    int targetIndex;
-                    if (stepDirection >= 0)
-                    {
-                        if (_nextMatchZeroBasedIndex >= matches.Length || _nextMatchZeroBasedIndex < 0)
-                        {
-                            _nextMatchZeroBasedIndex = 0;
-                        }
-
-                        targetIndex = _nextMatchZeroBasedIndex;
-                        _nextMatchZeroBasedIndex = targetIndex + 1;
+                        superseded = true;
                     }
                     else
                     {
-                        if (_currentMatchIndex <= 0)
+                        ApplyMatchesLocked(matches, trimmedQuery);
+                        matchTotal = matches.Length;
+                        if (matches.Length == 0)
                         {
-                            targetIndex = matches.Length - 1;
+                            noMatches = true;
                         }
                         else
                         {
-                            targetIndex = (_currentMatchIndex - 2 + matches.Length) % matches.Length;
+                            int targetIndex;
+                            if (stepDirection >= 0)
+                            {
+                                if (_nextMatchZeroBasedIndex >= matches.Length || _nextMatchZeroBasedIndex < 0)
+                                {
+                                    _nextMatchZeroBasedIndex = 0;
+                                }
+
+                                targetIndex = _nextMatchZeroBasedIndex;
+                                _nextMatchZeroBasedIndex = targetIndex + 1;
+                            }
+                            else
+                            {
+                                if (_currentMatchIndex <= 0)
+                                {
+                                    targetIndex = matches.Length - 1;
+                                }
+                                else
+                                {
+                                    targetIndex = (_currentMatchIndex - 2 + matches.Length) % matches.Length;
+                                }
+
+                                _nextMatchZeroBasedIndex = (targetIndex + 1) % matches.Length;
+                            }
+
+                            nodeToReveal = matches[targetIndex];
+                            matchDisplayIndex = targetIndex + 1;
                         }
-
-                        _nextMatchZeroBasedIndex = (targetIndex + 1) % matches.Length;
                     }
-
-                    var node = matches[targetIndex];
-                    _suppressVisibleRebuild = true;
-                    try
-                    {
-                        node.ExpandAncestors();
-                    }
-                    finally
-                    {
-                        _suppressVisibleRebuild = false;
-                    }
-                    RebuildVisibleNodesInternal();
-                    CurrentMatchNode = node;
-                    SelectedNode = node;
-                    CurrentMatchIndex = targetIndex + 1;
-                    SearchStatusText = $"Scene hierarchy match {CurrentMatchIndex}/{matches.Length}: {node.Name}";
-                    selectedMatch = node;
                 }
+
+                if (superseded)
+                {
+                    if (!_searchSession.IsSearching)
+                    {
+                        IsSearching = false;
+                    }
+                    selectedMatch = null;
+                    return;
+                }
+
+                IsSearching = false;
+                if (noMatches)
+                {
+                    SearchStatusText = $"No scene hierarchy match for '{trimmedQuery}'.";
+                    selectedMatch = null;
+                    return;
+                }
+
+                var node = nodeToReveal!;
+                _suppressVisibleRebuild = true;
+                try
+                {
+                    node.ExpandAncestors();
+                }
+                finally
+                {
+                    _suppressVisibleRebuild = false;
+                }
+
+                RebuildVisibleNodesInternal();
+                CurrentMatchNode = node;
+                SelectedNode = node;
+                CurrentMatchIndex = matchDisplayIndex;
+                SearchStatusText = $"Scene hierarchy match {matchDisplayIndex}/{matchTotal}: {node.Name}";
+                selectedMatch = node;
             });
 
             return selectedMatch;
@@ -1368,6 +2652,17 @@ namespace AssetStudio.Avalonia.ViewModels
             return true;
         }
 
+        public void CancelSubtreeExpansion()
+        {
+            CancellationTokenSource? canceled;
+            lock (_stateLock)
+            {
+                canceled = DetachSubtreeExpandCtsLocked();
+            }
+
+            CancelAndDisposeCts(canceled);
+        }
+
         public void ExpandSelectedSubtree()
         {
             var root = _selectedNode;
@@ -1382,46 +2677,210 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            const int maxNodesToExpand = 2000;
-            var expanded = 0;
-            _suppressVisibleRebuild = true;
+            AssetStudio.AsyncTaskObserver.Observe(
+                ExpandSelectedSubtreeAsync(),
+                "expand-selected-subtree");
+        }
+
+        public async Task ExpandSelectedSubtreeAsync(CancellationToken externalToken = default)
+        {
+            var root = _selectedNode;
+            if (root == null || root.IsPlaceholder)
+            {
+                return;
+            }
+
+            if (root.IsLazySceneRoot && !root.IsSceneLoaded)
+            {
+                root.IsExpanded = true;
+                return;
+            }
+
+            CancellationTokenSource? previous;
+            CancellationTokenSource cts;
+            long generation;
+            lock (_stateLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                previous = _subtreeExpandCts;
+                cts = externalToken.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
+                    : new CancellationTokenSource();
+                _subtreeExpandCts = cts;
+                generation = ++_subtreeExpandGeneration;
+            }
+
+            CancelAndDisposeCts(previous);
+
+            const int chunkSize = 256;
+            var stack = new Stack<GameObjectNode>();
+            stack.Push(root);
+            var visited = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance);
+            var anchors = new List<GameObjectNode>(chunkSize);
+            var uiContext = SynchronizationContext.Current;
+            var token = cts.Token;
+
             try
             {
-                var stack = new Stack<GameObjectNode>();
-                stack.Push(root);
-                while (stack.Count > 0 && expanded < maxNodesToExpand)
+                while (stack.Count > 0 && !token.IsCancellationRequested)
                 {
-                    var current = stack.Pop();
-                    if (current.IsPlaceholder)
+                    var shouldContinue = false;
+                    await RunOnUiThreadAsync(uiContext, token, () =>
                     {
-                        continue;
-                    }
-
-                    if (current.ChildCount > 0)
-                    {
-                        current.IsExpanded = true;
-                        expanded++;
-                        var children = current.Children;
-                        for (var i = children.Count - 1; i >= 0; i--)
+                        lock (_stateLock)
                         {
-                            var child = children[i];
-                            if (!child.IsPlaceholder && (!child.IsLazySceneRoot || child.IsSceneLoaded))
+                            if (_disposed || generation != _subtreeExpandGeneration)
                             {
-                                stack.Push(child);
+                                return;
                             }
                         }
+
+                        anchors.Clear();
+                        var expandedInChunk = 0;
+                        _suppressVisibleRebuild = true;
+                        try
+                        {
+                            while (stack.Count > 0 && expandedInChunk < chunkSize && !token.IsCancellationRequested)
+                            {
+                                var current = stack.Pop();
+                                if (current.IsPlaceholder || !visited.Add(current))
+                                {
+                                    continue;
+                                }
+
+                                if (current.ChildCount > 0)
+                                {
+                                    var wasCollapsed = !current.IsExpanded;
+                                    var wasVisible = wasCollapsed && ContainsVisibleNode(current);
+                                    if (wasCollapsed)
+                                    {
+                                        current.IsExpanded = true;
+                                        expandedInChunk++;
+                                        if (wasVisible)
+                                        {
+                                            anchors.Add(current);
+                                        }
+                                    }
+
+                                    var children = current.Children;
+                                    for (var i = children.Count - 1; i >= 0; i--)
+                                    {
+                                        var child = children[i];
+                                        if (!child.IsPlaceholder && (!child.IsLazySceneRoot || child.IsSceneLoaded))
+                                        {
+                                            stack.Push(child);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            _suppressVisibleRebuild = false;
+                        }
+
+                        for (var i = 0; i < anchors.Count; i++)
+                        {
+                            ApplyIncrementalNodeExpansion(anchors[i]);
+                        }
+
+                        shouldContinue = stack.Count > 0;
+                    }).ConfigureAwait(false);
+
+                    if (shouldContinue && !token.IsCancellationRequested)
+                    {
+                        await Task.Yield();
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+            }
             finally
             {
-                _suppressVisibleRebuild = false;
+                lock (_stateLock)
+                {
+                    if (ReferenceEquals(_subtreeExpandCts, cts))
+                    {
+                        _subtreeExpandCts = null;
+                    }
+                }
+
+                cts.Dispose();
             }
-            RebuildVisibleNodes();
+        }
+
+        private Task RunOnUiThreadAsync(
+            SynchronizationContext? uiContext,
+            CancellationToken token,
+            Action action)
+        {
+            if (uiContext == null || ReferenceEquals(SynchronizationContext.Current, uiContext))
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return Task.FromCanceled(token);
+                }
+
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var cancelReg = token.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), tcs);
+                _dispatchToUi(() =>
+                {
+                    try
+                    {
+                        if (!tcs.Task.IsCanceled)
+                        {
+                            action();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.TrySetException(ex);
+                        return;
+                    }
+                    finally
+                    {
+                        cancelReg.Dispose();
+                    }
+
+                    tcs.TrySetResult();
+                });
+                return tcs.Task;
+            }
+
+            var postedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var postedCancelReg = token.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), postedTcs);
+            uiContext.Post(_ =>
+            {
+                try
+                {
+                    if (!postedTcs.Task.IsCanceled)
+                    {
+                        action();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    postedTcs.TrySetException(ex);
+                    return;
+                }
+                finally
+                {
+                    postedCancelReg.Dispose();
+                }
+
+                postedTcs.TrySetResult();
+            }, null);
+            return postedTcs.Task;
         }
 
         public void CollapseSelectedSubtree()
         {
+            CancelSubtreeExpansion();
             var root = _selectedNode;
             if (root == null || root.IsPlaceholder)
             {
@@ -1432,10 +2891,16 @@ namespace AssetStudio.Avalonia.ViewModels
             try
             {
                 var stack = new Stack<GameObjectNode>();
+                var visited = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance);
                 stack.Push(root);
                 while (stack.Count > 0)
                 {
                     var current = stack.Pop();
+                    if (!visited.Add(current))
+                    {
+                        continue;
+                    }
+
                     current.IsExpanded = false;
                     var children = current.Children;
                     for (var i = 0; i < children.Count; i++)
@@ -1448,7 +2913,8 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 _suppressVisibleRebuild = false;
             }
-            RebuildVisibleNodes();
+
+            _dispatchToUi(() => ApplyIncrementalNodeCollapse(root));
         }
 
         public void InvalidateSearchCache()
@@ -1490,71 +2956,97 @@ namespace AssetStudio.Avalonia.ViewModels
             CancelActiveContainerFilter();
             _dispatchToUi(() =>
             {
+                CancellationTokenSource? canceledMat;
+                CancellationTokenSource? canceledExpand;
+                bool hadMoreChanged;
+                GameObjectNode[] oldNodes;
+                ContainerTreeNode[] oldContainers;
                 lock (_stateLock)
                 {
-                    _suppressQueryInvalidation = true;
-                    try
-                    {
-                        SearchQuery = string.Empty;
-                    }
-                    finally
-                    {
-                        _suppressQueryInvalidation = false;
-                    }
-
+                    canceledMat = RotateContainerMaterializationCtsLocked();
+                    canceledExpand = DetachSubtreeExpandCtsLocked();
                     _rootNodesSource = Array.Empty<GameObjectNode>();
                     Interlocked.Increment(ref _treeStructureVersion);
                     _containerIndex = null;
-                    ClearActiveContainerSearchStateLocked();
+                    hadMoreChanged = ClearActiveContainerSearchStateLocked();
                     _realGeometrySceneCount = 0;
                     InvalidateSearchStateLocked(clearStatus: true);
-                    if (Nodes.Count > 0)
-                    {
-                        Nodes.Clear();
-                    }
-
-                    foreach (var oldNode in _observedVisibleNodes)
-                    {
-                        oldNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
-                        oldNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
-                    }
+                    oldNodes = _observedVisibleNodes.Count > 0
+                        ? SnapshotNodes(_observedVisibleNodes)
+                        : Array.Empty<GameObjectNode>();
                     _observedVisibleNodes.Clear();
-                    if (VisibleNodes.Count > 0)
-                    {
-                        VisibleNodes.Clear();
-                    }
-
-                    foreach (var oldContainer in _observedVisibleContainerNodes)
-                    {
-                        oldContainer.ExpansionChanged -= OnObservedContainerNodeStructureChanged;
-                        oldContainer.ChildrenChanged -= OnObservedContainerNodeStructureChanged;
-                    }
+                    oldContainers = _observedVisibleContainerNodes.Count > 0
+                        ? SnapshotContainerNodes(_observedVisibleContainerNodes)
+                        : Array.Empty<ContainerTreeNode>();
                     _observedVisibleContainerNodes.Clear();
-                    if (VisibleContainerNodes.Count > 0)
-                    {
-                        VisibleContainerNodes.Clear();
-                    }
-
-                    if (ContainerNodes.Count > 0)
-                    {
-                        ContainerNodes.Clear();
-                    }
-
-                    if (SetProperty(ref _activeMode, SceneHierarchyViewMode.Scenes, nameof(ActiveMode)))
-                    {
-                        OnPropertyChanged(nameof(IsScenesMode));
-                        OnPropertyChanged(nameof(IsContainersMode));
-                        OnPropertyChanged(nameof(SearchPlaceholderText));
-                    }
-
-                    IsLazyMode = false;
-                    CanRefresh = false;
-                    IsFilteringContainers = false;
-                    ModeSummaryText = string.Empty;
-                    TotalRootCount = 0;
-                    SelectedNode = null;
-                    SelectedContainerNode = null;
                 }
+
+                CancelAndDisposeCts(canceledMat);
+                CancelAndDisposeCts(canceledExpand);
+
+                _suppressQueryInvalidation = true;
+                try
+                {
+                    SearchQuery = string.Empty;
+                }
+                finally
+                {
+                    _suppressQueryInvalidation = false;
+                }
+
+                if (hadMoreChanged)
+                {
+                    OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
+                }
+
+                if (Nodes.Count > 0)
+                {
+                    Nodes.Clear();
+                }
+
+                for (var i = 0; i < oldNodes.Length; i++)
+                {
+                    var oldNode = oldNodes[i];
+                    oldNode.ExpansionChanged -= OnObservedNodeExpansionChanged;
+                    oldNode.ChildrenChanged -= OnObservedNodeChildrenChanged;
+                }
+
+                if (VisibleNodes.Count > 0)
+                {
+                    VisibleNodes.Clear();
+                }
+
+                for (var i = 0; i < oldContainers.Length; i++)
+                {
+                    var oldContainer = oldContainers[i];
+                    oldContainer.ExpansionChanged -= OnObservedContainerNodeExpansionChanged;
+                    oldContainer.ChildrenChanged -= OnObservedContainerNodeChildrenChanged;
+                }
+
+                if (VisibleContainerNodes.Count > 0)
+                {
+                    VisibleContainerNodes.Clear();
+                }
+
+                if (ContainerNodes.Count > 0)
+                {
+                    ContainerNodes.Clear();
+                }
+
+                if (SetProperty(ref _activeMode, SceneHierarchyViewMode.Scenes, nameof(ActiveMode)))
+                {
+                    OnPropertyChanged(nameof(IsScenesMode));
+                    OnPropertyChanged(nameof(IsContainersMode));
+                    OnPropertyChanged(nameof(SearchPlaceholderText));
+                }
+
+                IsLazyMode = false;
+                CanRefresh = false;
+                IsFilteringContainers = false;
+                ModeSummaryText = string.Empty;
+                TotalRootCount = 0;
+                SelectedNode = null;
+                SelectedContainerNode = null;
             });
         }
 
@@ -1670,6 +3162,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public void Dispose()
         {
             bool shouldDisposeSearchSession;
+            CancellationTokenSource? canceledMat;
+            CancellationTokenSource? canceledExpand;
             lock (_stateLock)
             {
                 if (_disposed)
@@ -1679,13 +3173,54 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 _disposed = true;
                 CancelActiveContainerFilterLocked();
+                canceledMat = _containerMaterializationCts;
+                _containerMaterializationCts = null;
+                _containerMaterializationGeneration++;
+                canceledExpand = DetachSubtreeExpandCtsLocked();
                 shouldDisposeSearchSession = _ownsSearchSession;
             }
+
+            CancelAndDisposeCts(canceledMat);
+            CancelAndDisposeCts(canceledExpand);
 
             if (shouldDisposeSearchSession)
             {
                 _searchSession.Dispose();
             }
+        }
+
+        private CancellationTokenSource? RotateContainerMaterializationCtsLocked()
+        {
+            var previous = _containerMaterializationCts;
+            _containerMaterializationCts = _disposed ? null : new CancellationTokenSource();
+            _containerMaterializationGeneration++;
+            return previous;
+        }
+
+        private CancellationTokenSource? DetachSubtreeExpandCtsLocked()
+        {
+            var previous = _subtreeExpandCts;
+            _subtreeExpandCts = null;
+            _subtreeExpandGeneration++;
+            return previous;
+        }
+
+        private static void CancelAndDisposeCts(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
         }
 
         private void CancelActiveContainerFilter()
@@ -1696,7 +3231,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        private void ClearActiveContainerSearchStateLocked()
+        private bool ClearActiveContainerSearchStateLocked()
         {
             var hadMore = HasMoreContainerSearchMatchesLocked();
             _activeContainerSearchQuery = string.Empty;
@@ -1706,10 +3241,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _isLoadingMoreContainerSearchMatches = false;
             _loadingMoreContainerSearchQuery = string.Empty;
             _loadingMoreContainerSearchLimit = 0;
-            if (hadMore)
-            {
-                OnPropertyChanged(nameof(HasMoreContainerSearchMatches));
-            }
+            return hadMore;
         }
 
         private void CancelActiveContainerFilterLocked()

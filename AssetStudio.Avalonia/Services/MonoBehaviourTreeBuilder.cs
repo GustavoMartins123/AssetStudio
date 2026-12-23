@@ -14,6 +14,11 @@ namespace AssetStudio.Avalonia.Services
     public sealed class AssetPropertyNode : INotifyPropertyChanged
     {
         private bool _isExpanded;
+        private bool _isLoadingChildren;
+        private IReadOnlyList<AssetPropertyNode> _children = Array.Empty<AssetPropertyNode>();
+        private Func<CancellationToken, IReadOnlyList<AssetPropertyNode>>? _childrenLoader;
+        private Func<CancellationToken, IReadOnlyList<AssetPropertyNode>>? _loadMoreProvider;
+        private int _childrenLoaded;
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -22,13 +27,129 @@ namespace AssetStudio.Avalonia.Services
         public string TypeHint { get; init; } = string.Empty;
         public string Path { get; init; } = string.Empty;
         public AssetReferenceItem? PPtrTarget { get; init; }
-        public IReadOnlyList<AssetPropertyNode> Children { get; init; } = Array.Empty<AssetPropertyNode>();
+        public bool IsLoadMoreNode { get; init; }
+        public int RemainingCount { get; init; }
+
+        public IReadOnlyList<AssetPropertyNode> Children
+        {
+            get => _children;
+            init
+            {
+                _children = value ?? Array.Empty<AssetPropertyNode>();
+                _childrenLoaded = _children.Count > 0 ? 1 : _childrenLoaded;
+            }
+        }
 
         public bool IsPPtr => PPtrTarget != null;
         public bool IsNavigablePPtr => PPtrTarget?.IsNavigable == true;
         public bool HasScalarOrSummaryValue => !IsPPtr && !string.IsNullOrEmpty(ValueText);
         public bool HasTypeHint => !string.IsNullOrEmpty(TypeHint);
-        public bool HasChildren => Children.Count > 0;
+        public bool HasDeferredChildren => Volatile.Read(ref _childrenLoader) != null && Volatile.Read(ref _childrenLoaded) == 0;
+        public bool HasChildren => _children.Count > 0 || HasDeferredChildren;
+        public bool CanLoadMore => IsLoadMoreNode && Volatile.Read(ref _loadMoreProvider) != null;
+
+        public bool IsLoadingChildren
+        {
+            get => _isLoadingChildren;
+            internal set
+            {
+                if (_isLoadingChildren == value)
+                {
+                    return;
+                }
+
+                _isLoadingChildren = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsLoadingChildren)));
+            }
+        }
+
+        internal void SetChildrenLoader(Func<CancellationToken, IReadOnlyList<AssetPropertyNode>> loader)
+        {
+            _childrenLoader = loader;
+            _childrenLoaded = 0;
+        }
+
+        internal void SetLoadMoreProvider(Func<CancellationToken, IReadOnlyList<AssetPropertyNode>> provider)
+        {
+            _loadMoreProvider = provider;
+        }
+
+        public bool EnsureChildrenMaterialized() => EnsureChildrenMaterialized(CancellationToken.None);
+
+        public bool EnsureChildrenMaterialized(CancellationToken cancellationToken)
+        {
+            var loader = Volatile.Read(ref _childrenLoader);
+            if (loader == null || Volatile.Read(ref _childrenLoaded) != 0)
+            {
+                return false;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var built = loader(cancellationToken);
+            var empty = Array.Empty<AssetPropertyNode>();
+            var previous = Interlocked.CompareExchange(ref _children, built, empty);
+            Volatile.Write(ref _childrenLoaded, 1);
+            Volatile.Write(ref _childrenLoader, null);
+            if (!ReferenceEquals(previous, empty))
+            {
+                return false;
+            }
+
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Children)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasChildren)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasDeferredChildren)));
+            return true;
+        }
+
+        internal IReadOnlyList<AssetPropertyNode> MaterializeChildrenSilently(CancellationToken cancellationToken = default)
+        {
+            var loader = Volatile.Read(ref _childrenLoader);
+            if (loader == null || Volatile.Read(ref _childrenLoaded) != 0)
+            {
+                return _children;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var built = loader(cancellationToken);
+            var empty = Array.Empty<AssetPropertyNode>();
+            var previous = Interlocked.CompareExchange(ref _children, built, empty);
+            if (ReferenceEquals(previous, empty))
+            {
+                Volatile.Write(ref _childrenLoaded, 1);
+                Volatile.Write(ref _childrenLoader, null);
+                return built;
+            }
+
+            Volatile.Write(ref _childrenLoaded, 1);
+            Volatile.Write(ref _childrenLoader, null);
+            return previous;
+        }
+
+        public IReadOnlyList<AssetPropertyNode> LoadMoreItems() => LoadMoreItems(CancellationToken.None);
+
+        public IReadOnlyList<AssetPropertyNode> LoadMoreItems(CancellationToken cancellationToken)
+        {
+            var provider = Interlocked.Exchange(ref _loadMoreProvider, null);
+            if (provider == null)
+            {
+                return Array.Empty<AssetPropertyNode>();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return provider(cancellationToken);
+        }
+
+        internal IReadOnlyList<AssetPropertyNode> PeekLoadMoreItems(CancellationToken cancellationToken = default)
+        {
+            var provider = Volatile.Read(ref _loadMoreProvider);
+            if (provider == null)
+            {
+                return Array.Empty<AssetPropertyNode>();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return provider(cancellationToken);
+        }
 
         public string PPtrDisplayLabel
         {
@@ -113,6 +234,8 @@ namespace AssetStudio.Avalonia.Services
                 TypeHint = TypeHint,
                 Path = Path,
                 PPtrTarget = PPtrTarget,
+                IsLoadMoreNode = IsLoadMoreNode,
+                RemainingCount = RemainingCount,
                 Children = children,
                 IsExpanded = isExpanded
             };
@@ -123,11 +246,20 @@ namespace AssetStudio.Avalonia.Services
     {
         public static readonly MonoBehaviourTreeBuildOptions Default = new();
 
-        public int MaxDepth { get; init; } = 16;
-        public int MaxArrayElements { get; init; } = 256;
-        public int MaxTotalNodes { get; init; } = 4096;
+        public int MaxDepth { get; init; } = int.MaxValue;
+        public int MaxArrayElements { get; init; } = int.MaxValue;
+        public int MaxTotalNodes { get; init; } = int.MaxValue;
         public int MaxStringPreviewLength { get; init; } = 512;
         public int InitialExpandDepth { get; init; } = 1;
+        public int ArrayPageSize { get; init; } = 256;
+        public int ObjectFieldPageSize { get; init; } = 256;
+        public bool EnableLazyPaging { get; init; } = true;
+
+        internal bool UseLazyPaging =>
+            EnableLazyPaging
+            && MaxDepth == int.MaxValue
+            && MaxArrayElements == int.MaxValue
+            && MaxTotalNodes == int.MaxValue;
     }
 
     public sealed class MonoBehaviourTreeBuildResult
@@ -168,20 +300,30 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var state = new BuildState(effectiveOptions, pptrResolver, cancellationToken);
-            var roots = new List<AssetPropertyNode>(Math.Min(fields.Count, effectiveOptions.MaxTotalNodes));
-
-            foreach (DictionaryEntry entry in fields)
+            var pageSize = Math.Max(1, effectiveOptions.ObjectFieldPageSize);
+            List<AssetPropertyNode> roots;
+            if (state.UseLazyPaging && fields.Count > pageSize)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!state.TryConsumeNodeBudget())
+                var snapshot = SnapshotDictionaryEntries(fields);
+                roots = BuildDictionaryEntriesPage(snapshot, parentPath: string.Empty, depth: 0, startIndex: 0, pageSize, state);
+            }
+            else
+            {
+                var initialCapacity = Math.Min(fields.Count, effectiveOptions.MaxTotalNodes == int.MaxValue ? Math.Min(fields.Count, pageSize) : effectiveOptions.MaxTotalNodes);
+                roots = new List<AssetPropertyNode>(initialCapacity);
+                foreach (DictionaryEntry entry in fields)
                 {
-                    state.WasTruncated = true;
-                    roots.Add(CreateTruncationNoticeNode("... (remaining root fields truncated due to node limit)"));
-                    break;
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!state.TryConsumeNodeBudget())
+                    {
+                        state.WasTruncated = true;
+                        roots.Add(CreateTruncationNoticeNode("... (remaining root fields truncated due to node limit)"));
+                        break;
+                    }
 
-                var key = entry.Key?.ToString() ?? string.Empty;
-                roots.Add(BuildNode(key, entry.Value, path: key, depth: 0, state));
+                    var key = entry.Key?.ToString() ?? string.Empty;
+                    roots.Add(BuildNode(key, entry.Value, path: key, depth: 0, state));
+                }
             }
 
             var summary = BuildSummaryText(roots.Count, state.TotalNodes, state.PPtrCount, state.WasTruncated);
@@ -220,20 +362,30 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var state = new BuildState(effectiveOptions, pptrResolver, cancellationToken);
-            List<AssetPropertyNode> roots = [with(capacity: Math.Min(fields.Count, effectiveOptions.MaxTotalNodes))];
-
-            foreach (var entry in fields)
+            var pageSize = Math.Max(1, effectiveOptions.ObjectFieldPageSize);
+            List<AssetPropertyNode> roots;
+            if (state.UseLazyPaging && fields.Count > pageSize)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!state.TryConsumeNodeBudget())
+                var snapshot = SnapshotTypedObjectEntries(fields);
+                roots = BuildTypedObjectEntriesPage(snapshot, parentPath: string.Empty, depth: 0, startIndex: 0, pageSize, state);
+            }
+            else
+            {
+                var initialCapacity = Math.Min(fields.Count, effectiveOptions.MaxTotalNodes == int.MaxValue ? Math.Min(fields.Count, pageSize) : effectiveOptions.MaxTotalNodes);
+                roots = [with(capacity: initialCapacity)];
+                foreach (var entry in fields)
                 {
-                    state.WasTruncated = true;
-                    roots.Add(CreateTruncationNoticeNode("... (remaining root fields truncated due to node limit)"));
-                    break;
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!state.TryConsumeNodeBudget())
+                    {
+                        state.WasTruncated = true;
+                        roots.Add(CreateTruncationNoticeNode("... (remaining root fields truncated due to node limit)"));
+                        break;
+                    }
 
-                var key = entry.Key ?? string.Empty;
-                roots.Add(BuildNodeTyped(key, entry.Value, path: key, depth: 0, state));
+                    var key = entry.Key ?? string.Empty;
+                    roots.Add(BuildNodeTyped(key, entry.Value, path: key, depth: 0, state));
+                }
             }
 
             var summary = BuildSummaryText(roots.Count, state.TotalNodes, state.PPtrCount, state.WasTruncated);
@@ -270,16 +422,7 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var result = new List<AssetPropertyNode>();
-            for (var i = 0; i < roots.Count; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var filtered = FilterNodeRecursive(roots[i], tokens, cancellationToken);
-                if (filtered != null)
-                {
-                    result.Add(filtered);
-                }
-            }
-
+            FilterNodeListInto(roots, tokens, result, cancellationToken);
             return result;
         }
 
@@ -447,7 +590,53 @@ namespace AssetStudio.Avalonia.Services
                 };
             }
 
-            List<AssetPropertyNode> children = [with(capacity: Math.Min(obj.Count, 64))];
+            var inlineSummary = TryFormatCompactStructSummary(obj)
+                ?? $"{{{obj.Count.ToString(CultureInfo.InvariantCulture)} {(obj.Count == 1 ? "field" : "fields")}}}";
+
+            if (state.ShouldDeferChildren(depth, obj.Count))
+            {
+                var deferredState = state.CreateDeferredState();
+                var capturedObj = obj;
+                var capturedPath = path;
+                var capturedDepth = depth;
+                var lazyNode = new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = inlineSummary,
+                    TypeHint = "Object",
+                    Path = path,
+                    IsExpanded = false
+                };
+                lazyNode.SetChildrenLoader(ct => BuildTypedObjectChildren(capturedObj, capturedPath, capturedDepth, deferredState.WithCancellationToken(ct)));
+                return lazyNode;
+            }
+
+            var children = BuildTypedObjectChildren(obj, path, depth, state);
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = inlineSummary,
+                TypeHint = "Object",
+                Path = path,
+                Children = children,
+                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 32
+            };
+        }
+
+        private static List<AssetPropertyNode> BuildTypedObjectChildren(
+            TypeTreeObject obj,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            var pageSize = Math.Max(1, state.Options.ObjectFieldPageSize);
+            if (state.UseLazyPaging && obj.Count > pageSize)
+            {
+                var snapshot = SnapshotTypedObjectEntries(obj);
+                return BuildTypedObjectEntriesPage(snapshot, path, depth + 1, startIndex: 0, pageSize, state);
+            }
+
+            List<AssetPropertyNode> children = [with(capacity: Math.Min(obj.Count, pageSize))];
             var processed = 0;
             foreach (var entry in obj)
             {
@@ -466,18 +655,7 @@ namespace AssetStudio.Avalonia.Services
                 processed++;
             }
 
-            var inlineSummary = TryFormatCompactStructSummary(obj)
-                ?? $"{{{obj.Count.ToString(CultureInfo.InvariantCulture)} {(obj.Count == 1 ? "field" : "fields")}}}";
-
-            return new AssetPropertyNode
-            {
-                Name = name,
-                ValueText = inlineSummary,
-                TypeHint = "Object",
-                Path = path,
-                Children = children,
-                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 32
-            };
+            return children;
         }
 
         private static AssetPropertyNode BuildTypedListNode(
@@ -496,6 +674,41 @@ namespace AssetStudio.Avalonia.Services
                     ValueText = "[... max depth reached]",
                     TypeHint = "Array",
                     Path = path
+                };
+            }
+
+            var countDisplay = list.Count.ToString(CultureInfo.InvariantCulture);
+            var summary = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]";
+            if (state.ShouldDeferChildren(depth, list.Count))
+            {
+                var deferredState = state.CreateDeferredState();
+                var capturedList = list;
+                var capturedPath = path;
+                var capturedDepth = depth;
+                var lazyNode = new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = summary,
+                    TypeHint = "Array",
+                    Path = path,
+                    IsExpanded = false
+                };
+                lazyNode.SetChildrenLoader(ct => BuildTypedListPage(capturedList, capturedPath, capturedDepth + 1, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                return lazyNode;
+            }
+
+            if (state.UseLazyPaging)
+            {
+                var pageSize = Math.Max(1, state.Options.ArrayPageSize);
+                var pagedChildren = BuildTypedListPage(list, path, depth + 1, startIndex: 0, pageSize, state);
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = summary,
+                    TypeHint = "Array",
+                    Path = path,
+                    Children = pagedChildren,
+                    IsExpanded = depth < state.Options.InitialExpandDepth && pagedChildren.Count > 0 && list.Count <= 16
                 };
             }
 
@@ -524,11 +737,10 @@ namespace AssetStudio.Avalonia.Services
                 children.Add(BuildNodeTyped(indexLabel, list[index], childPath, depth + 1, state));
             }
 
-            var countDisplay = list.Count.ToString(CultureInfo.InvariantCulture);
             return new AssetPropertyNode
             {
                 Name = name,
-                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                ValueText = summary,
                 TypeHint = "Array",
                 Path = path,
                 Children = children,
@@ -552,6 +764,41 @@ namespace AssetStudio.Avalonia.Services
                     ValueText = "[... max depth reached]",
                     TypeHint = "Array",
                     Path = path
+                };
+            }
+
+            var countDisplay = pairs.Count.ToString(CultureInfo.InvariantCulture);
+            var summary = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]";
+            if (state.ShouldDeferChildren(depth, pairs.Count))
+            {
+                var deferredState = state.CreateDeferredState();
+                var capturedPairs = pairs;
+                var capturedPath = path;
+                var capturedDepth = depth;
+                var lazyNode = new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = summary,
+                    TypeHint = "Array",
+                    Path = path,
+                    IsExpanded = false
+                };
+                lazyNode.SetChildrenLoader(ct => BuildTypedPairListPage(capturedPairs, capturedPath, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                return lazyNode;
+            }
+
+            if (state.UseLazyPaging)
+            {
+                var pageSize = Math.Max(1, state.Options.ArrayPageSize);
+                var pagedChildren = BuildTypedPairListPage(pairs, path, startIndex: 0, pageSize, state);
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = summary,
+                    TypeHint = "Array",
+                    Path = path,
+                    Children = pagedChildren,
+                    IsExpanded = depth < state.Options.InitialExpandDepth && pagedChildren.Count > 0 && pairs.Count <= 16
                 };
             }
 
@@ -588,11 +835,10 @@ namespace AssetStudio.Avalonia.Services
                 });
             }
 
-            var countDisplay = pairs.Count.ToString(CultureInfo.InvariantCulture);
             return new AssetPropertyNode
             {
                 Name = name,
-                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                ValueText = summary,
                 TypeHint = "Array",
                 Path = path,
                 Children = children,
@@ -620,6 +866,41 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var count = typedArray.Count;
+            var countDisplay = count.ToString(CultureInfo.InvariantCulture);
+            var summary = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]";
+            if (state.ShouldDeferChildren(depth, count))
+            {
+                var deferredState = state.CreateDeferredState();
+                var capturedArray = typedArray;
+                var capturedPath = path;
+                var capturedDepth = depth;
+                var lazyNode = new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = summary,
+                    TypeHint = "Array",
+                    Path = path,
+                    IsExpanded = false
+                };
+                lazyNode.SetChildrenLoader(ct => BuildTypedArrayPage(capturedArray, capturedPath, capturedDepth + 1, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                return lazyNode;
+            }
+
+            if (state.UseLazyPaging)
+            {
+                var pageSize = Math.Max(1, state.Options.ArrayPageSize);
+                var pagedChildren = BuildTypedArrayPage(typedArray, path, depth + 1, startIndex: 0, pageSize, state);
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = summary,
+                    TypeHint = "Array",
+                    Path = path,
+                    Children = pagedChildren,
+                    IsExpanded = depth < state.Options.InitialExpandDepth && pagedChildren.Count > 0 && count <= 16
+                };
+            }
+
             List<AssetPropertyNode> children = [with(capacity: Math.Min(count, state.Options.MaxArrayElements))];
             for (var index = 0; index < count; index++)
             {
@@ -642,29 +923,13 @@ namespace AssetStudio.Avalonia.Services
 
                 var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
                 var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
-                children.Add(typedArray switch
-                {
-                    int[] arr => CreateScalarNode(indexLabel, childPath, "int", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    uint[] arr => CreateScalarNode(indexLabel, childPath, "uint", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    float[] arr => CreateScalarNode(indexLabel, childPath, "float", arr[index].ToString("G7", CultureInfo.InvariantCulture)),
-                    double[] arr => CreateScalarNode(indexLabel, childPath, "double", arr[index].ToString("G15", CultureInfo.InvariantCulture)),
-                    short[] arr => CreateScalarNode(indexLabel, childPath, "short", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    ushort[] arr => CreateScalarNode(indexLabel, childPath, "ushort", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    long[] arr => CreateScalarNode(indexLabel, childPath, "long", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    ulong[] arr => CreateScalarNode(indexLabel, childPath, "ulong", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    sbyte[] arr => CreateScalarNode(indexLabel, childPath, "sbyte", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    bool[] arr => CreateScalarNode(indexLabel, childPath, "bool", arr[index] ? "true" : "false"),
-                    char[] arr => CreateScalarNode(indexLabel, childPath, "char", $"'{arr[index]}'"),
-                    Collection<byte> arr => CreateScalarNode(indexLabel, childPath, "byte", arr[index].ToString(CultureInfo.InvariantCulture)),
-                    _ => BuildNode(indexLabel, typedArray[index], childPath, depth + 1, state)
-                });
+                children.Add(BuildTypedArrayElementNode(typedArray, index, indexLabel, childPath, depth + 1, state));
             }
 
-            var countDisplay = count.ToString(CultureInfo.InvariantCulture);
             return new AssetPropertyNode
             {
                 Name = name,
-                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                ValueText = summary,
                 TypeHint = "Array",
                 Path = path,
                 Children = children,
@@ -692,7 +957,43 @@ namespace AssetStudio.Avalonia.Services
                 };
             }
 
-            List<AssetPropertyNode> children = [with(capacity: knownCount.HasValue ? Math.Min(knownCount.Value, state.Options.MaxArrayElements) : 16)];
+            if (enumerable is TypeTreeZeroByteCollection zero && state.UseLazyPaging)
+            {
+                var zeroCount = zero.Count;
+                var zeroCountDisplay = zeroCount.ToString(CultureInfo.InvariantCulture);
+                var zeroSummary = $"[{zeroCountDisplay} {(zeroCountDisplay == "1" ? "item" : "items")}]";
+                if (state.ShouldDeferChildren(depth, zeroCount))
+                {
+                    var deferredState = state.CreateDeferredState();
+                    var capturedZero = zero;
+                    var capturedPath = path;
+                    var capturedDepth = depth;
+                    var lazyNode = new AssetPropertyNode
+                    {
+                        Name = name,
+                        ValueText = zeroSummary,
+                        TypeHint = "Array",
+                        Path = path,
+                        IsExpanded = false
+                    };
+                    lazyNode.SetChildrenLoader(ct => BuildZeroByteCollectionPage(capturedZero, capturedPath, capturedDepth + 1, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                    return lazyNode;
+                }
+
+                var pageSize = Math.Max(1, state.Options.ArrayPageSize);
+                var pagedZero = BuildZeroByteCollectionPage(zero, path, depth + 1, 0, pageSize, state);
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = zeroSummary,
+                    TypeHint = "Array",
+                    Path = path,
+                    Children = pagedZero,
+                    IsExpanded = depth < state.Options.InitialExpandDepth && pagedZero.Count > 0 && zeroCount <= 16
+                };
+            }
+
+            List<AssetPropertyNode> children = [with(capacity: knownCount.HasValue ? Math.Min(knownCount.Value, state.Options.MaxArrayElements == int.MaxValue ? Math.Max(1, state.Options.ArrayPageSize) : state.Options.MaxArrayElements) : 16)];
             var index = 0;
             var truncatedByCount = false;
 
@@ -811,28 +1112,28 @@ namespace AssetStudio.Avalonia.Services
                     };
                 }
 
-                var children = new List<AssetPropertyNode>(Math.Min(dict.Count, 64));
-                var processed = 0;
-                foreach (DictionaryEntry entry in dict)
-                {
-                    state.CancellationToken.ThrowIfCancellationRequested();
-                    if (!state.TryConsumeNodeBudget())
-                    {
-                        state.WasTruncated = true;
-                        var remaining = dict.Count - processed;
-                        children.Add(CreateTruncationNoticeNode($"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated)"));
-                        break;
-                    }
-
-                    var childKey = entry.Key?.ToString() ?? string.Empty;
-                    var childPath = string.IsNullOrEmpty(path) ? childKey : $"{path}.{childKey}";
-                    children.Add(BuildNode(childKey, entry.Value, childPath, depth + 1, state));
-                    processed++;
-                }
-
                 var inlineSummary = TryFormatCompactStructSummary(dict)
                     ?? $"{{{dict.Count.ToString(CultureInfo.InvariantCulture)} {(dict.Count == 1 ? "field" : "fields")}}}";
 
+                if (state.ShouldDeferChildren(depth, dict.Count))
+                {
+                    var deferredState = state.CreateDeferredState();
+                    var capturedDict = dict;
+                    var capturedPath = path;
+                    var capturedDepth = depth;
+                    var lazyNode = new AssetPropertyNode
+                    {
+                        Name = name,
+                        ValueText = inlineSummary,
+                        TypeHint = "Object",
+                        Path = path,
+                        IsExpanded = false
+                    };
+                    lazyNode.SetChildrenLoader(ct => BuildDictionaryChildren(capturedDict, capturedPath, capturedDepth, deferredState.WithCancellationToken(ct)));
+                    return lazyNode;
+                }
+
+                var children = BuildDictionaryChildren(dict, path, depth, state);
                 return new AssetPropertyNode
                 {
                     Name = name,
@@ -880,6 +1181,114 @@ namespace AssetStudio.Avalonia.Services
                         ValueText = "[... max depth reached]",
                         TypeHint = "Array",
                         Path = path
+                    };
+                }
+
+                if (state.UseLazyPaging)
+                {
+                    if (value is TypeTreeZeroByteCollection zero)
+                    {
+                        var zeroCount = zero.Count;
+                        var zeroCountDisplay = zeroCount.ToString(CultureInfo.InvariantCulture);
+                        var zeroSummary = $"[{zeroCountDisplay} {(zeroCountDisplay == "1" ? "item" : "items")}]";
+                        if (state.ShouldDeferChildren(depth, zeroCount))
+                        {
+                            var deferredState = state.CreateDeferredState();
+                            var capturedZero = zero;
+                            var capturedPath = path;
+                            var capturedDepth = depth;
+                            var lazyZero = new AssetPropertyNode
+                            {
+                                Name = name,
+                                ValueText = zeroSummary,
+                                TypeHint = "Array",
+                                Path = path,
+                                IsExpanded = false
+                            };
+                            lazyZero.SetChildrenLoader(ct => BuildZeroByteCollectionPage(capturedZero, capturedPath, capturedDepth + 1, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                            return lazyZero;
+                        }
+
+                        var pagedZero = BuildZeroByteCollectionPage(zero, path, depth + 1, 0, Math.Max(1, state.Options.ArrayPageSize), state);
+                        return new AssetPropertyNode
+                        {
+                            Name = name,
+                            ValueText = zeroSummary,
+                            TypeHint = "Array",
+                            Path = path,
+                            Children = pagedZero,
+                            IsExpanded = depth < state.Options.InitialExpandDepth && pagedZero.Count > 0 && zeroCount <= 16
+                        };
+                    }
+
+                    if (value is IList list)
+                    {
+                        var listCount = list.Count;
+                        var listCountDisplay = listCount.ToString(CultureInfo.InvariantCulture);
+                        var listSummary = $"[{listCountDisplay} {(listCountDisplay == "1" ? "item" : "items")}]";
+                        if (state.ShouldDeferChildren(depth, listCount))
+                        {
+                            var deferredState = state.CreateDeferredState();
+                            var capturedList = list;
+                            var capturedPath = path;
+                            var capturedDepth = depth;
+                            var lazyList = new AssetPropertyNode
+                            {
+                                Name = name,
+                                ValueText = listSummary,
+                                TypeHint = "Array",
+                                Path = path,
+                                IsExpanded = false
+                            };
+                            lazyList.SetChildrenLoader(ct => BuildListPage(capturedList, capturedPath, capturedDepth + 1, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                            return lazyList;
+                        }
+
+                        var pagedList = BuildListPage(list, path, depth + 1, 0, Math.Max(1, state.Options.ArrayPageSize), state);
+                        return new AssetPropertyNode
+                        {
+                            Name = name,
+                            ValueText = listSummary,
+                            TypeHint = "Array",
+                            Path = path,
+                            Children = pagedList,
+                            IsExpanded = depth < state.Options.InitialExpandDepth && pagedList.Count > 0 && listCount <= 16
+                        };
+                    }
+
+                    var enumKnownCount = value is ICollection enumCol ? enumCol.Count : (int?)null;
+                    var enumSummary = enumKnownCount.HasValue
+                        ? $"[{enumKnownCount.Value.ToString(CultureInfo.InvariantCulture)} {(enumKnownCount.Value == 1 ? "item" : "items")}]"
+                        : "[items]";
+                    var pageSize = Math.Max(1, state.Options.ArrayPageSize);
+                    if (state.ShouldDeferChildren(depth, enumKnownCount ?? 1))
+                    {
+                        var deferredState = state.CreateDeferredState();
+                        var capturedEnum = enumerable;
+                        var capturedPath = path;
+                        var capturedDepth = depth;
+                        var capturedCount = enumKnownCount;
+                        var lazyEnum = new AssetPropertyNode
+                        {
+                            Name = name,
+                            ValueText = enumSummary,
+                            TypeHint = "Array",
+                            Path = path,
+                            IsExpanded = false
+                        };
+                        lazyEnum.SetChildrenLoader(ct => BuildEnumerablePage(capturedEnum, capturedCount, capturedPath, capturedDepth + 1, 0, Math.Max(1, deferredState.Options.ArrayPageSize), deferredState.WithCancellationToken(ct)));
+                        return lazyEnum;
+                    }
+
+                    var pagedEnum = BuildEnumerablePage(enumerable, enumKnownCount, path, depth + 1, 0, pageSize, state);
+                    return new AssetPropertyNode
+                    {
+                        Name = name,
+                        ValueText = enumSummary,
+                        TypeHint = "Array",
+                        Path = path,
+                        Children = pagedEnum,
+                        IsExpanded = depth < state.Options.InitialExpandDepth && pagedEnum.Count > 0 && (enumKnownCount ?? int.MaxValue) <= 16
                     };
                 }
 
@@ -1019,6 +1428,45 @@ namespace AssetStudio.Avalonia.Services
             };
         }
 
+        private static void FilterNodeListInto(
+            IReadOnlyList<AssetPropertyNode> nodes,
+            string[] tokens,
+            List<AssetPropertyNode> output,
+            CancellationToken cancellationToken)
+        {
+            var currentPage = nodes;
+            while (currentPage.Count > 0)
+            {
+                AssetPropertyNode? pendingLoadMore = null;
+                for (var i = 0; i < currentPage.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var item = currentPage[i];
+                    if (item.IsLoadMoreNode)
+                    {
+                        if (item.CanLoadMore)
+                        {
+                            pendingLoadMore = item;
+                        }
+                        continue;
+                    }
+
+                    var filteredChild = FilterNodeRecursive(item, tokens, cancellationToken);
+                    if (filteredChild != null)
+                    {
+                        output.Add(filteredChild);
+                    }
+                }
+
+                if (pendingLoadMore == null)
+                {
+                    break;
+                }
+
+                currentPage = pendingLoadMore.PeekLoadMoreItems(cancellationToken);
+            }
+        }
+
         private static AssetPropertyNode? FilterNodeRecursive(
             AssetPropertyNode node,
             string[] tokens,
@@ -1026,35 +1474,439 @@ namespace AssetStudio.Avalonia.Services
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (node.IsLoadMoreNode)
+            {
+                return null;
+            }
+
             var nodeMatches = MatchesAllTokens(node, tokens);
-            if (!node.HasChildren)
+            var children = node.HasDeferredChildren ? node.MaterializeChildrenSilently(cancellationToken) : node.Children;
+            if (children.Count == 0)
             {
                 return nodeMatches ? node : null;
             }
 
-            List<AssetPropertyNode>? matchedChildren = null;
-            var children = node.Children;
-            for (var i = 0; i < children.Count; i++)
-            {
-                var filteredChild = FilterNodeRecursive(children[i], tokens, cancellationToken);
-                if (filteredChild != null)
-                {
-                    matchedChildren ??= new List<AssetPropertyNode>();
-                    matchedChildren.Add(filteredChild);
-                }
-            }
-
-            if (matchedChildren != null && matchedChildren.Count > 0)
+            List<AssetPropertyNode> matchedChildren = new();
+            FilterNodeListInto(children, tokens, matchedChildren, cancellationToken);
+            if (matchedChildren.Count > 0)
             {
                 return node.CloneWith(matchedChildren, isExpanded: true);
             }
 
             if (nodeMatches)
             {
-                return node.CloneWith(node.Children, isExpanded: node.IsExpanded);
+                return node.CloneWith(children, isExpanded: node.IsExpanded);
             }
 
             return null;
+        }
+
+        private static List<AssetPropertyNode> BuildDictionaryChildren(
+            IDictionary dict,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            var pageSize = Math.Max(1, state.Options.ObjectFieldPageSize);
+            if (state.UseLazyPaging && dict.Count > pageSize)
+            {
+                var snapshot = SnapshotDictionaryEntries(dict);
+                return BuildDictionaryEntriesPage(snapshot, path, depth + 1, startIndex: 0, pageSize, state);
+            }
+
+            var children = new List<AssetPropertyNode>(Math.Min(dict.Count, pageSize));
+            var processed = 0;
+            foreach (DictionaryEntry entry in dict)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.WasTruncated = true;
+                    var remaining = dict.Count - processed;
+                    children.Add(CreateTruncationNoticeNode($"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated)"));
+                    break;
+                }
+
+                var childKey = entry.Key?.ToString() ?? string.Empty;
+                var childPath = string.IsNullOrEmpty(path) ? childKey : $"{path}.{childKey}";
+                children.Add(BuildNode(childKey, entry.Value, childPath, depth + 1, state));
+                processed++;
+            }
+
+            return children;
+        }
+
+        private static KeyValuePair<string, object?>[] SnapshotDictionaryEntries(IDictionary dict)
+        {
+            var entries = new KeyValuePair<string, object?>[dict.Count];
+            var i = 0;
+            foreach (DictionaryEntry entry in dict)
+            {
+                if (i >= entries.Length)
+                {
+                    break;
+                }
+
+                entries[i++] = new KeyValuePair<string, object?>(entry.Key?.ToString() ?? string.Empty, entry.Value);
+            }
+
+            if (i < entries.Length)
+            {
+                Array.Resize(ref entries, i);
+            }
+
+            return entries;
+        }
+
+        private static KeyValuePair<string, TypeTreeValue>[] SnapshotTypedObjectEntries(TypeTreeObject obj)
+        {
+            var entries = new KeyValuePair<string, TypeTreeValue>[obj.Count];
+            var i = 0;
+            foreach (var entry in obj)
+            {
+                if (i >= entries.Length)
+                {
+                    break;
+                }
+
+                entries[i++] = new KeyValuePair<string, TypeTreeValue>(entry.Key ?? string.Empty, entry.Value);
+            }
+
+            if (i < entries.Length)
+            {
+                Array.Resize(ref entries, i);
+            }
+
+            return entries;
+        }
+
+        private static List<AssetPropertyNode> BuildDictionaryEntriesPage(
+            KeyValuePair<string, object?>[] entries,
+            string parentPath,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var end = Math.Min(entries.Length, startIndex + pageSize);
+            var remaining = entries.Length - end;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            for (var i = startIndex; i < end; i++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var childKey = entries[i].Key;
+                var childPath = string.IsNullOrEmpty(parentPath) ? childKey : $"{parentPath}.{childKey}";
+                result.Add(BuildNode(childKey, entries[i].Value, childPath, depth, state));
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more fields ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildDictionaryEntriesPage(entries, parentPath, depth, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static List<AssetPropertyNode> BuildTypedObjectEntriesPage(
+            KeyValuePair<string, TypeTreeValue>[] entries,
+            string parentPath,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var end = Math.Min(entries.Length, startIndex + pageSize);
+            var remaining = entries.Length - end;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            for (var i = startIndex; i < end; i++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var childKey = entries[i].Key;
+                var childPath = string.IsNullOrEmpty(parentPath) ? childKey : $"{parentPath}.{childKey}";
+                result.Add(BuildNodeTyped(childKey, entries[i].Value, childPath, depth, state));
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more fields ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildTypedObjectEntriesPage(entries, parentPath, depth, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static List<AssetPropertyNode> BuildTypedListPage(
+            List<TypeTreeValue> list,
+            string path,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var end = Math.Min(list.Count, startIndex + pageSize);
+            var remaining = list.Count - end;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            for (var index = startIndex; index < end; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                result.Add(BuildNodeTyped(indexLabel, list[index], childPath, depth, state));
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more items ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildTypedListPage(list, path, depth, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static List<AssetPropertyNode> BuildTypedPairListPage(
+            List<KeyValuePair<TypeTreeValue, TypeTreeValue>> pairs,
+            string path,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var end = Math.Min(pairs.Count, startIndex + pageSize);
+            var remaining = pairs.Count - end;
+            var pairTypeHint = typeof(KeyValuePair<object, object>).Name;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            for (var index = startIndex; index < end; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                var pair = pairs[index];
+                result.Add(new AssetPropertyNode
+                {
+                    Name = indexLabel,
+                    ValueText = $"[{FormatLegacyPairComponent(pair.Key)}, {FormatLegacyPairComponent(pair.Value)}]",
+                    TypeHint = pairTypeHint,
+                    Path = childPath
+                });
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more items ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildTypedPairListPage(pairs, path, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static List<AssetPropertyNode> BuildTypedArrayPage(
+            IList typedArray,
+            string path,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var end = Math.Min(typedArray.Count, startIndex + pageSize);
+            var remaining = typedArray.Count - end;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            for (var index = startIndex; index < end; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                result.Add(BuildTypedArrayElementNode(typedArray, index, indexLabel, childPath, depth, state));
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more items ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildTypedArrayPage(typedArray, path, depth, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static AssetPropertyNode BuildTypedArrayElementNode(
+            IList typedArray,
+            int index,
+            string indexLabel,
+            string childPath,
+            int depth,
+            BuildState state) =>
+            typedArray switch
+            {
+                int[] arr => CreateScalarNode(indexLabel, childPath, "int", arr[index].ToString(CultureInfo.InvariantCulture)),
+                uint[] arr => CreateScalarNode(indexLabel, childPath, "uint", arr[index].ToString(CultureInfo.InvariantCulture)),
+                float[] arr => CreateScalarNode(indexLabel, childPath, "float", arr[index].ToString("G7", CultureInfo.InvariantCulture)),
+                double[] arr => CreateScalarNode(indexLabel, childPath, "double", arr[index].ToString("G15", CultureInfo.InvariantCulture)),
+                short[] arr => CreateScalarNode(indexLabel, childPath, "short", arr[index].ToString(CultureInfo.InvariantCulture)),
+                ushort[] arr => CreateScalarNode(indexLabel, childPath, "ushort", arr[index].ToString(CultureInfo.InvariantCulture)),
+                long[] arr => CreateScalarNode(indexLabel, childPath, "long", arr[index].ToString(CultureInfo.InvariantCulture)),
+                ulong[] arr => CreateScalarNode(indexLabel, childPath, "ulong", arr[index].ToString(CultureInfo.InvariantCulture)),
+                sbyte[] arr => CreateScalarNode(indexLabel, childPath, "sbyte", arr[index].ToString(CultureInfo.InvariantCulture)),
+                bool[] arr => CreateScalarNode(indexLabel, childPath, "bool", arr[index] ? "true" : "false"),
+                char[] arr => CreateScalarNode(indexLabel, childPath, "char", $"'{arr[index]}'"),
+                Collection<byte> arr => CreateScalarNode(indexLabel, childPath, "byte", arr[index].ToString(CultureInfo.InvariantCulture)),
+                _ => BuildNode(indexLabel, typedArray[index], childPath, depth, state)
+            };
+
+        private static List<AssetPropertyNode> BuildListPage(
+            IList list,
+            string path,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var end = Math.Min(list.Count, startIndex + pageSize);
+            var remaining = list.Count - end;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            for (var index = startIndex; index < end; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                result.Add(BuildNode(indexLabel, list[index], childPath, depth, state));
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more items ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildListPage(list, path, depth, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static List<AssetPropertyNode> BuildZeroByteCollectionPage(
+            TypeTreeZeroByteCollection collection,
+            string path,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var total = collection.Count;
+            var end = Math.Min(total, startIndex + pageSize);
+            var remaining = total - end;
+            var result = new List<AssetPropertyNode>(Math.Max(0, end - startIndex) + (remaining > 0 ? 1 : 0));
+            var sample = collection.Element;
+
+            for (var index = startIndex; index < end; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                state.TryConsumeNodeBudget();
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                result.Add(BuildNode(indexLabel, sample, childPath, depth, state));
+            }
+
+            if (remaining > 0)
+            {
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: $"Load more items ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)...",
+                    remaining: remaining,
+                    provider: ct => BuildZeroByteCollectionPage(collection, path, depth, end, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static List<AssetPropertyNode> BuildEnumerablePage(
+            IEnumerable enumerable,
+            int? knownCount,
+            string path,
+            int depth,
+            int startIndex,
+            int pageSize,
+            BuildState state)
+        {
+            var result = new List<AssetPropertyNode>(pageSize + 1);
+            var currentIndex = 0;
+            var taken = 0;
+            var hasMore = false;
+            foreach (var elem in enumerable)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                if (currentIndex < startIndex)
+                {
+                    currentIndex++;
+                    continue;
+                }
+
+                if (taken >= pageSize)
+                {
+                    hasMore = true;
+                    break;
+                }
+
+                state.TryConsumeNodeBudget();
+                var indexLabel = $"[{currentIndex.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                result.Add(BuildNode(indexLabel, elem, childPath, depth, state));
+                currentIndex++;
+                taken++;
+            }
+
+            if (hasMore)
+            {
+                var nextStart = startIndex + taken;
+                var remaining = knownCount.HasValue ? Math.Max(0, knownCount.Value - nextStart) : 0;
+                var label = knownCount.HasValue
+                    ? $"Load more items ({remaining.ToString("N0", CultureInfo.InvariantCulture)} remaining)..."
+                    : "Load more items...";
+                var nextState = state.CreateDeferredState();
+                result.Add(CreateLoadMoreNode(
+                    label: label,
+                    remaining: remaining,
+                    provider: ct => BuildEnumerablePage(enumerable, knownCount, path, depth, nextStart, pageSize, nextState.WithCancellationToken(ct))));
+            }
+
+            return result;
+        }
+
+        private static AssetPropertyNode CreateLoadMoreNode(
+            string label,
+            int remaining,
+            Func<CancellationToken, IReadOnlyList<AssetPropertyNode>> provider)
+        {
+            var node = new AssetPropertyNode
+            {
+                Name = "...",
+                ValueText = label,
+                TypeHint = "load-more",
+                Path = string.Empty,
+                IsLoadMoreNode = true,
+                RemainingCount = remaining
+            };
+            node.SetLoadMoreProvider(provider);
+            return node;
         }
 
         private static bool MatchesAllTokens(AssetPropertyNode node, string[] tokens)
@@ -1438,12 +2290,28 @@ namespace AssetStudio.Avalonia.Services
             public MonoBehaviourTreeBuildOptions Options { get; }
             public Func<int, long, AssetReferenceItem?>? PPtrResolver { get; }
             public CancellationToken CancellationToken { get; }
+            public bool UseLazyPaging => Options.UseLazyPaging;
             public int TotalNodes { get; private set; }
             public int PPtrCount { get; set; }
             public bool WasTruncated { get; set; }
 
+            public bool ShouldDeferChildren(int depth, int childCount) =>
+                UseLazyPaging && childCount > 0 && depth >= Math.Max(Options.InitialExpandDepth, 1);
+
+            public BuildState CreateDeferredState() =>
+                new(Options, PPtrResolver, CancellationToken.None);
+
+            public BuildState WithCancellationToken(CancellationToken cancellationToken) =>
+                cancellationToken == CancellationToken ? this : new BuildState(Options, PPtrResolver, cancellationToken);
+
             public bool TryConsumeNodeBudget()
             {
+                if (Options.MaxTotalNodes == int.MaxValue)
+                {
+                    TotalNodes++;
+                    return true;
+                }
+
                 if (TotalNodes >= Options.MaxTotalNodes)
                 {
                     return false;

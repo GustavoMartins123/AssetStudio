@@ -77,6 +77,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public int Depth { get; }
         internal int NextPageStartIndex { get; }
         internal bool ChildrenMaterialized { get; set; }
+        internal bool ChildrenLoading { get; set; }
         internal int[]? EntryIndices { get; set; }
         internal bool IsFallbackRootFolder { get; set; }
 

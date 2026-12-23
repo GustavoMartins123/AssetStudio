@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Avalonia.ViewModels;
+using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
@@ -33,6 +35,7 @@ public partial class MainWindow
         if (IsWindowClosingOrClosed) return;
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         PreviewSession.ClearMonoBehaviourTree();
+        PreviewSession.ClearFlatMonoBehaviourNodes();
         PreviewSession.ActivateSurface(PreviewSurfaceKind.MonoBehaviour, assetItem, isLoading: true, loadingStatusText: $"Loading MonoBehaviour preview: {assetItem.Name}...");
         PreviewSession.TextContent = "Loading MonoBehaviour preview...";
         TextPreviewBox.Text = PreviewSession.TextContent;
@@ -69,7 +72,19 @@ public partial class MainWindow
         Dispatcher.UIThread.Post(() =>
         {
             if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
-            PreviewSession.ShowMonoBehaviourTree(assetItem, prepared.TreeResult, prepared.FullJsonText, prepared.DisplayJsonText);
+            if (prepared.DeferredJsonFactory != null)
+            {
+                PreviewSession.ShowMonoBehaviourTreeDeferredJson(assetItem, prepared.TreeResult, prepared.DeferredJsonFactory);
+            }
+            else
+            {
+                PreviewSession.ShowMonoBehaviourTreeDeferredJson(
+                    assetItem,
+                    prepared.TreeResult,
+                    deferredJsonFactory: null,
+                    precomputedFullJson: prepared.FullJsonText,
+                    precomputedDisplayJson: prepared.DisplayJsonText);
+            }
             TextPreviewBox.Text = string.Empty;
             TextPreviewBox.IsVisible = false;
             PreviewLabel.IsVisible = false;
@@ -124,5 +139,53 @@ public partial class MainWindow
             PreviewLabel.IsVisible = truncatedText == null && ViewModel.Options.DisplayInfo;
             StatusStripUpdate(statusMessage);
         });
+    }
+
+    private void MonoBehaviourTreeView_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (MonoBehaviourTreeView?.SelectedItem is FlatMonoBehaviourNodeViewModel { IsLoadMoreNode: true, CanLoadMore: true } loadMoreRow)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!IsWindowClosingOrClosed)
+                {
+                    PreviewSession.LoadMoreMonoBehaviourItems(loadMoreRow);
+                }
+            });
+        }
+    }
+
+    private void MonoBehaviourTreeView_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (IsWindowClosingOrClosed || e.Handled)
+        {
+            return;
+        }
+
+        if (MonoBehaviourTreeView?.SelectedItem is not FlatMonoBehaviourNodeViewModel row)
+        {
+            return;
+        }
+
+        if (row.IsLoadMoreNode && row.CanLoadMore && e.Key is Key.Enter or Key.Space)
+        {
+            PreviewSession.LoadMoreMonoBehaviourItems(row);
+            e.Handled = true;
+        }
+        else if (row.HasExpandableChildren && e.Key == Key.Right && !row.IsExpanded)
+        {
+            row.IsExpanded = true;
+            e.Handled = true;
+        }
+        else if (row.HasExpandableChildren && e.Key == Key.Left && row.IsExpanded)
+        {
+            row.IsExpanded = false;
+            e.Handled = true;
+        }
     }
 }

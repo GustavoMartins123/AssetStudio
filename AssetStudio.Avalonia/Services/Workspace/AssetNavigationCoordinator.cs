@@ -505,14 +505,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
             _host.PrioritizeUserInteraction();
             sceneRootNode.IsSceneLoading = true;
-            sceneRootNode.ReplaceChildren(new[]
-            {
-                new GameObjectNode
-                {
-                    Name = SceneHierarchyBuilderService.LazyLoadingPlaceholderText,
-                    IsPlaceholder = true
-                }
-            });
+            UpdateOrReplaceSinglePlaceholder(sceneRootNode, SceneHierarchyBuilderService.LazyLoadingPlaceholderText);
             _host.SceneHierarchy.NotifySceneNodeStateChanged();
             _host.StatusStripUpdate($"Loading scene hierarchy '{descriptor.Name}'...");
 
@@ -647,14 +640,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                         var message = !string.IsNullOrWhiteSpace(expansionResult.ErrorMessage)
                             ? $"({expansionResult.ErrorMessage})"
                             : "(No GameObjects in scene)";
-                        sceneRootNode.ReplaceChildren(new[]
-                        {
-                            new GameObjectNode
-                            {
-                                Name = message,
-                                IsPlaceholder = true
-                            }
-                        });
+                        UpdateOrReplaceSinglePlaceholder(sceneRootNode, message);
                         sceneRootNode.IsSceneLoaded = true;
                         TrackAndEnforceHydratedLazySceneCap(sceneRootNode, expansionResult.LoadedSceneFiles);
                         _host.StatusStripUpdate($"Scene '{descriptor.Name}': {expansionResult.ErrorMessage}");
@@ -670,14 +656,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                     if (!_host.IsClosingOrClosed && !sceneRootNode.IsSceneLoaded)
                     {
                         sceneRootNode.IsSceneLoading = false;
-                        sceneRootNode.ReplaceChildren(new[]
-                        {
-                            new GameObjectNode
-                            {
-                                Name = SceneHierarchyBuilderService.LazyExpandPlaceholderText,
-                                IsPlaceholder = true
-                            }
-                        });
+                        UpdateOrReplaceSinglePlaceholder(sceneRootNode, SceneHierarchyBuilderService.LazyExpandPlaceholderText);
                         _host.SceneHierarchy.NotifySceneNodeStateChanged();
                     }
                 });
@@ -691,14 +670,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                     {
                         sceneRootNode.IsSceneLoading = false;
                         sceneRootNode.IsSceneLoaded = true;
-                        sceneRootNode.ReplaceChildren(new[]
-                        {
-                            new GameObjectNode
-                            {
-                                Name = $"(Failed to load: {ex.Message})",
-                                IsPlaceholder = true
-                            }
-                        });
+                        UpdateOrReplaceSinglePlaceholder(sceneRootNode, $"(Failed to load: {ex.Message})");
                         _host.SceneHierarchy.NotifySceneNodeStateChanged();
                         _host.StatusStripUpdate($"Failed to load scene '{descriptor.Name}': {ex.Message}");
                     }
@@ -1026,7 +998,16 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
             if (selectedNode.IsLoadMoreNode)
             {
-                _host.SceneHierarchy.TryLoadMoreContainerNodes(selectedNode);
+                if (_host.SceneHierarchy.PreferAsyncContainerMaterialization)
+                {
+                    AsyncTaskObserver.Observe(
+                        _host.SceneHierarchy.TryLoadMoreContainerNodesAsync(selectedNode),
+                        "load-more-container-nodes");
+                }
+                else
+                {
+                    _host.SceneHierarchy.TryLoadMoreContainerNodes(selectedNode);
+                }
                 return;
             }
 
@@ -1534,6 +1515,24 @@ namespace AssetStudio.Avalonia.Services.Workspace
             }
 
             return result;
+        }
+
+        private static void UpdateOrReplaceSinglePlaceholder(GameObjectNode sceneRootNode, string text)
+        {
+            if (sceneRootNode.ChildCount == 1 && sceneRootNode.Children[0].IsPlaceholder)
+            {
+                sceneRootNode.Children[0].UpdatePlaceholderText(text);
+                return;
+            }
+
+            sceneRootNode.ReplaceChildren(new[]
+            {
+                new GameObjectNode
+                {
+                    Name = text,
+                    IsPlaceholder = true
+                }
+            });
         }
 
         public static AssetReferenceItem CreateContainerReference(ContainerTreeNode node)

@@ -87,6 +87,7 @@ public partial class MainWindow
         }
 
         _sceneHierarchyHandlersWired = true;
+        SceneHierarchy.PreferAsyncContainerMaterialization = true;
         SceneHierarchy.ModeActivatedAsync = mode => AssetNavigation.OnSceneHierarchyModeActivatedAsync(mode, treeSearch?.Text);
         SceneHierarchy.ExpandLazySceneHandlerAsync = ExpandLazySceneNodeAsync;
         SceneHierarchy.RefreshHandlerAsync = () => AssetNavigation.RefreshActiveSceneHierarchyModeAsync(treeSearch?.Text);
@@ -103,6 +104,8 @@ public partial class MainWindow
         SceneHierarchy.VisibleNodesRebuilt += OnSceneHierarchyVisibleNodesRebuilt;
         SceneHierarchy.VisibleContainerNodesRebuilding += OnContainerHierarchyVisibleNodesRebuilding;
         SceneHierarchy.VisibleContainerNodesRebuilt += OnContainerHierarchyVisibleNodesRebuilt;
+        SceneTreeView?.AddHandler(InputElement.PointerPressedEvent, OnSceneTreeViewPointerPressed, handledEventsToo: true);
+        ContainersTreeView?.AddHandler(InputElement.PointerPressedEvent, OnContainersTreeViewPointerPressed, handledEventsToo: true);
     }
 
     private void UnwireSceneHierarchyViewModelHandlers()
@@ -113,11 +116,87 @@ public partial class MainWindow
         }
 
         _sceneHierarchyHandlersWired = false;
+        SceneHierarchy.PreferAsyncContainerMaterialization = false;
+        SceneTreeView?.RemoveHandler(InputElement.PointerPressedEvent, OnSceneTreeViewPointerPressed);
+        ContainersTreeView?.RemoveHandler(InputElement.PointerPressedEvent, OnContainersTreeViewPointerPressed);
         SceneHierarchy.VisibleNodesRebuilding -= OnSceneHierarchyVisibleNodesRebuilding;
         SceneHierarchy.VisibleNodesRebuilt -= OnSceneHierarchyVisibleNodesRebuilt;
         SceneHierarchy.VisibleContainerNodesRebuilding -= OnContainerHierarchyVisibleNodesRebuilding;
         SceneHierarchy.VisibleContainerNodesRebuilt -= OnContainerHierarchyVisibleNodesRebuilt;
         SceneHierarchy.ClearHandlers();
+        _uiVirtualizationState.SceneTreeScrollViewer = null;
+        _uiVirtualizationState.ContainersTreeScrollViewer = null;
+    }
+
+    private void OnSceneTreeViewPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (IsWindowClosingOrClosed || SceneTreeView == null)
+        {
+            return;
+        }
+
+        if (!e.GetCurrentPoint(SceneTreeView).Properties.IsRightButtonPressed)
+        {
+            return;
+        }
+
+        if (e.Source is Visual visual)
+        {
+            var item = visual.FindAncestorOfType<ListBoxItem>();
+            if (item?.DataContext is GameObjectNode node)
+            {
+                if (!ReferenceEquals(SceneTreeView.SelectedItem, node))
+                {
+                    SceneTreeView.SelectedItem = node;
+                }
+
+                SceneHierarchy.SelectedNode = node;
+            }
+        }
+    }
+
+    private void OnContainersTreeViewPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (IsWindowClosingOrClosed || ContainersTreeView == null)
+        {
+            return;
+        }
+
+        if (!e.GetCurrentPoint(ContainersTreeView).Properties.IsRightButtonPressed)
+        {
+            return;
+        }
+
+        if (e.Source is Visual visual)
+        {
+            var item = visual.FindAncestorOfType<ListBoxItem>();
+            if (item?.DataContext is ContainerTreeNode node)
+            {
+                if (!ReferenceEquals(ContainersTreeView.SelectedItem, node))
+                {
+                    ContainersTreeView.SelectedItem = node;
+                }
+
+                SceneHierarchy.SelectedContainerNode = node;
+            }
+        }
+    }
+
+    private ScrollViewer? GetCachedScrollViewer(ListBox? listBox, ref ScrollViewer? cache)
+    {
+        if (listBox == null)
+        {
+            cache = null;
+            return null;
+        }
+
+        if (cache != null && cache.IsAttachedToVisualTree())
+        {
+            return cache;
+        }
+
+        cache = listBox.FindDescendantOfType<ScrollViewer>();
+        return cache;
     }
 
     private void OnSceneHierarchyVisibleNodesRebuilding()
@@ -127,9 +206,11 @@ public partial class MainWindow
             return;
         }
 
+        _uiVirtualizationState.LastSceneTreeRebuildWasIncremental = SceneHierarchy.LastVisibleNodesUpdateWasIncremental;
         _savedSceneTreeSelectedNode = SceneTreeView.SelectedItem as GameObjectNode;
-        var scrollViewer = SceneTreeView.FindDescendantOfType<ScrollViewer>();
-        _savedSceneTreeScrollOffset = scrollViewer?.Offset;
+        _savedSceneTreeScrollOffset = _uiVirtualizationState.LastSceneTreeRebuildWasIncremental
+            ? null
+            : GetCachedScrollViewer(SceneTreeView, ref _uiVirtualizationState.SceneTreeScrollViewer)?.Offset;
         _suppressSceneTreeSelectionChanged = true;
     }
 
@@ -141,16 +222,21 @@ public partial class MainWindow
             return;
         }
 
+        var wasIncremental = _uiVirtualizationState.LastSceneTreeRebuildWasIncremental;
         var savedOffset = _savedSceneTreeScrollOffset;
         var savedSelection = _savedSceneTreeSelectedNode;
+        _uiVirtualizationState.LastSceneTreeRebuildWasIncremental = false;
         _savedSceneTreeScrollOffset = null;
         _savedSceneTreeSelectedNode = null;
 
         try
         {
-            if (savedSelection != null && SceneHierarchy.VisibleNodes.Contains(savedSelection))
+            if (savedSelection != null && SceneHierarchy.ContainsVisibleNode(savedSelection))
             {
-                SceneTreeView.SelectedItem = savedSelection;
+                if (!ReferenceEquals(SceneTreeView.SelectedItem, savedSelection))
+                {
+                    SceneTreeView.SelectedItem = savedSelection;
+                }
             }
         }
         finally
@@ -158,7 +244,10 @@ public partial class MainWindow
             _suppressSceneTreeSelectionChanged = false;
         }
 
-        RestoreListBoxScrollOffset(SceneTreeView, savedOffset);
+        if (!wasIncremental)
+        {
+            RestoreListBoxScrollOffset(SceneTreeView, savedOffset, isSceneTree: true);
+        }
     }
 
     private void OnContainerHierarchyVisibleNodesRebuilding()
@@ -168,8 +257,11 @@ public partial class MainWindow
             return;
         }
 
+        _uiVirtualizationState.LastContainerTreeRebuildWasIncremental = SceneHierarchy.LastVisibleContainerNodesUpdateWasIncremental;
         _savedContainerTreeSelectedNode = ContainersTreeView.SelectedItem as ContainerTreeNode;
-        _savedContainerTreeScrollOffset = ContainersTreeView.FindDescendantOfType<ScrollViewer>()?.Offset;
+        _savedContainerTreeScrollOffset = _uiVirtualizationState.LastContainerTreeRebuildWasIncremental
+            ? null
+            : GetCachedScrollViewer(ContainersTreeView, ref _uiVirtualizationState.ContainersTreeScrollViewer)?.Offset;
         _suppressContainerTreeSelectionChanged = true;
     }
 
@@ -181,16 +273,21 @@ public partial class MainWindow
             return;
         }
 
+        var wasIncremental = _uiVirtualizationState.LastContainerTreeRebuildWasIncremental;
         var savedOffset = _savedContainerTreeScrollOffset;
         var savedSelection = _savedContainerTreeSelectedNode;
+        _uiVirtualizationState.LastContainerTreeRebuildWasIncremental = false;
         _savedContainerTreeScrollOffset = null;
         _savedContainerTreeSelectedNode = null;
 
         try
         {
-            if (savedSelection != null && SceneHierarchy.VisibleContainerNodes.Contains(savedSelection))
+            if (savedSelection != null && SceneHierarchy.ContainsVisibleContainerNode(savedSelection))
             {
-                ContainersTreeView.SelectedItem = savedSelection;
+                if (!ReferenceEquals(ContainersTreeView.SelectedItem, savedSelection))
+                {
+                    ContainersTreeView.SelectedItem = savedSelection;
+                }
             }
         }
         finally
@@ -198,10 +295,13 @@ public partial class MainWindow
             _suppressContainerTreeSelectionChanged = false;
         }
 
-        RestoreListBoxScrollOffset(ContainersTreeView, savedOffset);
+        if (!wasIncremental)
+        {
+            RestoreListBoxScrollOffset(ContainersTreeView, savedOffset, isSceneTree: false);
+        }
     }
 
-    private void RestoreListBoxScrollOffset(ListBox? listBox, Vector? savedOffset)
+    private void RestoreListBoxScrollOffset(ListBox? listBox, Vector? savedOffset, bool isSceneTree)
     {
         if (!savedOffset.HasValue || listBox == null)
         {
@@ -216,7 +316,9 @@ public partial class MainWindow
                 return;
             }
 
-            var sv = listBox.FindDescendantOfType<ScrollViewer>();
+            var sv = isSceneTree
+                ? GetCachedScrollViewer(listBox, ref _uiVirtualizationState.SceneTreeScrollViewer)
+                : GetCachedScrollViewer(listBox, ref _uiVirtualizationState.ContainersTreeScrollViewer);
             if (sv != null)
             {
                 sv.Offset = new Vector(targetOffset.X, Math.Min(targetOffset.Y, sv.ScrollBarMaximum.Y));

@@ -42,6 +42,7 @@ public sealed class PreparedMonoBehaviourTreeResult
     public required string FullJsonText { get; init; }
     public required string DisplayJsonText { get; init; }
     public required string StatusMessage { get; init; }
+    public Func<CancellationToken, (string FullText, string DisplayText)>? DeferredJsonFactory { get; init; }
 }
 
 internal sealed record PreparedMonoBehaviourPreviewOutcome(
@@ -1036,18 +1037,21 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
         token.ThrowIfCancellationRequested();
         var policy = sourceFile?.assetsManager?.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
-        var (fullJson, displayJson) = BuildMonoBehaviourPreviewJson(
-            fields,
-            fbxHeader,
-            policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Preview),
-            token);
+        var capturedFields = fields;
+        var capturedHeader = fbxHeader;
+        var capturedBudgetBytes = policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Preview);
 
         return new PreparedMonoBehaviourTreeResult
         {
             TreeResult = treeResult,
-            FullJsonText = fullJson,
-            DisplayJsonText = displayJson,
-            StatusMessage = $"MonoBehaviour loaded: {scriptTitle} ({treeResult.SummaryText})"
+            FullJsonText = string.Empty,
+            DisplayJsonText = string.Empty,
+            StatusMessage = $"MonoBehaviour loaded: {scriptTitle} ({treeResult.SummaryText})",
+            DeferredJsonFactory = ct => BuildMonoBehaviourPreviewJson(
+                capturedFields,
+                capturedHeader,
+                capturedBudgetBytes,
+                ct)
         };
     }
 
