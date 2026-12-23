@@ -63,6 +63,7 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
     private readonly List<IDisposable> _registrations = new();
     private readonly List<ThumbnailStoreBinding> _thumbnailStoreBindings = new();
     private IDisposable? _sharedDevicePoolRegistration;
+    private IDisposable? _gpuTelemetryHubRegistration;
     private long _lastEvaluationTickMs = -MinEvaluationIntervalMs;
     private int _evaluationInFlight;
     private int _disposed;
@@ -71,7 +72,8 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         AdaptiveMemoryCoordinator coordinator,
         MemoryBudgetTracker tracker,
         SharedPreviewDevicePool? sharedDevicePool = null,
-        Func<IEnumerable<AssetsManager>>? activeManagersProvider = null)
+        Func<IEnumerable<AssetsManager>>? activeManagersProvider = null,
+        GpuMemoryTelemetryHub? gpuTelemetryHub = null)
     {
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
         ArgumentNullException.ThrowIfNull(tracker);
@@ -91,6 +93,11 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         if (sharedDevicePool != null)
         {
             AttachSharedDevicePool(sharedDevicePool);
+        }
+
+        if (gpuTelemetryHub != null)
+        {
+            AttachGpuMemoryTelemetryHub(gpuTelemetryHub);
         }
 
         RegisterActiveBridge(this);
@@ -300,6 +307,30 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         previous?.Dispose();
     }
 
+    internal void AttachGpuMemoryTelemetryHub(GpuMemoryTelemetryHub? hub)
+    {
+        IDisposable? previous;
+        IDisposable? next = null;
+
+        lock (_gate)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            previous = _gpuTelemetryHubRegistration;
+            if (hub != null)
+            {
+                next = _coordinator.RegisterRecoveryParticipant(hub.CreateRecoveryParticipant());
+            }
+
+            _gpuTelemetryHubRegistration = next;
+        }
+
+        previous?.Dispose();
+    }
+
     internal static IMemoryRecoveryParticipant CreateShaderSceneCacheParticipant(
         string name,
         ShaderPreviewSceneCache cache,
@@ -320,12 +351,15 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         UnregisterActiveBridge(this);
 
         IDisposable? poolRegistration;
+        IDisposable? telemetryHubRegistration;
         IDisposable[] registrations;
         ThumbnailStoreBinding[] bindings;
         lock (_gate)
         {
             poolRegistration = _sharedDevicePoolRegistration;
             _sharedDevicePoolRegistration = null;
+            telemetryHubRegistration = _gpuTelemetryHubRegistration;
+            _gpuTelemetryHubRegistration = null;
             registrations = _registrations.ToArray();
             _registrations.Clear();
             bindings = _thumbnailStoreBindings.ToArray();
@@ -337,6 +371,7 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
             bindings[i].Dispose();
         }
 
+        telemetryHubRegistration?.Dispose();
         poolRegistration?.Dispose();
         for (int i = registrations.Length - 1; i >= 0; i--)
         {

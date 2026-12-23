@@ -23,15 +23,18 @@ namespace AssetStudio
         private const long CgroupV1UnlimitedThreshold = 1L << 50;
 
         private readonly Func<(long UsageBytes, long BudgetBytes)?>? _gpuBudgetProvider;
+        private readonly Func<GpuAggregatedMemoryReport?>? _gpuTelemetryProvider;
         private readonly string? _defaultTempDirectory;
         private readonly TimeProvider _timeProvider;
 
         public SystemMemorySensor(
             Func<(long UsageBytes, long BudgetBytes)?>? gpuBudgetProvider = null,
             string? defaultTempDirectory = null,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null,
+            Func<GpuAggregatedMemoryReport?>? gpuTelemetryProvider = null)
         {
             _gpuBudgetProvider = gpuBudgetProvider;
+            _gpuTelemetryProvider = gpuTelemetryProvider;
             _defaultTempDirectory = defaultTempDirectory;
             _timeProvider = timeProvider ?? TimeProvider.System;
         }
@@ -132,7 +135,44 @@ namespace AssetStudio
 
             long? gpuUsageBytes = null;
             long? gpuBudgetBytes = null;
-            if (_gpuBudgetProvider != null)
+            bool gpuUsesUnifiedMemory = false;
+            long gpuDedicatedBudgetBytes = 0L;
+            long gpuDedicatedUsageBytes = 0L;
+            long gpuSharedHostUsageBytes = 0L;
+            long gpuUmaOverlapBytes = 0L;
+            System.Collections.Generic.IReadOnlyList<GpuDeviceMemorySnapshot>? gpuDevices = null;
+
+            if (_gpuTelemetryProvider != null)
+            {
+                try
+                {
+                    var report = _gpuTelemetryProvider();
+                    if (report != null)
+                    {
+                        gpuUsesUnifiedMemory = report.AnyUnifiedMemory;
+                        gpuDedicatedBudgetBytes = Math.Max(0L, report.DedicatedBudgetBytes);
+                        gpuDedicatedUsageBytes = Math.Max(0L, report.DedicatedUsageBytes);
+                        gpuSharedHostUsageBytes = Math.Max(0L, report.SharedHostUsageBytes);
+                        gpuUmaOverlapBytes = Math.Max(0L, report.UmaOverlapAvoidedBytes);
+                        gpuDevices = report.Devices;
+                        if (report.EffectiveUsageBytes.HasValue)
+                        {
+                            gpuUsageBytes = Math.Max(0L, report.EffectiveUsageBytes.Value);
+                        }
+
+                        if (report.EffectiveBudgetBytes.HasValue && report.EffectiveBudgetBytes.Value > 0L)
+                        {
+                            gpuBudgetBytes = report.EffectiveBudgetBytes.Value;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore GPU telemetry failures so host memory monitoring remains reliable.
+                }
+            }
+
+            if (!gpuBudgetBytes.HasValue && !gpuUsageBytes.HasValue && _gpuBudgetProvider != null)
             {
                 try
                 {
@@ -164,7 +204,13 @@ namespace AssetStudio
                 GpuUsageBytes: gpuUsageBytes,
                 ActiveProjectCount: safeProjects,
                 ConcurrentOperationCount: safeOperations,
-                CapturedUtc: _timeProvider.GetUtcNow());
+                CapturedUtc: _timeProvider.GetUtcNow(),
+                GpuUsesUnifiedMemory: gpuUsesUnifiedMemory,
+                GpuDedicatedBudgetBytes: gpuDedicatedBudgetBytes,
+                GpuDedicatedUsageBytes: gpuDedicatedUsageBytes,
+                GpuSharedHostUsageBytes: gpuSharedHostUsageBytes,
+                GpuDevices: gpuDevices,
+                GpuUmaOverlapBytes: gpuUmaOverlapBytes);
         }
 
         internal static bool TryParseCgroupV2Limits(

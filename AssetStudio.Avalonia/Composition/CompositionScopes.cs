@@ -428,9 +428,10 @@ public sealed class ApplicationScope : CompositionScopeBase
             taskCenterService.BudgetTracker = MemoryBudget;
         }
 
+        GpuMemoryTelemetryHub = new GpuMemoryTelemetryHub();
         AdaptiveMemory = new AdaptiveMemoryCoordinator(
             MemoryBudget,
-            sensor: new SystemMemorySensor(),
+            sensor: new SystemMemorySensor(gpuTelemetryProvider: GpuMemoryTelemetryHub.CaptureAggregatedReport),
             ownsTracker: false);
         AdaptiveMemoryBridge = new AvaloniaAdaptiveMemoryBridge(
             AdaptiveMemory,
@@ -438,7 +439,8 @@ public sealed class ApplicationScope : CompositionScopeBase
             sharedDevicePool: null,
             activeManagersProvider: () => ActiveSessionRegistry.GetSnapshot()
                 .Where(static s => !s.IsTearingDownOrDisposed)
-                .Select(static s => s.AssetsManager));
+                .Select(static s => s.AssetsManager),
+            gpuTelemetryHub: GpuMemoryTelemetryHub);
 
         TrackResource(taskCenter);
         if (ownsMemoryBudget)
@@ -446,6 +448,7 @@ public sealed class ApplicationScope : CompositionScopeBase
             TrackResource(MemoryBudget);
         }
 
+        TrackResource(GpuMemoryTelemetryHub);
         TrackResource(AdaptiveMemory);
         TrackResource(AdaptiveMemoryBridge);
     }
@@ -471,11 +474,15 @@ public sealed class ApplicationScope : CompositionScopeBase
     public ActiveSessionRegistry ActiveSessionRegistry { get; }
     public MemoryBudgetTracker MemoryBudget { get; }
     public AdaptiveMemoryCoordinator AdaptiveMemory { get; }
+    internal GpuMemoryTelemetryHub GpuMemoryTelemetryHub { get; }
     internal AvaloniaAdaptiveMemoryBridge AdaptiveMemoryBridge { get; }
     public ResourceAccessCoordinator ResourceAccess { get; }
 
-    internal void AttachSharedPreviewDevicePool(SharedPreviewDevicePool? sharedDevicePool) =>
+    internal void AttachSharedPreviewDevicePool(SharedPreviewDevicePool? sharedDevicePool)
+    {
+        sharedDevicePool?.AttachTelemetryHub(GpuMemoryTelemetryHub);
         AdaptiveMemoryBridge.AttachSharedDevicePool(sharedDevicePool);
+    }
 
     public RefCountedSharedResource<RenderDeviceScope>? SharedRenderDevice
     {

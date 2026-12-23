@@ -117,6 +117,7 @@ public sealed class ThumbnailResidencyPool : IDisposable
     private readonly Action<IReadOnlyList<object>>? _disposeBatch;
     private readonly string _ledgerScope;
     private readonly int _disposalBatchThreshold;
+    private readonly bool _isUnifiedMemory;
 
     private readonly Dictionary<ThumbnailCacheKey, PoolEntry> _entries = new();
     private readonly LinkedList<PoolEntry> _lru = new();
@@ -145,11 +146,13 @@ public sealed class ThumbnailResidencyPool : IDisposable
         ConsolidatedMemoryLedger? ledger = null,
         MemoryBudgetTracker? budgetTracker = null,
         string ledgerScope = "ThumbnailResidencyPool",
-        int disposalBatchThreshold = DefaultDisposalBatchThreshold)
+        int disposalBatchThreshold = DefaultDisposalBatchThreshold,
+        bool isUnifiedMemory = false)
     {
         _disposeBatch = disposeBatch;
         _ledgerScope = string.IsNullOrWhiteSpace(ledgerScope) ? "ThumbnailResidencyPool" : ledgerScope;
         _disposalBatchThreshold = Math.Max(1, disposalBatchThreshold);
+        _isUnifiedMemory = isUnifiedMemory;
         _ledger = ledger;
 
         if (maxResidentBytes > 0)
@@ -207,8 +210,15 @@ public sealed class ThumbnailResidencyPool : IDisposable
     public long HitCount => Volatile.Read(ref _hitCount);
     public long MissCount => Volatile.Read(ref _missCount);
     public long EvictionCount => Volatile.Read(ref _evictionCount);
+    public bool IsUnifiedMemory => _isUnifiedMemory;
 
-    public static long EstimateResidentBytes(int width, int height)
+    public long EstimateEntryBytes(int width, int height) =>
+        EstimateResidentBytes(width, height, _isUnifiedMemory);
+
+    public static long EstimateResidentBytes(int width, int height) =>
+        EstimateResidentBytes(width, height, isUnifiedMemory: false);
+
+    public static long EstimateResidentBytes(int width, int height, bool isUnifiedMemory)
     {
         if (width <= 0 || height <= 0)
         {
@@ -217,7 +227,7 @@ public sealed class ThumbnailResidencyPool : IDisposable
 
         long pixelBytes = SaturatingMultiply(width, height);
         pixelBytes = SaturatingMultiply(pixelBytes, 4L);
-        return SaturatingMultiply(pixelBytes, 2L);
+        return isUnifiedMemory ? pixelBytes : SaturatingMultiply(pixelBytes, 2L);
     }
 
     public void AttachLedger(ConsolidatedMemoryLedger? ledger)

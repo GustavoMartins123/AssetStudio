@@ -142,7 +142,8 @@ namespace AssetStudio
                 DeferUnnecessaryMaterializations: false,
                 EffectiveAdaptiveBudgetBytes: _tracker.EffectiveMaxTotalMemoryBytes,
                 EffectiveUtilizationRatio: 0.0,
-                EvaluatedUtc: now);
+                EvaluatedUtc: now,
+                AllowAdaptivePreviewQualityReduction: _pressurePolicy.AllowAdaptivePreviewQualityReduction);
         }
 
         public MemoryBudgetTracker Tracker => _tracker;
@@ -340,7 +341,13 @@ namespace AssetStudio
                     nextLevel = EvaluateNextLevelLocked(previousLevel, effectiveUtilization, now);
                     levelChanged = nextLevel != previousLevel;
                     _currentLevel = nextLevel;
-                    directives = BuildDirectives(nextLevel, effectiveBudgetBytes, effectiveUtilization, diskSpillAllowed, now);
+                    directives = BuildDirectives(
+                        nextLevel,
+                        effectiveBudgetBytes,
+                        effectiveUtilization,
+                        diskSpillAllowed,
+                        _pressurePolicy.AllowAdaptivePreviewQualityReduction,
+                        now);
                     _currentDirectives = directives;
                     _lastTelemetry = telemetry;
                 }
@@ -417,16 +424,23 @@ namespace AssetStudio
                 candidate = Math.Min(candidate, containerCap);
             }
 
-            if (telemetry.GpuBudgetBytes.HasValue
-                && telemetry.GpuBudgetBytes.Value > 0
+            double? gpuUtilization = null;
+            if (telemetry.GpuDedicatedBudgetBytes > 0L)
+            {
+                gpuUtilization = (double)Math.Max(0L, telemetry.GpuDedicatedUsageBytes) / telemetry.GpuDedicatedBudgetBytes;
+            }
+            else if (!telemetry.GpuUsesUnifiedMemory
+                && telemetry.GpuBudgetBytes.HasValue
+                && telemetry.GpuBudgetBytes.Value > 0L
                 && telemetry.GpuUsageBytes.HasValue)
             {
-                double gpuUtilization = (double)telemetry.GpuUsageBytes.Value / telemetry.GpuBudgetBytes.Value;
-                if (double.IsFinite(gpuUtilization) && gpuUtilization >= 0.85)
-                {
-                    double gpuFactor = Math.Clamp(1.0 - (gpuUtilization - 0.85) * 2.0, 0.50, 1.0);
-                    candidate = (long)Math.Floor(candidate * gpuFactor);
-                }
+                gpuUtilization = (double)Math.Max(0L, telemetry.GpuUsageBytes.Value) / telemetry.GpuBudgetBytes.Value;
+            }
+
+            if (gpuUtilization.HasValue && double.IsFinite(gpuUtilization.Value) && gpuUtilization.Value >= 0.85)
+            {
+                double gpuFactor = Math.Clamp(1.0 - (gpuUtilization.Value - 0.85) * 2.0, 0.50, 1.0);
+                candidate = (long)Math.Floor(candidate * gpuFactor);
             }
 
             int extraProjects = Math.Max(0, activeProjects - 1);
@@ -468,11 +482,18 @@ namespace AssetStudio
                 && telemetry.ContainerMemoryUsageBytes.HasValue
                 ? SanitizeNonNegative((double)telemetry.ContainerMemoryUsageBytes.Value / telemetry.ContainerMemoryLimitBytes.Value)
                 : 0.0;
-            double gpuRatio = telemetry.GpuBudgetBytes.HasValue
-                && telemetry.GpuBudgetBytes.Value > 0
-                && telemetry.GpuUsageBytes.HasValue
-                ? SanitizeNonNegative((double)telemetry.GpuUsageBytes.Value / telemetry.GpuBudgetBytes.Value)
-                : 0.0;
+            double gpuRatio = 0.0;
+            if (telemetry.GpuDedicatedBudgetBytes > 0L)
+            {
+                gpuRatio = SanitizeNonNegative((double)Math.Max(0L, telemetry.GpuDedicatedUsageBytes) / telemetry.GpuDedicatedBudgetBytes);
+            }
+            else if (!telemetry.GpuUsesUnifiedMemory
+                && telemetry.GpuBudgetBytes.HasValue
+                && telemetry.GpuBudgetBytes.Value > 0L
+                && telemetry.GpuUsageBytes.HasValue)
+            {
+                gpuRatio = SanitizeNonNegative((double)telemetry.GpuUsageBytes.Value / telemetry.GpuBudgetBytes.Value);
+            }
 
             return Math.Max(Math.Max(budgetRatio, systemRatio), Math.Max(containerRatio, gpuRatio));
         }
@@ -628,6 +649,7 @@ namespace AssetStudio
             long effectiveBudgetBytes,
             double effectiveUtilization,
             bool diskSpillAllowed,
+            bool allowAdaptivePreviewQualityReduction,
             DateTimeOffset now)
         {
             return level switch
@@ -643,7 +665,8 @@ namespace AssetStudio
                     DeferUnnecessaryMaterializations: false,
                     effectiveBudgetBytes,
                     effectiveUtilization,
-                    now),
+                    now,
+                    allowAdaptivePreviewQualityReduction),
                 MemoryPressureLevel.Elevated => new MemoryAdaptiveDirectives(
                     level,
                     ElevatedBaseActions | (diskSpillAllowed ? MemoryRecoveryAction.MigrateTempBuffersToDiskSpill : MemoryRecoveryAction.None),
@@ -655,7 +678,8 @@ namespace AssetStudio
                     DeferUnnecessaryMaterializations: false,
                     effectiveBudgetBytes,
                     effectiveUtilization,
-                    now),
+                    now,
+                    allowAdaptivePreviewQualityReduction),
                 MemoryPressureLevel.Critical => new MemoryAdaptiveDirectives(
                     level,
                     CriticalBaseActions | (diskSpillAllowed ? MemoryRecoveryAction.MigrateTempBuffersToDiskSpill : MemoryRecoveryAction.None),
@@ -667,7 +691,8 @@ namespace AssetStudio
                     DeferUnnecessaryMaterializations: true,
                     effectiveBudgetBytes,
                     effectiveUtilization,
-                    now),
+                    now,
+                    allowAdaptivePreviewQualityReduction),
                 MemoryPressureLevel.Recovery => new MemoryAdaptiveDirectives(
                     level,
                     RecoveryActions,
@@ -679,7 +704,8 @@ namespace AssetStudio
                     DeferUnnecessaryMaterializations: false,
                     effectiveBudgetBytes,
                     effectiveUtilization,
-                    now),
+                    now,
+                    allowAdaptivePreviewQualityReduction),
                 _ => new MemoryAdaptiveDirectives(
                     MemoryPressureLevel.Normal,
                     MemoryRecoveryAction.None,
@@ -691,7 +717,8 @@ namespace AssetStudio
                     DeferUnnecessaryMaterializations: false,
                     effectiveBudgetBytes,
                     effectiveUtilization,
-                    now)
+                    now,
+                    allowAdaptivePreviewQualityReduction)
             };
         }
 

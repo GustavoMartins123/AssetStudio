@@ -76,6 +76,7 @@ namespace AssetStudio
         private readonly double _autoBudgetPhysicalRamFraction = 0.50;
         private readonly double _autoBudgetAvailableRamFraction = 0.75;
         private readonly long _minAdaptiveBudgetBytes = 64L * 1024 * 1024;
+        private readonly bool _allowAdaptivePreviewQualityReduction;
 
         public static MemoryPressurePolicy Default { get; } = new();
 
@@ -165,6 +166,12 @@ namespace AssetStudio
             }
         }
 
+        public bool AllowAdaptivePreviewQualityReduction
+        {
+            get => _allowAdaptivePreviewQualityReduction;
+            init => _allowAdaptivePreviewQualityReduction = value;
+        }
+
         public void Validate()
         {
             if (!(_moderateExitRatio < _moderateEnterRatio))
@@ -239,7 +246,13 @@ namespace AssetStudio
         long? GpuUsageBytes,
         int ActiveProjectCount,
         int ConcurrentOperationCount,
-        DateTimeOffset CapturedUtc);
+        DateTimeOffset CapturedUtc,
+        bool GpuUsesUnifiedMemory = false,
+        long GpuDedicatedBudgetBytes = 0,
+        long GpuDedicatedUsageBytes = 0,
+        long GpuSharedHostUsageBytes = 0,
+        IReadOnlyList<GpuDeviceMemorySnapshot>? GpuDevices = null,
+        long GpuUmaOverlapBytes = 0);
 
     public sealed record MemoryRecoveryContext(
         MemoryPressureLevel PressureLevel,
@@ -275,7 +288,8 @@ namespace AssetStudio
         bool DeferUnnecessaryMaterializations,
         long EffectiveAdaptiveBudgetBytes,
         double EffectiveUtilizationRatio,
-        DateTimeOffset EvaluatedUtc);
+        DateTimeOffset EvaluatedUtc,
+        bool AllowAdaptivePreviewQualityReduction = false);
 
     public sealed record MemoryPressureChangedEventArgs(
         MemoryPressureLevel PreviousLevel,
@@ -325,5 +339,8 @@ namespace AssetStudio
         int PinnedResourceCount,
         SystemMemoryTelemetry SystemTelemetry,
         MemoryAdaptiveDirectives Directives,
-        IReadOnlyDictionary<MemoryBudgetCategory, ConsolidatedCategoryBreakdown> CategoryBreakdowns);
+        IReadOnlyDictionary<MemoryBudgetCategory, ConsolidatedCategoryBreakdown> CategoryBreakdowns,
+        long DedicatedVramUsedBytes = 0,
+        long SharedHostGpuBytes = 0,
+        long UmaAvoidedDoubleCountBytes = 0);
 }

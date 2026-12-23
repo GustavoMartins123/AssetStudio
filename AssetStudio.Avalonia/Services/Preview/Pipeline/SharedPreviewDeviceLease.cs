@@ -54,11 +54,14 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         private readonly Dictionary<long, int> _activeDeviceRefCounts = new();
         private readonly Dictionary<long, TrackedResourceHandle> _deviceLedgerHandles = new();
         private readonly Dictionary<long, ResourcePinLease> _activeDevicePins = new();
+        private readonly Dictionary<long, IDisposable> _deviceTelemetryRegistrations = new();
+        private readonly Dictionary<long, long> _lastKnownDeviceBytes = new();
         private readonly Func<SharedPreviewDeviceKey, IShaderPreviewDevice> _deviceFactory;
         private readonly Func<bool> _isAvailableProbe;
         private readonly Func<ShaderPreviewBackendKind?> _preferredBackendProbe;
         private readonly Func<string?> _preferredBackendNameProbe;
         private ConsolidatedMemoryLedger? _memoryLedger;
+        private GpuMemoryTelemetryHub? _telemetryHub;
 
         private long _nextDeviceInstanceId;
         private long _invalidationEpoch;
@@ -124,6 +127,17 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
         }
 
+        internal bool HasMemoryLedger
+        {
+            get
+            {
+                lock (_poolLock)
+                {
+                    return _memoryLedger != null;
+                }
+            }
+        }
+
         internal bool IsAvailable => !IsDisposed && _isAvailableProbe();
         internal ShaderPreviewBackendKind? PreferredBackend => _preferredBackendProbe();
         internal string? PreferredBackendName => _preferredBackendNameProbe();
@@ -155,7 +169,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                                 CreateDeviceAccountingKey(entry.InstanceId),
                                 MemoryBudgetCategory.GraphicsResources,
                                 ResourcePriority.VisibleScene,
-                                EstimateDeviceVramBytes(entry.Device),
+                                _lastKnownDeviceBytes.GetValueOrDefault(entry.InstanceId),
                                 startPinned: false);
                             _deviceLedgerHandles[entry.InstanceId] = handle;
                         }
@@ -172,18 +186,19 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                             CreateDeviceAccountingKey(trimming.Entry.InstanceId),
                             MemoryBudgetCategory.GraphicsResources,
                             ResourcePriority.VisibleScene,
-                            EstimateDeviceVramBytes(trimming.Entry.Device),
+                            _lastKnownDeviceBytes.GetValueOrDefault(trimming.Entry.InstanceId),
                             startPinned: false);
                         _deviceLedgerHandles[trimming.Entry.InstanceId] = handle;
                     }
 
                     foreach (var (instanceId, device) in _activeLeasedDevices)
                     {
+                        _ = device;
                         var handle = ledger.Track(
                             CreateDeviceAccountingKey(instanceId),
                             MemoryBudgetCategory.GraphicsResources,
                             ResourcePriority.VisibleScene,
-                            EstimateDeviceVramBytes(device),
+                            _lastKnownDeviceBytes.GetValueOrDefault(instanceId),
                             startPinned: false);
                         _deviceLedgerHandles[instanceId] = handle;
                         if (_activeDeviceRefCounts.TryGetValue(instanceId, out int refCount) && refCount > 0)
@@ -197,10 +212,81 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             DisposePinsAndHandles(pinsToDispose, handlesToDispose);
         }
 
+        internal void AttachTelemetryHub(GpuMemoryTelemetryHub? telemetryHub)
+        {
+            List<IDisposable> oldRegistrations;
+            List<(long InstanceId, IShaderPreviewDevice Device)> toRegister;
+            lock (_poolLock)
+            {
+                if (ReferenceEquals(_telemetryHub, telemetryHub))
+                {
+                    return;
+                }
+
+                oldRegistrations = new List<IDisposable>(_deviceTelemetryRegistrations.Values);
+                _deviceTelemetryRegistrations.Clear();
+                _telemetryHub = telemetryHub;
+
+                toRegister = new List<(long, IShaderPreviewDevice)>();
+                if (telemetryHub != null && !IsDisposed)
+                {
+                    foreach (var stack in _idleDevices.Values)
+                    {
+                        foreach (var entry in stack)
+                        {
+                            toRegister.Add((entry.InstanceId, entry.Device));
+                        }
+                    }
+
+                    foreach (var trimming in _trimmingDevices.Values)
+                    {
+                        if (!trimming.Invalidated && trimming.InvalidationEpoch == _invalidationEpoch)
+                        {
+                            toRegister.Add((trimming.Entry.InstanceId, trimming.Entry.Device));
+                        }
+                    }
+
+                    foreach (var (instanceId, device) in _activeLeasedDevices)
+                    {
+                        toRegister.Add((instanceId, device));
+                    }
+                }
+            }
+
+            DisposeRegistrations(oldRegistrations);
+            if (telemetryHub == null || toRegister.Count == 0)
+            {
+                return;
+            }
+
+            var staleRegistrations = new List<IDisposable>();
+            for (int i = 0; i < toRegister.Count; i++)
+            {
+                var (instanceId, device) = toRegister[i];
+                var registration = telemetryHub.RegisterDevice($"pool-{instanceId}", device, canTrim: static () => false);
+                lock (_poolLock)
+                {
+                    if (IsDisposed
+                        || !ReferenceEquals(_telemetryHub, telemetryHub)
+                        || _deviceTelemetryRegistrations.ContainsKey(instanceId)
+                        || !IsKnownDeviceLocked(instanceId))
+                    {
+                        staleRegistrations.Add(registration);
+                    }
+                    else
+                    {
+                        _deviceTelemetryRegistrations[instanceId] = registration;
+                    }
+                }
+            }
+
+            DisposeRegistrations(staleRegistrations);
+        }
+
         public MemoryRecoveryResult TrimIdleUnreferencedResources(bool aggressive)
         {
-            var entriesToEvict = new List<(PooledDeviceEntry Entry, TrackedResourceHandle? Handle)>();
-            var vulkanToTrim = new List<TrimmingDeviceEntry>();
+            var entriesToEvict = new List<(PooledDeviceEntry Entry, TrackedResourceHandle? Handle, IDisposable? TelemetryReg)>();
+            var devicesToTrim = new List<TrimmingDeviceEntry>();
             int skippedPinned = 0;
 
             lock (_poolLock)
@@ -229,17 +315,16 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         {
                             _deviceLedgerHandles.TryGetValue(entry.InstanceId, out var handle);
                             _deviceLedgerHandles.Remove(entry.InstanceId);
-                            entriesToEvict.Add((entry, handle));
-                        }
-                        else if (entry.Device is VulkanPreviewDevice)
-                        {
-                            var trimming = new TrimmingDeviceEntry(entry, capturedEpoch);
-                            _trimmingDevices[entry.InstanceId] = trimming;
-                            vulkanToTrim.Add(trimming);
+                            _deviceTelemetryRegistrations.TryGetValue(entry.InstanceId, out var telemetryReg);
+                            _deviceTelemetryRegistrations.Remove(entry.InstanceId);
+                            _lastKnownDeviceBytes.Remove(entry.InstanceId);
+                            entriesToEvict.Add((entry, handle, telemetryReg));
                         }
                         else
                         {
-                            retained.Push(entry);
+                            var trimming = new TrimmingDeviceEntry(entry, capturedEpoch);
+                            _trimmingDevices[entry.InstanceId] = trimming;
+                            devicesToTrim.Add(trimming);
                         }
                     }
 
@@ -265,48 +350,54 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
             for (int i = 0; i < entriesToEvict.Count; i++)
             {
-                var (entry, handle) = entriesToEvict[i];
-                long bytesBefore = EstimateDeviceVramBytes(entry.Device);
-                if (entry.Device is VulkanPreviewDevice vk)
+                var (entry, handle, telemetryReg) = entriesToEvict[i];
+                long bytesBefore = 0L;
+                GpuMemoryTrimResult trimResult = default;
+                try
                 {
-                    try { vk.TrimUnusedMemory(); } catch { }
+                    using var scope = entry.Device.EnterContextScope();
+                    bytesBefore = EstimateDeviceVramBytes(entry.Device);
+                    trimResult = TrimDeviceSafely(entry.Device, GpuMemoryTrimLevel.Aggressive);
+                }
+                catch
+                {
                 }
 
+                telemetryReg?.Dispose();
                 handle?.Dispose();
                 Interlocked.Increment(ref _deviceDiscardCount);
                 DisposeDeviceSafely(entry.Device);
-                reclaimedBytes = SaturatingAdd(reclaimedBytes, bytesBefore);
+                long evictedReclaimed = Math.Max(bytesBefore, trimResult.ReclaimedBytes);
+                reclaimedBytes = SaturatingAdd(reclaimedBytes, evictedReclaimed);
                 itemsEvicted++;
             }
 
-            for (int i = 0; i < vulkanToTrim.Count; i++)
+            for (int i = 0; i < devicesToTrim.Count; i++)
             {
-                var trimming = vulkanToTrim[i];
+                var trimming = devicesToTrim[i];
                 var entry = trimming.Entry;
-                var vk = (VulkanPreviewDevice)entry.Device;
                 long beforeBytes = 0L;
                 long afterBytes = 0L;
-                int slabsFreed = 0;
+                GpuMemoryTrimResult trimResult = default;
                 bool trimCompleted = false;
                 bool disposeNow = false;
                 TrackedResourceHandle? handleToDispose = null;
+                IDisposable? telemetryToDispose = null;
 
                 try
                 {
-                    beforeBytes = EstimateDeviceVramBytes(vk);
+                    using var scope = entry.Device.EnterContextScope();
+                    beforeBytes = EstimateDeviceVramBytes(entry.Device);
                     if (!IsDisposed)
                     {
-                        try
-                        {
-                            slabsFreed = vk.TrimUnusedMemory();
-                        }
-                        catch
-                        {
-                        }
+                        trimResult = TrimDeviceSafely(entry.Device, GpuMemoryTrimLevel.Idle);
                     }
 
-                    afterBytes = EstimateDeviceVramBytes(vk);
+                    afterBytes = EstimateDeviceVramBytes(entry.Device);
                     trimCompleted = true;
+                }
+                catch
+                {
                 }
                 finally
                 {
@@ -316,16 +407,26 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         if (IsDisposed || trimming.Invalidated || trimming.InvalidationEpoch != _invalidationEpoch)
                         {
                             disposeNow = true;
+                            _lastKnownDeviceBytes.Remove(entry.InstanceId);
                             if (_deviceLedgerHandles.Remove(entry.InstanceId, out var currentHandle))
                             {
                                 handleToDispose = currentHandle;
                             }
+
+                            if (_deviceTelemetryRegistrations.Remove(entry.InstanceId, out var currentReg))
+                            {
+                                telemetryToDispose = currentReg;
+                            }
                         }
                         else
                         {
-                            if (trimCompleted && _deviceLedgerHandles.TryGetValue(entry.InstanceId, out var currentHandle))
+                            if (trimCompleted)
                             {
-                                currentHandle.UpdateBytes(afterBytes);
+                                _lastKnownDeviceBytes[entry.InstanceId] = afterBytes;
+                                if (_deviceLedgerHandles.TryGetValue(entry.InstanceId, out var currentHandle))
+                                {
+                                    currentHandle.UpdateBytes(afterBytes);
+                                }
                             }
 
                             if (!_idleDevices.TryGetValue(entry.Key, out var stack))
@@ -341,19 +442,23 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                 if (disposeNow)
                 {
+                    telemetryToDispose?.Dispose();
                     handleToDispose?.Dispose();
                     Interlocked.Increment(ref _deviceDiscardCount);
                     DisposeDeviceSafely(entry.Device);
-                    reclaimedBytes = SaturatingAdd(reclaimedBytes, beforeBytes);
+                    reclaimedBytes = SaturatingAdd(reclaimedBytes, Math.Max(beforeBytes, trimResult.ReclaimedBytes));
                     itemsEvicted++;
                 }
                 else
                 {
-                    long delta = Math.Max(0L, beforeBytes - afterBytes);
+                    long delta = Math.Max(trimResult.ReclaimedBytes, Math.Max(0L, beforeBytes - afterBytes));
                     reclaimedBytes = SaturatingAdd(reclaimedBytes, delta);
-                    if (slabsFreed > 0)
+                    int trimmedItems = SaturatingAddInt(
+                        SaturatingAddInt(trimResult.ReleasedResources, trimResult.ReclaimedSlabs),
+                        trimResult.DrainedRetiredResources);
+                    if (trimmedItems > 0)
                     {
-                        itemsEvicted += slabsFreed;
+                        itemsEvicted += trimmedItems;
                     }
                 }
             }
@@ -386,7 +491,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
             var createdDevice = _deviceFactory(key)
                 ?? throw new InvalidOperationException("SharedPreviewDevicePool device factory returned null.");
-            var instanceId = Interlocked.Increment(ref _nextDeviceInstanceId);
+            bool estimateVram;
             lock (_poolLock)
             {
                 if (IsDisposed)
@@ -395,7 +500,48 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     throw new ObjectDisposedException(nameof(SharedPreviewDevicePool));
                 }
 
+                estimateVram = _memoryLedger != null;
+            }
+
+            long initialVramBytes = estimateVram ? EstimateDeviceVramBytesScoped(createdDevice) : 0L;
+            var instanceId = Interlocked.Increment(ref _nextDeviceInstanceId);
+            GpuMemoryTelemetryHub? hubToRegister;
+            lock (_poolLock)
+            {
+                if (IsDisposed)
+                {
+                    DisposeDeviceSafely(createdDevice);
+                    throw new ObjectDisposedException(nameof(SharedPreviewDevicePool));
+                }
+
+                _lastKnownDeviceBytes[instanceId] = initialVramBytes;
                 MarkDeviceLeasedLocked(instanceId, createdDevice);
+                hubToRegister = _telemetryHub;
+            }
+
+            if (hubToRegister != null)
+            {
+                var registration = hubToRegister.RegisterDevice($"pool-{instanceId}", createdDevice, canTrim: static () => false);
+                bool disposeRegistration = false;
+                lock (_poolLock)
+                {
+                    if (IsDisposed
+                        || !ReferenceEquals(_telemetryHub, hubToRegister)
+                        || _deviceTelemetryRegistrations.ContainsKey(instanceId)
+                        || !IsKnownDeviceLocked(instanceId))
+                    {
+                        disposeRegistration = true;
+                    }
+                    else
+                    {
+                        _deviceTelemetryRegistrations[instanceId] = registration;
+                    }
+                }
+
+                if (disposeRegistration)
+                {
+                    registration.Dispose();
+                }
             }
 
             Interlocked.Increment(ref _deviceCreationCount);
@@ -413,13 +559,15 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             List<PooledDeviceEntry> toDispose;
             List<TrackedResourceHandle> handlesToDispose;
             List<ResourcePinLease> pinsToDispose;
+            List<IDisposable> telemetryToDispose;
             lock (_poolLock)
             {
                 _invalidationEpoch++;
                 toDispose = DrainAllIdleLocked();
-                (pinsToDispose, handlesToDispose) = DetachLedgerTrackingForEntriesLocked(toDispose);
+                (pinsToDispose, handlesToDispose, telemetryToDispose) = DetachTrackingForEntriesLocked(toDispose);
             }
 
+            DisposeRegistrations(telemetryToDispose);
             DisposePinsAndHandles(pinsToDispose, handlesToDispose);
             for (int i = 0; i < toDispose.Count; i++)
             {
@@ -433,6 +581,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             var toDispose = new List<PooledDeviceEntry>();
             List<TrackedResourceHandle> handlesToDispose;
             List<ResourcePinLease> pinsToDispose;
+            List<IDisposable> telemetryToDispose;
             lock (_poolLock)
             {
                 var remainingKeys = new List<SharedPreviewDeviceKey>();
@@ -476,9 +625,10 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     }
                 }
 
-                (pinsToDispose, handlesToDispose) = DetachLedgerTrackingForEntriesLocked(toDispose);
+                (pinsToDispose, handlesToDispose, telemetryToDispose) = DetachTrackingForEntriesLocked(toDispose);
             }
 
+            DisposeRegistrations(telemetryToDispose);
             DisposePinsAndHandles(pinsToDispose, handlesToDispose);
             for (int i = 0; i < toDispose.Count; i++)
             {
@@ -491,13 +641,27 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             long instanceId,
             SharedPreviewDeviceKey key,
             IShaderPreviewDevice device,
-            bool faulted)
+            bool faulted,
+            long? precomputedVramBytes = null)
         {
             Interlocked.Decrement(ref _activeLeaseCount);
 
             ResourcePinLease? pinToDispose = null;
             TrackedResourceHandle? handleToDispose = null;
+            IDisposable? telemetryToDispose = null;
             bool disposeNow = faulted || IsDisposed;
+            long vramBytes = 0L;
+            if (!disposeNow)
+            {
+                if (precomputedVramBytes.HasValue)
+                {
+                    vramBytes = precomputedVramBytes.Value;
+                }
+                else if (HasMemoryLedger)
+                {
+                    vramBytes = EstimateDeviceVramBytesScoped(device);
+                }
+            }
 
             lock (_poolLock)
             {
@@ -507,6 +671,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     disposeNow = true;
                     _activeLeasedDevices.Remove(instanceId);
                     _activeDeviceRefCounts.Remove(instanceId);
+                    _lastKnownDeviceBytes.Remove(instanceId);
                     if (_activeDevicePins.Remove(instanceId, out var activePin))
                     {
                         pinToDispose = activePin;
@@ -516,12 +681,18 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     {
                         handleToDispose = handle;
                     }
+
+                    if (_deviceTelemetryRegistrations.Remove(instanceId, out var telemetryReg))
+                    {
+                        telemetryToDispose = telemetryReg;
+                    }
                 }
                 else
                 {
                     if (remainingRefCount == 0)
                     {
                         _activeLeasedDevices.Remove(instanceId);
+                        _lastKnownDeviceBytes[instanceId] = vramBytes;
                         if (_activeDevicePins.Remove(instanceId, out var activePin))
                         {
                             pinToDispose = activePin;
@@ -529,7 +700,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                         if (_deviceLedgerHandles.TryGetValue(instanceId, out var handle))
                         {
-                            handle.UpdateBytes(EstimateDeviceVramBytes(device));
+                            handle.UpdateBytes(vramBytes);
                         }
 
                         if (!_idleDevices.TryGetValue(key, out var stack))
@@ -543,6 +714,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
 
+            telemetryToDispose?.Dispose();
             pinToDispose?.Dispose();
             handleToDispose?.Dispose();
 
@@ -563,19 +735,25 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             List<PooledDeviceEntry> toDispose;
             List<ResourcePinLease> pinsToDispose;
             List<TrackedResourceHandle> handlesToDispose;
+            List<IDisposable> telemetryToDispose;
             lock (_poolLock)
             {
                 toDispose = DrainAllIdleLocked();
                 pinsToDispose = new List<ResourcePinLease>(_activeDevicePins.Values);
                 handlesToDispose = new List<TrackedResourceHandle>(_deviceLedgerHandles.Values);
+                telemetryToDispose = new List<IDisposable>(_deviceTelemetryRegistrations.Values);
                 _activeDevicePins.Clear();
                 _deviceLedgerHandles.Clear();
+                _deviceTelemetryRegistrations.Clear();
+                _lastKnownDeviceBytes.Clear();
                 _activeLeasedDevices.Clear();
                 _activeDeviceRefCounts.Clear();
                 _trimmingDevices.Clear();
                 _memoryLedger = null;
+                _telemetryHub = null;
             }
 
+            DisposeRegistrations(telemetryToDispose);
             DisposePinsAndHandles(pinsToDispose, handlesToDispose);
             for (int i = 0; i < toDispose.Count; i++)
             {
@@ -586,11 +764,81 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
         private static ResourceAccountingKey CreateDeviceAccountingKey(long instanceId) =>
             new("gpu-device", $"pool-{instanceId}");
 
-        private static long EstimateDeviceVramBytes(IShaderPreviewDevice device) =>
-            device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+        private static long EstimateDeviceVramBytesScoped(IShaderPreviewDevice device)
+        {
+            try
+            {
+                using var scope = device.EnterContextScope();
+                return EstimateDeviceVramBytes(device);
+            }
+            catch
+            {
+                return device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+            }
+        }
+
+        internal static long EstimateDeviceVramBytes(IShaderPreviewDevice device)
+        {
+            try
+            {
+                var detailed = device.CaptureDetailedMemoryMetrics();
+                if (detailed.TotalTrackedDeviceBytes > 0L)
+                {
+                    return detailed.TotalTrackedDeviceBytes;
+                }
+
+                long legacyBytes = Math.Max(0L, PreviewMemoryMetrics.Capture(device).DeviceResourceBytes);
+                if (legacyBytes > 0L)
+                {
+                    return legacyBytes;
+                }
+
+                return device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+            }
+            catch
+            {
+                return device is VulkanPreviewDevice vk ? Math.Max(0L, vk.AllocatedMemoryBytes) : 0L;
+            }
+        }
+
+        private static GpuMemoryTrimResult TrimDeviceSafely(IShaderPreviewDevice device, GpuMemoryTrimLevel level)
+        {
+            try
+            {
+                return device.TrimUnusedMemory(level);
+            }
+            catch
+            {
+                return default;
+            }
+        }
+
+        private bool IsKnownDeviceLocked(long instanceId)
+        {
+            if (_activeLeasedDevices.ContainsKey(instanceId) || _trimmingDevices.ContainsKey(instanceId))
+            {
+                return true;
+            }
+
+            foreach (var stack in _idleDevices.Values)
+            {
+                foreach (var entry in stack)
+                {
+                    if (entry.InstanceId == instanceId)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
 
         private static long SaturatingAdd(long current, long delta) =>
             delta <= 0L ? current : (current > long.MaxValue - delta ? long.MaxValue : current + delta);
+
+        private static int SaturatingAddInt(int current, int delta) =>
+            delta <= 0 ? current : (current > int.MaxValue - delta ? int.MaxValue : current + delta);
 
         private bool IsEntryInUseOrPinnedLocked(long instanceId)
         {
@@ -613,7 +861,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 return;
             }
 
-            long vramBytes = EstimateDeviceVramBytes(device);
+            long vramBytes = _lastKnownDeviceBytes.GetValueOrDefault(instanceId);
             if (!_deviceLedgerHandles.TryGetValue(instanceId, out var handle))
             {
                 handle = _memoryLedger.Track(
@@ -649,11 +897,12 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             return updated;
         }
 
-        private (List<ResourcePinLease> Pins, List<TrackedResourceHandle> Handles) DetachLedgerTrackingForEntriesLocked(
+        private (List<ResourcePinLease> Pins, List<TrackedResourceHandle> Handles, List<IDisposable> Telemetry) DetachTrackingForEntriesLocked(
             List<PooledDeviceEntry> entries)
         {
             var pins = new List<ResourcePinLease>();
             var handles = new List<TrackedResourceHandle>();
+            var telemetry = new List<IDisposable>();
             for (int i = 0; i < entries.Count; i++)
             {
                 long id = entries[i].InstanceId;
@@ -666,9 +915,30 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 {
                     handles.Add(handle);
                 }
+
+                if (_deviceTelemetryRegistrations.Remove(id, out var reg))
+                {
+                    telemetry.Add(reg);
+                }
+
+                _lastKnownDeviceBytes.Remove(id);
             }
 
-            return (pins, handles);
+            return (pins, handles, telemetry);
+        }
+
+        private static void DisposeRegistrations(List<IDisposable> registrations)
+        {
+            for (int i = 0; i < registrations.Count; i++)
+            {
+                try
+                {
+                    registrations[i].Dispose();
+                }
+                catch
+                {
+                }
+            }
         }
 
         private static void DisposePinsAndHandles(
@@ -922,11 +1192,17 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
 
             bool faulted = IsFaulted;
+            long? capturedVramBytes = null;
             if (!faulted)
             {
                 try
                 {
-                    _proxy.ReleaseTrackedResources();
+                    bool captureVramBytes = _pool.HasMemoryLedger;
+                    _proxy.ReleaseTrackedResources(captureVramBytes, out long vramBytes);
+                    if (captureVramBytes)
+                    {
+                        capturedVramBytes = vramBytes;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -935,7 +1211,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
 
-            _pool.ReturnOrDiscard(DeviceInstanceId, Key, _underlyingDevice, faulted);
+            _pool.ReturnOrDiscard(DeviceInstanceId, Key, _underlyingDevice, faulted, capturedVramBytes);
         }
 
         internal static bool IsDeviceLostException(Exception ex) =>
@@ -1732,13 +2008,33 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 }
             }
 
+            public GpuMemoryBudgetInfo QueryMemoryBudget() =>
+                Forward(() => _inner.QueryMemoryBudget());
+            public GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics() =>
+                Forward(() => _inner.CaptureDetailedMemoryMetrics());
+            public PreviewMemoryMetrics CaptureMemoryMetrics() =>
+                Forward(() => _inner.CaptureMemoryMetrics());
+            public GpuFragmentationMetrics QueryFragmentationMetrics() =>
+                Forward(() => _inner.QueryFragmentationMetrics());
+            public GpuMemoryTrimResult TrimUnusedMemory(GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Idle) =>
+                Forward(() => _inner.TrimUnusedMemory(level));
+            public void TagBufferCategory(GpuBufferHandle buffer, GpuMemoryCategory category) =>
+                Forward(() => _inner.TagBufferCategory(buffer, category));
+            public void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category) =>
+                Forward(() => _inner.TagTextureCategory(texture, category));
+            public void RegisterOomEvictionCallback(Func<long, long>? callback) =>
+                Forward(() => _inner.RegisterOomEvictionCallback(callback));
+            public void PollDeferredDestructions() =>
+                Forward(() => _inner.PollDeferredDestructions());
+
             public void Dispose()
             {
                 _lease.Dispose();
             }
 
-            internal void ReleaseTrackedResources()
+            internal void ReleaseTrackedResources(bool captureVramBytes, out long capturedVramBytes)
             {
+                capturedVramBytes = 0L;
                 GpuGraphicsPipelineHandle[] pipelines;
                 GpuComputePipelineHandle[] computePipelines;
                 GpuSamplerHandle[] samplers;
@@ -1771,6 +2067,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                 using (_inner.EnterContextScope())
                 {
+                    _inner.RegisterOomEvictionCallback(null);
                     _inner.ClearBindings();
 
                     for (int i = 0; i < pipelines.Length; i++)
@@ -1811,6 +2108,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     for (int i = 0; i < buffers.Length; i++)
                     {
                         _inner.DestroyBuffer(buffers[i]);
+                    }
+
+                    if (captureVramBytes)
+                    {
+                        capturedVramBytes = SharedPreviewDevicePool.EstimateDeviceVramBytes(_inner);
                     }
                 }
             }

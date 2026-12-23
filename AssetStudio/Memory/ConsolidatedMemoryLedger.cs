@@ -149,6 +149,7 @@ namespace AssetStudio
             public int PinCount;
             public long LastAccessTicks;
             public readonly Dictionary<long, ResourcePriority> HolderPriorities = new();
+            public readonly Dictionary<long, long> HolderByteClaims = new();
 
             public LedgerEntry(
                 ResourceAccountingKey key,
@@ -162,6 +163,20 @@ namespace AssetStudio
                 Category = category;
                 ByteSize = byteSize;
                 LastAccessTicks = ticks;
+            }
+
+            public long ComputeMaxHolderBytes()
+            {
+                long maxBytes = 0L;
+                foreach (var value in HolderByteClaims.Values)
+                {
+                    if (value > maxBytes)
+                    {
+                        maxBytes = value;
+                    }
+                }
+
+                return maxBytes;
             }
 
             public ResourcePriority ComputeEffectivePriority()
@@ -269,6 +284,7 @@ namespace AssetStudio
             }
 
             long holderId;
+            MemoryBudgetCategory authoritativeCategory;
             LedgerEntry entry;
             lock (_gate)
             {
@@ -277,29 +293,28 @@ namespace AssetStudio
 
                 if (!_entries.TryGetValue(key, out var existing) || existing.RefCount == 0)
                 {
+                    authoritativeCategory = category;
                     entry = new LedgerEntry(key, ++_nextEntryGeneration, category, byteSize, tick);
                     _entries[key] = entry;
                 }
                 else
                 {
                     entry = existing;
-                    if (byteSize > entry.ByteSize)
-                    {
-                        entry.ByteSize = byteSize;
-                    }
-
+                    authoritativeCategory = existing.Category;
                     entry.LastAccessTicks = tick;
                 }
 
                 entry.RefCount++;
                 entry.HolderPriorities[holderId] = priority;
+                entry.HolderByteClaims[holderId] = byteSize;
+                entry.ByteSize = Math.Max(entry.ByteSize, entry.ComputeMaxHolderBytes());
                 if (startPinned)
                 {
                     entry.PinCount++;
                 }
             }
 
-            return new TrackedResourceHandle(this, entry, holderId, key, category, priority, startPinned);
+            return new TrackedResourceHandle(this, entry, holderId, key, authoritativeCategory, priority, startPinned);
         }
 
         public bool IsPinned(ResourceAccountingKey key)
@@ -330,10 +345,18 @@ namespace AssetStudio
 
         public IReadOnlyList<TrackedResourceSnapshot> GetEvictableCandidates(MemoryBudgetCategory? category = null)
         {
-            List<TrackedResourceSnapshot> result;
+            var result = new List<TrackedResourceSnapshot>();
+            FillEvictableCandidates(result, category);
+            return result;
+        }
+
+        public void FillEvictableCandidates(List<TrackedResourceSnapshot> destination, MemoryBudgetCategory? category = null)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            destination.Clear();
+
             lock (_gate)
             {
-                result = new List<TrackedResourceSnapshot>();
                 foreach (var entry in _entries.Values)
                 {
                     if (entry.RefCount <= 0 || entry.PinCount > 0)
@@ -346,7 +369,7 @@ namespace AssetStudio
                         continue;
                     }
 
-                    result.Add(new TrackedResourceSnapshot(
+                    destination.Add(new TrackedResourceSnapshot(
                         entry.Key,
                         entry.Category,
                         entry.ComputeEffectivePriority(),
@@ -357,13 +380,11 @@ namespace AssetStudio
                 }
             }
 
-            result.Sort(static (a, b) =>
+            destination.Sort(static (a, b) =>
             {
                 int priorityCmp = a.EffectivePriority.CompareTo(b.EffectivePriority);
                 return priorityCmp != 0 ? priorityCmp : a.LastAccessTicks.CompareTo(b.LastAccessTicks);
             });
-
-            return result;
         }
 
         public ConsolidatedMemorySnapshot BuildSnapshot(
@@ -448,6 +469,20 @@ namespace AssetStudio
                 ? directives.EffectiveAdaptiveBudgetBytes
                 : budgetSnapshot.EffectiveMaxTotalMemoryBytes;
 
+            long dedicatedVramUsedBytes = systemTelemetry.GpuDedicatedUsageBytes > 0L
+                ? systemTelemetry.GpuDedicatedUsageBytes
+                : (systemTelemetry.GpuUsesUnifiedMemory ? 0L : Math.Max(0L, systemTelemetry.GpuUsageBytes ?? 0L));
+            long sharedHostGpuBytes = Math.Max(0L, systemTelemetry.GpuSharedHostUsageBytes);
+            long umaAvoidedDoubleCountBytes = systemTelemetry.GpuUmaOverlapBytes > 0L
+                ? systemTelemetry.GpuUmaOverlapBytes
+                : (systemTelemetry.GpuUsesUnifiedMemory && systemTelemetry.GpuDedicatedBudgetBytes <= 0L
+                    ? sharedHostGpuBytes
+                    : 0L);
+            if (umaAvoidedDoubleCountBytes > 0L)
+            {
+                avoidedDoubleCountBytes = SaturatingAdd(avoidedDoubleCountBytes, umaAvoidedDoubleCountBytes);
+            }
+
             return new ConsolidatedMemorySnapshot(
                 effectiveBudget,
                 totalReserved,
@@ -459,7 +494,10 @@ namespace AssetStudio
                 totalPinnedCount,
                 systemTelemetry,
                 directives,
-                breakdowns);
+                breakdowns,
+                dedicatedVramUsedBytes,
+                sharedHostGpuBytes,
+                umaAvoidedDoubleCountBytes);
         }
 
         internal bool IsEntryPinned(LedgerEntry entry)
@@ -511,7 +549,8 @@ namespace AssetStudio
                     return;
                 }
 
-                entry.ByteSize = newBytes;
+                entry.HolderByteClaims[holderId] = newBytes;
+                entry.ByteSize = entry.ComputeMaxHolderBytes();
                 entry.LastAccessTicks = ++_accessSequence;
             }
         }
@@ -537,6 +576,8 @@ namespace AssetStudio
                 {
                     return;
                 }
+
+                entry.HolderByteClaims.Remove(holderId);
 
                 if (entry.RefCount > 0)
                 {

@@ -1060,8 +1060,6 @@ public sealed class MultiLevelThumbnailStore : IDisposable
     public const long DefaultMaxL1MetadataBytes = 8L * 1024L * 1024L;
     public const long DefaultMaxL3CompressedBytes = 32L * 1024L * 1024L;
     public const long DefaultMaxResidentBytes = ThumbnailResidencyPool.DefaultMaxResidentBytes;
-    private const int DefaultThumbnailAtlasCount = 16;
-    private const long DefaultThumbnailAtlasBytes = 32L * 1024L * 1024L;
 
     private readonly record struct L1Entry(ThumbnailCacheKey Key, ThumbnailMetadataEntry Metadata, long EstimatedBytes);
     private readonly record struct L3Entry(ThumbnailCacheKey Key, ThumbnailMetadataEntry Metadata, byte[] CompressedBytes, long EstimatedBytes);
@@ -1856,6 +1854,7 @@ public sealed class MultiLevelThumbnailStore : IDisposable
     {
         PersistentThumbnailCache? diskToDispose = null;
         TrackedResourceHandle? ledgerHandleToDispose;
+        long maxL3Bytes;
 
         lock (_gate)
         {
@@ -1865,6 +1864,7 @@ public sealed class MultiLevelThumbnailStore : IDisposable
             }
 
             _disposed = 1;
+            maxL3Bytes = _maxL3Bytes;
             _l1Map.Clear();
             _l1Lru.Clear();
             _l1ByAssetId.Clear();
@@ -1893,6 +1893,7 @@ public sealed class MultiLevelThumbnailStore : IDisposable
             }
         }
 
+        long restoreAtlasBytes = ComputeThumbnailAtlasBudgetBytes(ResidencyPool.MaxResidentBytes, maxL3Bytes);
         ledgerHandleToDispose?.Dispose();
         if (_ownsResidencyPool)
         {
@@ -1900,6 +1901,28 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         }
 
         diskToDispose?.Dispose();
+        SpriteHelper.ConfigureThumbnailAtlasCacheBudget(int.MaxValue, restoreAtlasBytes);
+    }
+
+    private long ComputeThumbnailAtlasBudgetBytes()
+    {
+        long maxL3Bytes;
+        lock (_gate)
+        {
+            maxL3Bytes = _maxL3Bytes;
+        }
+
+        return ComputeThumbnailAtlasBudgetBytes(ResidencyPool.MaxResidentBytes, maxL3Bytes);
+    }
+
+    private static long ComputeThumbnailAtlasBudgetBytes(long maxResidentBytes, long maxL3Bytes)
+    {
+        if (maxResidentBytes > 0L)
+        {
+            return Math.Max(1L, maxResidentBytes / 2L);
+        }
+
+        return maxL3Bytes > 0L ? maxL3Bytes : long.MaxValue;
     }
 
     private HashSet<string> CollectAffectedAssetsLocked(string rootAssetUniqueId)
@@ -2206,12 +2229,25 @@ public sealed class MultiLevelThumbnailStore : IDisposable
             var (l3Evicted, l3Reclaimed) = store.TrimCompressedToFraction(factor);
             var (l1Evicted, l1Reclaimed) = store.TrimMetadataToFraction(factor);
 
+            long baseAtlasBytes = store.ComputeThumbnailAtlasBudgetBytes();
             if (context.PressureLevel is MemoryPressureLevel.Elevated or MemoryPressureLevel.Critical && factor <= 0.5)
             {
-                int targetAtlases = factor <= 0.0 ? 0 : Math.Max(1, (int)Math.Floor(DefaultThumbnailAtlasCount * factor));
-                long targetAtlasBytes = factor <= 0.0 ? 0L : (long)Math.Floor(DefaultThumbnailAtlasBytes * factor);
-                SpriteHelper.ConfigureThumbnailAtlasCacheBudget(targetAtlases, targetAtlasBytes);
-                SpriteHelper.ConfigureThumbnailAtlasCacheBudget(DefaultThumbnailAtlasCount, DefaultThumbnailAtlasBytes);
+                if (factor <= 0.0)
+                {
+                    SpriteHelper.ConfigureThumbnailAtlasCacheBudget(0, 0L);
+                    SpriteHelper.ConfigureThumbnailAtlasCacheBudget(int.MaxValue, baseAtlasBytes);
+                }
+                else
+                {
+                    long targetAtlasBytes = baseAtlasBytes == long.MaxValue
+                        ? long.MaxValue
+                        : Math.Max(1L, (long)Math.Floor(baseAtlasBytes * factor));
+                    SpriteHelper.ConfigureThumbnailAtlasCacheBudget(int.MaxValue, targetAtlasBytes);
+                }
+            }
+            else
+            {
+                SpriteHelper.ConfigureThumbnailAtlasCacheBudget(int.MaxValue, baseAtlasBytes);
             }
 
             long totalReclaimed = AssetGalleryThumbnailCache.SaturatingAdd(

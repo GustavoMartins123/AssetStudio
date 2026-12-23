@@ -1077,6 +1077,18 @@ internal interface IShaderPreviewDevice : IDisposable
             throw new ArgumentException($"Destination span ({destination.Length} bytes) is smaller than readback payload ({pixels.Length} bytes).", nameof(destination));
         pixels.AsSpan().CopyTo(destination);
     }
+
+    GpuMemoryBudgetInfo QueryMemoryBudget() =>
+        GpuMemoryBudgetInfo.Unavailable(BackendName, PreviewMemoryMetrics.MapGpuBackendKind(BackendKind));
+    GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics() => default;
+    PreviewMemoryMetrics CaptureMemoryMetrics() =>
+        CaptureDetailedMemoryMetrics().ToPreviewMemoryMetrics();
+    GpuFragmentationMetrics QueryFragmentationMetrics() => default;
+    GpuMemoryTrimResult TrimUnusedMemory(GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Idle) => default;
+    void TagBufferCategory(GpuBufferHandle buffer, GpuMemoryCategory category) { }
+    void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category) { }
+    void RegisterOomEvictionCallback(Func<long, long>? callback) { }
+    void PollDeferredDestructions() { }
 }
 
 internal static class ShaderPreviewDeviceExtensions
