@@ -39,11 +39,13 @@ internal readonly record struct PreviewMemoryMetrics(
         int h = Math.Max(1, desc.Height);
         int d = is3D ? Math.Max(1, desc.Depth) : 1;
 
+        int blockWidth = PreviewTextureFormatInfo.GetBlockWidth(desc.Format);
+        int blockHeight = PreviewTextureFormatInfo.GetBlockHeight(desc.Format);
         long perSlice = 0;
         for (int mip = 0; mip < mipLevels; mip++)
         {
-            long blocksW = isCompressed ? Math.Max(1, (w + 3) / 4) : w;
-            long blocksH = isCompressed ? Math.Max(1, (h + 3) / 4) : h;
+            long blocksW = isCompressed ? Math.Max(1, (w + blockWidth - 1) / blockWidth) : w;
+            long blocksH = isCompressed ? Math.Max(1, (h + blockHeight - 1) / blockHeight) : h;
             perSlice += blocksW * blocksH * d * bytesPerBlock;
             w = Math.Max(1, w >> 1);
             h = Math.Max(1, h >> 1);

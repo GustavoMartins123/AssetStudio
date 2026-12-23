@@ -42,6 +42,8 @@ namespace AssetStudio.Avalonia
         public required bool WasCrunchUnpacked { get; init; }
         public required bool WasCpuDecoded { get; init; }
         public required TextureGLPreviewControl.GlCapabilities TargetCapabilities { get; init; }
+        public int MipCount { get; init; } = 1;
+        public int TotalCompressedLength { get; init; }
         internal bool Premultiplied { get; init; }
     }
 
@@ -147,7 +149,13 @@ void main()
                 bool supportsEtc2 = (isOpenGles && majorVersion >= 3)
                     || (!isOpenGles && (majorVersion > 4 || (majorVersion == 4 && minorVersion >= 3)))
                     || HasExt("GL_ARB_ES3_compatibility")
-                    || (HasExt("GL_OES_compressed_ETC2_RGB8_texture") && HasExt("GL_OES_compressed_ETC2_RGBA8_texture"));
+                    || (HasExt("GL_OES_compressed_ETC2_RGB8_texture")
+                        && HasExt("GL_OES_compressed_ETC2_RGBA8_texture")
+                        && HasExt("GL_OES_compressed_ETC2_punchthroughA_RGBA8_texture")
+                        && HasExt("GL_OES_compressed_EAC_R11_unsigned_texture")
+                        && HasExt("GL_OES_compressed_EAC_R11_signed_texture")
+                        && HasExt("GL_OES_compressed_EAC_RG11_unsigned_texture")
+                        && HasExt("GL_OES_compressed_EAC_RG11_signed_texture"));
                 bool supportsEtc1 = supportsEtc2
                     || (isOpenGles && HasExt("GL_OES_compressed_ETC1_RGB8_texture"));
                 bool supportsAstcHdr = HasExt("GL_KHR_texture_compression_astc_hdr");
@@ -360,7 +368,7 @@ void main()
                 _surface = surface;
                 var caps = device.Capabilities;
                 _capabilities = new GlCapabilities(false, 0, 0, true, caps.SupportsS3tc, caps.SupportsRgtc,
-                    caps.SupportsBptc, false, false, false, false);
+                    caps.SupportsBptc, caps.SupportsEtc2, caps.SupportsEtc2, caps.SupportsAstcLdr, false);
                 HasGlCapabilities = true;
                 _uploadPending = true;
             }
@@ -801,6 +809,28 @@ void main()
 
             if (hasFullMip0 && TryResolveCompressedInternalFormat(uploadFormat, capabilities, out int glInternalFormat))
             {
+                int maxMips = PreviewTextureFormatInfo.ComputeFullMipCount(width, height);
+                int requestedMips = wasCrunchUnpacked ? 1 : Math.Clamp(texture.m_MipCount, 1, maxMips);
+                int validMips = 0;
+                long totalCompressedLength = 0;
+                for (int level = 0; level < requestedMips; level++)
+                {
+                    int mw = Math.Max(1, width >> level);
+                    int mh = Math.Max(1, height >> level);
+                    int levelSize = GetMip0Size(uploadFormat, mw, mh);
+                    if (levelSize <= 0 || totalCompressedLength + levelSize > dataToUpload.Length)
+                    {
+                        break;
+                    }
+                    totalCompressedLength += levelSize;
+                    validMips++;
+                }
+                if (validMips == 0)
+                {
+                    validMips = 1;
+                    totalCompressedLength = mip0Size;
+                }
+
                 return new PreparedGpuTexturePayload
                 {
                     Data = dataToUpload,
@@ -814,7 +844,9 @@ void main()
                     NeedsYFlip = false,
                     WasCrunchUnpacked = wasCrunchUnpacked,
                     WasCpuDecoded = false,
-                    TargetCapabilities = capabilities
+                    TargetCapabilities = capabilities,
+                    MipCount = validMips,
+                    TotalCompressedLength = (int)totalCompressedLength
                 };
             }
 
@@ -1367,7 +1399,7 @@ void main()
             }
         }
 
-        private void UploadPreparedTexture(PreparedGpuTexturePayload payload)
+        private unsafe void UploadPreparedTexture(PreparedGpuTexturePayload payload)
         {
             textureWidth = payload.Width;
             textureHeight = payload.Height;
@@ -1380,27 +1412,64 @@ void main()
 
             if (payload.UploadKind == PreparedGpuTextureUploadKind.Compressed)
             {
-                GL.CompressedTexImage2D(
-                    TextureTarget.Texture2D,
-                    0,
-                    (InternalFormat)payload.GlInternalFormat,
-                    payload.Width,
-                    payload.Height,
-                    0,
-                    payload.DataLength,
-                    payload.Data);
+                int mipCount = Math.Max(1, payload.MipCount);
+                int totalLength = payload.TotalCompressedLength > 0 ? payload.TotalCompressedLength : payload.DataLength;
+                int uploadedMips = 0;
+                ErrorCode mip0Error = ErrorCode.NoError;
 
-                ErrorCode err = GL.GetError();
-                if (err == ErrorCode.NoError)
+                fixed (byte* pData = payload.Data)
                 {
-                    SetupTextureParameters();
+                    int offset = 0;
+                    for (int level = 0; level < mipCount; level++)
+                    {
+                        int mw = Math.Max(1, payload.Width >> level);
+                        int mh = Math.Max(1, payload.Height >> level);
+                        int levelSize = level == 0
+                            ? payload.DataLength
+                            : GetMip0Size(payload.UploadFormat, mw, mh);
+                        if (levelSize <= 0 || offset + levelSize > totalLength || offset + levelSize > payload.Data.Length)
+                        {
+                            break;
+                        }
+
+                        GL.CompressedTexImage2D(
+                            TextureTarget.Texture2D,
+                            level,
+                            (InternalFormat)payload.GlInternalFormat,
+                            mw,
+                            mh,
+                            0,
+                            levelSize,
+                            (IntPtr)(pData + offset));
+
+                        ErrorCode err = GL.GetError();
+                        if (err != ErrorCode.NoError)
+                        {
+                            if (level == 0)
+                            {
+                                mip0Error = err;
+                            }
+                            while (GL.GetError() != ErrorCode.NoError) { }
+                            break;
+                        }
+
+                        offset += levelSize;
+                        uploadedMips++;
+                    }
+                }
+
+                if (uploadedMips > 0)
+                {
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, uploadedMips - 1);
+                    SetupTextureParameters(hasMipmaps: uploadedMips > 1);
                     return;
                 }
 
                 GL.DeleteTexture(glTextureId);
                 glTextureId = 0;
                 while (GL.GetError() != ErrorCode.NoError) { }
-                throw new Exception($"CompressedTexImage2D failed with OpenGL error: {err}");
+                throw new Exception($"CompressedTexImage2D failed with OpenGL error: {mip0Error}");
             }
 
             switch (payload.UploadKind)
@@ -1687,6 +1756,22 @@ void main()
                     if (!capabilities.SupportsEtc2) return false;
                     glInternalFormat = srgb ? 0x9279 : 0x9278; // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC / GL_COMPRESSED_RGBA8_ETC2_EAC
                     return true;
+                case TextureFormat.EAC_R:
+                    if (srgb || !capabilities.SupportsEtc2) return false;
+                    glInternalFormat = 0x9270; // GL_COMPRESSED_R11_EAC
+                    return true;
+                case TextureFormat.EAC_R_SIGNED:
+                    if (srgb || !capabilities.SupportsEtc2) return false;
+                    glInternalFormat = 0x9271; // GL_COMPRESSED_SIGNED_R11_EAC
+                    return true;
+                case TextureFormat.EAC_RG:
+                    if (srgb || !capabilities.SupportsEtc2) return false;
+                    glInternalFormat = 0x9272; // GL_COMPRESSED_RG11_EAC
+                    return true;
+                case TextureFormat.EAC_RG_SIGNED:
+                    if (srgb || !capabilities.SupportsEtc2) return false;
+                    glInternalFormat = 0x9273; // GL_COMPRESSED_SIGNED_RG11_EAC
+                    return true;
 
                 case TextureFormat.ASTC_RGB_4x4:
                 case TextureFormat.ASTC_RGBA_4x4:
@@ -1749,9 +1834,10 @@ void main()
             }
         }
 
-        private void SetupTextureParameters()
+        private void SetupTextureParameters(bool hasMipmaps = false)
         {
-            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter,
+                (int)(hasMipmaps ? TextureMinFilter.LinearMipmapLinear : TextureMinFilter.Linear));
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);

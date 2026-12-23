@@ -1414,8 +1414,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             int mip = index % texture.MipCount;
             int width = Math.Max(1, texture.Width >> mip);
             int height = Math.Max(1, texture.Height >> mip);
-            int columns = texture.BlockCompressed ? (width + 3) / 4 : width;
-            int rows = texture.BlockCompressed ? (height + 3) / 4 : height;
+            int blockWidth = PreviewTextureFormatInfo.GetBlockWidth(texture.Format);
+            int blockHeight = PreviewTextureFormatInfo.GetBlockHeight(texture.Format);
+            int columns = texture.BlockCompressed ? (width + blockWidth - 1) / blockWidth : width;
+            int rows = texture.BlockCompressed ? (height + blockHeight - 1) / blockHeight : height;
             int pitch = checked(texture.BytesPerBlock * columns);
             int slicePitch = checked(rows * pitch);
             int length = checked(slicePitch * Math.Max(1, texture.VolumeDepth >> mip));

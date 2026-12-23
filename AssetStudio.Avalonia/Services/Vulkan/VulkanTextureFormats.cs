@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using Texture2DDecoder;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -25,8 +24,20 @@ internal readonly record struct ResolvedVkFormat(
 
 internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
 {
-    internal ResolvedVkFormat ResolveTextureFormat(PreviewTextureFormat format, bool srgb = false) => format switch
+    internal ResolvedVkFormat ResolveTextureFormat(
+        PreviewTextureFormat format,
+        bool srgb = false,
+        ShaderPreviewTextureDimension dimension = ShaderPreviewTextureDimension.Texture2D)
     {
+        if (dimension == ShaderPreviewTextureDimension.Texture3D
+            && (PreviewTextureFormatInfo.IsEtc2OrEac(format) || PreviewTextureFormatInfo.IsAstcLdr(format)))
+        {
+            bool useSrgb = srgb && !PreviewTextureFormatInfo.IsEac(format);
+            return new(useSrgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8);
+        }
+
+        return format switch
+        {
         PreviewTextureFormat.Rgba32Float => new(VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.Rgba16Float => new(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
         PreviewTextureFormat.R11G11B10Float => new(VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.None),
@@ -55,7 +66,7 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
         PreviewTextureFormat.Bc2Unorm => caps.SupportsTextureCompressionBc
             ? new(srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
-            : throw new NotSupportedException("The Vulkan device does not support BC2 textures."),
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
         PreviewTextureFormat.Bc3Unorm => caps.SupportsTextureCompressionBc
             ? new(srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
@@ -71,8 +82,48 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         PreviewTextureFormat.Bc7Unorm => caps.SupportsTextureCompressionBc
             ? new(srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Etc2Rgb8Unorm => caps.SupportsTextureCompressionEtc2
+            ? new(srgb ? VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Etc2Rgb8A1Unorm => caps.SupportsTextureCompressionEtc2
+            ? new(srgb ? VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Etc2Rgba8Unorm => caps.SupportsTextureCompressionEtc2
+            ? new(srgb ? VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.EacR11Unorm => caps.SupportsTextureCompressionEtc2
+            ? new(VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.EacR11Snorm => caps.SupportsTextureCompressionEtc2
+            ? new(VK_FORMAT_EAC_R11_SNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.EacRg11Unorm => caps.SupportsTextureCompressionEtc2
+            ? new(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.EacRg11Snorm => caps.SupportsTextureCompressionEtc2
+            ? new(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Astc4x4Unorm => caps.SupportsTextureCompressionAstcLdr
+            ? new(srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Astc5x5Unorm => caps.SupportsTextureCompressionAstcLdr
+            ? new(srgb ? VK_FORMAT_ASTC_5x5_SRGB_BLOCK : VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Astc6x6Unorm => caps.SupportsTextureCompressionAstcLdr
+            ? new(srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Astc8x8Unorm => caps.SupportsTextureCompressionAstcLdr
+            ? new(srgb ? VK_FORMAT_ASTC_8x8_SRGB_BLOCK : VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Astc10x10Unorm => caps.SupportsTextureCompressionAstcLdr
+            ? new(srgb ? VK_FORMAT_ASTC_10x10_SRGB_BLOCK : VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Astc12x12Unorm => caps.SupportsTextureCompressionAstcLdr
+            ? new(srgb ? VK_FORMAT_ASTC_12x12_SRGB_BLOCK : VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
         _ => throw new NotSupportedException($"Unsupported preview texture format {format}.")
-    };
+        };
+    }
 
     internal static void PackTight2DInto(ReadOnlySpan<byte> src, int width, int height, int bytesPerPixel, int rowPitch, Span<byte> destination)
     {
@@ -101,6 +152,33 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         }
     }
 
+    private const int LinearToSrgbLutSize = 4096;
+    private static readonly float[] SrgbToLinearLut = BuildSrgbToLinearLut();
+    private static readonly byte[] LinearToSrgbLut = BuildLinearToSrgbLut();
+
+    private static float[] BuildSrgbToLinearLut()
+    {
+        var lut = new float[256];
+        for (int i = 0; i < 256; i++)
+        {
+            float s = i / 255f;
+            lut[i] = s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
+        }
+        return lut;
+    }
+
+    private static byte[] BuildLinearToSrgbLut()
+    {
+        var lut = new byte[LinearToSrgbLutSize + 1];
+        for (int i = 0; i <= LinearToSrgbLutSize; i++)
+        {
+            float c = i / (float)LinearToSrgbLutSize;
+            float s = c <= 0.0031308f ? 12.92f * c : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+            lut[i] = (byte)Math.Clamp((int)MathF.Round(s * 255f), 0, 255);
+        }
+        return lut;
+    }
+
     internal static void GenerateRgba8MipLevel(
         ReadOnlySpan<byte> prev,
         int prevW,
@@ -110,32 +188,30 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         int nextH,
         bool srgb)
     {
+        var srgbToLinear = SrgbToLinearLut;
+        var linearToSrgb = LinearToSrgbLut;
         for (int y = 0; y < nextH; y++)
         {
             int sy0 = Math.Min(prevH - 1, y * 2);
             int sy1 = Math.Min(prevH - 1, sy0 + 1);
+            int row0 = sy0 * prevW;
+            int row1 = sy1 * prevW;
             for (int x = 0; x < nextW; x++)
             {
                 int sx0 = Math.Min(prevW - 1, x * 2);
                 int sx1 = Math.Min(prevW - 1, sx0 + 1);
 
-                int i00 = (sy0 * prevW + sx0) * 4;
-                int i10 = (sy0 * prevW + sx1) * 4;
-                int i01 = (sy1 * prevW + sx0) * 4;
-                int i11 = (sy1 * prevW + sx1) * 4;
+                int i00 = (row0 + sx0) * 4;
+                int i10 = (row0 + sx1) * 4;
+                int i01 = (row1 + sx0) * 4;
+                int i11 = (row1 + sx1) * 4;
                 int dst = (y * nextW + x) * 4;
 
                 if (srgb)
                 {
-                    for (int c = 0; c < 3; c++)
-                    {
-                        float avg = 0.25f * (
-                            SrgbByteToLinear(prev[i00 + c]) +
-                            SrgbByteToLinear(prev[i10 + c]) +
-                            SrgbByteToLinear(prev[i01 + c]) +
-                            SrgbByteToLinear(prev[i11 + c]));
-                        next[dst + c] = LinearToSrgbByte(avg);
-                    }
+                    next[dst + 0] = LinearToSrgbByte(0.25f * (srgbToLinear[prev[i00 + 0]] + srgbToLinear[prev[i10 + 0]] + srgbToLinear[prev[i01 + 0]] + srgbToLinear[prev[i11 + 0]]), linearToSrgb);
+                    next[dst + 1] = LinearToSrgbByte(0.25f * (srgbToLinear[prev[i00 + 1]] + srgbToLinear[prev[i10 + 1]] + srgbToLinear[prev[i01 + 1]] + srgbToLinear[prev[i11 + 1]]), linearToSrgb);
+                    next[dst + 2] = LinearToSrgbByte(0.25f * (srgbToLinear[prev[i00 + 2]] + srgbToLinear[prev[i10 + 2]] + srgbToLinear[prev[i01 + 2]] + srgbToLinear[prev[i11 + 2]]), linearToSrgb);
                 }
                 else
                 {
@@ -271,46 +347,8 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         {
             int nextW = Math.Max(1, prevW >> 1);
             int nextH = Math.Max(1, prevH >> 1);
-            byte[] prev = levels[mip - 1];
             byte[] next = new byte[checked(nextW * nextH * 4)];
-
-            for (int y = 0; y < nextH; y++)
-            {
-                int sy0 = Math.Min(prevH - 1, y * 2);
-                int sy1 = Math.Min(prevH - 1, sy0 + 1);
-                for (int x = 0; x < nextW; x++)
-                {
-                    int sx0 = Math.Min(prevW - 1, x * 2);
-                    int sx1 = Math.Min(prevW - 1, sx0 + 1);
-
-                    int i00 = (sy0 * prevW + sx0) * 4;
-                    int i10 = (sy0 * prevW + sx1) * 4;
-                    int i01 = (sy1 * prevW + sx0) * 4;
-                    int i11 = (sy1 * prevW + sx1) * 4;
-                    int dst = (y * nextW + x) * 4;
-
-                    if (srgb)
-                    {
-                        for (int c = 0; c < 3; c++)
-                        {
-                            float avg = 0.25f * (
-                                SrgbByteToLinear(prev[i00 + c]) +
-                                SrgbByteToLinear(prev[i10 + c]) +
-                                SrgbByteToLinear(prev[i01 + c]) +
-                                SrgbByteToLinear(prev[i11 + c]));
-                            next[dst + c] = LinearToSrgbByte(avg);
-                        }
-                    }
-                    else
-                    {
-                        next[dst + 0] = (byte)((prev[i00 + 0] + prev[i10 + 0] + prev[i01 + 0] + prev[i11 + 0] + 2) >> 2);
-                        next[dst + 1] = (byte)((prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >> 2);
-                        next[dst + 2] = (byte)((prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2] + 2) >> 2);
-                    }
-                    next[dst + 3] = (byte)((prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >> 2);
-                }
-            }
-
+            GenerateRgba8MipLevel(levels[mip - 1], prevW, prevH, next, nextW, nextH, srgb);
             levels[mip] = next;
             prevW = nextW;
             prevH = nextH;
@@ -319,17 +357,14 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         return levels;
     }
 
-    private static float SrgbByteToLinear(byte value)
-    {
-        float s = value / 255f;
-        return s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
-    }
-
-    private static byte LinearToSrgbByte(float linear)
+    private static byte LinearToSrgbByte(float linear, byte[] linearToSrgb)
     {
         float c = Math.Clamp(linear, 0f, 1f);
-        float s = c <= 0.0031308f ? 12.92f * c : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
-        return (byte)Math.Clamp((int)MathF.Round(s * 255f), 0, 255);
+        if (c <= 0.0031308f)
+        {
+            return (byte)Math.Clamp((int)MathF.Round(12.92f * c * 255f), 0, 255);
+        }
+        return linearToSrgb[(int)MathF.Round(c * LinearToSrgbLutSize)];
     }
 
     internal static byte[] PrepareUploadBytes2D(PreviewTextureFormat format, ResolvedVkFormat resolved, ReadOnlySpan<byte> src, int w, int h)
@@ -412,31 +447,12 @@ internal sealed class VulkanTextureFormats(VulkanContextCapabilities caps)
         return initialData.Slice(sub.Offset, sub.Length);
     }
 
-    internal static int CompressedSliceBytes(PreviewTextureFormat format, int w, int h)
-    {
-        int cols = (w + 3) / 4;
-        int rows = (h + 3) / 4;
-        return checked(cols * rows * PreviewTextureFormatInfo.GetBytesPerBlock(format));
-    }
+    internal static int CompressedSliceBytes(PreviewTextureFormat format, int w, int h) =>
+        PreviewTextureFormatInfo.ComputeCompressedSliceBytes(format, w, h);
 
     internal static void DecodeCompressedBlockSlice(PreviewTextureFormat format, ReadOnlySpan<byte> compressed,
-        int width, int height, Span<byte> bgraOut)
-    {
-        bool ok = format switch
-        {
-            PreviewTextureFormat.Bc1Unorm => TextureDecoder.DecodeDXT1(compressed, width, height, bgraOut),
-            PreviewTextureFormat.Bc3Unorm => TextureDecoder.DecodeDXT5(compressed, width, height, bgraOut),
-            PreviewTextureFormat.Bc4Unorm => TextureDecoder.DecodeBC4(compressed, width, height, bgraOut),
-            PreviewTextureFormat.Bc5Unorm => TextureDecoder.DecodeBC5(compressed, width, height, bgraOut),
-            PreviewTextureFormat.Bc6hUf16 => TextureDecoder.DecodeBC6(compressed, width, height, bgraOut),
-            PreviewTextureFormat.Bc7Unorm => TextureDecoder.DecodeBC7(compressed, width, height, bgraOut),
-            _ => throw new NotSupportedException($"CPU fallback decode is not implemented for {format}.")
-        };
-        if (!ok)
-        {
-            throw new InvalidDataException($"Texture2DDecoder failed to decode {format} ({width}x{height}).");
-        }
-    }
+        int width, int height, Span<byte> bgraOut) =>
+        PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(format, compressed, width, height, bgraOut);
 
     internal static ulong AlignUp(ulong value, ulong alignment) => (value + alignment - 1UL) & ~(alignment - 1UL);
 }

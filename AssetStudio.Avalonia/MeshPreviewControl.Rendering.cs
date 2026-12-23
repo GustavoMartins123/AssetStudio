@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Avalonia;
 using Avalonia.OpenGL;
 using AssetStudio.Avalonia.Services;
@@ -35,10 +37,7 @@ namespace AssetStudio.Avalonia
 
             var rgba = new byte[checked(bitmap.Width * bitmap.Height * 4)];
             bitmap.CopyBgraPixelsTo(rgba);
-            for (int i = 0; i < rgba.Length; i += 4)
-            {
-                (rgba[i], rgba[i + 2]) = (rgba[i + 2], rgba[i]);
-            }
+            MeshPreviewControl.SwapBgraRgbaInPlace(rgba);
 
             return new MaterialPbrTexturePayload(bitmap.Width, bitmap.Height, rgba);
         }
@@ -116,6 +115,41 @@ namespace AssetStudio.Avalonia
 
         public MaterialPbrPreviewPayload? GetOriginalMaterialPbrPayload() => originalMaterialPbrPayload;
 
+        internal static void SwapBgraRgbaInPlace(byte[] pixels)
+        {
+            int i = 0;
+            if (Vector256.IsHardwareAccelerated && pixels.Length >= 32)
+            {
+                var mask256 = Vector256.Create(
+                    (byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+                    18, 17, 16, 19, 22, 21, 20, 23, 26, 25, 24, 27, 30, 29, 28, 31);
+                ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(pixels);
+                int simdLimit = pixels.Length - 32;
+                while (i <= simdLimit)
+                {
+                    Vector256.Shuffle(Vector256.LoadUnsafe(ref dataRef, (nuint)i), mask256)
+                        .StoreUnsafe(ref dataRef, (nuint)i);
+                    i += 32;
+                }
+            }
+            if (Vector128.IsHardwareAccelerated && i <= pixels.Length - 16)
+            {
+                var mask128 = Vector128.Create((byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+                ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(pixels);
+                int simdLimit = pixels.Length - 16;
+                while (i <= simdLimit)
+                {
+                    Vector128.Shuffle(Vector128.LoadUnsafe(ref dataRef, (nuint)i), mask128)
+                        .StoreUnsafe(ref dataRef, (nuint)i);
+                    i += 16;
+                }
+            }
+            for (; i + 3 < pixels.Length; i += 4)
+            {
+                (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
+            }
+        }
+
         internal static bool HasTransparentPixels(byte[]? rgbaBytes)
         {
             if (rgbaBytes == null || rgbaBytes.Length < 4)
@@ -123,7 +157,44 @@ namespace AssetStudio.Avalonia
                 return false;
             }
 
-            for (int p = 3; p < rgbaBytes.Length; p += 4)
+            int p = 0;
+            int length = rgbaBytes.Length;
+            if (Vector256.IsHardwareAccelerated && length >= 32)
+            {
+                var threshold256 = Vector256.Create((byte)250);
+                var alphaMask256 = Vector256.Create(
+                    (byte)0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+                    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255);
+                ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(rgbaBytes);
+                int simdLimit = length - 32;
+                while (p <= simdLimit)
+                {
+                    var vec = Vector256.LoadUnsafe(ref dataRef, (nuint)p);
+                    if (Vector256.ExtractMostSignificantBits(Vector256.LessThan(vec, threshold256) & alphaMask256) != 0u)
+                    {
+                        return true;
+                    }
+                    p += 32;
+                }
+            }
+            if (Vector128.IsHardwareAccelerated && p <= length - 16)
+            {
+                var threshold128 = Vector128.Create((byte)250);
+                var alphaMask128 = Vector128.Create((byte)0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255);
+                ref byte dataRef = ref MemoryMarshal.GetArrayDataReference(rgbaBytes);
+                int simdLimit = length - 16;
+                while (p <= simdLimit)
+                {
+                    var vec = Vector128.LoadUnsafe(ref dataRef, (nuint)p);
+                    if (Vector128.ExtractMostSignificantBits(Vector128.LessThan(vec, threshold128) & alphaMask128) != 0u)
+                    {
+                        return true;
+                    }
+                    p += 16;
+                }
+            }
+
+            for (p += 3; p < length; p += 4)
             {
                 if (rgbaBytes[p] < 250)
                 {
@@ -356,14 +427,9 @@ namespace AssetStudio.Avalonia
             {
                 pendingTextureWidth = image.Width;
                 pendingTextureHeight = image.Height;
-                pendingTextureData = new byte[image.Width * image.Height * 4];
+                pendingTextureData = new byte[checked(image.Width * image.Height * 4)];
                 image.CopyBgraPixelsTo(pendingTextureData);
-                for (int i = 0; i < pendingTextureData.Length; i += 4)
-                {
-                    byte temp = pendingTextureData[i];
-                    pendingTextureData[i] = pendingTextureData[i + 2];
-                    pendingTextureData[i + 2] = temp;
-                }
+                pendingTextureIsBgra = true;
                 hasPendingTexture = true;
             }
 
@@ -764,6 +830,7 @@ namespace AssetStudio.Avalonia
         private bool TryUploadPendingTextures()
         {
             bool updateTex = false;
+            bool uploadedAsBgra = false;
             bool clearSkinnedPbr = false;
             bool updateSkinnedPbr = false;
             List<byte[]?>? subTexBytes = null;
@@ -804,6 +871,8 @@ namespace AssetStudio.Avalonia
                 else if (hasPendingTexture)
                 {
                     updateTex = true;
+                    uploadedAsBgra = pendingTextureIsBgra;
+                    pendingTextureIsBgra = false;
                     hasPendingTexture = false;
                     subTexBytes = new List<byte[]?> { pendingTextureData };
                     subTexW = new List<int> { pendingTextureWidth };
@@ -896,7 +965,19 @@ namespace AssetStudio.Avalonia
                 int id = GL.GenTexture();
                 previewTextureIds[i] = id;
                 GL.BindTexture(TextureTarget.Texture2D, id);
-                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, tw, th, 0, PixelFormat.Rgba, PixelType.UnsignedByte, tBytes);
+                PixelFormat uploadPixelFormat = PixelFormat.Rgba;
+                if (uploadedAsBgra)
+                {
+                    if (!isGles)
+                    {
+                        uploadPixelFormat = PixelFormat.Bgra;
+                    }
+                    else
+                    {
+                        SwapBgraRgbaInPlace(tBytes);
+                    }
+                }
+                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, tw, th, 0, uploadPixelFormat, PixelType.UnsignedByte, tBytes);
                 GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
                 GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
                 GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
@@ -1571,6 +1652,7 @@ namespace AssetStudio.Avalonia
                 pendingTextureData = null;
                 pendingTextureWidth = 0;
                 pendingTextureHeight = 0;
+                pendingTextureIsBgra = false;
                 hasPendingTexture = false;
                 pendingSubMeshTextures = null;
                 pendingSubMeshTexWidths = null;

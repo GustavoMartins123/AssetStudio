@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Texture2DDecoder;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -352,7 +353,20 @@ internal enum PreviewTextureFormat
     Bc7Unorm,
     B4G4R4A4Unorm,
     R11G11B10Float,
-    Bc2Unorm
+    Bc2Unorm,
+    Etc2Rgb8Unorm,
+    Etc2Rgb8A1Unorm,
+    Etc2Rgba8Unorm,
+    EacR11Unorm,
+    EacR11Snorm,
+    EacRg11Unorm,
+    EacRg11Snorm,
+    Astc4x4Unorm,
+    Astc5x5Unorm,
+    Astc6x6Unorm,
+    Astc8x8Unorm,
+    Astc10x10Unorm,
+    Astc12x12Unorm
 }
 
 internal static class PreviewTextureFormatInfo
@@ -382,8 +396,42 @@ internal static class PreviewTextureFormatInfo
         PreviewTextureFormat.Bc6hUf16 => 16,
         PreviewTextureFormat.Bc7Unorm => 16,
         PreviewTextureFormat.B4G4R4A4Unorm => 2,
+        PreviewTextureFormat.Etc2Rgb8Unorm => 8,
+        PreviewTextureFormat.Etc2Rgb8A1Unorm => 8,
+        PreviewTextureFormat.Etc2Rgba8Unorm => 16,
+        PreviewTextureFormat.EacR11Unorm => 8,
+        PreviewTextureFormat.EacR11Snorm => 8,
+        PreviewTextureFormat.EacRg11Unorm => 16,
+        PreviewTextureFormat.EacRg11Snorm => 16,
+        PreviewTextureFormat.Astc4x4Unorm => 16,
+        PreviewTextureFormat.Astc5x5Unorm => 16,
+        PreviewTextureFormat.Astc6x6Unorm => 16,
+        PreviewTextureFormat.Astc8x8Unorm => 16,
+        PreviewTextureFormat.Astc10x10Unorm => 16,
+        PreviewTextureFormat.Astc12x12Unorm => 16,
         _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unknown preview texture format.")
     };
+
+    internal static int GetBlockWidth(PreviewTextureFormat format) => format switch
+    {
+        PreviewTextureFormat.Astc5x5Unorm => 5,
+        PreviewTextureFormat.Astc6x6Unorm => 6,
+        PreviewTextureFormat.Astc8x8Unorm => 8,
+        PreviewTextureFormat.Astc10x10Unorm => 10,
+        PreviewTextureFormat.Astc12x12Unorm => 12,
+        _ => IsBlockCompressed(format) ? 4 : 1
+    };
+
+    internal static int GetBlockHeight(PreviewTextureFormat format) => GetBlockWidth(format);
+
+    internal static int ComputeCompressedSliceBytes(PreviewTextureFormat format, int width, int height)
+    {
+        int bw = GetBlockWidth(format);
+        int bh = GetBlockHeight(format);
+        int cols = (width + bw - 1) / bw;
+        int rows = (height + bh - 1) / bh;
+        return checked(cols * rows * GetBytesPerBlock(format));
+    }
 
     internal static bool IsBlockCompressed(PreviewTextureFormat format) => format is
         PreviewTextureFormat.Bc1Unorm or
@@ -392,7 +440,80 @@ internal static class PreviewTextureFormatInfo
         PreviewTextureFormat.Bc4Unorm or
         PreviewTextureFormat.Bc5Unorm or
         PreviewTextureFormat.Bc6hUf16 or
-        PreviewTextureFormat.Bc7Unorm;
+        PreviewTextureFormat.Bc7Unorm or
+        PreviewTextureFormat.Etc2Rgb8Unorm or
+        PreviewTextureFormat.Etc2Rgb8A1Unorm or
+        PreviewTextureFormat.Etc2Rgba8Unorm or
+        PreviewTextureFormat.EacR11Unorm or
+        PreviewTextureFormat.EacR11Snorm or
+        PreviewTextureFormat.EacRg11Unorm or
+        PreviewTextureFormat.EacRg11Snorm or
+        PreviewTextureFormat.Astc4x4Unorm or
+        PreviewTextureFormat.Astc5x5Unorm or
+        PreviewTextureFormat.Astc6x6Unorm or
+        PreviewTextureFormat.Astc8x8Unorm or
+        PreviewTextureFormat.Astc10x10Unorm or
+        PreviewTextureFormat.Astc12x12Unorm;
+
+    internal static bool IsEtc2OrEac(PreviewTextureFormat format) => format is
+        PreviewTextureFormat.Etc2Rgb8Unorm or
+        PreviewTextureFormat.Etc2Rgb8A1Unorm or
+        PreviewTextureFormat.Etc2Rgba8Unorm or
+        PreviewTextureFormat.EacR11Unorm or
+        PreviewTextureFormat.EacR11Snorm or
+        PreviewTextureFormat.EacRg11Unorm or
+        PreviewTextureFormat.EacRg11Snorm;
+
+    internal static bool IsEac(PreviewTextureFormat format) => format is
+        PreviewTextureFormat.EacR11Unorm or
+        PreviewTextureFormat.EacR11Snorm or
+        PreviewTextureFormat.EacRg11Unorm or
+        PreviewTextureFormat.EacRg11Snorm;
+
+    internal static bool IsAstcLdr(PreviewTextureFormat format) => format is
+        PreviewTextureFormat.Astc4x4Unorm or
+        PreviewTextureFormat.Astc5x5Unorm or
+        PreviewTextureFormat.Astc6x6Unorm or
+        PreviewTextureFormat.Astc8x8Unorm or
+        PreviewTextureFormat.Astc10x10Unorm or
+        PreviewTextureFormat.Astc12x12Unorm;
+
+    internal static void DecodeCompressedSliceToBgra8(
+        PreviewTextureFormat format,
+        ReadOnlySpan<byte> compressed,
+        int width,
+        int height,
+        Span<byte> bgraOut)
+    {
+        bool ok = format switch
+        {
+            PreviewTextureFormat.Bc1Unorm => TextureDecoder.DecodeDXT1(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc2Unorm => TextureDecoder.DecodeDXT3(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc3Unorm => TextureDecoder.DecodeDXT5(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc4Unorm => TextureDecoder.DecodeBC4(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc5Unorm => TextureDecoder.DecodeBC5(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc6hUf16 => TextureDecoder.DecodeBC6(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc7Unorm => TextureDecoder.DecodeBC7(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Etc2Rgb8Unorm => TextureDecoder.DecodeETC2(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Etc2Rgb8A1Unorm => TextureDecoder.DecodeETC2A1(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Etc2Rgba8Unorm => TextureDecoder.DecodeETC2A8(compressed, width, height, bgraOut),
+            PreviewTextureFormat.EacR11Unorm => TextureDecoder.DecodeEACR(compressed, width, height, bgraOut),
+            PreviewTextureFormat.EacR11Snorm => TextureDecoder.DecodeEACRSigned(compressed, width, height, bgraOut),
+            PreviewTextureFormat.EacRg11Unorm => TextureDecoder.DecodeEACRG(compressed, width, height, bgraOut),
+            PreviewTextureFormat.EacRg11Snorm => TextureDecoder.DecodeEACRGSigned(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Astc4x4Unorm => TextureDecoder.DecodeASTC(compressed, width, height, 4, 4, bgraOut),
+            PreviewTextureFormat.Astc5x5Unorm => TextureDecoder.DecodeASTC(compressed, width, height, 5, 5, bgraOut),
+            PreviewTextureFormat.Astc6x6Unorm => TextureDecoder.DecodeASTC(compressed, width, height, 6, 6, bgraOut),
+            PreviewTextureFormat.Astc8x8Unorm => TextureDecoder.DecodeASTC(compressed, width, height, 8, 8, bgraOut),
+            PreviewTextureFormat.Astc10x10Unorm => TextureDecoder.DecodeASTC(compressed, width, height, 10, 10, bgraOut),
+            PreviewTextureFormat.Astc12x12Unorm => TextureDecoder.DecodeASTC(compressed, width, height, 12, 12, bgraOut),
+            _ => throw new NotSupportedException($"CPU fallback decode is not implemented for {format}.")
+        };
+        if (!ok)
+        {
+            throw new System.IO.InvalidDataException($"Texture2DDecoder failed to decode {format} ({width}x{height}).");
+        }
+    }
 
     internal static bool IsDepthFormat(PreviewTextureFormat format) => format is
         PreviewTextureFormat.Depth32Float or
@@ -508,7 +629,9 @@ internal sealed record PreviewDeviceCapabilities(
     bool SupportsVariableDescriptorCount = false,
     bool SupportsZeroCopyPresentation = false,
     PreviewZeroCopyHandleType ZeroCopyHandleType = PreviewZeroCopyHandleType.None,
-    bool SupportsZeroCopyExternalSemaphores = false)
+    bool SupportsZeroCopyExternalSemaphores = false,
+    bool SupportsEtc2 = false,
+    bool SupportsAstcLdr = false)
 {
     public bool SupportsMultiDrawIndirect => MaxMultiDrawIndirectCount > 1;
     public bool SupportsBindlessTextures => MaxBindlessTextures > 0;

@@ -46,7 +46,9 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsZeroCopyPresentation = false,
     PreviewZeroCopyHandleType ZeroCopyHandleType = PreviewZeroCopyHandleType.None,
     bool SupportsZeroCopyExternalSemaphores = false,
-    bool SupportsDmaBufExport = false);
+    bool SupportsDmaBufExport = false,
+    bool SupportsTextureCompressionEtc2 = false,
+    bool SupportsTextureCompressionAstcLdr = false);
 
 internal static unsafe class VulkanPhysicalDeviceProbe
 {
@@ -273,7 +275,9 @@ internal static unsafe class VulkanPhysicalDeviceProbe
             SupportsZeroCopyPresentation: zeroCopyCaps.IsSupported,
             ZeroCopyHandleType: zeroCopyCaps.PrimaryHandleType,
             SupportsZeroCopyExternalSemaphores: zeroCopyCaps.SupportsExternalSemaphores,
-            SupportsDmaBufExport: zeroCopyCaps.SupportsDmaBufExport);
+            SupportsDmaBufExport: zeroCopyCaps.SupportsDmaBufExport,
+            SupportsTextureCompressionEtc2: enabledFeatures.TextureCompressionETC2 != 0,
+            SupportsTextureCompressionAstcLdr: enabledFeatures.TextureCompressionASTC_LDR != 0);
     }
 
     private static int ComputeMaxBindlessTextures(

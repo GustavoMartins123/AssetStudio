@@ -117,7 +117,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsVariableDescriptorCount: _caps.SupportsVariableDescriptorCount,
             SupportsZeroCopyPresentation: _caps.SupportsZeroCopyPresentation,
             ZeroCopyHandleType: _caps.ZeroCopyHandleType,
-            SupportsZeroCopyExternalSemaphores: _caps.SupportsZeroCopyExternalSemaphores);
+            SupportsZeroCopyExternalSemaphores: _caps.SupportsZeroCopyExternalSemaphores,
+            SupportsEtc2: _caps.SupportsTextureCompressionEtc2,
+            SupportsAstcLdr: _caps.SupportsTextureCompressionAstcLdr);
 
         var reflector = new VulkanSpirVReflector(_shaderTargetProfile.MaxSpirVVersion, _limits,
             _caps.SupportsUpdateAfterBindSampledImages, Capabilities);

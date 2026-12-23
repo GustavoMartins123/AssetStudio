@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Vulkan;
@@ -16,9 +17,11 @@ internal sealed class TexturePreviewRenderer(IShaderPreviewDevice device) : IDis
     private GpuSamplerHandle _sampler;
     private int _width;
     private int _height;
+    private int _mipCount = 1;
     private bool _packed;
     private bool _flip;
     private bool _premultiplied;
+    private bool _samplerUsesMips;
 
     internal IShaderPreviewDevice Device => device;
     internal int TargetWidth { get; private set; }
@@ -45,27 +48,88 @@ internal sealed class TexturePreviewRenderer(IShaderPreviewDevice device) : IDis
             TextureFormat.BC5 => PreviewTextureFormat.Bc5Unorm,
             TextureFormat.BC6H => PreviewTextureFormat.Bc6hUf16,
             TextureFormat.BC7 => PreviewTextureFormat.Bc7Unorm,
+            TextureFormat.ETC_RGB4 or TextureFormat.ETC2_RGB => PreviewTextureFormat.Etc2Rgb8Unorm,
+            TextureFormat.ETC2_RGBA1 => PreviewTextureFormat.Etc2Rgb8A1Unorm,
+            TextureFormat.ETC2_RGBA8 => PreviewTextureFormat.Etc2Rgba8Unorm,
+            TextureFormat.EAC_R => PreviewTextureFormat.EacR11Unorm,
+            TextureFormat.EAC_R_SIGNED => PreviewTextureFormat.EacR11Snorm,
+            TextureFormat.EAC_RG => PreviewTextureFormat.EacRg11Unorm,
+            TextureFormat.EAC_RG_SIGNED => PreviewTextureFormat.EacRg11Snorm,
+            TextureFormat.ASTC_RGB_4x4 or TextureFormat.ASTC_RGBA_4x4 => PreviewTextureFormat.Astc4x4Unorm,
+            TextureFormat.ASTC_RGB_5x5 or TextureFormat.ASTC_RGBA_5x5 => PreviewTextureFormat.Astc5x5Unorm,
+            TextureFormat.ASTC_RGB_6x6 or TextureFormat.ASTC_RGBA_6x6 => PreviewTextureFormat.Astc6x6Unorm,
+            TextureFormat.ASTC_RGB_8x8 or TextureFormat.ASTC_RGBA_8x8 => PreviewTextureFormat.Astc8x8Unorm,
+            TextureFormat.ASTC_RGB_10x10 or TextureFormat.ASTC_RGBA_10x10 => PreviewTextureFormat.Astc10x10Unorm,
+            TextureFormat.ASTC_RGB_12x12 or TextureFormat.ASTC_RGBA_12x12 => PreviewTextureFormat.Astc12x12Unorm,
             _ => throw new NotSupportedException($"Cannot upload {image.UploadFormat} on {device.BackendName}.")
         };
+        int mipCount = !packed && image.UploadKind == PreparedGpuTextureUploadKind.Compressed && image.MipCount > 1
+            ? image.MipCount
+            : 1;
+        int totalLength = mipCount > 1 && image.TotalCompressedLength > 0 ? image.TotalCompressedLength : length;
+        if (totalLength <= 0 || image.Data.Length < totalLength)
+            throw new InvalidDataException($"Invalid {image.UploadFormat} mip payload for {width} x {height}.");
+
         int slices = packed ? 3 : 1;
-        int sliceBytes = length / slices;
-        int rowBytes = checked((PreviewTextureFormatInfo.IsBlockCompressed(format) ? (width + 3) / 4 : width)
-            * PreviewTextureFormatInfo.GetBytesPerBlock(format));
-        Span<PreviewTextureSubresource> levels = stackalloc PreviewTextureSubresource[slices];
-        for (int i = 0; i < slices; i++)
-            levels[i] = new(i * sliceBytes, sliceBytes, rowBytes, sliceBytes);
-        var desc = new PreviewTextureDesc(width, height, format, PreviewTextureUsage.ShaderResource,
-            Dimension: packed ? ShaderPreviewTextureDimension.Texture2DArray : ShaderPreviewTextureDimension.Texture2D,
-            ArraySize: slices);
-        if (_image.IsValid)
+        int subresourceCount = packed ? slices : mipCount;
+        PreviewTextureSubresource[]? rentedLevels = subresourceCount > 32
+            ? ArrayPool<PreviewTextureSubresource>.Shared.Rent(subresourceCount)
+            : null;
+        Span<PreviewTextureSubresource> activeLevels = rentedLevels != null
+            ? rentedLevels.AsSpan(0, subresourceCount)
+            : stackalloc PreviewTextureSubresource[subresourceCount];
+
+        try
         {
-            device.ClearBindings();
-            device.DestroyTexture(_image);
-            _image = default;
+            if (packed)
+            {
+                int sliceBytes = length / slices;
+                int rowBytes = checked(width * PreviewTextureFormatInfo.GetBytesPerBlock(format));
+                for (int i = 0; i < slices; i++)
+                    activeLevels[i] = new(i * sliceBytes, sliceBytes, rowBytes, sliceBytes);
+            }
+            else
+            {
+                int offset = 0;
+                int blockWidth = PreviewTextureFormatInfo.GetBlockWidth(format);
+                int bytesPerBlock = PreviewTextureFormatInfo.GetBytesPerBlock(format);
+                bool compressed = PreviewTextureFormatInfo.IsBlockCompressed(format);
+                for (int mip = 0; mip < mipCount; mip++)
+                {
+                    int mw = Math.Max(1, width >> mip);
+                    int mh = Math.Max(1, height >> mip);
+                    int mipBytes = TextureGLPreviewControl.GetMip0Size(image.UploadFormat, mw, mh);
+                    if (mipBytes <= 0 || offset + mipBytes > totalLength)
+                        throw new InvalidDataException($"Truncated {image.UploadFormat} mip {mip} data for {width} x {height}.");
+                    int rowBytes = checked((compressed ? (mw + blockWidth - 1) / blockWidth : mw) * bytesPerBlock);
+                    activeLevels[mip] = new(offset, mipBytes, rowBytes, mipBytes);
+                    offset += mipBytes;
+                }
+                totalLength = offset;
+            }
+
+            var desc = new PreviewTextureDesc(width, height, format, PreviewTextureUsage.ShaderResource,
+                Dimension: packed ? ShaderPreviewTextureDimension.Texture2DArray : ShaderPreviewTextureDimension.Texture2D,
+                MipLevels: mipCount,
+                ArraySize: slices);
+            if (_image.IsValid)
+            {
+                device.ClearBindings();
+                device.DestroyTexture(_image);
+                _image = default;
+            }
+            _image = device.CreateTexture(desc, image.Data.AsSpan(0, totalLength), activeLevels);
         }
-        _image = device.CreateTexture(desc, image.Data.AsSpan(0, length), levels);
+        finally
+        {
+            if (rentedLevels != null)
+            {
+                ArrayPool<PreviewTextureSubresource>.Shared.Return(rentedLevels);
+            }
+        }
         _width = width;
         _height = height;
+        _mipCount = mipCount;
         _flip = image.NeedsYFlip;
         _packed = packed;
         _premultiplied = image.Premultiplied;
@@ -155,8 +219,21 @@ internal sealed class TexturePreviewRenderer(IShaderPreviewDevice device) : IDis
         if (!_constants.IsValid)
             _constants = device.CreateBuffer(data, PreviewBufferKind.Constant, mutable: true);
         else device.UpdateBuffer(_constants, data);
-        if (!_packed && !_sampler.IsValid)
-            _sampler = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+        if (!_packed)
+        {
+            bool wantMips = _mipCount > 1;
+            if (!_sampler.IsValid || _samplerUsesMips != wantMips)
+            {
+                if (_sampler.IsValid)
+                {
+                    device.ClearBindings();
+                    device.DestroySampler(_sampler);
+                    _sampler = default;
+                }
+                _sampler = device.CreateSampler(new PreviewSamplerDesc(FilterMode: wantMips ? 2 : 1, WrapMode: 1));
+                _samplerUsesMips = wantMips;
+            }
+        }
         var pipeline = GetPipeline();
         var dx11 = device as D3D11PreviewDevice;
         if (dx11 != null && !dx11.AcquireSharedTexture(_target, timeoutMs: 0))

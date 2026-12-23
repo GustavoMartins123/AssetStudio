@@ -211,7 +211,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             SupportsMapNoOverwriteCb: true,
             SupportsInstancedDrawing: true,
             SupportsIndex16: true,
-            SupportsIndexBufferOffset: true);
+            SupportsIndexBufferOffset: true,
+            SupportsEtc2: _caps.SupportsEtc2,
+            SupportsAstcLdr: _caps.SupportsAstcLdr);
         _bufferAllocator = new(_gl, _profile, _resources, Capabilities.SupportsAppendBuffer);
         _textureUploader = new(_context, _gl, _caps, _resources);
         _pipelines = new(_gl, _caps, _profile, _resources, Capabilities.SupportsAppendBuffer);

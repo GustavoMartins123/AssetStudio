@@ -34,6 +34,8 @@ internal readonly record struct OpenGlContextCapabilities(
 {
     internal bool SupportsBindlessTexture { get; init; }
     internal bool SupportsTextureArrays { get; init; }
+    internal bool SupportsEtc2 { get; init; }
+    internal bool SupportsAstcLdr { get; init; }
     internal bool SupportsGl41 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 1);
     internal bool SupportsGl43 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 3);
     internal bool SupportsGl45 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 5);
@@ -422,6 +424,24 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         bool supportsBptc = isVersionAtLeast(4, 2) ||
             extensions.Contains("GL_ARB_texture_compression_bptc") ||
             extensions.Contains("GL_EXT_texture_compression_bptc");
+        bool isGles = versionStr.Contains("OpenGL ES", StringComparison.OrdinalIgnoreCase);
+        bool supportsEtc2 = (isGles && major >= 3) ||
+            (!isGles && isVersionAtLeast(4, 3)) ||
+            extensions.Contains("GL_ARB_ES3_compatibility") ||
+            (extensions.Contains("GL_OES_compressed_ETC2_RGB8_texture") &&
+                extensions.Contains("GL_OES_compressed_ETC2_sRGB8_texture") &&
+                extensions.Contains("GL_OES_compressed_ETC2_RGBA8_texture") &&
+                extensions.Contains("GL_OES_compressed_ETC2_sRGB8_alpha8_texture") &&
+                extensions.Contains("GL_OES_compressed_ETC2_punchthroughA_RGBA8_texture") &&
+                extensions.Contains("GL_OES_compressed_ETC2_punchthroughA_sRGB8_alpha_texture") &&
+                extensions.Contains("GL_OES_compressed_EAC_R11_unsigned_texture") &&
+                extensions.Contains("GL_OES_compressed_EAC_R11_signed_texture") &&
+                extensions.Contains("GL_OES_compressed_EAC_RG11_unsigned_texture") &&
+                extensions.Contains("GL_OES_compressed_EAC_RG11_signed_texture"));
+        bool supportsAstcLdr = (isGles && isVersionAtLeast(3, 2)) ||
+            extensions.Contains("GL_KHR_texture_compression_astc_ldr") ||
+            extensions.Contains("GL_KHR_texture_compression_astc_hdr") ||
+            extensions.Contains("GL_OES_texture_compression_astc");
         bool supportsAniso = isVersionAtLeast(4, 6) ||
             extensions.Contains("GL_ARB_texture_filter_anisotropic") ||
             extensions.Contains("GL_EXT_texture_filter_anisotropic");
@@ -482,7 +502,9 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 gl.GetTextureHandleARB != null && gl.GetTextureSamplerHandleARB != null &&
                 gl.MakeTextureHandleResidentARB != null && gl.MakeTextureHandleNonResidentARB != null &&
                 gl.UniformHandleui64ARB != null,
-            SupportsTextureArrays = supportsTextureArrays
+            SupportsTextureArrays = supportsTextureArrays,
+            SupportsEtc2 = supportsEtc2,
+            SupportsAstcLdr = supportsAstcLdr
         };
 
     }

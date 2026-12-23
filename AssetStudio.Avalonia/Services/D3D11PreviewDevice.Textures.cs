@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.IO;
 using System.Numerics;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
@@ -59,6 +61,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
         PreviewTextureFormat effectiveFormat = desc.BgraOrder && desc.Format == PreviewTextureFormat.Rgba8Unorm
             ? PreviewTextureFormat.Bgra8Unorm
             : desc.Format;
+        if (PreviewTextureFormatInfo.IsEtc2OrEac(effectiveFormat) || PreviewTextureFormatInfo.IsAstcLdr(effectiveFormat))
+        {
+            return CreateCpuDecodedTexture(desc, effectiveFormat, initialData, subresources);
+        }
         int dxgiFormat = depth32Stencil8 ? DxgiR32G8X24Typeless : ToDxgiFormat(effectiveFormat, desc.Srgb);
         bool generateMips = desc.GenerateMips
             && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
@@ -232,6 +238,121 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         _lifetime.TrackTexture(estimatedBytes);
         return new GpuTextureHandle(id);
+    }
+
+    private GpuTextureHandle CreateCpuDecodedTexture(
+        PreviewTextureDesc desc,
+        PreviewTextureFormat sourceFormat,
+        ReadOnlySpan<byte> initialData,
+        ReadOnlySpan<PreviewTextureSubresource> subresources)
+    {
+        bool targetSrgb = desc.Srgb && !PreviewTextureFormatInfo.IsEac(sourceFormat);
+        var targetDesc = desc with
+        {
+            Format = PreviewTextureFormat.Bgra8Unorm,
+            Srgb = targetSrgb,
+            BgraOrder = false,
+            GenerateMips = false
+        };
+        if (initialData.IsEmpty)
+        {
+            return CreateTexture(targetDesc, default, default);
+        }
+
+        int mips = Math.Max(1, desc.MipLevels);
+        int layers = desc.Dimension switch
+        {
+            ShaderPreviewTextureDimension.Cube => 6,
+            ShaderPreviewTextureDimension.TextureCubeArray or ShaderPreviewTextureDimension.Texture2DArray => Math.Max(1, desc.ArraySize),
+            _ => 1
+        };
+        bool is3D = desc.Dimension == ShaderPreviewTextureDimension.Texture3D;
+        int baseDepth = is3D ? Math.Max(1, desc.Depth) : 1;
+        int subCount = checked(layers * mips);
+
+        long totalBytesLong = 0;
+        for (int layer = 0; layer < layers; layer++)
+        {
+            for (int mip = 0; mip < mips; mip++)
+            {
+                int w = Math.Max(1, desc.Width >> mip);
+                int h = Math.Max(1, desc.Height >> mip);
+                int d = is3D ? Math.Max(1, baseDepth >> mip) : 1;
+                totalBytesLong = checked(totalBytesLong + (long)w * h * d * 4L);
+            }
+        }
+        if (totalBytesLong <= 0 || totalBytesLong > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Decoded texture buffer size exceeds supported limits ({desc.Width}x{desc.Height}).");
+        }
+
+        int totalBytes = checked((int)totalBytesLong);
+        byte[] decodedBuffer = BigArrayPool<byte>.Shared.Rent(totalBytes);
+        PreviewTextureSubresource[]? rentedSubs = subCount > 32
+            ? ArrayPool<PreviewTextureSubresource>.Shared.Rent(subCount)
+            : null;
+        Span<PreviewTextureSubresource> decodedSubs = rentedSubs != null
+            ? rentedSubs.AsSpan(0, subCount)
+            : stackalloc PreviewTextureSubresource[subCount];
+
+        try
+        {
+            int dstOffset = 0;
+            for (int layer = 0; layer < layers; layer++)
+            {
+                for (int mip = 0; mip < mips; mip++)
+                {
+                    int w = Math.Max(1, desc.Width >> mip);
+                    int h = Math.Max(1, desc.Height >> mip);
+                    int d = is3D ? Math.Max(1, baseDepth >> mip) : 1;
+                    int subIndex = layer * mips + mip;
+                    ReadOnlySpan<byte> srcSlice = subresources.IsEmpty
+                        ? (subIndex == 0 ? initialData : default)
+                        : (uint)subIndex < (uint)subresources.Length
+                            ? initialData.Slice(subresources[subIndex].Offset, subresources[subIndex].Length)
+                            : throw new InvalidDataException($"Missing subresource descriptor at index {subIndex}.");
+
+                    int rowPitch = checked(w * 4);
+                    int slicePitch = checked(rowPitch * h);
+                    int length = checked(slicePitch * d);
+                    Span<byte> dstSpan = decodedBuffer.AsSpan(dstOffset, length);
+                    if (srcSlice.IsEmpty)
+                    {
+                        dstSpan.Clear();
+                    }
+                    else if (is3D)
+                    {
+                        int srcSliceBytes = PreviewTextureFormatInfo.ComputeCompressedSliceBytes(sourceFormat, w, h);
+                        for (int z = 0; z < d; z++)
+                        {
+                            PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(
+                                sourceFormat,
+                                srcSlice.Slice(z * srcSliceBytes, srcSliceBytes),
+                                w,
+                                h,
+                                dstSpan.Slice(z * slicePitch, slicePitch));
+                        }
+                    }
+                    else
+                    {
+                        PreviewTextureFormatInfo.DecodeCompressedSliceToBgra8(sourceFormat, srcSlice, w, h, dstSpan);
+                    }
+
+                    decodedSubs[subIndex] = new PreviewTextureSubresource(dstOffset, length, rowPitch, slicePitch);
+                    dstOffset += length;
+                }
+            }
+
+            return CreateTexture(targetDesc, decodedBuffer.AsSpan(0, totalBytes), decodedSubs);
+        }
+        finally
+        {
+            if (rentedSubs != null)
+            {
+                ArrayPool<PreviewTextureSubresource>.Shared.Return(rentedSubs);
+            }
+            BigArrayPool<byte>.Shared.Return(decodedBuffer);
+        }
     }
 
     public void GenerateTextureMips(GpuTextureHandle texture)

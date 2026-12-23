@@ -210,6 +210,28 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_COMPRESSED_RGBA_BPTC_UNORM = 0x8E8C;
     internal const uint GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM = 0x8E8D;
     internal const uint GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT = 0x8E8F;
+    internal const uint GL_COMPRESSED_R11_EAC = 0x9270;
+    internal const uint GL_COMPRESSED_SIGNED_R11_EAC = 0x9271;
+    internal const uint GL_COMPRESSED_RG11_EAC = 0x9272;
+    internal const uint GL_COMPRESSED_SIGNED_RG11_EAC = 0x9273;
+    internal const uint GL_COMPRESSED_RGB8_ETC2 = 0x9274;
+    internal const uint GL_COMPRESSED_SRGB8_ETC2 = 0x9275;
+    internal const uint GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2 = 0x9276;
+    internal const uint GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2 = 0x9277;
+    internal const uint GL_COMPRESSED_RGBA8_ETC2_EAC = 0x9278;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC = 0x9279;
+    internal const uint GL_COMPRESSED_RGBA_ASTC_4x4_KHR = 0x93B0;
+    internal const uint GL_COMPRESSED_RGBA_ASTC_5x5_KHR = 0x93B2;
+    internal const uint GL_COMPRESSED_RGBA_ASTC_6x6_KHR = 0x93B4;
+    internal const uint GL_COMPRESSED_RGBA_ASTC_8x8_KHR = 0x93B7;
+    internal const uint GL_COMPRESSED_RGBA_ASTC_10x10_KHR = 0x93BB;
+    internal const uint GL_COMPRESSED_RGBA_ASTC_12x12_KHR = 0x93BD;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR = 0x93D0;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR = 0x93D2;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR = 0x93D4;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR = 0x93D7;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR = 0x93DB;
+    internal const uint GL_COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR = 0x93DD;
 
     // Texture & sampler parameters
     internal const uint GL_TEXTURE_MAG_FILTER = 0x2800;

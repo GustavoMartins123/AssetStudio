@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Textures;
 
@@ -98,14 +100,11 @@ internal static class ShaderTextureDecoder
         }
 
         if (!isSwitch
-            && (is2DOrCube || unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched))
+            && (is2DOrCube || unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched
+                or TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched))
             && TryMapDirectTextureFormat(unityFormat, out var format, out _, out _, out _))
         {
-            return format is PreviewTextureFormat.Bc1Unorm
-                or PreviewTextureFormat.Bc3Unorm
-                or PreviewTextureFormat.Bc7Unorm
-                or PreviewTextureFormat.Rgba8Unorm
-                or PreviewTextureFormat.Bgra8Unorm;
+            return IsSrgbCapableDirectFormat(format);
         }
 
         return !ShaderTextureFallbackDecoder.IsLinearOnlyTextureFormat(unityFormat);
@@ -115,11 +114,12 @@ internal static class ShaderTextureDecoder
         Texture asset,
         ShaderPreviewTextureDimension dimension,
         bool linearColorSpace,
-        string? assetCacheKey)
+        string? assetCacheKey,
+        bool allowDirectMobileCompressed = true)
     {
         if (asset is Texture2DArray textureArray && dimension == ShaderPreviewTextureDimension.Texture2DArray)
         {
-            return ReadTexture2DArrayUncached(textureArray, linearColorSpace, assetCacheKey);
+            return ReadTexture2DArrayUncached(textureArray, linearColorSpace, assetCacheKey, allowDirectMobileCompressed);
         }
         if (asset is Texture3D texture3D && dimension == ShaderPreviewTextureDimension.Texture3D)
         {
@@ -148,16 +148,18 @@ internal static class ShaderTextureDecoder
 
         int effectiveMips = mips;
         bool isSwitch = texture.platform == BuildTarget.Switch;
-        if (!isSwitch && TryMapDirectTextureFormat(texture.m_TextureFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out bool allowFallbackOnSizeMismatch))
+        if (!isSwitch && TryMapDirectTextureFormat(texture.m_TextureFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out bool allowFallbackOnSizeMismatch, allowDirectMobileCompressed))
         {
             byte[] data = texture.image_data.GetData();
-            if (texture.m_TextureFormat is TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched)
+            if (texture.m_TextureFormat is TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched
+                or TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched)
             {
                 if (faces != 1)
                 {
                     throw new NotSupportedException($"Crunch cubemap '{texture.m_Name}' is not a supported preview texture.");
                 }
-                if (ShaderTextureFallbackDecoder.IsUnityCrunchVersion(texture.version ?? texture.assetsFile?.version))
+                if (texture.m_TextureFormat is TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched
+                    || ShaderTextureFallbackDecoder.IsUnityCrunchVersion(texture.version ?? texture.assetsFile?.version))
                 {
                     data = ShaderTextureFallbackDecoder.UnpackUnityCrunchedMips(texture.m_Name, data, width, height, mips, bytesPerBlock);
                     effectiveMips = mips;
@@ -173,14 +175,12 @@ internal static class ShaderTextureDecoder
             }
             else if (texture.m_TextureFormat == TextureFormat.ARGB32)
             {
-                ConvertArgb32ToRgba32InPlace(data, texture.m_Name);
+                data = ConvertArgb32ToRgba32(data, texture.m_Name);
             }
 
-            if (!allowFallbackOnSizeMismatch || data.Length == ComputeExpectedTextureBytes(width, height, effectiveMips, faces, bytesPerBlock, blockCompressed))
+            if (!allowFallbackOnSizeMismatch || data.Length == ComputeExpectedTextureBytes(width, height, effectiveMips, faces, format, bytesPerBlock, blockCompressed))
             {
-                bool srgb = linearColorSpace && texture.m_ColorSpace == 1 && format is
-                    PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
-                    PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
+                bool srgb = linearColorSpace && texture.m_ColorSpace == 1 && IsSrgbCapableDirectFormat(format);
                 return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, data,
                     filterMode, wrapU, aniso, mipBias, faces, Dimension: dimension, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
                 {
@@ -219,31 +219,87 @@ internal static class ShaderTextureDecoder
         {
             throw new InvalidDataException($"Invalid RGB24 data on '{name}'.");
         }
-        var rgba = new byte[data.Length / 3 * 4];
-        for (int source = 0, destination = 0; source < data.Length; source += 3, destination += 4)
+        var rgba = new byte[checked(data.Length / 3 * 4)];
+        int source = 0;
+        int destination = 0;
+        if (Vector128.IsHardwareAccelerated && data.Length >= 16)
         {
-            data.AsSpan(source, 3).CopyTo(rgba.AsSpan(destination, 3));
+            var shuffleMask = Vector128.Create((byte)0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0);
+            var rgbMask = Vector128.Create((byte)255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0);
+            var alphaMask = Vector128.Create((byte)0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255);
+            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(data);
+            ref byte dstRef = ref MemoryMarshal.GetArrayDataReference(rgba);
+            int simdLimit = data.Length - 16;
+            while (source <= simdLimit)
+            {
+                var vec = Vector128.LoadUnsafe(ref srcRef, (nuint)source);
+                var packed = (Vector128.Shuffle(vec, shuffleMask) & rgbMask) | alphaMask;
+                packed.StoreUnsafe(ref dstRef, (nuint)destination);
+                source += 12;
+                destination += 16;
+            }
+        }
+        for (; source < data.Length; source += 3, destination += 4)
+        {
+            rgba[destination] = data[source];
+            rgba[destination + 1] = data[source + 1];
+            rgba[destination + 2] = data[source + 2];
             rgba[destination + 3] = 255;
         }
         return rgba;
     }
 
-    private static void ConvertArgb32ToRgba32InPlace(byte[] data, string name)
+    private static byte[] ConvertArgb32ToRgba32(byte[] data, string name)
     {
         if (data.Length % 4 != 0)
         {
             throw new InvalidDataException($"Invalid ARGB32 data on '{name}'.");
         }
-        for (int i = 0; i < data.Length; i += 4)
+        var rgba = new byte[data.Length];
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated && data.Length >= 32)
         {
-            (data[i], data[i + 1], data[i + 2], data[i + 3]) = (data[i + 1], data[i + 2], data[i + 3], data[i]);
+            var mask256 = Vector256.Create(
+                (byte)1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+                17, 18, 19, 16, 21, 22, 23, 20, 25, 26, 27, 24, 29, 30, 31, 28);
+            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(data);
+            ref byte dstRef = ref MemoryMarshal.GetArrayDataReference(rgba);
+            int simdLimit = data.Length - 32;
+            while (i <= simdLimit)
+            {
+                Vector256.Shuffle(Vector256.LoadUnsafe(ref srcRef, (nuint)i), mask256)
+                    .StoreUnsafe(ref dstRef, (nuint)i);
+                i += 32;
+            }
         }
+        if (Vector128.IsHardwareAccelerated && i <= data.Length - 16)
+        {
+            var mask128 = Vector128.Create((byte)1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(data);
+            ref byte dstRef = ref MemoryMarshal.GetArrayDataReference(rgba);
+            int simdLimit = data.Length - 16;
+            while (i <= simdLimit)
+            {
+                Vector128.Shuffle(Vector128.LoadUnsafe(ref srcRef, (nuint)i), mask128)
+                    .StoreUnsafe(ref dstRef, (nuint)i);
+                i += 16;
+            }
+        }
+        for (; i < data.Length; i += 4)
+        {
+            rgba[i] = data[i + 1];
+            rgba[i + 1] = data[i + 2];
+            rgba[i + 2] = data[i + 3];
+            rgba[i + 3] = data[i];
+        }
+        return rgba;
     }
 
     private static ShaderPreviewTexture ReadTexture2DArrayUncached(
         Texture2DArray array,
         bool linearColorSpace,
-        string? assetCacheKey)
+        string? assetCacheKey,
+        bool allowDirectMobileCompressed = true)
     {
         int width = array.m_Width;
         int height = array.m_Height;
@@ -282,8 +338,9 @@ internal static class ShaderTextureDecoder
         bool isSwitch = array.platform == BuildTarget.Switch;
 
         if (!isSwitch
-            && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched)
-            && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _))
+            && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched
+                or TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched)
+            && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _, allowDirectMobileCompressed))
         {
             byte[] data = dataReader.GetData();
             if (unityFormat == TextureFormat.RGB24)
@@ -292,11 +349,11 @@ internal static class ShaderTextureDecoder
             }
             else if (unityFormat == TextureFormat.ARGB32)
             {
-                ConvertArgb32ToRgba32InPlace(data, array.m_Name);
+                data = ConvertArgb32ToRgba32(data, array.m_Name);
             }
 
-            long expectedTotal = ComputeExpectedTextureBytes(width, height, mips, slices, bytesPerBlock, blockCompressed);
-            long expectedMip0Total = ComputeExpectedTextureBytes(width, height, 1, slices, bytesPerBlock, blockCompressed);
+            long expectedTotal = ComputeExpectedTextureBytes(width, height, mips, slices, format, bytesPerBlock, blockCompressed);
+            long expectedMip0Total = ComputeExpectedTextureBytes(width, height, 1, slices, format, bytesPerBlock, blockCompressed);
             int effectiveMips = mips;
             byte[]? uploadBytes = null;
 
@@ -325,9 +382,7 @@ internal static class ShaderTextureDecoder
 
             if (uploadBytes != null)
             {
-                bool srgb = linearColorSpace && array.m_ColorSpace == 1 && format is
-                    PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
-                    PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
+                bool srgb = linearColorSpace && array.m_ColorSpace == 1 && IsSrgbCapableDirectFormat(format);
                 return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, uploadBytes,
                     filterMode, wrapU, aniso, mipBias, ArraySize: slices, Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: srgb,
                     WrapV: wrapV, WrapW: wrapW)
@@ -447,8 +502,11 @@ internal static class ShaderTextureDecoder
         bool isSwitch = volume.platform == BuildTarget.Switch;
 
         if (!isSwitch
-            && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched)
-            && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _))
+            && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched
+                or TextureFormat.ETC_RGB4Crunched or TextureFormat.ETC2_RGBA8Crunched)
+            && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _)
+            && !PreviewTextureFormatInfo.IsEtc2OrEac(format)
+            && !PreviewTextureFormatInfo.IsAstcLdr(format))
         {
             byte[] data = dataReader.GetData();
             if (unityFormat == TextureFormat.RGB24)
@@ -457,11 +515,11 @@ internal static class ShaderTextureDecoder
             }
             else if (unityFormat == TextureFormat.ARGB32)
             {
-                ConvertArgb32ToRgba32InPlace(data, volume.m_Name);
+                data = ConvertArgb32ToRgba32(data, volume.m_Name);
             }
 
-            long expectedTotal = ComputeExpectedTexture3DBytes(width, height, depth, mips, bytesPerBlock, blockCompressed);
-            long expectedMip0Total = ComputeExpectedTexture3DBytes(width, height, depth, 1, bytesPerBlock, blockCompressed);
+            long expectedTotal = ComputeExpectedTexture3DBytes(width, height, depth, mips, format, bytesPerBlock, blockCompressed);
+            long expectedMip0Total = ComputeExpectedTexture3DBytes(width, height, depth, 1, format, bytesPerBlock, blockCompressed);
             int effectiveMips = mips;
             byte[]? uploadBytes = null;
 
@@ -488,9 +546,7 @@ internal static class ShaderTextureDecoder
 
             if (uploadBytes != null)
             {
-                bool srgb = linearColorSpace && volume.m_ColorSpace == 1 && format is
-                    PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
-                    PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
+                bool srgb = linearColorSpace && volume.m_ColorSpace == 1 && IsSrgbCapableDirectFormat(format);
                 return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, uploadBytes,
                     filterMode, wrapU, aniso, mipBias, ArraySize: 1, VolumeDepth: depth,
                     Dimension: ShaderPreviewTextureDimension.Texture3D, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
@@ -509,19 +565,25 @@ internal static class ShaderTextureDecoder
         }
 
         byte[] raw = dataReader.GetData();
-        if (raw.Length < depth || raw.Length % depth != 0)
+        int mip0SliceBytes = TextureGLPreviewControl.GetMip0Size(unityFormat, width, height);
+        if (unityFormat is TextureFormat.PVRTC_RGB2 or TextureFormat.PVRTC_RGBA2 or TextureFormat.PVRTC_RGB4 or TextureFormat.PVRTC_RGBA4
+            && mip0SliceBytes > 0 && mip0SliceBytes < 32)
+        {
+            mip0SliceBytes = 32;
+        }
+        long requiredMip0Bytes = (long)mip0SliceBytes * depth;
+        if (mip0SliceBytes <= 0 || raw.Length < requiredMip0Bytes)
         {
             throw new InvalidDataException($"Invalid {depth}-slice Texture3D layout on '{volume.m_Name}' ({unityFormat}).");
         }
 
         int sliceRgbaBytes = (int)sliceRgbaBytesLong;
-        int rawSliceStride = raw.Length / depth;
         var decoded = new byte[(int)totalRgbaBytesLong];
+        var sliceBytes = new byte[mip0SliceBytes];
 
         for (int slice = 0; slice < depth; slice++)
         {
-            var sliceBytes = new byte[rawSliceStride];
-            Buffer.BlockCopy(raw, slice * rawSliceStride, sliceBytes, 0, rawSliceStride);
+            Buffer.BlockCopy(raw, slice * mip0SliceBytes, sliceBytes, 0, mip0SliceBytes);
             var sliceTex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
             sliceTex.m_Name = volume.m_Name;
             sliceTex.m_Width = width;
@@ -553,16 +615,35 @@ internal static class ShaderTextureDecoder
         };
     }
 
-    private static long ComputeExpectedTexture3DBytes(int width, int height, int depth, int mips, int bytesPerBlock, bool blockCompressed)
+    private static bool IsSrgbCapableDirectFormat(PreviewTextureFormat format) => format is
+        PreviewTextureFormat.Bc1Unorm or
+        PreviewTextureFormat.Bc2Unorm or
+        PreviewTextureFormat.Bc3Unorm or
+        PreviewTextureFormat.Bc7Unorm or
+        PreviewTextureFormat.Etc2Rgb8Unorm or
+        PreviewTextureFormat.Etc2Rgb8A1Unorm or
+        PreviewTextureFormat.Etc2Rgba8Unorm or
+        PreviewTextureFormat.Astc4x4Unorm or
+        PreviewTextureFormat.Astc5x5Unorm or
+        PreviewTextureFormat.Astc6x6Unorm or
+        PreviewTextureFormat.Astc8x8Unorm or
+        PreviewTextureFormat.Astc10x10Unorm or
+        PreviewTextureFormat.Astc12x12Unorm or
+        PreviewTextureFormat.Rgba8Unorm or
+        PreviewTextureFormat.Bgra8Unorm;
+
+    private static long ComputeExpectedTexture3DBytes(int width, int height, int depth, int mips, PreviewTextureFormat format, int bytesPerBlock, bool blockCompressed)
     {
+        long bw = blockCompressed ? PreviewTextureFormatInfo.GetBlockWidth(format) : 1L;
+        long bh = blockCompressed ? PreviewTextureFormatInfo.GetBlockHeight(format) : 1L;
         long total = 0;
         for (int mip = 0; mip < mips; mip++)
         {
             int w = Math.Max(1, width >> mip);
             int h = Math.Max(1, height >> mip);
             int d = Math.Max(1, depth >> mip);
-            long cols = blockCompressed ? (w + 3) / 4 : w;
-            long rows = blockCompressed ? (h + 3) / 4 : h;
+            long cols = blockCompressed ? (w + bw - 1) / bw : w;
+            long rows = blockCompressed ? (h + bh - 1) / bh : h;
             total += cols * rows * bytesPerBlock * d;
         }
         return total;
@@ -573,13 +654,17 @@ internal static class ShaderTextureDecoder
         out PreviewTextureFormat format,
         out int bytesPerBlock,
         out bool blockCompressed,
-        out bool allowFallbackOnSizeMismatch)
+        out bool allowFallbackOnSizeMismatch,
+        bool allowDirectMobileCompressed = true)
     {
         allowFallbackOnSizeMismatch = false;
         switch (unityFormat)
         {
             case TextureFormat.DXT1 or TextureFormat.DXT1Crunched:
                 (format, bytesPerBlock, blockCompressed) = (PreviewTextureFormat.Bc1Unorm, 8, true);
+                return true;
+            case TextureFormat.DXT3:
+                (format, bytesPerBlock, blockCompressed) = (PreviewTextureFormat.Bc2Unorm, 16, true);
                 return true;
             case TextureFormat.DXT5 or TextureFormat.DXT5Crunched:
                 (format, bytesPerBlock, blockCompressed) = (PreviewTextureFormat.Bc3Unorm, 16, true);
@@ -595,6 +680,45 @@ internal static class ShaderTextureDecoder
                 return true;
             case TextureFormat.BC7:
                 (format, bytesPerBlock, blockCompressed) = (PreviewTextureFormat.Bc7Unorm, 16, true);
+                return true;
+            case TextureFormat.ETC_RGB4 or TextureFormat.ETC2_RGB or TextureFormat.ETC_RGB4Crunched when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Etc2Rgb8Unorm, 8, true, true);
+                return true;
+            case TextureFormat.ETC2_RGBA1 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Etc2Rgb8A1Unorm, 8, true, true);
+                return true;
+            case TextureFormat.ETC2_RGBA8 or TextureFormat.ETC2_RGBA8Crunched when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Etc2Rgba8Unorm, 16, true, true);
+                return true;
+            case TextureFormat.EAC_R when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.EacR11Unorm, 8, true, true);
+                return true;
+            case TextureFormat.EAC_R_SIGNED when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.EacR11Snorm, 8, true, true);
+                return true;
+            case TextureFormat.EAC_RG when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.EacRg11Unorm, 16, true, true);
+                return true;
+            case TextureFormat.EAC_RG_SIGNED when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.EacRg11Snorm, 16, true, true);
+                return true;
+            case TextureFormat.ASTC_RGB_4x4 or TextureFormat.ASTC_RGBA_4x4 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Astc4x4Unorm, 16, true, true);
+                return true;
+            case TextureFormat.ASTC_RGB_5x5 or TextureFormat.ASTC_RGBA_5x5 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Astc5x5Unorm, 16, true, true);
+                return true;
+            case TextureFormat.ASTC_RGB_6x6 or TextureFormat.ASTC_RGBA_6x6 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Astc6x6Unorm, 16, true, true);
+                return true;
+            case TextureFormat.ASTC_RGB_8x8 or TextureFormat.ASTC_RGBA_8x8 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Astc8x8Unorm, 16, true, true);
+                return true;
+            case TextureFormat.ASTC_RGB_10x10 or TextureFormat.ASTC_RGBA_10x10 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Astc10x10Unorm, 16, true, true);
+                return true;
+            case TextureFormat.ASTC_RGB_12x12 or TextureFormat.ASTC_RGBA_12x12 when allowDirectMobileCompressed:
+                (format, bytesPerBlock, blockCompressed, allowFallbackOnSizeMismatch) = (PreviewTextureFormat.Astc12x12Unorm, 16, true, true);
                 return true;
             case TextureFormat.Alpha8:
                 (format, bytesPerBlock, blockCompressed) = (PreviewTextureFormat.A8Unorm, 1, false);
@@ -643,15 +767,17 @@ internal static class ShaderTextureDecoder
         }
     }
 
-    private static long ComputeExpectedTextureBytes(int width, int height, int mips, int faces, int bytesPerBlock, bool blockCompressed)
+    private static long ComputeExpectedTextureBytes(int width, int height, int mips, int faces, PreviewTextureFormat format, int bytesPerBlock, bool blockCompressed)
     {
+        long bw = blockCompressed ? PreviewTextureFormatInfo.GetBlockWidth(format) : 1L;
+        long bh = blockCompressed ? PreviewTextureFormatInfo.GetBlockHeight(format) : 1L;
         long perFace = 0;
         for (int mip = 0; mip < mips; mip++)
         {
             int w = Math.Max(1, width >> mip);
             int h = Math.Max(1, height >> mip);
-            long cols = blockCompressed ? (w + 3) / 4 : w;
-            long rows = blockCompressed ? (h + 3) / 4 : h;
+            long cols = blockCompressed ? (w + bw - 1) / bw : w;
+            long rows = blockCompressed ? (h + bh - 1) / bh : h;
             perFace += cols * rows * bytesPerBlock;
         }
         return perFace * faces;

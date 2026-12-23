@@ -197,6 +197,8 @@ internal static unsafe class VulkanDeviceFactory
                 DepthClamp = supportedFeatures.DepthClamp,
                 FillModeNonSolid = supportedFeatures.FillModeNonSolid,
                 SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
+                TextureCompressionETC2 = supportedFeatures.TextureCompressionETC2,
+                TextureCompressionASTC_LDR = supportedFeatures.TextureCompressionASTC_LDR,
                 TextureCompressionBC = supportedFeatures.TextureCompressionBC,
                 VertexPipelineStoresAndAtomics = supportedFeatures.VertexPipelineStoresAndAtomics,
                 FragmentStoresAndAtomics = supportedFeatures.FragmentStoresAndAtomics,

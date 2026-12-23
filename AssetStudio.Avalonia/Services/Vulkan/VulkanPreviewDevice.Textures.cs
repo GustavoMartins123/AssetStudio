@@ -38,7 +38,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         PreviewTextureFormat effectiveFormat = desc.BgraOrder && desc.Format == PreviewTextureFormat.Rgba8Unorm
             ? PreviewTextureFormat.Bgra8Unorm
             : desc.Format;
-        ResolvedVkFormat fmt = _formats.ResolveTextureFormat(effectiveFormat, desc.Srgb);
+        ResolvedVkFormat fmt = _formats.ResolveTextureFormat(effectiveFormat, desc.Srgb, desc.Dimension);
         bool generateMips = desc.GenerateMips
             && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
             && desc.SampleCount <= 1

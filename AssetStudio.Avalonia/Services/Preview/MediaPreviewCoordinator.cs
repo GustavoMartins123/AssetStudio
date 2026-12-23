@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -308,22 +310,69 @@ public sealed class MediaPreviewCoordinator : IDisposable
 
     public static void ApplyPreviewChannelMask(SKBitmap image, bool[] channels, int validChannel)
     {
-        var pixels = image.GetWritablePixelSpan();
-        int width = image.Width;
-        int height = image.Height;
-        int rowBytes = image.RowBytes;
-        byte fillColor = (validChannel == 1 && channels[3]) ? byte.MaxValue : byte.MinValue;
         bool keepR = channels[0];
         bool keepG = channels[1];
         bool keepB = channels[2];
         bool keepA = channels[3];
+        if (keepR && keepG && keepB && keepA)
+        {
+            GC.KeepAlive(image);
+            return;
+        }
+
+        var pixels = image.GetWritablePixelSpan();
+        int width = image.Width;
+        int height = image.Height;
+        int rowBytes = image.RowBytes;
+        int rowDataBytes = width * 4;
+        byte fillColor = (validChannel == 1 && keepA) ? byte.MaxValue : byte.MinValue;
+
+        byte andB = keepB ? byte.MaxValue : byte.MinValue;
+        byte andG = keepG ? byte.MaxValue : byte.MinValue;
+        byte andR = keepR ? byte.MaxValue : byte.MinValue;
+        byte andA = keepA ? byte.MaxValue : byte.MinValue;
+        byte orB = keepB ? byte.MinValue : fillColor;
+        byte orG = keepG ? byte.MinValue : fillColor;
+        byte orR = keepR ? byte.MinValue : fillColor;
+        byte orA = keepA ? byte.MinValue : byte.MaxValue;
+
+        var andMask128 = Vector128.Create(
+            andB, andG, andR, andA, andB, andG, andR, andA,
+            andB, andG, andR, andA, andB, andG, andR, andA);
+        var orMask128 = Vector128.Create(
+            orB, orG, orR, orA, orB, orG, orR, orA,
+            orB, orG, orR, orA, orB, orG, orR, orA);
+        var andMask256 = Vector256.Create(andMask128, andMask128);
+        var orMask256 = Vector256.Create(orMask128, orMask128);
 
         for (int y = 0; y < height; y++)
         {
-            var row = pixels.Slice(y * rowBytes, width * 4);
-            for (int x = 0; x < width; x++)
+            var row = pixels.Slice(y * rowBytes, rowDataBytes);
+            int offset = 0;
+            if (Vector256.IsHardwareAccelerated && rowDataBytes >= 32)
             {
-                int offset = x * 4;
+                ref byte rowRef = ref MemoryMarshal.GetReference(row);
+                int simdLimit = rowDataBytes - 32;
+                while (offset <= simdLimit)
+                {
+                    var vec = Vector256.LoadUnsafe(ref rowRef, (nuint)offset);
+                    ((vec & andMask256) | orMask256).StoreUnsafe(ref rowRef, (nuint)offset);
+                    offset += 32;
+                }
+            }
+            if (Vector128.IsHardwareAccelerated && offset <= rowDataBytes - 16)
+            {
+                ref byte rowRef = ref MemoryMarshal.GetReference(row);
+                int simdLimit = rowDataBytes - 16;
+                while (offset <= simdLimit)
+                {
+                    var vec = Vector128.LoadUnsafe(ref rowRef, (nuint)offset);
+                    ((vec & andMask128) | orMask128).StoreUnsafe(ref rowRef, (nuint)offset);
+                    offset += 16;
+                }
+            }
+            for (; offset < rowDataBytes; offset += 4)
+            {
                 if (!keepB) row[offset] = fillColor;
                 if (!keepG) row[offset + 1] = fillColor;
                 if (!keepR) row[offset + 2] = fillColor;
@@ -375,12 +424,42 @@ public sealed class MediaPreviewCoordinator : IDisposable
             return;
         }
 
+        int rowDataBytes = width * 4;
+        var shuffle128 = Vector128.Create((byte)3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+        var opaque128 = Vector128.Create((byte)0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255);
+        var shuffle256 = Vector256.Create(
+            (byte)3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+            19, 19, 19, 19, 23, 23, 23, 23, 27, 27, 27, 27, 31, 31, 31, 31);
+        var opaque256 = Vector256.Create(opaque128, opaque128);
+
         for (int y = 0; y < height; y++)
         {
-            var row = pixels.Slice(y * rowBytes, width * 4);
-            for (int x = 0; x < width; x++)
+            var row = pixels.Slice(y * rowBytes, rowDataBytes);
+            int offset = 0;
+            if (Vector256.IsHardwareAccelerated && rowDataBytes >= 32)
             {
-                int offset = x * 4;
+                ref byte rowRef = ref MemoryMarshal.GetReference(row);
+                int simdLimit = rowDataBytes - 32;
+                while (offset <= simdLimit)
+                {
+                    var vec = Vector256.LoadUnsafe(ref rowRef, (nuint)offset);
+                    (Vector256.Shuffle(vec, shuffle256) | opaque256).StoreUnsafe(ref rowRef, (nuint)offset);
+                    offset += 32;
+                }
+            }
+            if (Vector128.IsHardwareAccelerated && offset <= rowDataBytes - 16)
+            {
+                ref byte rowRef = ref MemoryMarshal.GetReference(row);
+                int simdLimit = rowDataBytes - 16;
+                while (offset <= simdLimit)
+                {
+                    var vec = Vector128.LoadUnsafe(ref rowRef, (nuint)offset);
+                    (Vector128.Shuffle(vec, shuffle128) | opaque128).StoreUnsafe(ref rowRef, (nuint)offset);
+                    offset += 16;
+                }
+            }
+            for (; offset < rowDataBytes; offset += 4)
+            {
                 byte value = row[offset + 3];
                 row[offset] = value;
                 row[offset + 1] = value;
@@ -634,6 +713,13 @@ public sealed class MediaPreviewCoordinator : IDisposable
         return textureArray.ConvertSliceToImage(slice, flip: true);
     }
 
+    public static SKBitmap? DecodeTextureArraySliceForPreview(Texture2DArrayConverter textureArray, int slice, int maxSide)
+    {
+        return maxSide > 0
+            ? textureArray.ConvertSliceToImage(slice, maxSide, flip: true)
+            : textureArray.ConvertSliceToImage(slice, flip: true);
+    }
+
     public static string BuildTextureArrayPreviewInfo(Texture2DArrayConverter textureArray, int slice)
     {
         return $"Width: {textureArray.Width}\nHeight: {textureArray.Height}\nFormat: {textureArray.Format}"
@@ -830,13 +916,15 @@ public sealed class MediaPreviewCoordinator : IDisposable
 
         if (previewTextureArray != null)
         {
-            var sliceImage = DecodeTextureArraySliceForPreview(previewTextureArray, previewTextureArraySlice);
+            var sliceImage = DecodeTextureArraySliceForPreview(previewTextureArray, previewTextureArraySlice, maxInlineDimension);
             if (sliceImage == null)
             {
                 return (null, null, string.Empty, false);
             }
 
-            bool downscaled = LimitPreviewImage(ref sliceImage, maxInlineDimension);
+            bool downscaled = LimitPreviewImage(ref sliceImage, maxInlineDimension)
+                || sliceImage.Width < previewTextureArray.Width
+                || sliceImage.Height < previewTextureArray.Height;
             string infoText = BuildTextureArrayPreviewInfo(previewTextureArray, previewTextureArraySlice);
             if (downscaled)
             {

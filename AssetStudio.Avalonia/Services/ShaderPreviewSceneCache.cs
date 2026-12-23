@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Textures;
 using K4os.Compression.LZ4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -683,7 +684,7 @@ internal sealed class ShaderPreviewSceneCache
         bool effectiveLinear = linearColorSpace && IsSrgbAuthoredTexture(asset);
         if (!TryCreateTextureKey(asset, effectiveLinear, out var key))
         {
-            return ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey: null);
+            return ShaderTextureDecoder.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey: null, allowDirectMobileCompressed: true);
         }
 
         bool expectedSrgb = ShaderPreviewService.ComputeExpectedTextureSrgb(asset, effectiveLinear);
@@ -697,10 +698,10 @@ internal sealed class ShaderPreviewSceneCache
             key,
             dimension,
             expectedSrgb,
-            () => ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey));
+            () => ShaderTextureDecoder.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey, allowDirectMobileCompressed: true));
         return decoded.Dimension == dimension
             ? decoded
-            : ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey);
+            : ShaderTextureDecoder.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey, allowDirectMobileCompressed: true);
     }
 
     internal ShaderPreviewTexture GetOrAddTexture(TextureCacheKey key, Func<ShaderPreviewTexture> factory)

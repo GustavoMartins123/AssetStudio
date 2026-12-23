@@ -227,6 +227,28 @@ internal static unsafe class VulkanApi
     internal const uint VK_FORMAT_BC6H_UFLOAT_BLOCK = 143;
     internal const uint VK_FORMAT_BC7_UNORM_BLOCK = 145;
     internal const uint VK_FORMAT_BC7_SRGB_BLOCK = 146;
+    internal const uint VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK = 147;
+    internal const uint VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK = 148;
+    internal const uint VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK = 149;
+    internal const uint VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK = 150;
+    internal const uint VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK = 151;
+    internal const uint VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK = 152;
+    internal const uint VK_FORMAT_EAC_R11_UNORM_BLOCK = 153;
+    internal const uint VK_FORMAT_EAC_R11_SNORM_BLOCK = 154;
+    internal const uint VK_FORMAT_EAC_R11G11_UNORM_BLOCK = 155;
+    internal const uint VK_FORMAT_EAC_R11G11_SNORM_BLOCK = 156;
+    internal const uint VK_FORMAT_ASTC_4x4_UNORM_BLOCK = 157;
+    internal const uint VK_FORMAT_ASTC_4x4_SRGB_BLOCK = 158;
+    internal const uint VK_FORMAT_ASTC_5x5_UNORM_BLOCK = 161;
+    internal const uint VK_FORMAT_ASTC_5x5_SRGB_BLOCK = 162;
+    internal const uint VK_FORMAT_ASTC_6x6_UNORM_BLOCK = 165;
+    internal const uint VK_FORMAT_ASTC_6x6_SRGB_BLOCK = 166;
+    internal const uint VK_FORMAT_ASTC_8x8_UNORM_BLOCK = 171;
+    internal const uint VK_FORMAT_ASTC_8x8_SRGB_BLOCK = 172;
+    internal const uint VK_FORMAT_ASTC_10x10_UNORM_BLOCK = 179;
+    internal const uint VK_FORMAT_ASTC_10x10_SRGB_BLOCK = 180;
+    internal const uint VK_FORMAT_ASTC_12x12_UNORM_BLOCK = 183;
+    internal const uint VK_FORMAT_ASTC_12x12_SRGB_BLOCK = 184;
 
     // VkFormatFeatureFlagBits
     internal const uint VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT = 0x00000001;

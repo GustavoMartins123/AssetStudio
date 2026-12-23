@@ -120,6 +120,7 @@ namespace AssetStudio.Avalonia
         private byte[]? pendingTextureData;
         private int pendingTextureWidth;
         private int pendingTextureHeight;
+        private bool pendingTextureIsBgra;
         private bool hasPendingTexture;
         private List<byte[]?>? pendingSubMeshTextures;
         private List<int>? pendingSubMeshTexWidths;

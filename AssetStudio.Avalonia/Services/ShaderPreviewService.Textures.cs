@@ -45,7 +45,7 @@ internal static partial class ShaderPreviewService
         ShaderTextureDecoder.ComputeExpectedTextureSrgb(asset, effectiveLinear);
 
     internal static ShaderPreviewTexture ReadTextureUncached(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace, string? assetCacheKey) =>
-        ShaderTextureDecoder.ReadTextureUncached(asset, dimension, linearColorSpace, assetCacheKey);
+        ShaderTextureDecoder.ReadTextureUncached(asset, dimension, linearColorSpace, assetCacheKey, allowDirectMobileCompressed: false);
 
     internal static bool IsUnityCrunchVersion(int[]? version) =>
         ShaderTextureFallbackDecoder.IsUnityCrunchVersion(version);
