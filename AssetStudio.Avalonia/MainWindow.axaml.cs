@@ -65,7 +65,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private const int PreviewDebounceMilliseconds = 180;
     private const int MaxInlinePreviewTextureDimension = 1024;
     private const int MaxCachedPreviewTextureDimension = 512;
-    private const int TexturePreviewThumbnailAlgorithmVersion = 2;
+    private const int TexturePreviewThumbnailAlgorithmVersion = AssetStudio.Models.ThumbnailDecoderVersions.TexturePreviewThumbnailAlgorithmVersion;
     private const int ProgressiveIndexingUiThrottleMilliseconds = 500;
     private const int CachedIndexLoadBatchSize = 2500;
     private const int UserInteractionPriorityMilliseconds = Services.Lifecycle.ProjectSessionCoordinator.DefaultUserInteractionPriorityMilliseconds;
@@ -337,7 +337,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         _workspaceScope,
         _projectSessionCoordinator ?? new ProjectSessionCoordinatorService(),
         _previewResolutionCoordinator ?? new PreviewResolutionCoordinatorService(),
-        _compositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
+        _compositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance)
+    {
+        DetachGalleryThumbnailCache = () => _assetSelectionCoordinator?.DetachPersistentThumbnailCache()
+    };
 
     internal OperationScope? BeginScopedOperation(
         TaskCenterCategory category,
@@ -490,7 +493,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             _previewResolutionCoordinator,
             compositionRoot.UiDispatcher,
             (category, title, detail, canCancel, ct) =>
-                compositionRoot.CreateOperationScope(category, title, projectSessionScope, detail, canCancel, ct));
+                compositionRoot.CreateOperationScope(category, title, projectSessionScope, detail, canCancel, ct))
+        {
+            DetachGalleryThumbnailCache = () => _assetSelectionCoordinator?.DetachPersistentThumbnailCache()
+        };
         _loadingCoordinator = new ProjectLoadingCoordinator();
         _resourceLifetimeCoordinator = new ResourceLifetimeCoordinator(compositionRoot.UiDispatcher);
 
@@ -560,6 +566,23 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         AssetListDataGrid.ItemsSource = visibleAssetItems;
         AssetListDataGrid.SelectionChanged += OnAssetListInspectorSelectionChanged;
         InitializeAssetGallery();
+        _editingCoordinator.InvalidateAssetThumbnail = uid => _assetSelectionCoordinator?.InvalidateAssetThumbnail(uid);
+        _editingCoordinator.InvalidateSourceFileThumbnails = key => _assetSelectionCoordinator?.InvalidateSourceFileThumbnails(key);
+        var initialCacheFolder = GetCurrentCacheFolderPath();
+        if (!string.IsNullOrWhiteSpace(initialCacheFolder))
+        {
+            _assetSelectionCoordinator?.AttachPersistentThumbnailCache(initialCacheFolder);
+        }
+        _uiVirtualizationState.ProjectSessionPropertyChangedHandler = (_, e) =>
+        {
+            if (e.PropertyName is nameof(ProjectSessionViewModel.ProjectFolderPath)
+                or nameof(ProjectSessionViewModel.HasLoadedProject)
+                or nameof(ProjectSessionViewModel.CacheStatusSummary))
+            {
+                _assetSelectionCoordinator?.AttachPersistentThumbnailCache(GetCurrentCacheFolderPath());
+            }
+        };
+        ViewModel.ProjectSession.PropertyChanged += _uiVirtualizationState.ProjectSessionPropertyChangedHandler;
         AssetClassesDataGrid.ItemsSource = visibleAssetClassItems;
         GLPreviewControl.LoadMeshPreviewGeometryCache = LoadMeshPreviewGeometryCache;
         GLPreviewControl.SaveMeshPreviewGeometryCache = SaveMeshPreviewGeometryCache;
@@ -1331,6 +1354,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
         _animationRigPreviewCache.Clear();
         ClearPreparedCompositePreviewCache();
+        _assetSelectionCoordinator?.InvalidateAllGalleryThumbnails();
     }
     void IProjectLoadingHost.ApplyEagerBuildResult(ProjectAssetStructuresBuildResult result, bool incremental)
     {
@@ -1452,6 +1476,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     {
         var cacheFolder = GetCurrentCacheFolderPath();
         var clearAll = !ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope);
+        var galleryFlushTask = _assetSelectionCoordinator?.FlushPersistentThumbnailCacheAsync() ?? Task.CompletedTask;
         var drainTask = Task.Run(() =>
         {
             try
@@ -1471,26 +1496,27 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             }
         });
 
-        if (drainTask.IsCompleted)
+        var combinedDrainTask = Task.WhenAll(drainTask, galleryFlushTask);
+        if (combinedDrainTask.IsCompleted)
         {
-            await drainTask.ConfigureAwait(false);
+            await combinedDrainTask.ConfigureAwait(false);
             return;
         }
 
         if (timeout <= TimeSpan.Zero)
         {
-            AsyncTaskObserver.Observe(drainTask, "MainWindow.DrainProjectPreviewCache");
+            AsyncTaskObserver.Observe(combinedDrainTask, "MainWindow.DrainProjectPreviewCache");
             Logger.Warning("No remaining budget to wait for project preview cache drain during teardown.");
             return;
         }
 
         try
         {
-            await drainTask.WaitAsync(timeout).ConfigureAwait(false);
+            await combinedDrainTask.WaitAsync(timeout).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
-            AsyncTaskObserver.Observe(drainTask, "MainWindow.DrainProjectPreviewCache");
+            AsyncTaskObserver.Observe(combinedDrainTask, "MainWindow.DrainProjectPreviewCache");
             Logger.Warning($"Timed out waiting {timeout.TotalSeconds:0.#}s for project preview cache drain during teardown.");
         }
     }
@@ -1790,6 +1816,11 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         if (_ffmpegVideoTimer != null) { _ffmpegVideoTimer.Stop(); _ffmpegVideoTimer.Tick -= FfmpegVideoTimer_Tick; _ffmpegVideoTimer = null; }
         if (avatarPreviewSettingsSaveTimer != null) { avatarPreviewSettingsSaveTimer.Stop(); avatarPreviewSettingsSaveTimer.Tick -= AvatarPreviewSettingsSaveTimer_Tick; avatarPreviewSettingsSaveTimer = null; }
         AssetListDataGrid.SelectionChanged -= OnAssetListInspectorSelectionChanged;
+        if (_uiVirtualizationState.ProjectSessionPropertyChangedHandler != null)
+        {
+            ViewModel.ProjectSession.PropertyChanged -= _uiVirtualizationState.ProjectSessionPropertyChangedHandler;
+            _uiVirtualizationState.ProjectSessionPropertyChangedHandler = null;
+        }
     }
     void IResourceLifetimeTeardownHost.DisposeMediaAndAudioServices()
     {

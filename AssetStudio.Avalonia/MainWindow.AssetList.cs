@@ -5,10 +5,12 @@ using Avalonia.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Controls;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -35,6 +37,8 @@ public partial class MainWindow
         public AssetClassSelectionKey? LastKnownSelectedAssetClassKey;
 
         public ScrollViewer? CachedGalleryScrollViewer;
+        public bool GalleryScrollHooksAttached;
+        public PropertyChangedEventHandler? ProjectSessionPropertyChangedHandler;
         public int GallerySelectionAnchorIndex = -1;
 
         public bool LastSceneTreeRebuildWasIncremental;
@@ -87,6 +91,8 @@ public partial class MainWindow
             }
 
             ClearScrollViewerCaches();
+            GalleryScrollHooksAttached = false;
+            ProjectSessionPropertyChangedHandler = null;
             MeshMaterialColorSwatchBrush = null;
             LastKnownSelectedAssetClassKey = null;
         }
@@ -146,6 +152,15 @@ public partial class MainWindow
                 GetAdaptiveMemoryCoordinator = () => CompositionRoot?.Scope.AdaptiveMemory,
                 DecodeThumbnailBitmap = PngBytesToBitmapConverter.DecodeBitmapOffThread,
                 DisposeThumbnailBitmap = PngBytesToBitmapConverter.DisposeBitmapSafely,
+                CreateBitmapFromBgra = static (bgra, w, h) => PngBytesToBitmapConverter.CreateBitmapFromBgraOffThread(bgra, w, h),
+                DisposeBitmapsBatch = static bitmaps => PngBytesToBitmapConverter.DisposeBitmapsBatchSafely(bitmaps),
+                GetGalleryRenderScaling = () => (VisualRoot as TopLevel)?.RenderScaling ?? RenderScaling,
+                GetProjectCacheFolderPath = () => GetCurrentCacheFolderPath(),
+                ShouldPauseBackgroundWork = () => ShouldPauseBackgroundWork(),
+                EvaluateAdaptiveMemoryPressure = static () => AvaloniaAdaptiveMemoryBridge.TryEvaluateGalleryPressure(),
+                RegisterThumbnailStore = CompositionRoot != null
+                    ? (store, onDirectives) => CompositionRoot.Scope.AdaptiveMemoryBridge.RegisterThumbnailStore(store, onDirectives)
+                    : null,
                 GetGalleryVisibleRowCount = () => GetGalleryVisibleRowCount()
             },
             CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);

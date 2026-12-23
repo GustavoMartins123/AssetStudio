@@ -106,12 +106,16 @@ public sealed class EditingCoordinator
 
     private IEditingWorkflowHost? _hookedHost;
     private Action<string>? _editHistoryAppliedHandler;
+    private Action<Scene3DMaterialSessionEdit, bool>? _materialStateAppliedHandler;
     private PropertyChangedEventHandler? _scene3DPreviewPropertyChangedHandler;
     private Action<Scene3DRenderItem>? _editMeshRequestedHandler;
     private Action<Scene3DRenderItem>? _editTextureRequestedHandler;
     private Action<Scene3DRenderItem>? _editScriptRequestedHandler;
     private Action<Scene3DScriptChoice>? _scriptChoiceSelectedHandler;
     private Action<Scene3DAssetSessionEdit, bool>? _assetStateAppliedHandler;
+
+    public Action<string>? InvalidateAssetThumbnail { get; set; }
+    public Action<string>? InvalidateSourceFileThumbnails { get; set; }
 
     public EditingCoordinator()
         : this(batchQueue: null)
@@ -134,7 +138,11 @@ public sealed class EditingCoordinator
         DetachEditHistoryHooks();
 
         _hookedHost = host;
-        _editHistoryAppliedHandler = message => host.UpdateStatus(message);
+        _editHistoryAppliedHandler = message =>
+        {
+            host.UpdateStatus(message);
+            InvalidateActiveEditorThumbnails(host);
+        };
         _scene3DPreviewPropertyChangedHandler = (_, e) =>
         {
             if (e.PropertyName == nameof(Scene3DPreviewViewModel.IsSceneModeActive))
@@ -150,7 +158,16 @@ public sealed class EditingCoordinator
         _editTextureRequestedHandler = item => _ = EditScene3DTextureWorkflowAsync(host, item);
         _editScriptRequestedHandler = item => _ = EditScene3DScriptWorkflowAsync(host, item);
         _scriptChoiceSelectedHandler = choice => _ = EditScene3DScriptChoiceWorkflowAsync(host, choice);
-        _assetStateAppliedHandler = host.OnScene3DSessionAssetStateApplied;
+        _materialStateAppliedHandler = (edit, _) => NotifyThumbnailInvalidated(edit.Item);
+        _assetStateAppliedHandler = (edit, fromHistory) =>
+        {
+            if (edit.Kind == Scene3DAssetEditKind.Texture2D)
+            {
+                NotifyThumbnailInvalidated(edit.Item);
+            }
+
+            host.OnScene3DSessionAssetStateApplied(edit, fromHistory);
+        };
 
         host.EditHistory.Applied += _editHistoryAppliedHandler;
         host.Scene3DPreview.PropertyChanged += _scene3DPreviewPropertyChangedHandler;
@@ -158,6 +175,7 @@ public sealed class EditingCoordinator
         host.Scene3DPreview.EditTextureRequested += _editTextureRequestedHandler;
         host.Scene3DPreview.EditScriptRequested += _editScriptRequestedHandler;
         host.Scene3DPreview.ScriptChoiceSelected += _scriptChoiceSelectedHandler;
+        host.Scene3DSessionEdits.MaterialStateApplied += _materialStateAppliedHandler;
         host.Scene3DSessionEdits.AssetStateApplied += _assetStateAppliedHandler;
         host.RefreshActiveEditHistory();
     }
@@ -200,6 +218,11 @@ public sealed class EditingCoordinator
             host.Scene3DPreview.ScriptChoiceSelected -= _scriptChoiceSelectedHandler;
         }
 
+        if (_materialStateAppliedHandler != null)
+        {
+            host.Scene3DSessionEdits.MaterialStateApplied -= _materialStateAppliedHandler;
+        }
+
         if (_assetStateAppliedHandler != null)
         {
             host.Scene3DSessionEdits.AssetStateApplied -= _assetStateAppliedHandler;
@@ -207,12 +230,91 @@ public sealed class EditingCoordinator
 
         _hookedHost = null;
         _editHistoryAppliedHandler = null;
+        _materialStateAppliedHandler = null;
         _scene3DPreviewPropertyChangedHandler = null;
         _editMeshRequestedHandler = null;
         _editTextureRequestedHandler = null;
         _editScriptRequestedHandler = null;
         _scriptChoiceSelectedHandler = null;
         _assetStateAppliedHandler = null;
+    }
+
+    private void InvalidateActiveEditorThumbnails(IEditingWorkflowHost host)
+    {
+        NotifyThumbnailInvalidated(host.DockedSessions.ActiveTexture2DEditorItem);
+        NotifyThumbnailInvalidated(host.DockedSessions.ActiveMaterialEditorItem);
+        NotifyThumbnailInvalidated(host.ActiveMaterialSessionEdit?.Item);
+    }
+
+    private void NotifyThumbnailInvalidated(AssetItem? item)
+    {
+        if (item == null || InvalidateAssetThumbnail == null)
+        {
+            return;
+        }
+
+        if (item.Type is not (ClassIDType.Texture2D or ClassIDType.Material or ClassIDType.Sprite))
+        {
+            return;
+        }
+
+        NotifyThumbnailInvalidatedByUniqueId(BuildAssetUniqueId(item));
+    }
+
+    private void NotifyThumbnailInvalidatedByUniqueId(string? assetUniqueId)
+    {
+        var callback = InvalidateAssetThumbnail;
+        if (callback == null || string.IsNullOrWhiteSpace(assetUniqueId))
+        {
+            return;
+        }
+
+        try
+        {
+            callback(assetUniqueId);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logger.Warning($"Thumbnail invalidation callback failed for '{assetUniqueId}': {ex.Message}");
+        }
+    }
+
+    private void NotifySourceFileThumbnailsInvalidated(string? sourceFileKey)
+    {
+        var callback = InvalidateSourceFileThumbnails;
+        if (callback == null || string.IsNullOrWhiteSpace(sourceFileKey))
+        {
+            return;
+        }
+
+        try
+        {
+            callback(sourceFileKey);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logger.Warning($"Source-file thumbnail invalidation callback failed for '{sourceFileKey}': {ex.Message}");
+        }
+    }
+
+    private static string BuildAssetUniqueId(AssetItem item)
+    {
+        if (item.Handle != null && !string.IsNullOrWhiteSpace(item.Handle.UniqueID))
+        {
+            return item.Handle.UniqueID;
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.UniqueID))
+        {
+            return item.UniqueID;
+        }
+
+        if (item.SourceFile != null)
+        {
+            return AssetHandle.BuildUniqueID(item.SourceFile, item.PathID);
+        }
+
+        return $"{item.Type}:{item.PathID}:{item.Name}";
     }
 
     public StructuredEditWorkbenchTarget ResolveStructuredEditWorkbenchTarget(
@@ -647,6 +749,7 @@ public sealed class EditingCoordinator
                 outputRoot,
                 host.FindMatchingAddressablesCatalog(sourcePath),
                 host.Modding.ResolveCurrentProjectRootForHistory(host.ProjectFolderPath, host.CacheFolderPath));
+            NotifyThumbnailInvalidated(item);
             await PresentExecutionReportAsync(host, report);
         }
         catch (Exception ex)
@@ -1074,6 +1177,7 @@ public sealed class EditingCoordinator
                 host.FindMatchingAddressablesCatalog(sourcePath),
                 host.Modding.ResolveCurrentProjectRootForHistory(host.ProjectFolderPath, host.CacheFolderPath),
                 compression: UnityFsCompressionMode.Lz4HC);
+            NotifyThumbnailInvalidated(item);
             host.CloseDockedTexture2DEditor(restoreLivePreview: true);
             host.ForgetScene3DSessionAsset(sessionEdit);
             await PresentExecutionReportAsync(host, report);
@@ -1235,6 +1339,47 @@ public sealed class EditingCoordinator
                 : await ExecuteMaterialWithTexturesBatchEditAsync(
                     materialSourcePath, materialSerializedEntryName, item.PathID, materialDisplayName,
                     spec, resolution.Targets, outputRoot, projectRoot, host.FindMatchingAddressablesCatalog);
+
+            NotifyThumbnailInvalidated(item);
+            for (int i = 0; i < resolution.Targets.Count; i++)
+            {
+                var target = resolution.Targets[i];
+                var texItem = host.ResolveScene3DAssetItem(
+                    target.SerializedEntryName,
+                    target.Edit.TargetPathId,
+                    ClassIDType.Texture2D,
+                    target.Edit.TargetTextureName);
+                if (texItem != null)
+                {
+                    NotifyThumbnailInvalidated(texItem);
+                }
+                else if (!string.IsNullOrWhiteSpace(target.SerializedEntryName) && target.Edit.TargetPathId != 0)
+                {
+                    var indexedHandle = host.TryFindIndexedHandle(target.SerializedEntryName, target.Edit.TargetPathId);
+                    if (indexedHandle != null && !string.IsNullOrWhiteSpace(indexedHandle.UniqueID))
+                    {
+                        NotifyThumbnailInvalidatedByUniqueId(indexedHandle.UniqueID);
+                    }
+                    else
+                    {
+                        NotifyThumbnailInvalidatedByUniqueId(
+                            AssetHandle.BuildUniqueID(target.SerializedEntryName, target.SourceDiskPath, target.Edit.TargetPathId));
+                        if (!string.IsNullOrWhiteSpace(target.SourceDiskPath))
+                        {
+                            NotifySourceFileThumbnailsInvalidated(target.SourceDiskPath);
+                        }
+
+                        if (!string.Equals(target.SourceDiskPath, target.SerializedEntryName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            NotifySourceFileThumbnailsInvalidated(target.SerializedEntryName);
+                        }
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(target.SourceDiskPath))
+                {
+                    NotifySourceFileThumbnailsInvalidated(target.SourceDiskPath);
+                }
+            }
 
             host.CloseDockedMaterialEditor(restoreLivePreview: true);
             host.ForgetScene3DSessionMaterial(sessionEdit);

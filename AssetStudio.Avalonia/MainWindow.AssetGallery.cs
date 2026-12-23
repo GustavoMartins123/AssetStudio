@@ -51,7 +51,7 @@ public partial class MainWindow
             AssetGalleryListBox.ItemsSource = null;
         }
 
-        _uiVirtualizationState.CachedGalleryScrollViewer = null;
+        DetachGalleryScrollViewer();
         _uiVirtualizationState.GallerySelectionAnchorIndex = -1;
         _assetSelectionCoordinator?.Dispose();
     }
@@ -66,11 +66,86 @@ public partial class MainWindow
     {
         if (AssetGalleryListBox == null)
         {
-            _uiVirtualizationState.CachedGalleryScrollViewer = null;
+            DetachGalleryScrollViewer();
             return null;
         }
 
-        return _uiVirtualizationState.CachedGalleryScrollViewer ??= FindVisualChild<ScrollViewer>(AssetGalleryListBox);
+        if (_uiVirtualizationState.CachedGalleryScrollViewer == null)
+        {
+            _uiVirtualizationState.CachedGalleryScrollViewer = FindVisualChild<ScrollViewer>(AssetGalleryListBox);
+            if (_uiVirtualizationState.CachedGalleryScrollViewer != null && !_uiVirtualizationState.GalleryScrollHooksAttached)
+            {
+                _uiVirtualizationState.CachedGalleryScrollViewer.ScrollChanged += GalleryScrollViewer_ScrollChanged;
+                _uiVirtualizationState.GalleryScrollHooksAttached = true;
+            }
+        }
+
+        return _uiVirtualizationState.CachedGalleryScrollViewer;
+    }
+
+    private void DetachGalleryScrollViewer()
+    {
+        if (_uiVirtualizationState.CachedGalleryScrollViewer != null)
+        {
+            if (_uiVirtualizationState.GalleryScrollHooksAttached)
+            {
+                _uiVirtualizationState.CachedGalleryScrollViewer.ScrollChanged -= GalleryScrollViewer_ScrollChanged;
+            }
+
+            _uiVirtualizationState.CachedGalleryScrollViewer = null;
+        }
+
+        _uiVirtualizationState.GalleryScrollHooksAttached = false;
+    }
+
+    private double EstimateGalleryRowHeight(int approxFirstRow)
+    {
+        const double itemBottomMargin = 6.0;
+        double fallbackRowHeight = Math.Max(64.0, ViewModel.AssetList.GalleryThumbHeight + 56.0);
+        if (AssetGalleryListBox == null)
+        {
+            return fallbackRowHeight;
+        }
+
+        var container = AssetGalleryListBox.ContainerFromIndex(approxFirstRow);
+        if (container is Control { Bounds.Height: > 10.0 } realized)
+        {
+            return realized.Bounds.Height + itemBottomMargin;
+        }
+
+        return fallbackRowHeight;
+    }
+
+    private void GalleryScrollViewer_ScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (IsWindowClosingOrClosed || !ViewModel.AssetList.IsGalleryViewMode || sender is not ScrollViewer sv)
+        {
+            return;
+        }
+
+        var rowList = _assetSelectionCoordinator?.GalleryRowList;
+        if (rowList == null || rowList.Count == 0)
+        {
+            return;
+        }
+
+        double verticalOffset = Math.Max(0.0, sv.Offset.Y);
+        double viewportHeight = Math.Max(0.0, sv.Viewport.Height);
+        double fallbackRowHeight = Math.Max(64.0, ViewModel.AssetList.GalleryThumbHeight + 56.0);
+        int approxFirst = Math.Clamp((int)Math.Floor(verticalOffset / fallbackRowHeight), 0, rowList.Count - 1);
+        double rowHeight = EstimateGalleryRowHeight(approxFirst);
+        int firstVisibleRow = Math.Clamp((int)Math.Floor(verticalOffset / rowHeight), 0, rowList.Count - 1);
+        int lastVisibleRow = Math.Clamp(
+            (int)Math.Floor((verticalOffset + Math.Max(rowHeight, viewportHeight) - 1.0) / rowHeight),
+            firstVisibleRow,
+            rowList.Count - 1);
+
+        _assetSelectionCoordinator?.HandleGalleryScrollChanged(
+            firstVisibleRow,
+            lastVisibleRow,
+            verticalOffset,
+            viewportHeight,
+            rowHeight);
     }
 
     private int GetGalleryVisibleRowCount()
@@ -128,16 +203,20 @@ public partial class MainWindow
         => SelectionCoordinator.HandleAssetListTabActiveChanged(LeftTabControl?.SelectedIndex == 1);
 
     private void AssetGalleryListBox_SizeChanged(object? sender, SizeChangedEventArgs e)
-        => SelectionCoordinator.HandleGalleryViewportResized();
+    {
+        _ = GetCachedGalleryScrollViewer();
+        SelectionCoordinator.HandleGalleryViewportResized();
+    }
 
     private void AssetGalleryListBox_DetachedFromVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
-        => _uiVirtualizationState.CachedGalleryScrollViewer = null;
+        => DetachGalleryScrollViewer();
 
     private void AssetGalleryListBox_Unloaded(object? sender, RoutedEventArgs e)
-        => _uiVirtualizationState.CachedGalleryScrollViewer = null;
+        => DetachGalleryScrollViewer();
 
     private void AssetGalleryListBox_ContainerPrepared(object? sender, ContainerPreparedEventArgs e)
     {
+        _ = GetCachedGalleryScrollViewer();
         if (e.Container is ListBoxItem { DataContext: AssetGalleryRowViewModel row })
         {
             SelectionCoordinator.HandleGalleryRowPrepared(row);

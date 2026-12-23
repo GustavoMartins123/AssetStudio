@@ -29,6 +29,8 @@ public static class ProjectSessionMemoryReclaimer
 {
     private static readonly object s_scheduleLock = new();
     private static readonly object s_reclaimExecutionLock = new();
+    private static readonly object s_thumbnailStoresLock = new();
+    private static readonly List<WeakReference<MultiLevelThumbnailStore>> s_registeredThumbnailStores = new();
     private static readonly List<Task> s_inFlightScheduledTasks = new();
     private static Task<MemoryReclaimResult>? s_pendingScheduledTask;
     private static CancellationTokenSource? s_pendingReclaimCts;
@@ -278,6 +280,93 @@ public static class ProjectSessionMemoryReclaimer
         }
     }
 
+    internal static IDisposable RegisterThumbnailStore(MultiLevelThumbnailStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        var entry = new WeakReference<MultiLevelThumbnailStore>(store);
+        lock (s_thumbnailStoresLock)
+        {
+            PruneDeadThumbnailStoresLocked();
+            s_registeredThumbnailStores.Add(entry);
+        }
+
+        return new ThumbnailStoreRegistration(entry);
+    }
+
+    internal static void TrimRegisteredThumbnailCaches(MemoryPressureLevel level, double retentionFactor)
+    {
+        double clamped = double.IsFinite(retentionFactor) ? Math.Clamp(retentionFactor, 0.0, 1.0) : 1.0;
+        var stores = SnapshotRegisteredThumbnailStores();
+        for (int i = 0; i < stores.Count; i++)
+        {
+            var store = stores[i];
+            TryExecute(() => store.ResidencyPool.TrimOffViewport(clamped));
+            TryExecute(() => store.TrimCompressedToFraction(clamped));
+            TryExecute(() => store.TrimMetadataToFraction(clamped));
+        }
+
+        if (level is MemoryPressureLevel.Elevated or MemoryPressureLevel.Critical && clamped <= 0.5)
+        {
+            TryExecute(static () => SpriteHelper.ClearAtlasCache());
+        }
+    }
+
+    private static List<MultiLevelThumbnailStore> SnapshotRegisteredThumbnailStores()
+    {
+        lock (s_thumbnailStoresLock)
+        {
+            var live = new List<MultiLevelThumbnailStore>(s_registeredThumbnailStores.Count);
+            for (int i = s_registeredThumbnailStores.Count - 1; i >= 0; i--)
+            {
+                if (s_registeredThumbnailStores[i].TryGetTarget(out var store))
+                {
+                    live.Add(store);
+                }
+                else
+                {
+                    s_registeredThumbnailStores.RemoveAt(i);
+                }
+            }
+
+            return live;
+        }
+    }
+
+    private static void PruneDeadThumbnailStoresLocked()
+    {
+        for (int i = s_registeredThumbnailStores.Count - 1; i >= 0; i--)
+        {
+            if (!s_registeredThumbnailStores[i].TryGetTarget(out _))
+            {
+                s_registeredThumbnailStores.RemoveAt(i);
+            }
+        }
+    }
+
+    private sealed class ThumbnailStoreRegistration : IDisposable
+    {
+        private WeakReference<MultiLevelThumbnailStore>? _entry;
+
+        public ThumbnailStoreRegistration(WeakReference<MultiLevelThumbnailStore> entry)
+        {
+            _entry = entry;
+        }
+
+        public void Dispose()
+        {
+            var entry = Interlocked.Exchange(ref _entry, null);
+            if (entry == null)
+            {
+                return;
+            }
+
+            lock (s_thumbnailStoresLock)
+            {
+                s_registeredThumbnailStores.Remove(entry);
+            }
+        }
+    }
+
     private static void ClearSharedSessionCaches()
     {
         TryExecute(static () => AssetsManager.TrimGlobalCaches());
@@ -286,6 +375,14 @@ public static class ProjectSessionMemoryReclaimer
         TryExecute(static () => BigArrayPool<uint>.TrimLargeBuffers());
         TryExecute(static () => AddressablesCatalogDependencyResolver.ClearCache());
         TryExecute(static () => ShaderPreviewSceneCache.Shared.Clear());
+        TryExecute(static () =>
+        {
+            var stores = SnapshotRegisteredThumbnailStores();
+            for (int i = 0; i < stores.Count; i++)
+            {
+                stores[i].ClearCaches(clearDisk: false, resetRevisionsAndDependencies: false);
+            }
+        });
         TryExecute(static () => SpriteHelper.ClearAtlasCache());
         TryExecute(static () => AssetExportHelper.ClearShaderGuidCache());
         TryExecute(static () => Scene3DSceneBuilder.ClearStaticLightingCache());

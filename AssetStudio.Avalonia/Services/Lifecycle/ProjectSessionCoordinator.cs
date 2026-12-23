@@ -96,6 +96,8 @@ public sealed class ProjectSessionCoordinator
 
     public bool IsProjectAutoIndexStarted => Volatile.Read(ref _projectAutoIndexStarted) != 0;
 
+    public Action? DetachGalleryThumbnailCache { get; set; }
+
     public ProjectSessionActivation BeginSessionTransition(string? projectKey = null)
     {
         var activation = _sessionService.BeginSessionTransition(projectKey);
@@ -112,6 +114,15 @@ public sealed class ProjectSessionCoordinator
     {
         _sessionService.TeardownCurrentSession();
         Volatile.Write(ref _lazyIndexingSessionId, _sessionService.ActiveGeneration);
+        try
+        {
+            DetachGalleryThumbnailCache?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to detach gallery thumbnail cache during session teardown: {ex.Message}");
+        }
+
         var hasOtherSessions = ActiveSessionRegistry.HasOtherActiveSessions(_sessionScope);
         _sessionScope?.ShaderSceneCache.Clear(clearSharedSegmentCache: !hasOtherSessions);
         if (!hasOtherSessions)

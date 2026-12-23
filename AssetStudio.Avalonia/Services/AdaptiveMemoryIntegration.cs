@@ -12,9 +12,56 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
     private static readonly object ActiveBridgesGate = new();
     private static readonly List<WeakReference<AvaloniaAdaptiveMemoryBridge>> ActiveBridges = new();
 
+    private sealed class ThumbnailStoreBinding : IDisposable
+    {
+        private readonly AvaloniaAdaptiveMemoryBridge _owner;
+        private IDisposable? _participantRegistration;
+        private readonly Action<MemoryAdaptiveDirectives>? _onDirectivesUpdated;
+        private int _disposed;
+
+        public ThumbnailStoreBinding(
+            AvaloniaAdaptiveMemoryBridge owner,
+            IDisposable participantRegistration,
+            Action<MemoryAdaptiveDirectives>? onDirectivesUpdated)
+        {
+            _owner = owner;
+            _participantRegistration = participantRegistration;
+            _onDirectivesUpdated = onDirectivesUpdated;
+        }
+
+        public void NotifyDirectives(MemoryAdaptiveDirectives directives)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _onDirectivesUpdated?.Invoke(directives);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Warning($"Gallery adaptive directives callback failed: {ex.Message}");
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            _owner.UnregisterThumbnailStoreBinding(this);
+            Interlocked.Exchange(ref _participantRegistration, null)?.Dispose();
+        }
+    }
+
     private readonly object _gate = new();
     private readonly AdaptiveMemoryCoordinator _coordinator;
     private readonly List<IDisposable> _registrations = new();
+    private readonly List<ThumbnailStoreBinding> _thumbnailStoreBindings = new();
     private IDisposable? _sharedDevicePoolRegistration;
     private long _lastEvaluationTickMs = -MinEvaluationIntervalMs;
     private int _evaluationInFlight;
@@ -53,9 +100,14 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
 
     internal static void TryEvaluateActivePressure(CancellationToken cancellationToken = default)
     {
+        _ = TryEvaluateGalleryPressure(cancellationToken);
+    }
+
+    internal static MemoryAdaptiveDirectives? TryEvaluateGalleryPressure(CancellationToken cancellationToken = default)
+    {
         if (cancellationToken.IsCancellationRequested)
         {
-            return;
+            return null;
         }
 
         List<AvaloniaAdaptiveMemoryBridge>? liveBridges = null;
@@ -76,37 +128,74 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
 
         if (liveBridges == null)
         {
-            return;
+            return null;
         }
 
+        MemoryAdaptiveDirectives? mostSevere = null;
         for (int i = 0; i < liveBridges.Count; i++)
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                return;
+                return mostSevere;
             }
 
-            liveBridges[i].TryEvaluateThrottled(cancellationToken);
+            var evaluated = liveBridges[i].TryEvaluateThrottled(cancellationToken);
+            if (evaluated != null && (mostSevere == null || evaluated.PressureLevel > mostSevere.PressureLevel))
+            {
+                mostSevere = evaluated;
+            }
+        }
+
+        return mostSevere;
+    }
+
+    internal IDisposable RegisterThumbnailStore(
+        MultiLevelThumbnailStore store,
+        Action<MemoryAdaptiveDirectives>? onDirectivesUpdated = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        store.AttachMemoryLedger(_coordinator.Ledger);
+        var participantReg = _coordinator.RegisterRecoveryParticipant(store.CreateRecoveryParticipant());
+        var binding = new ThumbnailStoreBinding(this, participantReg, onDirectivesUpdated);
+        lock (_gate)
+        {
+            if (_disposed != 0)
+            {
+                participantReg.Dispose();
+                return binding;
+            }
+
+            _thumbnailStoreBindings.Add(binding);
+        }
+
+        return binding;
+    }
+
+    private void UnregisterThumbnailStoreBinding(ThumbnailStoreBinding binding)
+    {
+        lock (_gate)
+        {
+            _thumbnailStoreBindings.Remove(binding);
         }
     }
 
-    private void TryEvaluateThrottled(CancellationToken cancellationToken)
+    private MemoryAdaptiveDirectives? TryEvaluateThrottled(CancellationToken cancellationToken)
     {
         if (IsDisposed || cancellationToken.IsCancellationRequested)
         {
-            return;
+            return null;
         }
 
         long nowTick = Environment.TickCount64;
         long previousTick = Volatile.Read(ref _lastEvaluationTickMs);
         if (unchecked(nowTick - previousTick) < MinEvaluationIntervalMs)
         {
-            return;
+            return null;
         }
 
         if (Interlocked.CompareExchange(ref _evaluationInFlight, 1, 0) != 0)
         {
-            return;
+            return null;
         }
 
         try
@@ -115,21 +204,38 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
             previousTick = Volatile.Read(ref _lastEvaluationTickMs);
             if (IsDisposed || cancellationToken.IsCancellationRequested || unchecked(nowTick - previousTick) < MinEvaluationIntervalMs)
             {
-                return;
+                return null;
             }
 
             Volatile.Write(ref _lastEvaluationTickMs, nowTick);
-            _coordinator.EvaluateAndApplyPressure(cancellationToken);
+            var directives = _coordinator.EvaluateAndApplyPressure(cancellationToken);
+            ThumbnailStoreBinding[] bindings;
+            lock (_gate)
+            {
+                bindings = _thumbnailStoreBindings.Count == 0
+                    ? Array.Empty<ThumbnailStoreBinding>()
+                    : _thumbnailStoreBindings.ToArray();
+            }
+
+            for (int i = 0; i < bindings.Length; i++)
+            {
+                bindings[i].NotifyDirectives(directives);
+            }
+
+            return directives;
         }
         catch (ObjectDisposedException)
         {
+            return null;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            return null;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Logger.Warning($"Adaptive memory evaluation failed: {ex.Message}");
+            return null;
         }
         finally
         {
@@ -215,12 +321,20 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
 
         IDisposable? poolRegistration;
         IDisposable[] registrations;
+        ThumbnailStoreBinding[] bindings;
         lock (_gate)
         {
             poolRegistration = _sharedDevicePoolRegistration;
             _sharedDevicePoolRegistration = null;
             registrations = _registrations.ToArray();
             _registrations.Clear();
+            bindings = _thumbnailStoreBindings.ToArray();
+            _thumbnailStoreBindings.Clear();
+        }
+
+        for (int i = bindings.Length - 1; i >= 0; i--)
+        {
+            bindings[i].Dispose();
         }
 
         poolRegistration?.Dispose();

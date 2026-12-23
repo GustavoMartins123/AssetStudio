@@ -464,7 +464,7 @@ public partial class MainWindow : IMeshPreviewHost
     ConcurrentDictionary<string, string> IMeshPreviewHost.LazySourcePathBySerializedFile => lazySourcePathBySerializedFile;
     long IMeshPreviewHost.TexturePreviewIdCounter => texturePreviewIdCounter;
     int IMeshPreviewHost.MaxCachedPreviewTextureDimension => 512;
-    int IMeshPreviewHost.TexturePreviewThumbnailAlgorithmVersion => 2;
+    int IMeshPreviewHost.TexturePreviewThumbnailAlgorithmVersion => AssetStudio.Models.ThumbnailDecoderVersions.TexturePreviewThumbnailAlgorithmVersion;
     int IMeshPreviewHost.UserPreviewPriorityMilliseconds => 1800;
 
     Mesh? IMeshPreviewHost.CurrentPreviewMesh
