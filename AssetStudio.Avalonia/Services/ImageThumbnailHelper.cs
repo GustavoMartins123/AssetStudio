@@ -27,7 +27,7 @@ namespace AssetStudio.Avalonia.Services
 
         public static byte[]? EncodeDownscaledPng(SKBitmap sourceBitmap, int maxDimension)
         {
-            if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0)
+            if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0 || maxDimension <= 0)
             {
                 return null;
             }
@@ -42,14 +42,16 @@ namespace AssetStudio.Avalonia.Services
                     double scale = Math.Min((double)maxDimension / targetW, (double)maxDimension / targetH);
                     targetW = Math.Max(1, (int)Math.Round(targetW * scale));
                     targetH = Math.Max(1, (int)Math.Round(targetH * scale));
-                    var info = new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-                    resized = sourceBitmap.Resize(info, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+                    bool hasAlpha = Texture2DExtensions.HasNonOpaqueAlpha(sourceBitmap);
+                    resized = Texture2DExtensions.ResizeBitmapHighQuality(sourceBitmap, targetW, targetH, hasAlpha);
+                    if (resized == null)
+                    {
+                        return null;
+                    }
                 }
 
                 var toEncode = resized ?? sourceBitmap;
-                using var image = SKImage.FromBitmap(toEncode);
-                using var data = image?.Encode(SKEncodedImageFormat.Png, 85);
-                return data?.ToArray();
+                return ImageExtensions.EncodeFastPng(toEncode);
             }
             finally
             {

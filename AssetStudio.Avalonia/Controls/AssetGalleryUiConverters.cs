@@ -10,6 +10,7 @@ using Avalonia.Data.Converters;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Media.Immutable;
+using Avalonia.Platform;
 using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia.Controls;
@@ -105,6 +106,84 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
         }
     }
 
+    public static unsafe Bitmap? CreateBitmapFromBgraOffThread(byte[]? bgraPixels, int width, int height)
+    {
+        if (bgraPixels == null || width <= 0 || height <= 0)
+        {
+            return null;
+        }
+
+        int stride;
+        long requiredBytes;
+        try
+        {
+            stride = checked(width * 4);
+            requiredBytes = (long)stride * height;
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+
+        if (requiredBytes <= 0 || bgraPixels.Length < requiredBytes)
+        {
+            return null;
+        }
+
+        Bitmap? decoded = null;
+        try
+        {
+            fixed (byte* ptr = bgraPixels)
+            {
+                decoded = new Bitmap(
+                    PixelFormat.Bgra8888,
+                    AlphaFormat.Unpremul,
+                    (IntPtr)ptr,
+                    new PixelSize(width, height),
+                    new Vector(96, 96),
+                    stride);
+            }
+
+            return decoded;
+        }
+        catch
+        {
+            decoded?.Dispose();
+            return null;
+        }
+    }
+
+    public static void DisposeBitmapsBatchSafely(IReadOnlyList<object>? bitmaps)
+    {
+        if (bitmaps == null || bitmaps.Count == 0)
+        {
+            return;
+        }
+
+        List<IDisposable>? disposables = null;
+        for (int i = 0; i < bitmaps.Count; i++)
+        {
+            if (bitmaps[i] is IDisposable disposable)
+            {
+                disposables ??= new List<IDisposable>(bitmaps.Count - i);
+                disposables.Add(disposable);
+            }
+        }
+
+        if (disposables == null || disposables.Count == 0)
+        {
+            return;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            DisposeListQuietly(disposables);
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() => DisposeListQuietly(disposables), DispatcherPriority.Background);
+    }
+
     public static void DisposeBitmapSafely(object? bitmap)
     {
         if (bitmap is not IDisposable disposable)
@@ -139,12 +218,12 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
 
     public static void ClearDecodedBitmapCache()
     {
-        List<Bitmap>? toDispose = null;
+        List<object>? toDispose = null;
         lock (CacheLock)
         {
             if (CacheOrder.Count > 0)
             {
-                toDispose = new List<Bitmap>(CacheOrder.Count);
+                toDispose = new List<object>(CacheOrder.Count);
                 foreach (var entry in CacheOrder)
                 {
                     if (entry.Bitmap != null)
@@ -158,11 +237,19 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
             CacheOrder.Clear();
         }
 
-        if (toDispose != null)
+        DisposeBitmapsBatchSafely(toDispose);
+    }
+
+    private static void DisposeListQuietly(List<IDisposable> disposables)
+    {
+        for (int i = 0; i < disposables.Count; i++)
         {
-            for (int i = 0; i < toDispose.Count; i++)
+            try
             {
-                toDispose[i].Dispose();
+                disposables[i].Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }

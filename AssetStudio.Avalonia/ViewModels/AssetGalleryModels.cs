@@ -6,6 +6,7 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
@@ -25,8 +26,13 @@ public enum AssetGalleryTileSize
 public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
 {
     private AssetItem _item;
+    private string _displayName;
+    private string _tooltipText;
     private byte[]? _thumbnailPngBytes;
     private object? _decodedBitmap;
+    private IDisposable? _residencyLease;
+    private ThumbnailCacheKey? _residencyKey;
+    private Action<ThumbnailCacheKey>? _onReleaseLease;
     private Action<object?>? _bitmapDisposer;
     private string _subtitle;
     private string? _swatchHex;
@@ -46,7 +52,7 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
     {
         _item = item ?? throw new ArgumentNullException(nameof(item));
         UniqueKey = uniqueKey;
-        DisplayName = !string.IsNullOrWhiteSpace(item.Name) ? item.Name : $"{item.DisplayType} #{item.PathID}";
+        _displayName = FormatDisplayName(item);
         AssetType = item.Type;
         var (badge, accent) = AssetGalleryThumbnailCache.GetTypeVisualBadge(item.Type);
         TypeBadge = badge;
@@ -56,22 +62,34 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
         _isSelected = isSelected;
         _bitmapDisposer = bitmapDisposer;
         _subtitle = FormatDefaultSubtitle(item);
-        TooltipText = $"{DisplayName}\nType: {item.DisplayType}\nPathID: {item.PathID}\nSize: {FormatSize(item.FullSize)}";
+        _tooltipText = FormatTooltipText(_displayName, item);
     }
 
     public AssetItem Item => _item;
     public string UniqueKey { get; }
-    public string DisplayName { get; }
+    public string DisplayName
+    {
+        get => _displayName;
+        private set => SetProperty(ref _displayName, value);
+    }
     public ClassIDType AssetType { get; }
     public string TypeBadge { get; }
     public string TypeAccentHex { get; }
     public double CardWidth => _cardWidth;
     public double ThumbHeight => _thumbHeight;
-    public string TooltipText { get; }
+    public string TooltipText
+    {
+        get => _tooltipText;
+        private set => SetProperty(ref _tooltipText, value);
+    }
 
     public byte[]? ThumbnailPngBytes => _thumbnailPngBytes;
 
     public object? DecodedBitmap => _decodedBitmap;
+
+    public ThumbnailCacheKey? ResidencyKey => _residencyKey;
+
+    public ThumbnailBitmapLease? ResidencyLease => _residencyLease as ThumbnailBitmapLease;
 
     public bool HasThumbnail => _decodedBitmap != null || _thumbnailPngBytes is { Length: > 0 };
     public bool HasSwatch => !string.IsNullOrWhiteSpace(_swatchHex) && !HasThumbnail;
@@ -95,6 +113,13 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
     internal void UpdateItem(AssetItem item)
     {
         _item = item ?? throw new ArgumentNullException(nameof(item));
+        string nextDisplayName = FormatDisplayName(item);
+        DisplayName = nextDisplayName;
+        TooltipText = FormatTooltipText(nextDisplayName, item);
+        if (!_isHydrated && !HasThumbnail)
+        {
+            Subtitle = FormatDefaultSubtitle(item);
+        }
     }
 
     internal void UpdateDimensions(double cardWidth, double thumbHeight)
@@ -111,6 +136,272 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
     public void MarkHydrated()
     {
         _isHydrated = true;
+    }
+
+    public void ApplyMetadata(ThumbnailMetadataEntry metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        if (_disposed)
+        {
+            return;
+        }
+
+        var prevHasSwatch = HasSwatch;
+        var subtitleChanged = false;
+        var swatchChanged = false;
+
+        if (!string.IsNullOrWhiteSpace(metadata.Subtitle)
+            && !string.Equals(_subtitle, metadata.Subtitle, StringComparison.Ordinal))
+        {
+            _subtitle = metadata.Subtitle;
+            subtitleChanged = true;
+        }
+
+        if (!HasThumbnail
+            && !string.IsNullOrWhiteSpace(metadata.SwatchHex)
+            && !string.Equals(_swatchHex, metadata.SwatchHex, StringComparison.Ordinal))
+        {
+            _swatchHex = metadata.SwatchHex;
+            swatchChanged = true;
+        }
+
+        if (subtitleChanged)
+        {
+            OnPropertyChanged(nameof(Subtitle));
+        }
+
+        if (swatchChanged)
+        {
+            OnPropertyChanged(nameof(SwatchHex));
+        }
+
+        if (HasSwatch != prevHasSwatch)
+        {
+            OnPropertyChanged(nameof(HasSwatch));
+        }
+    }
+
+    public void ApplyResidentBitmap(object? bitmap, ThumbnailBitmapLease? lease) =>
+        ApplyResidentBitmap(bitmap, subtitle: null, swatchHex: null, lease);
+
+    public void ApplyResidentBitmap(
+        object? bitmap,
+        string? subtitle,
+        string? swatchHex,
+        ThumbnailBitmapLease? lease)
+    {
+        if (_disposed)
+        {
+            if (lease != null)
+            {
+                lease.Dispose();
+            }
+            else
+            {
+                DisposeBitmapObject(bitmap);
+            }
+
+            return;
+        }
+
+        var prevHasThumbnail = HasThumbnail;
+        var prevHasSwatch = HasSwatch;
+        var prevShowPlaceholder = ShowPlaceholderBadge;
+        var oldBitmap = _decodedBitmap;
+        var oldLease = _residencyLease;
+        var oldResidencyKey = _residencyKey;
+        var oldReleaseLease = _onReleaseLease;
+        var bytesChanged = false;
+        var bitmapChanged = !ReferenceEquals(oldBitmap, bitmap);
+        var subtitleChanged = false;
+        var swatchChanged = false;
+
+        _decodedBitmap = bitmap;
+        _residencyLease = lease;
+        _residencyKey = lease?.Key;
+        _onReleaseLease = null;
+
+        if (bitmap != null && _thumbnailPngBytes != null)
+        {
+            _thumbnailPngBytes = null;
+            bytesChanged = true;
+        }
+
+        var nextHasThumbnail = HasThumbnail;
+
+        if (!string.IsNullOrWhiteSpace(subtitle) && !string.Equals(_subtitle, subtitle, StringComparison.Ordinal))
+        {
+            _subtitle = subtitle!;
+            subtitleChanged = true;
+        }
+
+        if (!nextHasThumbnail && !string.IsNullOrWhiteSpace(swatchHex) && !string.Equals(_swatchHex, swatchHex, StringComparison.Ordinal))
+        {
+            _swatchHex = swatchHex;
+            swatchChanged = true;
+        }
+
+        _isHydrated = true;
+
+        if (bytesChanged)
+        {
+            OnPropertyChanged(nameof(ThumbnailPngBytes));
+        }
+
+        if (bitmapChanged)
+        {
+            OnPropertyChanged(nameof(DecodedBitmap));
+        }
+
+        if (subtitleChanged)
+        {
+            OnPropertyChanged(nameof(Subtitle));
+        }
+
+        if (swatchChanged)
+        {
+            OnPropertyChanged(nameof(SwatchHex));
+        }
+
+        if (nextHasThumbnail != prevHasThumbnail)
+        {
+            OnPropertyChanged(nameof(HasThumbnail));
+        }
+
+        if (HasSwatch != prevHasSwatch)
+        {
+            OnPropertyChanged(nameof(HasSwatch));
+        }
+
+        if (ShowPlaceholderBadge != prevShowPlaceholder)
+        {
+            OnPropertyChanged(nameof(ShowPlaceholderBadge));
+        }
+
+        if (oldLease != null)
+        {
+            if (!ReferenceEquals(oldLease, lease))
+            {
+                oldLease.Dispose();
+            }
+        }
+        else if (oldResidencyKey.HasValue && oldReleaseLease != null)
+        {
+            oldReleaseLease(oldResidencyKey.Value);
+        }
+        else if (oldBitmap != null && !ReferenceEquals(oldBitmap, bitmap))
+        {
+            DisposeBitmapObject(oldBitmap);
+        }
+    }
+
+    public void ApplyResidentBitmap(
+        object? bitmap,
+        string? subtitle,
+        string? swatchHex,
+        ThumbnailCacheKey? residencyKey,
+        Action<ThumbnailCacheKey>? onReleaseLease)
+    {
+        if (_disposed)
+        {
+            if (residencyKey.HasValue && onReleaseLease != null)
+            {
+                onReleaseLease(residencyKey.Value);
+            }
+            else
+            {
+                DisposeBitmapObject(bitmap);
+            }
+
+            return;
+        }
+
+        var prevHasThumbnail = HasThumbnail;
+        var prevHasSwatch = HasSwatch;
+        var prevShowPlaceholder = ShowPlaceholderBadge;
+        var oldBitmap = _decodedBitmap;
+        var oldLease = _residencyLease;
+        var oldResidencyKey = _residencyKey;
+        var oldReleaseLease = _onReleaseLease;
+        var bytesChanged = false;
+        var bitmapChanged = !ReferenceEquals(oldBitmap, bitmap);
+        var subtitleChanged = false;
+        var swatchChanged = false;
+
+        _decodedBitmap = bitmap;
+        _residencyLease = null;
+        _residencyKey = residencyKey;
+        _onReleaseLease = onReleaseLease;
+
+        if (bitmap != null && _thumbnailPngBytes != null)
+        {
+            _thumbnailPngBytes = null;
+            bytesChanged = true;
+        }
+
+        var nextHasThumbnail = HasThumbnail;
+
+        if (!string.IsNullOrWhiteSpace(subtitle) && !string.Equals(_subtitle, subtitle, StringComparison.Ordinal))
+        {
+            _subtitle = subtitle!;
+            subtitleChanged = true;
+        }
+
+        if (!nextHasThumbnail && !string.IsNullOrWhiteSpace(swatchHex) && !string.Equals(_swatchHex, swatchHex, StringComparison.Ordinal))
+        {
+            _swatchHex = swatchHex;
+            swatchChanged = true;
+        }
+
+        _isHydrated = true;
+
+        if (bytesChanged)
+        {
+            OnPropertyChanged(nameof(ThumbnailPngBytes));
+        }
+
+        if (bitmapChanged)
+        {
+            OnPropertyChanged(nameof(DecodedBitmap));
+        }
+
+        if (subtitleChanged)
+        {
+            OnPropertyChanged(nameof(Subtitle));
+        }
+
+        if (swatchChanged)
+        {
+            OnPropertyChanged(nameof(SwatchHex));
+        }
+
+        if (nextHasThumbnail != prevHasThumbnail)
+        {
+            OnPropertyChanged(nameof(HasThumbnail));
+        }
+
+        if (HasSwatch != prevHasSwatch)
+        {
+            OnPropertyChanged(nameof(HasSwatch));
+        }
+
+        if (ShowPlaceholderBadge != prevShowPlaceholder)
+        {
+            OnPropertyChanged(nameof(ShowPlaceholderBadge));
+        }
+
+        if (oldLease != null)
+        {
+            oldLease.Dispose();
+        }
+        else if (oldResidencyKey.HasValue && oldReleaseLease != null)
+        {
+            oldReleaseLease(oldResidencyKey.Value);
+        }
+        else if (oldBitmap != null && !ReferenceEquals(oldBitmap, bitmap))
+        {
+            DisposeBitmapObject(oldBitmap);
+        }
     }
 
     public void ApplyHydratedThumbnail(
@@ -140,6 +431,9 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
         var subtitleChanged = false;
         var swatchChanged = false;
         object? oldBitmapToDispose = null;
+        IDisposable? oldLease = null;
+        ThumbnailCacheKey? oldResidencyKey = null;
+        Action<ThumbnailCacheKey>? oldReleaseLease = null;
 
         if (pngBytes is { Length: > 0 } && !ReferenceEquals(_thumbnailPngBytes, pngBytes))
         {
@@ -150,7 +444,13 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
         if (decodedBitmap != null && !ReferenceEquals(_decodedBitmap, decodedBitmap))
         {
             oldBitmapToDispose = _decodedBitmap;
+            oldLease = _residencyLease;
+            oldResidencyKey = _residencyKey;
+            oldReleaseLease = _onReleaseLease;
             _decodedBitmap = decodedBitmap;
+            _residencyLease = null;
+            _residencyKey = null;
+            _onReleaseLease = null;
             bitmapChanged = true;
         }
 
@@ -205,7 +505,15 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
             OnPropertyChanged(nameof(ShowPlaceholderBadge));
         }
 
-        if (oldBitmapToDispose != null)
+        if (oldLease != null)
+        {
+            oldLease.Dispose();
+        }
+        else if (oldResidencyKey.HasValue && oldReleaseLease != null)
+        {
+            oldReleaseLease(oldResidencyKey.Value);
+        }
+        else if (oldBitmapToDispose != null)
         {
             DisposeBitmapObject(oldBitmapToDispose);
         }
@@ -214,7 +522,10 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
     public void ReleaseDecodedBitmap()
     {
         var oldBitmap = _decodedBitmap;
-        if (oldBitmap == null)
+        var oldLease = _residencyLease;
+        var oldResidencyKey = _residencyKey;
+        var oldReleaseLease = _onReleaseLease;
+        if (oldBitmap == null && oldLease == null && !oldResidencyKey.HasValue)
         {
             return;
         }
@@ -223,6 +534,9 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
         var prevHasSwatch = HasSwatch;
         var prevShowPlaceholder = ShowPlaceholderBadge;
         _decodedBitmap = null;
+        _residencyLease = null;
+        _residencyKey = null;
+        _onReleaseLease = null;
 
         OnPropertyChanged(nameof(DecodedBitmap));
         if (HasThumbnail != prevHasThumbnail)
@@ -240,7 +554,18 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
             OnPropertyChanged(nameof(ShowPlaceholderBadge));
         }
 
-        DisposeBitmapObject(oldBitmap);
+        if (oldLease != null)
+        {
+            oldLease.Dispose();
+        }
+        else if (oldResidencyKey.HasValue && oldReleaseLease != null)
+        {
+            oldReleaseLease(oldResidencyKey.Value);
+        }
+        else if (oldBitmap != null)
+        {
+            DisposeBitmapObject(oldBitmap);
+        }
     }
 
     public void Dispose()
@@ -270,6 +595,12 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
             disposable.Dispose();
         }
     }
+
+    private static string FormatDisplayName(AssetItem item) =>
+        !string.IsNullOrWhiteSpace(item.Name) ? item.Name : $"{item.DisplayType} #{item.PathID}";
+
+    private static string FormatTooltipText(string displayName, AssetItem item) =>
+        $"{displayName}\nType: {item.DisplayType}\nPathID: {item.PathID}\nSize: {FormatSize(item.FullSize)}";
 
     private static string FormatDefaultSubtitle(AssetItem item)
     {

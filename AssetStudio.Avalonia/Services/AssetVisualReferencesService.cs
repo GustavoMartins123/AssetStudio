@@ -547,14 +547,14 @@ public static class AssetVisualReferencesService
         };
     }
 
-    /// <summary>
-    /// Decodes a compact PNG thumbnail (max 64x64) for a Texture2D and disposes full-resolution SKBitmap immediately.
-    /// </summary>
-    public static (byte[]? PngBytes, string ResolutionText) DecodeThumbnailPng(
+    public static (SKBitmap? Bitmap, string ResolutionText) DecodeThumbnailBitmap(
         Texture2D texture,
-        int maxSide = DefaultThumbnailMaxSide,
+        int maxSide,
+        TextureThumbnailColorOptions colorOptions,
+        out TextureThumbnailDecodeInfo decodeInfo,
         CancellationToken cancellationToken = default)
     {
+        decodeInfo = default;
         if (texture == null)
         {
             return (null, string.Empty);
@@ -572,50 +572,9 @@ public static class AssetVisualReferencesService
 
         try
         {
-            using var full = texture.ConvertToImage(true);
-            if (full == null || full.Width <= 0 || full.Height <= 0)
-            {
-                return (null, resText);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            int side = Math.Clamp(maxSide, 16, 128);
-            int targetW;
-            int targetH;
-            if (full.Width <= side && full.Height <= side)
-            {
-                targetW = full.Width;
-                targetH = full.Height;
-            }
-            else if (full.Width >= full.Height)
-            {
-                targetW = side;
-                targetH = Math.Max(1, (int)Math.Round(full.Height * (double)side / full.Width));
-            }
-            else
-            {
-                targetH = side;
-                targetW = Math.Max(1, (int)Math.Round(full.Width * (double)side / full.Height));
-            }
-
-            if (targetW == full.Width && targetH == full.Height)
-            {
-                using var img = SKImage.FromBitmap(full);
-                using var data = img?.Encode(SKEncodedImageFormat.Png, 85);
-                return (data?.ToArray(), resText);
-            }
-
-            var targetInfo = new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-            using var resized = full.Resize(targetInfo, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
-            if (resized == null)
-            {
-                return (null, resText);
-            }
-
-            using var resizedImg = SKImage.FromBitmap(resized);
-            using var encoded = resizedImg?.Encode(SKEncodedImageFormat.Png, 85);
-            return (encoded?.ToArray(), resText);
+            int side = Math.Max(1, maxSide);
+            var bitmap = texture.ConvertToThumbnailImage(side, flip: true, colorOptions, out decodeInfo, cancellationToken);
+            return (bitmap, resText);
         }
         catch (OperationCanceledException)
         {
@@ -624,6 +583,35 @@ public static class AssetVisualReferencesService
         catch
         {
             return (null, resText);
+        }
+    }
+
+    public static (byte[]? PngBytes, string ResolutionText) DecodeThumbnailPng(
+        Texture2D texture,
+        int maxSide = DefaultThumbnailMaxSide,
+        CancellationToken cancellationToken = default)
+    {
+        if (texture == null)
+        {
+            return (null, string.Empty);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        int side = Math.Clamp(maxSide, 16, Math.Max(256, maxSide));
+        var (bitmap, resText) = DecodeThumbnailBitmap(
+            texture,
+            side,
+            TextureThumbnailColorOptions.Default,
+            out _,
+            cancellationToken);
+        if (bitmap == null)
+        {
+            return (null, resText);
+        }
+
+        using (bitmap)
+        {
+            return (ImageExtensions.EncodeFastPng(bitmap), resText);
         }
     }
 
