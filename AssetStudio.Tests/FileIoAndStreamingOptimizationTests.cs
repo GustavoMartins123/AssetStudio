@@ -482,36 +482,43 @@ public sealed class FileIoAndStreamingOptimizationTests
             Assert.Throws<NotSupportedException>(() => { _ = windowedSnapshot.StringPool.Length; });
             Assert.Throws<NotSupportedException>(() => { _ = windowedSnapshot.GetUtf8Span(0, 1).Length; });
 
-            var directSources = directSnapshot.SourceFiles.ToArray();
-            var windowedSources = new CompactSourceFileRecord[directSources.Length];
-            Assert.Equal(directSources.Length, windowedSnapshot.ReadSourceFilesChunk(0, windowedSources));
-            Assert.Equal(directSources, windowedSources);
+            Assert.Equal(MmapProjectIndexSidecar.CurrentFormatVersion, directSnapshot.FormatVersion);
+            Assert.Equal(MmapProjectIndexSidecar.CurrentFormatVersion, windowedSnapshot.FormatVersion);
+            Assert.Throws<NotSupportedException>(() => { _ = directSnapshot.SourceFiles.Length; });
+            Assert.Throws<NotSupportedException>(() => { _ = directSnapshot.Records.Length; });
 
-            var directRecords = directSnapshot.Records.ToArray();
-            var windowedRecords = new CompactAssetRecord[directRecords.Length];
-            int copied = 0;
-            while (copied < windowedRecords.Length)
-            {
-                int chunk = windowedSnapshot.ReadRecordsChunk(copied, windowedRecords.AsSpan(copied, Math.Min(128, windowedRecords.Length - copied)));
-                Assert.True(chunk > 0);
-                copied += chunk;
-            }
-            Assert.Equal(directRecords, windowedRecords);
-
-            CompactAssetRecord firstRecord = directRecords[0];
-            string firstWindowedString = windowedSnapshot.GetString(firstRecord.NameOffset, firstRecord.NameLength);
-            Assert.Equal(directSnapshot.GetString(firstRecord.NameOffset, firstRecord.NameLength), firstWindowedString);
+            var directEnumerated = directSnapshot.EnumerateAssets().ToList();
+            var windowedEnumerated = windowedSnapshot.EnumerateAssets().ToList();
+            Assert.Equal(directSnapshot.RecordCount, directEnumerated.Count);
+            Assert.Equal(directEnumerated, windowedEnumerated);
             Assert.InRange(windowedSnapshot.MappedWindowBytes, 1L, fileLength - 1);
 
-            CompactAssetRecord lastRecord = directRecords[^1];
-            byte[] utf8Buf = new byte[lastRecord.NameLength];
-            if (lastRecord.NameLength > 0)
+            var directSlice = new List<MmapAssetRecordData>();
+            var windowedSlice = new List<MmapAssetRecordData>();
+            int offset = 0;
+            while (offset < directSnapshot.RecordCount)
             {
-                Assert.False(windowedSnapshot.TryCopyUtf8Bytes(lastRecord.NameOffset, lastRecord.NameLength, utf8Buf.AsSpan(0, lastRecord.NameLength - 1)));
+                int count = Math.Min(128, directSnapshot.RecordCount - offset);
+                Assert.True(directSnapshot.TryReadAssetSlice(offset, count, directSlice));
+                Assert.True(windowedSnapshot.TryReadAssetSlice(offset, count, windowedSlice));
+                Assert.Equal(directSlice, windowedSlice);
+                offset += count;
             }
-            Assert.True(windowedSnapshot.TryCopyUtf8Bytes(lastRecord.NameOffset, lastRecord.NameLength, utf8Buf));
-            Assert.Equal(directSnapshot.GetString(lastRecord.NameOffset, lastRecord.NameLength), Encoding.UTF8.GetString(utf8Buf));
             Assert.InRange(windowedSnapshot.MappedWindowBytes, 1L, fileLength - 1);
+
+            int sampleLen = Math.Min(16, (int)Math.Min(directSnapshot.StringPool.Length, int.MaxValue));
+            if (sampleLen > 0)
+            {
+                string directSample = directSnapshot.GetString(0, sampleLen);
+                string windowedSample = windowedSnapshot.GetString(0, sampleLen);
+                Assert.Equal(directSample, windowedSample);
+
+                byte[] utf8Buf = new byte[sampleLen];
+                Assert.False(windowedSnapshot.TryCopyUtf8Bytes(0, sampleLen, utf8Buf.AsSpan(0, sampleLen - 1)));
+                Assert.True(windowedSnapshot.TryCopyUtf8Bytes(0, sampleLen, utf8Buf));
+                Assert.Equal(directSnapshot.StringPool.Slice(0, sampleLen).ToArray(), utf8Buf);
+                Assert.InRange(windowedSnapshot.MappedWindowBytes, 1L, fileLength - 1);
+            }
         }
 
         Assert.True(MmapProjectIndexSidecar.TryLoadHandles(idxPath, signature, schemaVersion, directThreshold, out var directHandles, windowSize));

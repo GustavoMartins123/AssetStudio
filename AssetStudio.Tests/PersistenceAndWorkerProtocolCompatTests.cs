@@ -763,7 +763,7 @@ public sealed class PersistenceAndWorkerProtocolCompatTests
         Assert.Equal(4, workspaceSchemaValue);
 
         Assert.Equal(16, SQLiteProjectIndexCache.SemanticSchemaVersion);
-        Assert.Equal(1u, MmapProjectIndexSidecar.CurrentFormatVersion);
+        Assert.Equal(2u, MmapProjectIndexSidecar.CurrentFormatVersion);
         Assert.Equal(3, ProjectManagerStore.CurrentSchemaVersion);
         Assert.Equal(2, ExportPreset.CurrentSchemaVersion);
         Assert.Equal(2, ModPatchPackage.CurrentSchemaVersion);

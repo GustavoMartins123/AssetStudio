@@ -890,7 +890,7 @@ namespace AssetStudio.Tests
 
                 var policy = new CacheDiskBudgetPolicy
                 {
-                    MaxDiskCacheBytes = 800 * 1024, // 800 KiB budget (room for newest entries above ~480 KiB schema floor, well below 1.24 MiB initial size)
+                    MaxDiskCacheBytes = 960 * 1024, // 960 KiB budget (room for newest entries above ~632 KiB post-VACUUM schema floor with secondary indexes, well below 1.42 MiB initial size)
                     MaxRetentionAge = TimeSpan.FromDays(30),
                     HighWaterRatio = 0.85,
                     RunVacuumOnReclaim = true,

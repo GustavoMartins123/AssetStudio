@@ -34,7 +34,11 @@ namespace AssetStudio.Tests
 
                     var indexes = GetUserIndexNames(conn);
                     Assert.Contains("idx_projects_lookup", indexes);
-                    Assert.Contains("idx_source_externals_lookup", indexes);
+                    Assert.DoesNotContain("idx_source_externals_lookup", indexes);
+                    Assert.Contains("idx_source_externals_name_nocase", indexes);
+                    Assert.Contains("idx_preview_cache_payload_path", indexes);
+                    Assert.Contains("idx_anim_clip_targets_model_group", indexes);
+                    Assert.Contains("idx_composite_parts_primary_material", indexes);
                     Assert.Contains("idx_scenes_project_build", indexes);
 
                     var projectColumns = GetColumnNames(conn, "Projects");
@@ -47,6 +51,7 @@ namespace AssetStudio.Tests
                     Assert.Contains("LastWriteUtcTicks", sourceFileColumns);
                     Assert.Contains("ContentSampleHash", sourceFileColumns);
                     Assert.Contains("FileKind", sourceFileColumns);
+                    Assert.Contains("DecryptionContextDigest", sourceFileColumns);
 
                     var previewColumns = GetColumnNames(conn, "PreviewCacheEntries");
                     Assert.Contains("PayloadBlob", previewColumns);

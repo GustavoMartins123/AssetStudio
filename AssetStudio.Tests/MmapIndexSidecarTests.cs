@@ -234,10 +234,13 @@ namespace AssetStudio.Tests
                         Assert.NotNull(snapshot);
                         using (snapshot!)
                         {
+                            Assert.Equal(2u, snapshot.FormatVersion);
                             Assert.Equal(100 + round, snapshot.RecordCount);
                             Assert.Equal(2, snapshot.SourceFileCount);
-                            Assert.True(snapshot.Records.Length == 100 + round);
-                            Assert.True(snapshot.StringPool.Length > 0);
+                            var slice = new List<MmapAssetRecordData>();
+                            Assert.True(snapshot.TryReadAssetSlice(0, 10, slice));
+                            Assert.Equal(10, slice.Count);
+                            Assert.Equal(100 + round, snapshot.EnumerateAssets().Count());
                         }
 
                         var nextHandles = BuildSyntheticHandles(sourcePaths, count: 101 + round);
