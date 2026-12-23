@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace AssetStudio
@@ -19,6 +20,7 @@ namespace AssetStudio
 
         public float this[int index]
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 switch (index)
@@ -30,6 +32,7 @@ namespace AssetStudio
                 }
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 switch (index)
@@ -42,23 +45,25 @@ namespace AssetStudio
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override int GetHashCode()
         {
             return X.GetHashCode() ^ (Y.GetHashCode() << 2) ^ (Z.GetHashCode() >> 2);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override bool Equals(object? other)
         {
-            if (!(other is Vector3))
-                return false;
-            return Equals((Vector3)other);
+            return other is Vector3 v && Equals(v);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Equals(Vector3 other)
         {
             return X.Equals(other.X) && Y.Equals(other.Y) && Z.Equals(other.Z);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Normalize()
         {
             var length = Length();
@@ -77,65 +82,85 @@ namespace AssetStudio
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public float Length()
         {
-            return (float)Math.Sqrt(LengthSquared());
+            return MathF.Sqrt(LengthSquared());
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public float LengthSquared()
         {
             return X * X + Y * Y + Z * Z;
         }
 
-        public static Vector3 Zero => new Vector3();
+        public static Vector3 Zero
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => new Vector3();
+        }
 
-        public static Vector3 One => new Vector3(1.0f, 1.0f, 1.0f);
+        public static Vector3 One
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => new Vector3(1.0f, 1.0f, 1.0f);
+        }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 operator +(Vector3 a, Vector3 b)
         {
             return new Vector3(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 operator -(Vector3 a, Vector3 b)
         {
             return new Vector3(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 operator -(Vector3 a)
         {
             return new Vector3(-a.X, -a.Y, -a.Z);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 operator *(Vector3 a, float d)
         {
             return new Vector3(a.X * d, a.Y * d, a.Z * d);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 operator *(float d, Vector3 a)
         {
             return new Vector3(a.X * d, a.Y * d, a.Z * d);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 operator /(Vector3 a, float d)
         {
             return new Vector3(a.X / d, a.Y / d, a.Z / d);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool operator ==(Vector3 lhs, Vector3 rhs)
         {
             return (lhs - rhs).LengthSquared() < kEpsilon * kEpsilon;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool operator !=(Vector3 lhs, Vector3 rhs)
         {
             return !(lhs == rhs);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static implicit operator Vector2(Vector3 v)
         {
             return new Vector2(v.X, v.Y);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static implicit operator Vector4(Vector3 v)
         {
             return new Vector4(v.X, v.Y, v.Z, 0.0F);

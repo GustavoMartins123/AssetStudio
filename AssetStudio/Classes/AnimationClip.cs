@@ -1,8 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace AssetStudio
 {
@@ -79,8 +81,6 @@ namespace AssetStudio
 
     internal static class PackedVectorHelper
     {
-        public const int MaxUnpackItemCount = 16_777_216;
-
         public static uint ReadBits(byte[] data, int bitSize, ref int indexPos, ref int bitPos)
         {
             uint value = 0;
@@ -177,11 +177,11 @@ namespace AssetStudio
                 resolvedNumChunks = numChunks;
             }
 
-            long totalItems = resolvedNumChunks * itemCountInChunk;
-            if (totalItems > PackedVectorHelper.MaxUnpackItemCount)
+            if (resolvedNumChunks > 0 && itemCountInChunk > Array.MaxLength / resolvedNumChunks)
             {
-                throw new InvalidDataException($"PackedFloatVector unpack count {totalItems} exceeds maximum allowed limit ({PackedVectorHelper.MaxUnpackItemCount}).");
+                throw new InvalidDataException($"PackedFloatVector unpack count ({resolvedNumChunks} * {itemCountInChunk}) exceeds maximum array length ({Array.MaxLength}).");
             }
+            long totalItems = resolvedNumChunks * itemCountInChunk;
             if ((long)start + totalItems > m_NumItems)
             {
                 throw new InvalidDataException($"Requested unpack range [{start}, {(long)start + totalItems}) exceeds PackedFloatVector item count {m_NumItems}.");
@@ -211,18 +211,55 @@ namespace AssetStudio
                 throw new InvalidDataException($"PackedFloatVector data length ({m_Data.Length} bytes) is smaller than required ({requiredBytes} bytes for {outputCount} items at {m_BitSize} bits starting at item {start}).");
             }
 
+            var data = new float[outputCount];
+            if (m_Range == 0.0f)
+            {
+                Array.Fill(data, m_Start);
+                return data;
+            }
+
             int indexPos = (int)(startBitPos / 8);
             int bitPos = (int)(startBitPos % 8);
-
-            uint maxValue = m_BitSize == 32 ? uint.MaxValue : (1u << m_BitSize) - 1u;
+            int bitSize = m_BitSize;
+            uint mask = bitSize == 32 ? uint.MaxValue : (1u << bitSize) - 1u;
             float scale = 1.0f / m_Range;
-            float divisor = scale * maxValue;
+            float divisor = scale * mask;
+            float startValue = m_Start;
 
-            var data = new float[outputCount];
-            for (int outIndex = 0; outIndex < outputCount; outIndex++)
+            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(m_Data);
+            ref float dstRef = ref MemoryMarshal.GetArrayDataReference(data);
+            int fastLimit = m_Data.Length - 8;
+            int outIndex = 0;
+
+            if (BitConverter.IsLittleEndian)
             {
-                uint x = PackedVectorHelper.ReadBits(m_Data, m_BitSize, ref indexPos, ref bitPos);
-                data[outIndex] = x / divisor + m_Start;
+                for (; outIndex < outputCount && indexPos <= fastLimit; outIndex++)
+                {
+                    ulong word = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcRef, indexPos));
+                    uint x = (uint)(word >> bitPos) & mask;
+                    bitPos += bitSize;
+                    indexPos += bitPos >> 3;
+                    bitPos &= 7;
+                    Unsafe.Add(ref dstRef, outIndex) = x / divisor + startValue;
+                }
+            }
+            else
+            {
+                for (; outIndex < outputCount && indexPos <= fastLimit; outIndex++)
+                {
+                    ulong word = BinaryPrimitives.ReadUInt64LittleEndian(m_Data.AsSpan(indexPos, 8));
+                    uint x = (uint)(word >> bitPos) & mask;
+                    bitPos += bitSize;
+                    indexPos += bitPos >> 3;
+                    bitPos &= 7;
+                    Unsafe.Add(ref dstRef, outIndex) = x / divisor + startValue;
+                }
+            }
+
+            for (; outIndex < outputCount; outIndex++)
+            {
+                uint x = PackedVectorHelper.ReadBits(m_Data, bitSize, ref indexPos, ref bitPos);
+                Unsafe.Add(ref dstRef, outIndex) = x / divisor + startValue;
             }
 
             return data;
@@ -252,27 +289,58 @@ namespace AssetStudio
 
         public int[] UnpackInts()
         {
+            if (!TryPrepareUnpack(out int count))
+            {
+                return Array.Empty<int>();
+            }
+
+            var data = new int[count];
+            if (m_BitSize != 0)
+            {
+                UnpackCore(MemoryMarshal.Cast<int, uint>(data));
+            }
+            return data;
+        }
+
+        public uint[] UnpackUInts()
+        {
+            if (!TryPrepareUnpack(out int count))
+            {
+                return Array.Empty<uint>();
+            }
+
+            var data = new uint[count];
+            if (m_BitSize != 0)
+            {
+                UnpackCore(data);
+            }
+            return data;
+        }
+
+        private bool TryPrepareUnpack(out int count)
+        {
             if (m_BitSize > 32)
             {
                 throw new InvalidDataException($"Invalid PackedIntVector bit size: {m_BitSize}. Maximum supported is 32.");
             }
             if (m_NumItems == 0)
             {
-                return Array.Empty<int>();
+                count = 0;
+                return false;
             }
-            if (m_NumItems > PackedVectorHelper.MaxUnpackItemCount)
+            if (m_NumItems > (uint)Array.MaxLength)
             {
-                throw new InvalidDataException($"PackedIntVector item count {m_NumItems} exceeds maximum allowed limit ({PackedVectorHelper.MaxUnpackItemCount}).");
+                throw new InvalidDataException($"PackedIntVector item count {m_NumItems} exceeds maximum array length ({Array.MaxLength}).");
             }
             if (m_Data == null)
             {
                 throw new InvalidDataException("PackedIntVector data buffer is null.");
             }
 
-            int count = (int)m_NumItems;
+            count = (int)m_NumItems;
             if (m_BitSize == 0)
             {
-                return new int[count];
+                return true;
             }
 
             long totalBits = (long)count * m_BitSize;
@@ -282,14 +350,76 @@ namespace AssetStudio
                 throw new InvalidDataException($"PackedIntVector data length ({m_Data.Length} bytes) is smaller than required ({requiredBytes} bytes for {count} items at {m_BitSize} bits).");
             }
 
-            var data = new int[count];
+            return true;
+        }
+
+        private void UnpackCore(Span<uint> dst)
+        {
+            int count = dst.Length;
+            int bitSize = m_BitSize;
+
+            if (BitConverter.IsLittleEndian)
+            {
+                if (bitSize == 32)
+                {
+                    MemoryMarshal.Cast<byte, uint>(m_Data.AsSpan(0, count * 4)).CopyTo(dst);
+                    return;
+                }
+                if (bitSize == 16)
+                {
+                    GeometrySimdKernels.WidenUInt16ToUInt32(MemoryMarshal.Cast<byte, ushort>(m_Data.AsSpan(0, count * 2)), dst);
+                    return;
+                }
+                if (bitSize == 8)
+                {
+                    GeometrySimdKernels.ReadStridedIntArrayCore(
+                        m_Data,
+                        count,
+                        0,
+                        1,
+                        1,
+                        MeshHelper.VertexFormat.UInt8,
+                        bigEndian: false,
+                        MemoryMarshal.Cast<uint, int>(dst));
+                    return;
+                }
+            }
+
+            uint mask = bitSize == 32 ? uint.MaxValue : (1u << bitSize) - 1u;
             int indexPos = 0;
             int bitPos = 0;
-            for (int i = 0; i < count; i++)
+            int fastLimit = m_Data.Length - 8;
+            int i = 0;
+            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(m_Data);
+            ref uint dstRef = ref MemoryMarshal.GetReference(dst);
+
+            if (BitConverter.IsLittleEndian)
             {
-                data[i] = (int)PackedVectorHelper.ReadBits(m_Data, m_BitSize, ref indexPos, ref bitPos);
+                for (; i < count && indexPos <= fastLimit; i++)
+                {
+                    ulong word = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcRef, indexPos));
+                    Unsafe.Add(ref dstRef, i) = (uint)(word >> bitPos) & mask;
+                    bitPos += bitSize;
+                    indexPos += bitPos >> 3;
+                    bitPos &= 7;
+                }
             }
-            return data;
+            else
+            {
+                for (; i < count && indexPos <= fastLimit; i++)
+                {
+                    ulong word = BinaryPrimitives.ReadUInt64LittleEndian(m_Data.AsSpan(indexPos, 8));
+                    Unsafe.Add(ref dstRef, i) = (uint)(word >> bitPos) & mask;
+                    bitPos += bitSize;
+                    indexPos += bitPos >> 3;
+                    bitPos &= 7;
+                }
+            }
+
+            for (; i < count; i++)
+            {
+                Unsafe.Add(ref dstRef, i) = PackedVectorHelper.ReadBits(m_Data, bitSize, ref indexPos, ref bitPos);
+            }
         }
     }
 
@@ -317,9 +447,9 @@ namespace AssetStudio
             {
                 return Array.Empty<Quaternion>();
             }
-            if (m_NumItems > PackedVectorHelper.MaxUnpackItemCount)
+            if (m_NumItems > (uint)Array.MaxLength)
             {
-                throw new InvalidDataException($"PackedQuatVector item count {m_NumItems} exceeds maximum allowed limit ({PackedVectorHelper.MaxUnpackItemCount}).");
+                throw new InvalidDataException($"PackedQuatVector item count {m_NumItems} exceeds maximum array length ({Array.MaxLength}).");
             }
             if (m_Data == null)
             {
@@ -334,33 +464,63 @@ namespace AssetStudio
                 throw new InvalidDataException($"PackedQuatVector data length ({m_Data.Length} bytes) is smaller than required ({requiredBytes} bytes for {count} quaternions).");
             }
 
+            const float Div9 = 0.5f * ((1 << 9) - 1);
+            const float Div10 = 0.5f * ((1 << 10) - 1);
             var data = new Quaternion[count];
-            int indexPos = 0;
-            int bitPos = 0;
+            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(m_Data);
+            ref Quaternion dstRef = ref MemoryMarshal.GetArrayDataReference(data);
 
             for (int i = 0; i < count; i++)
             {
-                uint flags = PackedVectorHelper.ReadBits(m_Data, 3, ref indexPos, ref bitPos);
+                uint packed = BitConverter.IsLittleEndian
+                    ? Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, (nuint)i * 4))
+                    : BinaryPrimitives.ReadUInt32LittleEndian(m_Data.AsSpan(i * 4, 4));
 
-                var q = new Quaternion();
-                float sum = 0;
-                for (int j = 0; j < 4; j++)
+                uint flags = packed & 7u;
+                uint bits = packed >> 3;
+                float x, y, z, w, sum, remaining, missing;
+
+                switch (flags & 3u)
                 {
-                    if ((flags & 3) != j)
-                    {
-                        int bitSize = ((flags & 3) + 1) % 4 == j ? 9 : 10;
-                        uint x = PackedVectorHelper.ReadBits(m_Data, bitSize, ref indexPos, ref bitPos);
-                        q[j] = x / (0.5f * ((1 << bitSize) - 1)) - 1;
-                        sum += q[j] * q[j];
-                    }
+                    case 0u:
+                        y = (bits & 0x1FFu) / Div9 - 1f;
+                        z = ((bits >> 9) & 0x3FFu) / Div10 - 1f;
+                        w = (bits >> 19) / Div10 - 1f;
+                        sum = y * y + z * z + w * w;
+                        remaining = 1.0f - sum;
+                        missing = remaining > 0f ? MathF.Sqrt(remaining) : 0f;
+                        x = (flags & 4u) != 0u ? -missing : missing;
+                        break;
+                    case 1u:
+                        x = (bits & 0x3FFu) / Div10 - 1f;
+                        z = ((bits >> 10) & 0x1FFu) / Div9 - 1f;
+                        w = (bits >> 19) / Div10 - 1f;
+                        sum = x * x + z * z + w * w;
+                        remaining = 1.0f - sum;
+                        missing = remaining > 0f ? MathF.Sqrt(remaining) : 0f;
+                        y = (flags & 4u) != 0u ? -missing : missing;
+                        break;
+                    case 2u:
+                        x = (bits & 0x3FFu) / Div10 - 1f;
+                        y = ((bits >> 10) & 0x3FFu) / Div10 - 1f;
+                        w = (bits >> 20) / Div9 - 1f;
+                        sum = x * x + y * y + w * w;
+                        remaining = 1.0f - sum;
+                        missing = remaining > 0f ? MathF.Sqrt(remaining) : 0f;
+                        z = (flags & 4u) != 0u ? -missing : missing;
+                        break;
+                    default:
+                        x = (bits & 0x1FFu) / Div9 - 1f;
+                        y = ((bits >> 9) & 0x3FFu) / Div10 - 1f;
+                        z = (bits >> 19) / Div10 - 1f;
+                        sum = x * x + y * y + z * z;
+                        remaining = 1.0f - sum;
+                        missing = remaining > 0f ? MathF.Sqrt(remaining) : 0f;
+                        w = (flags & 4u) != 0u ? -missing : missing;
+                        break;
                 }
 
-                int lastComponent = (int)(flags & 3);
-                float remaining = 1.0f - sum;
-                q[lastComponent] = remaining > 0f ? (float)Math.Sqrt(remaining) : 0f;
-                if ((flags & 4) != 0u)
-                    q[lastComponent] = -q[lastComponent];
-                data[i] = q;
+                Unsafe.Add(ref dstRef, i) = new Quaternion(x, y, z, w);
             }
 
             return data;
@@ -386,6 +546,20 @@ namespace AssetStudio
             m_Slopes = new PackedFloatVector(reader);
             m_PreInfinity = reader.ReadInt32();
             m_PostInfinity = reader.ReadInt32();
+            ValidateZeroBitTimes();
+        }
+
+        internal void ValidateZeroBitTimes()
+        {
+            if (m_Times.m_BitSize == 0 && m_Times.m_NumItems > 1u)
+            {
+                ulong backedQuatCount = m_Values.m_Data != null ? (ulong)m_Values.m_Data.Length / 4UL : 0UL;
+                ulong allowed = Math.Min((ulong)m_Values.m_NumItems, backedQuatCount);
+                if (m_Times.m_NumItems > allowed)
+                {
+                    throw new InvalidDataException($"Zero-bit compressed animation time count ({m_Times.m_NumItems}) exceeds backed quaternion sample count ({allowed}).");
+                }
+            }
         }
     }
 
@@ -1201,6 +1375,20 @@ namespace AssetStudio
         public int m_AdditiveType;
         public int m_BasePoseType;
 
+        internal sealed class CurveSlotMapCache
+        {
+            public readonly int[] Source;
+            public readonly Dictionary<int, int> Map;
+
+            public CurveSlotMapCache(int[] source, Dictionary<int, int> map)
+            {
+                Source = source;
+                Map = map;
+            }
+        }
+
+        internal volatile CurveSlotMapCache? _curveSlotMapCache;
+
         internal ClipMuscleConstant() { }
 
         public ClipMuscleConstant(ObjectReader reader)
@@ -1497,6 +1685,12 @@ namespace AssetStudio
         public BindingLookupTable BuildBindingLookup()
         {
             var bindings = genericBindings ?? Array.Empty<GenericBinding>();
+            var cache = _lookupCache;
+            if (cache != null && ReferenceEquals(cache.Source, bindings))
+            {
+                return cache;
+            }
+
             var table = new BindingLookupTable(bindings);
             _lookupCache = table;
             return table;
@@ -1639,7 +1833,7 @@ namespace AssetStudio
             }
 
             long totalSamplesLong = (long)frameCount * curveCount;
-            if (totalSamplesLong <= 0 || totalSamplesLong > PackedVectorHelper.MaxUnpackItemCount)
+            if (totalSamplesLong <= 0 || totalSamplesLong > Array.MaxLength)
             {
                 return false;
             }
@@ -1695,9 +1889,9 @@ namespace AssetStudio
             }
 
             long totalSamplesLong = (long)frameCount * curveCount;
-            if (totalSamplesLong > PackedVectorHelper.MaxUnpackItemCount)
+            if (totalSamplesLong > Array.MaxLength)
             {
-                throw new InvalidDataException($"Quantized dense clip sample count {totalSamplesLong} exceeds maximum allowed limit ({PackedVectorHelper.MaxUnpackItemCount}).");
+                throw new InvalidDataException($"Quantized dense clip sample count {totalSamplesLong} exceeds maximum array length ({Array.MaxLength}).");
             }
 
             int nibblesPerSample = bitWidth >> 2;
@@ -2415,6 +2609,7 @@ namespace AssetStudio
                 }
             }
             if (outerAlign) reader.AlignStream();
+            cac.ValidateZeroBitTimes();
             return cac;
         }
 
@@ -3106,6 +3301,8 @@ namespace AssetStudio
                 && m_Clip.m_DenseClip != null
                 && m_Clip.m_DenseClip.m_FrameCount > 0
                 && m_Clip.m_DenseClip.m_CurveCount > 0
+                && m_Clip.m_DenseClip.m_SampleRate > 0f
+                && float.IsFinite(m_Clip.m_DenseClip.m_SampleRate)
                 && m_Clip.m_DenseClip.m_SampleArray != null)
             {
                 var m_DenseClip = m_Clip.m_DenseClip;
@@ -3179,8 +3376,9 @@ namespace AssetStudio
 
                 if (constPPtrSlots.Count > 0)
                 {
+                    int passCount = m_MuscleClip != null && m_MuscleClip.m_StopTime > 0f ? 2 : 1;
                     float time2 = 0.0f;
-                    for (int i = 0; i < 2; i++)
+                    for (int i = 0; i < passCount; i++)
                     {
                         for (int s = 0; s < constPPtrSlots.Count; s++)
                         {

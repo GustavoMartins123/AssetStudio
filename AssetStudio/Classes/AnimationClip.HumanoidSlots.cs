@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Text;
 
@@ -310,15 +311,23 @@ namespace AssetStudio
             return false;
         }
 
+        private static readonly Dictionary<int, int> EmptyCurveIndexToSlotMap = new();
+
         public static Dictionary<int, int> BuildCurveIndexToSlotMap(ClipMuscleConstant? muscleClip)
         {
-            var map = new Dictionary<int, int>();
             var indexArray = muscleClip?.m_IndexArray;
             if (indexArray == null || indexArray.Length == 0)
             {
-                return map;
+                return EmptyCurveIndexToSlotMap;
             }
 
+            var cached = muscleClip!._curveSlotMapCache;
+            if (cached != null && ReferenceEquals(cached.Source, indexArray))
+            {
+                return cached.Map;
+            }
+
+            var map = new Dictionary<int, int>(indexArray.Length);
             for (int slot = 0; slot < indexArray.Length; slot++)
             {
                 int curveIdx = indexArray[slot];
@@ -327,6 +336,7 @@ namespace AssetStudio
                     map[curveIdx] = slot;
                 }
             }
+            muscleClip._curveSlotMapCache = new ClipMuscleConstant.CurveSlotMapCache(indexArray, map);
             return map;
         }
 
@@ -365,10 +375,26 @@ namespace AssetStudio
         private static uint ComputeCrc32(string text)
         {
             if (string.IsNullOrEmpty(text)) return 0;
-            var crc = new SevenZip.CRC();
-            var bytes = Encoding.UTF8.GetBytes(text);
-            crc.Update(bytes, 0, (uint)bytes.Length);
-            return crc.GetDigest();
+
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
+            if (maxBytes <= 256)
+            {
+                Span<byte> buffer = stackalloc byte[256];
+                int written = Encoding.UTF8.GetBytes(text.AsSpan(), buffer);
+                return SevenZip.CRC.CalculateDigest(buffer.Slice(0, written));
+            }
+
+            int exactBytes = Encoding.UTF8.GetByteCount(text);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(exactBytes);
+            try
+            {
+                int written = Encoding.UTF8.GetBytes(text.AsSpan(), rented.AsSpan(0, exactBytes));
+                return SevenZip.CRC.CalculateDigest(rented.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
     }
 }

@@ -212,6 +212,7 @@ namespace AssetStudio
             public readonly int Dimension;
             public readonly int ComponentByteSize;
             public readonly MeshHelper.VertexFormat Format;
+            public readonly bool IsPackedOctahedralNormal;
             public readonly bool IsValid;
 
             public DirectVertexChannel(
@@ -219,17 +220,19 @@ namespace AssetStudio
                 int streamStride,
                 int dimension,
                 int componentByteSize,
-                MeshHelper.VertexFormat format)
+                MeshHelper.VertexFormat format,
+                bool isPackedOctahedralNormal = false)
             {
                 BaseOffset = baseOffset;
                 StreamStride = streamStride;
                 Dimension = dimension;
                 ComponentByteSize = componentByteSize;
                 Format = format;
+                IsPackedOctahedralNormal = isPackedOctahedralNormal;
                 IsValid = true;
             }
 
-            public bool CanBeNonFinite => Format is MeshHelper.VertexFormat.Float or MeshHelper.VertexFormat.Float16;
+            public bool CanBeNonFinite => !IsPackedOctahedralNormal && Format is MeshHelper.VertexFormat.Float or MeshHelper.VertexFormat.Float16;
         }
 
         /// <summary>
@@ -339,7 +342,7 @@ namespace AssetStudio
                 return false;
             }
 
-            bool hasNormals = normCh.IsValid && (normCh.Dimension == 3 || normCh.Dimension == 4);
+            bool hasNormals = normCh.IsValid && (normCh.Dimension == 3 || normCh.Dimension == 4 || normCh.IsPackedOctahedralNormal);
             bool hasUv0 = uv0Ch.IsValid && uv0Ch.Dimension is >= 2 and <= 4;
             bool hasUv1 = uv1Ch.IsValid && uv1Ch.Dimension is >= 2 and <= 4;
 
@@ -628,14 +631,119 @@ namespace AssetStudio
             int validNormals = 0;
             bool invalidUv0 = false;
 
-            // Ultra-hot PC path: Float32 Position + Float32 Normal + Float32/Float16 UV0 + optional Float32/Float16 UV1
+            bool isPackedOctNormal = hasNormals && normCh.IsPackedOctahedralNormal;
+            // Ultra-hot PC path: Float32 Position + Float32/PackedOct Normal + Float32/Float16 UV0 + optional Float32/Float16 UV1
             if (posFmt == MeshHelper.VertexFormat.Float
-                && (!hasNormals || normFmt == MeshHelper.VertexFormat.Float)
+                && (!hasNormals || isPackedOctNormal || normFmt == MeshHelper.VertexFormat.Float)
                 && (!hasUv0 || uv0Fmt is MeshHelper.VertexFormat.Float or MeshHelper.VertexFormat.Float16)
                 && (!hasUv1 || uv1Fmt is MeshHelper.VertexFormat.Float or MeshHelper.VertexFormat.Float16))
             {
                 bool uv0Half = hasUv0 && uv0Fmt == MeshHelper.VertexFormat.Float16;
                 bool uv1Half = hasUv1 && uv1Fmt == MeshHelper.VertexFormat.Float16;
+                if (sourceVertexIndices == null && !isPackedOctNormal)
+                {
+                    nuint posOff = (nuint)posBase;
+                    nuint normOff = (nuint)normBase;
+                    nuint uv0Off = (nuint)uv0Base;
+                    nuint uv1Off = (nuint)uv1BaseOff;
+                    nuint posStep = (nuint)posStride;
+                    nuint normStep = (nuint)normStride;
+                    nuint uv0Step = (nuint)uv0Stride;
+                    nuint uv1Step = (nuint)uv1Stride;
+
+                    for (int v = 0; v < packedVertexCount; v++)
+                    {
+                        int o = v * VertexFloatStride;
+                        ref byte pPtr = ref Unsafe.AddByteOffset(ref vBase, posOff);
+                        posOff += posStep;
+                        float vx = Unsafe.ReadUnaligned<float>(ref pPtr);
+                        float vy = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref pPtr, 4));
+                        float vz = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref pPtr, 8));
+                        Unsafe.Add(ref outBase, o + 0) = float.IsFinite(vx) ? -vx : 0f;
+                        Unsafe.Add(ref outBase, o + 1) = float.IsFinite(vy) ? vy : 0f;
+                        Unsafe.Add(ref outBase, o + 2) = float.IsFinite(vz) ? vz : 0f;
+
+                        if (hasNormals)
+                        {
+                            ref byte nPtr = ref Unsafe.AddByteOffset(ref vBase, normOff);
+                            normOff += normStep;
+                            float nx = Unsafe.ReadUnaligned<float>(ref nPtr);
+                            float ny = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref nPtr, 4));
+                            float nz = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref nPtr, 8));
+                            float lenSq = nx * nx + ny * ny + nz * nz;
+                            if (lenSq > 1e-8f && float.IsFinite(lenSq))
+                            {
+                                float invLen = 1f / MathF.Sqrt(lenSq);
+                                Unsafe.Add(ref outBase, o + 3) = -nx * invLen;
+                                Unsafe.Add(ref outBase, o + 4) = ny * invLen;
+                                Unsafe.Add(ref outBase, o + 5) = nz * invLen;
+                                validNormals++;
+                            }
+                            else
+                            {
+                                Unsafe.Add(ref outBase, o + 3) = 0f;
+                                Unsafe.Add(ref outBase, o + 4) = 1f;
+                                Unsafe.Add(ref outBase, o + 5) = 0f;
+                            }
+                        }
+                        else
+                        {
+                            Unsafe.Add(ref outBase, o + 3) = 0f;
+                            Unsafe.Add(ref outBase, o + 4) = 1f;
+                            Unsafe.Add(ref outBase, o + 5) = 0f;
+                        }
+
+                        if (hasUv0)
+                        {
+                            ref byte uPtr = ref Unsafe.AddByteOffset(ref vBase, uv0Off);
+                            uv0Off += uv0Step;
+                            float u0, v0;
+                            if (uv0Half)
+                            {
+                                u0 = (float)Unsafe.ReadUnaligned<Half>(ref uPtr);
+                                v0 = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref uPtr, 2));
+                            }
+                            else
+                            {
+                                u0 = Unsafe.ReadUnaligned<float>(ref uPtr);
+                                v0 = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref uPtr, 4));
+                            }
+                            if (float.IsFinite(u0) && float.IsFinite(v0))
+                            {
+                                Unsafe.Add(ref outBase, o + 6) = u0;
+                                Unsafe.Add(ref outBase, o + 7) = v0;
+                            }
+                            else
+                            {
+                                invalidUv0 = true;
+                            }
+                        }
+
+                        if (uv1Out != null)
+                        {
+                            ref byte u1Ptr = ref Unsafe.AddByteOffset(ref vBase, uv1Off);
+                            uv1Off += uv1Step;
+                            float u1, v1;
+                            if (uv1Half)
+                            {
+                                u1 = (float)Unsafe.ReadUnaligned<Half>(ref u1Ptr);
+                                v1 = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref u1Ptr, 2));
+                            }
+                            else
+                            {
+                                u1 = Unsafe.ReadUnaligned<float>(ref u1Ptr);
+                                v1 = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref u1Ptr, 4));
+                            }
+                            Unsafe.Add(ref uv1Base, v * 2) = float.IsFinite(u1) ? u1 : 0f;
+                            Unsafe.Add(ref uv1Base, v * 2 + 1) = float.IsFinite(v1) ? v1 : 0f;
+                        }
+                    }
+
+                    normalValid = validNormals;
+                    hasInvalidUv0 = invalidUv0;
+                    return;
+                }
+
                 for (int v = 0; v < packedVertexCount; v++)
                 {
                     int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
@@ -652,9 +760,18 @@ namespace AssetStudio
                     if (hasNormals)
                     {
                         ref byte nPtr = ref Unsafe.Add(ref vBase, normBase + normStride * srcIdx);
-                        float nx = Unsafe.ReadUnaligned<float>(ref nPtr);
-                        float ny = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref nPtr, 4));
-                        float nz = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref nPtr, 8));
+                        float nx, ny, nz;
+                        if (isPackedOctNormal)
+                        {
+                            int bits = Unsafe.ReadUnaligned<int>(ref nPtr);
+                            MeshHelper.DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out nx, out ny, out nz);
+                        }
+                        else
+                        {
+                            nx = Unsafe.ReadUnaligned<float>(ref nPtr);
+                            ny = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref nPtr, 4));
+                            nz = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref nPtr, 8));
+                        }
                         float lenSq = nx * nx + ny * ny + nz * nz;
                         if (lenSq > 1e-8f && float.IsFinite(lenSq))
                         {
@@ -727,67 +844,290 @@ namespace AssetStudio
                 return;
             }
 
-            // General little-endian zero-bounds-check path (supports Float16/SNorm16/UNorm16/SNorm8/UNorm8)
-            for (int v = 0; v < packedVertexCount; v++)
+            // General little-endian zero-bounds-check path with format dispatch hoisted outside vertex loops
+            DecodePositionsLE(ref vBase, in posCh, packedVertexCount, sourceVertexIndices, ref outBase);
+            validNormals = hasNormals
+                ? DecodeNormalsLE(ref vBase, in normCh, packedVertexCount, sourceVertexIndices, ref outBase)
+                : FillDefaultNormals(packedVertexCount, ref outBase);
+            if (hasUv0)
             {
-                int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
-                int o = v * VertexFloatStride;
-
-                ReadVec3LEUnchecked(ref vBase, in posCh, srcIdx, out float vx, out float vy, out float vz);
-                Unsafe.Add(ref outBase, o + 0) = float.IsFinite(vx) ? -vx : 0f;
-                Unsafe.Add(ref outBase, o + 1) = float.IsFinite(vy) ? vy : 0f;
-                Unsafe.Add(ref outBase, o + 2) = float.IsFinite(vz) ? vz : 0f;
-
-                if (hasNormals)
-                {
-                    ReadVec3LEUnchecked(ref vBase, in normCh, srcIdx, out float nx, out float ny, out float nz);
-                    float lenSq = nx * nx + ny * ny + nz * nz;
-                    if (lenSq > 1e-8f && float.IsFinite(lenSq))
-                    {
-                        float invLen = 1f / MathF.Sqrt(lenSq);
-                        Unsafe.Add(ref outBase, o + 3) = -nx * invLen;
-                        Unsafe.Add(ref outBase, o + 4) = ny * invLen;
-                        Unsafe.Add(ref outBase, o + 5) = nz * invLen;
-                        validNormals++;
-                    }
-                    else
-                    {
-                        Unsafe.Add(ref outBase, o + 3) = 0f;
-                        Unsafe.Add(ref outBase, o + 4) = 1f;
-                        Unsafe.Add(ref outBase, o + 5) = 0f;
-                    }
-                }
-                else
-                {
-                    Unsafe.Add(ref outBase, o + 3) = 0f;
-                    Unsafe.Add(ref outBase, o + 4) = 1f;
-                    Unsafe.Add(ref outBase, o + 5) = 0f;
-                }
-
-                if (hasUv0)
-                {
-                    ReadVec2LEUnchecked(ref vBase, in uv0Ch, srcIdx, out float u0, out float v0);
-                    if (float.IsFinite(u0) && float.IsFinite(v0))
-                    {
-                        Unsafe.Add(ref outBase, o + 6) = u0;
-                        Unsafe.Add(ref outBase, o + 7) = v0;
-                    }
-                    else
-                    {
-                        invalidUv0 = true;
-                    }
-                }
-
-                if (uv1Out != null)
-                {
-                    ReadVec2LEUnchecked(ref vBase, in uv1Ch, srcIdx, out float u1, out float v1);
-                    Unsafe.Add(ref uv1Base, v * 2) = float.IsFinite(u1) ? u1 : 0f;
-                    Unsafe.Add(ref uv1Base, v * 2 + 1) = float.IsFinite(v1) ? v1 : 0f;
-                }
+                invalidUv0 = DecodeUv0LE(ref vBase, in uv0Ch, packedVertexCount, sourceVertexIndices, ref outBase);
+            }
+            if (uv1Out != null)
+            {
+                DecodeUv1LE(ref vBase, in uv1Ch, packedVertexCount, sourceVertexIndices, ref uv1Base);
             }
 
             normalValid = validNormals;
             hasInvalidUv0 = invalidUv0;
+        }
+
+        private static void DecodePositionsLE(
+            ref byte vBase,
+            in DirectVertexChannel posCh,
+            int count,
+            int[]? sourceVertexIndices,
+            ref float outBase)
+        {
+            const int VertexFloatStride = 8;
+            int baseOff = posCh.BaseOffset;
+            int stride = posCh.StreamStride;
+            switch (posCh.Format)
+            {
+                case MeshHelper.VertexFormat.Float:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        float x = Unsafe.ReadUnaligned<float>(ref ptr);
+                        float y = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref ptr, 4));
+                        float z = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref ptr, 8));
+                        int o = v * VertexFloatStride;
+                        Unsafe.Add(ref outBase, o) = float.IsFinite(x) ? -x : 0f;
+                        Unsafe.Add(ref outBase, o + 1) = float.IsFinite(y) ? y : 0f;
+                        Unsafe.Add(ref outBase, o + 2) = float.IsFinite(z) ? z : 0f;
+                    }
+                    return;
+                case MeshHelper.VertexFormat.Float16:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        float x = (float)Unsafe.ReadUnaligned<Half>(ref ptr);
+                        float y = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref ptr, 2));
+                        float z = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref ptr, 4));
+                        int o = v * VertexFloatStride;
+                        Unsafe.Add(ref outBase, o) = float.IsFinite(x) ? -x : 0f;
+                        Unsafe.Add(ref outBase, o + 1) = float.IsFinite(y) ? y : 0f;
+                        Unsafe.Add(ref outBase, o + 2) = float.IsFinite(z) ? z : 0f;
+                    }
+                    return;
+                default:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ReadVec3LEUnchecked(ref vBase, in posCh, srcIdx, out float x, out float y, out float z);
+                        int o = v * VertexFloatStride;
+                        Unsafe.Add(ref outBase, o) = float.IsFinite(x) ? -x : 0f;
+                        Unsafe.Add(ref outBase, o + 1) = float.IsFinite(y) ? y : 0f;
+                        Unsafe.Add(ref outBase, o + 2) = float.IsFinite(z) ? z : 0f;
+                    }
+                    return;
+            }
+        }
+
+        private static int FillDefaultNormals(int count, ref float outBase)
+        {
+            const int VertexFloatStride = 8;
+            for (int v = 0; v < count; v++)
+            {
+                int o = v * VertexFloatStride;
+                Unsafe.Add(ref outBase, o + 3) = 0f;
+                Unsafe.Add(ref outBase, o + 4) = 1f;
+                Unsafe.Add(ref outBase, o + 5) = 0f;
+            }
+            return 0;
+        }
+
+        private static int DecodeNormalsLE(
+            ref byte vBase,
+            in DirectVertexChannel normCh,
+            int count,
+            int[]? sourceVertexIndices,
+            ref float outBase)
+        {
+            const int VertexFloatStride = 8;
+            int validNormals = 0;
+            int baseOff = normCh.BaseOffset;
+            int stride = normCh.StreamStride;
+
+            if (normCh.IsPackedOctahedralNormal)
+            {
+                for (int v = 0; v < count; v++)
+                {
+                    int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                    int bits = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx));
+                    MeshHelper.DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out float nx, out float ny, out float nz);
+                    WriteNormalizedNormal(ref outBase, v * VertexFloatStride, nx, ny, nz, ref validNormals);
+                }
+                return validNormals;
+            }
+
+            switch (normCh.Format)
+            {
+                case MeshHelper.VertexFormat.Float:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        WriteNormalizedNormal(
+                            ref outBase,
+                            v * VertexFloatStride,
+                            Unsafe.ReadUnaligned<float>(ref ptr),
+                            Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref ptr, 4)),
+                            Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref ptr, 8)),
+                            ref validNormals);
+                    }
+                    return validNormals;
+                case MeshHelper.VertexFormat.Float16:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        WriteNormalizedNormal(
+                            ref outBase,
+                            v * VertexFloatStride,
+                            (float)Unsafe.ReadUnaligned<Half>(ref ptr),
+                            (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref ptr, 2)),
+                            (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref ptr, 4)),
+                            ref validNormals);
+                    }
+                    return validNormals;
+                default:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ReadVec3LEUnchecked(ref vBase, in normCh, srcIdx, out float nx, out float ny, out float nz);
+                        WriteNormalizedNormal(ref outBase, v * VertexFloatStride, nx, ny, nz, ref validNormals);
+                    }
+                    return validNormals;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteNormalizedNormal(ref float outBase, int o, float nx, float ny, float nz, ref int validNormals)
+        {
+            float lenSq = nx * nx + ny * ny + nz * nz;
+            if (lenSq > 1e-8f && float.IsFinite(lenSq))
+            {
+                float invLen = 1f / MathF.Sqrt(lenSq);
+                Unsafe.Add(ref outBase, o + 3) = -nx * invLen;
+                Unsafe.Add(ref outBase, o + 4) = ny * invLen;
+                Unsafe.Add(ref outBase, o + 5) = nz * invLen;
+                validNormals++;
+            }
+            else
+            {
+                Unsafe.Add(ref outBase, o + 3) = 0f;
+                Unsafe.Add(ref outBase, o + 4) = 1f;
+                Unsafe.Add(ref outBase, o + 5) = 0f;
+            }
+        }
+
+        private static bool DecodeUv0LE(
+            ref byte vBase,
+            in DirectVertexChannel uv0Ch,
+            int count,
+            int[]? sourceVertexIndices,
+            ref float outBase)
+        {
+            const int VertexFloatStride = 8;
+            bool invalidUv0 = false;
+            int baseOff = uv0Ch.BaseOffset;
+            int stride = uv0Ch.StreamStride;
+            switch (uv0Ch.Format)
+            {
+                case MeshHelper.VertexFormat.Float:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        float u0 = Unsafe.ReadUnaligned<float>(ref ptr);
+                        float v0 = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref ptr, 4));
+                        if (float.IsFinite(u0) && float.IsFinite(v0))
+                        {
+                            int o = v * VertexFloatStride;
+                            Unsafe.Add(ref outBase, o + 6) = u0;
+                            Unsafe.Add(ref outBase, o + 7) = v0;
+                        }
+                        else
+                        {
+                            invalidUv0 = true;
+                        }
+                    }
+                    return invalidUv0;
+                case MeshHelper.VertexFormat.Float16:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        float u0 = (float)Unsafe.ReadUnaligned<Half>(ref ptr);
+                        float v0 = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref ptr, 2));
+                        if (float.IsFinite(u0) && float.IsFinite(v0))
+                        {
+                            int o = v * VertexFloatStride;
+                            Unsafe.Add(ref outBase, o + 6) = u0;
+                            Unsafe.Add(ref outBase, o + 7) = v0;
+                        }
+                        else
+                        {
+                            invalidUv0 = true;
+                        }
+                    }
+                    return invalidUv0;
+                default:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ReadVec2LEUnchecked(ref vBase, in uv0Ch, srcIdx, out float u0, out float v0);
+                        if (float.IsFinite(u0) && float.IsFinite(v0))
+                        {
+                            int o = v * VertexFloatStride;
+                            Unsafe.Add(ref outBase, o + 6) = u0;
+                            Unsafe.Add(ref outBase, o + 7) = v0;
+                        }
+                        else
+                        {
+                            invalidUv0 = true;
+                        }
+                    }
+                    return invalidUv0;
+            }
+        }
+
+        private static void DecodeUv1LE(
+            ref byte vBase,
+            in DirectVertexChannel uv1Ch,
+            int count,
+            int[]? sourceVertexIndices,
+            ref float uv1Base)
+        {
+            int baseOff = uv1Ch.BaseOffset;
+            int stride = uv1Ch.StreamStride;
+            switch (uv1Ch.Format)
+            {
+                case MeshHelper.VertexFormat.Float:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        float u1 = Unsafe.ReadUnaligned<float>(ref ptr);
+                        float v1 = Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref ptr, 4));
+                        Unsafe.Add(ref uv1Base, v * 2) = float.IsFinite(u1) ? u1 : 0f;
+                        Unsafe.Add(ref uv1Base, v * 2 + 1) = float.IsFinite(v1) ? v1 : 0f;
+                    }
+                    return;
+                case MeshHelper.VertexFormat.Float16:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ref byte ptr = ref Unsafe.Add(ref vBase, baseOff + stride * srcIdx);
+                        float u1 = (float)Unsafe.ReadUnaligned<Half>(ref ptr);
+                        float v1 = (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref ptr, 2));
+                        Unsafe.Add(ref uv1Base, v * 2) = float.IsFinite(u1) ? u1 : 0f;
+                        Unsafe.Add(ref uv1Base, v * 2 + 1) = float.IsFinite(v1) ? v1 : 0f;
+                    }
+                    return;
+                default:
+                    for (int v = 0; v < count; v++)
+                    {
+                        int srcIdx = sourceVertexIndices == null ? v : sourceVertexIndices[v];
+                        ReadVec2LEUnchecked(ref vBase, in uv1Ch, srcIdx, out float u1, out float v1);
+                        Unsafe.Add(ref uv1Base, v * 2) = float.IsFinite(u1) ? u1 : 0f;
+                        Unsafe.Add(ref uv1Base, v * 2 + 1) = float.IsFinite(v1) ? v1 : 0f;
+                    }
+                    return;
+            }
         }
 
         private static void DecodeVerticesGeneric(
@@ -823,7 +1163,19 @@ namespace AssetStudio
 
                 if (hasNormals)
                 {
-                    ReadVec3(vertexSpan, in normCh, sourceIndex, isBigEndian, out float nx, out float ny, out float nz);
+                    float nx, ny, nz;
+                    if (normCh.IsPackedOctahedralNormal)
+                    {
+                        int nOff = normCh.BaseOffset + normCh.StreamStride * sourceIndex;
+                        int bits = isBigEndian
+                            ? BinaryPrimitives.ReadInt32BigEndian(vertexSpan.Slice(nOff, 4))
+                            : BinaryPrimitives.ReadInt32LittleEndian(vertexSpan.Slice(nOff, 4));
+                        MeshHelper.DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out nx, out ny, out nz);
+                    }
+                    else
+                    {
+                        ReadVec3(vertexSpan, in normCh, sourceIndex, isBigEndian, out nx, out ny, out nz);
+                    }
                     if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
                     {
                         float lenSq = nx * nx + ny * ny + nz * nz;
@@ -932,7 +1284,11 @@ namespace AssetStudio
                     return false;
                 }
 
-                if (MeshHelper.IsIntFormat(vertexFormat))
+                bool isPackedOctNormal = version[0] >= 2018
+                    && chn == 1
+                    && m_Channel.dimension == 1
+                    && MeshHelper.GetFormatSize(vertexFormat) == 4u;
+                if (!isPackedOctNormal && MeshHelper.IsIntFormat(vertexFormat))
                 {
                     continue;
                 }
@@ -948,7 +1304,8 @@ namespace AssetStudio
                     (int)m_Stream.stride,
                     m_Channel.dimension,
                     (int)MeshHelper.GetFormatSize(vertexFormat),
-                    vertexFormat);
+                    vertexFormat,
+                    isPackedOctNormal);
 
                 if (chn == 0) posCh = desc;
                 else if (chn == 1) normCh = desc;
@@ -1112,20 +1469,38 @@ namespace AssetStudio
                                 ref byte idxBase = ref Unsafe.Add(ref MemoryMarshal.GetReference(deferredIndexSpan), localBaseByte);
                                 if (!filterNonFiniteUv0)
                                 {
-                                    for (int i = 0; i + 2 < count; i += 3)
+                                    const int BatchIndices = 3072;
+                                    int triIndices = (count / 3) * 3;
+                                    int chunkSize = Math.Min(triIndices, BatchIndices);
+                                    uint[] widened = ArrayPool<uint>.Shared.Rent(chunkSize);
+                                    try
                                     {
-                                        ref byte tri = ref Unsafe.Add(ref idxBase, i * 2);
-                                        ulong i0 = (ulong)Unsafe.ReadUnaligned<ushort>(ref tri) + baseV;
-                                        ulong i1 = (ulong)Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref tri, 2)) + baseV;
-                                        ulong i2 = (ulong)Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref tri, 4)) + baseV;
-                                        if (i0 != i1 && i1 != i2 && i2 != i0
-                                            && i0 < (ulong)vertexCount && i1 < (ulong)vertexCount && i2 < (ulong)vertexCount)
+                                        Span<uint> wSpan = widened.AsSpan(0, chunkSize);
+                                        for (int i = 0; i < triIndices; i += BatchIndices)
                                         {
-                                            buffer[writeCount] = (int)i0;
-                                            buffer[writeCount + 1] = (int)i2;
-                                            buffer[writeCount + 2] = (int)i1;
-                                            writeCount += 3;
+                                            int batchCount = Math.Min(BatchIndices, triIndices - i);
+                                            ReadOnlySpan<ushort> src16 = MemoryMarshal.Cast<byte, ushort>(
+                                                deferredIndexSpan.Slice(localBaseByte + i * 2, batchCount * 2));
+                                            GeometrySimdKernels.WidenUInt16ToUInt32(src16, wSpan.Slice(0, batchCount));
+                                            for (int j = 0; j < batchCount; j += 3)
+                                            {
+                                                ulong i0 = (ulong)widened[j] + baseV;
+                                                ulong i1 = (ulong)widened[j + 1] + baseV;
+                                                ulong i2 = (ulong)widened[j + 2] + baseV;
+                                                if (i0 != i1 && i1 != i2 && i2 != i0
+                                                    && i0 < (ulong)vertexCount && i1 < (ulong)vertexCount && i2 < (ulong)vertexCount)
+                                                {
+                                                    buffer[writeCount] = (int)i0;
+                                                    buffer[writeCount + 1] = (int)i2;
+                                                    buffer[writeCount + 2] = (int)i1;
+                                                    writeCount += 3;
+                                                }
+                                            }
                                         }
+                                    }
+                                    finally
+                                    {
+                                        ArrayPool<uint>.Shared.Return(widened);
                                     }
                                 }
                                 else
@@ -1339,6 +1714,11 @@ namespace AssetStudio
 
         private static int[]? CompactDirectSubMeshIndices(int[] indices, int sourceVertexCount)
         {
+            if (indices.Length == 0)
+            {
+                return null;
+            }
+
             int min = indices[0];
             int max = indices[0];
             for (int i = 1; i < indices.Length; i++)
@@ -1348,18 +1728,116 @@ namespace AssetStudio
                 if (index > max) max = index;
             }
 
-            int range = max - min + 1;
-            int[] remap = ArrayPool<int>.Shared.Rent(range);
+            long rangeLong = (long)max - min + 1L;
+            bool isSparse = rangeLong > Array.MaxLength
+                || (rangeLong > (long)sourceVertexCount * 4L && rangeLong > 65536L)
+                || (rangeLong > (long)indices.Length * 4L && rangeLong > 65536L);
+
+            if (!isSparse)
+            {
+                int range = (int)rangeLong;
+                int[] remap = ArrayPool<int>.Shared.Rent(range);
+                try
+                {
+                    remap.AsSpan(0, range).Clear();
+                    int usedCount = 0;
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        ref int slot = ref remap[indices[i] - min];
+                        if (slot == 0)
+                        {
+                            slot = ++usedCount;
+                        }
+                    }
+
+                    if ((long)usedCount * 4 >= (long)sourceVertexCount * 3)
+                    {
+                        return null;
+                    }
+
+                    var sourceVertices = new int[usedCount];
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        int source = indices[i];
+                        int packed = remap[source - min] - 1;
+                        indices[i] = packed;
+                        sourceVertices[packed] = source;
+                    }
+
+                    return sourceVertices;
+                }
+                finally
+                {
+                    ArrayPool<int>.Shared.Return(remap);
+                }
+            }
+
+            return CompactDirectSubMeshIndicesSparse(indices, sourceVertexCount);
+        }
+
+        private static int[]? CompactDirectSubMeshIndicesSparse(int[] indices, int sourceVertexCount)
+        {
+            int cap = 16;
+            int target = Math.Min(Math.Max(16, indices.Length), 65536);
+            while (cap < target && cap < (1 << 30))
+            {
+                cap <<= 1;
+            }
+
+            int[] keys = ArrayPool<int>.Shared.Rent(cap);
+            int[] vals = ArrayPool<int>.Shared.Rent(cap);
             try
             {
-                remap.AsSpan(0, range).Clear();
+                vals.AsSpan(0, cap).Clear();
+                int mask = cap - 1;
                 int usedCount = 0;
+
                 for (int i = 0; i < indices.Length; i++)
                 {
-                    ref int slot = ref remap[indices[i] - min];
-                    if (slot == 0)
+                    int source = indices[i];
+                    if ((long)usedCount * 10L >= (long)cap * 7L)
                     {
-                        slot = ++usedCount;
+                        int newCap = checked(cap << 1);
+                        int[] newKeys = ArrayPool<int>.Shared.Rent(newCap);
+                        int[] newVals = ArrayPool<int>.Shared.Rent(newCap);
+                        newVals.AsSpan(0, newCap).Clear();
+                        int newMask = newCap - 1;
+                        for (int k = 0; k < cap; k++)
+                        {
+                            int existingVal = vals[k];
+                            if (existingVal == 0) continue;
+                            int existingKey = keys[k];
+                            int nh = (int)(unchecked((uint)existingKey * 0x9E3779B1u) & (uint)newMask);
+                            while (newVals[nh] != 0)
+                            {
+                                nh = (nh + 1) & newMask;
+                            }
+                            newKeys[nh] = existingKey;
+                            newVals[nh] = existingVal;
+                        }
+                        ArrayPool<int>.Shared.Return(keys);
+                        ArrayPool<int>.Shared.Return(vals);
+                        keys = newKeys;
+                        vals = newVals;
+                        cap = newCap;
+                        mask = newMask;
+                    }
+
+                    int h = (int)(unchecked((uint)source * 0x9E3779B1u) & (uint)mask);
+                    while (true)
+                    {
+                        int existing = vals[h];
+                        if (existing == 0)
+                        {
+                            keys[h] = source;
+                            vals[h] = ++usedCount;
+                            break;
+                        }
+                        if (keys[h] == source)
+                        {
+                            break;
+                        }
+                        h = (h + 1) & mask;
                     }
                 }
 
@@ -1372,7 +1850,12 @@ namespace AssetStudio
                 for (int i = 0; i < indices.Length; i++)
                 {
                     int source = indices[i];
-                    int packed = remap[source - min] - 1;
+                    int h = (int)(unchecked((uint)source * 0x9E3779B1u) & (uint)mask);
+                    while (keys[h] != source)
+                    {
+                        h = (h + 1) & mask;
+                    }
+                    int packed = vals[h] - 1;
                     indices[i] = packed;
                     sourceVertices[packed] = source;
                 }
@@ -1381,7 +1864,8 @@ namespace AssetStudio
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(remap);
+                ArrayPool<int>.Shared.Return(keys);
+                ArrayPool<int>.Shared.Return(vals);
             }
         }
 

@@ -1,5 +1,8 @@
 ﻿using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace AssetStudio
 {
@@ -56,13 +59,16 @@ namespace AssetStudio
 
         public float this[int row, int column]
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => this[row + column * 4];
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set => this[row + column * 4] = value;
         }
 
         public float this[int index]
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 switch (index)
@@ -87,6 +93,7 @@ namespace AssetStudio
                 }
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 switch (index)
@@ -112,26 +119,28 @@ namespace AssetStudio
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override int GetHashCode()
         {
             return GetColumn(0).GetHashCode() ^ (GetColumn(1).GetHashCode() << 2) ^ (GetColumn(2).GetHashCode() >> 2) ^ (GetColumn(3).GetHashCode() >> 1);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override bool Equals(object? other)
         {
-            if (!(other is Matrix4x4))
-                return false;
-            return Equals((Matrix4x4)other);
+            return other is Matrix4x4 m && Equals(m);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Equals(Matrix4x4 other)
         {
-            return GetColumn(0).Equals(other.GetColumn(0))
-                   && GetColumn(1).Equals(other.GetColumn(1))
-                   && GetColumn(2).Equals(other.GetColumn(2))
-                   && GetColumn(3).Equals(other.GetColumn(3));
+            return M00.Equals(other.M00) && M10.Equals(other.M10) && M20.Equals(other.M20) && M30.Equals(other.M30)
+                   && M01.Equals(other.M01) && M11.Equals(other.M11) && M21.Equals(other.M21) && M31.Equals(other.M31)
+                   && M02.Equals(other.M02) && M12.Equals(other.M12) && M22.Equals(other.M22) && M32.Equals(other.M32)
+                   && M03.Equals(other.M03) && M13.Equals(other.M13) && M23.Equals(other.M23) && M33.Equals(other.M33);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Vector4 GetColumn(int index)
         {
             switch (index)
@@ -144,6 +153,7 @@ namespace AssetStudio
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Vector4 GetRow(int index)
         {
             switch (index)
@@ -156,32 +166,18 @@ namespace AssetStudio
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Matrix4x4 operator *(Matrix4x4 lhs, Matrix4x4 rhs)
         {
-            Matrix4x4 res;
-            res.M00 = lhs.M00 * rhs.M00 + lhs.M01 * rhs.M10 + lhs.M02 * rhs.M20 + lhs.M03 * rhs.M30;
-            res.M01 = lhs.M00 * rhs.M01 + lhs.M01 * rhs.M11 + lhs.M02 * rhs.M21 + lhs.M03 * rhs.M31;
-            res.M02 = lhs.M00 * rhs.M02 + lhs.M01 * rhs.M12 + lhs.M02 * rhs.M22 + lhs.M03 * rhs.M32;
-            res.M03 = lhs.M00 * rhs.M03 + lhs.M01 * rhs.M13 + lhs.M02 * rhs.M23 + lhs.M03 * rhs.M33;
-
-            res.M10 = lhs.M10 * rhs.M00 + lhs.M11 * rhs.M10 + lhs.M12 * rhs.M20 + lhs.M13 * rhs.M30;
-            res.M11 = lhs.M10 * rhs.M01 + lhs.M11 * rhs.M11 + lhs.M12 * rhs.M21 + lhs.M13 * rhs.M31;
-            res.M12 = lhs.M10 * rhs.M02 + lhs.M11 * rhs.M12 + lhs.M12 * rhs.M22 + lhs.M13 * rhs.M32;
-            res.M13 = lhs.M10 * rhs.M03 + lhs.M11 * rhs.M13 + lhs.M12 * rhs.M23 + lhs.M13 * rhs.M33;
-
-            res.M20 = lhs.M20 * rhs.M00 + lhs.M21 * rhs.M10 + lhs.M22 * rhs.M20 + lhs.M23 * rhs.M30;
-            res.M21 = lhs.M20 * rhs.M01 + lhs.M21 * rhs.M11 + lhs.M22 * rhs.M21 + lhs.M23 * rhs.M31;
-            res.M22 = lhs.M20 * rhs.M02 + lhs.M21 * rhs.M12 + lhs.M22 * rhs.M22 + lhs.M23 * rhs.M32;
-            res.M23 = lhs.M20 * rhs.M03 + lhs.M21 * rhs.M13 + lhs.M22 * rhs.M23 + lhs.M23 * rhs.M33;
-
-            res.M30 = lhs.M30 * rhs.M00 + lhs.M31 * rhs.M10 + lhs.M32 * rhs.M20 + lhs.M33 * rhs.M30;
-            res.M31 = lhs.M30 * rhs.M01 + lhs.M31 * rhs.M11 + lhs.M32 * rhs.M21 + lhs.M33 * rhs.M31;
-            res.M32 = lhs.M30 * rhs.M02 + lhs.M31 * rhs.M12 + lhs.M32 * rhs.M22 + lhs.M33 * rhs.M32;
-            res.M33 = lhs.M30 * rhs.M03 + lhs.M31 * rhs.M13 + lhs.M32 * rhs.M23 + lhs.M33 * rhs.M33;
-
-            return res;
+            // Column-major memory layout is the transpose of System.Numerics row-major layout,
+            // so (lhs * rhs)^T = rhs^T * lhs^T matches all 16 elements directly.
+            var result = System.Numerics.Matrix4x4.Multiply(
+                Unsafe.As<Matrix4x4, System.Numerics.Matrix4x4>(ref rhs),
+                Unsafe.As<Matrix4x4, System.Numerics.Matrix4x4>(ref lhs));
+            return Unsafe.As<System.Numerics.Matrix4x4, Matrix4x4>(ref result);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool operator ==(Matrix4x4 lhs, Matrix4x4 rhs)
         {
             return lhs.GetColumn(0) == rhs.GetColumn(0)
@@ -190,11 +186,13 @@ namespace AssetStudio
                 && lhs.GetColumn(3) == rhs.GetColumn(3);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool operator !=(Matrix4x4 lhs, Matrix4x4 rhs)
         {
             return !(lhs == rhs);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Matrix4x4 Scale(Vector3 vector)
         {
             Matrix4x4 m;
@@ -205,6 +203,7 @@ namespace AssetStudio
             return m;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Matrix4x4 Translate(Vector3 vector)
         {
             Matrix4x4 m;
@@ -215,6 +214,7 @@ namespace AssetStudio
             return m;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Matrix4x4 Rotate(Quaternion q)
         {
             float x = q.X * 2.0F;
@@ -236,6 +236,49 @@ namespace AssetStudio
             m.M02 = xz + wy; m.M12 = yz - wx; m.M22 = 1.0f - (xx + yy); m.M32 = 0.0F;
             m.M03 = 0.0F; m.M13 = 0.0F; m.M23 = 0.0F; m.M33 = 1.0F;
             return m;
+        }
+
+        internal static void TransposeInPlace(Span<Matrix4x4> matrices, bool forceScalar = false)
+        {
+            if (matrices.IsEmpty)
+            {
+                return;
+            }
+
+            if (!forceScalar && Sse.IsSupported)
+            {
+                ref float ptr = ref Unsafe.As<Matrix4x4, float>(ref MemoryMarshal.GetReference(matrices));
+                for (int i = 0; i < matrices.Length; i++)
+                {
+                    nuint offset = (nuint)i * 16;
+                    Vector128<float> c0 = Vector128.LoadUnsafe(ref ptr, offset);
+                    Vector128<float> c1 = Vector128.LoadUnsafe(ref ptr, offset + 4);
+                    Vector128<float> c2 = Vector128.LoadUnsafe(ref ptr, offset + 8);
+                    Vector128<float> c3 = Vector128.LoadUnsafe(ref ptr, offset + 12);
+
+                    Vector128<float> t0 = Sse.UnpackLow(c0, c1);
+                    Vector128<float> t1 = Sse.UnpackHigh(c0, c1);
+                    Vector128<float> t2 = Sse.UnpackLow(c2, c3);
+                    Vector128<float> t3 = Sse.UnpackHigh(c2, c3);
+
+                    Vector128.StoreUnsafe(Sse.Shuffle(t0, t2, 0b_01_00_01_00), ref ptr, offset);
+                    Vector128.StoreUnsafe(Sse.Shuffle(t0, t2, 0b_11_10_11_10), ref ptr, offset + 4);
+                    Vector128.StoreUnsafe(Sse.Shuffle(t1, t3, 0b_01_00_01_00), ref ptr, offset + 8);
+                    Vector128.StoreUnsafe(Sse.Shuffle(t1, t3, 0b_11_10_11_10), ref ptr, offset + 12);
+                }
+                return;
+            }
+
+            for (int i = 0; i < matrices.Length; i++)
+            {
+                ref Matrix4x4 m = ref matrices[i];
+                (m.M01, m.M10) = (m.M10, m.M01);
+                (m.M02, m.M20) = (m.M20, m.M02);
+                (m.M03, m.M30) = (m.M30, m.M03);
+                (m.M12, m.M21) = (m.M21, m.M12);
+                (m.M13, m.M31) = (m.M31, m.M13);
+                (m.M23, m.M32) = (m.M32, m.M23);
+            }
         }
     }
 }

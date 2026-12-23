@@ -211,32 +211,11 @@ public partial class ModelConverter
             int indexCount, bool combine, ImportedFrame root)
         {
             int rawCount = mesh.m_Vertices != null ? mesh.m_VertexCount : 0;
-            bool compact = combine && CanCompact(mesh, parts, rawCount);
             int[] indices = indexCount > 0 ? new int[indexCount] : Array.Empty<int>();
             var submeshes = parts.Count > 0 ? new ImportedFlatSubmesh[parts.Count] : Array.Empty<ImportedFlatSubmesh>();
-            int vertexCount = BuildIndices(mesh, parts, rawCount, compact, indices, submeshes);
+            int vertexCount = BuildIndices(mesh, parts, rawCount, combine, indices, submeshes, out bool compact);
             var transform = PrepareTransform(target, root, combine, vertexCount, indices, submeshes);
             return BuildChannels(mesh, target, rawCount, vertexCount, compact, indices, submeshes, transform);
-        }
-
-        private static bool CanCompact(Mesh mesh, List<StaticSubmesh> parts, int vertexCount)
-        {
-            if (vertexCount <= 0 || parts.Count == 0)
-                return false;
-            var indices = mesh.m_Indices;
-            foreach (var part in parts)
-            {
-                int end = part.FirstFace + part.ActualFaces;
-                for (int f = part.FirstFace; f < end; f++)
-                {
-                    int i0 = (int)(indices[f * 3 + 2] - part.FirstVertex) + part.BaseVertex;
-                    int i1 = (int)(indices[f * 3 + 1] - part.FirstVertex) + part.BaseVertex;
-                    int i2 = (int)(indices[f * 3] - part.FirstVertex) + part.BaseVertex;
-                    if ((uint)i0 >= (uint)vertexCount || (uint)i1 >= (uint)vertexCount || (uint)i2 >= (uint)vertexCount)
-                        return false;
-                }
-            }
-            return true;
         }
 
         private static int MapVertex(int index, int[] remap, List<int> used)
@@ -251,10 +230,10 @@ public partial class ModelConverter
         }
 
         private int BuildIndices(Mesh mesh, List<StaticSubmesh> includedSubmeshes, int rawVertexCount,
-            bool canCompactBeforeAlloc, int[] flatIndices, ImportedFlatSubmesh[] flatSubmeshes)
+            bool tryCompact, int[] flatIndices, ImportedFlatSubmesh[] flatSubmeshes, out bool compacted)
         {
-            int outVertexCount;
-            if (canCompactBeforeAlloc)
+            var rawIndices = mesh.m_Indices;
+            if (tryCompact && rawVertexCount > 0 && includedSubmeshes.Count > 0)
             {
                 if (_compactRemapBuffer == null || _compactRemapBuffer.Length < rawVertexCount)
                 {
@@ -266,19 +245,36 @@ public partial class ModelConverter
                 var remap = _compactRemapBuffer;
                 var usedVerts = _compactUsedVertices;
                 usedVerts.Clear();
-                var rawIndices = mesh.m_Indices!;
                 int outIdx = 0;
+                bool outOfRange = false;
 
                 for (int s = 0; s < includedSubmeshes.Count; s++)
                 {
                     var sub = includedSubmeshes[s];
                     int indexOffset = outIdx;
                     int endFace = sub.FirstFace + sub.ActualFaces;
-                    for (int f = sub.FirstFace; f < endFace; f++)
+                    if (rawIndices != null)
                     {
-                        flatIndices[outIdx++] = MapVertex((int)(rawIndices[f * 3 + 2] - sub.FirstVertex) + sub.BaseVertex, remap, usedVerts);
-                        flatIndices[outIdx++] = MapVertex((int)(rawIndices[f * 3 + 1] - sub.FirstVertex) + sub.BaseVertex, remap, usedVerts);
-                        flatIndices[outIdx++] = MapVertex((int)(rawIndices[f * 3] - sub.FirstVertex) + sub.BaseVertex, remap, usedVerts);
+                        for (int f = sub.FirstFace; f < endFace; f++)
+                        {
+                            int f3 = f * 3;
+                            int i0 = (int)(rawIndices[f3 + 2] - sub.FirstVertex) + sub.BaseVertex;
+                            int i1 = (int)(rawIndices[f3 + 1] - sub.FirstVertex) + sub.BaseVertex;
+                            int i2 = (int)(rawIndices[f3] - sub.FirstVertex) + sub.BaseVertex;
+                            if ((uint)i0 >= (uint)rawVertexCount || (uint)i1 >= (uint)rawVertexCount || (uint)i2 >= (uint)rawVertexCount)
+                            {
+                                outOfRange = true;
+                                break;
+                            }
+                            flatIndices[outIdx++] = MapVertex(i0, remap, usedVerts);
+                            flatIndices[outIdx++] = MapVertex(i1, remap, usedVerts);
+                            flatIndices[outIdx++] = MapVertex(i2, remap, usedVerts);
+                        }
+                    }
+
+                    if (outOfRange)
+                    {
+                        break;
                     }
 
                     flatSubmeshes[s] = new ImportedFlatSubmesh
@@ -295,11 +291,16 @@ public partial class ModelConverter
                     remap[usedVerts[k]] = -1;
                 }
 
-                outVertexCount = usedVerts.Count;
+                if (!outOfRange)
+                {
+                    compacted = true;
+                    return usedVerts.Count;
+                }
+
+                usedVerts.Clear();
             }
-            else
+
             {
-                var rawIndices = mesh.m_Indices;
                 int outIdx = 0;
                 for (int s = 0; s < includedSubmeshes.Count; s++)
                 {
@@ -310,9 +311,10 @@ public partial class ModelConverter
                     {
                         for (int f = sub.FirstFace; f < endFace; f++)
                         {
-                            flatIndices[outIdx++] = (int)(rawIndices[f * 3 + 2] - sub.FirstVertex);
-                            flatIndices[outIdx++] = (int)(rawIndices[f * 3 + 1] - sub.FirstVertex);
-                            flatIndices[outIdx++] = (int)(rawIndices[f * 3] - sub.FirstVertex);
+                            int f3 = f * 3;
+                            flatIndices[outIdx++] = (int)(rawIndices[f3 + 2] - sub.FirstVertex);
+                            flatIndices[outIdx++] = (int)(rawIndices[f3 + 1] - sub.FirstVertex);
+                            flatIndices[outIdx++] = (int)(rawIndices[f3] - sub.FirstVertex);
                         }
                     }
 
@@ -325,9 +327,9 @@ public partial class ModelConverter
                     };
                 }
 
-                outVertexCount = rawVertexCount;
+                compacted = false;
+                return rawVertexCount;
             }
-            return outVertexCount;
         }
 
         private readonly record struct BatchTransform(bool Apply, System.Numerics.Matrix4x4 Inverse,
@@ -368,6 +370,44 @@ public partial class ModelConverter
                 }
             }
             return new BatchTransform(applyUnbake, invGlobal, normalMatrix, flipWinding);
+        }
+
+        private static void TransformDirNormalized(
+            float dx,
+            float dy,
+            float dz,
+            in System.Numerics.Matrix4x4 matrix,
+            out float ox,
+            out float oy,
+            out float oz)
+        {
+            float sx = float.IsFinite(dx) ? dx : 0f;
+            float sy = float.IsFinite(dy) ? dy : 0f;
+            float sz = float.IsFinite(dz) ? dz : 0f;
+            var transformed = System.Numerics.Vector3.TransformNormal(new System.Numerics.Vector3(sx, sy, sz), matrix);
+            float lenSq = transformed.LengthSquared();
+            if (lenSq > 1e-12f && float.IsFinite(lenSq))
+            {
+                float invLen = 1f / MathF.Sqrt(lenSq);
+                ox = transformed.X * invLen;
+                oy = transformed.Y * invLen;
+                oz = transformed.Z * invLen;
+                return;
+            }
+
+            float origLenSq = dx * dx + dy * dy + dz * dz;
+            if (origLenSq > 1e-12f && float.IsFinite(origLenSq))
+            {
+                float invLen = 1f / MathF.Sqrt(origLenSq);
+                ox = dx * invLen;
+                oy = dy * invLen;
+                oz = dz * invLen;
+                return;
+            }
+
+            ox = 0f;
+            oy = 0f;
+            oz = 0f;
         }
 
         private ImportedFlatMeshData BuildChannels(Mesh mesh, ImportedMesh iMesh, int rawVertexCount,
@@ -417,89 +457,99 @@ public partial class ModelConverter
                 bool colorIsRgb3 = writeColors && rawColors!.Length == rawVertexCount * 3;
                 var usedVerts = _compactUsedVertices;
 
-                for (int d = 0; d < outVertexCount; d++)
+                if (applyUnbake)
                 {
-                    int srcIdx = canCompactBeforeAlloc ? usedVerts[d] : d;
-                    int d3 = d * 3;
-                    int pOff = srcIdx * posStride;
-                    float px = -rawVerts[pOff];
-                    float py = rawVerts[pOff + 1];
-                    float pz = rawVerts[pOff + 2];
+                    for (int d = 0; d < outVertexCount; d++)
+                    {
+                        int srcIdx = canCompactBeforeAlloc ? usedVerts[d] : d;
+                        int d3 = d * 3;
+                        int pOff = srcIdx * posStride;
+                        var localPos = System.Numerics.Vector3.Transform(
+                            new System.Numerics.Vector3(-rawVerts[pOff], rawVerts[pOff + 1], rawVerts[pOff + 2]),
+                            invGlobal);
+                        positions[d3] = float.IsFinite(localPos.X) ? localPos.X : 0f;
+                        positions[d3 + 1] = float.IsFinite(localPos.Y) ? localPos.Y : 0f;
+                        positions[d3 + 2] = float.IsFinite(localPos.Z) ? localPos.Z : 0f;
 
-                    if (applyUnbake)
-                    {
-                        var localPos = System.Numerics.Vector3.Transform(new System.Numerics.Vector3(px, py, pz), invGlobal);
-                        positions[d3] = SanitizeFloat(localPos.X, 0f);
-                        positions[d3 + 1] = SanitizeFloat(localPos.Y, 0f);
-                        positions[d3 + 2] = SanitizeFloat(localPos.Z, 0f);
-                    }
-                    else
-                    {
-                        positions[d3] = px;
-                        positions[d3 + 1] = py;
-                        positions[d3 + 2] = pz;
-                    }
-
-                    if (normals != null && rawNormals != null)
-                    {
-                        int nOff = srcIdx * normStride;
-                        float nx = -rawNormals[nOff];
-                        float ny = rawNormals[nOff + 1];
-                        float nz = rawNormals[nOff + 2];
-                        if (applyUnbake)
+                        if (normals != null && rawNormals != null)
                         {
-                            var localNorm = TransformDirectionNormalized(new Vector3(nx, ny, nz), normalMatrix);
-                            normals[d3] = localNorm.X;
-                            normals[d3 + 1] = localNorm.Y;
-                            normals[d3 + 2] = localNorm.Z;
+                            int nOff = srcIdx * normStride;
+                            TransformDirNormalized(
+                                -rawNormals[nOff], rawNormals[nOff + 1], rawNormals[nOff + 2],
+                                in normalMatrix,
+                                out normals[d3], out normals[d3 + 1], out normals[d3 + 2]);
                         }
-                        else
-                        {
-                            normals[d3] = nx;
-                            normals[d3 + 1] = ny;
-                            normals[d3 + 2] = nz;
-                        }
-                    }
 
-                    if (tangents != null && rawTangents != null)
-                    {
-                        int d4 = d * 4;
-                        int tOff = srcIdx * 4;
-                        float tx = -rawTangents[tOff];
-                        float ty = rawTangents[tOff + 1];
-                        float tz = rawTangents[tOff + 2];
-                        float tw = -rawTangents[tOff + 3];
-                        if (applyUnbake)
+                        if (tangents != null && rawTangents != null)
                         {
-                            var localTan = TransformDirectionNormalized(new Vector3(tx, ty, tz), invGlobal);
-                            float w = SanitizeFloat(tw, 1f);
-                            tangents[d4] = localTan.X;
-                            tangents[d4 + 1] = localTan.Y;
-                            tangents[d4 + 2] = localTan.Z;
+                            int d4 = d * 4;
+                            int tOff = srcIdx * 4;
+                            float tw = -rawTangents[tOff + 3];
+                            float w = float.IsFinite(tw) ? tw : 1f;
+                            TransformDirNormalized(
+                                -rawTangents[tOff], rawTangents[tOff + 1], rawTangents[tOff + 2],
+                                in invGlobal,
+                                out tangents[d4], out tangents[d4 + 1], out tangents[d4 + 2]);
                             tangents[d4 + 3] = flipWinding ? -w : w;
                         }
-                        else
+                    }
+                }
+                else
+                {
+                    for (int d = 0; d < outVertexCount; d++)
+                    {
+                        int srcIdx = canCompactBeforeAlloc ? usedVerts[d] : d;
+                        int d3 = d * 3;
+                        int pOff = srcIdx * posStride;
+                        positions[d3] = -rawVerts[pOff];
+                        positions[d3 + 1] = rawVerts[pOff + 1];
+                        positions[d3 + 2] = rawVerts[pOff + 2];
+
+                        if (normals != null && rawNormals != null)
                         {
-                            tangents[d4] = tx;
-                            tangents[d4 + 1] = ty;
-                            tangents[d4 + 2] = tz;
-                            tangents[d4 + 3] = tw;
+                            int nOff = srcIdx * normStride;
+                            normals[d3] = -rawNormals[nOff];
+                            normals[d3 + 1] = rawNormals[nOff + 1];
+                            normals[d3 + 2] = rawNormals[nOff + 2];
+                        }
+
+                        if (tangents != null && rawTangents != null)
+                        {
+                            int d4 = d * 4;
+                            int tOff = srcIdx * 4;
+                            tangents[d4] = -rawTangents[tOff];
+                            tangents[d4 + 1] = rawTangents[tOff + 1];
+                            tangents[d4 + 2] = rawTangents[tOff + 2];
+                            tangents[d4 + 3] = -rawTangents[tOff + 3];
                         }
                     }
+                }
 
-                    if (colors != null && rawColors != null)
+                if (colors != null && rawColors != null)
+                {
+                    if (!canCompactBeforeAlloc && !colorIsRgb3 && colors.Length <= rawColors.Length)
                     {
-                        int d4 = d * 4;
-                        if (colorIsRgb3)
+                        rawColors.AsSpan(0, colors.Length).CopyTo(colors);
+                    }
+                    else if (colorIsRgb3)
+                    {
+                        for (int d = 0; d < outVertexCount; d++)
                         {
+                            int srcIdx = canCompactBeforeAlloc ? usedVerts[d] : d;
+                            int d4 = d * 4;
                             int cOff = srcIdx * 3;
                             colors[d4] = rawColors[cOff];
                             colors[d4 + 1] = rawColors[cOff + 1];
                             colors[d4 + 2] = rawColors[cOff + 2];
                             colors[d4 + 3] = 1.0f;
                         }
-                        else
+                    }
+                    else
+                    {
+                        for (int d = 0; d < outVertexCount; d++)
                         {
+                            int srcIdx = canCompactBeforeAlloc ? usedVerts[d] : d;
+                            int d4 = d * 4;
                             int cOff = srcIdx * 4;
                             colors[d4] = rawColors[cOff];
                             colors[d4 + 1] = rawColors[cOff + 1];
@@ -507,26 +557,67 @@ public partial class ModelConverter
                             colors[d4 + 3] = rawColors[cOff + 3];
                         }
                     }
+                }
 
-                    if (activeUvCount > 0 && srcUvArrays != null && srcUvStrides != null && dstUvArrays != null)
+                if (activeUvCount > 0 && srcUvArrays != null && srcUvStrides != null && dstUvArrays != null)
+                {
+                    for (int uv = 0; uv < 8; uv++)
                     {
-                        int d2 = d * 2;
-                        for (int uv = 0; uv < 8; uv++)
+                        int uvStride = srcUvStrides[uv];
+                        if (uvStride <= 0) continue;
+                        var m_UV = srcUvArrays[uv]!;
+                        var dstUv = dstUvArrays[uv]!;
+                        int uvLen = m_UV.Length;
+
+                        if (!canCompactBeforeAlloc)
                         {
-                            int uvStride = srcUvStrides[uv];
-                            if (uvStride <= 0) continue;
-                            var m_UV = srcUvArrays[uv]!;
-                            var dstUv = dstUvArrays[uv]!;
-                            int uvOffset = srcIdx * uvStride;
-                            if (uvStride == 1)
+                            if (uvStride == 2 && dstUv.Length <= uvLen)
                             {
-                                dstUv[d2] = m_UV[uvOffset];
+                                m_UV.AsSpan(0, dstUv.Length).CopyTo(dstUv);
+                            }
+                            else if (uvStride == 1)
+                            {
+                                for (int d = 0; d < outVertexCount; d++)
+                                {
+                                    int d2 = d * 2;
+                                    dstUv[d2] = m_UV[d];
+                                    dstUv[d2 + 1] = 0f;
+                                }
+                            }
+                            else
+                            {
+                                for (int d = 0; d < outVertexCount; d++)
+                                {
+                                    int uvOffset = d * uvStride;
+                                    if (uvOffset + 1 < uvLen)
+                                    {
+                                        int d2 = d * 2;
+                                        dstUv[d2] = m_UV[uvOffset];
+                                        dstUv[d2 + 1] = m_UV[uvOffset + 1];
+                                    }
+                                }
+                            }
+                        }
+                        else if (uvStride == 1)
+                        {
+                            for (int d = 0; d < outVertexCount; d++)
+                            {
+                                int d2 = d * 2;
+                                dstUv[d2] = m_UV[usedVerts[d]];
                                 dstUv[d2 + 1] = 0f;
                             }
-                            else if (uvOffset + 1 < m_UV.Length)
+                        }
+                        else
+                        {
+                            for (int d = 0; d < outVertexCount; d++)
                             {
-                                dstUv[d2] = m_UV[uvOffset];
-                                dstUv[d2 + 1] = m_UV[uvOffset + 1];
+                                int uvOffset = usedVerts[d] * uvStride;
+                                if (uvOffset + 1 < uvLen)
+                                {
+                                    int d2 = d * 2;
+                                    dstUv[d2] = m_UV[uvOffset];
+                                    dstUv[d2 + 1] = m_UV[uvOffset + 1];
+                                }
                             }
                         }
                     }
