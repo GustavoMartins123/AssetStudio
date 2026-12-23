@@ -1,12 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using AssetStudio;
 
 namespace AssetStudio.Avalonia.Services;
 
 internal sealed class AnimationTrackSet
 {
+    private List<(float time, global::OpenTK.Mathematics.Vector3 value)>?[]? _densePosTracks;
+    private int[]? _posCursors;
+    private List<(float time, global::OpenTK.Mathematics.Quaternion value)>?[]? _denseRotTracks;
+    private int[]? _rotCursors;
+    private List<(float time, global::OpenTK.Mathematics.Vector3 value)>?[]? _denseScaleTracks;
+    private int[]? _scaleCursors;
+    private int _denseBoneCount;
+    private bool _denseCacheValid;
+
     public Dictionary<int, List<(float time, global::OpenTK.Mathematics.Vector3 value)>> PosTracks { get; } = new();
     public Dictionary<int, List<(float time, global::OpenTK.Mathematics.Quaternion value)>> RotTracks { get; } = new();
     public Dictionary<int, List<(float time, global::OpenTK.Mathematics.Vector3 value)>> ScaleTracks { get; } = new();
@@ -14,42 +25,288 @@ internal sealed class AnimationTrackSet
 
     public int TotalTrackCount => PosTracks.Count + RotTracks.Count + ScaleTracks.Count;
 
-    public bool HasAnyTrack(int boneIdx) =>
-        PosTracks.ContainsKey(boneIdx) || RotTracks.ContainsKey(boneIdx) || ScaleTracks.ContainsKey(boneIdx);
-
-    public global::OpenTK.Mathematics.Vector3 SamplePosition(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback) =>
-        PosTracks.TryGetValue(boneIdx, out var track) && track.Count > 0
-            ? SampleTrack(track, time, global::OpenTK.Mathematics.Vector3.Lerp)
-            : fallback;
-
-    public global::OpenTK.Mathematics.Quaternion SampleRotation(int boneIdx, float time, global::OpenTK.Mathematics.Quaternion fallback) =>
-        RotTracks.TryGetValue(boneIdx, out var track) && track.Count > 0
-            ? SampleTrack(track, time, global::OpenTK.Mathematics.Quaternion.Slerp)
-            : fallback;
-
-    public global::OpenTK.Mathematics.Vector3 SampleScale(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback) =>
-        ScaleTracks.TryGetValue(boneIdx, out var track) && track.Count > 0
-            ? SampleTrack(track, time, global::OpenTK.Mathematics.Vector3.Lerp)
-            : fallback;
-
-    internal static T SampleTrack<T>(List<(float time, T value)> track, float t, Func<T, T, float, T> blend)
+    public bool HasAnyTrack(int boneIdx)
     {
-        if (track.Count == 1 || t <= track[0].time)
+        if (_denseCacheValid && (uint)boneIdx < (uint)_denseBoneCount)
         {
-            return track[0].value;
+            return (_densePosTracks != null && _densePosTracks[boneIdx] != null)
+                || (_denseRotTracks != null && _denseRotTracks[boneIdx] != null)
+                || (_denseScaleTracks != null && _denseScaleTracks[boneIdx] != null);
         }
 
-        if (t >= track[^1].time)
+        return PosTracks.ContainsKey(boneIdx) || RotTracks.ContainsKey(boneIdx) || ScaleTracks.ContainsKey(boneIdx);
+    }
+
+    public void EnsureDenseCache()
+    {
+        if (!_denseCacheValid)
         {
-            return track[^1].value;
+            BuildDenseCache();
+        }
+    }
+
+    public global::OpenTK.Mathematics.Vector3 SamplePosition(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback)
+    {
+        if (!_denseCacheValid)
+        {
+            BuildDenseCache();
+        }
+
+        if ((uint)boneIdx < (uint)_denseBoneCount)
+        {
+            var posArr = _densePosTracks;
+            if (posArr != null && posArr[boneIdx] is { Count: > 0 } track)
+            {
+                return SampleVec3Track(track, time, ref _posCursors![boneIdx]);
+            }
+            return fallback;
+        }
+
+        return PosTracks.TryGetValue(boneIdx, out var dictTrack) && dictTrack.Count > 0
+            ? SampleVec3Track(dictTrack, time)
+            : fallback;
+    }
+
+    public global::OpenTK.Mathematics.Vector3 SamplePosition(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback, ref int cursorHint)
+    {
+        if (!_denseCacheValid)
+        {
+            BuildDenseCache();
+        }
+
+        if ((uint)boneIdx < (uint)_denseBoneCount)
+        {
+            var posArr = _densePosTracks;
+            if (posArr != null && posArr[boneIdx] is { Count: > 0 } track)
+            {
+                return SampleVec3Track(track, time, ref cursorHint);
+            }
+            return fallback;
+        }
+
+        return PosTracks.TryGetValue(boneIdx, out var dictTrack) && dictTrack.Count > 0
+            ? SampleVec3Track(dictTrack, time, ref cursorHint)
+            : fallback;
+    }
+
+    public global::OpenTK.Mathematics.Quaternion SampleRotation(int boneIdx, float time, global::OpenTK.Mathematics.Quaternion fallback)
+    {
+        if (!_denseCacheValid)
+        {
+            BuildDenseCache();
+        }
+
+        if ((uint)boneIdx < (uint)_denseBoneCount)
+        {
+            var rotArr = _denseRotTracks;
+            if (rotArr != null && rotArr[boneIdx] is { Count: > 0 } track)
+            {
+                return SampleQuatTrack(track, time, ref _rotCursors![boneIdx]);
+            }
+            return fallback;
+        }
+
+        return RotTracks.TryGetValue(boneIdx, out var dictTrack) && dictTrack.Count > 0
+            ? SampleQuatTrack(dictTrack, time)
+            : fallback;
+    }
+
+    public global::OpenTK.Mathematics.Quaternion SampleRotation(int boneIdx, float time, global::OpenTK.Mathematics.Quaternion fallback, ref int cursorHint)
+    {
+        if (!_denseCacheValid)
+        {
+            BuildDenseCache();
+        }
+
+        if ((uint)boneIdx < (uint)_denseBoneCount)
+        {
+            var rotArr = _denseRotTracks;
+            if (rotArr != null && rotArr[boneIdx] is { Count: > 0 } track)
+            {
+                return SampleQuatTrack(track, time, ref cursorHint);
+            }
+            return fallback;
+        }
+
+        return RotTracks.TryGetValue(boneIdx, out var dictTrack) && dictTrack.Count > 0
+            ? SampleQuatTrack(dictTrack, time, ref cursorHint)
+            : fallback;
+    }
+
+    public global::OpenTK.Mathematics.Vector3 SampleScale(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback)
+    {
+        if (!_denseCacheValid)
+        {
+            BuildDenseCache();
+        }
+
+        if ((uint)boneIdx < (uint)_denseBoneCount)
+        {
+            var scaleArr = _denseScaleTracks;
+            if (scaleArr != null && scaleArr[boneIdx] is { Count: > 0 } track)
+            {
+                return SampleVec3Track(track, time, ref _scaleCursors![boneIdx]);
+            }
+            return fallback;
+        }
+
+        return ScaleTracks.TryGetValue(boneIdx, out var dictTrack) && dictTrack.Count > 0
+            ? SampleVec3Track(dictTrack, time)
+            : fallback;
+    }
+
+    public global::OpenTK.Mathematics.Vector3 SampleScale(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback, ref int cursorHint)
+    {
+        if (!_denseCacheValid)
+        {
+            BuildDenseCache();
+        }
+
+        if ((uint)boneIdx < (uint)_denseBoneCount)
+        {
+            var scaleArr = _denseScaleTracks;
+            if (scaleArr != null && scaleArr[boneIdx] is { Count: > 0 } track)
+            {
+                return SampleVec3Track(track, time, ref cursorHint);
+            }
+            return fallback;
+        }
+
+        return ScaleTracks.TryGetValue(boneIdx, out var dictTrack) && dictTrack.Count > 0
+            ? SampleVec3Track(dictTrack, time, ref cursorHint)
+            : fallback;
+    }
+
+    private void BuildDenseCache()
+    {
+        int totalEntries = PosTracks.Count + RotTracks.Count + ScaleTracks.Count;
+        if (totalEntries == 0)
+        {
+            _densePosTracks = null;
+            _posCursors = null;
+            _denseRotTracks = null;
+            _rotCursors = null;
+            _denseScaleTracks = null;
+            _scaleCursors = null;
+            _denseBoneCount = 0;
+            _denseCacheValid = true;
+            return;
+        }
+
+        int maxBoneIdx = -1;
+        bool allNonNegative = true;
+        foreach (var k in PosTracks.Keys)
+        {
+            if (k < 0) { allNonNegative = false; break; }
+            if (k > maxBoneIdx) maxBoneIdx = k;
+        }
+        if (allNonNegative)
+        {
+            foreach (var k in RotTracks.Keys)
+            {
+                if (k < 0) { allNonNegative = false; break; }
+                if (k > maxBoneIdx) maxBoneIdx = k;
+            }
+        }
+        if (allNonNegative)
+        {
+            foreach (var k in ScaleTracks.Keys)
+            {
+                if (k < 0) { allNonNegative = false; break; }
+                if (k > maxBoneIdx) maxBoneIdx = k;
+            }
+        }
+
+        int denseThreshold = Math.Max(4096, totalEntries * 8);
+        if (!allNonNegative || maxBoneIdx < 0 || maxBoneIdx >= denseThreshold)
+        {
+            _densePosTracks = null;
+            _posCursors = null;
+            _denseRotTracks = null;
+            _rotCursors = null;
+            _denseScaleTracks = null;
+            _scaleCursors = null;
+            _denseBoneCount = 0;
+            _denseCacheValid = true;
+            return;
+        }
+
+        int count = maxBoneIdx + 1;
+        _denseBoneCount = count;
+
+        if (PosTracks.Count > 0)
+        {
+            var arr = new List<(float time, global::OpenTK.Mathematics.Vector3 value)>?[count];
+            foreach (var (k, v) in PosTracks) arr[k] = v;
+            _densePosTracks = arr;
+            _posCursors = new int[count];
+        }
+        else
+        {
+            _densePosTracks = null;
+            _posCursors = null;
+        }
+
+        if (RotTracks.Count > 0)
+        {
+            var arr = new List<(float time, global::OpenTK.Mathematics.Quaternion value)>?[count];
+            foreach (var (k, v) in RotTracks) arr[k] = v;
+            _denseRotTracks = arr;
+            _rotCursors = new int[count];
+        }
+        else
+        {
+            _denseRotTracks = null;
+            _rotCursors = null;
+        }
+
+        if (ScaleTracks.Count > 0)
+        {
+            var arr = new List<(float time, global::OpenTK.Mathematics.Vector3 value)>?[count];
+            foreach (var (k, v) in ScaleTracks) arr[k] = v;
+            _denseScaleTracks = arr;
+            _scaleCursors = new int[count];
+        }
+        else
+        {
+            _denseScaleTracks = null;
+            _scaleCursors = null;
+        }
+
+        _denseCacheValid = true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int FindSegmentWithHint<T>(ReadOnlySpan<(float time, T value)> span, float t, ref int cursorHint)
+    {
+        int maxSeg = span.Length - 2;
+        int h = Math.Clamp(cursorHint, 0, maxSeg);
+        if (span[h].time <= t)
+        {
+            if (t < span[h + 1].time)
+            {
+                cursorHint = h;
+                return h;
+            }
+
+            if (h < maxSeg && span[h + 1].time <= t && t < span[h + 2].time)
+            {
+                cursorHint = h + 1;
+                return h + 1;
+            }
+        }
+        else if (h > 0 && span[h - 1].time <= t && t < span[h].time)
+        {
+            cursorHint = h - 1;
+            return h - 1;
         }
 
         int lo = 0;
-        int hi = track.Count - 2;
+        int hi = maxSeg;
         while (lo < hi)
         {
             int mid = (lo + hi + 1) >>> 1;
-            if (track[mid].time <= t)
+            if (span[mid].time <= t)
             {
                 lo = mid;
             }
@@ -59,13 +316,366 @@ internal sealed class AnimationTrackSet
             }
         }
 
-        var span = track[lo + 1].time - track[lo].time;
-        var factor = span > 1e-6f ? (t - track[lo].time) / span : 0f;
-        return blend(track[lo].value, track[lo + 1].value, factor);
+        cursorHint = lo;
+        return lo;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int BinarySearchSegment<T>(ReadOnlySpan<(float time, T value)> span, float t, int maxSeg)
+    {
+        int lo = 0;
+        int hi = maxSeg;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) >>> 1;
+            if (span[mid].time <= t)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return lo;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static global::OpenTK.Mathematics.Vector3 SampleVec3Track(
+        List<(float time, global::OpenTK.Mathematics.Vector3 value)> track,
+        float t)
+    {
+        int hint = 0;
+        return SampleVec3Track(track, t, ref hint);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static global::OpenTK.Mathematics.Vector3 SampleVec3Track(
+        List<(float time, global::OpenTK.Mathematics.Vector3 value)> track,
+        float t,
+        ref int cursorHint)
+    {
+        var span = CollectionsMarshal.AsSpan(track);
+        int len = span.Length;
+        if (len == 0)
+        {
+            cursorHint = 0;
+            return global::OpenTK.Mathematics.Vector3.Zero;
+        }
+
+        int lo;
+        float spanDt;
+        float t0;
+        if (len >= 2)
+        {
+            int maxSeg = len - 2;
+            int h = cursorHint;
+            if ((uint)h <= (uint)maxSeg)
+            {
+                t0 = span[h].time;
+                if (t0 < t)
+                {
+                    float t1 = span[h + 1].time;
+                    if (t < t1)
+                    {
+                        spanDt = t1 - t0;
+                        float factorHit = spanDt > 1e-6f ? (t - t0) / spanDt : 0f;
+                        var aHit = span[h].value;
+                        var bHit = span[h + 1].value;
+                        return new global::OpenTK.Mathematics.Vector3(
+                            aHit.X + (bHit.X - aHit.X) * factorHit,
+                            aHit.Y + (bHit.Y - aHit.Y) * factorHit,
+                            aHit.Z + (bHit.Z - aHit.Z) * factorHit);
+                    }
+
+                    if (h < maxSeg && t1 < t)
+                    {
+                        float t2 = span[h + 2].time;
+                        if (t < t2)
+                        {
+                            cursorHint = h + 1;
+                            spanDt = t2 - t1;
+                            float factorNext = spanDt > 1e-6f ? (t - t1) / spanDt : 0f;
+                            var aNext = span[h + 1].value;
+                            var bNext = span[h + 2].value;
+                            return new global::OpenTK.Mathematics.Vector3(
+                                aNext.X + (bNext.X - aNext.X) * factorNext,
+                                aNext.Y + (bNext.Y - aNext.Y) * factorNext,
+                                aNext.Z + (bNext.Z - aNext.Z) * factorNext);
+                        }
+                    }
+                }
+                else if (h > 0 && t < t0)
+                {
+                    float tm1 = span[h - 1].time;
+                    if (tm1 < t)
+                    {
+                        cursorHint = h - 1;
+                        spanDt = t0 - tm1;
+                        float factorPrev = spanDt > 1e-6f ? (t - tm1) / spanDt : 0f;
+                        var aPrev = span[h - 1].value;
+                        var bPrev = span[h].value;
+                        return new global::OpenTK.Mathematics.Vector3(
+                            aPrev.X + (bPrev.X - aPrev.X) * factorPrev,
+                            aPrev.Y + (bPrev.Y - aPrev.Y) * factorPrev,
+                            aPrev.Z + (bPrev.Z - aPrev.Z) * factorPrev);
+                    }
+                }
+            }
+
+            if (t <= span[0].time)
+            {
+                cursorHint = 0;
+                return span[0].value;
+            }
+
+            if (t >= span[len - 1].time)
+            {
+                cursorHint = maxSeg;
+                return span[len - 1].value;
+            }
+
+            lo = BinarySearchSegment(span, t, maxSeg);
+            cursorHint = lo;
+            t0 = span[lo].time;
+            spanDt = span[lo + 1].time - t0;
+            float factor = spanDt > 1e-6f ? (t - t0) / spanDt : 0f;
+            var a = span[lo].value;
+            var b = span[lo + 1].value;
+            return new global::OpenTK.Mathematics.Vector3(
+                a.X + (b.X - a.X) * factor,
+                a.Y + (b.Y - a.Y) * factor,
+                a.Z + (b.Z - a.Z) * factor);
+        }
+
+        cursorHint = 0;
+        return span[0].value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static global::OpenTK.Mathematics.Quaternion SampleQuatTrack(
+        List<(float time, global::OpenTK.Mathematics.Quaternion value)> track,
+        float t)
+    {
+        int hint = 0;
+        return SampleQuatTrack(track, t, ref hint);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static global::OpenTK.Mathematics.Quaternion SampleQuatTrack(
+        List<(float time, global::OpenTK.Mathematics.Quaternion value)> track,
+        float t,
+        ref int cursorHint)
+    {
+        var span = CollectionsMarshal.AsSpan(track);
+        int len = span.Length;
+        if (len == 0)
+        {
+            cursorHint = 0;
+            return global::OpenTK.Mathematics.Quaternion.Identity;
+        }
+
+        int lo;
+        float spanDt;
+        float t0;
+        if (len >= 2)
+        {
+            int maxSeg = len - 2;
+            int h = cursorHint;
+            if ((uint)h <= (uint)maxSeg)
+            {
+                t0 = span[h].time;
+                if (t0 < t)
+                {
+                    float t1 = span[h + 1].time;
+                    if (t < t1)
+                    {
+                        spanDt = t1 - t0;
+                        float factorHit = spanDt > 1e-6f ? (t - t0) / spanDt : 0f;
+                        var aHit = span[h].value;
+                        var bHit = span[h + 1].value;
+                        var qHit = System.Numerics.Quaternion.Slerp(
+                            new System.Numerics.Quaternion(aHit.X, aHit.Y, aHit.Z, aHit.W),
+                            new System.Numerics.Quaternion(bHit.X, bHit.Y, bHit.Z, bHit.W),
+                            factorHit);
+                        return new global::OpenTK.Mathematics.Quaternion(qHit.X, qHit.Y, qHit.Z, qHit.W);
+                    }
+
+                    if (h < maxSeg && t1 < t)
+                    {
+                        float t2 = span[h + 2].time;
+                        if (t < t2)
+                        {
+                            cursorHint = h + 1;
+                            spanDt = t2 - t1;
+                            float factorNext = spanDt > 1e-6f ? (t - t1) / spanDt : 0f;
+                            var aNext = span[h + 1].value;
+                            var bNext = span[h + 2].value;
+                            var qNext = System.Numerics.Quaternion.Slerp(
+                                new System.Numerics.Quaternion(aNext.X, aNext.Y, aNext.Z, aNext.W),
+                                new System.Numerics.Quaternion(bNext.X, bNext.Y, bNext.Z, bNext.W),
+                                factorNext);
+                            return new global::OpenTK.Mathematics.Quaternion(qNext.X, qNext.Y, qNext.Z, qNext.W);
+                        }
+                    }
+                }
+                else if (h > 0 && t < t0)
+                {
+                    float tm1 = span[h - 1].time;
+                    if (tm1 < t)
+                    {
+                        cursorHint = h - 1;
+                        spanDt = t0 - tm1;
+                        float factorPrev = spanDt > 1e-6f ? (t - tm1) / spanDt : 0f;
+                        var aPrev = span[h - 1].value;
+                        var bPrev = span[h].value;
+                        var qPrev = System.Numerics.Quaternion.Slerp(
+                            new System.Numerics.Quaternion(aPrev.X, aPrev.Y, aPrev.Z, aPrev.W),
+                            new System.Numerics.Quaternion(bPrev.X, bPrev.Y, bPrev.Z, bPrev.W),
+                            factorPrev);
+                        return new global::OpenTK.Mathematics.Quaternion(qPrev.X, qPrev.Y, qPrev.Z, qPrev.W);
+                    }
+                }
+            }
+
+            if (t <= span[0].time)
+            {
+                cursorHint = 0;
+                return span[0].value;
+            }
+
+            if (t >= span[len - 1].time)
+            {
+                cursorHint = maxSeg;
+                return span[len - 1].value;
+            }
+
+            lo = BinarySearchSegment(span, t, maxSeg);
+            cursorHint = lo;
+            t0 = span[lo].time;
+            spanDt = span[lo + 1].time - t0;
+            float factor = spanDt > 1e-6f ? (t - t0) / spanDt : 0f;
+            var a = span[lo].value;
+            var b = span[lo + 1].value;
+            var q = System.Numerics.Quaternion.Slerp(
+                new System.Numerics.Quaternion(a.X, a.Y, a.Z, a.W),
+                new System.Numerics.Quaternion(b.X, b.Y, b.Z, b.W),
+                factor);
+            return new global::OpenTK.Mathematics.Quaternion(q.X, q.Y, q.Z, q.W);
+        }
+
+        cursorHint = 0;
+        return span[0].value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static float SampleFloatTrack(
+        List<(float time, float value)> track,
+        float t,
+        ref int cursorHint)
+    {
+        var span = CollectionsMarshal.AsSpan(track);
+        int len = span.Length;
+        if (len == 0)
+        {
+            cursorHint = 0;
+            return 0f;
+        }
+
+        if (len >= 2)
+        {
+            int maxSeg = len - 2;
+            int h = cursorHint;
+            if ((uint)h <= (uint)maxSeg)
+            {
+                float t0 = span[h].time;
+                if (t0 < t)
+                {
+                    float t1 = span[h + 1].time;
+                    if (t < t1)
+                    {
+                        float spanDtHit = t1 - t0;
+                        float factorHit = spanDtHit > 1e-6f ? (t - t0) / spanDtHit : 0f;
+                        float aHit = span[h].value;
+                        return aHit + (span[h + 1].value - aHit) * factorHit;
+                    }
+
+                    if (h < maxSeg && t1 < t)
+                    {
+                        float t2 = span[h + 2].time;
+                        if (t < t2)
+                        {
+                            cursorHint = h + 1;
+                            float spanDtNext = t2 - t1;
+                            float factorNext = spanDtNext > 1e-6f ? (t - t1) / spanDtNext : 0f;
+                            float aNext = span[h + 1].value;
+                            return aNext + (span[h + 2].value - aNext) * factorNext;
+                        }
+                    }
+                }
+                else if (h > 0 && t < t0)
+                {
+                    float tm1 = span[h - 1].time;
+                    if (tm1 < t)
+                    {
+                        cursorHint = h - 1;
+                        float spanDtPrev = t0 - tm1;
+                        float factorPrev = spanDtPrev > 1e-6f ? (t - tm1) / spanDtPrev : 0f;
+                        float aPrev = span[h - 1].value;
+                        return aPrev + (span[h].value - aPrev) * factorPrev;
+                    }
+                }
+            }
+
+            if (t <= span[0].time)
+            {
+                cursorHint = 0;
+                return span[0].value;
+            }
+
+            if (t >= span[len - 1].time)
+            {
+                cursorHint = maxSeg;
+                return span[len - 1].value;
+            }
+
+            int lo = BinarySearchSegment(span, t, maxSeg);
+            cursorHint = lo;
+            float baseT = span[lo].time;
+            float spanDt = span[lo + 1].time - baseT;
+            float factor = spanDt > 1e-6f ? (t - baseT) / spanDt : 0f;
+            float a = span[lo].value;
+            return a + (span[lo + 1].value - a) * factor;
+        }
+
+        cursorHint = 0;
+        return span[0].value;
+    }
+
+    internal static T SampleTrack<T>(List<(float time, T value)> track, float t, Func<T, T, float, T> blend)
+    {
+        var span = CollectionsMarshal.AsSpan(track);
+        if (span.Length == 1 || t <= span[0].time)
+        {
+            return span[0].value;
+        }
+
+        if (t >= span[^1].time)
+        {
+            return span[^1].value;
+        }
+
+        int hint = 0;
+        int lo = FindSegmentWithHint(span, t, ref hint);
+        var spanDt = span[lo + 1].time - span[lo].time;
+        var factor = spanDt > 1e-6f ? (t - span[lo].time) / spanDt : 0f;
+        return blend(span[lo].value, span[lo + 1].value, factor);
     }
 
     public void AddPosition(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 value)
     {
+        _denseCacheValid = false;
         if (time > MaxTime)
         {
             MaxTime = time;
@@ -81,6 +691,7 @@ internal sealed class AnimationTrackSet
 
     public void AddRotation(int boneIdx, float time, global::OpenTK.Mathematics.Quaternion value)
     {
+        _denseCacheValid = false;
         if (value.LengthSquared > 0)
         {
             value.Normalize();
@@ -101,6 +712,7 @@ internal sealed class AnimationTrackSet
 
     public void AddScale(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 value)
     {
+        _denseCacheValid = false;
         if (time > MaxTime)
         {
             MaxTime = time;
@@ -166,6 +778,8 @@ internal sealed class AnimationTrackSet
         {
             track.Sort((a, b) => a.time.CompareTo(b.time));
         }
+
+        BuildDenseCache();
     }
 }
 
@@ -174,6 +788,7 @@ internal sealed class AnimationScalarTrack
     private readonly List<(float time, float value)> _samples = new();
     private Func<float, float>? _evaluateCurve;
     private long _estimatedCurveBytes;
+    private int _lastSegmentHint;
 
     public bool HasSamples => _evaluateCurve != null || _samples.Count > 0;
     public float EndTime { get; private set; }
@@ -193,6 +808,7 @@ internal sealed class AnimationScalarTrack
     public void SetCurve(float endTime, Func<float, float> evaluateCurve, long estimatedCurveBytes)
     {
         _evaluateCurve = evaluateCurve;
+        _lastSegmentHint = 0;
         EndTime = endTime;
         if (estimatedCurveBytes > 0)
         {
@@ -221,10 +837,11 @@ internal sealed class AnimationScalarTrack
             return;
         }
 
+        _lastSegmentHint = 0;
         var times = Array.ConvertAll(keys, static key => key.time);
         SetCurve(times[^1], time =>
         {
-            int index = FrameTimelineClock.FindKeyframeIndex(times, time);
+            int index = FindKeyframeIndexWithHint(times, time, ref _lastSegmentHint);
             var left = keys[index];
             if (index >= keys.Length - 1 || time <= left.time)
             {
@@ -246,24 +863,82 @@ internal sealed class AnimationScalarTrack
                 const float unweightedTangent = 1f / 3f;
                 float outWeight = weightedOut ? left.outWeight : unweightedTangent;
                 float inWeight = weightedIn ? right.inWeight : unweightedTangent;
-                // The weights change both axes of the tangent handles. Find the point on the curve at this time.
+                float p1 = outWeight;
+                float p2 = 1f - inWeight;
+                // The weights change both axes of the tangent handles. Solve x(u) = t with Newton-Raphson
+                // and fall back to bisection when the derivative is tiny or a step exits the bracket.
                 float lower = 0f;
                 float upper = 1f;
-                for (int i = 0; i < 24; i++)
+                float u = Math.Clamp(t, 0f, 1f);
+                bool canUseNewton = float.IsFinite(p1) && float.IsFinite(p2) && p1 >= 0f && p1 <= 1f && p2 >= 0f && p2 <= 1f;
+                bool converged = false;
+                if (canUseNewton)
                 {
-                    float point = (lower + upper) * 0.5f;
-                    if (CubicBezier(0f, outWeight, 1f - inWeight, 1f, point) < t)
+                    for (int i = 0; i < 6; i++)
                     {
-                        lower = point;
-                    }
-                    else
-                    {
-                        upper = point;
+                        float s = 1f - u;
+                        float x = 3f * s * s * u * p1 + 3f * s * u * u * p2 + u * u * u;
+                        float err = x - t;
+                        if (err < 0f)
+                        {
+                            lower = u;
+                        }
+                        else
+                        {
+                            upper = u;
+                        }
+
+                        float dx = 3f * s * s * p1 + 6f * s * u * (p2 - p1) + 3f * u * u * (1f - p2);
+                        float absDx = MathF.Abs(dx);
+                        if (absDx <= 1e-6f)
+                        {
+                            break;
+                        }
+
+                        float step = err / dx;
+                        if (MathF.Abs(step) <= 5e-7f)
+                        {
+                            u = Math.Clamp(u - step, lower, upper);
+                            converged = true;
+                            break;
+                        }
+
+                        float next = u - step;
+                        if (next == u)
+                        {
+                            converged = true;
+                            break;
+                        }
+
+                        if (next <= lower || next >= upper)
+                        {
+                            break;
+                        }
+                        u = next;
                     }
                 }
 
+                if (!converged)
+                {
+                    for (int i = 0; i < 24 && upper - lower > 5e-7f; i++)
+                    {
+                        float point = (lower + upper) * 0.5f;
+                        float ps = 1f - point;
+                        float px = 3f * ps * ps * point * p1 + 3f * ps * point * point * p2 + point * point * point;
+                        if (px < t)
+                        {
+                            lower = point;
+                        }
+                        else
+                        {
+                            upper = point;
+                        }
+                    }
+                    u = (lower + upper) * 0.5f;
+                }
+
                 return CubicBezier(left.value, left.value + left.outSlope * span * outWeight,
-                    right.value - right.inSlope * span * inWeight, right.value, (lower + upper) * 0.5f);
+                    right.value - right.inSlope * span * inWeight, right.value, u);
             }
 
             float delta = right.value - left.value;
@@ -276,7 +951,61 @@ internal sealed class AnimationScalarTrack
 
     public float Sample(float time) => _evaluateCurve != null
         ? _evaluateCurve(time)
-        : AnimationTrackSet.SampleTrack(_samples, time, static (a, b, t) => a + (b - a) * t);
+        : AnimationTrackSet.SampleFloatTrack(_samples, time, ref _lastSegmentHint);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FindKeyframeIndexWithHint(float[] times, float time, ref int hint)
+    {
+        int n = times.Length;
+        if (n <= 1)
+        {
+            hint = 0;
+            return 0;
+        }
+
+        const double frameEpsilon = 1e-9;
+        double safeTime = double.IsFinite(time) && time > 0.0 ? time : 0.0;
+        double query = safeTime + frameEpsilon;
+        int maxSeg = n - 2;
+        int h = hint;
+        if ((uint)h <= (uint)maxSeg)
+        {
+            if (times[h] <= query)
+            {
+                if (query < times[h + 1])
+                {
+                    return h;
+                }
+
+                if (h < maxSeg && times[h + 1] <= query && query < times[h + 2])
+                {
+                    hint = h + 1;
+                    return h + 1;
+                }
+            }
+            else if (h > 0 && times[h - 1] <= query && query < times[h])
+            {
+                hint = h - 1;
+                return h - 1;
+            }
+        }
+
+        if (safeTime < times[0])
+        {
+            hint = 0;
+            return 0;
+        }
+
+        if (times[n - 1] <= query)
+        {
+            hint = n - 1;
+            return n - 1;
+        }
+
+        int resolved = FrameTimelineClock.FindKeyframeIndex(times, time);
+        hint = Math.Clamp(resolved, 0, maxSeg);
+        return resolved;
+    }
 
     private static float CubicBezier(float start, float fromControl, float toControl, float end, float t)
     {
@@ -924,69 +1653,6 @@ internal static class MeshPreviewAnimationEvaluator
             return false;
         }
 
-        static int FindKeyframeSegmentIndex<T>(List<(float time, T value)> track, float t)
-        {
-            int lo = 0;
-            int hi = track.Count - 2;
-            while (lo <= hi)
-            {
-                int mid = (lo + hi) >>> 1;
-                if (track[mid + 1].time < t)
-                {
-                    lo = mid + 1;
-                }
-                else if (track[mid].time > t)
-                {
-                    hi = mid - 1;
-                }
-                else
-                {
-                    return mid;
-                }
-            }
-
-            return Math.Clamp(lo, 0, track.Count - 2);
-        }
-
-        global::OpenTK.Mathematics.Vector3 EvaluatePos(int meshBoneIdx, float t)
-        {
-            if (!posTracks.TryGetValue(meshBoneIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Vector3.Zero;
-            if (track.Count == 1) return track[0].value;
-            if (t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-
-            var idx = FindKeyframeSegmentIndex(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Vector3.Lerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
-        global::OpenTK.Mathematics.Quaternion EvaluateRot(int meshBoneIdx, float t)
-        {
-            if (!rotTracks.TryGetValue(meshBoneIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Quaternion.Identity;
-            if (track.Count == 1) return track[0].value;
-            if (t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-
-            var idx = FindKeyframeSegmentIndex(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Quaternion.Slerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
-        global::OpenTK.Mathematics.Vector3 EvaluateScale(int meshBoneIdx, float t)
-        {
-            if (!scaleTracks.TryGetValue(meshBoneIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Vector3.One;
-            if (track.Count == 1) return track[0].value;
-            if (t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-
-            var idx = FindKeyframeSegmentIndex(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Vector3.Lerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
         var bindPoses = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
         for (var i = 0; i < meshBoneCount; i++)
         {
@@ -995,6 +1661,9 @@ internal static class MeshPreviewAnimationEvaluator
         }
 
         var restLocals = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
+        var restLocalPos = new global::OpenTK.Mathematics.Vector3[meshBoneCount];
+        var restLocalRot = new global::OpenTK.Mathematics.Quaternion[meshBoneCount];
+        var restLocalScale = new global::OpenTK.Mathematics.Vector3[meshBoneCount];
         for (var i = 0; i < meshBoneCount; i++)
         {
             var skelIdx = meshBoneToSkelNode != null && i < meshBoneToSkelNode.Length
@@ -1003,17 +1672,24 @@ internal static class MeshPreviewAnimationEvaluator
             if (avatarDefaultPose != null && skelIdx >= 0 && skelIdx < avatarDefaultPose.Length)
             {
                 var xform = avatarDefaultPose[skelIdx];
+                restLocalPos[i] = MeshPreviewSkeletonBuilder.ToOtkVector3(xform.t);
+                restLocalRot[i] = MeshPreviewSkeletonBuilder.ToOtkQuaternion(xform.q);
+                restLocalScale[i] = MeshPreviewSkeletonBuilder.ToOtkVector3(xform.s);
                 restLocals[i] = MeshPreviewSkeletonBuilder.CreateLocalMatrix(
-                    MeshPreviewSkeletonBuilder.ToOtkVector3(xform.t),
-                    MeshPreviewSkeletonBuilder.ToOtkQuaternion(xform.q),
-                    MeshPreviewSkeletonBuilder.ToOtkVector3(xform.s));
+                    restLocalPos[i],
+                    restLocalRot[i],
+                    restLocalScale[i]);
             }
             else
             {
                 var pIdx = meshParentIndices[i];
-                restLocals[i] = pIdx >= 0 && pIdx < meshBoneCount
+                var localMat = pIdx >= 0 && pIdx < meshBoneCount
                     ? bindPoseInverses[i] * bindPoses[pIdx]
                     : bindPoseInverses[i];
+                restLocals[i] = localMat;
+                restLocalPos[i] = localMat.ExtractTranslation();
+                restLocalRot[i] = localMat.ExtractRotation();
+                restLocalScale[i] = localMat.ExtractScale();
             }
         }
 
@@ -1046,7 +1722,7 @@ internal static class MeshPreviewAnimationEvaluator
                 continue;
             }
 
-            var restLocalPosition = restLocals[boneIdx].ExtractTranslation();
+            var restLocalPosition = restLocalPos[boneIdx];
             if (item.Value.Any(x => !MeshPreviewSkeletonBuilder.IsFiniteVector(x.value) || (x.value - restLocalPosition).Length > localPositionLimit))
             {
                 posTracks.Remove(boneIdx);
@@ -1084,6 +1760,42 @@ internal static class MeshPreviewAnimationEvaluator
             ? Math.Max(1, (int)Math.Ceiling(maxTime * sampleRate))
             : Math.Max(1, (int)(maxTime * sampleRate));
 
+        var densePosTracks = BuildDenseTrackArray(posTracks, meshBoneCount);
+        var denseRotTracks = BuildDenseTrackArray(rotTracks, meshBoneCount);
+        var denseScaleTracks = BuildDenseTrackArray(scaleTracks, meshBoneCount);
+        var posCursors = new int[meshBoneCount];
+        var rotCursors = new int[meshBoneCount];
+        var scaleCursors = new int[meshBoneCount];
+        var modelMatrices = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
+        var modelResolved = new bool[meshBoneCount];
+        var modelVisiting = new bool[meshBoneCount];
+        var restWorldMatrices = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
+        var restWorldPositions = new global::OpenTK.Mathematics.Vector3[meshBoneCount];
+        var restResolved = new bool[meshBoneCount];
+        var boneAnimated = ComputeSubtreeAnimatedMask(meshBoneCount, meshParentIndices, densePosTracks, denseRotTracks, denseScaleTracks);
+
+        global::OpenTK.Mathematics.Matrix4 GetRestWorldMatrix(int bIdx)
+        {
+            if (restResolved[bIdx])
+            {
+                return restWorldMatrices[bIdx];
+            }
+
+            restResolved[bIdx] = true;
+            var pIdx = meshParentIndices[bIdx];
+            var world = pIdx >= 0 && pIdx != bIdx && pIdx < meshBoneCount
+                ? restLocals[bIdx] * GetRestWorldMatrix(pIdx)
+                : restLocals[bIdx];
+            restWorldMatrices[bIdx] = world;
+            restWorldPositions[bIdx] = world.ExtractTranslation();
+            return world;
+        }
+
+        for (var i = 0; i < meshBoneCount; i++)
+        {
+            GetRestWorldMatrix(i);
+        }
+
         allFrames = new global::OpenTK.Mathematics.Vector3[frameCount][];
         allBoneMatrices = new global::OpenTK.Mathematics.Matrix4[frameCount][];
         for (var f = 0; f < frameCount; f++)
@@ -1091,45 +1803,65 @@ internal static class MeshPreviewAnimationEvaluator
             var t = f / sampleRate;
             var framePositions = new global::OpenTK.Mathematics.Vector3[meshBoneCount];
             var frameMatrices = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
-            var modelMatrices = new global::OpenTK.Mathematics.Matrix4?[meshBoneCount];
+            Array.Clear(modelResolved, 0, meshBoneCount);
+            Array.Clear(modelVisiting, 0, meshBoneCount);
 
             global::OpenTK.Mathematics.Matrix4 GetModelMatrix(int bIdx)
             {
-                if (modelMatrices[bIdx] is global::OpenTK.Mathematics.Matrix4 cached)
+                if (modelResolved[bIdx])
                 {
-                    return cached;
+                    return modelMatrices[bIdx];
                 }
 
-                var localMat = restLocals[bIdx];
-                var hasPos = posTracks.ContainsKey(bIdx);
-                var hasRot = rotTracks.ContainsKey(bIdx);
-                var hasScale = scaleTracks.ContainsKey(bIdx);
-
-                if (hasPos || hasRot || hasScale)
+                if (!boneAnimated[bIdx])
                 {
-                    var pos = hasPos ? EvaluatePos(bIdx, t) : localMat.ExtractTranslation();
-                    var rot = hasRot ? EvaluateRot(bIdx, t) : localMat.ExtractRotation();
-                    var scale = hasScale ? EvaluateScale(bIdx, t) : localMat.ExtractScale();
+                    modelMatrices[bIdx] = restWorldMatrices[bIdx];
+                    modelResolved[bIdx] = true;
+                    return modelMatrices[bIdx];
+                }
+
+                if (modelVisiting[bIdx])
+                {
+                    return restLocals[bIdx];
+                }
+
+                modelVisiting[bIdx] = true;
+                var localMat = restLocals[bIdx];
+                var pTrack = densePosTracks[bIdx];
+                var rTrack = denseRotTracks[bIdx];
+                var sTrack = denseScaleTracks[bIdx];
+                if (pTrack != null || rTrack != null || sTrack != null)
+                {
+                    var pos = pTrack != null ? AnimationTrackSet.SampleVec3Track(pTrack, t, ref posCursors[bIdx]) : restLocalPos[bIdx];
+                    var rot = rTrack != null ? AnimationTrackSet.SampleQuatTrack(rTrack, t, ref rotCursors[bIdx]) : restLocalRot[bIdx];
+                    var scale = sTrack != null ? AnimationTrackSet.SampleVec3Track(sTrack, t, ref scaleCursors[bIdx]) : restLocalScale[bIdx];
                     localMat = MeshPreviewSkeletonBuilder.CreateLocalMatrix(pos, rot, scale);
                 }
 
                 var pIdx = meshParentIndices[bIdx];
-                if (pIdx >= 0 && pIdx != bIdx && pIdx < meshBoneCount)
-                {
-                    var worldMat = localMat * GetModelMatrix(pIdx);
-                    modelMatrices[bIdx] = worldMat;
-                    return worldMat;
-                }
+                var worldMat = pIdx >= 0 && pIdx != bIdx && pIdx < meshBoneCount
+                    ? localMat * GetModelMatrix(pIdx)
+                    : localMat;
 
-                modelMatrices[bIdx] = localMat;
-                return localMat;
+                modelVisiting[bIdx] = false;
+                modelMatrices[bIdx] = worldMat;
+                modelResolved[bIdx] = true;
+                return worldMat;
             }
 
             for (var meshBoneIdx = 0; meshBoneIdx < meshBoneCount; meshBoneIdx++)
             {
-                var mat = GetModelMatrix(meshBoneIdx);
-                framePositions[meshBoneIdx] = mat.ExtractTranslation();
-                frameMatrices[meshBoneIdx] = mat;
+                if (!boneAnimated[meshBoneIdx])
+                {
+                    frameMatrices[meshBoneIdx] = restWorldMatrices[meshBoneIdx];
+                    framePositions[meshBoneIdx] = restWorldPositions[meshBoneIdx];
+                }
+                else
+                {
+                    var mat = GetModelMatrix(meshBoneIdx);
+                    framePositions[meshBoneIdx] = mat.ExtractTranslation();
+                    frameMatrices[meshBoneIdx] = mat;
+                }
             }
 
             allFrames[f] = framePositions;
@@ -1237,63 +1969,6 @@ internal static class MeshPreviewAnimationEvaluator
         {
             reason = "No Avatar skeleton nodes available for frame generation.";
             return false;
-        }
-
-        static int FindSegment<T>(List<(float time, T value)> track, float t)
-        {
-            int lo = 0;
-            int hi = track.Count - 2;
-            while (lo <= hi)
-            {
-                int mid = (lo + hi) >>> 1;
-                if (track[mid + 1].time < t)
-                {
-                    lo = mid + 1;
-                }
-                else if (track[mid].time > t)
-                {
-                    hi = mid - 1;
-                }
-                else
-                {
-                    return mid;
-                }
-            }
-
-            return Math.Clamp(lo, 0, track.Count - 2);
-        }
-
-        global::OpenTK.Mathematics.Vector3 EvalPos(int nodeIdx, float t)
-        {
-            if (!posTracks.TryGetValue(nodeIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Vector3.Zero;
-            if (track.Count == 1 || t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-            var idx = FindSegment(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Vector3.Lerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
-        global::OpenTK.Mathematics.Quaternion EvalRot(int nodeIdx, float t)
-        {
-            if (!rotTracks.TryGetValue(nodeIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Quaternion.Identity;
-            if (track.Count == 1 || t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-            var idx = FindSegment(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Quaternion.Slerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
-        global::OpenTK.Mathematics.Vector3 EvalScale(int nodeIdx, float t)
-        {
-            if (!scaleTracks.TryGetValue(nodeIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Vector3.One;
-            if (track.Count == 1 || t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-            var idx = FindSegment(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Vector3.Lerp(track[idx].value, track[idx + 1].value, factor);
         }
 
         var avatarParents = skeleton.AvatarParentIndices;
@@ -1473,27 +2148,88 @@ internal static class MeshPreviewAnimationEvaluator
         allFrames = new global::OpenTK.Mathematics.Vector3[frameCount][];
         allBoneMatrices = new global::OpenTK.Mathematics.Matrix4[frameCount][];
 
-        var hasPosMask = new bool[skelCount];
-        var hasRotMask = new bool[skelCount];
-        var hasScaleMask = new bool[skelCount];
-        foreach (var k in posTracks.Keys) if ((uint)k < (uint)skelCount) hasPosMask[k] = true;
-        foreach (var k in rotTracks.Keys) if ((uint)k < (uint)skelCount) hasRotMask[k] = true;
-        foreach (var k in scaleTracks.Keys) if ((uint)k < (uint)skelCount) hasScaleMask[k] = true;
+        var densePosTracks = BuildDenseTrackArray(posTracks, skelCount);
+        var denseRotTracks = BuildDenseTrackArray(rotTracks, skelCount);
+        var denseScaleTracks = BuildDenseTrackArray(scaleTracks, skelCount);
+        var posCursors = new int[skelCount];
+        var rotCursors = new int[skelCount];
+        var scaleCursors = new int[skelCount];
+        var skelAnimated = ComputeSubtreeAnimatedMask(skelCount, avatarParents, densePosTracks, denseRotTracks, denseScaleTracks);
 
-        var skelWorldMatrices = new global::OpenTK.Mathematics.Matrix4?[skelCount];
+        var skelRestWorldVals = new global::OpenTK.Mathematics.Matrix4[skelCount];
+        for (var s = 0; s < skelCount; s++)
+        {
+            skelRestWorldVals[s] = GetSkelRestWorld(s);
+        }
+
+        var skelWorldMatrices = new global::OpenTK.Mathematics.Matrix4[skelCount];
+        var skelResolved = new bool[skelCount];
         var visiting = new bool[skelCount];
+        var meshResolved = new bool[meshBoneCount];
+
+        var meshBoneAnimated = new bool[meshBoneCount];
+        var meshRestWorldVals = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
+        var meshRestWorldPos = new global::OpenTK.Mathematics.Vector3[meshBoneCount];
+        var meshRestResolved = new bool[meshBoneCount];
+        global::OpenTK.Mathematics.Matrix4 GetMeshRestWorld(int mb)
+        {
+            if (meshRestResolved[mb])
+            {
+                return meshRestWorldVals[mb];
+            }
+
+            meshRestResolved[mb] = true;
+            var skelIdx = mb < skeleton.MeshBoneToSkelNode.Length ? skeleton.MeshBoneToSkelNode[mb] : -1;
+            global::OpenTK.Mathematics.Matrix4 mat;
+            if (skelIdx >= 0 && skelIdx < skelCount)
+            {
+                mat = skelRestWorldVals[skelIdx];
+                meshBoneAnimated[mb] = skelAnimated[skelIdx];
+            }
+            else
+            {
+                var localMat = unmappedMeshRestLocals != null ? unmappedMeshRestLocals[mb] : skeleton.BindPoseInverses[mb];
+                var pIdx = skeleton.MeshParentIndices[mb];
+                if (pIdx >= 0 && pIdx != mb && pIdx < meshBoneCount)
+                {
+                    mat = localMat * GetMeshRestWorld(pIdx);
+                    meshBoneAnimated[mb] = meshBoneAnimated[pIdx];
+                }
+                else
+                {
+                    mat = localMat;
+                }
+            }
+
+            meshRestWorldVals[mb] = mat;
+            meshRestWorldPos[mb] = mat.ExtractTranslation();
+            return mat;
+        }
+
+        for (var mb = 0; mb < meshBoneCount; mb++)
+        {
+            GetMeshRestWorld(mb);
+        }
 
         for (var f = 0; f < frameCount; f++)
         {
             var t = f / sampleRate;
-            Array.Clear(skelWorldMatrices, 0, skelCount);
+            Array.Clear(skelResolved, 0, skelCount);
             Array.Clear(visiting, 0, skelCount);
+            Array.Clear(meshResolved, 0, meshBoneCount);
 
             global::OpenTK.Mathematics.Matrix4 GetSkelModelMatrix(int sIdx)
             {
-                if (skelWorldMatrices[sIdx] is global::OpenTK.Mathematics.Matrix4 cached)
+                if (skelResolved[sIdx])
                 {
-                    return cached;
+                    return skelWorldMatrices[sIdx];
+                }
+
+                if (!skelAnimated[sIdx])
+                {
+                    skelWorldMatrices[sIdx] = skelRestWorldVals[sIdx];
+                    skelResolved[sIdx] = true;
+                    return skelWorldMatrices[sIdx];
                 }
 
                 if (visiting[sIdx])
@@ -1503,14 +2239,14 @@ internal static class MeshPreviewAnimationEvaluator
 
                 visiting[sIdx] = true;
                 var localMat = skelRestLocals[sIdx];
-                var hasPos = hasPosMask[sIdx];
-                var hasRot = hasRotMask[sIdx];
-                var hasScale = hasScaleMask[sIdx];
-                if (hasPos || hasRot || hasScale)
+                var pTrack = densePosTracks[sIdx];
+                var rTrack = denseRotTracks[sIdx];
+                var sTrack = denseScaleTracks[sIdx];
+                if (pTrack != null || rTrack != null || sTrack != null)
                 {
-                    var pos = hasPos ? EvalPos(sIdx, t) : skelRestPos[sIdx];
-                    var rot = hasRot ? EvalRot(sIdx, t) : skelRestRot[sIdx];
-                    var scale = hasScale ? EvalScale(sIdx, t) : skelRestScale[sIdx];
+                    var pos = pTrack != null ? AnimationTrackSet.SampleVec3Track(pTrack, t, ref posCursors[sIdx]) : skelRestPos[sIdx];
+                    var rot = rTrack != null ? AnimationTrackSet.SampleQuatTrack(rTrack, t, ref rotCursors[sIdx]) : skelRestRot[sIdx];
+                    var scale = sTrack != null ? AnimationTrackSet.SampleVec3Track(sTrack, t, ref scaleCursors[sIdx]) : skelRestScale[sIdx];
                     localMat = MeshPreviewSkeletonBuilder.CreateLocalMatrix(pos, rot, scale);
                 }
 
@@ -1521,17 +2257,25 @@ internal static class MeshPreviewAnimationEvaluator
 
                 visiting[sIdx] = false;
                 skelWorldMatrices[sIdx] = worldMat;
+                skelResolved[sIdx] = true;
                 return worldMat;
             }
 
             var framePositions = new global::OpenTK.Mathematics.Vector3[meshBoneCount];
             var frameMatrices = new global::OpenTK.Mathematics.Matrix4[meshBoneCount];
-            var meshResolved = new bool[meshBoneCount];
 
             global::OpenTK.Mathematics.Matrix4 GetMeshBoneMatrix(int mb)
             {
                 if (meshResolved[mb])
                 {
+                    return frameMatrices[mb];
+                }
+
+                if (!meshBoneAnimated[mb])
+                {
+                    frameMatrices[mb] = meshRestWorldVals[mb];
+                    framePositions[mb] = meshRestWorldPos[mb];
+                    meshResolved[mb] = true;
                     return frameMatrices[mb];
                 }
 
@@ -1743,63 +2487,6 @@ internal static class MeshPreviewAnimationEvaluator
             return false;
         }
 
-        static int FindSegment<T>(List<(float time, T value)> track, float t)
-        {
-            int lo = 0;
-            int hi = track.Count - 2;
-            while (lo <= hi)
-            {
-                int mid = (lo + hi) >>> 1;
-                if (track[mid + 1].time < t)
-                {
-                    lo = mid + 1;
-                }
-                else if (track[mid].time > t)
-                {
-                    hi = mid - 1;
-                }
-                else
-                {
-                    return mid;
-                }
-            }
-
-            return Math.Clamp(lo, 0, track.Count - 2);
-        }
-
-        global::OpenTK.Mathematics.Vector3 EvalPos(int nodeIdx, float t)
-        {
-            if (!posTracks.TryGetValue(nodeIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Vector3.Zero;
-            if (track.Count == 1 || t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-            var idx = FindSegment(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Vector3.Lerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
-        global::OpenTK.Mathematics.Quaternion EvalRot(int nodeIdx, float t)
-        {
-            if (!rotTracks.TryGetValue(nodeIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Quaternion.Identity;
-            if (track.Count == 1 || t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-            var idx = FindSegment(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Quaternion.Slerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
-        global::OpenTK.Mathematics.Vector3 EvalScale(int nodeIdx, float t)
-        {
-            if (!scaleTracks.TryGetValue(nodeIdx, out var track) || track.Count == 0) return global::OpenTK.Mathematics.Vector3.One;
-            if (track.Count == 1 || t <= track[0].time) return track[0].value;
-            if (t >= track[^1].time) return track[^1].value;
-            var idx = FindSegment(track, t);
-            var span = track[idx + 1].time - track[idx].time;
-            var factor = span > 1e-6f ? (t - track[idx].time) / span : 0f;
-            return global::OpenTK.Mathematics.Vector3.Lerp(track[idx].value, track[idx + 1].value, factor);
-        }
-
         var avatarParents = skeleton.ParentIndices;
         var skelRestPos = skeleton.RestLocalPositions;
         var skelRestRot = skeleton.RestLocalRotations;
@@ -1902,27 +2589,36 @@ internal static class MeshPreviewAnimationEvaluator
         allNodeFrames = new global::OpenTK.Mathematics.Vector3[frameCount][];
         allNodeWorldMatrices = new global::OpenTK.Mathematics.Matrix4[frameCount][];
 
-        var hasPosMask = new bool[skelCount];
-        var hasRotMask = new bool[skelCount];
-        var hasScaleMask = new bool[skelCount];
-        foreach (var k in posTracks.Keys) if ((uint)k < (uint)skelCount) hasPosMask[k] = true;
-        foreach (var k in rotTracks.Keys) if ((uint)k < (uint)skelCount) hasRotMask[k] = true;
-        foreach (var k in scaleTracks.Keys) if ((uint)k < (uint)skelCount) hasScaleMask[k] = true;
+        var densePosTracks = BuildDenseTrackArray(posTracks, skelCount);
+        var denseRotTracks = BuildDenseTrackArray(rotTracks, skelCount);
+        var denseScaleTracks = BuildDenseTrackArray(scaleTracks, skelCount);
+        var posCursors = new int[skelCount];
+        var rotCursors = new int[skelCount];
+        var scaleCursors = new int[skelCount];
+        var skelAnimated = ComputeSubtreeAnimatedMask(skelCount, avatarParents, densePosTracks, denseRotTracks, denseScaleTracks);
 
-        var skelWorldCache = new global::OpenTK.Mathematics.Matrix4?[skelCount];
+        var skelWorldCache = new global::OpenTK.Mathematics.Matrix4[skelCount];
+        var skelResolved = new bool[skelCount];
         var visiting = new bool[skelCount];
 
         for (var f = 0; f < frameCount; f++)
         {
             var t = f / sampleRate;
-            Array.Clear(skelWorldCache, 0, skelCount);
+            Array.Clear(skelResolved, 0, skelCount);
             Array.Clear(visiting, 0, skelCount);
 
             global::OpenTK.Mathematics.Matrix4 GetSkelModelMatrix(int sIdx)
             {
-                if (skelWorldCache[sIdx] is global::OpenTK.Mathematics.Matrix4 cached)
+                if (skelResolved[sIdx])
                 {
-                    return cached;
+                    return skelWorldCache[sIdx];
+                }
+
+                if (!skelAnimated[sIdx])
+                {
+                    skelWorldCache[sIdx] = skelRestWorlds[sIdx];
+                    skelResolved[sIdx] = true;
+                    return skelWorldCache[sIdx];
                 }
 
                 if (visiting[sIdx])
@@ -1932,14 +2628,14 @@ internal static class MeshPreviewAnimationEvaluator
 
                 visiting[sIdx] = true;
                 var localMat = skelRestLocals[sIdx];
-                var hasPos = hasPosMask[sIdx];
-                var hasRot = hasRotMask[sIdx];
-                var hasScale = hasScaleMask[sIdx];
-                if (hasPos || hasRot || hasScale)
+                var pTrack = densePosTracks[sIdx];
+                var rTrack = denseRotTracks[sIdx];
+                var sTrack = denseScaleTracks[sIdx];
+                if (pTrack != null || rTrack != null || sTrack != null)
                 {
-                    var pos = hasPos ? EvalPos(sIdx, t) : skelRestPos[sIdx];
-                    var rot = hasRot ? EvalRot(sIdx, t) : skelRestRot[sIdx];
-                    var scale = hasScale ? EvalScale(sIdx, t) : skelRestScale[sIdx];
+                    var pos = pTrack != null ? AnimationTrackSet.SampleVec3Track(pTrack, t, ref posCursors[sIdx]) : skelRestPos[sIdx];
+                    var rot = rTrack != null ? AnimationTrackSet.SampleQuatTrack(rTrack, t, ref rotCursors[sIdx]) : skelRestRot[sIdx];
+                    var scale = sTrack != null ? AnimationTrackSet.SampleVec3Track(sTrack, t, ref scaleCursors[sIdx]) : skelRestScale[sIdx];
                     localMat = MeshPreviewSkeletonBuilder.CreateLocalMatrix(pos, rot, scale);
                 }
 
@@ -1950,6 +2646,7 @@ internal static class MeshPreviewAnimationEvaluator
 
                 visiting[sIdx] = false;
                 skelWorldCache[sIdx] = worldMat;
+                skelResolved[sIdx] = true;
                 return worldMat;
             }
 
@@ -1957,9 +2654,17 @@ internal static class MeshPreviewAnimationEvaluator
             var frameMatrices = new global::OpenTK.Mathematics.Matrix4[skelCount];
             for (var s = 0; s < skelCount; s++)
             {
-                var mat = GetSkelModelMatrix(s);
-                frameMatrices[s] = mat;
-                framePositions[s] = mat.ExtractTranslation();
+                if (!skelAnimated[s])
+                {
+                    frameMatrices[s] = skelRestWorlds[s];
+                    framePositions[s] = skelRestWorldPositions[s];
+                }
+                else
+                {
+                    var mat = GetSkelModelMatrix(s);
+                    frameMatrices[s] = mat;
+                    framePositions[s] = mat.ExtractTranslation();
+                }
             }
 
             allNodeFrames[f] = framePositions;
@@ -2033,5 +2738,68 @@ internal static class MeshPreviewAnimationEvaluator
         }
 
         return true;
+    }
+
+    private static List<(float time, T value)>?[] BuildDenseTrackArray<T>(
+        Dictionary<int, List<(float time, T value)>> tracks,
+        int nodeCount)
+    {
+        var arr = new List<(float time, T value)>?[nodeCount];
+        foreach (var (k, v) in tracks)
+        {
+            if ((uint)k < (uint)nodeCount && v.Count > 0)
+            {
+                arr[k] = v;
+            }
+        }
+        return arr;
+    }
+
+    private static bool[] ComputeSubtreeAnimatedMask(
+        int nodeCount,
+        int[] parents,
+        List<(float time, global::OpenTK.Mathematics.Vector3 value)>?[] posTracks,
+        List<(float time, global::OpenTK.Mathematics.Quaternion value)>?[] rotTracks,
+        List<(float time, global::OpenTK.Mathematics.Vector3 value)>?[] scaleTracks)
+    {
+        var animated = new bool[nodeCount];
+        var resolved = new bool[nodeCount];
+        var visiting = new bool[nodeCount];
+
+        bool IsAnimated(int idx)
+        {
+            if (resolved[idx])
+            {
+                return animated[idx];
+            }
+
+            if (visiting[idx])
+            {
+                return false;
+            }
+
+            visiting[idx] = true;
+            bool result = posTracks[idx] != null || rotTracks[idx] != null || scaleTracks[idx] != null;
+            if (!result)
+            {
+                int p = idx < parents.Length ? parents[idx] : -1;
+                if (p >= 0 && p != idx && p < nodeCount)
+                {
+                    result = IsAnimated(p);
+                }
+            }
+
+            visiting[idx] = false;
+            animated[idx] = result;
+            resolved[idx] = true;
+            return result;
+        }
+
+        for (int i = 0; i < nodeCount; i++)
+        {
+            IsAnimated(i);
+        }
+
+        return animated;
     }
 }

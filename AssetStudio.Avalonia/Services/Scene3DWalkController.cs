@@ -1727,7 +1727,9 @@ public sealed class Scene3DWalkController
             _cameraPivotYInitialized = true;
         }
         var pivot = new Vector3(_feetPosition.X, _smoothedCameraPivotY, _feetPosition.Z);
-        float targetArm = EvaluateSpringArmCollisionDistance(pivot, -CameraForward, _config.SafeThirdPersonDistance(), index, filter);
+        var forward = CameraForward;
+        float desiredDist = _config.SafeThirdPersonDistance();
+        float targetArm = EvaluateSpringArmCollisionDistance(pivot, -forward, desiredDist, index, filter);
         _lastTargetSpringArmDistance = targetArm;
         if (!_springArmInitialized || targetArm < _currentSpringArmDistance)
         {
@@ -1743,6 +1745,24 @@ public sealed class Scene3DWalkController
                 _currentSpringArmDistance = targetArm;
             }
         }
+
+        // Populate the camera pose cache so the immediately following ComputeCameraPose() reuses these raycasts.
+        _cameraPoseCacheMisses++;
+        _cachedCameraPoseVersion = _cameraPoseStateVersion;
+        _cachedCameraPoseIndex = index;
+        _cachedCameraPoseBubbleVersion = index?.VisualMeshBubbleVersion ?? 0;
+        _cachedCameraPoseHasColliders = index is { HasAnyColliders: true };
+        _cachedCameraPoseFilter = filter;
+        _cachedCameraPoseIsThirdPerson = true;
+        _cachedCameraPoseThirdPersonDist = desiredDist;
+        _cachedCameraPoseThirdPersonHeightOffset = _config.ThirdPersonHeightOffset;
+        _cachedCameraPoseThirdPersonCameraRadius = _config.ThirdPersonCameraRadius;
+        _cachedCameraPoseHeight = _config.Height;
+        _cachedCameraPoseEyeHeightRatio = _config.EyeHeightRatio;
+        _cachedCameraPoseEye = pivot - forward * _currentSpringArmDistance;
+        _cachedCameraPoseTarget = pivot;
+        _cachedCameraPoseForward = forward;
+        _cameraPoseCacheValid = true;
     }
 
     private void StepSingleSubstep(

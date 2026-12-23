@@ -841,8 +841,26 @@ namespace AssetStudio.Avalonia
         private bool flyAltHeld;
         private bool walkJumpPending;
         private global::Avalonia.Threading.DispatcherTimer? sceneFlyTimer;
+        private sealed class SceneFlyRafSession
+        {
+            private readonly MeshPreviewControl _owner;
+            private readonly WeakReference<TopLevel> _topLevel;
+            public readonly Action<TimeSpan> Callback;
+            public bool InFlight;
+
+            public SceneFlyRafSession(MeshPreviewControl owner, TopLevel topLevel)
+            {
+                _owner = owner;
+                _topLevel = new WeakReference<TopLevel>(topLevel);
+                Callback = _ => _owner.OnSceneFlyRafSessionFrame(this);
+            }
+
+            public bool Matches(TopLevel topLevel)
+                => _topLevel.TryGetTarget(out var current) && ReferenceEquals(current, topLevel);
+        }
+
         private bool sceneFlyLoopActive;
-        private long sceneFlyScheduledRafGeneration;
+        private SceneFlyRafSession? sceneFlyRafSession;
         private long sceneFlyLoopGeneration = 1;
         private long sceneFlyLastTickTimestamp;
         private long sceneFlyLastSteppedTimestamp;
@@ -877,11 +895,23 @@ namespace AssetStudio.Avalonia
                     sceneFlyTimer.Stop();
                 }
 
-                long generation = sceneFlyLoopGeneration;
-                if (sceneFlyScheduledRafGeneration != generation)
+                if (sceneFlyRafSession == null || !sceneFlyRafSession.Matches(topLevel))
                 {
-                    sceneFlyScheduledRafGeneration = generation;
-                    topLevel.RequestAnimationFrame(_ => OnSceneFlyAnimationFrame(generation));
+                    sceneFlyRafSession = new SceneFlyRafSession(this, topLevel);
+                }
+
+                if (!sceneFlyRafSession.InFlight)
+                {
+                    sceneFlyRafSession.InFlight = true;
+                    try
+                    {
+                        topLevel.RequestAnimationFrame(sceneFlyRafSession.Callback);
+                    }
+                    catch
+                    {
+                        sceneFlyRafSession.InFlight = false;
+                        throw;
+                    }
                 }
                 return;
             }
@@ -902,18 +932,39 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            base.OnAttachedToVisualTree(e);
+            if (sceneFlyLoopActive)
+            {
+                ScheduleNextSceneFlyFrame();
+            }
+        }
+
+        protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            sceneFlyRafSession = null;
+            base.OnDetachedFromVisualTree(e);
+        }
+
+        private void OnSceneFlyRafSessionFrame(SceneFlyRafSession session)
+        {
+            session.InFlight = false;
+            if (!ReferenceEquals(session, sceneFlyRafSession) || !sceneFlyLoopActive)
+            {
+                return;
+            }
+
+            OnSceneFlyAnimationFrame(sceneFlyLoopGeneration);
+        }
+
         private void OnSceneFlyAnimationFrame(long generation)
         {
             if (!sceneFlyLoopActive || generation != sceneFlyLoopGeneration)
             {
-                if (sceneFlyScheduledRafGeneration == generation)
-                {
-                    sceneFlyScheduledRafGeneration = 0;
-                }
                 return;
             }
 
-            sceneFlyScheduledRafGeneration = 0;
             StepSceneFlyFrame(invokedFromHost: false);
             if (sceneFlyLoopActive && generation == sceneFlyLoopGeneration)
             {
@@ -934,7 +985,6 @@ namespace AssetStudio.Avalonia
         private void StopSceneFlyTimer()
         {
             sceneFlyLoopActive = false;
-            sceneFlyScheduledRafGeneration = 0;
             sceneFlyLoopGeneration++;
             sceneFlyLastSteppedTimestamp = 0;
             pressedFlyKeys.Clear();
@@ -1273,8 +1323,7 @@ namespace AssetStudio.Avalonia
                 }
                 else if (e.Key == Key.N)
                 {
-                    normalMode = normalMode == 0 ? 1 : 0;
-                    vao = 0;
+                    NormalMode = normalMode == 0 ? 1 : 0;
                     InvalidatePreviewCamera();
                     DisplayOptionsChanged?.Invoke();
                     e.Handled = true;

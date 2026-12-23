@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -228,53 +229,61 @@ public sealed class Scene3DFlatLbvh
             _orderedSlots = new int[standardCount];
         }
 
-        var mortonCodes = new uint[standardCount];
-        var scratchCodes = new uint[standardCount];
-        var scratchSlots = new int[standardCount];
-
-        float extX = cMaxX - cMinX;
-        float extY = cMaxY - cMinY;
-        float extZ = cMaxZ - cMinZ;
-        float invX = float.IsFinite(extX) && extX > 1e-6f ? 1023f / extX : 0f;
-        float invY = float.IsFinite(extY) && extY > 1e-6f ? 1023f / extY : 0f;
-        float invZ = float.IsFinite(extZ) && extZ > 1e-6f ? 1023f / extZ : 0f;
-
-        int write = 0;
-        for (int s = 0; s < count; s++)
+        var mortonCodes = ArrayPool<uint>.Shared.Rent(standardCount);
+        var scratchCodes = ArrayPool<uint>.Shared.Rent(standardCount);
+        var scratchSlots = ArrayPool<int>.Shared.Rent(standardCount);
+        try
         {
-            if ((flags[s] & Scene3DCullingAccelerator.FlagNonStandardBounds) != 0)
+            float extX = cMaxX - cMinX;
+            float extY = cMaxY - cMinY;
+            float extZ = cMaxZ - cMinZ;
+            float invX = float.IsFinite(extX) && extX > 1e-6f ? 1023f / extX : 0f;
+            float invY = float.IsFinite(extY) && extY > 1e-6f ? 1023f / extY : 0f;
+            float invZ = float.IsFinite(extZ) && extZ > 1e-6f ? 1023f / extZ : 0f;
+
+            int write = 0;
+            for (int s = 0; s < count; s++)
             {
-                continue;
+                if ((flags[s] & Scene3DCullingAccelerator.FlagNonStandardBounds) != 0)
+                {
+                    continue;
+                }
+
+                float cx = (minX[s] + maxX[s]) * 0.5f;
+                float cy = (minY[s] + maxY[s]) * 0.5f;
+                float cz = (minZ[s] + maxZ[s]) * 0.5f;
+                if (!float.IsFinite(cx) || !float.IsFinite(cy) || !float.IsFinite(cz))
+                {
+                    continue;
+                }
+
+                uint qx = (uint)Math.Clamp((int)((cx - cMinX) * invX), 0, 1023);
+                uint qy = (uint)Math.Clamp((int)((cy - cMinY) * invY), 0, 1023);
+                uint qz = (uint)Math.Clamp((int)((cz - cMinZ) * invZ), 0, 1023);
+                mortonCodes[write] = (ExpandBits10(qx) << 2) | (ExpandBits10(qy) << 1) | ExpandBits10(qz);
+                _orderedSlots[write] = s;
+                write++;
             }
 
-            float cx = (minX[s] + maxX[s]) * 0.5f;
-            float cy = (minY[s] + maxY[s]) * 0.5f;
-            float cz = (minZ[s] + maxZ[s]) * 0.5f;
-            if (!float.IsFinite(cx) || !float.IsFinite(cy) || !float.IsFinite(cz))
+            // 3-pass 10-bit LSD radix sort (30-bit Morton codes -> O(N), zero comparisons).
+            RadixSortMorton30(mortonCodes, _orderedSlots, scratchCodes, scratchSlots, standardCount);
+
+            // Max nodes for a binary tree over ceil(standardCount / leafSize) leaves is 2 * leafCount - 1 (plus headroom for uneven Morton splits).
+            int maxNodes = Math.Max(4, standardCount * 2);
+            if (_nodes.Length < maxNodes)
             {
-                continue;
+                _nodes = new Scene3DLbvhNode[maxNodes];
             }
 
-            uint qx = (uint)Math.Clamp((int)((cx - cMinX) * invX), 0, 1023);
-            uint qy = (uint)Math.Clamp((int)((cy - cMinY) * invY), 0, 1023);
-            uint qz = (uint)Math.Clamp((int)((cz - cMinZ) * invZ), 0, 1023);
-            mortonCodes[write] = (ExpandBits10(qx) << 2) | (ExpandBits10(qy) << 1) | ExpandBits10(qz);
-            _orderedSlots[write] = s;
-            write++;
+            _nodeCount = 0;
+            BuildNodeRecursive(mortonCodes, 0, standardCount, clampedLeaf);
         }
-
-        // 3-pass 10-bit LSD radix sort (30-bit Morton codes -> O(N), zero comparisons).
-        RadixSortMorton30(mortonCodes, _orderedSlots, scratchCodes, scratchSlots, standardCount);
-
-        // Max nodes for a binary tree over ceil(standardCount / leafSize) leaves is 2 * leafCount - 1 (plus headroom for uneven Morton splits).
-        int maxNodes = Math.Max(4, standardCount * 2);
-        if (_nodes.Length < maxNodes)
+        finally
         {
-            _nodes = new Scene3DLbvhNode[maxNodes];
+            ArrayPool<uint>.Shared.Return(mortonCodes, clearArray: false);
+            ArrayPool<uint>.Shared.Return(scratchCodes, clearArray: false);
+            ArrayPool<int>.Shared.Return(scratchSlots, clearArray: false);
         }
-
-        _nodeCount = 0;
-        BuildNodeRecursive(mortonCodes, 0, standardCount, clampedLeaf);
     }
 
     private int BuildNodeRecursive(uint[] mortonCodes, int first, int count, int leafSize)
@@ -377,6 +386,7 @@ public sealed class Scene3DFlatLbvh
         if (_nodeCount > 0)
         {
             Span<int> stack = stackalloc int[128];
+            int[]? pooledStack = null;
             int sp = 0;
             stack[sp++] = 0;
 
@@ -391,50 +401,65 @@ public sealed class Scene3DFlatLbvh
             var flagsArr = _flags;
             var origArr = _originalIndices;
 
-            while (sp > 0)
+            try
             {
-                int nodeIdx = stack[--sp];
-                ref readonly var node = ref nodes[nodeIdx];
-                if (!IntersectsOrthoBox(
-                    node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
-                    rx, ry, rz, ux, uy, uz, fx, fy, fz,
-                    minX, maxX, minY, maxY, minZ, maxZ, out _))
+                while (sp > 0)
                 {
-                    continue;
-                }
-
-                if (node.Count > 0)
-                {
-                    int end = node.FirstOrRight + node.Count;
-                    for (int i = node.FirstOrRight; i < end; i++)
+                    int nodeIdx = stack[--sp];
+                    ref readonly var node = ref nodes[nodeIdx];
+                    if (!IntersectsOrthoBox(
+                        node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                        rx, ry, rz, ux, uy, uz, fx, fy, fz,
+                        minX, maxX, minY, maxY, minZ, maxZ, out _))
                     {
-                        int slot = ordered[i];
-                        if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
-                        {
-                            continue;
-                        }
-                        if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (IntersectsOrthoBox(
-                            minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
-                            rx, ry, rz, ux, uy, uz, fx, fy, fz,
-                            minX, maxX, minY, maxY, minZ, maxZ, out float itemMaxZ))
+                    if (node.Count > 0)
+                    {
+                        int end = node.FirstOrRight + node.Count;
+                        for (int i = node.FirstOrRight; i < end; i++)
                         {
-                            outIndices.Add(origArr[slot]);
-                            if (itemMaxZ > bestMaxZ)
+                            int slot = ordered[i];
+                            if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
                             {
-                                bestMaxZ = itemMaxZ;
+                                continue;
+                            }
+                            if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                            {
+                                continue;
+                            }
+
+                            if (IntersectsOrthoBox(
+                                minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
+                                rx, ry, rz, ux, uy, uz, fx, fy, fz,
+                                minX, maxX, minY, maxY, minZ, maxZ, out float itemMaxZ))
+                            {
+                                outIndices.Add(origArr[slot]);
+                                if (itemMaxZ > bestMaxZ)
+                                {
+                                    bestMaxZ = itemMaxZ;
+                                }
                             }
                         }
                     }
+                    else
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            pooledStack = GrowTraversalStack(stack, sp, pooledStack);
+                            stack = pooledStack;
+                        }
+                        stack[sp++] = node.FirstOrRight;
+                        stack[sp++] = nodeIdx + 1;
+                    }
                 }
-                else
+            }
+            finally
+            {
+                if (pooledStack != null)
                 {
-                    stack[sp++] = node.FirstOrRight;
-                    stack[sp++] = nodeIdx + 1;
+                    ArrayPool<int>.Shared.Return(pooledStack, clearArray: false);
                 }
             }
         }
@@ -500,6 +525,7 @@ public sealed class Scene3DFlatLbvh
         if (_nodeCount > 0)
         {
             Span<int> stack = stackalloc int[128];
+            int[]? pooledStack = null;
             int sp = 0;
             stack[sp++] = 0;
 
@@ -514,50 +540,65 @@ public sealed class Scene3DFlatLbvh
             var flagsArr = _flags;
             var origArr = _originalIndices;
 
-            while (sp > 0)
+            try
             {
-                int nodeIdx = stack[--sp];
-                ref readonly var node = ref nodes[nodeIdx];
-                if (!IntersectsOrthoBox(
-                    node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
-                    rx, ry, rz, ux, uy, uz, fx, fy, fz,
-                    minX, maxX, minY, maxY, minZ, maxZ, out _))
+                while (sp > 0)
                 {
-                    continue;
-                }
-
-                if (node.Count > 0)
-                {
-                    int end = node.FirstOrRight + node.Count;
-                    for (int i = node.FirstOrRight; i < end; i++)
+                    int nodeIdx = stack[--sp];
+                    ref readonly var node = ref nodes[nodeIdx];
+                    if (!IntersectsOrthoBox(
+                        node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                        rx, ry, rz, ux, uy, uz, fx, fy, fz,
+                        minX, maxX, minY, maxY, minZ, maxZ, out _))
                     {
-                        int slot = ordered[i];
-                        if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
-                        {
-                            continue;
-                        }
-                        if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (IntersectsOrthoBox(
-                            minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
-                            rx, ry, rz, ux, uy, uz, fx, fy, fz,
-                            minX, maxX, minY, maxY, minZ, maxZ, out float itemMaxZ))
+                    if (node.Count > 0)
+                    {
+                        int end = node.FirstOrRight + node.Count;
+                        for (int i = node.FirstOrRight; i < end; i++)
                         {
-                            onIndex(origArr[slot]);
-                            if (itemMaxZ > bestMaxZ)
+                            int slot = ordered[i];
+                            if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
                             {
-                                bestMaxZ = itemMaxZ;
+                                continue;
+                            }
+                            if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                            {
+                                continue;
+                            }
+
+                            if (IntersectsOrthoBox(
+                                minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
+                                rx, ry, rz, ux, uy, uz, fx, fy, fz,
+                                minX, maxX, minY, maxY, minZ, maxZ, out float itemMaxZ))
+                            {
+                                onIndex(origArr[slot]);
+                                if (itemMaxZ > bestMaxZ)
+                                {
+                                    bestMaxZ = itemMaxZ;
+                                }
                             }
                         }
                     }
+                    else
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            pooledStack = GrowTraversalStack(stack, sp, pooledStack);
+                            stack = pooledStack;
+                        }
+                        stack[sp++] = node.FirstOrRight;
+                        stack[sp++] = nodeIdx + 1;
+                    }
                 }
-                else
+            }
+            finally
+            {
+                if (pooledStack != null)
                 {
-                    stack[sp++] = node.FirstOrRight;
-                    stack[sp++] = nodeIdx + 1;
+                    ArrayPool<int>.Shared.Return(pooledStack, clearArray: false);
                 }
             }
         }
@@ -617,6 +658,7 @@ public sealed class Scene3DFlatLbvh
         if (_nodeCount > 0)
         {
             Span<int> stack = stackalloc int[128];
+            int[]? pooledStack = null;
             int sp = 0;
             stack[sp++] = 0;
 
@@ -631,40 +673,55 @@ public sealed class Scene3DFlatLbvh
             var flagsArr = _flags;
             var origArr = _originalIndices;
 
-            while (sp > 0)
+            try
             {
-                int nodeIdx = stack[--sp];
-                ref readonly var node = ref nodes[nodeIdx];
-                if (!IntersectsSphereSq(node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ, cx, cy, cz, radiusSq))
+                while (sp > 0)
                 {
-                    continue;
-                }
-
-                if (node.Count > 0)
-                {
-                    int end = node.FirstOrRight + node.Count;
-                    for (int i = node.FirstOrRight; i < end; i++)
+                    int nodeIdx = stack[--sp];
+                    ref readonly var node = ref nodes[nodeIdx];
+                    if (!IntersectsSphereSq(node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ, cx, cy, cz, radiusSq))
                     {
-                        int slot = ordered[i];
-                        if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
-                        {
-                            continue;
-                        }
-                        if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (IntersectsSphereSq(minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot], cx, cy, cz, radiusSq))
+                    if (node.Count > 0)
+                    {
+                        int end = node.FirstOrRight + node.Count;
+                        for (int i = node.FirstOrRight; i < end; i++)
                         {
-                            outIndices.Add(origArr[slot]);
+                            int slot = ordered[i];
+                            if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
+                            {
+                                continue;
+                            }
+                            if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                            {
+                                continue;
+                            }
+
+                            if (IntersectsSphereSq(minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot], cx, cy, cz, radiusSq))
+                            {
+                                outIndices.Add(origArr[slot]);
+                            }
                         }
                     }
+                    else
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            pooledStack = GrowTraversalStack(stack, sp, pooledStack);
+                            stack = pooledStack;
+                        }
+                        stack[sp++] = node.FirstOrRight;
+                        stack[sp++] = nodeIdx + 1;
+                    }
                 }
-                else
+            }
+            finally
+            {
+                if (pooledStack != null)
                 {
-                    stack[sp++] = node.FirstOrRight;
-                    stack[sp++] = nodeIdx + 1;
+                    ArrayPool<int>.Shared.Return(pooledStack, clearArray: false);
                 }
             }
         }
@@ -715,6 +772,7 @@ public sealed class Scene3DFlatLbvh
         if (_nodeCount > 0)
         {
             Span<int> stack = stackalloc int[128];
+            int[]? pooledStack = null;
             int sp = 0;
             stack[sp++] = 0;
 
@@ -729,40 +787,55 @@ public sealed class Scene3DFlatLbvh
             var flagsArr = _flags;
             var origArr = _originalIndices;
 
-            while (sp > 0)
+            try
             {
-                int nodeIdx = stack[--sp];
-                ref readonly var node = ref nodes[nodeIdx];
-                if (!IntersectsSphereSq(node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ, cx, cy, cz, radiusSq))
+                while (sp > 0)
                 {
-                    continue;
-                }
-
-                if (node.Count > 0)
-                {
-                    int end = node.FirstOrRight + node.Count;
-                    for (int i = node.FirstOrRight; i < end; i++)
+                    int nodeIdx = stack[--sp];
+                    ref readonly var node = ref nodes[nodeIdx];
+                    if (!IntersectsSphereSq(node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ, cx, cy, cz, radiusSq))
                     {
-                        int slot = ordered[i];
-                        if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
-                        {
-                            continue;
-                        }
-                        if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (IntersectsSphereSq(minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot], cx, cy, cz, radiusSq))
+                    if (node.Count > 0)
+                    {
+                        int end = node.FirstOrRight + node.Count;
+                        for (int i = node.FirstOrRight; i < end; i++)
                         {
-                            onIndex(origArr[slot]);
+                            int slot = ordered[i];
+                            if (!MatchesShadowQueryFilter(flagsArr[slot], shadowCastersOnly, visibleLayerMask))
+                            {
+                                continue;
+                            }
+                            if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                            {
+                                continue;
+                            }
+
+                            if (IntersectsSphereSq(minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot], cx, cy, cz, radiusSq))
+                            {
+                                onIndex(origArr[slot]);
+                            }
                         }
                     }
+                    else
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            pooledStack = GrowTraversalStack(stack, sp, pooledStack);
+                            stack = pooledStack;
+                        }
+                        stack[sp++] = node.FirstOrRight;
+                        stack[sp++] = nodeIdx + 1;
+                    }
                 }
-                else
+            }
+            finally
+            {
+                if (pooledStack != null)
                 {
-                    stack[sp++] = node.FirstOrRight;
-                    stack[sp++] = nodeIdx + 1;
+                    ArrayPool<int>.Shared.Return(pooledStack, clearArray: false);
                 }
             }
         }
@@ -816,6 +889,7 @@ public sealed class Scene3DFlatLbvh
         {
             // High bit (int.MinValue) marks subtrees proven wholly inside all 6 frustum planes.
             Span<int> stack = stackalloc int[128];
+            int[]? pooledStack = null;
             int sp = 0;
             stack[sp++] = 0;
 
@@ -830,68 +904,83 @@ public sealed class Scene3DFlatLbvh
             var flagsArr = _flags;
             var origArr = _originalIndices;
 
-            while (sp > 0)
+            try
             {
-                int entry = stack[--sp];
-                bool fullyInside = entry < 0;
-                int nodeIdx = entry & 0x7FFFFFFF;
-                ref readonly var node = ref nodes[nodeIdx];
-
-                if (!fullyInside)
+                while (sp > 0)
                 {
-                    int classify = ClassifyAabbFrustum(
-                        node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
-                        p0, p1, p2, p3, p4, p5);
-                    if (classify < 0)
-                    {
-                        continue;
-                    }
-                    fullyInside = classify > 0;
-                }
+                    int entry = stack[--sp];
+                    bool fullyInside = entry < 0;
+                    int nodeIdx = entry & 0x7FFFFFFF;
+                    ref readonly var node = ref nodes[nodeIdx];
 
-                if (node.Count > 0)
-                {
-                    int end = node.FirstOrRight + node.Count;
-                    if (fullyInside)
+                    if (!fullyInside)
                     {
-                        for (int i = node.FirstOrRight; i < end; i++)
+                        int classify = ClassifyAabbFrustum(
+                            node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                            p0, p1, p2, p3, p4, p5);
+                        if (classify < 0)
                         {
-                            int slot = ordered[i];
-                            if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask)
-                                && (!filterLod || MatchesLodFilter(slot, activeLodMasks)))
+                            continue;
+                        }
+                        fullyInside = classify > 0;
+                    }
+
+                    if (node.Count > 0)
+                    {
+                        int end = node.FirstOrRight + node.Count;
+                        if (fullyInside)
+                        {
+                            for (int i = node.FirstOrRight; i < end; i++)
                             {
-                                outIndices.Add(origArr[slot]);
+                                int slot = ordered[i];
+                                if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask)
+                                    && (!filterLod || MatchesLodFilter(slot, activeLodMasks)))
+                                {
+                                    outIndices.Add(origArr[slot]);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int i = node.FirstOrRight; i < end; i++)
+                            {
+                                int slot = ordered[i];
+                                if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                                {
+                                    continue;
+                                }
+                                if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                                {
+                                    continue;
+                                }
+
+                                if (IntersectsFrustumScalar(
+                                    minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
+                                    p0, p1, p2, p3, p4, p5))
+                                {
+                                    outIndices.Add(origArr[slot]);
+                                }
                             }
                         }
                     }
                     else
                     {
-                        for (int i = node.FirstOrRight; i < end; i++)
+                        if (sp + 2 > stack.Length)
                         {
-                            int slot = ordered[i];
-                            if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
-                            {
-                                continue;
-                            }
-                            if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
-                            {
-                                continue;
-                            }
-
-                            if (IntersectsFrustumScalar(
-                                minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
-                                p0, p1, p2, p3, p4, p5))
-                            {
-                                outIndices.Add(origArr[slot]);
-                            }
+                            pooledStack = GrowTraversalStack(stack, sp, pooledStack);
+                            stack = pooledStack;
                         }
+                        int insideBit = fullyInside ? int.MinValue : 0;
+                        stack[sp++] = node.FirstOrRight | insideBit;
+                        stack[sp++] = (nodeIdx + 1) | insideBit;
                     }
                 }
-                else
+            }
+            finally
+            {
+                if (pooledStack != null)
                 {
-                    int insideBit = fullyInside ? int.MinValue : 0;
-                    stack[sp++] = node.FirstOrRight | insideBit;
-                    stack[sp++] = (nodeIdx + 1) | insideBit;
+                    ArrayPool<int>.Shared.Return(pooledStack, clearArray: false);
                 }
             }
         }
@@ -918,6 +1007,18 @@ public sealed class Scene3DFlatLbvh
                 }
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static int[] GrowTraversalStack(ReadOnlySpan<int> current, int count, int[]? previousPooled)
+    {
+        int[] next = ArrayPool<int>.Shared.Rent(current.Length * 2);
+        current.Slice(0, count).CopyTo(next);
+        if (previousPooled != null)
+        {
+            ArrayPool<int>.Shared.Return(previousPooled, clearArray: false);
+        }
+        return next;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2053,90 +2154,149 @@ public sealed class Scene3DCullingAccelerator
         // Track overridden SoA slots so static SIMD skips them and live overrides evaluate them directly.
         ulong[]? overrideBits = null;
         int overriddenStaticInactiveCount = 0;
-        if (hasOverrides)
+        Dictionary<int, int>? slotMap = null;
+        var items = _snapshot.Items;
+        try
         {
-            var slotMap = EnsureLogicalIndexMap();
-            overrideBits = new ulong[(_totalCount + 63) >> 6];
-            foreach (var kvp in dynamicOverrides!)
+            if (hasOverrides)
             {
-                if (slotMap.TryGetValue(kvp.Key, out int slot))
+                int wordCount = (_totalCount + 63) >> 6;
+                slotMap = EnsureLogicalIndexMap();
+                overrideBits = ArrayPool<ulong>.Shared.Rent(wordCount);
+                Array.Clear(overrideBits, 0, wordCount);
+                if (dynamicOverrides is Dictionary<int, Scene3DCullingDynamicOverride> concreteMarkDict)
                 {
-                    overrideBits[slot >> 6] |= 1UL << (slot & 63);
-                    if (slot >= _activeCount)
+                    foreach (var kvp in concreteMarkDict)
                     {
-                        overriddenStaticInactiveCount++;
+                        if (slotMap.TryGetValue(kvp.Key, out int slot))
+                        {
+                            overrideBits[slot >> 6] |= 1UL << (slot & 63);
+                            if (slot >= _activeCount)
+                            {
+                                overriddenStaticInactiveCount++;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var kvp in dynamicOverrides!)
+                    {
+                        if (slotMap.TryGetValue(kvp.Key, out int slot))
+                        {
+                            overrideBits[slot >> 6] |= 1UL << (slot & 63);
+                            if (slot >= _activeCount)
+                            {
+                                overriddenStaticInactiveCount++;
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        if (!filters.ShowInactiveObjects)
-        {
-            culledByFilterCount += (_totalCount - _activeCount) - overriddenStaticInactiveCount;
-        }
-
-        var items = _snapshot.Items;
-        if (!filters.EnableFrustumCulling)
-        {
-            for (int slot = 0; slot < scanCount; slot++)
+            if (!filters.ShowInactiveObjects)
             {
-                if (overrideBits != null && ((overrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
-                {
-                    continue;
-                }
+                culledByFilterCount += (_totalCount - _activeCount) - overriddenStaticInactiveCount;
+            }
 
-                if (!PassesStaticFilter(slot, filters, visibleLayerMask, hasOutOfRangeLayers)
-                    || (filterLod && !PassesLodMask(slot, activeLodMasks)))
+            if (!filters.EnableFrustumCulling)
+            {
+                for (int slot = 0; slot < scanCount; slot++)
                 {
-                    culledByFilterCount++;
-                    continue;
-                }
+                    if (overrideBits != null && ((overrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                    {
+                        continue;
+                    }
 
-                outOriginalItemIndices.Add(_originalItemIndex[slot]);
+                    if (!PassesStaticFilter(slot, filters, visibleLayerMask, hasOutOfRangeLayers)
+                        || (filterLod && !PassesLodMask(slot, activeLodMasks)))
+                    {
+                        culledByFilterCount++;
+                        continue;
+                    }
+
+                    outOriginalItemIndices.Add(_originalItemIndex[slot]);
+                }
+            }
+            else
+            {
+                CullFrustumSimdCore(
+                    in frustum,
+                    scanCount,
+                    filters,
+                    visibleLayerMask,
+                    hasOutOfRangeLayers,
+                    overrideBits,
+                    outOriginalItemIndices,
+                    ref culledByFrustumCount,
+                    ref culledByFilterCount,
+                    activeLodMasks);
             }
         }
-        else
+        finally
         {
-            CullFrustumSimdCore(
-                in frustum,
-                scanCount,
-                filters,
-                visibleLayerMask,
-                hasOutOfRangeLayers,
-                overrideBits,
-                outOriginalItemIndices,
-                ref culledByFrustumCount,
-                ref culledByFilterCount,
-                activeLodMasks);
+            if (overrideBits != null)
+            {
+                ArrayPool<ulong>.Shared.Return(overrideBits, clearArray: false);
+            }
         }
 
         // Evaluate overridden items live with their current dynamic world bounds and activity.
-        if (hasOverrides)
+        if (hasOverrides && slotMap != null)
         {
-            var slotMap = EnsureLogicalIndexMap();
-            foreach (var kvp in dynamicOverrides!)
+            if (dynamicOverrides is Dictionary<int, Scene3DCullingDynamicOverride> concreteEvalDict)
             {
-                if (!slotMap.TryGetValue(kvp.Key, out int slot))
+                foreach (var kvp in concreteEvalDict)
                 {
-                    continue;
-                }
+                    if (!slotMap.TryGetValue(kvp.Key, out int slot))
+                    {
+                        continue;
+                    }
 
-                var ov = kvp.Value;
-                var item = items[_originalItemIndex[slot]];
-                if (!PassesDynamicFilter(item, filters, ov.IsActive)
-                    || (filterLod && !PassesLodMask(slot, activeLodMasks)))
+                    var ov = kvp.Value;
+                    var item = items[_originalItemIndex[slot]];
+                    if (!PassesDynamicFilter(item, filters, ov.IsActive)
+                        || (filterLod && !PassesLodMask(slot, activeLodMasks)))
+                    {
+                        culledByFilterCount++;
+                        continue;
+                    }
+
+                    if (filters.EnableFrustumCulling && !frustum.IntersectsAabb(ov.WorldMin, ov.WorldMax))
+                    {
+                        culledByFrustumCount++;
+                        continue;
+                    }
+
+                    outOriginalItemIndices.Add(_originalItemIndex[slot]);
+                }
+            }
+            else
+            {
+                foreach (var kvp in dynamicOverrides!)
                 {
-                    culledByFilterCount++;
-                    continue;
-                }
+                    if (!slotMap.TryGetValue(kvp.Key, out int slot))
+                    {
+                        continue;
+                    }
 
-                if (filters.EnableFrustumCulling && !frustum.IntersectsAabb(ov.WorldMin, ov.WorldMax))
-                {
-                    culledByFrustumCount++;
-                    continue;
-                }
+                    var ov = kvp.Value;
+                    var item = items[_originalItemIndex[slot]];
+                    if (!PassesDynamicFilter(item, filters, ov.IsActive)
+                        || (filterLod && !PassesLodMask(slot, activeLodMasks)))
+                    {
+                        culledByFilterCount++;
+                        continue;
+                    }
 
-                outOriginalItemIndices.Add(_originalItemIndex[slot]);
+                    if (filters.EnableFrustumCulling && !frustum.IntersectsAabb(ov.WorldMin, ov.WorldMax))
+                    {
+                        culledByFrustumCount++;
+                        continue;
+                    }
+
+                    outOriginalItemIndices.Add(_originalItemIndex[slot]);
+                }
             }
         }
     }

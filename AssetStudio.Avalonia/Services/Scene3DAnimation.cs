@@ -390,11 +390,44 @@ internal sealed class Scene3DAnimationRig
         }
     }
 
-    public void EvaluateAnimated(AnimationTrackSet tracks, float time, int[] animatedNodes, Matrix4x4[] world)
+    public void EvaluateAnimated(
+        AnimationTrackSet tracks,
+        float time,
+        int[] animatedNodes,
+        Matrix4x4[] world,
+        int[] posCursors,
+        int[] rotCursors,
+        int[] scaleCursors,
+        Matrix4x4[] lastLocal,
+        bool[] hasLastLocal,
+        bool[] nodeDirty)
     {
         for (int idx = 0; idx < animatedNodes.Length; idx++)
         {
-            EvaluateNode(tracks, time, animatedNodes[idx], world);
+            int i = animatedNodes[idx];
+            var restPosition = RestPositions[i];
+            var restRotation = RestRotations[i];
+            var restScale = RestScales[i];
+            var position = tracks.SamplePosition(i, time, new OtkVector3(restPosition.X, restPosition.Y, restPosition.Z), ref posCursors[i]);
+            var rotation = tracks.SampleRotation(i, time, new OtkQuaternion(restRotation.X, restRotation.Y, restRotation.Z, restRotation.W), ref rotCursors[i]);
+            var scale = tracks.SampleScale(i, time, new OtkVector3(restScale.X, restScale.Y, restScale.Z), ref scaleCursors[i]);
+            var local = BuildLocal(
+                new NVector3(position.X, position.Y, position.Z),
+                NormalizeOrIdentity(new NQuaternion(rotation.X, rotation.Y, rotation.Z, rotation.W)),
+                new NVector3(scale.X, scale.Y, scale.Z));
+            int parent = Parents[i];
+            bool parentDirty = parent >= 0 && nodeDirty[parent];
+            if (!hasLastLocal[i] || local != lastLocal[i] || parentDirty)
+            {
+                lastLocal[i] = local;
+                hasLastLocal[i] = true;
+                world[i] = local * (parent >= 0 ? world[parent] : RootParentWorld);
+                nodeDirty[i] = true;
+            }
+            else
+            {
+                nodeDirty[i] = false;
+            }
         }
     }
 
@@ -422,11 +455,31 @@ internal sealed class Scene3DAnimationRig
         }
     }
 
-    internal static Matrix4x4 BuildLocal(NVector3 position, NQuaternion rotation, NVector3 scale) =>
-        Matrix4x4.CreateScale(scale) * Matrix4x4.CreateFromQuaternion(rotation) * Matrix4x4.CreateTranslation(position);
+    internal static Matrix4x4 BuildLocal(NVector3 position, NQuaternion rotation, NVector3 scale)
+    {
+        float x = rotation.X, y = rotation.Y, z = rotation.Z, w = rotation.W;
+        float x2 = x + x, y2 = y + y, z2 = z + z;
+        float xx = x * x2, xy = x * y2, xz = x * z2;
+        float yy = y * y2, yz = y * z2, zz = z * z2;
+        float wx = w * x2, wy = w * y2, wz = w * z2;
+        float sx = scale.X, sy = scale.Y, sz = scale.Z;
 
-    internal static NQuaternion NormalizeOrIdentity(NQuaternion q) =>
-        q.LengthSquared() < 1e-8f || !float.IsFinite(q.LengthSquared()) ? NQuaternion.Identity : NQuaternion.Normalize(q);
+        return new Matrix4x4(
+            (1f - (yy + zz)) * sx, (xy + wz) * sx,        (xz - wy) * sx,        0f,
+            (xy - wz) * sy,        (1f - (xx + zz)) * sy, (yz + wx) * sy,        0f,
+            (xz + wy) * sz,        (yz - wx) * sz,        (1f - (xx + yy)) * sz, 0f,
+            position.X,            position.Y,            position.Z,            1f);
+    }
+
+    internal static NQuaternion NormalizeOrIdentity(NQuaternion q)
+    {
+        float lenSq = q.LengthSquared();
+        if (lenSq < 1e-8f || !float.IsFinite(lenSq))
+        {
+            return NQuaternion.Identity;
+        }
+        return MathF.Abs(lenSq - 1f) <= 1e-5f ? q : NQuaternion.Normalize(q);
+    }
 }
 
 internal sealed class Scene3DSkinBinding : IDisposable
@@ -440,11 +493,15 @@ internal sealed class Scene3DSkinBinding : IDisposable
     private readonly float[]? _restTangents;
     private readonly BoneWeights4[] _weights;
     private readonly Matrix4x4[] _skinScratch;
+    private readonly Matrix4x4[] _lastBoneWorlds;
+    private bool _hasLastBoneWorlds;
     private readonly float[] _morphPositionsScratch;
     private readonly float[]? _morphNormalsScratch;
     private readonly float[]? _morphTangentsScratch;
     private readonly Scene3DBlendShapes? _blendShapes;
     private readonly Scene3DGpuSkinningBufferSet _gpuSkinning;
+    private bool _hasLastMorph;
+    private float _lastMorphTime;
 
     private Scene3DSkinBinding(
         Mesh mesh,
@@ -468,6 +525,7 @@ internal sealed class Scene3DSkinBinding : IDisposable
         _restTangents = restTangents;
         _weights = weights;
         _skinScratch = new Matrix4x4[boneNodes.Length];
+        _lastBoneWorlds = new Matrix4x4[boneNodes.Length];
         _morphPositionsScratch = new float[restPositions.Length];
         _morphNormalsScratch = restNormals != null ? new float[restNormals.Length] : null;
         _morphTangentsScratch = restTangents != null ? new float[restTangents.Length] : null;
@@ -490,8 +548,16 @@ internal sealed class Scene3DSkinBinding : IDisposable
     internal Scene3DGpuSkinningBufferSet GpuSkinning => _gpuSkinning;
     internal int MaxBoneWeightsPerVertex => _gpuSkinning.WeightTable.MaxInfluencesPerVertex;
 
+    internal int[] BoneNodes => _boneNodes;
+    internal bool HasAnimatedBlendShapes => _blendShapes?.HasAnimatedWeights == true;
+
     public void AttachGpuDevice(IShaderPreviewDevice device) => _gpuSkinning.AttachDevice(device);
-    public void ResetMotionHistory() => _gpuSkinning.ResetHistory();
+    public void ResetMotionHistory()
+    {
+        _hasLastBoneWorlds = false;
+        _hasLastMorph = false;
+        _gpuSkinning.ResetHistory();
+    }
     public void Dispose() => _gpuSkinning.Dispose();
 
     public bool UsesAnimatedBone(bool[] animated)
@@ -617,34 +683,48 @@ internal sealed class Scene3DSkinBinding : IDisposable
     {
         var boneNodes = _boneNodes;
         var skinScratch = _skinScratch;
+        var lastBoneWorlds = _lastBoneWorlds;
+        bool hasLastBoneWorlds = _hasLastBoneWorlds;
         for (int b = 0; b < boneNodes.Length; b++)
         {
             int node = boneNodes[b];
             var boneWorld = node >= 0 ? nodeWorld[node] : _staticBoneWorlds[b];
-            skinScratch[b] = _bindPoses[b] * boneWorld * _inverseRendererWorld;
+            if (!hasLastBoneWorlds || boneWorld != lastBoneWorlds[b])
+            {
+                lastBoneWorlds[b] = boneWorld;
+                skinScratch[b] = _bindPoses[b] * boneWorld * _inverseRendererWorld;
+            }
         }
+        _hasLastBoneWorlds = true;
 
         ReadOnlySpan<float> srcPositions;
         ReadOnlySpan<float> srcNormals;
         ReadOnlySpan<float> srcTangents;
-        if (_blendShapes != null)
+        if (_blendShapes != null && (_blendShapes.HasAnimatedWeights || _blendShapes.HasBaseWeights))
         {
-            Array.Copy(_restPositions, _morphPositionsScratch, _restPositions.Length);
-            if (_restNormals != null && _morphNormalsScratch != null)
+            bool needsMorphEval = !_hasLastMorph || (_blendShapes.HasAnimatedWeights && time != _lastMorphTime);
+            if (needsMorphEval)
             {
-                Array.Copy(_restNormals, _morphNormalsScratch, _restNormals.Length);
-            }
-            if (_restTangents != null && _morphTangentsScratch != null)
-            {
-                Array.Copy(_restTangents, _morphTangentsScratch, _restTangents.Length);
+                Array.Copy(_restPositions, _morphPositionsScratch, _restPositions.Length);
+                if (_restNormals != null && _morphNormalsScratch != null)
+                {
+                    Array.Copy(_restNormals, _morphNormalsScratch, _restNormals.Length);
+                }
+                if (_restTangents != null && _morphTangentsScratch != null)
+                {
+                    Array.Copy(_restTangents, _morphTangentsScratch, _restTangents.Length);
+                }
+
+                _blendShapes.Apply(
+                    time,
+                    _morphPositionsScratch,
+                    _morphNormalsScratch,
+                    _morphTangentsScratch,
+                    reorthogonalizeTangents: boneNodes.Length == 0);
+                _hasLastMorph = true;
+                _lastMorphTime = time;
             }
 
-            _blendShapes.Apply(
-                time,
-                _morphPositionsScratch,
-                _morphNormalsScratch,
-                _morphTangentsScratch,
-                reorthogonalizeTangents: boneNodes.Length == 0);
             srcPositions = _morphPositionsScratch;
             srcNormals = _morphNormalsScratch ?? ReadOnlySpan<float>.Empty;
             srcTangents = _morphTangentsScratch ?? ReadOnlySpan<float>.Empty;
@@ -727,6 +807,18 @@ internal sealed class Scene3DAnimationPlayback
     private readonly List<(Scene3DSkinBinding Binding, SkinSliceTemplate[] Slices)> _skins;
     private readonly int _totalSkinSlices;
     private readonly Matrix4x4[] _world;
+    private readonly int[] _posCursors;
+    private readonly int[] _rotCursors;
+    private readonly int[] _scaleCursors;
+    private readonly Matrix4x4[] _lastLocal;
+    private readonly bool[] _hasLastLocal;
+    private readonly bool[] _nodeDirty;
+    private readonly int[] _skinStableCounts;
+    private readonly float[] _lastSkinTimes;
+    private readonly Scene3DAnimatedMeshFrame?[] _lastSliceFrames;
+    private Scene3DLiveTransformOverride[]? _lastTransforms;
+    private Dictionary<int, Scene3DAnimatedMeshFrame>? _lastMeshes;
+    private bool _hasEvaluatedFrame;
 
     private Scene3DAnimationPlayback(
         string clipName,
@@ -756,6 +848,15 @@ internal sealed class Scene3DAnimationPlayback
         }
         _totalSkinSlices = sliceCount;
         _world = initialWorld;
+        _posCursors = new int[rig.Count];
+        _rotCursors = new int[rig.Count];
+        _scaleCursors = new int[rig.Count];
+        _lastLocal = new Matrix4x4[rig.Count];
+        _hasLastLocal = new bool[rig.Count];
+        _nodeDirty = new bool[rig.Count];
+        _skinStableCounts = new int[skins.Count];
+        _lastSkinTimes = new float[skins.Count];
+        _lastSliceFrames = sliceCount > 0 ? new Scene3DAnimatedMeshFrame?[sliceCount] : Array.Empty<Scene3DAnimatedMeshFrame?>();
 
         if (duration > 0f)
         {
@@ -1011,9 +1112,20 @@ internal sealed class Scene3DAnimationPlayback
 
     public Scene3DAnimationFrame Evaluate(float time)
     {
+        bool hadPreviousFrame = _hasEvaluatedFrame;
         if (_animatedNodes.Length > 0)
         {
-            _rig.EvaluateAnimated(_tracks, time, _animatedNodes, _world);
+            _rig.EvaluateAnimated(
+                _tracks,
+                time,
+                _animatedNodes,
+                _world,
+                _posCursors,
+                _rotCursors,
+                _scaleCursors,
+                _lastLocal,
+                _hasLastLocal,
+                _nodeDirty);
         }
 
         IReadOnlyList<Scene3DLiveTransformOverride> transforms;
@@ -1023,28 +1135,93 @@ internal sealed class Scene3DAnimationPlayback
         }
         else
         {
-            var array = new Scene3DLiveTransformOverride[_rigidTargets.Count];
-            for (int i = 0; i < _rigidTargets.Count; i++)
+            bool anyRigidDirty = !hadPreviousFrame || _lastTransforms == null;
+            if (!anyRigidDirty)
             {
-                var (node, file, pathId, isActive) = _rigidTargets[i];
-                array[i] = new Scene3DLiveTransformOverride(
-                    file,
-                    pathId,
-                    Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(_world[node]),
-                    isActive);
+                for (int i = 0; i < _rigidTargets.Count; i++)
+                {
+                    if (_nodeDirty[_rigidTargets[i].Node])
+                    {
+                        anyRigidDirty = true;
+                        break;
+                    }
+                }
             }
-            transforms = array;
+
+            if (anyRigidDirty)
+            {
+                var array = new Scene3DLiveTransformOverride[_rigidTargets.Count];
+                for (int i = 0; i < _rigidTargets.Count; i++)
+                {
+                    var (node, file, pathId, isActive) = _rigidTargets[i];
+                    array[i] = new Scene3DLiveTransformOverride(
+                        file,
+                        pathId,
+                        Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(_world[node]),
+                        isActive);
+                }
+                _lastTransforms = array;
+            }
+            transforms = _lastTransforms!;
         }
 
+        _hasEvaluatedFrame = true;
         if (_skins.Count == 0)
         {
             return new Scene3DAnimationFrame(transforms, EmptyMeshes);
         }
 
-        var meshes = new Dictionary<int, Scene3DAnimatedMeshFrame>(_totalSkinSlices);
+        bool anyMeshChanged = !hadPreviousFrame || _lastMeshes == null;
+        int sliceOffset = 0;
+        Dictionary<int, Scene3DAnimatedMeshFrame>? meshes = null;
         for (int s = 0; s < _skins.Count; s++)
         {
             var (binding, slices) = _skins[s];
+            bool skinDirty = !hadPreviousFrame || (binding.HasAnimatedBlendShapes && time != _lastSkinTimes[s]);
+            if (!skinDirty)
+            {
+                var boneNodes = binding.BoneNodes;
+                for (int b = 0; b < boneNodes.Length; b++)
+                {
+                    int node = boneNodes[b];
+                    if (node >= 0 && _nodeDirty[node])
+                    {
+                        skinDirty = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!skinDirty && _skinStableCounts[s] >= 2)
+            {
+                bool allSlicesCached = true;
+                for (int k = 0; k < slices.Length; k++)
+                {
+                    if (_lastSliceFrames[sliceOffset + k] == null)
+                    {
+                        allSlicesCached = false;
+                        break;
+                    }
+                }
+
+                if (allSlicesCached)
+                {
+                    sliceOffset += slices.Length;
+                    continue;
+                }
+            }
+
+            _skinStableCounts[s] = skinDirty ? 0 : Math.Min(_skinStableCounts[s] + 1, 2);
+            _lastSkinTimes[s] = time;
+            anyMeshChanged = true;
+
+            if (meshes == null)
+            {
+                meshes = _lastMeshes != null
+                    ? new Dictionary<int, Scene3DAnimatedMeshFrame>(_lastMeshes)
+                    : new Dictionary<int, Scene3DAnimatedMeshFrame>(_totalSkinSlices);
+            }
+
             var (positions, normals, tangents, prevPositions) = binding.DeformWithTangentsAndMotion(_world, time);
             for (int k = 0; k < slices.Length; k++)
             {
@@ -1052,7 +1229,7 @@ internal sealed class Scene3DAnimationPlayback
                 var interleaved = PackDeformedSliceVertices(binding.Mesh, in slice, positions, normals);
                 if (interleaved.Length > 0)
                 {
-                    meshes[slice.ItemIndex] = new Scene3DAnimatedMeshFrame(
+                    var meshFrame = new Scene3DAnimatedMeshFrame(
                         slice.Indices,
                         interleaved,
                         binding.Mesh,
@@ -1062,11 +1239,19 @@ internal sealed class Scene3DAnimationPlayback
                         normals,
                         tangents,
                         prevPositions);
+                    _lastSliceFrames[sliceOffset + k] = meshFrame;
+                    meshes[slice.ItemIndex] = meshFrame;
                 }
             }
+            sliceOffset += slices.Length;
         }
 
-        return new Scene3DAnimationFrame(transforms, meshes);
+        if (anyMeshChanged && meshes != null)
+        {
+            _lastMeshes = meshes;
+        }
+
+        return new Scene3DAnimationFrame(transforms, _lastMeshes ?? EmptyMeshes);
     }
 
     public void AttachGpuDevice(IShaderPreviewDevice device)
@@ -1079,6 +1264,12 @@ internal sealed class Scene3DAnimationPlayback
 
     public void ResetMotionHistory()
     {
+        _hasEvaluatedFrame = false;
+        _lastTransforms = null;
+        _lastMeshes = null;
+        Array.Clear(_hasLastLocal, 0, _hasLastLocal.Length);
+        Array.Clear(_skinStableCounts, 0, _skinStableCounts.Length);
+        Array.Clear(_lastSliceFrames, 0, _lastSliceFrames.Length);
         for (int s = 0; s < _skins.Count; s++)
         {
             _skins[s].Binding.ResetMotionHistory();

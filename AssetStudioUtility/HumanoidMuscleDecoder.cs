@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -170,6 +171,7 @@ namespace AssetStudio
             {
                 private readonly Key[] _keys;
                 private readonly float _defaultValue;
+                private int _lastSeg;
 
                 public SingleCurveEvaluator(Key[] keys, float defaultValue = 0f)
                 {
@@ -199,13 +201,46 @@ namespace AssetStudio
                         return keys[^1].Value;
                     }
 
-                    int seg = FindSegment(keys.AsSpan(), time);
+                    int hint = _lastSeg;
+                    int seg = FindSegmentWithHint(keys.AsSpan(), time, ref hint);
+                    _lastSeg = seg;
+                    var k0 = keys[seg];
+                    return k0.Evaluate(time - k0.Time);
+                }
+
+                public float Evaluate(float time, ref int segmentHint)
+                {
+                    var keys = _keys;
+                    if (keys.Length == 0)
+                    {
+                        return _defaultValue;
+                    }
+
+                    if (keys.Length == 1 || time <= keys[0].Time)
+                    {
+                        segmentHint = 0;
+                        return keys[0].Value;
+                    }
+
+                    if (time >= keys[^1].Time)
+                    {
+                        segmentHint = keys.Length - 2;
+                        return keys[^1].Value;
+                    }
+
+                    int seg = FindSegmentWithHint(keys.AsSpan(), time, ref segmentHint);
                     var k0 = keys[seg];
                     return k0.Evaluate(time - k0.Time);
                 }
             }
 
-            private readonly Dictionary<int, List<Key>> _curves = new();
+            private sealed class CurveEntry
+            {
+                public readonly List<Key> Keys = new();
+                public int LastSeg;
+            }
+
+            private readonly Dictionary<int, CurveEntry> _curves = new();
             private readonly List<float> _interiorTimes = new();
 
             public IReadOnlyList<float> InteriorTimes => _interiorTimes;
@@ -286,12 +321,13 @@ namespace AssetStudio
                             float c1 = BitConverter.UInt32BitsToSingle(data[keyPos + 2]);
                             float c2 = BitConverter.UInt32BitsToSingle(data[keyPos + 3]);
 
-                            if (!_curves.TryGetValue(curveIndex, out var list))
+                            if (!_curves.TryGetValue(curveIndex, out var curveEntry))
                             {
-                                list = new List<Key>();
-                                _curves[curveIndex] = list;
+                                curveEntry = new CurveEntry();
+                                _curves[curveIndex] = curveEntry;
                             }
 
+                            var list = curveEntry.Keys;
                             var entry = new Key(t, c0, c1, c2, c3);
                             if (list.Count > 0 && Math.Abs(list[^1].Time - t) <= 1e-6f)
                             {
@@ -344,12 +380,13 @@ namespace AssetStudio
                             continue;
                         }
 
-                        if (!_curves.TryGetValue(rk.index, out var list))
+                        if (!_curves.TryGetValue(rk.index, out var curveEntry))
                         {
-                            list = new List<Key>();
-                            _curves[rk.index] = list;
+                            curveEntry = new CurveEntry();
+                            _curves[rk.index] = curveEntry;
                         }
 
+                        var list = curveEntry.Keys;
                         var entry = new Key(t, rk);
                         if (list.Count > 0 && Math.Abs(list[^1].Time - t) <= 1e-6f)
                         {
@@ -365,20 +402,28 @@ namespace AssetStudio
 
             public bool TryGetCurveKeys(int curveIndex, out List<Key> keys)
             {
-                return _curves.TryGetValue(curveIndex, out keys!);
+                if (_curves.TryGetValue(curveIndex, out var entry))
+                {
+                    keys = entry.Keys;
+                    return true;
+                }
+
+                keys = null!;
+                return false;
             }
 
             public bool HasCurve(int curveIndex) => _curves.ContainsKey(curveIndex);
 
             public bool TryEvaluate(int curveIndex, float time, out float value, out bool isStepped)
             {
-                if (!_curves.TryGetValue(curveIndex, out var keys) || keys.Count == 0)
+                if (!_curves.TryGetValue(curveIndex, out var entry) || entry.Keys.Count == 0)
                 {
                     value = 0f;
                     isStepped = false;
                     return false;
                 }
 
+                var keys = entry.Keys;
                 if (keys.Count == 1 || time <= keys[0].Time)
                 {
                     value = keys[0].Value;
@@ -393,7 +438,42 @@ namespace AssetStudio
                     return true;
                 }
 
-                int seg = FindSegment(CollectionsMarshal.AsSpan(keys), time);
+                int hint = entry.LastSeg;
+                int seg = FindSegmentWithHint(CollectionsMarshal.AsSpan(keys), time, ref hint);
+                entry.LastSeg = seg;
+                var k0 = keys[seg];
+                isStepped = k0.IsStepped;
+                value = k0.Evaluate(time - k0.Time);
+                return true;
+            }
+
+            public bool TryEvaluate(int curveIndex, float time, ref int segmentHint, out float value, out bool isStepped)
+            {
+                if (!_curves.TryGetValue(curveIndex, out var entry) || entry.Keys.Count == 0)
+                {
+                    value = 0f;
+                    isStepped = false;
+                    return false;
+                }
+
+                var keys = entry.Keys;
+                if (keys.Count == 1 || time <= keys[0].Time)
+                {
+                    segmentHint = 0;
+                    value = keys[0].Value;
+                    isStepped = keys[0].IsStepped;
+                    return true;
+                }
+
+                if (time >= keys[^1].Time)
+                {
+                    segmentHint = keys.Count - 2;
+                    value = keys[^1].Value;
+                    isStepped = keys[^1].IsStepped;
+                    return true;
+                }
+
+                int seg = FindSegmentWithHint(CollectionsMarshal.AsSpan(keys), time, ref segmentHint);
                 var k0 = keys[seg];
                 isStepped = k0.IsStepped;
                 value = k0.Evaluate(time - k0.Time);
@@ -405,18 +485,53 @@ namespace AssetStudio
                 return TryEvaluate(curveIndex, time, out var v, out _) ? v : defaultValue;
             }
 
+            public float EvaluateOrDefault(int curveIndex, float time, ref int segmentHint, float defaultValue = 0f)
+            {
+                return TryEvaluate(curveIndex, time, ref segmentHint, out var v, out _) ? v : defaultValue;
+            }
+
             /// <summary>
             /// Creates a standalone single-curve evaluator backed ONLY by a compact copy of this curve's keys,
             /// retaining zero reference to this <see cref="StreamedCurveEvaluator"/> or any other curves.
             /// </summary>
             public Func<float, float>? CreateSingleCurveEvaluator(int curveIndex, float defaultValue = 0f)
             {
-                if (!_curves.TryGetValue(curveIndex, out var keys) || keys.Count == 0)
+                if (!_curves.TryGetValue(curveIndex, out var entry) || entry.Keys.Count == 0)
                 {
                     return null;
                 }
 
-                return new SingleCurveEvaluator(keys.ToArray(), defaultValue).Evaluate;
+                return new SingleCurveEvaluator(entry.Keys.ToArray(), defaultValue).Evaluate;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static int FindSegmentWithHint(ReadOnlySpan<Key> keys, float time, ref int hint)
+            {
+                int maxSeg = keys.Length - 2;
+                int h = Math.Clamp(hint, 0, maxSeg);
+                if (keys[h].Time <= time)
+                {
+                    if (time < keys[h + 1].Time)
+                    {
+                        hint = h;
+                        return h;
+                    }
+
+                    if (h < maxSeg && keys[h + 1].Time <= time && time < keys[h + 2].Time)
+                    {
+                        hint = h + 1;
+                        return h + 1;
+                    }
+                }
+                else if (h > 0 && keys[h - 1].Time <= time && time < keys[h].Time)
+                {
+                    hint = h - 1;
+                    return h - 1;
+                }
+
+                int seg = FindSegment(keys, time);
+                hint = seg;
+                return seg;
             }
 
             private static int FindSegment(ReadOnlySpan<Key> keys, float time)
@@ -707,7 +822,14 @@ namespace AssetStudio
         /// Unity left-handed local bone tracks (Pelvis Translation+Rotation and all animated body &amp; finger bone Rotations).
         /// </summary>
         public static List<DecodedBoneTrack> DecodeHumanoidClip(AnimationClip animationClip, Avatar avatar)
+            => DecodeHumanoidClip(animationClip, avatar, out _);
+
+        internal static List<DecodedBoneTrack> DecodeHumanoidClip(
+            AnimationClip animationClip,
+            Avatar avatar,
+            out StreamedCurveEvaluator? parsedStreamedEval)
         {
+            parsedStreamedEval = null;
             var result = new List<DecodedBoneTrack>();
             if (animationClip == null || avatar?.m_Avatar == null)
             {
@@ -794,6 +916,7 @@ namespace AssetStudio
                         : static _ => false);
 
                 streamedEval = new StreamedCurveEvaluator(streamedClip, curveFilter);
+                parsedStreamedEval = streamedEval;
             }
 
             bool hasDense = denseClip != null && denseClip.m_FrameCount > 0 && denseCount > 0 && denseClip.m_SampleArray != null && denseClip.m_SampleArray.Length > 0;
@@ -1662,29 +1785,54 @@ namespace AssetStudio
                 return new Quaternion(0f, 0f, 0f, 1f);
             }
 
-            var chain = new List<int>();
-            int cur = directParentAvNode;
-            int guard = 0;
-            while (cur >= 0 && cur < avSkel.m_Node.Length && cur != humanParentAvNode && guard++ < 64)
+            Span<int> stackChain = stackalloc int[64];
+            int[]? pooledChain = null;
+            Span<int> chain = stackChain;
+            int chainCount = 0;
+            try
             {
-                chain.Add(cur);
-                cur = avSkel.m_Node[cur].m_ParentId;
-            }
-            if (cur != humanParentAvNode || chain.Count == 0)
-            {
-                return new Quaternion(0f, 0f, 0f, 1f);
-            }
-
-            var qInter = new Quaternion(0f, 0f, 0f, 1f);
-            for (int i = chain.Count - 1; i >= 0; i--)
-            {
-                int idx = chain[i];
-                if (idx >= 0 && idx < avPose.Length)
+                int nodeCount = avSkel.m_Node.Length;
+                int cur = directParentAvNode;
+                int guard = 0;
+                while (cur >= 0 && cur < nodeCount && cur != humanParentAvNode && guard++ < nodeCount)
                 {
-                    qInter = NormalizeQuat(MultiplyQuat(qInter, NormalizeQuat(avPose[idx].q)));
+                    if (chainCount >= chain.Length)
+                    {
+                        var grown = ArrayPool<int>.Shared.Rent(chain.Length * 2);
+                        chain.Slice(0, chainCount).CopyTo(grown);
+                        if (pooledChain != null)
+                        {
+                            ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                        }
+                        pooledChain = grown;
+                        chain = grown;
+                    }
+                    chain[chainCount++] = cur;
+                    cur = avSkel.m_Node[cur].m_ParentId;
+                }
+                if (cur != humanParentAvNode || chainCount == 0)
+                {
+                    return new Quaternion(0f, 0f, 0f, 1f);
+                }
+
+                var qInter = new Quaternion(0f, 0f, 0f, 1f);
+                for (int i = chainCount - 1; i >= 0; i--)
+                {
+                    int idx = chain[i];
+                    if (idx >= 0 && idx < avPose.Length)
+                    {
+                        qInter = NormalizeQuat(MultiplyQuat(qInter, NormalizeQuat(avPose[idx].q)));
+                    }
+                }
+                return ConjugateQuat(qInter);
+            }
+            finally
+            {
+                if (pooledChain != null)
+                {
+                    ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
                 }
             }
-            return ConjugateQuat(qInter);
         }
 
         private static void ComputeAncestorAvatarTransform(
@@ -1704,30 +1852,55 @@ namespace AssetStudio
                 return;
             }
 
-            var chain = new List<int>();
-            int cur = avSkel.m_Node[targetNode].m_ParentId;
-            int guard = 0;
-            while (cur >= 0 && cur < avSkel.m_Node.Length && guard++ < 128)
+            Span<int> stackChain = stackalloc int[64];
+            int[]? pooledChain = null;
+            Span<int> chain = stackChain;
+            int chainCount = 0;
+            try
             {
-                chain.Add(cur);
-                cur = avSkel.m_Node[cur].m_ParentId;
-            }
-
-            for (int i = chain.Count - 1; i >= 0; i--)
-            {
-                int idx = chain[i];
-                if (idx < 0 || idx >= pose.Length)
+                int nodeCount = avSkel.m_Node.Length;
+                int cur = avSkel.m_Node[targetNode].m_ParentId;
+                int guard = 0;
+                while (cur >= 0 && cur < nodeCount && guard++ < nodeCount)
                 {
-                    continue;
+                    if (chainCount >= chain.Length)
+                    {
+                        var grown = ArrayPool<int>.Shared.Rent(chain.Length * 2);
+                        chain.Slice(0, chainCount).CopyTo(grown);
+                        if (pooledChain != null)
+                        {
+                            ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                        }
+                        pooledChain = grown;
+                        chain = grown;
+                    }
+                    chain[chainCount++] = cur;
+                    cur = avSkel.m_Node[cur].m_ParentId;
                 }
-                var xf = pose[idx];
-                var scaledT = new Vector3(xf.t.X * parentS.X, xf.t.Y * parentS.Y, xf.t.Z * parentS.Z);
-                parentT += RotateVec(parentQ, scaledT);
-                parentQ = NormalizeQuat(MultiplyQuat(parentQ, NormalizeQuat(xf.q)));
-                float sx = (float.IsFinite(xf.s.X) && MathF.Abs(xf.s.X) > 1e-6f) ? xf.s.X : 1f;
-                float sy = (float.IsFinite(xf.s.Y) && MathF.Abs(xf.s.Y) > 1e-6f) ? xf.s.Y : 1f;
-                float sz = (float.IsFinite(xf.s.Z) && MathF.Abs(xf.s.Z) > 1e-6f) ? xf.s.Z : 1f;
-                parentS = new Vector3(parentS.X * sx, parentS.Y * sy, parentS.Z * sz);
+
+                for (int i = chainCount - 1; i >= 0; i--)
+                {
+                    int idx = chain[i];
+                    if (idx < 0 || idx >= pose.Length)
+                    {
+                        continue;
+                    }
+                    var xf = pose[idx];
+                    var scaledT = new Vector3(xf.t.X * parentS.X, xf.t.Y * parentS.Y, xf.t.Z * parentS.Z);
+                    parentT += RotateVec(parentQ, scaledT);
+                    parentQ = NormalizeQuat(MultiplyQuat(parentQ, NormalizeQuat(xf.q)));
+                    float sx = (float.IsFinite(xf.s.X) && MathF.Abs(xf.s.X) > 1e-6f) ? xf.s.X : 1f;
+                    float sy = (float.IsFinite(xf.s.Y) && MathF.Abs(xf.s.Y) > 1e-6f) ? xf.s.Y : 1f;
+                    float sz = (float.IsFinite(xf.s.Z) && MathF.Abs(xf.s.Z) > 1e-6f) ? xf.s.Z : 1f;
+                    parentS = new Vector3(parentS.X * sx, parentS.Y * sy, parentS.Z * sz);
+                }
+            }
+            finally
+            {
+                if (pooledChain != null)
+                {
+                    ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                }
             }
         }
 
@@ -1767,6 +1940,13 @@ namespace AssetStudio
                 v.Z + q.W * tz + (q.X * ty - q.Y * tx));
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector3 ToVec3(Vector3 v) => v;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector3 ToVec3(Vector4 v) => new Vector3(v.X, v.Y, v.Z);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector3 ToVec3(object? obj)
         {
             if (obj is Vector3 v3) return v3;

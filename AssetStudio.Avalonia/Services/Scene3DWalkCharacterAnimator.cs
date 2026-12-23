@@ -156,13 +156,45 @@ public sealed class Scene3DWalkCharacterAnimator
     private readonly Vector3[] _lastPosePos;
     private readonly Quaternion[] _lastPoseRot;
     private readonly Vector3[] _lastPoseScale;
+    private readonly Vector3[] _lastEvalPos;
+    private readonly Quaternion[] _lastEvalRot;
+    private readonly Vector3[] _lastEvalScale;
+    private readonly int[] _posCursors;
+    private readonly int[] _rotCursors;
+    private readonly int[] _scaleCursors;
+    private readonly bool[] _jointDirty;
+    private readonly bool[] _jointUniformDirty;
     private readonly Matrix4x4[] _localMats;
     private readonly Matrix4x4[] _worldMats;
     private readonly Matrix4x4[] _skinMats;
     private readonly float[] _glUniformFloats;
     private readonly int[] _pelvisShiftSubtreeJoints;
     private readonly int _pelvisShiftJoint;
+    private bool _hasBuiltHierarchyOnce;
+    private float _prevAppliedTurnLean;
+    private int _prevPelvisLeanJoint = -1;
+    private int _prevSpineLeanJoint = -1;
+    private float _prevAppliedPelvisOffsetY;
+    private bool _prevIkModifiedLeftLeg;
+    private bool _prevIkModifiedRightLeg;
     private bool _glUniformsDirty = true;
+
+    // Idle stationary ground-probe cache (avoids 2 redundant raycasts per idle frame)
+    private bool _footProbeCacheValid;
+    private readonly WeakReference<Scene3DColliderIndex?> _cachedProbeColliderRef = new(null);
+    private int _cachedProbeBubbleVersion;
+    private int _cachedProbeColliderCount;
+    private ColliderQueryFilter _cachedProbeFilter;
+    private Matrix4x4 _cachedProbeAvatarWorld;
+    private float _cachedProbeCosSlope;
+    private Vector3 _cachedLeftAnkle;
+    private Vector3 _cachedRightAnkle;
+    private bool _cachedLeftHit;
+    private bool _cachedRightHit;
+    private float _cachedLeftOffsetY;
+    private float _cachedRightOffsetY;
+    private Vector3 _cachedLeftNormalLocal = Vector3.UnitY;
+    private Vector3 _cachedRightNormalLocal = Vector3.UnitY;
 
     // State machine runtime fields
     private WalkCharacterAnimationClip? _activeClip;
@@ -231,6 +263,14 @@ public sealed class Scene3DWalkCharacterAnimator
         _lastPosePos = new Vector3[_jointCount];
         _lastPoseRot = new Quaternion[_jointCount];
         _lastPoseScale = new Vector3[_jointCount];
+        _lastEvalPos = new Vector3[_jointCount];
+        _lastEvalRot = new Quaternion[_jointCount];
+        _lastEvalScale = new Vector3[_jointCount];
+        _posCursors = new int[_jointCount];
+        _rotCursors = new int[_jointCount];
+        _scaleCursors = new int[_jointCount];
+        _jointDirty = new bool[_jointCount];
+        _jointUniformDirty = new bool[_jointCount];
         _localMats = new Matrix4x4[_jointCount];
         _worldMats = new Matrix4x4[_jointCount];
         _skinMats = new Matrix4x4[_jointCount];
@@ -293,6 +333,20 @@ public sealed class Scene3DWalkCharacterAnimator
         _smoothedRightNormal = Vector3.UnitY;
         _lastIkTelemetry = default;
         _smoothedTurnLeanRadians = 0f;
+        _hasBuiltHierarchyOnce = false;
+        _prevAppliedTurnLean = 0f;
+        _prevPelvisLeanJoint = -1;
+        _prevSpineLeanJoint = -1;
+        _prevAppliedPelvisOffsetY = 0f;
+        _prevIkModifiedLeftLeg = false;
+        _prevIkModifiedRightLeg = false;
+        _footProbeCacheValid = false;
+        _cachedProbeColliderRef.SetTarget(null);
+        Array.Clear(_posCursors, 0, _posCursors.Length);
+        Array.Clear(_rotCursors, 0, _rotCursors.Length);
+        Array.Clear(_scaleCursors, 0, _scaleCursors.Length);
+        Array.Clear(_jointDirty, 0, _jointDirty.Length);
+        Array.Clear(_jointUniformDirty, 0, _jointUniformDirty.Length);
 
         if (_clipIdle != null)
         {
@@ -322,6 +376,7 @@ public sealed class Scene3DWalkCharacterAnimator
             _curScale[j] = restS[j];
         }
 
+        _hasBuiltHierarchyOnce = false;
         SnapshotCurrentPoseToLast();
         BuildHierarchyFromLocalTrs();
         ComputeSkinMatricesAndUniforms();
@@ -705,6 +760,9 @@ public sealed class Scene3DWalkCharacterAnimator
                     _isBlending = false;
                     _blendFromJump = false;
                     _blendDuration = 0f;
+                    Array.Clear(_posCursors, 0, _posCursors.Length);
+                    Array.Clear(_rotCursors, 0, _rotCursors.Length);
+                    Array.Clear(_scaleCursors, 0, _scaleCursors.Length);
                 }
                 else
                 {
@@ -773,6 +831,9 @@ public sealed class Scene3DWalkCharacterAnimator
         _activeLoop = loop;
         _activeIsBridge = isBridge;
         _activeTargetState = targetState;
+        Array.Clear(_posCursors, 0, _posCursors.Length);
+        Array.Clear(_rotCursors, 0, _rotCursors.Length);
+        Array.Clear(_scaleCursors, 0, _scaleCursors.Length);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -844,13 +905,13 @@ public sealed class Scene3DWalkCharacterAnimator
             }
 
             dstPos[j] = tr.TranslationTimes != null && tr.Translations != null
-                ? SampleVec3(tr.TranslationTimes, tr.Translations, t)
+                ? SampleVec3(tr.TranslationTimes, tr.Translations, t, ref _posCursors[j])
                 : restT[j];
             dstRot[j] = tr.RotationTimes != null && tr.Rotations != null
-                ? SampleQuat(tr.RotationTimes, tr.Rotations, t)
+                ? SampleQuat(tr.RotationTimes, tr.Rotations, t, ref _rotCursors[j])
                 : restR[j];
             dstScale[j] = tr.ScaleTimes != null && tr.Scales != null
-                ? SampleVec3(tr.ScaleTimes, tr.Scales, t)
+                ? SampleVec3(tr.ScaleTimes, tr.Scales, t, ref _scaleCursors[j])
                 : restS[j];
         }
     }
@@ -889,14 +950,44 @@ public sealed class Scene3DWalkCharacterAnimator
             }
         }
 
+        bool leanChanged = MathF.Abs(turnLeanRadians - _prevAppliedTurnLean) > 1e-6f
+            || pelvisJoint != _prevPelvisLeanJoint
+            || spineJoint != _prevSpineLeanJoint;
+        int shiftDirtyJoint = _prevAppliedPelvisOffsetY != 0f ? _pelvisShiftJoint : -1;
+        bool prevIkLeft = _prevIkModifiedLeftLeg;
+        bool prevIkRight = _prevIkModifiedRightLeg;
+        int prevPelvisLean = _prevPelvisLeanJoint;
+        int prevSpineLean = _prevSpineLeanJoint;
+        bool firstBuild = !_hasBuiltHierarchyOnce;
+
         for (int i = 0; i < _jointCount; i++)
         {
             int j = order[i];
-            var local = Matrix4x4.CreateScale(_curScale[j])
-                * Matrix4x4.CreateFromQuaternion(_curRot[j])
-                * Matrix4x4.CreateTranslation(_curPos[j]);
-            _localMats[j] = local;
             int p = parents[j];
+            bool trsChanged = firstBuild
+                || _curPos[j] != _lastEvalPos[j]
+                || _curRot[j] != _lastEvalRot[j]
+                || _curScale[j] != _lastEvalScale[j];
+            bool forcedDirty = j == shiftDirtyJoint
+                || (prevIkLeft && (j == rig.LeftThighJoint || j == rig.LeftShinJoint || j == rig.LeftFootJoint || j == rig.LeftToeJoint))
+                || (prevIkRight && (j == rig.RightThighJoint || j == rig.RightShinJoint || j == rig.RightFootJoint || j == rig.RightToeJoint))
+                || (leanChanged && (j == prevPelvisLean || j == prevSpineLean || j == pelvisJoint || j == spineJoint));
+            bool parentDirty = p >= 0 && _jointDirty[p];
+            if (!trsChanged && !forcedDirty && !parentDirty)
+            {
+                _jointDirty[j] = false;
+                continue;
+            }
+
+            if (trsChanged || j == shiftDirtyJoint)
+            {
+                _lastEvalPos[j] = _curPos[j];
+                _lastEvalRot[j] = _curRot[j];
+                _lastEvalScale[j] = _curScale[j];
+                _localMats[j] = BuildLocalTrsMatrix(_curPos[j], _curRot[j], _curScale[j]);
+            }
+
+            var local = _localMats[j];
             var world = p >= 0 ? local * _worldMats[p] : local;
             if (applyLean)
             {
@@ -910,7 +1001,33 @@ public sealed class Scene3DWalkCharacterAnimator
                 }
             }
             _worldMats[j] = world;
+            _jointDirty[j] = true;
         }
+
+        _hasBuiltHierarchyOnce = true;
+        _prevAppliedTurnLean = applyLean ? turnLeanRadians : 0f;
+        _prevPelvisLeanJoint = pelvisJoint;
+        _prevSpineLeanJoint = spineJoint;
+        _prevAppliedPelvisOffsetY = 0f;
+        _prevIkModifiedLeftLeg = false;
+        _prevIkModifiedRightLeg = false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Matrix4x4 BuildLocalTrsMatrix(in Vector3 position, in Quaternion rotation, in Vector3 scale)
+    {
+        float x = rotation.X, y = rotation.Y, z = rotation.Z, w = rotation.W;
+        float x2 = x + x, y2 = y + y, z2 = z + z;
+        float xx = x * x2, xy = x * y2, xz = x * z2;
+        float yy = y * y2, yz = y * z2, zz = z * z2;
+        float wx = w * x2, wy = w * y2, wz = w * z2;
+        float sx = scale.X, sy = scale.Y, sz = scale.Z;
+
+        return new Matrix4x4(
+            (1f - (yy + zz)) * sx, (xy + wz) * sx,        (xz - wy) * sx,        0f,
+            (xy - wz) * sy,        (1f - (xx + zz)) * sy, (yz + wx) * sy,        0f,
+            (xz + wy) * sz,        (yz - wx) * sz,        (1f - (xx + yy)) * sz, 0f,
+            position.X,            position.Y,            position.Z,            1f);
     }
 
     private void ApplyAnalyticalFootIk(
@@ -940,7 +1057,7 @@ public sealed class Scene3DWalkCharacterAnimator
         }
 
         var effectiveAvatarWorld = _asset.LocalNormalizationMatrix * motion.AvatarWorldMatrix;
-        if (!Matrix4x4.Invert(effectiveAvatarWorld, out var invAvatarWorld))
+        if (!TryInvertRigidOrUniformScale(in effectiveAvatarWorld, out var invAvatarWorld))
         {
             return;
         }
@@ -955,29 +1072,105 @@ public sealed class Scene3DWalkCharacterAnimator
         float lPlant = ComputeFootPlantWeight(lAnkleAnim.Y - rig.LeftFootRestAnkleHeight) * _groundedIkBlend;
         float rPlant = ComputeFootPlantWeight(rAnkleAnim.Y - rig.RightFootRestAnkleHeight) * _groundedIkBlend;
 
-        // Probe ground beneath both feet in world space
-        bool lHit = ProbeFootGround(
-            colliderIndex,
-            colliderFilter,
-            effectiveAvatarWorld,
-            invAvatarWorld,
-            motion.AvatarWorldMatrix.Translation.Y,
-            normScale,
-            lAnkleAnim,
-            cosSlope,
-            out float rawLeftOffsetY,
-            out Vector3 rawLeftNormalLocal);
-        bool rHit = ProbeFootGround(
-            colliderIndex,
-            colliderFilter,
-            effectiveAvatarWorld,
-            invAvatarWorld,
-            motion.AvatarWorldMatrix.Translation.Y,
-            normScale,
-            rAnkleAnim,
-            cosSlope,
-            out float rawRightOffsetY,
-            out Vector3 rawRightNormalLocal);
+        // Reuse last ground probe while Idle and stationary with unchanged transform and collider revision.
+        bool lHit;
+        bool rHit;
+        float rawLeftOffsetY;
+        float rawRightOffsetY;
+        Vector3 rawLeftNormalLocal;
+        Vector3 rawRightNormalLocal;
+        if (colliderIndex == null)
+        {
+            lHit = false;
+            rHit = false;
+            rawLeftOffsetY = 0f;
+            rawRightOffsetY = 0f;
+            rawLeftNormalLocal = Vector3.UnitY;
+            rawRightNormalLocal = Vector3.UnitY;
+            _footProbeCacheValid = false;
+            _cachedProbeColliderRef.SetTarget(null);
+        }
+        else
+        {
+            int bubbleVersion = colliderIndex.VisualMeshBubbleVersion;
+            int totalColliderCount = colliderIndex.TotalEffectiveColliderCount;
+            bool isStationaryIdle = _currentState == WalkLocomotionState.Idle;
+            bool cacheHeaderMatch = isStationaryIdle
+                && _footProbeCacheValid
+                && _cachedProbeColliderRef.TryGetTarget(out var cachedIndex)
+                && ReferenceEquals(cachedIndex, colliderIndex)
+                && _cachedProbeBubbleVersion == bubbleVersion
+                && _cachedProbeColliderCount == totalColliderCount
+                && _cachedProbeCosSlope == cosSlope
+                && _cachedProbeAvatarWorld == motion.AvatarWorldMatrix
+                && ProbeFiltersEqual(in _cachedProbeFilter, in colliderFilter);
+
+            if (cacheHeaderMatch && Vector3.DistanceSquared(lAnkleAnim, _cachedLeftAnkle) <= 1e-6f)
+            {
+                lHit = _cachedLeftHit;
+                rawLeftOffsetY = _cachedLeftOffsetY;
+                rawLeftNormalLocal = _cachedLeftNormalLocal;
+            }
+            else
+            {
+                lHit = ProbeFootGround(
+                    colliderIndex,
+                    colliderFilter,
+                    effectiveAvatarWorld,
+                    invAvatarWorld,
+                    motion.AvatarWorldMatrix.Translation.Y,
+                    normScale,
+                    lAnkleAnim,
+                    cosSlope,
+                    out rawLeftOffsetY,
+                    out rawLeftNormalLocal);
+            }
+
+            if (cacheHeaderMatch && Vector3.DistanceSquared(rAnkleAnim, _cachedRightAnkle) <= 1e-6f)
+            {
+                rHit = _cachedRightHit;
+                rawRightOffsetY = _cachedRightOffsetY;
+                rawRightNormalLocal = _cachedRightNormalLocal;
+            }
+            else
+            {
+                rHit = ProbeFootGround(
+                    colliderIndex,
+                    colliderFilter,
+                    effectiveAvatarWorld,
+                    invAvatarWorld,
+                    motion.AvatarWorldMatrix.Translation.Y,
+                    normScale,
+                    rAnkleAnim,
+                    cosSlope,
+                    out rawRightOffsetY,
+                    out rawRightNormalLocal);
+            }
+
+            if (isStationaryIdle)
+            {
+                _footProbeCacheValid = true;
+                _cachedProbeColliderRef.SetTarget(colliderIndex);
+                _cachedProbeBubbleVersion = bubbleVersion;
+                _cachedProbeColliderCount = totalColliderCount;
+                _cachedProbeFilter = colliderFilter;
+                _cachedProbeAvatarWorld = motion.AvatarWorldMatrix;
+                _cachedProbeCosSlope = cosSlope;
+                _cachedLeftAnkle = lAnkleAnim;
+                _cachedRightAnkle = rAnkleAnim;
+                _cachedLeftHit = lHit;
+                _cachedRightHit = rHit;
+                _cachedLeftOffsetY = rawLeftOffsetY;
+                _cachedRightOffsetY = rawRightOffsetY;
+                _cachedLeftNormalLocal = rawLeftNormalLocal;
+                _cachedRightNormalLocal = rawRightNormalLocal;
+            }
+            else
+            {
+                _footProbeCacheValid = false;
+                _cachedProbeColliderRef.SetTarget(null);
+            }
+        }
 
         float targetLeftY = lHit ? rawLeftOffsetY : 0f;
         float targetRightY = rHit ? rawRightOffsetY : 0f;
@@ -1010,6 +1203,7 @@ public sealed class Scene3DWalkCharacterAnimator
         if (MathF.Abs(_smoothedPelvisOffsetY) > 1e-4f && _pelvisShiftJoint >= 0)
         {
             ApplyPelvisVerticalShiftToWorldHierarchy(_smoothedPelvisOffsetY);
+            _prevAppliedPelvisOffsetY = _smoothedPelvisOffsetY;
         }
 
         // Solve analytical two-bone IK for each leg independently
@@ -1024,6 +1218,7 @@ public sealed class Scene3DWalkCharacterAnimator
                 _smoothedLeftFootOffsetY,
                 _smoothedLeftNormal,
                 lPlant);
+            _prevIkModifiedLeftLeg = true;
         }
 
         if (rPlant > 0.005f && rHit)
@@ -1037,6 +1232,7 @@ public sealed class Scene3DWalkCharacterAnimator
                 _smoothedRightFootOffsetY,
                 _smoothedRightNormal,
                 rPlant);
+            _prevIkModifiedRightLeg = true;
         }
 
         _lastIkTelemetry = new WalkFootIkTelemetry(
@@ -1182,10 +1378,14 @@ public sealed class Scene3DWalkCharacterAnimator
         Quaternion weightedTilt = Quaternion.Slerp(Quaternion.Identity, fullTilt, weight);
         _worldMats[footJoint] = RotateMatrixAroundPivot(_worldMats[footJoint], solvedAnklePos, weightedTilt);
 
-        // 4. Propagate solved foot transform cleanly to child toe bone
+        // Propagate solved foot transform cleanly to child toe bone and mark IK-modified joints dirty.
+        _jointDirty[thighJoint] = true;
+        _jointDirty[shinJoint] = true;
+        _jointDirty[footJoint] = true;
         if (toeJoint >= 0 && toeJoint < _jointCount)
         {
             _worldMats[toeJoint] = _localMats[toeJoint] * _worldMats[footJoint];
+            _jointDirty[toeJoint] = true;
         }
     }
 
@@ -1193,7 +1393,7 @@ public sealed class Scene3DWalkCharacterAnimator
     {
         int shiftJoint = _pelvisShiftJoint;
         int shiftParent = _asset.JointParents[shiftJoint];
-        if (shiftParent >= 0 && Matrix4x4.Invert(_worldMats[shiftParent], out var invShiftParent))
+        if (shiftParent >= 0 && TryInvertRigidOrUniformScale(in _worldMats[shiftParent], out var invShiftParent))
         {
             Vector3 localShift = Vector3.TransformNormal(new Vector3(0f, offsetY, 0f), invShiftParent);
             _curPos[shiftJoint] += localShift;
@@ -1216,9 +1416,60 @@ public sealed class Scene3DWalkCharacterAnimator
         var subtree = _pelvisShiftSubtreeJoints;
         for (int i = 0; i < subtree.Length; i++)
         {
-            _worldMats[subtree[i]].M42 += offsetY;
+            int j = subtree[i];
+            _worldMats[j].M42 += offsetY;
+            _jointDirty[j] = true;
         }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryInvertRigidOrUniformScale(in Matrix4x4 m, out Matrix4x4 inv)
+    {
+        if (m.M14 == 0f && m.M24 == 0f && m.M34 == 0f && m.M44 == 1f)
+        {
+            float sx2 = m.M11 * m.M11 + m.M12 * m.M12 + m.M13 * m.M13;
+            if (float.IsFinite(sx2) && sx2 > 1e-8f)
+            {
+                float sy2 = m.M21 * m.M21 + m.M22 * m.M22 + m.M23 * m.M23;
+                float sz2 = m.M31 * m.M31 + m.M32 * m.M32 + m.M33 * m.M33;
+                float tol = 1e-4f * sx2;
+                if (MathF.Abs(sx2 - sy2) <= tol && MathF.Abs(sx2 - sz2) <= tol)
+                {
+                    float d01 = m.M11 * m.M21 + m.M12 * m.M22 + m.M13 * m.M23;
+                    float d02 = m.M11 * m.M31 + m.M12 * m.M32 + m.M13 * m.M33;
+                    float d12 = m.M21 * m.M31 + m.M22 * m.M32 + m.M23 * m.M33;
+                    if (MathF.Abs(d01) <= tol && MathF.Abs(d02) <= tol && MathF.Abs(d12) <= tol)
+                    {
+                        float invS2 = 1f / sx2;
+                        float m11 = m.M11 * invS2, m12 = m.M21 * invS2, m13 = m.M31 * invS2;
+                        float m21 = m.M12 * invS2, m22 = m.M22 * invS2, m23 = m.M32 * invS2;
+                        float m31 = m.M13 * invS2, m32 = m.M23 * invS2, m33 = m.M33 * invS2;
+                        float tx = m.M41, ty = m.M42, tz = m.M43;
+                        inv = new Matrix4x4(
+                            m11, m12, m13, 0f,
+                            m21, m22, m23, 0f,
+                            m31, m32, m33, 0f,
+                            -(tx * m11 + ty * m21 + tz * m31),
+                            -(tx * m12 + ty * m22 + tz * m32),
+                            -(tx * m13 + ty * m23 + tz * m33),
+                            1f);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return Matrix4x4.Invert(m, out inv);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ProbeFiltersEqual(in ColliderQueryFilter a, in ColliderQueryFilter b) =>
+        a.LayerMask == b.LayerMask
+        && a.IncludeTriggers == b.IncludeTriggers
+        && a.IncludeInactive == b.IncludeInactive
+        && a.IncludeVisualFallback == b.IncludeVisualFallback
+        && a.OnlyVisualFallback == b.OnlyVisualFallback
+        && a.RejectAllLayers == b.RejectAllLayers;
 
     private static int[] BuildSubtreeJointIndices(ReadOnlySpan<int> parents, ReadOnlySpan<int> evaluationOrder, int rootJoint)
     {
@@ -1262,17 +1513,34 @@ public sealed class Scene3DWalkCharacterAnimator
     private void ComputeSkinMatricesAndUniforms()
     {
         var ibms = _asset.InverseBindMatrices;
+        bool anyDirty = false;
         for (int j = 0; j < _jointCount; j++)
         {
+            if (!_jointDirty[j])
+            {
+                continue;
+            }
+
             _skinMats[j] = ibms[j] * _worldMats[j];
+            _jointUniformDirty[j] = true;
+            anyDirty = true;
         }
-        _glUniformsDirty = true;
+
+        if (anyDirty)
+        {
+            _glUniformsDirty = true;
+        }
     }
 
     private void PackGlUniformFloats()
     {
         for (int j = 0; j < _jointCount; j++)
         {
+            if (!_jointUniformDirty[j])
+            {
+                continue;
+            }
+
             var m = _skinMats[j];
             int o = j * 16;
             _glUniformFloats[o + 0] = m.M11;
@@ -1291,6 +1559,7 @@ public sealed class Scene3DWalkCharacterAnimator
             _glUniformFloats[o + 13] = m.M42;
             _glUniformFloats[o + 14] = m.M43;
             _glUniformFloats[o + 15] = m.M44;
+            _jointUniformDirty[j] = false;
         }
         _glUniformsDirty = false;
     }
@@ -1367,47 +1636,89 @@ public sealed class Scene3DWalkCharacterAnimator
         return Quaternion.CreateFromAxisAngle(axis, MathF.Min(angle, maxAngleRadians));
     }
 
-    private static int FindKeyframeInterval(float[] times, float t, out float alpha)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FindKeyframeInterval(float[] times, float t, ref int cursorHint, out float alpha)
     {
         int n = times.Length;
         if (n <= 1 || t <= times[0])
         {
+            cursorHint = 0;
             alpha = 0f;
             return 0;
         }
 
+        int maxSeg = n - 2;
         if (t >= times[n - 1])
         {
+            cursorHint = maxSeg;
             alpha = 1f;
-            return n - 2;
+            return maxSeg;
         }
 
-        int lo = 0;
-        int hi = n - 1;
-        while (lo + 1 < hi)
+        int lo;
+        int hi;
+        int h = Math.Clamp(cursorHint, 0, maxSeg);
+        if (times[h] <= t)
         {
-            int mid = (lo + hi) >> 1;
-            if (times[mid] <= t) lo = mid;
-            else hi = mid;
+            if (t < times[h + 1])
+            {
+                lo = h;
+                hi = h + 1;
+            }
+            else if (h < maxSeg && times[h + 1] <= t && t < times[h + 2])
+            {
+                lo = h + 1;
+                hi = h + 2;
+            }
+            else
+            {
+                lo = 0;
+                hi = n - 1;
+                while (lo + 1 < hi)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (times[mid] <= t) lo = mid;
+                    else hi = mid;
+                }
+            }
+        }
+        else if (h > 0 && times[h - 1] <= t && t < times[h])
+        {
+            lo = h - 1;
+            hi = h;
+        }
+        else
+        {
+            lo = 0;
+            hi = n - 1;
+            while (lo + 1 < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (times[mid] <= t) lo = mid;
+                else hi = mid;
+            }
         }
 
+        cursorHint = lo;
         float dt = times[hi] - times[lo];
         alpha = dt > 1e-6f ? Math.Clamp((t - times[lo]) / dt, 0f, 1f) : 0f;
         return lo;
     }
 
-    private static Vector3 SampleVec3(float[] times, Vector3[] values, float t)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector3 SampleVec3(float[] times, Vector3[] values, float t, ref int cursorHint)
     {
         if (values.Length == 1) return values[0];
-        int i = FindKeyframeInterval(times, t, out float a);
+        int i = FindKeyframeInterval(times, t, ref cursorHint, out float a);
         int j = Math.Min(i + 1, values.Length - 1);
         return Vector3.Lerp(values[i], values[j], a);
     }
 
-    private static Quaternion SampleQuat(float[] times, Quaternion[] values, float t)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Quaternion SampleQuat(float[] times, Quaternion[] values, float t, ref int cursorHint)
     {
         if (values.Length == 1) return values[0];
-        int i = FindKeyframeInterval(times, t, out float a);
+        int i = FindKeyframeInterval(times, t, ref cursorHint, out float a);
         int j = Math.Min(i + 1, values.Length - 1);
         return Quaternion.Slerp(values[i], values[j], a);
     }

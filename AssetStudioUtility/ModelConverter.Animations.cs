@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
@@ -155,7 +156,7 @@ namespace AssetStudio
                         }
                     }
 
-                    // 2. DenseClip (with sample-rate > 0 guard)
+                    // DenseClip (with sample-rate > 0 guard)
                     var m_DenseClip = m_Clip.m_DenseClip;
                     if (m_DenseClip != null && m_DenseClip.m_FrameCount > 0 && m_DenseClip.m_CurveCount > 0 && m_DenseClip.m_SampleArray != null)
                     {
@@ -163,20 +164,23 @@ namespace AssetStudio
                             ? m_DenseClip.m_SampleRate
                             : clipSampleRate;
                         float beginTime = float.IsFinite(m_DenseClip.m_BeginTime) ? m_DenseClip.m_BeginTime : 0f;
-                        for (int frameIndex = 0; frameIndex < m_DenseClip.m_FrameCount; frameIndex++)
+                        var denseBindings = ResolveClipCurveBindings(iAnim, animationClip, m_ClipBindingConstant, streamCount, (int)m_DenseClip.m_CurveCount);
+                        if (denseBindings.Length > 0)
                         {
-                            var time = beginTime + frameIndex / denseSampleRate;
-                            if (time < 0f) time = 0f;
-                            var frameOffset = frameIndex * (int)m_DenseClip.m_CurveCount;
-                            for (int curveIndex = 0; curveIndex < m_DenseClip.m_CurveCount;)
+                            var samples = m_DenseClip.m_SampleArray;
+                            long curveStride = m_DenseClip.m_CurveCount;
+                            for (int frameIndex = 0; frameIndex < m_DenseClip.m_FrameCount; frameIndex++)
                             {
-                                var index = streamCount + curveIndex;
-                                ReadCurveData(iAnim, animationClip, m_ClipBindingConstant, (int)index, time, m_DenseClip.m_SampleArray, frameOffset, ref curveIndex);
+                                var time = beginTime + frameIndex / denseSampleRate;
+                                if (time < 0f) time = 0f;
+                                long frameOffset = frameIndex * curveStride;
+                                if (frameOffset >= samples.Length) break;
+                                EmitResolvedCurveSamples(denseBindings, time, samples, (int)frameOffset);
                             }
                         }
                     }
 
-                    // 3. ConstantClip (honor m_StartTime, avoid duplicate t=0 key when m_StopTime <= m_StartTime)
+                    // ConstantClip (honor m_StartTime, avoid duplicate t=0 key when m_StopTime <= m_StartTime)
                     if (m_Clip.m_ConstantClip?.data != null && m_Clip.m_ConstantClip.data.Length > 0)
                     {
                         var m_ConstantClip = m_Clip.m_ConstantClip;
@@ -188,13 +192,13 @@ namespace AssetStudio
                             ? animationClip.m_MuscleClip.m_StopTime
                             : startTime;
                         int passCount = stopTime > startTime + 1e-6f ? 2 : 1;
-                        for (int i = 0; i < passCount; i++)
+                        var constantBindings = ResolveClipCurveBindings(iAnim, animationClip, m_ClipBindingConstant, (long)streamCount + denseCount, m_ConstantClip.data.Length);
+                        if (constantBindings.Length > 0)
                         {
-                            float time2 = i == 0 ? startTime : stopTime;
-                            for (int curveIndex = 0; curveIndex < m_ConstantClip.data.Length;)
+                            for (int i = 0; i < passCount; i++)
                             {
-                                var index = streamCount + denseCount + curveIndex;
-                                ReadCurveData(iAnim, animationClip, m_ClipBindingConstant, (int)index, time2, m_ConstantClip.data, 0, ref curveIndex);
+                                float time2 = i == 0 ? startTime : stopTime;
+                                EmitResolvedCurveSamples(constantBindings, time2, m_ConstantClip.data, 0);
                             }
                         }
                     }
@@ -567,109 +571,183 @@ namespace AssetStudio
             return false;
         }
 
-        private void ReadCurveData(ImportedKeyframedAnimation iAnim, AnimationClip animationClip, AnimationClipBindingConstant m_ClipBindingConstant, int index, float time, float[] data, int offset, ref int curveIndex)
+        private enum ResolvedCurveKind : byte
         {
-            var binding = m_ClipBindingConstant.FindBinding(index);
-            if (binding == null)
+            BlendShape = 0,
+            TransformPosition = 1,
+            TransformRotation = 2,
+            TransformScale = 3,
+            TransformEuler = 4,
+            Visibility = 5
+        }
+
+        private readonly struct ResolvedCurveBinding
+        {
+            public readonly int CurveOffset;
+            public readonly ResolvedCurveKind Kind;
+            public readonly ImportedAnimationKeyframedTrack Track;
+            public readonly ImportedBlendShape? BlendShape;
+
+            public ResolvedCurveBinding(
+                int curveOffset,
+                ResolvedCurveKind kind,
+                ImportedAnimationKeyframedTrack track,
+                ImportedBlendShape? blendShape = null)
             {
-                curveIndex++;
-                return;
+                CurveOffset = curveOffset;
+                Kind = kind;
+                Track = track;
+                BlendShape = blendShape;
             }
-            if (binding.typeID == ClassIDType.SkinnedMeshRenderer) //BlendShape
+        }
+
+        private ResolvedCurveBinding[] ResolveClipCurveBindings(
+            ImportedKeyframedAnimation iAnim,
+            AnimationClip animationClip,
+            AnimationClipBindingConstant m_ClipBindingConstant,
+            long baseSlot,
+            int curveCount)
+        {
+            var bindingLookup = m_ClipBindingConstant.BuildBindingLookup();
+            var resolved = new List<ResolvedCurveBinding>();
+            for (int curveIndex = 0; curveIndex < curveCount;)
             {
-                var channelName = GetChannelNameFromHash(binding.attribute);
-                if (string.IsNullOrEmpty(channelName))
+                long slot = baseSlot + curveIndex;
+                if (slot > int.MaxValue)
+                {
+                    break;
+                }
+
+                var binding = bindingLookup.FindBinding((int)slot);
+                if (binding == null)
                 {
                     curveIndex++;
-                    return;
+                    continue;
                 }
-                channelName = NormalizeBlendShapeChannelName(channelName);
 
-                var bPath = ResolveBlendShapeTrackPath(animationClip, GetPathFromHash(binding.path), channelName);
-                var bTrack = iAnim.FindTrack(bPath);
-                var blendShape = bTrack.FindOrCreateBlendShape(channelName);
-                int idxVal = curveIndex++ + offset;
-                if ((uint)idxVal < (uint)data.Length)
+                if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
                 {
-                    blendShape.Keyframes.Add(new ImportedKeyframe<float>(time, data[idxVal]));
+                    var channelName = GetChannelNameFromHash(binding.attribute);
+                    if (string.IsNullOrEmpty(channelName))
+                    {
+                        curveIndex++;
+                        continue;
+                    }
+                    channelName = NormalizeBlendShapeChannelName(channelName);
+
+                    var bPath = ResolveBlendShapeTrackPath(animationClip, GetPathFromHash(binding.path), channelName);
+                    var bTrack = iAnim.FindTrack(bPath);
+                    var blendShape = bTrack.FindOrCreateBlendShape(channelName);
+                    resolved.Add(new ResolvedCurveBinding(curveIndex, ResolvedCurveKind.BlendShape, bTrack, blendShape));
+                    curveIndex++;
+                }
+                else if (binding.typeID == ClassIDType.Transform)
+                {
+                    var path = FixBonePath(animationClip, GetPathFromHash(binding.path));
+                    var track = iAnim.FindTrack(path);
+
+                    switch (binding.attribute)
+                    {
+                        case 1:
+                            resolved.Add(new ResolvedCurveBinding(curveIndex, ResolvedCurveKind.TransformPosition, track));
+                            curveIndex += 3;
+                            break;
+                        case 2:
+                            resolved.Add(new ResolvedCurveBinding(curveIndex, ResolvedCurveKind.TransformRotation, track));
+                            curveIndex += 4;
+                            break;
+                        case 3:
+                            resolved.Add(new ResolvedCurveBinding(curveIndex, ResolvedCurveKind.TransformScale, track));
+                            curveIndex += 3;
+                            break;
+                        case 4:
+                            resolved.Add(new ResolvedCurveBinding(curveIndex, ResolvedCurveKind.TransformEuler, track));
+                            curveIndex += 3;
+                            break;
+                        default:
+                            curveIndex++;
+                            break;
+                    }
+                }
+                else if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
+                {
+                    var path = FixBonePath(animationClip, GetPathFromHash(binding.path));
+                    var track = iAnim.FindTrack(path);
+                    resolved.Add(new ResolvedCurveBinding(curveIndex, ResolvedCurveKind.Visibility, track));
+                    curveIndex++;
+                }
+                else
+                {
+                    curveIndex++;
                 }
             }
-            else if (binding.typeID == ClassIDType.Transform)
-            {
-                var path = FixBonePath(animationClip, GetPathFromHash(binding.path));
-                var track = iAnim.FindTrack(path);
 
-                switch (binding.attribute)
+            return resolved.Count > 0 ? resolved.ToArray() : Array.Empty<ResolvedCurveBinding>();
+        }
+
+        private static void EmitResolvedCurveSamples(ResolvedCurveBinding[] bindings, float time, float[] data, int offset)
+        {
+            uint dataLen = (uint)data.Length;
+            for (int i = 0; i < bindings.Length; i++)
+            {
+                ref readonly var entry = ref bindings[i];
+                int idx = entry.CurveOffset + offset;
+                switch (entry.Kind)
                 {
-                    case 1:
-                        if ((uint)(curveIndex + 2 + offset) < (uint)data.Length)
+                    case ResolvedCurveKind.BlendShape:
+                        if ((uint)idx < dataLen)
                         {
-                            track.Translations.Add(new ImportedKeyframe<Vector3>(time, new Vector3
-                            (
-                                -data[curveIndex + offset],
-                                data[curveIndex + 1 + offset],
-                                data[curveIndex + 2 + offset]
-                            )));
+                            entry.BlendShape!.Keyframes.Add(new ImportedKeyframe<float>(time, data[idx]));
                         }
-                        curveIndex += 3;
                         break;
-                    case 2:
-                        if ((uint)(curveIndex + 3 + offset) < (uint)data.Length)
+                    case ResolvedCurveKind.TransformPosition:
+                        if ((uint)(idx + 2) < dataLen)
                         {
-                            var value = QuaternionToEuler(new Quaternion
-                            (
-                                data[curveIndex + offset],
-                                -data[curveIndex + 1 + offset],
-                                -data[curveIndex + 2 + offset],
-                                data[curveIndex + 3 + offset]
-                            ));
-                            track.Rotations.Add(new ImportedKeyframe<Vector3>(time, value));
+                            entry.Track.Translations.Add(new ImportedKeyframe<Vector3>(time, new Vector3(
+                                -data[idx],
+                                data[idx + 1],
+                                data[idx + 2])));
                         }
-                        curveIndex += 4;
                         break;
-                    case 3:
-                        if ((uint)(curveIndex + 2 + offset) < (uint)data.Length)
+                    case ResolvedCurveKind.TransformRotation:
+                        if ((uint)(idx + 3) < dataLen)
                         {
-                            track.Scalings.Add(new ImportedKeyframe<Vector3>(time, new Vector3
-                            (
-                                data[curveIndex + offset],
-                                data[curveIndex + 1 + offset],
-                                data[curveIndex + 2 + offset]
-                            )));
+                            var value = QuaternionToEuler(new Quaternion(
+                                data[idx],
+                                -data[idx + 1],
+                                -data[idx + 2],
+                                data[idx + 3]));
+                            entry.Track.Rotations.Add(new ImportedKeyframe<Vector3>(time, value));
                         }
-                        curveIndex += 3;
                         break;
-                    case 4:
-                        if ((uint)(curveIndex + 2 + offset) < (uint)data.Length)
+                    case ResolvedCurveKind.TransformScale:
+                        if ((uint)(idx + 2) < dataLen)
+                        {
+                            entry.Track.Scalings.Add(new ImportedKeyframe<Vector3>(time, new Vector3(
+                                data[idx],
+                                data[idx + 1],
+                                data[idx + 2])));
+                        }
+                        break;
+                    case ResolvedCurveKind.TransformEuler:
+                        if ((uint)(idx + 2) < dataLen)
                         {
                             var qU = HumanoidMuscleDecoder.UnityEulerDegreesToQuaternion(
-                                data[curveIndex + offset],
-                                data[curveIndex + 1 + offset],
-                                data[curveIndex + 2 + offset],
+                                data[idx],
+                                data[idx + 1],
+                                data[idx + 2],
                                 rotationOrder: 4);
                             var qF = new Quaternion(qU.X, -qU.Y, -qU.Z, qU.W);
-                            track.Rotations.Add(new ImportedKeyframe<Vector3>(time, QuaternionToEuler(qF)));
+                            entry.Track.Rotations.Add(new ImportedKeyframe<Vector3>(time, QuaternionToEuler(qF)));
                         }
-                        curveIndex += 3;
                         break;
-                    default:
-                        curveIndex++;
+                    case ResolvedCurveKind.Visibility:
+                        if ((uint)idx < dataLen)
+                        {
+                            entry.Track.Visibilities.Add(new ImportedKeyframe<float>(time, data[idx] >= 0.5f ? 1.0f : 0.0f, isStepped: true));
+                        }
                         break;
                 }
-            }
-            else if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
-            {
-                var path = FixBonePath(animationClip, GetPathFromHash(binding.path));
-                var track = iAnim.FindTrack(path);
-                int idxVal = curveIndex++ + offset;
-                if ((uint)idxVal < (uint)data.Length)
-                {
-                    track.Visibilities.Add(new ImportedKeyframe<float>(time, data[idxVal] >= 0.5f ? 1.0f : 0.0f, isStepped: true));
-                }
-            }
-            else
-            {
-                curveIndex++;
             }
         }
 
@@ -1298,7 +1376,7 @@ namespace AssetStudio
                 return;
             }
 
-            var decodedTracks = HumanoidMuscleDecoder.DecodeHumanoidClip(animationClip, avatar);
+            var decodedTracks = HumanoidMuscleDecoder.DecodeHumanoidClip(animationClip, avatar, out var sharedStreamedEval);
             for (int i = 0; i < decodedTracks.Count; i++)
             {
                 var decoded = decodedTracks[i];
@@ -1336,7 +1414,7 @@ namespace AssetStudio
                 }
             }
 
-            ReadHumanoidTdofAndRootMotionCurves(iAnim, animationClip);
+            ReadHumanoidTdofAndRootMotionCurves(iAnim, animationClip, sharedStreamedEval);
         }
 
         private string ResolveHumanoidFramePath(AnimationClip animationClip, int avatarNodeIndex, string rawBonePath)
@@ -1367,7 +1445,10 @@ namespace AssetStudio
             return FixBonePath(animationClip, rawBonePath) ?? rawBonePath;
         }
 
-        private void ReadHumanoidTdofAndRootMotionCurves(ImportedKeyframedAnimation iAnim, AnimationClip animationClip)
+        private void ReadHumanoidTdofAndRootMotionCurves(
+            ImportedKeyframedAnimation iAnim,
+            AnimationClip animationClip,
+            HumanoidMuscleDecoder.StreamedCurveEvaluator? sharedStreamedEval = null)
         {
             var avConst = avatar?.m_Avatar;
             var human = avConst?.m_Human;
@@ -1446,9 +1527,9 @@ namespace AssetStudio
             uint denseCount = denseClip?.m_CurveCount ?? 0;
             bool hasDense = denseClip != null && denseClip.m_FrameCount > 0 && denseCount > 0 && denseClip.m_SampleArray != null && denseClip.m_SampleArray.Length > 0;
 
-            // Zero-copy StreamedClip evaluation filtered strictly to the needed TDoF / Motion slots.
-            HumanoidMuscleDecoder.StreamedCurveEvaluator? streamedEval = null;
-            if (streamedClip != null && streamCount > 0 && streamedClip.data != null && streamedClip.data.Length > 0)
+            // Reuse StreamedCurveEvaluator decoded for humanoid muscles; only parse locally if absent.
+            HumanoidMuscleDecoder.StreamedCurveEvaluator? streamedEval = sharedStreamedEval;
+            if (streamedEval == null && streamedClip != null && streamCount > 0 && streamedClip.data != null && streamedClip.data.Length > 0)
             {
                 var neededCurveIndices = new HashSet<int>();
                 if (needsMotionT) AddValidStreamCurves(indexArray, AnimationClipHumanoidSlots.MotionSlotOffset, 3, streamCount, neededCurveIndices);
@@ -1718,27 +1799,52 @@ namespace AssetStudio
                 int directParentAvNode = avSkel.m_Node[avNode].m_ParentId;
                 if (directParentAvNode >= 0 && directParentAvNode != humanParentAvNode)
                 {
-                    var chain = new List<int>();
-                    int cur = directParentAvNode;
-                    int guard = 0;
-                    while (cur >= 0 && cur < avSkel.m_Node.Length && cur != humanParentAvNode && guard++ < 64)
+                    Span<int> stackChain = stackalloc int[64];
+                    int[]? pooledChain = null;
+                    Span<int> chain = stackChain;
+                    int chainCount = 0;
+                    try
                     {
-                        chain.Add(cur);
-                        cur = avSkel.m_Node[cur].m_ParentId;
-                    }
-                    if (cur == humanParentAvNode && chain.Count > 0)
-                    {
-                        var qInter = identity;
-                        for (int i = chain.Count - 1; i >= 0; i--)
+                        int nodeCount = avSkel.m_Node.Length;
+                        int cur = directParentAvNode;
+                        int guard = 0;
+                        while (cur >= 0 && cur < nodeCount && cur != humanParentAvNode && guard++ < nodeCount)
                         {
-                            int idx = chain[i];
-                            if (idx >= 0 && idx < avPose.Length)
+                            if (chainCount >= chain.Length)
                             {
-                                qInter = HumanoidMuscleDecoder.NormalizeQuat(
-                                    HumanoidMuscleDecoder.MultiplyQuat(qInter, HumanoidMuscleDecoder.NormalizeQuat(avPose[idx].q)));
+                                var grown = ArrayPool<int>.Shared.Rent(chain.Length * 2);
+                                chain.Slice(0, chainCount).CopyTo(grown);
+                                if (pooledChain != null)
+                                {
+                                    ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                                }
+                                pooledChain = grown;
+                                chain = grown;
                             }
+                            chain[chainCount++] = cur;
+                            cur = avSkel.m_Node[cur].m_ParentId;
                         }
-                        interInvQ = HumanoidMuscleDecoder.ConjugateQuat(qInter);
+                        if (cur == humanParentAvNode && chainCount > 0)
+                        {
+                            var qInter = identity;
+                            for (int i = chainCount - 1; i >= 0; i--)
+                            {
+                                int idx = chain[i];
+                                if (idx >= 0 && idx < avPose.Length)
+                                {
+                                    qInter = HumanoidMuscleDecoder.NormalizeQuat(
+                                        HumanoidMuscleDecoder.MultiplyQuat(qInter, HumanoidMuscleDecoder.NormalizeQuat(avPose[idx].q)));
+                                }
+                            }
+                            interInvQ = HumanoidMuscleDecoder.ConjugateQuat(qInter);
+                        }
+                    }
+                    finally
+                    {
+                        if (pooledChain != null)
+                        {
+                            ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                        }
                     }
                 }
             }
@@ -1763,31 +1869,56 @@ namespace AssetStudio
                 return;
             }
 
-            var chain = new List<int>();
-            int cur = avSkel.m_Node[targetNode].m_ParentId;
-            int guard = 0;
-            while (cur >= 0 && cur < avSkel.m_Node.Length && guard++ < 128)
+            Span<int> stackChain = stackalloc int[64];
+            int[]? pooledChain = null;
+            Span<int> chain = stackChain;
+            int chainCount = 0;
+            try
             {
-                chain.Add(cur);
-                cur = avSkel.m_Node[cur].m_ParentId;
-            }
-
-            for (int i = chain.Count - 1; i >= 0; i--)
-            {
-                int idx = chain[i];
-                if (idx < 0 || idx >= pose.Length)
+                int nodeCount = avSkel.m_Node.Length;
+                int cur = avSkel.m_Node[targetNode].m_ParentId;
+                int guard = 0;
+                while (cur >= 0 && cur < nodeCount && guard++ < nodeCount)
                 {
-                    continue;
+                    if (chainCount >= chain.Length)
+                    {
+                        var grown = ArrayPool<int>.Shared.Rent(chain.Length * 2);
+                        chain.Slice(0, chainCount).CopyTo(grown);
+                        if (pooledChain != null)
+                        {
+                            ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                        }
+                        pooledChain = grown;
+                        chain = grown;
+                    }
+                    chain[chainCount++] = cur;
+                    cur = avSkel.m_Node[cur].m_ParentId;
                 }
-                var xf = pose[idx];
-                var scaledT = new Vector3(xf.t.X * parentS.X, xf.t.Y * parentS.Y, xf.t.Z * parentS.Z);
-                parentT += HumanoidMuscleDecoder.RotateVec(parentQ, scaledT);
-                parentQ = HumanoidMuscleDecoder.NormalizeQuat(
-                    HumanoidMuscleDecoder.MultiplyQuat(parentQ, HumanoidMuscleDecoder.NormalizeQuat(xf.q)));
-                float sx = (float.IsFinite(xf.s.X) && MathF.Abs(xf.s.X) > 1e-6f) ? xf.s.X : 1f;
-                float sy = (float.IsFinite(xf.s.Y) && MathF.Abs(xf.s.Y) > 1e-6f) ? xf.s.Y : 1f;
-                float sz = (float.IsFinite(xf.s.Z) && MathF.Abs(xf.s.Z) > 1e-6f) ? xf.s.Z : 1f;
-                parentS = new Vector3(parentS.X * sx, parentS.Y * sy, parentS.Z * sz);
+
+                for (int i = chainCount - 1; i >= 0; i--)
+                {
+                    int idx = chain[i];
+                    if (idx < 0 || idx >= pose.Length)
+                    {
+                        continue;
+                    }
+                    var xf = pose[idx];
+                    var scaledT = new Vector3(xf.t.X * parentS.X, xf.t.Y * parentS.Y, xf.t.Z * parentS.Z);
+                    parentT += HumanoidMuscleDecoder.RotateVec(parentQ, scaledT);
+                    parentQ = HumanoidMuscleDecoder.NormalizeQuat(
+                        HumanoidMuscleDecoder.MultiplyQuat(parentQ, HumanoidMuscleDecoder.NormalizeQuat(xf.q)));
+                    float sx = (float.IsFinite(xf.s.X) && MathF.Abs(xf.s.X) > 1e-6f) ? xf.s.X : 1f;
+                    float sy = (float.IsFinite(xf.s.Y) && MathF.Abs(xf.s.Y) > 1e-6f) ? xf.s.Y : 1f;
+                    float sz = (float.IsFinite(xf.s.Z) && MathF.Abs(xf.s.Z) > 1e-6f) ? xf.s.Z : 1f;
+                    parentS = new Vector3(parentS.X * sx, parentS.Y * sy, parentS.Z * sz);
+                }
+            }
+            finally
+            {
+                if (pooledChain != null)
+                {
+                    ArrayPool<int>.Shared.Return(pooledChain, clearArray: false);
+                }
             }
         }
 

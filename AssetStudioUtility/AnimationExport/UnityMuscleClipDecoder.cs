@@ -14,6 +14,7 @@ internal sealed class UnityMuscleClipDecoder
     private readonly float start;
     private readonly float stop;
     private readonly int constantPasses;
+    private readonly bool isLegacy92;
     private readonly uint streamCount;
     private readonly uint denseCount;
     private Clip Source => muscle.m_Clip;
@@ -25,6 +26,7 @@ internal sealed class UnityMuscleClipDecoder
         var table = clip.m_ClipBindingConstant ?? Source.ConvertValueArrayToGenericBinding();
         lookup = table.BuildBindingLookup();
         bindings = new UnityClipBindings(clip, lookup.BindingCount, bonePaths, morphChannels);
+        isLegacy92 = AnimationClipHumanoidSlots.IsLegacy92MuscleClip(clip);
         streamCount = Source.m_StreamedClip?.curveCount ?? 0;
         denseCount = Source.m_DenseClip?.m_CurveCount ?? 0;
         float rate = Source.m_DenseClip?.m_SampleRate ?? 0f;
@@ -39,9 +41,10 @@ internal sealed class UnityMuscleClipDecoder
     internal void AppendTo(UnityAnimationCurves curves)
     {
         var stream = Source.m_StreamedClip;
-        int frameCount = 0;
-        if (stream?.TryValidateFrameLayout(out frameCount) == true && frameCount >= 3)
-            DecodeStreamed(stream, frameCount);
+        var candidateStreamSlots = BuildCandidateStreamSlots();
+        List<(int Slot, ClipKey<float> Key)>? bufferedIndexedStreamKeys = null;
+        if (stream?.TryValidateFrameLayout(out int frameCount) == true && frameCount >= 3)
+            DecodeStreamed(stream, frameCount, candidateStreamSlots, out bufferedIndexedStreamKeys);
         DecodeDense();
         DecodeConstants();
 
@@ -49,12 +52,152 @@ internal sealed class UnityMuscleClipDecoder
         if (bindings.FindUnboundSlots(muscle.m_IndexArray) is { } slots)
         {
             var indexed = new IndexedChannels(bindings, slots);
-            if (stream != null && streamCount > 0 && frameCount >= 3)
-                DecodeStreamed(stream, frameCount, indexed);
+            if (bufferedIndexedStreamKeys is { Count: > 0 })
+            {
+                for (int i = 0; i < bufferedIndexedStreamKeys.Count; i++)
+                {
+                    var entry = bufferedIndexedStreamKeys[i];
+                    if (slots.TryGetValue(entry.Slot, out var targets))
+                        indexed.Add(targets, entry.Key);
+                }
+            }
             DecodeIndexedDense(indexed);
             DecodeIndexedConstants(indexed);
         }
         bindings.AppendTo(curves);
+    }
+
+    private HashSet<int>? BuildCandidateStreamSlots()
+    {
+        var indices = muscle.m_IndexArray;
+        if (indices == null || streamCount == 0)
+            return null;
+        HashSet<int>? result = null;
+        for (int slot = 0; slot < indices.Length; slot++)
+        {
+            int index = indices[slot];
+            if (index < 0 || (uint)index >= streamCount
+                || !AnimationClipHumanoidSlots.TryGetSlotAttributeName(slot, isLegacy92, out _))
+                continue;
+            result ??= [];
+            result.Add(index);
+        }
+        return result;
+    }
+
+    private enum ResolvedKind : byte
+    {
+        TransformVector = 0,
+        TransformRotation = 1,
+        TransformEmpty = 2,
+        Float = 3,
+        Visibility = 4,
+        Skip = 5
+    }
+
+    private struct ResolvedSectionBinding
+    {
+        public int LocalIndex;
+        public int Slot;
+        public int BindingId;
+        public int Width;
+        public ResolvedKind Kind;
+        public List<ClipKey<Vector3>>? VecKeys;
+        public List<ClipKey<Quaternion>>? QuatKeys;
+        public List<ClipKey<float>>? FloatKeys;
+        public bool Registered;
+    }
+
+    private ResolvedSectionBinding[] ResolveSectionBindings(long baseSlot, int curveCount)
+    {
+        var list = new List<ResolvedSectionBinding>(Math.Min(curveCount, lookup.BindingCount + 1));
+        for (int i = 0; i < curveCount;)
+        {
+            long slot = baseSlot + i;
+            if (slot > int.MaxValue)
+                break;
+            int id = lookup.FindBindingIndex((int)slot);
+            if (id < 0)
+            {
+                i++;
+                continue;
+            }
+
+            var binding = lookup.GetBinding(id);
+            if (binding.typeID == ClassIDType.Transform)
+            {
+                int width = lookup.GetWidth(id);
+                var kind = width == 3 ? ResolvedKind.TransformVector
+                    : width == 4 ? ResolvedKind.TransformRotation
+                    : ResolvedKind.TransformEmpty;
+                list.Add(new ResolvedSectionBinding
+                {
+                    LocalIndex = i,
+                    Slot = (int)slot,
+                    BindingId = id,
+                    Width = width,
+                    Kind = kind
+                });
+                i += width > 0 ? width : 1;
+                continue;
+            }
+
+            bool visibility = binding.typeID == ClassIDType.GameObject && binding.attribute == UnityClipBindings.IsActive;
+            if (visibility || binding.typeID is ClassIDType.SkinnedMeshRenderer or ClassIDType.Animator)
+            {
+                list.Add(new ResolvedSectionBinding
+                {
+                    LocalIndex = i,
+                    Slot = (int)slot,
+                    BindingId = id,
+                    Width = 1,
+                    Kind = visibility ? ResolvedKind.Visibility : ResolvedKind.Float
+                });
+            }
+            i++;
+        }
+
+        return list.Count > 0 ? list.ToArray() : Array.Empty<ResolvedSectionBinding>();
+    }
+
+    private void AppendResolvedSectionSample(ResolvedSectionBinding[] resolved, float[] sampleArray, int frameOffset, float time)
+    {
+        int len = sampleArray.Length;
+        for (int b = 0; b < resolved.Length; b++)
+        {
+            ref var entry = ref resolved[b];
+            int idx = frameOffset + entry.LocalIndex;
+            switch (entry.Kind)
+            {
+                case ResolvedKind.TransformVector:
+                    var vKeys = entry.VecKeys ??= bindings.Vector(entry.BindingId, lookup.GetBinding(entry.BindingId));
+                    if ((uint)(idx + 2) < (uint)len)
+                        vKeys.Add(new ClipKey<Vector3>(time, new Vector3(sampleArray[idx], sampleArray[idx + 1], sampleArray[idx + 2])));
+                    break;
+                case ResolvedKind.TransformRotation:
+                    var rKeys = entry.QuatKeys ??= bindings.Rotation(entry.BindingId, lookup.GetBinding(entry.BindingId));
+                    if ((uint)(idx + 3) < (uint)len)
+                        rKeys.Add(new ClipKey<Quaternion>(time, new Quaternion(sampleArray[idx], sampleArray[idx + 1], sampleArray[idx + 2], sampleArray[idx + 3])));
+                    break;
+                case ResolvedKind.TransformEmpty:
+                    if (!entry.Registered)
+                    {
+                        entry.Registered = true;
+                        bindings.RegisterTransform(lookup.GetBinding(entry.BindingId).path);
+                    }
+                    break;
+                case ResolvedKind.Float:
+                    var fKeys = entry.FloatKeys ??= bindings.Float(entry.BindingId, lookup.GetBinding(entry.BindingId), entry.Slot);
+                    if ((uint)idx < (uint)len)
+                        fKeys.Add(new ClipKey<float>(time, sampleArray[idx]));
+                    break;
+                case ResolvedKind.Visibility:
+                    var visKeys = entry.FloatKeys ??= bindings.Float(entry.BindingId, lookup.GetBinding(entry.BindingId), entry.Slot);
+                    if ((uint)idx < (uint)len)
+                        visKeys.Add(new ClipKey<float>(time, sampleArray[idx] >= 0.5f ? 1f : 0f));
+                    break;
+            }
+        }
     }
 
     private void DecodeDense()
@@ -62,23 +205,18 @@ internal sealed class UnityMuscleClipDecoder
         var dense = Source.m_DenseClip;
         if (dense?.m_SampleArray is not { Length: > 0 } sampleArray || denseCount == 0 || dense.m_FrameCount <= 0)
             return;
+        if (denseCount > int.MaxValue)
+            return;
+        var resolved = ResolveSectionBindings(streamCount, (int)denseCount);
+        if (resolved.Length == 0)
+            return;
         for (int frame = 0; frame < dense.m_FrameCount; frame++)
         {
             long frameOffset = (long)frame * denseCount;
             if (frameOffset >= sampleArray.Length)
                 break;
             float time = dense.m_BeginTime + frame / denseRate;
-            var samples = new Samples(sampleArray, (int)frameOffset);
-            for (long i = 0; i < denseCount;)
-            {
-                long slot = (long)streamCount + i;
-                if (slot > int.MaxValue || i > int.MaxValue)
-                    break;
-                int step = AppendSample(samples, (int)i, (int)slot, time);
-                if (step <= 0)
-                    break;
-                i += step;
-            }
+            AppendResolvedSectionSample(resolved, sampleArray, (int)frameOffset, time);
         }
     }
 
@@ -86,46 +224,51 @@ internal sealed class UnityMuscleClipDecoder
     {
         if (Source.m_ConstantClip?.data is not { Length: > 0 } data)
             return;
-        var samples = new Samples(data, 0);
-        long baseSlot = (long)streamCount + denseCount;
+        var resolved = ResolveSectionBindings((long)streamCount + denseCount, data.Length);
+        if (resolved.Length == 0)
+            return;
         for (int pass = 0; pass < constantPasses; pass++)
         {
             float time = pass == 0 ? start : stop;
-            for (int i = 0; i < data.Length;)
-            {
-                long slot = baseSlot + i;
-                if (slot > int.MaxValue)
-                    break;
-                int step = AppendSample(samples, i, (int)slot, time);
-                if (step <= 0)
-                    break;
-                i += step;
-            }
+            AppendResolvedSectionSample(resolved, data, 0, time);
         }
     }
 
-    private void DecodeStreamed(StreamedClip stream, int frameCount, IndexedChannels? indexed = null)
+    private void DecodeStreamed(
+        StreamedClip stream,
+        int frameCount,
+        HashSet<int>? candidateStreamSlots,
+        out List<(int Slot, ClipKey<float> Key)>? bufferedIndexedKeys)
     {
         var slopes = new StreamSlopes();
+        StreamSlopes? indexedSlopes = candidateStreamSlots != null ? new StreamSlopes() : null;
+        bufferedIndexedKeys = candidateStreamSlots != null ? new List<(int, ClipKey<float>)>() : null;
         int position = 0;
         stream.TryReadNextFrame(ref position, out _);
         for (int frame = 1; frame < frameCount - 1; frame++)
         {
             stream.TryReadNextFrame(ref position, out var header);
             var samples = new Samples(stream.data, header);
-            if (indexed == null)
+            if (candidateStreamSlots == null)
             {
                 for (int i = 0; i < header.KeyCount;)
                     i += AppendSample(samples, i, samples.Slot(i), header.Time, slopes);
                 continue;
             }
 
-            float time = header.Time < 0f ? 0f : header.Time;
+            float clampedTime = header.Time < 0f ? 0f : header.Time;
+            int nextGenericIdx = 0;
             for (int i = 0; i < header.KeyCount; i++)
             {
                 int slot = samples.Slot(i);
-                if (indexed.ByIndex.TryGetValue(slot, out var targets) && float.IsFinite(samples[i]))
-                    indexed.Add(targets, slopes.Read(samples, i, slot, time));
+                if (i == nextGenericIdx)
+                {
+                    int step = AppendSample(samples, i, slot, header.Time, slopes);
+                    nextGenericIdx += step > 0 ? step : 1;
+                }
+
+                if (candidateStreamSlots.Contains(slot) && float.IsFinite(samples[i]))
+                    bufferedIndexedKeys!.Add((slot, indexedSlopes!.Read(samples, i, slot, clampedTime)));
             }
         }
     }
@@ -182,21 +325,40 @@ internal sealed class UnityMuscleClipDecoder
     private void DecodeIndexedDense(IndexedChannels channels)
     {
         var dense = Source.m_DenseClip;
-        if (dense?.m_SampleArray == null || denseCount == 0 || dense.m_FrameCount <= 0)
+        if (dense?.m_SampleArray is not { Length: > 0 } sampleArray || denseCount == 0 || dense.m_FrameCount <= 0)
             return;
         long denseEnd = (long)streamCount + denseCount;
+        var active = new List<(int LocalOffset, List<ClipKey<float>>[] Targets)>();
         foreach (var (index, targets) in channels.ByIndex)
         {
             if (index < streamCount || index >= denseEnd)
                 continue;
             long local = index - streamCount;
-            for (int frame = 0; frame < dense.m_FrameCount; frame++)
+            if (local < 0 || local >= sampleArray.Length || local > int.MaxValue)
+                continue;
+            active.Add(((int)local, channels.GetOrCreateLists(targets)));
+        }
+
+        if (active.Count == 0)
+            return;
+
+        int activeCount = active.Count;
+        for (int frame = 0; frame < dense.m_FrameCount; frame++)
+        {
+            long frameOffset = (long)frame * denseCount;
+            if (frameOffset >= sampleArray.Length)
+                break;
+            float rawTime = dense.m_BeginTime + frame / denseRate;
+            float time = rawTime < 0f ? 0f : rawTime;
+            for (int k = 0; k < activeCount; k++)
             {
-                long sample = (long)frame * denseCount + local;
-                if (sample < 0 || sample >= dense.m_SampleArray.Length)
+                var (local, lists) = active[k];
+                long sample = frameOffset + local;
+                if (sample >= sampleArray.Length)
                     continue;
-                float time = dense.m_BeginTime + frame / denseRate;
-                channels.Add(targets, new ClipKey<float>(time < 0f ? 0f : time, dense.m_SampleArray[sample]));
+                var key = new ClipKey<float>(time, sampleArray[sample]);
+                for (int t = 0; t < lists.Length; t++)
+                    lists[t].Add(key);
             }
         }
     }
@@ -220,6 +382,19 @@ internal sealed class UnityMuscleClipDecoder
     {
         internal Dictionary<int, List<int>> ByIndex { get; } = slots;
         private readonly Dictionary<int, List<ClipKey<float>>> keys = new(slots.Count);
+
+        internal List<ClipKey<float>>[] GetOrCreateLists(List<int> targets)
+        {
+            var result = new List<ClipKey<float>>[targets.Count];
+            for (int i = 0; i < targets.Count; i++)
+            {
+                int slot = targets[i];
+                if (!keys.TryGetValue(slot, out var list))
+                    keys.Add(slot, list = bindings.IndexedTrack(slot));
+                result[i] = list;
+            }
+            return result;
+        }
 
         internal void Add(List<int> targets, ClipKey<float> key)
         {

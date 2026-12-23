@@ -20,6 +20,7 @@ using Vector4 = System.Numerics.Vector4;
 internal sealed class SceneAnimationController(SceneAnimationState _state, ISceneAnimationHost _host)
 {
     public const int AnimationFrameIntervalMs = 33;
+    private string _lastStatusText = string.Empty;
 
     public async Task PrepareAnimationAsync(Scene3DRenderItem item)
     {
@@ -158,9 +159,7 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
         var scene = _host.Scene3DPreview;
         scene.IsAnimationPaused = !timeline.IsPlaying;
         scene.SetAnimationPosition(timeline.CurrentTimeSeconds);
-        scene.AnimationStatusText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{timeline.CurrentTimeSeconds:0.00} / {playback.Duration:0.00} s{(timeline.IsCompleted ? " (end)" : "")}");
+        UpdateAnimationStatusText(scene, timeline.CurrentTimeSeconds, playback.Duration, timeline.IsCompleted);
         if (timeline.IsPlaying) _host.StartAnimationTimer();
         else _host.StopAnimationTimer();
 
@@ -168,6 +167,60 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
         {
             _state.AnimationPendingTime = (float)timeline.CurrentTimeSeconds;
             _ = RenderAnimationFramesAsync();
+        }
+    }
+
+    private void UpdateAnimationStatusText(
+        Scene3DPreviewViewModel scene,
+        double currentTimeSeconds,
+        float duration,
+        bool isCompleted)
+    {
+        const string separator = " / ";
+        const string secondsSuffix = " s";
+        const string endSuffix = " (end)";
+
+        Span<char> buf = stackalloc char[64];
+        if (currentTimeSeconds.TryFormat(buf, out int len1, "0.00", CultureInfo.InvariantCulture)
+            && buf.Length - len1 >= separator.Length)
+        {
+            separator.AsSpan().CopyTo(buf.Slice(len1));
+            int pos = len1 + separator.Length;
+            if (duration.TryFormat(buf.Slice(pos), out int len2, "0.00", CultureInfo.InvariantCulture))
+            {
+                pos += len2;
+                int suffixLen = secondsSuffix.Length + (isCompleted ? endSuffix.Length : 0);
+                if (buf.Length - pos >= suffixLen)
+                {
+                    secondsSuffix.AsSpan().CopyTo(buf.Slice(pos));
+                    pos += secondsSuffix.Length;
+                    if (isCompleted)
+                    {
+                        endSuffix.AsSpan().CopyTo(buf.Slice(pos));
+                        pos += endSuffix.Length;
+                    }
+
+                    var formatted = buf.Slice(0, pos);
+                    if (formatted.SequenceEqual(_lastStatusText.AsSpan()))
+                    {
+                        return;
+                    }
+
+                    var text = new string(formatted);
+                    _lastStatusText = text;
+                    scene.AnimationStatusText = text;
+                    return;
+                }
+            }
+        }
+
+        string fallback = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{currentTimeSeconds:0.00} / {duration:0.00} s{(isCompleted ? " (end)" : "")}");
+        if (!string.Equals(fallback, _lastStatusText, StringComparison.Ordinal))
+        {
+            _lastStatusText = fallback;
+            scene.AnimationStatusText = fallback;
         }
     }
 
@@ -279,6 +332,7 @@ internal sealed class SceneAnimationController(SceneAnimationState _state, IScen
         scene.AnimationDuration = 0.0;
         scene.AnimationFrameCount = 0;
         scene.SetAnimationPosition(0.0);
+        _lastStatusText = string.Empty;
         scene.AnimationStatusText = string.Empty;
         if (!keepChoices)
         {

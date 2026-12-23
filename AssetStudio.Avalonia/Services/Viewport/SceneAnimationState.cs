@@ -19,19 +19,53 @@ internal sealed class SceneAnimationState
     internal void Publish(Scene3DAnimationFrame? frame)
     {
         var transforms = frame?.Transforms;
+        bool transformsEqual;
         if (transforms == null || transforms.Count == 0)
         {
-            Transforms = Array.Empty<Scene3DLiveTransformOverride>();
+            transformsEqual = Transforms.Length == 0;
+            if (!transformsEqual)
+            {
+                Transforms = Array.Empty<Scene3DLiveTransformOverride>();
+                _session = _merged = null;
+            }
         }
         else
         {
-            var copy = new Scene3DLiveTransformOverride[transforms.Count];
-            for (int i = 0; i < copy.Length; i++) copy[i] = transforms[i];
-            Transforms = copy;
+            var current = Transforms;
+            transformsEqual = transforms.Count == current.Length;
+            if (transformsEqual)
+            {
+                if (transforms is Scene3DLiveTransformOverride[] arr)
+                {
+                    transformsEqual = arr.AsSpan().SequenceEqual(current);
+                }
+                else
+                {
+                    for (int i = 0; i < current.Length; i++)
+                    {
+                        if (!Equals(transforms[i], current[i]))
+                        {
+                            transformsEqual = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!transformsEqual)
+            {
+                var copy = new Scene3DLiveTransformOverride[transforms.Count];
+                for (int i = 0; i < copy.Length; i++) copy[i] = transforms[i];
+                Transforms = copy;
+                _session = _merged = null;
+            }
         }
-        _session = _merged = null;
+
         var next = frame?.Meshes ?? Empty;
-        if (next.Count != 0 || Meshes.Count != 0) Version++;
+        if (!transformsEqual || (!ReferenceEquals(next, Meshes) && (next.Count != 0 || Meshes.Count != 0)))
+        {
+            Version++;
+        }
         Meshes = next;
         Pending = true;
     }
