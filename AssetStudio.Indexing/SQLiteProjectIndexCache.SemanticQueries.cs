@@ -316,12 +316,25 @@ namespace AssetStudio.Indexing
 
             ExecuteProjectReadQuery(folderPath, signature, "composite assets for mesh", (conn, transaction, projectId) =>
             {
-                var compositeIds = new List<string>();
-                using (var cmd = conn.CreateCommand())
+                var buildersById = new Dictionary<string, CompositeAssetBuilder>(StringComparer.Ordinal);
+                using (var headerCmd = conn.CreateCommand())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT DISTINCT ca.CompositeAssetUniqueID
+                    headerCmd.Transaction = transaction;
+                    headerCmd.CommandText = @"
+                        SELECT DISTINCT
+                            ca.CompositeAssetUniqueID,
+                            ca.CompositeKind,
+                            ca.DisplayName,
+                            ca.RootGameObjectAssetUniqueID,
+                            ca.AnimatorAssetUniqueID,
+                            ca.AvatarAssetUniqueID,
+                            ca.ControllerAssetUniqueID,
+                            ca.SourceFileName,
+                            ca.MeshPartCount,
+                            ca.DistinctMeshCount,
+                            ca.DistinctMaterialCount,
+                            ca.Confidence,
+                            ca.ResolutionSource
                         FROM CompositeAssetParts cap
                         INNER JOIN CompositeAssets ca
                           ON ca.ProjectId = cap.ProjectId
@@ -334,26 +347,139 @@ namespace AssetStudio.Indexing
                             ca.MeshPartCount ASC,
                             ca.DisplayName ASC,
                             ca.CompositeAssetUniqueID ASC";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@meshAssetId", meshAssetId);
-                    using var reader = cmd.ExecuteReader();
+                    headerCmd.Parameters.AddWithValue("@projectId", projectId);
+                    headerCmd.Parameters.AddWithValue("@meshAssetId", meshAssetId);
+                    using var reader = headerCmd.ExecuteReader();
                     while (reader.Read())
                     {
-                        compositeIds.Add(reader.GetString(0));
+                        var info = ReadCompositeAssetInfo(reader);
+                        if (buildersById.TryAdd(info.CompositeAssetId, new CompositeAssetBuilder(info)))
+                        {
+                            result.Add(info);
+                        }
                     }
                 }
 
-                foreach (var cid in compositeIds)
+                if (result.Count == 0)
                 {
-                    var info = LoadSingleCompositeAssetWithPartsCore(conn, transaction, projectId, cid);
-                    if (info != null)
+                    return;
+                }
+
+                using (var partsCmd = conn.CreateCommand())
+                {
+                    partsCmd.Transaction = transaction;
+                    partsCmd.CommandText = @"
+                        SELECT
+                            cap.CompositeAssetUniqueID,
+                            cap.PartIndex,
+                            cap.MeshAssetUniqueID,
+                            cap.RendererAssetUniqueID,
+                            cap.RendererType,
+                            cap.GameObjectAssetUniqueID,
+                            cap.GameObjectName,
+                            cap.TransformMatrix,
+                            cap.PrimaryMaterialAssetUniqueID,
+                            cap.Confidence,
+                            COALESCE(mesh.Name, ''),
+                            COALESCE(mesh.PathID, 0),
+                            COALESCE(mesh.ByteSize, 0),
+                            COALESCE(mc.MainTextureAssetUniqueID, '')
+                        FROM CompositeAssetParts cap
+                        LEFT JOIN Assets mesh
+                          ON mesh.ProjectId = cap.ProjectId
+                         AND mesh.UniqueID = cap.MeshAssetUniqueID
+                        LEFT JOIN MaterialCache mc
+                          ON mc.ProjectId = cap.ProjectId
+                         AND cap.PrimaryMaterialAssetUniqueID <> ''
+                         AND mc.MaterialAssetUniqueID = cap.PrimaryMaterialAssetUniqueID
+                        WHERE cap.ProjectId = @projectId
+                          AND cap.CompositeAssetUniqueID IN (
+                              SELECT CompositeAssetUniqueID
+                              FROM CompositeAssetParts
+                              WHERE ProjectId = @projectId
+                                AND MeshAssetUniqueID = @meshAssetId
+                          )
+                        ORDER BY cap.CompositeAssetUniqueID ASC, cap.PartIndex ASC";
+                    partsCmd.Parameters.AddWithValue("@projectId", projectId);
+                    partsCmd.Parameters.AddWithValue("@meshAssetId", meshAssetId);
+                    using var reader = partsCmd.ExecuteReader();
+                    while (reader.Read())
                     {
-                        result.Add(info);
+                        var compositeId = reader.GetString(0);
+                        if (buildersById.TryGetValue(compositeId, out var builder))
+                        {
+                            AppendCompositePartRow(reader, builder);
+                        }
                     }
                 }
             });
 
             return result;
+        }
+
+        private sealed class CompositeAssetBuilder
+        {
+            public CompositeAssetBuilder(CompositeAssetInfo info)
+            {
+                Info = info;
+            }
+
+            public CompositeAssetInfo Info { get; }
+            public HashSet<string> SeenMeshes { get; } = new(StringComparer.Ordinal);
+            public HashSet<string> SeenMaterials { get; } = new(StringComparer.Ordinal);
+            public HashSet<string> SeenTextures { get; } = new(StringComparer.Ordinal);
+        }
+
+        private static CompositeAssetInfo ReadCompositeAssetInfo(SqliteDataReader reader)
+        {
+            return new CompositeAssetInfo(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetString(6),
+                reader.GetString(7),
+                reader.GetInt32(8),
+                reader.GetInt32(9),
+                reader.GetInt32(10),
+                reader.GetInt32(11),
+                reader.GetString(12));
+        }
+
+        private static void AppendCompositePartRow(SqliteDataReader reader, CompositeAssetBuilder builder)
+        {
+            var meshId = reader.GetString(2);
+            var matId = reader.IsDBNull(8) ? string.Empty : reader.GetString(8);
+            var texId = reader.IsDBNull(13) ? string.Empty : reader.GetString(13);
+            builder.Info.Parts.Add(new CompositeAssetPartInfo(
+                reader.GetString(0),
+                reader.GetInt32(1),
+                meshId,
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetString(6),
+                ReadTransformMatrix(reader, 7),
+                matId,
+                reader.GetInt32(9),
+                reader.GetString(10),
+                reader.GetInt64(11),
+                reader.GetInt64(12)));
+
+            if (!string.IsNullOrEmpty(meshId) && builder.SeenMeshes.Add(meshId))
+            {
+                builder.Info.DistinctMeshIds.Add(meshId);
+            }
+            if (!string.IsNullOrEmpty(matId) && builder.SeenMaterials.Add(matId))
+            {
+                builder.Info.DistinctMaterialIds.Add(matId);
+            }
+            if (!string.IsNullOrEmpty(texId) && builder.SeenTextures.Add(texId))
+            {
+                builder.Info.DistinctTextureIds.Add(texId);
+            }
         }
 
         private static CompositeAssetInfo? LoadSingleCompositeAssetWithPartsCore(
@@ -380,20 +506,7 @@ namespace AssetStudio.Indexing
                 using var reader = headerCmd.ExecuteReader();
                 if (reader.Read())
                 {
-                    info = new CompositeAssetInfo(
-                        reader.GetString(0),
-                        reader.GetString(1),
-                        reader.GetString(2),
-                        reader.GetString(3),
-                        reader.GetString(4),
-                        reader.GetString(5),
-                        reader.GetString(6),
-                        reader.GetString(7),
-                        reader.GetInt32(8),
-                        reader.GetInt32(9),
-                        reader.GetInt32(10),
-                        reader.GetInt32(11),
-                        reader.GetString(12));
+                    info = ReadCompositeAssetInfo(reader);
                 }
             }
 
@@ -402,9 +515,7 @@ namespace AssetStudio.Indexing
                 return null;
             }
 
-            var seenMeshes = new HashSet<string>(StringComparer.Ordinal);
-            var seenMaterials = new HashSet<string>(StringComparer.Ordinal);
-            var seenTextures = new HashSet<string>(StringComparer.Ordinal);
+            var builder = new CompositeAssetBuilder(info);
 
             using (var partsCmd = conn.CreateCommand())
             {
@@ -441,36 +552,7 @@ namespace AssetStudio.Indexing
                 using var reader = partsCmd.ExecuteReader();
                 while (reader.Read())
                 {
-                    var meshId = reader.GetString(2);
-                    var matId = reader.IsDBNull(8) ? string.Empty : reader.GetString(8);
-                    var texId = reader.IsDBNull(13) ? string.Empty : reader.GetString(13);
-                    info.Parts.Add(new CompositeAssetPartInfo(
-                        reader.GetString(0),
-                        reader.GetInt32(1),
-                        meshId,
-                        reader.GetString(3),
-                        reader.GetString(4),
-                        reader.GetString(5),
-                        reader.GetString(6),
-                        ReadTransformMatrix(reader, 7),
-                        matId,
-                        reader.GetInt32(9),
-                        reader.GetString(10),
-                        reader.GetInt64(11),
-                        reader.GetInt64(12)));
-
-                    if (!string.IsNullOrEmpty(meshId) && seenMeshes.Add(meshId))
-                    {
-                        info.DistinctMeshIds.Add(meshId);
-                    }
-                    if (!string.IsNullOrEmpty(matId) && seenMaterials.Add(matId))
-                    {
-                        info.DistinctMaterialIds.Add(matId);
-                    }
-                    if (!string.IsNullOrEmpty(texId) && seenTextures.Add(texId))
-                    {
-                        info.DistinctTextureIds.Add(texId);
-                    }
+                    AppendCompositePartRow(reader, builder);
                 }
             }
 
@@ -735,10 +817,22 @@ namespace AssetStudio.Indexing
         internal Dictionary<string, List<string>> LoadAvatarMeshAssetIdsByAvatarIds(string folderPath, string signature, IReadOnlyList<string> avatarAssetIds)
         {
             var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-            var ids = avatarAssetIds
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
+            if (avatarAssetIds == null || avatarAssetIds.Count == 0)
+            {
+                return result;
+            }
+
+            var ids = new List<string>(avatarAssetIds.Count);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < avatarAssetIds.Count; i++)
+            {
+                var id = avatarAssetIds[i];
+                if (!string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                {
+                    ids.Add(id);
+                }
+            }
+
             if (ids.Count == 0)
             {
                 return result;
@@ -747,55 +841,105 @@ namespace AssetStudio.Indexing
             ExecuteProjectReadQuery(folderPath, signature, "avatar mesh relations", (conn, transaction, projectId) =>
             {
                 const int chunkSize = 400;
-                for (var offset = 0; offset < ids.Count; offset += chunkSize)
+                SqliteCommand? fullChunkCmd = null;
+                SqliteParameter[]? fullChunkParams = null;
+                try
                 {
-                    var chunk = ids.Skip(offset).Take(chunkSize).ToList();
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = transaction;
-                    var placeholders = new List<string>(chunk.Count);
-                    for (var i = 0; i < chunk.Count; i++)
+                    for (var offset = 0; offset < ids.Count; offset += chunkSize)
                     {
-                        var parameterName = "@avatarId" + i.ToString(CultureInfo.InvariantCulture);
-                        placeholders.Add(parameterName);
-                        cmd.Parameters.AddWithValue(parameterName, chunk[i]);
-                    }
-
-                    cmd.CommandText = $@"
-                        SELECT
-                            ae.SourceAssetUniqueID,
-                            ae.TargetAssetUniqueID
-                        FROM AssetEdges ae
-                        INNER JOIN Assets target
-                          ON target.ProjectId = ae.ProjectId
-                         AND target.UniqueID = ae.TargetAssetUniqueID
-                        WHERE ae.ProjectId = @projectId
-                          AND ae.SourceAssetUniqueID IN ({string.Join(",", placeholders)})
-                          AND ae.EdgeKind = 'Mesh'
-                          AND ae.SlotName IN ('AnimatorMesh', 'AvatarMesh')
-                          AND ae.TargetAssetUniqueID <> ''
-                          AND target.Type = @meshType
-                        GROUP BY ae.SourceAssetUniqueID, ae.TargetAssetUniqueID
-                        ORDER BY ae.SourceAssetUniqueID, MIN(ae.SlotIndex), MIN(target.Name), ae.TargetAssetUniqueID";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@meshType", (int)ClassIDType.Mesh);
-
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        var avatarId = reader.GetString(0);
-                        var meshId = reader.GetString(1);
-                        if (!result.TryGetValue(avatarId, out var meshes))
+                        var chunkCount = Math.Min(chunkSize, ids.Count - offset);
+                        if (chunkCount == chunkSize)
                         {
-                            meshes = new List<string>();
-                            result[avatarId] = meshes;
-                        }
+                            if (fullChunkCmd == null)
+                            {
+                                fullChunkCmd = CreateAvatarMeshBatchCommand(conn, transaction, projectId, chunkSize, out fullChunkParams);
+                                fullChunkCmd.Prepare();
+                            }
 
-                        meshes.Add(meshId);
+                            for (var i = 0; i < chunkSize; i++)
+                            {
+                                fullChunkParams![i].Value = ids[offset + i];
+                            }
+
+                            ReadAvatarMeshBatchRows(fullChunkCmd, result);
+                        }
+                        else
+                        {
+                            using var tailCmd = CreateAvatarMeshBatchCommand(conn, transaction, projectId, chunkCount, out var tailParams);
+                            for (var i = 0; i < chunkCount; i++)
+                            {
+                                tailParams[i].Value = ids[offset + i];
+                            }
+
+                            ReadAvatarMeshBatchRows(tailCmd, result);
+                        }
                     }
+                }
+                finally
+                {
+                    fullChunkCmd?.Dispose();
                 }
             });
 
             return result;
+        }
+
+        private static SqliteCommand CreateAvatarMeshBatchCommand(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            int paramCount,
+            out SqliteParameter[] avatarParameters)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            avatarParameters = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var parameterName = "@avatarId" + i.ToString(CultureInfo.InvariantCulture);
+                placeholders[i] = parameterName;
+                avatarParameters[i] = cmd.Parameters.Add(parameterName, SqliteType.Text);
+            }
+
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.Parameters.Add("@meshType", SqliteType.Integer).Value = (int)ClassIDType.Mesh;
+            cmd.CommandText = $@"
+                SELECT
+                    ae.SourceAssetUniqueID,
+                    ae.TargetAssetUniqueID
+                FROM AssetEdges ae
+                INNER JOIN Assets target
+                  ON target.ProjectId = ae.ProjectId
+                 AND target.UniqueID = ae.TargetAssetUniqueID
+                WHERE ae.ProjectId = @projectId
+                  AND ae.SourceAssetUniqueID IN ({string.Join(",", placeholders)})
+                  AND ae.EdgeKind = 'Mesh'
+                  AND ae.SlotName IN ('AnimatorMesh', 'AvatarMesh')
+                  AND ae.TargetAssetUniqueID <> ''
+                  AND target.Type = @meshType
+                GROUP BY ae.SourceAssetUniqueID, ae.TargetAssetUniqueID
+                ORDER BY ae.SourceAssetUniqueID, MIN(ae.SlotIndex), MIN(target.Name), ae.TargetAssetUniqueID";
+            return cmd;
+        }
+
+        private static void ReadAvatarMeshBatchRows(
+            SqliteCommand cmd,
+            Dictionary<string, List<string>> result)
+        {
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var avatarId = reader.GetString(0);
+                var meshId = reader.GetString(1);
+                if (!result.TryGetValue(avatarId, out var meshes))
+                {
+                    meshes = new List<string>();
+                    result[avatarId] = meshes;
+                }
+
+                meshes.Add(meshId);
+            }
         }
 
         internal List<string> LoadMeshAvatarAssetIds(string folderPath, string signature, string meshAssetId)
@@ -1122,12 +1266,23 @@ namespace AssetStudio.Indexing
                 var cleanGroupId = modelGroupId?.Trim() ?? string.Empty;
                 var cleanAnimatorId = animatorAssetId?.Trim() ?? string.Empty;
                 var cleanControllerId = controllerAssetId?.Trim() ?? string.Empty;
-                var cleanMeshIds = (meshAssetIds ?? Array.Empty<string>())
-                    .Where(id => !string.IsNullOrWhiteSpace(id))
-                    .Select(id => id.Trim())
-                    .Distinct(StringComparer.Ordinal)
-                    .Take(64)
-                    .ToList();
+                var cleanMeshIds = new List<string>();
+                if (meshAssetIds != null && meshAssetIds.Count > 0)
+                {
+                    var seenMeshes = new HashSet<string>(StringComparer.Ordinal);
+                    for (var i = 0; i < meshAssetIds.Count; i++)
+                    {
+                        var raw = meshAssetIds[i];
+                        if (!string.IsNullOrWhiteSpace(raw))
+                        {
+                            var trimmed = raw.Trim();
+                            if (seenMeshes.Add(trimmed))
+                            {
+                                cleanMeshIds.Add(trimmed);
+                            }
+                        }
+                    }
+                }
 
                 if (string.IsNullOrEmpty(cleanAvatarId)
                     && string.IsNullOrEmpty(cleanGroupId)
@@ -1138,136 +1293,330 @@ namespace AssetStudio.Indexing
                     return result;
                 }
 
+                const int meshChunkSize = 400;
                 ExecuteProjectReadQuery(folderPath, signature, "compatible animation clips for target", (conn, transaction, projectId) =>
                 {
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = transaction;
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@clipType", (int)ClassIDType.AnimationClip);
-                    cmd.Parameters.AddWithValue("@maxResults", maxResults);
-
-                    var unionQueries = new List<string>();
-                    if (!string.IsNullOrEmpty(cleanAvatarId))
+                    if (cleanMeshIds.Count <= meshChunkSize)
                     {
-                        cmd.Parameters.AddWithValue("@avatarId", cleanAvatarId);
-                        unionQueries.Add(@"
-                            SELECT
-                                t.ClipAssetUniqueID AS ClipId,
-                                t.RelationKind AS RelKind,
-                                t.MatchScore AS Score,
-                                t.MatchedBoneCount AS MatchedBones,
-                                t.TotalClipBoneCount AS TotalBones
-                            FROM AnimationClipTargets t
-                            WHERE t.ProjectId = @projectId
-                              AND t.AvatarAssetUniqueID = @avatarId");
-                    }
+                        using var cmd = conn.CreateCommand();
+                        cmd.Transaction = transaction;
+                        cmd.Parameters.AddWithValue("@projectId", projectId);
+                        cmd.Parameters.AddWithValue("@clipType", (int)ClassIDType.AnimationClip);
+                        cmd.Parameters.AddWithValue("@maxResults", maxResults);
 
-                    if (!string.IsNullOrEmpty(cleanGroupId))
-                    {
-                        cmd.Parameters.AddWithValue("@groupId", cleanGroupId);
-                        unionQueries.Add(@"
-                            SELECT
-                                t.ClipAssetUniqueID AS ClipId,
-                                t.RelationKind AS RelKind,
-                                t.MatchScore AS Score,
-                                t.MatchedBoneCount AS MatchedBones,
-                                t.TotalClipBoneCount AS TotalBones
-                            FROM AnimationClipTargets t
-                            WHERE t.ProjectId = @projectId
-                              AND t.ModelGroupId = @groupId");
-                    }
+                        var unionQueries = BuildCompatibleClipUnionQueries(cmd, cleanAvatarId, cleanGroupId, cleanAnimatorId, cleanControllerId);
 
-                    if (!string.IsNullOrEmpty(cleanAnimatorId))
-                    {
-                        cmd.Parameters.AddWithValue("@animatorId", cleanAnimatorId);
-                        unionQueries.Add(@"
-                            SELECT
-                                t.ClipAssetUniqueID AS ClipId,
-                                t.RelationKind AS RelKind,
-                                t.MatchScore AS Score,
-                                t.MatchedBoneCount AS MatchedBones,
-                                t.TotalClipBoneCount AS TotalBones
-                            FROM AnimationClipTargets t
-                            WHERE t.ProjectId = @projectId
-                              AND t.AnimatorAssetUniqueID = @animatorId");
-                    }
-
-                    if (cleanMeshIds.Count > 0)
-                    {
-                        var meshPlaceholders = new List<string>(cleanMeshIds.Count);
-                        for (var i = 0; i < cleanMeshIds.Count; i++)
+                        if (cleanMeshIds.Count > 0)
                         {
-                            var paramName = "@meshId" + i.ToString(CultureInfo.InvariantCulture);
-                            meshPlaceholders.Add(paramName);
-                            cmd.Parameters.AddWithValue(paramName, cleanMeshIds[i]);
+                            var meshPlaceholders = new string[cleanMeshIds.Count];
+                            for (var i = 0; i < cleanMeshIds.Count; i++)
+                            {
+                                var paramName = "@meshId" + i.ToString(CultureInfo.InvariantCulture);
+                                meshPlaceholders[i] = paramName;
+                                cmd.Parameters.AddWithValue(paramName, cleanMeshIds[i]);
+                            }
+
+                            unionQueries.Add($@"
+                                SELECT
+                                    t.ClipAssetUniqueID AS ClipId,
+                                    t.RelationKind AS RelKind,
+                                    t.MatchScore AS Score,
+                                    t.MatchedBoneCount AS MatchedBones,
+                                    t.TotalClipBoneCount AS TotalBones
+                                FROM AnimationClipTargets t
+                                WHERE t.ProjectId = @projectId
+                                  AND t.MeshAssetUniqueID IN ({string.Join(",", meshPlaceholders)})");
                         }
 
-                        unionQueries.Add($@"
+                        cmd.CommandText = $@"
+                            WITH RawCandidates AS (
+                                {string.Join(" UNION ALL ", unionQueries)}
+                            )
                             SELECT
-                                t.ClipAssetUniqueID AS ClipId,
-                                t.RelationKind AS RelKind,
-                                t.MatchScore AS Score,
-                                t.MatchedBoneCount AS MatchedBones,
-                                t.TotalClipBoneCount AS TotalBones
-                            FROM AnimationClipTargets t
-                            WHERE t.ProjectId = @projectId
-                              AND t.MeshAssetUniqueID IN ({string.Join(",", meshPlaceholders)})");
+                                rc.ClipId,
+                                COALESCE(clipAsset.Name, ''),
+                                COALESCE(clipAsset.PathID, 0),
+                                MAX(rc.RelKind),
+                                MAX(rc.Score) AS BestScore,
+                                MAX(rc.MatchedBones) AS BestMatchedBones,
+                                MAX(rc.TotalBones) AS BestTotalBones
+                            FROM RawCandidates rc
+                            INNER JOIN Assets clipAsset
+                              ON clipAsset.ProjectId = @projectId
+                             AND clipAsset.UniqueID = rc.ClipId
+                             AND clipAsset.Type = @clipType
+                            WHERE rc.ClipId <> ''
+                            GROUP BY rc.ClipId
+                            ORDER BY BestScore DESC, BestMatchedBones DESC, clipAsset.Name ASC, rc.ClipId ASC
+                            LIMIT @maxResults";
+
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            result.Add(new CompatibleAnimationClipInfo(
+                                reader.GetString(0),
+                                reader.GetString(1),
+                                reader.GetInt64(2),
+                                reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                                reader.IsDBNull(4) ? 0 : reader.GetInt32(4),
+                                reader.IsDBNull(5) ? 0 : reader.GetInt32(5),
+                                reader.IsDBNull(6) ? 0 : reader.GetInt32(6)));
+                        }
+
+                        return;
                     }
 
-                    if (!string.IsNullOrEmpty(cleanControllerId))
+                    var aggregated = new Dictionary<string, (string Name, long PathId, string RelKind, int BestScore, int BestMatchedBones, int BestTotalBones)>(StringComparer.Ordinal);
+                    static void MergeCompatibleClipRows(
+                        SqliteCommand cmd,
+                        Dictionary<string, (string Name, long PathId, string RelKind, int BestScore, int BestMatchedBones, int BestTotalBones)> target)
                     {
-                        cmd.Parameters.AddWithValue("@controllerId", cleanControllerId);
-                        unionQueries.Add(@"
-                            SELECT
-                                ae.TargetAssetUniqueID AS ClipId,
-                                'AnimatorController' AS RelKind,
-                                10000 AS Score,
-                                0 AS MatchedBones,
-                                0 AS TotalBones
-                            FROM AssetEdges ae
-                            WHERE ae.ProjectId = @projectId
-                              AND ae.SourceAssetUniqueID = @controllerId
-                              AND ae.EdgeKind = 'AnimationClip'
-                              AND ae.TargetAssetUniqueID <> ''");
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            var clipId = reader.GetString(0);
+                            var name = reader.GetString(1);
+                            var pathId = reader.GetInt64(2);
+                            var relKind = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+                            var score = reader.IsDBNull(4) ? 0 : reader.GetInt32(4);
+                            var matchedBones = reader.IsDBNull(5) ? 0 : reader.GetInt32(5);
+                            var totalBones = reader.IsDBNull(6) ? 0 : reader.GetInt32(6);
+
+                            if (!target.TryGetValue(clipId, out var existing))
+                            {
+                                target[clipId] = (name, pathId, relKind, score, matchedBones, totalBones);
+                            }
+                            else
+                            {
+                                target[clipId] = (
+                                    existing.Name,
+                                    existing.PathId,
+                                    string.CompareOrdinal(relKind, existing.RelKind) > 0 ? relKind : existing.RelKind,
+                                    Math.Max(existing.BestScore, score),
+                                    Math.Max(existing.BestMatchedBones, matchedBones),
+                                    Math.Max(existing.BestTotalBones, totalBones));
+                            }
+                        }
                     }
 
-                    cmd.CommandText = $@"
-                        WITH RawCandidates AS (
-                            {string.Join(" UNION ALL ", unionQueries)}
-                        )
-                        SELECT
-                            rc.ClipId,
-                            COALESCE(clipAsset.Name, ''),
-                            COALESCE(clipAsset.PathID, 0),
-                            MAX(rc.RelKind),
-                            MAX(rc.Score) AS BestScore,
-                            MAX(rc.MatchedBones) AS BestMatchedBones,
-                            MAX(rc.TotalBones) AS BestTotalBones
-                        FROM RawCandidates rc
-                        INNER JOIN Assets clipAsset
-                          ON clipAsset.ProjectId = @projectId
-                         AND clipAsset.UniqueID = rc.ClipId
-                         AND clipAsset.Type = @clipType
-                        WHERE rc.ClipId <> ''
-                        GROUP BY rc.ClipId
-                        ORDER BY BestScore DESC, BestMatchedBones DESC, clipAsset.Name ASC, rc.ClipId ASC
-                        LIMIT @maxResults";
-
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    if (!string.IsNullOrEmpty(cleanAvatarId)
+                        || !string.IsNullOrEmpty(cleanGroupId)
+                        || !string.IsNullOrEmpty(cleanAnimatorId)
+                        || !string.IsNullOrEmpty(cleanControllerId))
                     {
-                        result.Add(new CompatibleAnimationClipInfo(
-                            reader.GetString(0),
-                            reader.GetString(1),
-                            reader.GetInt64(2),
-                            reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
-                            reader.IsDBNull(4) ? 0 : reader.GetInt32(4),
-                            reader.IsDBNull(5) ? 0 : reader.GetInt32(5),
-                            reader.IsDBNull(6) ? 0 : reader.GetInt32(6)));
+                        using var baseCmd = conn.CreateCommand();
+                        baseCmd.Transaction = transaction;
+                        baseCmd.Parameters.AddWithValue("@projectId", projectId);
+                        baseCmd.Parameters.AddWithValue("@clipType", (int)ClassIDType.AnimationClip);
+                        var baseUnions = BuildCompatibleClipUnionQueries(baseCmd, cleanAvatarId, cleanGroupId, cleanAnimatorId, cleanControllerId);
+                        baseCmd.CommandText = $@"
+                            WITH RawCandidates AS (
+                                {string.Join(" UNION ALL ", baseUnions)}
+                            )
+                            SELECT
+                                rc.ClipId,
+                                COALESCE(clipAsset.Name, ''),
+                                COALESCE(clipAsset.PathID, 0),
+                                MAX(rc.RelKind),
+                                MAX(rc.Score),
+                                MAX(rc.MatchedBones),
+                                MAX(rc.TotalBones)
+                            FROM RawCandidates rc
+                            INNER JOIN Assets clipAsset
+                              ON clipAsset.ProjectId = @projectId
+                             AND clipAsset.UniqueID = rc.ClipId
+                             AND clipAsset.Type = @clipType
+                            WHERE rc.ClipId <> ''
+                            GROUP BY rc.ClipId";
+                        MergeCompatibleClipRows(baseCmd, aggregated);
+                    }
+
+                    SqliteCommand? fullChunkCmd = null;
+                    SqliteParameter[]? fullChunkParams = null;
+                    try
+                    {
+                        for (var offset = 0; offset < cleanMeshIds.Count; offset += meshChunkSize)
+                        {
+                            var chunkCount = Math.Min(meshChunkSize, cleanMeshIds.Count - offset);
+                            if (chunkCount == meshChunkSize)
+                            {
+                                if (fullChunkCmd == null)
+                                {
+                                    fullChunkCmd = CreateCompatibleClipMeshChunkCommand(conn, transaction, projectId, meshChunkSize, out fullChunkParams);
+                                    fullChunkCmd.Prepare();
+                                }
+
+                                for (var i = 0; i < meshChunkSize; i++)
+                                {
+                                    fullChunkParams![i].Value = cleanMeshIds[offset + i];
+                                }
+
+                                MergeCompatibleClipRows(fullChunkCmd, aggregated);
+                            }
+                            else
+                            {
+                                using var tailCmd = CreateCompatibleClipMeshChunkCommand(conn, transaction, projectId, chunkCount, out var tailParams);
+                                for (var i = 0; i < chunkCount; i++)
+                                {
+                                    tailParams[i].Value = cleanMeshIds[offset + i];
+                                }
+
+                                MergeCompatibleClipRows(tailCmd, aggregated);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        fullChunkCmd?.Dispose();
+                    }
+
+                    var ordered = new List<CompatibleAnimationClipInfo>(aggregated.Count);
+                    foreach (var kv in aggregated)
+                    {
+                        ordered.Add(new CompatibleAnimationClipInfo(
+                            kv.Key,
+                            kv.Value.Name,
+                            kv.Value.PathId,
+                            kv.Value.RelKind,
+                            kv.Value.BestScore,
+                            kv.Value.BestMatchedBones,
+                            kv.Value.BestTotalBones));
+                    }
+
+                    ordered.Sort(static (a, b) =>
+                    {
+                        var cmp = b.MatchScore.CompareTo(a.MatchScore);
+                        if (cmp != 0) return cmp;
+                        cmp = b.MatchedBoneCount.CompareTo(a.MatchedBoneCount);
+                        if (cmp != 0) return cmp;
+                        cmp = string.CompareOrdinal(a.ClipName, b.ClipName);
+                        if (cmp != 0) return cmp;
+                        return string.CompareOrdinal(a.ClipAssetId, b.ClipAssetId);
+                    });
+
+                    var take = Math.Min(maxResults, ordered.Count);
+                    for (var i = 0; i < take; i++)
+                    {
+                        result.Add(ordered[i]);
                     }
                 });
 
                 return result;
+            }
+
+            private static List<string> BuildCompatibleClipUnionQueries(
+                SqliteCommand cmd,
+                string cleanAvatarId,
+                string cleanGroupId,
+                string cleanAnimatorId,
+                string cleanControllerId)
+            {
+                var unionQueries = new List<string>(4);
+                if (!string.IsNullOrEmpty(cleanAvatarId))
+                {
+                    cmd.Parameters.AddWithValue("@avatarId", cleanAvatarId);
+                    unionQueries.Add(@"
+                        SELECT
+                            t.ClipAssetUniqueID AS ClipId,
+                            t.RelationKind AS RelKind,
+                            t.MatchScore AS Score,
+                            t.MatchedBoneCount AS MatchedBones,
+                            t.TotalClipBoneCount AS TotalBones
+                        FROM AnimationClipTargets t
+                        WHERE t.ProjectId = @projectId
+                          AND t.AvatarAssetUniqueID = @avatarId");
+                }
+
+                if (!string.IsNullOrEmpty(cleanGroupId))
+                {
+                    cmd.Parameters.AddWithValue("@groupId", cleanGroupId);
+                    unionQueries.Add(@"
+                        SELECT
+                            t.ClipAssetUniqueID AS ClipId,
+                            t.RelationKind AS RelKind,
+                            t.MatchScore AS Score,
+                            t.MatchedBoneCount AS MatchedBones,
+                            t.TotalClipBoneCount AS TotalBones
+                        FROM AnimationClipTargets t
+                        WHERE t.ProjectId = @projectId
+                          AND t.ModelGroupId <> ''
+                          AND t.ModelGroupId = @groupId");
+                }
+
+                if (!string.IsNullOrEmpty(cleanAnimatorId))
+                {
+                    cmd.Parameters.AddWithValue("@animatorId", cleanAnimatorId);
+                    unionQueries.Add(@"
+                        SELECT
+                            t.ClipAssetUniqueID AS ClipId,
+                            t.RelationKind AS RelKind,
+                            t.MatchScore AS Score,
+                            t.MatchedBoneCount AS MatchedBones,
+                            t.TotalClipBoneCount AS TotalBones
+                        FROM AnimationClipTargets t
+                        WHERE t.ProjectId = @projectId
+                          AND t.AnimatorAssetUniqueID = @animatorId");
+                }
+
+                if (!string.IsNullOrEmpty(cleanControllerId))
+                {
+                    cmd.Parameters.AddWithValue("@controllerId", cleanControllerId);
+                    unionQueries.Add(@"
+                        SELECT
+                            ae.TargetAssetUniqueID AS ClipId,
+                            'AnimatorController' AS RelKind,
+                            10000 AS Score,
+                            0 AS MatchedBones,
+                            0 AS TotalBones
+                        FROM AssetEdges ae
+                        WHERE ae.ProjectId = @projectId
+                          AND ae.SourceAssetUniqueID = @controllerId
+                          AND ae.EdgeKind = 'AnimationClip'
+                          AND ae.TargetAssetUniqueID <> ''");
+                }
+
+                return unionQueries;
+            }
+
+            private static SqliteCommand CreateCompatibleClipMeshChunkCommand(
+                SqliteConnection conn,
+                SqliteTransaction transaction,
+                long projectId,
+                int paramCount,
+                out SqliteParameter[] meshParameters)
+            {
+                var cmd = conn.CreateCommand();
+                cmd.Transaction = transaction;
+                meshParameters = new SqliteParameter[paramCount];
+                var placeholders = new string[paramCount];
+                for (var i = 0; i < paramCount; i++)
+                {
+                    var paramName = "@meshId" + i.ToString(CultureInfo.InvariantCulture);
+                    placeholders[i] = paramName;
+                    meshParameters[i] = cmd.Parameters.Add(paramName, SqliteType.Text);
+                }
+
+                cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                cmd.Parameters.Add("@clipType", SqliteType.Integer).Value = (int)ClassIDType.AnimationClip;
+                cmd.CommandText = $@"
+                    SELECT
+                        t.ClipAssetUniqueID,
+                        COALESCE(clipAsset.Name, ''),
+                        COALESCE(clipAsset.PathID, 0),
+                        MAX(t.RelationKind),
+                        MAX(t.MatchScore),
+                        MAX(t.MatchedBoneCount),
+                        MAX(t.TotalClipBoneCount)
+                    FROM AnimationClipTargets t
+                    INNER JOIN Assets clipAsset
+                      ON clipAsset.ProjectId = @projectId
+                     AND clipAsset.UniqueID = t.ClipAssetUniqueID
+                     AND clipAsset.Type = @clipType
+                    WHERE t.ProjectId = @projectId
+                      AND t.MeshAssetUniqueID IN ({string.Join(",", placeholders)})
+                      AND t.ClipAssetUniqueID <> ''
+                    GROUP BY t.ClipAssetUniqueID";
+                return cmd;
             }
     }
 }

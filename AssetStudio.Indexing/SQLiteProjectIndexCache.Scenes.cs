@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using AssetStudio;
@@ -489,6 +491,8 @@ namespace AssetStudio.Indexing
             return result;
         }
 
+        private readonly ConcurrentDictionary<long, string> _dbPathByProjectId = new();
+
         public Dictionary<string, string> GetSourceFilePathsByNames(
             string folderPath,
             string signature,
@@ -501,38 +505,33 @@ namespace AssetStudio.Indexing
             }
 
             var requested = new HashSet<string>(_pathComparer);
+            var requestedList = new List<string>();
             foreach (var raw in serializedFileNames)
             {
                 var leaf = NormalizeExternalLeafName(raw);
-                if (!string.IsNullOrEmpty(leaf))
+                if (!string.IsNullOrEmpty(leaf) && requested.Add(leaf))
                 {
-                    requested.Add(leaf);
+                    requestedList.Add(leaf);
                 }
             }
 
-            if (requested.Count == 0)
+            if (requestedList.Count == 0)
             {
                 return result;
             }
 
             ExecuteProjectReadQuery(folderPath, signature, "SourceFile paths by name", (conn, tx, projectId) =>
             {
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = @"
-                    SELECT SerializedFileName, OriginalPath
-                    FROM SourceFiles
-                    WHERE ProjectId = @projectId;";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
+                const int chunkSize = 400;
+                var collation = _caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
 
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
+                void ConsumeRow(SqliteDataReader reader)
                 {
                     var sfName = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
                     var origPath = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
                     if (string.IsNullOrWhiteSpace(origPath))
                     {
-                        continue;
+                        return;
                     }
 
                     var normalizedSf = NormalizeExternalLeafName(sfName);
@@ -547,9 +546,150 @@ namespace AssetStudio.Indexing
                         result.TryAdd(origLeaf, origPath);
                     }
                 }
+
+                SqliteCommand? fullChunkCmd = null;
+                SqliteParameter[]? fullChunkParams = null;
+                try
+                {
+                    for (var offset = 0; offset < requestedList.Count; offset += chunkSize)
+                    {
+                        var chunkCount = Math.Min(chunkSize, requestedList.Count - offset);
+                        if (chunkCount == chunkSize)
+                        {
+                            if (fullChunkCmd == null)
+                            {
+                                fullChunkCmd = CreateSourceFilePathsByNamesCommand(conn, tx, projectId, chunkSize, collation, out fullChunkParams);
+                                fullChunkCmd.Prepare();
+                            }
+
+                            for (var i = 0; i < chunkSize; i++)
+                            {
+                                fullChunkParams![i].Value = requestedList[offset + i];
+                            }
+
+                            using var reader = fullChunkCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                ConsumeRow(reader);
+                            }
+                        }
+                        else
+                        {
+                            using var tailCmd = CreateSourceFilePathsByNamesCommand(conn, tx, projectId, chunkCount, collation, out var tailParams);
+                            for (var i = 0; i < chunkCount; i++)
+                            {
+                                tailParams[i].Value = requestedList[offset + i];
+                            }
+
+                            using var reader = tailCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                ConsumeRow(reader);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    fullChunkCmd?.Dispose();
+                }
+
+                if (result.Count < requested.Count)
+                {
+                    var missing = new List<string>(requested.Count - result.Count);
+                    for (var i = 0; i < requestedList.Count; i++)
+                    {
+                        if (!result.ContainsKey(requestedList[i]))
+                        {
+                            missing.Add(requestedList[i]);
+                        }
+                    }
+
+                    if (missing.Count > 200)
+                    {
+                        using var fallbackCmd = conn.CreateCommand();
+                        fallbackCmd.Transaction = tx;
+                        fallbackCmd.CommandText = @"
+                            SELECT SerializedFileName, OriginalPath
+                            FROM SourceFiles
+                            WHERE ProjectId = @projectId
+                              AND OriginalPath <> '';";
+                        fallbackCmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                        using var reader = fallbackCmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            ConsumeRow(reader);
+                        }
+                    }
+                    else
+                    {
+                        const int likeChunkSize = 50;
+                        for (var offset = 0; offset < missing.Count; offset += likeChunkSize)
+                        {
+                            var count = Math.Min(likeChunkSize, missing.Count - offset);
+                            using var likeCmd = conn.CreateCommand();
+                            likeCmd.Transaction = tx;
+                            likeCmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                            var predicates = new string[count];
+                            for (var i = 0; i < count; i++)
+                            {
+                                var name = missing[offset + i];
+                                var escaped = EscapeLikePattern(name);
+                                var idx = i.ToString(CultureInfo.InvariantCulture);
+                                var pExact = "@e" + idx;
+                                var pSlash = "@s" + idx;
+                                var pBackslash = "@b" + idx;
+                                likeCmd.Parameters.Add(pExact, SqliteType.Text).Value = name;
+                                likeCmd.Parameters.Add(pSlash, SqliteType.Text).Value = "%/" + escaped;
+                                likeCmd.Parameters.Add(pBackslash, SqliteType.Text).Value = "%\\" + escaped;
+                                predicates[i] = $"(OriginalPath = {pExact}{collation} OR OriginalPath LIKE {pSlash} ESCAPE '\\' OR OriginalPath LIKE {pBackslash} ESCAPE '\\')";
+                            }
+
+                            likeCmd.CommandText = $@"
+                                SELECT SerializedFileName, OriginalPath
+                                FROM SourceFiles
+                                WHERE ProjectId = @projectId
+                                  AND OriginalPath <> ''
+                                  AND ({string.Join(" OR ", predicates)});";
+                            using var reader = likeCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                ConsumeRow(reader);
+                            }
+                        }
+                    }
+                }
             });
 
             return result;
+        }
+
+        private static SqliteCommand CreateSourceFilePathsByNamesCommand(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            long projectId,
+            int paramCount,
+            string collation,
+            out SqliteParameter[] nameParameters)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            nameParameters = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var pName = "@n" + i.ToString(CultureInfo.InvariantCulture);
+                placeholders[i] = pName;
+                nameParameters[i] = cmd.Parameters.Add(pName, SqliteType.Text);
+            }
+
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.CommandText = $@"
+                SELECT SerializedFileName, OriginalPath
+                FROM SourceFiles
+                WHERE ProjectId = @projectId
+                  AND SerializedFileName{collation} IN ({string.Join(",", placeholders)});";
+            return cmd;
         }
 
         private bool SaveSourceFileExternalsOnConnection(
@@ -563,7 +703,6 @@ namespace AssetStudio.Indexing
             try
             {
             using var transaction = conn.BeginTransaction();
-            var lookup = LoadSourceFileIdLookup(conn, transaction, projectId);
 
             if (replaceExisting)
             {
@@ -576,6 +715,7 @@ namespace AssetStudio.Indexing
 
             if (externals != null && externals.Count > 0)
             {
+                var lookup = LoadSourceFileIdLookupForExternalRecords(conn, transaction, projectId, externals);
                 var prepared = new List<(long SourceFileId, int ExternalIndex, string ExternalFileName, string ExternalPathName, string ExternalGuid)>(externals.Count);
                 var touchedSourceIds = replaceExisting ? null : new HashSet<long>();
 
@@ -613,6 +753,7 @@ namespace AssetStudio.Indexing
                     var pDelProj = delPerSource.Parameters.Add("@projectId", SqliteType.Integer);
                     var pDelSrc = delPerSource.Parameters.Add("@sourceFileId", SqliteType.Integer);
                     pDelProj.Value = projectId;
+                    delPerSource.Prepare();
                     foreach (var sid in touchedSourceIds)
                     {
                         pDelSrc.Value = sid;
@@ -641,6 +782,7 @@ namespace AssetStudio.Indexing
                 var pPath = insertCmd.Parameters.Add("@externalPathName", SqliteType.Text);
                 var pGuid = insertCmd.Parameters.Add("@externalGuid", SqliteType.Text);
                 pProj.Value = projectId;
+                insertCmd.Prepare();
 
                 for (var i = 0; i < prepared.Count; i++)
                 {
@@ -672,7 +814,6 @@ namespace AssetStudio.Indexing
             bool replaceExisting)
         {
             using var transaction = conn.BeginTransaction();
-            var lookup = LoadSourceFileIdLookup(conn, transaction, projectId);
 
             if (replaceExisting)
             {
@@ -685,6 +826,7 @@ namespace AssetStudio.Indexing
 
             if (scenes != null && scenes.Count > 0)
             {
+                var lookup = LoadSourceFileIdLookupForSceneRecords(conn, transaction, projectId, scenes);
                 var usedIds = new HashSet<int>();
                 if (!replaceExisting)
                 {
@@ -763,6 +905,7 @@ namespace AssetStudio.Indexing
                 var pGoCount = insertCmd.Parameters.Add("@goCount", SqliteType.Integer);
                 var pRendererCount = insertCmd.Parameters.Add("@rendererCount", SqliteType.Integer);
                 pProj.Value = projectId;
+                insertCmd.Prepare();
 
                 for (var i = 0; i < rows.Count; i++)
                 {
@@ -799,8 +942,10 @@ namespace AssetStudio.Indexing
 
             using var cmd = conn.CreateCommand();
             cmd.Transaction = transaction;
-            cmd.CommandText = sourceFileId.HasValue
-                ? @"
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            if (sourceFileId.HasValue)
+            {
+                cmd.CommandText = @"
                     SELECT ext.SourceFileId, COALESCE(sf.SerializedFileName, ''), COALESCE(sf.OriginalPath, ''),
                            ext.ExternalIndex, ext.ExternalFileName, ext.ExternalPathName, ext.ExternalGuid
                     FROM SourceFileExternals ext
@@ -809,8 +954,27 @@ namespace AssetStudio.Indexing
                      AND sf.Id = ext.SourceFileId
                     WHERE ext.ProjectId = @projectId
                       AND ext.SourceFileId = @sourceFileId
-                    ORDER BY ext.SourceFileId, ext.ExternalIndex;"
-                : @"
+                    ORDER BY ext.SourceFileId, ext.ExternalIndex;";
+                cmd.Parameters.Add("@sourceFileId", SqliteType.Integer).Value = sourceFileId.Value;
+            }
+            else if (normalizedFilter != null)
+            {
+                var collation = _caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                cmd.CommandText = $@"
+                    SELECT ext.SourceFileId, COALESCE(sf.SerializedFileName, ''), COALESCE(sf.OriginalPath, ''),
+                           ext.ExternalIndex, ext.ExternalFileName, ext.ExternalPathName, ext.ExternalGuid
+                    FROM SourceFiles sf
+                    INNER JOIN SourceFileExternals ext
+                      ON ext.ProjectId = sf.ProjectId
+                     AND ext.SourceFileId = sf.Id
+                    WHERE sf.ProjectId = @projectId
+                      AND sf.SerializedFileName{collation} = @sourceName
+                    ORDER BY ext.SourceFileId, ext.ExternalIndex;";
+                cmd.Parameters.Add("@sourceName", SqliteType.Text).Value = normalizedFilter;
+            }
+            else
+            {
+                cmd.CommandText = @"
                     SELECT ext.SourceFileId, COALESCE(sf.SerializedFileName, ''), COALESCE(sf.OriginalPath, ''),
                            ext.ExternalIndex, ext.ExternalFileName, ext.ExternalPathName, ext.ExternalGuid
                     FROM SourceFileExternals ext
@@ -819,10 +983,6 @@ namespace AssetStudio.Indexing
                      AND sf.Id = ext.SourceFileId
                     WHERE ext.ProjectId = @projectId
                     ORDER BY ext.SourceFileId, ext.ExternalIndex;";
-            cmd.Parameters.AddWithValue("@projectId", projectId);
-            if (sourceFileId.HasValue)
-            {
-                cmd.Parameters.AddWithValue("@sourceFileId", sourceFileId.Value);
             }
 
             using var reader = cmd.ExecuteReader();
@@ -855,87 +1015,375 @@ namespace AssetStudio.Indexing
             IEnumerable<string> seedSourceFiles,
             int maxDepth)
         {
-            var adjacency = new Dictionary<string, List<string>>(_pathComparer);
-            using (var cmd = conn.CreateCommand())
-            {
-                cmd.Transaction = transaction;
-                cmd.CommandText = @"
-                    SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName
-                    FROM SourceFileExternals ext
-                    JOIN SourceFiles sf
-                      ON sf.ProjectId = ext.ProjectId
-                     AND sf.Id = ext.SourceFileId
-                    WHERE ext.ProjectId = @projectId
-                    ORDER BY ext.SourceFileId, ext.ExternalIndex;";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    var srcLeaf = NormalizeExternalLeafName(reader.IsDBNull(0) ? string.Empty : reader.GetString(0));
-                    if (string.IsNullOrEmpty(srcLeaf))
-                    {
-                        continue;
-                    }
-
-                    var rawExtFile = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                    var rawExtPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-                    var extLeaf = NormalizeExternalLeafName(!string.IsNullOrWhiteSpace(rawExtFile) ? rawExtFile : rawExtPath);
-                    if (string.IsNullOrEmpty(extLeaf) || IsStreamingSidecarName(extLeaf))
-                    {
-                        continue;
-                    }
-
-                    if (!adjacency.TryGetValue(srcLeaf, out var targets))
-                    {
-                        targets = new List<string>();
-                        adjacency[srcLeaf] = targets;
-                    }
-
-                    if (!targets.Contains(extLeaf, _pathComparer))
-                    {
-                        targets.Add(extLeaf);
-                    }
-                }
-            }
-
             var visited = new HashSet<string>(_pathComparer);
-            var queue = new Queue<(string FileName, int Depth)>();
+            var currentFrontier = new List<string>();
             foreach (var rawSeed in seedSourceFiles)
             {
                 var seedLeaf = NormalizeExternalLeafName(rawSeed);
                 if (!string.IsNullOrEmpty(seedLeaf) && visited.Add(seedLeaf))
                 {
-                    queue.Enqueue((seedLeaf, 0));
+                    currentFrontier.Add(seedLeaf);
                 }
             }
 
             var discovered = new List<string>();
-            while (queue.Count > 0)
+            if (currentFrontier.Count == 0 || maxDepth <= 0)
             {
-                var (current, depth) = queue.Dequeue();
-                if (depth >= maxDepth)
-                {
-                    continue;
-                }
+                return discovered;
+            }
 
-                if (!adjacency.TryGetValue(current, out var nextTargets))
-                {
-                    continue;
-                }
+            const int chunkSize = 400;
+            var collation = _caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+            var nonNormalizedSourceIdsByLeaf = LoadNonNormalizedSourceFileIdsByLeaf(conn, transaction, projectId);
+            SqliteCommand? fullChunkCmd = null;
+            SqliteParameter[]? fullChunkParams = null;
 
-                for (var i = 0; i < nextTargets.Count; i++)
+            try
+            {
+                for (var depth = 0; depth < maxDepth && currentFrontier.Count > 0; depth++)
                 {
-                    var next = nextTargets[i];
-                    if (visited.Add(next))
+                    var isMultiChunk = currentFrontier.Count > chunkSize;
+                    var extraSourceIds = CollectMatchingNonNormalizedSourceIds(currentFrontier, nonNormalizedSourceIdsByLeaf);
+                    var hasExtraSourceIds = extraSourceIds != null && extraSourceIds.Count > 0;
+                    var frontierEdges = new Dictionary<string, (List<string> Targets, HashSet<string> Seen)>(_pathComparer);
+                    Dictionary<string, List<(long SourceFileId, int ExternalIndex, string Target)>>? orderedEdges =
+                        (isMultiChunk || hasExtraSourceIds) ? new Dictionary<string, List<(long, int, string)>>(_pathComparer) : null;
+                    HashSet<(long SourceFileId, int ExternalIndex)>? seenEdgeRows =
+                        hasExtraSourceIds ? new HashSet<(long, int)>() : null;
+
+                    void ConsumeFrontierRow(SqliteDataReader reader)
                     {
-                        discovered.Add(next);
-                        queue.Enqueue((next, depth + 1));
+                        var srcLeaf = NormalizeExternalLeafName(reader.IsDBNull(0) ? string.Empty : reader.GetString(0));
+                        if (string.IsNullOrEmpty(srcLeaf))
+                        {
+                            return;
+                        }
+
+                        var rawExtFile = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                        var rawExtPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                        var extLeaf = NormalizeExternalLeafName(!string.IsNullOrWhiteSpace(rawExtFile) ? rawExtFile : rawExtPath);
+                        if (string.IsNullOrEmpty(extLeaf) || IsStreamingSidecarName(extLeaf))
+                        {
+                            return;
+                        }
+
+                        if (orderedEdges != null)
+                        {
+                            var sourceFileId = reader.GetInt64(3);
+                            var externalIndex = reader.GetInt32(4);
+                            if (seenEdgeRows != null && !seenEdgeRows.Add((sourceFileId, externalIndex)))
+                            {
+                                return;
+                            }
+
+                            if (!orderedEdges.TryGetValue(srcLeaf, out var list))
+                            {
+                                list = new List<(long, int, string)>();
+                                orderedEdges[srcLeaf] = list;
+                            }
+
+                            list.Add((sourceFileId, externalIndex, extLeaf));
+                            return;
+                        }
+
+                        if (!frontierEdges.TryGetValue(srcLeaf, out var bucket))
+                        {
+                            bucket = (new List<string>(), new HashSet<string>(_pathComparer));
+                            frontierEdges[srcLeaf] = bucket;
+                        }
+
+                        if (bucket.Seen.Add(extLeaf))
+                        {
+                            bucket.Targets.Add(extLeaf);
+                        }
+                    }
+
+                    for (var offset = 0; offset < currentFrontier.Count; offset += chunkSize)
+                    {
+                        var chunkCount = Math.Min(chunkSize, currentFrontier.Count - offset);
+                        if (chunkCount == chunkSize)
+                        {
+                            if (fullChunkCmd == null)
+                            {
+                                fullChunkCmd = CreateFrontierExternalsCommand(conn, transaction, projectId, chunkSize, collation, out fullChunkParams);
+                                fullChunkCmd.Prepare();
+                            }
+
+                            for (var i = 0; i < chunkSize; i++)
+                            {
+                                fullChunkParams![i].Value = currentFrontier[offset + i];
+                            }
+
+                            using var reader = fullChunkCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                ConsumeFrontierRow(reader);
+                            }
+                        }
+                        else
+                        {
+                            using var tailCmd = CreateFrontierExternalsCommand(conn, transaction, projectId, chunkCount, collation, out var tailParams);
+                            for (var i = 0; i < chunkCount; i++)
+                            {
+                                tailParams[i].Value = currentFrontier[offset + i];
+                            }
+
+                            using var reader = tailCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                ConsumeFrontierRow(reader);
+                            }
+                        }
+                    }
+
+                    if (hasExtraSourceIds)
+                    {
+                        for (var offset = 0; offset < extraSourceIds!.Count; offset += chunkSize)
+                        {
+                            var chunkCount = Math.Min(chunkSize, extraSourceIds.Count - offset);
+                            using var extraCmd = CreateFrontierExternalsBySourceIdsCommand(conn, transaction, projectId, chunkCount, out var idParams);
+                            for (var i = 0; i < chunkCount; i++)
+                            {
+                                idParams[i].Value = extraSourceIds[offset + i];
+                            }
+
+                            using var reader = extraCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                ConsumeFrontierRow(reader);
+                            }
+                        }
+                    }
+
+                    var nextFrontier = new List<string>();
+                    for (var i = 0; i < currentFrontier.Count; i++)
+                    {
+                        var current = currentFrontier[i];
+                        if (orderedEdges != null)
+                        {
+                            if (!orderedEdges.TryGetValue(current, out var weightedTargets))
+                            {
+                                continue;
+                            }
+
+                            weightedTargets.Sort(static (a, b) =>
+                            {
+                                var cmp = a.SourceFileId.CompareTo(b.SourceFileId);
+                                return cmp != 0 ? cmp : a.ExternalIndex.CompareTo(b.ExternalIndex);
+                            });
+
+                            for (var j = 0; j < weightedTargets.Count; j++)
+                            {
+                                var next = weightedTargets[j].Target;
+                                if (visited.Add(next))
+                                {
+                                    discovered.Add(next);
+                                    nextFrontier.Add(next);
+                                }
+                            }
+                        }
+                        else if (frontierEdges.TryGetValue(current, out var bucket))
+                        {
+                            for (var j = 0; j < bucket.Targets.Count; j++)
+                            {
+                                var next = bucket.Targets[j];
+                                if (visited.Add(next))
+                                {
+                                    discovered.Add(next);
+                                    nextFrontier.Add(next);
+                                }
+                            }
+                        }
+                    }
+
+                    currentFrontier = nextFrontier;
+                }
+            }
+            finally
+            {
+                fullChunkCmd?.Dispose();
+            }
+
+            return discovered;
+        }
+
+        private readonly ConcurrentDictionary<(string DbKey, long ProjectId), (long CommitGeneration, bool HasNonNormalized)> _nonNormalizedSourceNameCache = new();
+
+        private void ClearNonNormalizedSourceNameCache(string? dbPath)
+        {
+            if (string.IsNullOrWhiteSpace(dbPath))
+            {
+                _nonNormalizedSourceNameCache.Clear();
+                return;
+            }
+
+            var targetDbKey = NormalizeDbPathKey(dbPath);
+            foreach (var key in _nonNormalizedSourceNameCache.Keys)
+            {
+                if (string.Equals(key.DbKey, targetDbKey, _pathComparison))
+                {
+                    _nonNormalizedSourceNameCache.TryRemove(key, out _);
+                }
+            }
+        }
+
+        private Dictionary<string, List<long>>? LoadNonNormalizedSourceFileIdsByLeaf(
+            SqliteConnection conn,
+            SqliteTransaction? transaction,
+            long projectId)
+        {
+            var dataSource = conn.DataSource;
+            var canCache = !string.IsNullOrWhiteSpace(dataSource)
+                && !string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase);
+            var cacheKey = canCache ? (NormalizeDbPathKey(dataSource), projectId) : default;
+            var commitGeneration = 0L;
+            if (canCache)
+            {
+                commitGeneration = ReadCommitGeneration(conn, transaction);
+                if (commitGeneration > 0
+                    && _nonNormalizedSourceNameCache.TryGetValue(cacheKey, out var cached)
+                    && cached.CommitGeneration == commitGeneration
+                    && !cached.HasNonNormalized)
+                {
+                    return null;
+                }
+            }
+
+            Dictionary<string, List<long>>? byLeaf = null;
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.CommandText = @"
+                SELECT Id, SerializedFileName
+                FROM SourceFiles
+                WHERE ProjectId = @projectId
+                  AND SerializedFileName <> ''
+                  AND (SerializedFileName <> TRIM(SerializedFileName)
+                       OR INSTR(SerializedFileName, '/') > 0
+                       OR INSTR(SerializedFileName, '\') > 0
+                       OR INSTR(SerializedFileName, char(9)) > 0
+                       OR INSTR(SerializedFileName, char(10)) > 0
+                       OR INSTR(SerializedFileName, char(13)) > 0);";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var leaf = NormalizeExternalLeafName(reader.GetString(1));
+                if (string.IsNullOrEmpty(leaf))
+                {
+                    continue;
+                }
+
+                byLeaf ??= new Dictionary<string, List<long>>(_pathComparer);
+                if (!byLeaf.TryGetValue(leaf, out var ids))
+                {
+                    ids = new List<long>();
+                    byLeaf[leaf] = ids;
+                }
+
+                ids.Add(reader.GetInt64(0));
+            }
+
+            if (canCache && commitGeneration > 0)
+            {
+                _nonNormalizedSourceNameCache[cacheKey] = (commitGeneration, byLeaf != null && byLeaf.Count > 0);
+            }
+
+            return byLeaf;
+        }
+
+        private static List<long>? CollectMatchingNonNormalizedSourceIds(
+            List<string> frontier,
+            Dictionary<string, List<long>>? nonNormalizedByLeaf)
+        {
+            if (nonNormalizedByLeaf == null || nonNormalizedByLeaf.Count == 0)
+            {
+                return null;
+            }
+
+            List<long>? matched = null;
+            HashSet<long>? seen = null;
+            for (var i = 0; i < frontier.Count; i++)
+            {
+                if (!nonNormalizedByLeaf.TryGetValue(frontier[i], out var ids))
+                {
+                    continue;
+                }
+
+                matched ??= new List<long>();
+                seen ??= new HashSet<long>();
+                for (var j = 0; j < ids.Count; j++)
+                {
+                    if (seen.Add(ids[j]))
+                    {
+                        matched.Add(ids[j]);
                     }
                 }
             }
 
-            return discovered;
+            return matched;
+        }
+
+        private static SqliteCommand CreateFrontierExternalsBySourceIdsCommand(
+            SqliteConnection conn,
+            SqliteTransaction? transaction,
+            long projectId,
+            int paramCount,
+            out SqliteParameter[] idParameters)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            idParameters = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var pName = "@sid" + i.ToString(CultureInfo.InvariantCulture);
+                placeholders[i] = pName;
+                idParameters[i] = cmd.Parameters.Add(pName, SqliteType.Integer);
+            }
+
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.CommandText = $@"
+                SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName, ext.SourceFileId, ext.ExternalIndex
+                FROM SourceFiles sf
+                INNER JOIN SourceFileExternals ext
+                  ON ext.ProjectId = sf.ProjectId
+                 AND ext.SourceFileId = sf.Id
+                WHERE sf.ProjectId = @projectId
+                  AND sf.Id IN ({string.Join(",", placeholders)})
+                ORDER BY ext.SourceFileId, ext.ExternalIndex;";
+            return cmd;
+        }
+
+        private static SqliteCommand CreateFrontierExternalsCommand(
+            SqliteConnection conn,
+            SqliteTransaction? transaction,
+            long projectId,
+            int paramCount,
+            string collation,
+            out SqliteParameter[] nameParameters)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            nameParameters = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var pName = "@f" + i.ToString(CultureInfo.InvariantCulture);
+                placeholders[i] = pName;
+                nameParameters[i] = cmd.Parameters.Add(pName, SqliteType.Text);
+            }
+
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.CommandText = $@"
+                SELECT COALESCE(sf.SerializedFileName, ''), ext.ExternalFileName, ext.ExternalPathName, ext.SourceFileId, ext.ExternalIndex
+                FROM SourceFiles sf
+                INNER JOIN SourceFileExternals ext
+                  ON ext.ProjectId = sf.ProjectId
+                 AND ext.SourceFileId = sf.Id
+                WHERE sf.ProjectId = @projectId
+                  AND sf.SerializedFileName{collation} IN ({string.Join(",", placeholders)})
+                ORDER BY ext.SourceFileId, ext.ExternalIndex;";
+            return cmd;
         }
 
         private static void ReadIndexedScenesCore(
@@ -990,6 +1438,185 @@ namespace AssetStudio.Indexing
             public Dictionary<string, long> ByCompositeKey { get; }
             public Dictionary<string, long> ByOriginalPathKey { get; }
             public Dictionary<string, long> BySerializedFileName { get; }
+        }
+
+        private SourceFileIdLookup LoadSourceFileIdLookupForExternalRecords(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            IReadOnlyList<SourceFileExternalRecord> externals)
+        {
+            var names = new List<string>();
+            var seenNames = new HashSet<string>(_pathComparer);
+            var needsFullScan = false;
+            var needsLookup = false;
+
+            for (var i = 0; i < externals.Count; i++)
+            {
+                var rec = externals[i];
+                if (rec == null || rec.SourceFileId > 0)
+                {
+                    continue;
+                }
+
+                needsLookup = true;
+                var sfName = NormalizeExternalLeafName(rec.SourceSerializedFileName);
+                if (string.IsNullOrEmpty(sfName))
+                {
+                    needsFullScan = true;
+                    break;
+                }
+
+                if (seenNames.Add(sfName))
+                {
+                    names.Add(sfName);
+                    if (names.Count > 256)
+                    {
+                        needsFullScan = true;
+                        break;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(rec.SourceOriginalPath))
+                {
+                    var origLeaf = NormalizeExternalLeafName(rec.SourceOriginalPath);
+                    if (!string.IsNullOrEmpty(origLeaf) && !string.Equals(origLeaf, sfName, _pathComparison))
+                    {
+                        needsFullScan = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!needsLookup)
+            {
+                return new SourceFileIdLookup(_pathComparer);
+            }
+
+            if (needsFullScan)
+            {
+                return LoadSourceFileIdLookup(conn, transaction, projectId);
+            }
+
+            var lookup = LoadSourceFileIdLookupBySerializedNames(conn, transaction, projectId, names);
+            for (var i = 0; i < externals.Count; i++)
+            {
+                var rec = externals[i];
+                if (rec != null && rec.SourceFileId <= 0 && !string.IsNullOrWhiteSpace(rec.SourceOriginalPath)
+                    && ResolveSourceFileId(lookup, rec.SourceSerializedFileName, rec.SourceOriginalPath) == 0)
+                {
+                    return LoadSourceFileIdLookup(conn, transaction, projectId);
+                }
+            }
+
+            return lookup;
+        }
+
+        private SourceFileIdLookup LoadSourceFileIdLookupForSceneRecords(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            IReadOnlyList<IndexedSceneRecord> scenes)
+        {
+            var names = new List<string>();
+            var seenNames = new HashSet<string>(_pathComparer);
+            var needsFullScan = false;
+            var needsLookup = false;
+
+            for (var i = 0; i < scenes.Count; i++)
+            {
+                var scene = scenes[i];
+                if (scene == null || scene.EntrySourceFileId > 0)
+                {
+                    continue;
+                }
+
+                needsLookup = true;
+                var sfName = NormalizeExternalLeafName(scene.EntrySerializedFileName);
+                if (string.IsNullOrEmpty(sfName))
+                {
+                    needsFullScan = true;
+                    break;
+                }
+
+                if (seenNames.Add(sfName))
+                {
+                    names.Add(sfName);
+                    if (names.Count > 256)
+                    {
+                        needsFullScan = true;
+                        break;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(scene.EntryOriginalPath))
+                {
+                    var origLeaf = NormalizeExternalLeafName(scene.EntryOriginalPath);
+                    if (!string.IsNullOrEmpty(origLeaf) && !string.Equals(origLeaf, sfName, _pathComparison))
+                    {
+                        needsFullScan = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!needsLookup)
+            {
+                return new SourceFileIdLookup(_pathComparer);
+            }
+
+            if (needsFullScan)
+            {
+                return LoadSourceFileIdLookup(conn, transaction, projectId);
+            }
+
+            var lookup = LoadSourceFileIdLookupBySerializedNames(conn, transaction, projectId, names);
+            for (var i = 0; i < scenes.Count; i++)
+            {
+                var scene = scenes[i];
+                if (scene != null && scene.EntrySourceFileId <= 0 && !string.IsNullOrWhiteSpace(scene.EntryOriginalPath)
+                    && ResolveSourceFileId(lookup, scene.EntrySerializedFileName, scene.EntryOriginalPath) == 0)
+                {
+                    return LoadSourceFileIdLookup(conn, transaction, projectId);
+                }
+            }
+
+            return lookup;
+        }
+
+        private SourceFileIdLookup LoadSourceFileIdLookupBySerializedNames(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            List<string> serializedNames)
+        {
+            var lookup = new SourceFileIdLookup(_pathComparer);
+            if (serializedNames.Count == 0)
+            {
+                return lookup;
+            }
+
+            var collation = _caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+            using var cmd = CreateSourceFilePathsByNamesCommand(conn, transaction, projectId, serializedNames.Count, collation, out var nameParams);
+            cmd.CommandText = cmd.CommandText.Replace(
+                "SELECT SerializedFileName, OriginalPath",
+                "SELECT Id, SerializedFileName, OriginalPath",
+                StringComparison.Ordinal);
+            for (var i = 0; i < serializedNames.Count; i++)
+            {
+                nameParams[i].Value = serializedNames[i];
+            }
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var id = reader.GetInt64(0);
+                var sfName = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                var origPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                RegisterSourceFileLookup(lookup, id, sfName, origPath);
+            }
+
+            return lookup;
         }
 
         private SourceFileIdLookup LoadSourceFileIdLookup(
@@ -1120,6 +1747,16 @@ namespace AssetStudio.Indexing
 
         private string? TryFindDbPathForProjectId(long projectId)
         {
+            if (_dbPathByProjectId.TryGetValue(projectId, out var cachedDbPath))
+            {
+                if (File.Exists(cachedDbPath) && DoesDatabaseContainProjectId(cachedDbPath, projectId))
+                {
+                    return cachedDbPath;
+                }
+
+                _dbPathByProjectId.TryRemove(new KeyValuePair<long, string>(projectId, cachedDbPath));
+            }
+
             foreach (var entry in _projectIdCache)
             {
                 if (entry.Value == projectId)
@@ -1128,8 +1765,9 @@ namespace AssetStudio.Indexing
                     if (sep > 0)
                     {
                         var candidateDb = entry.Key.Substring(0, sep);
-                        if (File.Exists(candidateDb))
+                        if (File.Exists(candidateDb) && DoesDatabaseContainProjectId(candidateDb, projectId))
                         {
+                            _dbPathByProjectId[projectId] = candidateDb;
                             return candidateDb;
                         }
                     }
@@ -1138,46 +1776,54 @@ namespace AssetStudio.Indexing
 
             foreach (var dbPath in EnumerateCacheDatabasePaths())
             {
-                try
+                if (DoesDatabaseContainProjectId(dbPath, projectId))
                 {
-                    using var lease = RentReadConnection(dbPath);
-                    var conn = lease.Connection;
-                    try
-                    {
-                        using var cmd = conn.CreateCommand();
-                        cmd.CommandText = "SELECT 1 FROM Projects WHERE Id = @projectId LIMIT 1;";
-                        cmd.Parameters.AddWithValue("@projectId", projectId);
-                        if (cmd.ExecuteScalar() != null)
-                        {
-                            return dbPath;
-                        }
-                    }
-                    catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
-                    {
-                        lease.MarkUnhealthy();
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        lease.MarkUnhealthy();
-                        RecordClassifiedException("SqliteIndex", dbPath, ex);
-                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
-                        Logger.Warning(
-                            $"[{classified.Code}] Failed querying Projects table in '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-                    }
-                }
-                catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
-                {
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    RecordClassifiedException("SqliteIndex", dbPath, ex);
-                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
-                    Logger.Warning(
-                        $"[{classified.Code}] Skipping unreadable SQLite index cache database '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    _dbPathByProjectId[projectId] = dbPath;
+                    return dbPath;
                 }
             }
 
             return null;
+        }
+
+        private bool DoesDatabaseContainProjectId(string dbPath, long projectId)
+        {
+            try
+            {
+                using var lease = RentReadConnection(dbPath);
+                var conn = lease.Connection;
+                try
+                {
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT 1 FROM Projects WHERE Id = @projectId LIMIT 1;";
+                    cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                    return cmd.ExecuteScalar() != null;
+                }
+                catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+                {
+                    lease.MarkUnhealthy();
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    lease.MarkUnhealthy();
+                    RecordClassifiedException("SqliteIndex", dbPath, ex);
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Failed querying Projects table in '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                }
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+            {
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RecordClassifiedException("SqliteIndex", dbPath, ex);
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: dbPath);
+                Logger.Warning(
+                    $"[{classified.Code}] Skipping unreadable SQLite index cache database '{dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+
+            return false;
         }
 
         internal static string NormalizeExternalLeafName(string? rawName) =>

@@ -52,6 +52,28 @@ public partial class SQLiteProjectIndexCache
     private const string CompositeParts = "CompositeAssets e JOIN CompositeAssetParts p ON p.ProjectId=e.ProjectId AND p.CompositeAssetUniqueID=e.CompositeAssetUniqueID";
     private const string ModelParts = "ModelGroups e JOIN ModelGroupMeshes p ON p.ProjectId=e.ProjectId AND p.GroupAssetUniqueID=e.GroupAssetUniqueID";
 
+    private static readonly string[] ReferenceInsertStatements = BuildReferenceInsertStatements();
+
+    private static string[] BuildReferenceInsertStatements()
+    {
+        var statements = new string[ReferenceRelations.Length];
+        for (int i = 0; i < ReferenceRelations.Length; i++)
+        {
+            var (table, source, target, label) = ReferenceRelations[i];
+            // Names and expressions come exclusively from the static declaration array above.
+            statements[i] = $"""
+                INSERT OR IGNORE INTO temp.Links
+                SELECT 0, {source}, {label} FROM {table}
+                WHERE e.ProjectId=$project AND {target}=$asset AND {source}<>'' AND {source}<>$asset
+                UNION ALL
+                SELECT 1, {target}, {label} FROM {table}
+                WHERE e.ProjectId=$project AND {source}=$asset AND {target}<>'' AND {target}<>$asset
+                """;
+        }
+
+        return statements;
+    }
+
     public AssetReferenceBrowser OpenReferenceBrowser(string folderPath, string signature, string assetUniqueId,
         CancellationToken token = default)
     {
@@ -60,8 +82,9 @@ public partial class SQLiteProjectIndexCache
         ArgumentException.ThrowIfNullOrWhiteSpace(assetUniqueId);
         token.ThrowIfCancellationRequested();
 
-        // The project is read-only. TEMP is private to this connection and released on disposal.
-        var browser = new AssetReferenceBrowser(BuildReadConnectionString(GetDbPath(folderPath), pooling: false));
+        // Borrow from the managed read pool. TEMP tables are private to this lease and dropped on disposal.
+        var lease = RentReadConnection(GetDbPath(folderPath));
+        var browser = new AssetReferenceBrowser(lease);
         try
         {
             var conn = browser.Connection;
@@ -71,37 +94,32 @@ public partial class SQLiteProjectIndexCache
                 ?? throw new InvalidOperationException("No project index matches the current folder and signature.");
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
-            cmd.Parameters.AddWithValue("$project", projectId);
-            cmd.Parameters.AddWithValue("$asset", assetUniqueId);
+            cmd.Parameters.Add("$project", SqliteType.Integer).Value = projectId;
+            cmd.Parameters.Add("$asset", SqliteType.Text).Value = assetUniqueId;
             cmd.CommandText = "SELECT 1 FROM Assets WHERE ProjectId=$project AND UniqueID=$asset";
+            cmd.Prepare();
             if (cmd.ExecuteScalar() is null)
                 throw new InvalidOperationException($"The selected asset is missing from the project index: {assetUniqueId}");
 
-            foreach (var (table, source, target, label) in ReferenceRelations)
+            for (int i = 0; i < ReferenceInsertStatements.Length; i++)
             {
                 token.ThrowIfCancellationRequested();
-                // Names and expressions are exclusively from the static list above.
-                cmd.CommandText = $"""
-                    INSERT OR IGNORE INTO temp.Links
-                    SELECT 0, {source}, {label} FROM {table}
-                    WHERE e.ProjectId=$project AND {target}=$asset AND {source}<>'' AND {source}<>$asset
-                    UNION ALL
-                    SELECT 1, {target}, {label} FROM {table}
-                    WHERE e.ProjectId=$project AND {source}=$asset AND {target}<>'' AND {target}<>$asset
-                    """;
+                cmd.CommandText = ReferenceInsertStatements[i];
+                cmd.Prepare();
                 cmd.ExecuteNonQuery();
             }
 
             // Group by exact, file-scoped ID before pagination. Preserve all distinct slots.
             cmd.CommandText = """
                 INSERT INTO temp.Neighbors
-                SELECT l.Direction, l.Id, a.Name, a.Type, a.PathID, IFNULL(f.SerializedFileName,''),
-                       group_concat(l.Relation, ', ')
+                SELECT l.Direction, l.Id, IFNULL(a.Name,''), IFNULL(a.Type,0), IFNULL(a.PathID,0),
+                       IFNULL(f.SerializedFileName,''), IFNULL(group_concat(l.Relation, ', '),'')
                 FROM temp.Links l
                 LEFT JOIN Assets a ON a.ProjectId=$project AND a.UniqueID=l.Id
                 LEFT JOIN SourceFiles f ON f.ProjectId=$project AND f.Id=a.SourceFileId
                 GROUP BY l.Direction, l.Id;
                 """;
+            cmd.Prepare();
             cmd.ExecuteNonQuery();
             browser.Finish(tx, token);
             return browser;

@@ -78,18 +78,15 @@ namespace AssetStudio.Indexing
                             modelGroup.ConfidenceReason,
                             COUNT(groupMesh.MeshAssetUniqueID) AS PartCount,
                             MIN(groupMesh.SlotIndex) AS FirstSlot
-                        FROM ModelGroups modelGroup
+                        FROM ModelGroupMeshes selectedMesh
+                        INNER JOIN ModelGroups modelGroup
+                          ON modelGroup.ProjectId = selectedMesh.ProjectId
+                         AND modelGroup.GroupAssetUniqueID = selectedMesh.GroupAssetUniqueID
                         INNER JOIN ModelGroupMeshes groupMesh
                           ON groupMesh.ProjectId = modelGroup.ProjectId
                          AND groupMesh.GroupAssetUniqueID = modelGroup.GroupAssetUniqueID
-                        WHERE modelGroup.ProjectId = @projectId
-                          AND EXISTS (
-                              SELECT 1
-                              FROM ModelGroupMeshes selectedMesh
-                              WHERE selectedMesh.ProjectId = modelGroup.ProjectId
-                                AND selectedMesh.GroupAssetUniqueID = modelGroup.GroupAssetUniqueID
-                                AND selectedMesh.MeshAssetUniqueID = @meshAssetId
-                          )
+                        WHERE selectedMesh.ProjectId = @projectId
+                          AND selectedMesh.MeshAssetUniqueID = @meshAssetId
                         GROUP BY
                             modelGroup.GroupAssetUniqueID,
                             modelGroup.GroupKind,
@@ -306,60 +303,112 @@ namespace AssetStudio.Indexing
             ExecuteProjectReadQuery(folderPath, signature, "model group meshes batch", (conn, transaction, projectId) =>
             {
                 const int chunkSize = 400;
-                for (var offset = 0; offset < uniqueIds.Count; offset += chunkSize)
+                SqliteCommand? fullChunkCmd = null;
+                SqliteParameter[]? fullChunkParams = null;
+                try
                 {
-                    var chunkCount = Math.Min(chunkSize, uniqueIds.Count - offset);
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = transaction;
-                    var placeholders = new string[chunkCount];
-                    for (var i = 0; i < chunkCount; i++)
+                    for (var offset = 0; offset < uniqueIds.Count; offset += chunkSize)
                     {
-                        var paramName = "@gid" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                        placeholders[i] = paramName;
-                        cmd.Parameters.AddWithValue(paramName, uniqueIds[offset + i]);
-                    }
-
-                    cmd.CommandText = $@"
-                        SELECT
-                            mgm.GroupAssetUniqueID,
-                            mgm.MeshAssetUniqueID,
-                            mgm.RendererAssetUniqueID,
-                            mgm.RendererType,
-                            mgm.GameObjectAssetUniqueID,
-                            mgm.GameObjectName,
-                            mgm.SlotIndex,
-                            mgm.Confidence,
-                            mgm.ConfidenceReason,
-                            mgm.TransformMatrix,
-                            COALESCE(mesh.Name, ''),
-                            COALESCE(mesh.PathID, 0),
-                            COALESCE(mesh.ByteSize, 0),
-                            COALESCE(mesh.Type, 0)
-                        FROM ModelGroupMeshes mgm
-                        LEFT JOIN Assets mesh
-                          ON mesh.ProjectId = mgm.ProjectId
-                         AND mesh.UniqueID = mgm.MeshAssetUniqueID
-                        WHERE mgm.ProjectId = @projectId
-                          AND mgm.GroupAssetUniqueID IN ({string.Join(",", placeholders)})
-                        ORDER BY mgm.GroupAssetUniqueID, mgm.SlotIndex, mgm.GameObjectName, mesh.Name, mgm.MeshAssetUniqueID";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        var groupId = reader.GetString(0);
-                        if (!result.TryGetValue(groupId, out var list))
+                        var chunkCount = Math.Min(chunkSize, uniqueIds.Count - offset);
+                        SqliteCommand cmd;
+                        if (chunkCount == chunkSize)
                         {
-                            list = new List<ModelGroupMeshInfo>();
-                            result[groupId] = list;
-                        }
+                            if (fullChunkCmd == null)
+                            {
+                                fullChunkCmd = CreateModelGroupMeshesBatchCommand(conn, transaction, projectId, chunkSize, out fullChunkParams);
+                                fullChunkCmd.Prepare();
+                            }
 
-                        list.Add(ReadModelGroupMeshInfo(reader, groupId, meshStartOrdinal: 1));
+                            cmd = fullChunkCmd;
+                            for (var i = 0; i < chunkSize; i++)
+                            {
+                                fullChunkParams![i].Value = uniqueIds[offset + i];
+                            }
+
+                            ReadModelGroupMeshesBatchRows(cmd, result);
+                        }
+                        else
+                        {
+                            using var tailCmd = CreateModelGroupMeshesBatchCommand(conn, transaction, projectId, chunkCount, out var tailParams);
+                            for (var i = 0; i < chunkCount; i++)
+                            {
+                                tailParams[i].Value = uniqueIds[offset + i];
+                            }
+
+                            ReadModelGroupMeshesBatchRows(tailCmd, result);
+                        }
                     }
+                }
+                finally
+                {
+                    fullChunkCmd?.Dispose();
                 }
             });
 
             return result;
+        }
+
+        private static SqliteCommand CreateModelGroupMeshesBatchCommand(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            int paramCount,
+            out SqliteParameter[] idParameters)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            idParameters = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var paramName = "@gid" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                placeholders[i] = paramName;
+                idParameters[i] = cmd.Parameters.Add(paramName, SqliteType.Text);
+            }
+
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.CommandText = $@"
+                SELECT
+                    mgm.GroupAssetUniqueID,
+                    mgm.MeshAssetUniqueID,
+                    mgm.RendererAssetUniqueID,
+                    mgm.RendererType,
+                    mgm.GameObjectAssetUniqueID,
+                    mgm.GameObjectName,
+                    mgm.SlotIndex,
+                    mgm.Confidence,
+                    mgm.ConfidenceReason,
+                    mgm.TransformMatrix,
+                    COALESCE(mesh.Name, ''),
+                    COALESCE(mesh.PathID, 0),
+                    COALESCE(mesh.ByteSize, 0),
+                    COALESCE(mesh.Type, 0)
+                FROM ModelGroupMeshes mgm
+                LEFT JOIN Assets mesh
+                  ON mesh.ProjectId = mgm.ProjectId
+                 AND mesh.UniqueID = mgm.MeshAssetUniqueID
+                WHERE mgm.ProjectId = @projectId
+                  AND mgm.GroupAssetUniqueID IN ({string.Join(",", placeholders)})
+                ORDER BY mgm.GroupAssetUniqueID, mgm.SlotIndex, mgm.GameObjectName, mesh.Name, mgm.MeshAssetUniqueID";
+            return cmd;
+        }
+
+        private static void ReadModelGroupMeshesBatchRows(
+            SqliteCommand cmd,
+            Dictionary<string, List<ModelGroupMeshInfo>> result)
+        {
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var groupId = reader.GetString(0);
+                if (!result.TryGetValue(groupId, out var list))
+                {
+                    list = new List<ModelGroupMeshInfo>();
+                    result[groupId] = list;
+                }
+
+                list.Add(ReadModelGroupMeshInfo(reader, groupId, meshStartOrdinal: 1));
+            }
         }
 
         private static ModelGroupInfo ReadModelGroupInfo(SqliteDataReader reader)

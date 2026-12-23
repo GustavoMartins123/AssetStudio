@@ -210,182 +210,218 @@ namespace AssetStudio.Indexing
                     shaderIds.Add(queryKey);
                 }
 
-                // 1) MaterialCache lookup by ShaderName (exact match prioritized, plus substring fallback).
-                foreach (var shaderName in shaderNames)
+                // MaterialCache lookup by ShaderName in a single batched pass per chunk (exact matches ranked ahead of substrings).
+                var shaderNameList = new List<string>(shaderNames);
+                if (shaderNameList.Count > 0 && items.Count < limit)
                 {
-                    if (items.Count >= limit)
+                    const int shaderNameChunkSize = 100;
+                    if (shaderNameList.Count <= shaderNameChunkSize)
                     {
-                        truncated = true;
-                        break;
+                        using var cmd = CreateMaterialShaderNameCommand(conn, transaction, projectId, shaderNameList, 0, shaderNameList.Count, includeOrderAndLimit: true, fetchLimit);
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            var matId = reader.GetString(0);
+                            if (string.IsNullOrWhiteSpace(matId))
+                            {
+                                continue;
+                            }
+
+                            if (!seen.Add($"MAT|{matId}"))
+                            {
+                                continue;
+                            }
+
+                            if (items.Count >= limit)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            items.Add(ReadMaterialShaderUsageItem(reader, matId));
+                        }
                     }
-
-                    var escapedLike = EscapeLikePattern(shaderName);
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            mc.MaterialAssetUniqueID,
-                            COALESCE(NULLIF(mc.MaterialName, ''), a.Name, ''),
-                            COALESCE(a.Type, 21),
-                            COALESCE(a.PathID, 0),
-                            COALESCE(sf.SerializedFileName, ''),
-                            COALESCE(sf.OriginalPath, ''),
-                            mc.ShaderName,
-                            mc.TextureSlotCount
-                        FROM MaterialCache mc
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = mc.ProjectId
-                         AND a.UniqueID = mc.MaterialAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE mc.ProjectId = @projectId
-                          AND mc.ShaderName <> ''
-                          AND (LOWER(mc.ShaderName) = LOWER(@exactName)
-                               OR LOWER(mc.ShaderName) LIKE LOWER(@likePattern) ESCAPE '\')
-                        ORDER BY
-                            CASE WHEN LOWER(mc.ShaderName) = LOWER(@exactName) THEN 0 ELSE 1 END,
-                            COALESCE(NULLIF(mc.MaterialName, ''), a.Name, '') ASC,
-                            mc.MaterialAssetUniqueID ASC
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@exactName", shaderName);
-                    cmd.Parameters.AddWithValue("@likePattern", $"%{escapedLike}%");
-                    cmd.Parameters.AddWithValue("@limit", fetchLimit);
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    else
                     {
-                        var matId = reader.GetString(0);
-                        if (string.IsNullOrWhiteSpace(matId))
+                        var candidates = new Dictionary<string, (int MatchRank, string SortName, SemanticGraphUsageItem Item)>(StringComparer.Ordinal);
+                        for (var offset = 0; offset < shaderNameList.Count; offset += shaderNameChunkSize)
                         {
-                            continue;
+                            var count = Math.Min(shaderNameChunkSize, shaderNameList.Count - offset);
+                            using var cmd = CreateMaterialShaderNameCommand(conn, transaction, projectId, shaderNameList, offset, count, includeOrderAndLimit: false, fetchLimit);
+                            using var reader = cmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                var matId = reader.GetString(0);
+                                if (string.IsNullOrWhiteSpace(matId))
+                                {
+                                    continue;
+                                }
+
+                                var matchRank = reader.GetInt32(8);
+                                var sortName = reader.GetString(1);
+                                if (candidates.TryGetValue(matId, out var existing))
+                                {
+                                    if (matchRank < existing.MatchRank)
+                                    {
+                                        candidates[matId] = (matchRank, sortName, ReadMaterialShaderUsageItem(reader, matId));
+                                    }
+
+                                    continue;
+                                }
+
+                                candidates[matId] = (matchRank, sortName, ReadMaterialShaderUsageItem(reader, matId));
+                            }
                         }
 
-                        var dedupKey = $"MAT|{matId}";
-                        if (!seen.Add(dedupKey))
+                        var ordered = new List<(int MatchRank, string SortName, string MatId, SemanticGraphUsageItem Item)>(candidates.Count);
+                        foreach (var kv in candidates)
                         {
-                            continue;
+                            ordered.Add((kv.Value.MatchRank, kv.Value.SortName, kv.Key, kv.Value.Item));
                         }
 
-                        if (items.Count >= limit)
+                        ordered.Sort(static (a, b) =>
                         {
-                            truncated = true;
-                            break;
-                        }
+                            var cmp = a.MatchRank.CompareTo(b.MatchRank);
+                            if (cmp != 0) return cmp;
+                            cmp = string.CompareOrdinal(a.SortName, b.SortName);
+                            if (cmp != 0) return cmp;
+                            return string.CompareOrdinal(a.MatId, b.MatId);
+                        });
 
-                        var name = reader.GetString(1);
-                        var type = (ClassIDType)reader.GetInt32(2);
-                        if (type == ClassIDType.UnknownType)
+                        for (var i = 0; i < ordered.Count; i++)
                         {
-                            type = ClassIDType.Material;
+                            if (!seen.Add($"MAT|{ordered[i].MatId}"))
+                            {
+                                continue;
+                            }
+
+                            if (items.Count >= limit)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            items.Add(ordered[i].Item);
                         }
-
-                        var pathId = reader.GetInt64(3);
-                        var sfName = reader.GetString(4);
-                        var origPath = reader.GetString(5);
-                        var matchedShader = reader.GetString(6);
-                        var texSlots = reader.GetInt32(7);
-                        var detail = texSlots > 0
-                            ? $"Shader: {matchedShader} ({texSlots} texture slot(s))"
-                            : $"Shader: {matchedShader}";
-
-                        items.Add(new SemanticGraphUsageItem(
-                            AssetUniqueId: matId,
-                            Name: string.IsNullOrWhiteSpace(name) ? $"Material ({pathId})" : name,
-                            AssetType: type,
-                            TypeName: AssetItem.GetCachedTypeString(type),
-                            Relation: "Material (ShaderName)",
-                            Detail: detail,
-                            PathId: pathId,
-                            SerializedFileName: sfName,
-                            OriginalPath: origPath));
                     }
                 }
 
-                // 2) AssetEdges incoming lookup (idx_asset_edges_target_kind) for shader AssetUniqueIDs.
-                foreach (var shaderId in shaderIds)
+                // AssetEdges incoming lookup (idx_asset_edges_target_kind) for shader AssetUniqueIDs.
+                var shaderIdList = new List<string>(shaderIds);
+                if (shaderIdList.Count > 0 && items.Count < limit)
                 {
-                    if (items.Count >= limit)
+                    const int shaderIdChunkSize = 400;
+                    if (shaderIdList.Count <= shaderIdChunkSize)
                     {
-                        truncated = true;
-                        break;
+                        using var cmd = CreateShaderEdgeLookupCommand(conn, transaction, projectId, shaderIdList.Count, includeOrderAndLimit: true, fetchLimit, out var idParams);
+                        for (var i = 0; i < shaderIdList.Count; i++)
+                        {
+                            idParams[i].Value = shaderIdList[i];
+                        }
+
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            var sourceId = reader.GetString(0);
+                            if (string.IsNullOrWhiteSpace(sourceId) || !seen.Add($"MAT|{sourceId}"))
+                            {
+                                continue;
+                            }
+
+                            if (items.Count >= limit)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            items.Add(ReadShaderEdgeUsageItem(reader, sourceId));
+                        }
                     }
-
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            ae.SourceAssetUniqueID,
-                            ae.EdgeKind,
-                            ae.SlotName,
-                            COALESCE(a.Name, ''),
-                            COALESCE(a.Type, 21),
-                            COALESCE(a.PathID, ae.SourcePathID),
-                            COALESCE(sf.SerializedFileName, ''),
-                            COALESCE(sf.OriginalPath, '')
-                        FROM AssetEdges ae
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = ae.ProjectId
-                         AND a.UniqueID = ae.SourceAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE ae.ProjectId = @projectId
-                          AND ae.TargetAssetUniqueID = @shaderId
-                          AND ae.SourceAssetUniqueID <> ''
-                          AND ae.SourceAssetUniqueID <> @shaderId
-                        ORDER BY COALESCE(a.Name, '') ASC, ae.SourceAssetUniqueID ASC
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@shaderId", shaderId);
-                    cmd.Parameters.AddWithValue("@limit", fetchLimit);
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    else
                     {
-                        var sourceId = reader.GetString(0);
-                        if (string.IsNullOrWhiteSpace(sourceId))
+                        var edgeCandidates = new Dictionary<string, (string SortName, SemanticGraphUsageItem Item)>(StringComparer.Ordinal);
+                        SqliteCommand? fullChunkCmd = null;
+                        SqliteParameter[]? fullChunkParams = null;
+                        try
                         {
-                            continue;
+                            for (var offset = 0; offset < shaderIdList.Count; offset += shaderIdChunkSize)
+                            {
+                                var chunkCount = Math.Min(shaderIdChunkSize, shaderIdList.Count - offset);
+                                if (chunkCount == shaderIdChunkSize)
+                                {
+                                    if (fullChunkCmd == null)
+                                    {
+                                        fullChunkCmd = CreateShaderEdgeLookupCommand(conn, transaction, projectId, shaderIdChunkSize, includeOrderAndLimit: false, fetchLimit, out fullChunkParams);
+                                        fullChunkCmd.Prepare();
+                                    }
+
+                                    for (var i = 0; i < shaderIdChunkSize; i++)
+                                    {
+                                        fullChunkParams![i].Value = shaderIdList[offset + i];
+                                    }
+
+                                    using var reader = fullChunkCmd.ExecuteReader();
+                                    while (reader.Read())
+                                    {
+                                        var sourceId = reader.GetString(0);
+                                        if (!string.IsNullOrWhiteSpace(sourceId) && !edgeCandidates.ContainsKey(sourceId))
+                                        {
+                                            edgeCandidates[sourceId] = (reader.GetString(3), ReadShaderEdgeUsageItem(reader, sourceId));
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    using var tailCmd = CreateShaderEdgeLookupCommand(conn, transaction, projectId, chunkCount, includeOrderAndLimit: false, fetchLimit, out var tailParams);
+                                    for (var i = 0; i < chunkCount; i++)
+                                    {
+                                        tailParams[i].Value = shaderIdList[offset + i];
+                                    }
+
+                                    using var reader = tailCmd.ExecuteReader();
+                                    while (reader.Read())
+                                    {
+                                        var sourceId = reader.GetString(0);
+                                        if (!string.IsNullOrWhiteSpace(sourceId) && !edgeCandidates.ContainsKey(sourceId))
+                                        {
+                                            edgeCandidates[sourceId] = (reader.GetString(3), ReadShaderEdgeUsageItem(reader, sourceId));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            fullChunkCmd?.Dispose();
                         }
 
-                        var dedupKey = $"MAT|{sourceId}";
-                        if (!seen.Add(dedupKey))
+                        var orderedEdges = new List<(string SortName, string SourceId, SemanticGraphUsageItem Item)>(edgeCandidates.Count);
+                        foreach (var kv in edgeCandidates)
                         {
-                            continue;
+                            orderedEdges.Add((kv.Value.SortName, kv.Key, kv.Value.Item));
                         }
 
-                        if (items.Count >= limit)
+                        orderedEdges.Sort(static (a, b) =>
                         {
-                            truncated = true;
-                            break;
-                        }
+                            var cmp = string.CompareOrdinal(a.SortName, b.SortName);
+                            return cmp != 0 ? cmp : string.CompareOrdinal(a.SourceId, b.SourceId);
+                        });
 
-                        var edgeKind = reader.GetString(1);
-                        var slotName = reader.GetString(2);
-                        var name = reader.GetString(3);
-                        var type = (ClassIDType)reader.GetInt32(4);
-                        if (type == ClassIDType.UnknownType)
+                        for (var i = 0; i < orderedEdges.Count; i++)
                         {
-                            type = ClassIDType.Material;
+                            if (!seen.Add($"MAT|{orderedEdges[i].SourceId}"))
+                            {
+                                continue;
+                            }
+
+                            if (items.Count >= limit)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            items.Add(orderedEdges[i].Item);
                         }
-
-                        var pathId = reader.GetInt64(5);
-                        var sfName = reader.GetString(6);
-                        var origPath = reader.GetString(7);
-                        var detail = string.IsNullOrWhiteSpace(slotName)
-                            ? $"Edge: {edgeKind}"
-                            : $"Edge: {edgeKind} ({slotName})";
-
-                        items.Add(new SemanticGraphUsageItem(
-                            AssetUniqueId: sourceId,
-                            Name: string.IsNullOrWhiteSpace(name) ? $"{AssetItem.GetCachedTypeString(type)} ({pathId})" : name,
-                            AssetType: type,
-                            TypeName: AssetItem.GetCachedTypeString(type),
-                            Relation: "Material (Shader Edge)",
-                            Detail: detail,
-                            PathId: pathId,
-                            SerializedFileName: sfName,
-                            OriginalPath: origPath));
                     }
                 }
             });
@@ -406,6 +442,200 @@ namespace AssetStudio.Indexing
                 IsTruncated = truncated,
                 Items = items
             };
+        }
+
+        private static SqliteCommand CreateMaterialShaderNameCommand(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            List<string> shaderNames,
+            int offset,
+            int count,
+            bool includeOrderAndLimit,
+            int fetchLimit)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+
+            string exactPredicate;
+            string wherePredicate;
+            if (count == 1)
+            {
+                var shaderName = shaderNames[offset];
+                cmd.Parameters.Add("@e0", SqliteType.Text).Value = shaderName;
+                cmd.Parameters.Add("@l0", SqliteType.Text).Value = $"%{EscapeLikePattern(shaderName)}%";
+                exactPredicate = "LOWER(mc.ShaderName) = LOWER(@e0)";
+                wherePredicate = "(LOWER(mc.ShaderName) = LOWER(@e0) OR LOWER(mc.ShaderName) LIKE LOWER(@l0) ESCAPE '\\')";
+            }
+            else
+            {
+                var exactTerms = new string[count];
+                var likeTerms = new string[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var idx = i.ToString(CultureInfo.InvariantCulture);
+                    var pExact = "@e" + idx;
+                    var pLike = "@l" + idx;
+                    var shaderName = shaderNames[offset + i];
+                    cmd.Parameters.Add(pExact, SqliteType.Text).Value = shaderName;
+                    cmd.Parameters.Add(pLike, SqliteType.Text).Value = $"%{EscapeLikePattern(shaderName)}%";
+                    exactTerms[i] = $"LOWER({pExact})";
+                    likeTerms[i] = $"LOWER(mc.ShaderName) LIKE LOWER({pLike}) ESCAPE '\\'";
+                }
+
+                var exactIn = $"LOWER(mc.ShaderName) IN ({string.Join(",", exactTerms)})";
+                exactPredicate = exactIn;
+                wherePredicate = $"({exactIn} OR {string.Join(" OR ", likeTerms)})";
+            }
+
+            var tail = includeOrderAndLimit
+                ? "\nORDER BY MatchRank ASC, COALESCE(NULLIF(mc.MaterialName, ''), a.Name, '') ASC, mc.MaterialAssetUniqueID ASC\nLIMIT @limit"
+                : string.Empty;
+            if (includeOrderAndLimit)
+            {
+                cmd.Parameters.Add("@limit", SqliteType.Integer).Value = fetchLimit;
+            }
+
+            cmd.CommandText = $@"
+                SELECT
+                    mc.MaterialAssetUniqueID,
+                    COALESCE(NULLIF(mc.MaterialName, ''), a.Name, ''),
+                    COALESCE(a.Type, 21),
+                    COALESCE(a.PathID, 0),
+                    COALESCE(sf.SerializedFileName, ''),
+                    COALESCE(sf.OriginalPath, ''),
+                    mc.ShaderName,
+                    mc.TextureSlotCount,
+                    CASE WHEN {exactPredicate} THEN 0 ELSE 1 END AS MatchRank
+                FROM MaterialCache mc
+                LEFT JOIN Assets a
+                  ON a.ProjectId = mc.ProjectId
+                 AND a.UniqueID = mc.MaterialAssetUniqueID
+                LEFT JOIN SourceFiles sf
+                  ON sf.ProjectId = a.ProjectId
+                 AND sf.Id = a.SourceFileId
+                WHERE mc.ProjectId = @projectId
+                  AND mc.ShaderName <> ''
+                  AND {wherePredicate}{tail}";
+            return cmd;
+        }
+
+        private static SemanticGraphUsageItem ReadMaterialShaderUsageItem(SqliteDataReader reader, string matId)
+        {
+            var name = reader.GetString(1);
+            var type = (ClassIDType)reader.GetInt32(2);
+            if (type == ClassIDType.UnknownType)
+            {
+                type = ClassIDType.Material;
+            }
+
+            var pathId = reader.GetInt64(3);
+            var sfName = reader.GetString(4);
+            var origPath = reader.GetString(5);
+            var matchedShader = reader.GetString(6);
+            var texSlots = reader.GetInt32(7);
+            var detail = texSlots > 0
+                ? $"Shader: {matchedShader} ({texSlots} texture slot(s))"
+                : $"Shader: {matchedShader}";
+
+            return new SemanticGraphUsageItem(
+                AssetUniqueId: matId,
+                Name: string.IsNullOrWhiteSpace(name) ? $"Material ({pathId})" : name,
+                AssetType: type,
+                TypeName: AssetItem.GetCachedTypeString(type),
+                Relation: "Material (ShaderName)",
+                Detail: detail,
+                PathId: pathId,
+                SerializedFileName: sfName,
+                OriginalPath: origPath);
+        }
+
+        private static SqliteCommand CreateShaderEdgeLookupCommand(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            int paramCount,
+            bool includeOrderAndLimit,
+            int fetchLimit,
+            out SqliteParameter[] idParams)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            idParams = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var pName = "@s" + i.ToString(CultureInfo.InvariantCulture);
+                placeholders[i] = pName;
+                idParams[i] = cmd.Parameters.Add(pName, SqliteType.Text);
+            }
+
+            var targetFilter = paramCount == 1
+                ? $"ae.TargetAssetUniqueID = {placeholders[0]}"
+                : $"ae.TargetAssetUniqueID IN ({string.Join(",", placeholders)})";
+            const string selfExclude = "AND ae.SourceAssetUniqueID <> ae.TargetAssetUniqueID";
+            var tail = includeOrderAndLimit
+                ? "\nORDER BY COALESCE(a.Name, '') ASC, ae.SourceAssetUniqueID ASC\nLIMIT @limit"
+                : string.Empty;
+            if (includeOrderAndLimit)
+            {
+                cmd.Parameters.Add("@limit", SqliteType.Integer).Value = fetchLimit;
+            }
+
+            cmd.CommandText = $@"
+                SELECT
+                    ae.SourceAssetUniqueID,
+                    ae.EdgeKind,
+                    ae.SlotName,
+                    COALESCE(a.Name, ''),
+                    COALESCE(a.Type, 21),
+                    COALESCE(a.PathID, ae.SourcePathID),
+                    COALESCE(sf.SerializedFileName, ''),
+                    COALESCE(sf.OriginalPath, '')
+                FROM AssetEdges ae
+                LEFT JOIN Assets a
+                  ON a.ProjectId = ae.ProjectId
+                 AND a.UniqueID = ae.SourceAssetUniqueID
+                LEFT JOIN SourceFiles sf
+                  ON sf.ProjectId = a.ProjectId
+                 AND sf.Id = a.SourceFileId
+                WHERE ae.ProjectId = @projectId
+                  AND {targetFilter}
+                  AND ae.SourceAssetUniqueID <> ''
+                  {selfExclude}{tail}";
+            return cmd;
+        }
+
+        private static SemanticGraphUsageItem ReadShaderEdgeUsageItem(SqliteDataReader reader, string sourceId)
+        {
+            var edgeKind = reader.GetString(1);
+            var slotName = reader.GetString(2);
+            var name = reader.GetString(3);
+            var type = (ClassIDType)reader.GetInt32(4);
+            if (type == ClassIDType.UnknownType)
+            {
+                type = ClassIDType.Material;
+            }
+
+            var pathId = reader.GetInt64(5);
+            var sfName = reader.GetString(6);
+            var origPath = reader.GetString(7);
+            var detail = string.IsNullOrWhiteSpace(slotName)
+                ? $"Edge: {edgeKind}"
+                : $"Edge: {edgeKind} ({slotName})";
+
+            return new SemanticGraphUsageItem(
+                AssetUniqueId: sourceId,
+                Name: string.IsNullOrWhiteSpace(name) ? $"{AssetItem.GetCachedTypeString(type)} ({pathId})" : name,
+                AssetType: type,
+                TypeName: AssetItem.GetCachedTypeString(type),
+                Relation: "Material (Shader Edge)",
+                Detail: detail,
+                PathId: pathId,
+                SerializedFileName: sfName,
+                OriginalPath: origPath);
         }
 
         public SemanticGraphUsageResult FindUsagesOfTexture(
@@ -902,70 +1132,136 @@ namespace AssetStudio.Indexing
 
                 var rawCandidates = new List<(string ClipId, string ClipName, long PathId, string SfName, string OrigPath, string RelKind, int MatchScore, int MatchedBones, int TotalBones)>();
 
-                void QueryTargetsByColumn(string columnName, IEnumerable<string> ids)
+                void QueryTargetsByColumn(string columnName, HashSet<string> ids)
                 {
-                    var idList = ids.Where(static s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).Take(64).ToList();
+                    var idList = new List<string>(ids.Count);
+                    foreach (var id in ids)
+                    {
+                        if (!string.IsNullOrWhiteSpace(id))
+                        {
+                            idList.Add(id);
+                        }
+                    }
+
                     if (idList.Count == 0)
                     {
                         return;
                     }
 
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = transaction;
-                    var placeholders = new List<string>(idList.Count);
-                    for (var i = 0; i < idList.Count; i++)
+                    const int chunkSize = 400;
+                    var applyOrderAndLimit = limit != int.MaxValue && idList.Count <= chunkSize;
+                    var nonEmptyGuard = string.Equals(columnName, "ModelGroupId", StringComparison.Ordinal)
+                        ? " AND t.ModelGroupId <> ''"
+                        : string.Empty;
+                    var tail = applyOrderAndLimit
+                        ? "\nORDER BY t.MatchScore DESC, t.MatchedBoneCount DESC, t.ClipAssetUniqueID ASC\nLIMIT @limit"
+                        : string.Empty;
+
+                    void ExecuteTargetChunk(SqliteCommand cmd)
                     {
-                        var pName = "@p" + i.ToString(CultureInfo.InvariantCulture);
-                        placeholders.Add(pName);
-                        cmd.Parameters.AddWithValue(pName, idList[i]);
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            rawCandidates.Add((
+                                reader.GetString(0),
+                                reader.GetString(1),
+                                reader.GetInt64(2),
+                                reader.GetString(3),
+                                reader.GetString(4),
+                                reader.GetString(5),
+                                reader.GetInt32(6),
+                                reader.GetInt32(7),
+                                reader.GetInt32(8)));
+                        }
                     }
 
-                    cmd.CommandText = $@"
-                        SELECT
-                            t.ClipAssetUniqueID,
-                            COALESCE(c.Name, ''),
-                            COALESCE(c.PathID, 0),
-                            COALESCE(sf.SerializedFileName, ''),
-                            COALESCE(sf.OriginalPath, ''),
-                            t.RelationKind,
-                            t.MatchScore,
-                            t.MatchedBoneCount,
-                            t.TotalClipBoneCount
-                        FROM AnimationClipTargets t
-                        LEFT JOIN Assets c
-                          ON c.ProjectId = t.ProjectId
-                         AND c.UniqueID = t.ClipAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = c.ProjectId
-                         AND sf.Id = c.SourceFileId
-                        WHERE t.ProjectId = @projectId
-                          AND t.{columnName} IN ({string.Join(",", placeholders)})
-                          AND t.ClipAssetUniqueID <> ''
-                        ORDER BY t.MatchScore DESC, t.MatchedBoneCount DESC, t.ClipAssetUniqueID ASC
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@limit", fetchLimit);
-
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    SqliteCommand CreateChunkCommand(int paramCount, out SqliteParameter[] idParams)
                     {
-                        rawCandidates.Add((
-                            reader.GetString(0),
-                            reader.GetString(1),
-                            reader.GetInt64(2),
-                            reader.GetString(3),
-                            reader.GetString(4),
-                            reader.GetString(5),
-                            reader.GetInt32(6),
-                            reader.GetInt32(7),
-                            reader.GetInt32(8)));
+                        var cmd = conn.CreateCommand();
+                        cmd.Transaction = transaction;
+                        cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                        idParams = new SqliteParameter[paramCount];
+                        var placeholders = new string[paramCount];
+                        for (var i = 0; i < paramCount; i++)
+                        {
+                            var pName = "@p" + i.ToString(CultureInfo.InvariantCulture);
+                            placeholders[i] = pName;
+                            idParams[i] = cmd.Parameters.Add(pName, SqliteType.Text);
+                        }
+
+                        if (applyOrderAndLimit)
+                        {
+                            cmd.Parameters.Add("@limit", SqliteType.Integer).Value = fetchLimit;
+                        }
+
+                        cmd.CommandText = $@"
+                            SELECT
+                                t.ClipAssetUniqueID,
+                                COALESCE(c.Name, ''),
+                                COALESCE(c.PathID, 0),
+                                COALESCE(sf.SerializedFileName, ''),
+                                COALESCE(sf.OriginalPath, ''),
+                                t.RelationKind,
+                                t.MatchScore,
+                                t.MatchedBoneCount,
+                                t.TotalClipBoneCount
+                            FROM AnimationClipTargets t
+                            LEFT JOIN Assets c
+                              ON c.ProjectId = t.ProjectId
+                             AND c.UniqueID = t.ClipAssetUniqueID
+                            LEFT JOIN SourceFiles sf
+                              ON sf.ProjectId = c.ProjectId
+                             AND sf.Id = c.SourceFileId
+                            WHERE t.ProjectId = @projectId{nonEmptyGuard}
+                              AND t.{columnName} IN ({string.Join(",", placeholders)})
+                              AND t.ClipAssetUniqueID <> ''{tail}";
+                        return cmd;
+                    }
+
+                    SqliteCommand? fullChunkCmd = null;
+                    SqliteParameter[]? fullChunkParams = null;
+                    try
+                    {
+                        for (var offset = 0; offset < idList.Count; offset += chunkSize)
+                        {
+                            var chunkCount = Math.Min(chunkSize, idList.Count - offset);
+                            if (chunkCount == chunkSize)
+                            {
+                                if (fullChunkCmd == null)
+                                {
+                                    fullChunkCmd = CreateChunkCommand(chunkSize, out fullChunkParams);
+                                    fullChunkCmd.Prepare();
+                                }
+
+                                for (var i = 0; i < chunkSize; i++)
+                                {
+                                    fullChunkParams![i].Value = idList[offset + i];
+                                }
+
+                                ExecuteTargetChunk(fullChunkCmd);
+                            }
+                            else
+                            {
+                                using var tailCmd = CreateChunkCommand(chunkCount, out var tailParams);
+                                for (var i = 0; i < chunkCount; i++)
+                                {
+                                    tailParams[i].Value = idList[offset + i];
+                                }
+
+                                ExecuteTargetChunk(tailCmd);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        fullChunkCmd?.Dispose();
                     }
                 }
 
-                // 1) Indexed queries on AvatarAssetUniqueID & MeshAssetUniqueID
+                // Indexed queries on AvatarAssetUniqueID & MeshAssetUniqueID
                 QueryTargetsByColumn("AvatarAssetUniqueID", avatarIds);
                 QueryTargetsByColumn("MeshAssetUniqueID", meshIds);
-                // 2) ModelGroupId & AnimatorAssetUniqueID
+                // ModelGroupId & AnimatorAssetUniqueID
                 QueryTargetsByColumn("ModelGroupId", modelGroupIds);
                 QueryTargetsByColumn("AnimatorAssetUniqueID", animatorIds);
 
@@ -1115,9 +1411,52 @@ namespace AssetStudio.Indexing
             string? signature = null,
             CancellationToken cancellationToken = default)
         {
+            var snapshots = new List<BuildDiffAssetSnapshot>();
+            var ok = StreamAssetDiffSnapshots(
+                folderPath,
+                signature,
+                snapshots.Add,
+                out var source,
+                out var resolvedSignature,
+                out var diagnosticNote,
+                out _,
+                cancellationToken);
+
+            if (!ok)
+            {
+                return BuildDiffSnapshotLoadResult.Unavailable(diagnosticNote);
+            }
+
+            return new BuildDiffSnapshotLoadResult
+            {
+                HasSnapshots = true,
+                Source = source,
+                Signature = resolvedSignature,
+                DiagnosticNote = diagnosticNote,
+                Snapshots = snapshots
+            };
+        }
+
+        internal bool StreamAssetDiffSnapshots(
+            string folderPath,
+            string? signature,
+            Action<BuildDiffAssetSnapshot> onSnapshot,
+            out string source,
+            out string resolvedSignature,
+            out string diagnosticNote,
+            out int snapshotCount,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(onSnapshot);
+            source = "None";
+            resolvedSignature = string.Empty;
+            diagnosticNote = string.Empty;
+            snapshotCount = 0;
+
             if (string.IsNullOrWhiteSpace(folderPath))
             {
-                return BuildDiffSnapshotLoadResult.Unavailable("Folder path is empty.");
+                diagnosticNote = "Folder path is empty.";
+                return false;
             }
 
             var dbPath = GetDbPath(folderPath);
@@ -1126,8 +1465,8 @@ namespace AssetStudio.Indexing
             // Never create an empty SQLite database on disk just to inspect an unindexed folder.
             if (!File.Exists(idxPath) && !File.Exists(dbPath))
             {
-                return BuildDiffSnapshotLoadResult.Unavailable(
-                    $"Folder '{folderPath}' has no cached asset index yet (showing file-level diff only).");
+                diagnosticNote = $"Folder '{folderPath}' has no cached asset index yet (showing file-level diff only).";
+                return false;
             }
 
             // If only a standalone .idx sidecar exists (no SQLite DB), read it directly when signature matches.
@@ -1135,20 +1474,17 @@ namespace AssetStudio.Indexing
             {
                 if (!string.IsNullOrWhiteSpace(signature)
                     && File.Exists(idxPath)
-                    && TryReadSnapshotsFromSidecar(idxPath, signature, cancellationToken, out var standaloneSnapshots))
+                    && TryReadSnapshotsFromSidecar(idxPath, signature, onSnapshot, cancellationToken, out var standaloneCount))
                 {
-                    return new BuildDiffSnapshotLoadResult
-                    {
-                        HasSnapshots = true,
-                        Source = "MmapSidecar",
-                        Signature = signature,
-                        DiagnosticNote = $"Loaded {standaloneSnapshots.Count:N0} asset snapshot(s) from .idx sidecar.",
-                        Snapshots = standaloneSnapshots
-                    };
+                    source = "MmapSidecar";
+                    resolvedSignature = signature;
+                    snapshotCount = standaloneCount;
+                    diagnosticNote = $"Loaded {standaloneCount:N0} asset snapshot(s) from .idx sidecar.";
+                    return true;
                 }
 
-                return BuildDiffSnapshotLoadResult.Unavailable(
-                    $"Sidecar for '{folderPath}' did not match current signature and no SQLite index database exists.");
+                diagnosticNote = $"Sidecar for '{folderPath}' did not match current signature and no SQLite index database exists.";
+                return false;
             }
 
             // Verify ProjectIndexingState in SQLite before trusting the .idx sidecar (mirrors LoadIndexCacheIntoProjectIndexCore).
@@ -1159,7 +1495,7 @@ namespace AssetStudio.Indexing
                 try
                 {
                     long? projectId = null;
-                    var resolvedSignature = signature ?? string.Empty;
+                    var resolvedSig = signature ?? string.Empty;
                     var usedLatestFallback = false;
 
                     if (!string.IsNullOrWhiteSpace(signature))
@@ -1175,45 +1511,41 @@ namespace AssetStudio.Indexing
 
                     if (projectId == null)
                     {
-                        return BuildDiffSnapshotLoadResult.Unavailable(
-                            $"No indexed project record found in cache for '{folderPath}'.");
+                        diagnosticNote = $"No indexed project record found in cache for '{folderPath}'.";
+                        return false;
                     }
 
                     var status = LoadProjectIndexingStatus(conn, projectId.Value);
                     if (IsIncompleteIndexCacheStatus(status))
                     {
-                        return BuildDiffSnapshotLoadResult.Unavailable(
-                            $"Cached index for '{folderPath}' is incomplete (status: {status}); open the folder to finish indexing.");
+                        diagnosticNote = $"Cached index for '{folderPath}' is incomplete (status: {status}); open the folder to finish indexing.";
+                        return false;
                     }
 
-                    if (usedLatestFallback || string.IsNullOrWhiteSpace(resolvedSignature))
+                    if (usedLatestFallback || string.IsNullOrWhiteSpace(resolvedSig))
                     {
                         using var sigCmd = conn.CreateCommand();
                         sigCmd.CommandText = "SELECT SignatureHash FROM Projects WHERE Id = @id LIMIT 1;";
                         sigCmd.Parameters.AddWithValue("@id", projectId.Value);
-                        resolvedSignature = sigCmd.ExecuteScalar()?.ToString() ?? string.Empty;
+                        resolvedSig = sigCmd.ExecuteScalar()?.ToString() ?? string.Empty;
                     }
 
-                    // Fast path: verified completed project -> read memory-mapped .idx sidecar first.
-                    if (!string.IsNullOrWhiteSpace(resolvedSignature)
+                    // Fast path: verified completed project -> stream memory-mapped .idx sidecar first.
+                    if (!string.IsNullOrWhiteSpace(resolvedSig)
                         && File.Exists(idxPath)
-                        && TryReadSnapshotsFromSidecar(idxPath, resolvedSignature, cancellationToken, out var sidecarSnapshots))
+                        && TryReadSnapshotsFromSidecar(idxPath, resolvedSig, onSnapshot, cancellationToken, out var sidecarCount))
                     {
-                        var sidecarNote = usedLatestFallback && !string.IsNullOrWhiteSpace(signature)
-                            ? $"Loaded {sidecarSnapshots.Count:N0} asset snapshot(s) from latest cached .idx sidecar (folder changed since last index)."
-                            : $"Loaded {sidecarSnapshots.Count:N0} asset snapshot(s) from .idx sidecar.";
-                        return new BuildDiffSnapshotLoadResult
-                        {
-                            HasSnapshots = true,
-                            Source = "MmapSidecar",
-                            Signature = resolvedSignature,
-                            DiagnosticNote = sidecarNote,
-                            Snapshots = sidecarSnapshots
-                        };
+                        source = "MmapSidecar";
+                        resolvedSignature = resolvedSig;
+                        snapshotCount = sidecarCount;
+                        diagnosticNote = usedLatestFallback && !string.IsNullOrWhiteSpace(signature)
+                            ? $"Loaded {sidecarCount:N0} asset snapshot(s) from latest cached .idx sidecar (folder changed since last index)."
+                            : $"Loaded {sidecarCount:N0} asset snapshot(s) from .idx sidecar.";
+                        return true;
                     }
 
                     var sourceOrigins = LoadSourceFileOriginsForProject(conn, projectId.Value);
-                    var snapshots = new List<BuildDiffAssetSnapshot>();
+                    var count = 0;
 
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = @"
@@ -1224,12 +1556,11 @@ namespace AssetStudio.Indexing
 
                     long lastSourceId = long.MinValue;
                     var lastOrigin = AssetHandleOrigin.Empty;
-                    var rowCounter = 0;
 
                     using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
-                        if ((++rowCounter & 0xFFF) == 0)
+                        if ((++count & 0xFFF) == 0)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                         }
@@ -1249,7 +1580,7 @@ namespace AssetStudio.Indexing
                             origin = lastOrigin;
                         }
 
-                        snapshots.Add(new BuildDiffAssetSnapshot(
+                        onSnapshot(new BuildDiffAssetSnapshot(
                             AssetUniqueId: reader.GetString(0),
                             SerializedFileName: origin.SerializedFileName,
                             OriginalPath: origin.OriginalPath,
@@ -1261,24 +1592,19 @@ namespace AssetStudio.Indexing
                             ByteSize: reader.GetInt64(7)));
                     }
 
-                    if (snapshots.Count == 0)
+                    if (count == 0)
                     {
-                        return BuildDiffSnapshotLoadResult.Unavailable(
-                            $"Cached SQLite index for '{folderPath}' contains 0 assets.");
+                        diagnosticNote = $"Cached SQLite index for '{folderPath}' contains 0 assets.";
+                        return false;
                     }
 
-                    var note = usedLatestFallback && !string.IsNullOrWhiteSpace(signature)
-                        ? $"Loaded {snapshots.Count:N0} asset snapshot(s) from latest cached SQLite snapshot (folder changed since last index)."
-                        : $"Loaded {snapshots.Count:N0} asset snapshot(s) from SQLite cache.";
-
-                    return new BuildDiffSnapshotLoadResult
-                    {
-                        HasSnapshots = true,
-                        Source = "SQLiteCache",
-                        Signature = resolvedSignature,
-                        DiagnosticNote = note,
-                        Snapshots = snapshots
-                    };
+                    source = "SQLiteCache";
+                    resolvedSignature = resolvedSig;
+                    snapshotCount = count;
+                    diagnosticNote = usedLatestFallback && !string.IsNullOrWhiteSpace(signature)
+                        ? $"Loaded {count:N0} asset snapshot(s) from latest cached SQLite snapshot (folder changed since last index)."
+                        : $"Loaded {count:N0} asset snapshot(s) from SQLite cache.";
+                    return true;
                 }
                 catch (OperationCanceledException)
                 {
@@ -1297,18 +1623,19 @@ namespace AssetStudio.Indexing
             catch (Exception ex)
             {
                 Logger.Warning($"Failed to load asset diff snapshots for '{folderPath}': {ex.Message}");
-                return BuildDiffSnapshotLoadResult.Unavailable(
-                    $"Unable to read cached index for '{folderPath}': {ex.Message}");
+                diagnosticNote = $"Unable to read cached index for '{folderPath}': {ex.Message}";
+                return false;
             }
         }
 
         private static bool TryReadSnapshotsFromSidecar(
             string idxPath,
             string expectedSignature,
+            Action<BuildDiffAssetSnapshot> onSnapshot,
             CancellationToken cancellationToken,
-            out List<BuildDiffAssetSnapshot> snapshots)
+            out int snapshotCount)
         {
-            snapshots = new List<BuildDiffAssetSnapshot>();
+            snapshotCount = 0;
             if (!MmapProjectIndexSidecar.TryOpenSnapshot(idxPath, expectedSignature, SemanticSchemaVersion, out var sidecar)
                 || sidecar == null)
             {
@@ -1319,94 +1646,22 @@ namespace AssetStudio.Indexing
             {
                 using (sidecar)
                 {
-                    const int batchCapacity = 4096;
-                    var sourceCount = sidecar.SourceFileCount;
-                    var sourceNames = new string[sourceCount];
-                    var sourcePaths = new string[sourceCount];
-                    if (sourceCount > 0)
+                    foreach (var rec in sidecar.EnumerateAssets(cancellationToken))
                     {
-                        var sourceBatchCount = Math.Min(sourceCount, batchCapacity);
-                        var sourceBuf = ArrayPool<byte>.Shared.Rent(sourceBatchCount * MmapProjectIndexSidecar.SourceRecordSize);
-                        try
-                        {
-                            var sourceSpan = MemoryMarshal.Cast<byte, CompactSourceFileRecord>(
-                                sourceBuf.AsSpan(0, sourceBatchCount * MmapProjectIndexSidecar.SourceRecordSize));
-                            var srcOffset = 0;
-                            while (srcOffset < sourceCount)
-                            {
-                                var read = sidecar.ReadSourceFilesChunk(srcOffset, sourceSpan);
-                                if (read <= 0)
-                                {
-                                    break;
-                                }
-
-                                for (var i = 0; i < read; i++)
-                                {
-                                    ref readonly var src = ref sourceSpan[i];
-                                    sourceNames[srcOffset + i] = sidecar.GetString(src.SerializedFileNameOffset, src.SerializedFileNameLength);
-                                    sourcePaths[srcOffset + i] = sidecar.GetString(src.OriginalPathOffset, src.OriginalPathLength);
-                                }
-
-                                srcOffset += read;
-                            }
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(sourceBuf);
-                        }
+                        snapshotCount++;
+                        onSnapshot(new BuildDiffAssetSnapshot(
+                            AssetUniqueId: rec.UniqueId,
+                            SerializedFileName: rec.SerializedFileName,
+                            OriginalPath: rec.OriginalPath,
+                            PathId: rec.PathId,
+                            Name: rec.Name,
+                            Type: (ClassIDType)rec.ClassId,
+                            Container: rec.Container,
+                            ByteStart: rec.ByteStart,
+                            ByteSize: rec.ByteSize));
                     }
 
-                    var recordCount = sidecar.RecordCount;
-                    snapshots = new List<BuildDiffAssetSnapshot>(recordCount);
-                    if (recordCount > 0)
-                    {
-                        var recordBatchCount = Math.Min(recordCount, batchCapacity);
-                        var recordBuf = ArrayPool<byte>.Shared.Rent(recordBatchCount * MmapProjectIndexSidecar.AssetRecordSize);
-                        try
-                        {
-                            var recordSpan = MemoryMarshal.Cast<byte, CompactAssetRecord>(
-                                recordBuf.AsSpan(0, recordBatchCount * MmapProjectIndexSidecar.AssetRecordSize));
-                            var recOffset = 0;
-                            while (recOffset < recordCount)
-                            {
-                                var read = sidecar.ReadRecordsChunk(recOffset, recordSpan);
-                                if (read <= 0)
-                                {
-                                    break;
-                                }
-
-                                for (var i = 0; i < read; i++)
-                                {
-                                    var globalIndex = recOffset + i;
-                                    if ((globalIndex & 0xFFF) == 0)
-                                    {
-                                        cancellationToken.ThrowIfCancellationRequested();
-                                    }
-
-                                    ref readonly var rec = ref recordSpan[i];
-                                    var hasSrc = (uint)rec.SourceFileIndex < (uint)sourceNames.Length;
-                                    snapshots.Add(new BuildDiffAssetSnapshot(
-                                        AssetUniqueId: sidecar.GetString(rec.UniqueIdOffset, rec.UniqueIdLength),
-                                        SerializedFileName: hasSrc ? sourceNames[rec.SourceFileIndex] : string.Empty,
-                                        OriginalPath: hasSrc ? sourcePaths[rec.SourceFileIndex] : string.Empty,
-                                        PathId: rec.PathID,
-                                        Name: sidecar.GetString(rec.NameOffset, rec.NameLength),
-                                        Type: (ClassIDType)rec.ClassID,
-                                        Container: sidecar.GetString(rec.ContainerOffset, rec.ContainerLength),
-                                        ByteStart: rec.ByteStart,
-                                        ByteSize: rec.ByteSize));
-                                }
-
-                                recOffset += read;
-                            }
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(recordBuf);
-                        }
-                    }
-
-                    return snapshots.Count > 0;
+                    return snapshotCount > 0;
                 }
             }
             catch (OperationCanceledException)
@@ -1415,7 +1670,7 @@ namespace AssetStudio.Indexing
             }
             catch
             {
-                snapshots = new List<BuildDiffAssetSnapshot>();
+                snapshotCount = 0;
                 return false;
             }
         }
@@ -1439,58 +1694,100 @@ namespace AssetStudio.Indexing
             var meshIds = new List<string>();
             var seenMeshIds = new HashSet<string>(StringComparer.Ordinal);
             const int chunkSize = 200;
+            var fetchLimit = GetFetchLimit(limit);
 
-            // A) MeshMaterialResolvedCache (idx_mesh_mat_resolved_material)
-            for (var offset = 0; offset < materialIds.Count && items.Count < limit; offset += chunkSize)
+            static void ForEachChunk(
+                SqliteConnection c,
+                SqliteTransaction tx,
+                long projId,
+                IReadOnlyList<string> source,
+                string paramPrefix,
+                Func<SqliteConnection, SqliteTransaction, long, string, int, bool, (SqliteCommand Cmd, SqliteParameter[] Params)> factory,
+                bool singleChunkOrder,
+                Action<SqliteCommand> consume)
             {
-                var chunk = materialIds.Skip(offset).Take(chunkSize).ToList();
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                var placeholders = AddChunkParameters(cmd, "@m", chunk);
-                cmd.CommandText = $@"
-                    SELECT
-                        mrc.MeshAssetUniqueID,
-                        mrc.SubMeshIndex,
-                        mrc.MaterialAssetUniqueID,
-                        mrc.RendererType,
-                        COALESCE(a.Name, ''),
-                        COALESCE(a.Type, 43),
-                        COALESCE(a.PathID, 0),
-                        COALESCE(sf.SerializedFileName, ''),
-                        COALESCE(sf.OriginalPath, '')
-                    FROM MeshMaterialResolvedCache mrc
-                    LEFT JOIN Assets a
-                      ON a.ProjectId = mrc.ProjectId
-                     AND a.UniqueID = mrc.MeshAssetUniqueID
-                    LEFT JOIN SourceFiles sf
-                      ON sf.ProjectId = a.ProjectId
-                     AND sf.Id = a.SourceFileId
-                    WHERE mrc.ProjectId = @projectId
-                      AND mrc.MaterialAssetUniqueID IN ({placeholders})
-                      AND mrc.MeshAssetUniqueID <> ''
-                    ORDER BY COALESCE(a.Name, '') ASC, mrc.MeshAssetUniqueID ASC, mrc.SubMeshIndex ASC
-                    LIMIT @limit";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
+                SqliteCommand? fullCmd = null;
+                SqliteParameter[]? fullParams = null;
+                try
                 {
-                    var meshId = reader.GetString(0);
-                    if (string.IsNullOrWhiteSpace(meshId))
+                    for (var offset = 0; offset < source.Count; offset += chunkSize)
                     {
-                        continue;
+                        var count = Math.Min(chunkSize, source.Count - offset);
+                        if (count == chunkSize)
+                        {
+                            if (fullCmd == null)
+                            {
+                                (fullCmd, fullParams) = factory(c, tx, projId, paramPrefix, chunkSize, singleChunkOrder);
+                                fullCmd.Prepare();
+                            }
+
+                            for (var i = 0; i < chunkSize; i++)
+                            {
+                                fullParams![i].Value = source[offset + i];
+                            }
+
+                            consume(fullCmd);
+                        }
+                        else
+                        {
+                            var (tailCmd, tailParams) = factory(c, tx, projId, paramPrefix, count, singleChunkOrder);
+                            using (tailCmd)
+                            {
+                                for (var i = 0; i < count; i++)
+                                {
+                                    tailParams[i].Value = source[offset + i];
+                                }
+
+                                consume(tailCmd);
+                            }
+                        }
                     }
+                }
+                finally
+                {
+                    fullCmd?.Dispose();
+                }
+            }
 
-                    var subMesh = reader.GetInt32(1);
-                    var matId = reader.GetString(2);
-                    var rendererType = reader.GetString(3);
-                    var name = reader.GetString(4);
-                    var type = (ClassIDType)reader.GetInt32(5);
-                    if (type == ClassIDType.UnknownType) type = ClassIDType.Mesh;
-                    var pathId = reader.GetInt64(6);
-                    var sfName = reader.GetString(7);
-                    var origPath = reader.GetString(8);
+            static (SqliteCommand Cmd, SqliteParameter[] Params) CreateChunkedCommand(
+                SqliteConnection c,
+                SqliteTransaction tx,
+                long projId,
+                string prefix,
+                int count,
+                Func<string, string> buildSql,
+                int? sqlLimit)
+            {
+                var cmd = c.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projId;
+                var parameters = new SqliteParameter[count];
+                var placeholders = new string[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var name = prefix + i.ToString(CultureInfo.InvariantCulture);
+                    placeholders[i] = name;
+                    parameters[i] = cmd.Parameters.Add(name, SqliteType.Text);
+                }
 
+                if (sqlLimit.HasValue)
+                {
+                    cmd.Parameters.Add("@limit", SqliteType.Integer).Value = sqlLimit.Value;
+                }
+
+                cmd.CommandText = buildSql(string.Join(",", placeholders));
+                return (cmd, parameters);
+            }
+
+            // MeshMaterialResolvedCache (idx_mesh_mat_resolved_material)
+            if (items.Count < limit)
+            {
+                var singleChunk = materialIds.Count <= chunkSize;
+                List<(string MeshId, int SubMesh, string MatId, string RendererType, string Name, ClassIDType Type, long PathId, string SfName, string OrigPath)>? pending =
+                    singleChunk ? null : new();
+
+                void EmitResolvedMesh(string meshId, int subMesh, string matId, string rendererType, string name, ClassIDType type, long pathId, string sfName, string origPath, ref bool isTruncated)
+                {
                     if (seenMeshIds.Add(meshId))
                     {
                         meshIds.Add(meshId);
@@ -1498,13 +1795,13 @@ namespace AssetStudio.Indexing
 
                     if (!seen.Add($"MESH|{meshId}"))
                     {
-                        continue;
+                        return;
                     }
 
                     if (items.Count >= limit)
                     {
-                        truncated = true;
-                        break;
+                        isTruncated = true;
+                        return;
                     }
 
                     var viaMat = materialNamesById.TryGetValue(matId, out var mn) && !string.IsNullOrWhiteSpace(mn)
@@ -1523,59 +1820,109 @@ namespace AssetStudio.Indexing
                         SerializedFileName: sfName,
                         OriginalPath: origPath));
                 }
+
+                var localTruncated = truncated;
+                ForEachChunk(
+                    conn,
+                    transaction,
+                    projectId,
+                    materialIds,
+                    "@m",
+                    (c, tx, pid, pfx, count, ordered) => CreateChunkedCommand(
+                        c, tx, pid, pfx, count,
+                        ph => $@"
+                            SELECT
+                                mrc.MeshAssetUniqueID,
+                                mrc.SubMeshIndex,
+                                mrc.MaterialAssetUniqueID,
+                                mrc.RendererType,
+                                COALESCE(a.Name, ''),
+                                COALESCE(a.Type, 43),
+                                COALESCE(a.PathID, 0),
+                                COALESCE(sf.SerializedFileName, ''),
+                                COALESCE(sf.OriginalPath, '')
+                            FROM MeshMaterialResolvedCache mrc
+                            LEFT JOIN Assets a
+                              ON a.ProjectId = mrc.ProjectId
+                             AND a.UniqueID = mrc.MeshAssetUniqueID
+                            LEFT JOIN SourceFiles sf
+                              ON sf.ProjectId = a.ProjectId
+                             AND sf.Id = a.SourceFileId
+                            WHERE mrc.ProjectId = @projectId
+                              AND mrc.MaterialAssetUniqueID IN ({ph})
+                              AND mrc.MeshAssetUniqueID <> ''{(ordered ? "\nORDER BY COALESCE(a.Name, '') ASC, mrc.MeshAssetUniqueID ASC, mrc.SubMeshIndex ASC\nLIMIT @limit" : string.Empty)}",
+                        ordered ? fetchLimit : null),
+                    singleChunk,
+                    cmd =>
+                    {
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            var meshId = reader.GetString(0);
+                            if (string.IsNullOrWhiteSpace(meshId))
+                            {
+                                continue;
+                            }
+
+                            var subMesh = reader.GetInt32(1);
+                            var matId = reader.GetString(2);
+                            var rendererType = reader.GetString(3);
+                            var name = reader.GetString(4);
+                            var type = (ClassIDType)reader.GetInt32(5);
+                            if (type == ClassIDType.UnknownType) type = ClassIDType.Mesh;
+                            var pathId = reader.GetInt64(6);
+                            var sfName = reader.GetString(7);
+                            var origPath = reader.GetString(8);
+
+                            if (pending != null)
+                            {
+                                pending.Add((meshId, subMesh, matId, rendererType, name, type, pathId, sfName, origPath));
+                            }
+                            else
+                            {
+                                EmitResolvedMesh(meshId, subMesh, matId, rendererType, name, type, pathId, sfName, origPath, ref localTruncated);
+                                if (items.Count >= limit && localTruncated)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                if (pending != null)
+                {
+                    pending.Sort(static (a, b) =>
+                    {
+                        var cmp = string.CompareOrdinal(a.Name, b.Name);
+                        if (cmp != 0) return cmp;
+                        cmp = string.CompareOrdinal(a.MeshId, b.MeshId);
+                        if (cmp != 0) return cmp;
+                        return a.SubMesh.CompareTo(b.SubMesh);
+                    });
+
+                    for (var i = 0; i < pending.Count; i++)
+                    {
+                        var row = pending[i];
+                        EmitResolvedMesh(row.MeshId, row.SubMesh, row.MatId, row.RendererType, row.Name, row.Type, row.PathId, row.SfName, row.OrigPath, ref localTruncated);
+                        if (items.Count >= limit && localTruncated)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                truncated = localTruncated;
             }
 
-            // B) MeshMaterials (catches secondary/non-winner renderers and meshes)
-            for (var offset = 0; offset < materialIds.Count && items.Count < limit; offset += chunkSize)
+            // MeshMaterials (catches secondary/non-winner renderers and meshes)
+            if (items.Count < limit)
             {
-                var chunk = materialIds.Skip(offset).Take(chunkSize).ToList();
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                var placeholders = AddChunkParameters(cmd, "@mm", chunk);
-                cmd.CommandText = $@"
-                    SELECT
-                        mm.MeshAssetUniqueID,
-                        mm.SubMeshIndex,
-                        mm.MaterialAssetUniqueID,
-                        mm.RendererType,
-                        COALESCE(a.Name, ''),
-                        COALESCE(a.Type, 43),
-                        COALESCE(a.PathID, 0),
-                        COALESCE(sf.SerializedFileName, ''),
-                        COALESCE(sf.OriginalPath, '')
-                    FROM MeshMaterials mm
-                    LEFT JOIN Assets a
-                      ON a.ProjectId = mm.ProjectId
-                     AND a.UniqueID = mm.MeshAssetUniqueID
-                    LEFT JOIN SourceFiles sf
-                      ON sf.ProjectId = a.ProjectId
-                     AND sf.Id = a.SourceFileId
-                    WHERE mm.ProjectId = @projectId
-                      AND mm.MaterialAssetUniqueID IN ({placeholders})
-                      AND mm.MeshAssetUniqueID <> ''
-                    ORDER BY mm.MaterialScore DESC, COALESCE(a.Name, '') ASC, mm.MeshAssetUniqueID ASC
-                    LIMIT @limit";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
+                var singleChunk = materialIds.Count <= chunkSize;
+                List<(int Score, string MeshId, int SubMesh, string MatId, string RendererType, string Name, ClassIDType Type, long PathId, string SfName, string OrigPath)>? pending =
+                    singleChunk ? null : new();
+
+                void EmitRendererMesh(string meshId, int subMesh, string matId, string rendererType, string name, ClassIDType type, long pathId, string sfName, string origPath, ref bool isTruncated)
                 {
-                    var meshId = reader.GetString(0);
-                    if (string.IsNullOrWhiteSpace(meshId))
-                    {
-                        continue;
-                    }
-
-                    var subMesh = reader.GetInt32(1);
-                    var matId = reader.GetString(2);
-                    var rendererType = reader.GetString(3);
-                    var name = reader.GetString(4);
-                    var type = (ClassIDType)reader.GetInt32(5);
-                    if (type == ClassIDType.UnknownType) type = ClassIDType.Mesh;
-                    var pathId = reader.GetInt64(6);
-                    var sfName = reader.GetString(7);
-                    var origPath = reader.GetString(8);
-
                     if (seenMeshIds.Add(meshId))
                     {
                         meshIds.Add(meshId);
@@ -1583,13 +1930,13 @@ namespace AssetStudio.Indexing
 
                     if (!seen.Add($"MESH|{meshId}"))
                     {
-                        continue;
+                        return;
                     }
 
                     if (items.Count >= limit)
                     {
-                        truncated = true;
-                        break;
+                        isTruncated = true;
+                        return;
                     }
 
                     var viaMat = materialNamesById.TryGetValue(matId, out var mn) && !string.IsNullOrWhiteSpace(mn)
@@ -1608,145 +1955,301 @@ namespace AssetStudio.Indexing
                         SerializedFileName: sfName,
                         OriginalPath: origPath));
                 }
-            }
 
-            // C) CompositeAssetParts -> CompositeAssets by PrimaryMaterialAssetUniqueID and by downstream MeshAssetUniqueID (idx_composite_parts_mesh)
-            for (var offset = 0; offset < materialIds.Count && items.Count < limit; offset += chunkSize)
-            {
-                var chunk = materialIds.Skip(offset).Take(chunkSize).ToList();
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                var placeholders = AddChunkParameters(cmd, "@cm", chunk);
-                cmd.CommandText = $@"
-                    SELECT DISTINCT
-                        ca.CompositeAssetUniqueID,
-                        ca.CompositeKind,
-                        ca.DisplayName,
-                        ca.RootGameObjectAssetUniqueID,
-                        ca.AnimatorAssetUniqueID,
-                        ca.AvatarAssetUniqueID,
-                        ca.SourceFileName,
-                        ca.MeshPartCount,
-                        COALESCE(ra.PathID, 0),
-                        COALESCE(sf.OriginalPath, '')
-                    FROM CompositeAssetParts cap
-                    INNER JOIN CompositeAssets ca
-                      ON ca.ProjectId = cap.ProjectId
-                     AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
-                    LEFT JOIN Assets ra
-                      ON ra.ProjectId = ca.ProjectId
-                     AND ra.UniqueID = COALESCE(NULLIF(ca.RootGameObjectAssetUniqueID, ''), NULLIF(ca.AnimatorAssetUniqueID, ''), NULLIF(ca.AvatarAssetUniqueID, ''), ca.CompositeAssetUniqueID)
-                    LEFT JOIN SourceFiles sf
-                      ON sf.ProjectId = ra.ProjectId
-                     AND sf.Id = ra.SourceFileId
-                    WHERE cap.ProjectId = @projectId
-                      AND cap.PrimaryMaterialAssetUniqueID IN ({placeholders})
-                    ORDER BY ca.DisplayName ASC, ca.CompositeAssetUniqueID ASC
-                    LIMIT @limit";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
-                ReadCompositeModelRows(cmd, items, seen, limit, ref truncated);
-            }
-
-            for (var offset = 0; offset < meshIds.Count && items.Count < limit; offset += chunkSize)
-            {
-                var chunk = meshIds.Skip(offset).Take(chunkSize).ToList();
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                var placeholders = AddChunkParameters(cmd, "@pm", chunk);
-                cmd.CommandText = $@"
-                    SELECT DISTINCT
-                        ca.CompositeAssetUniqueID,
-                        ca.CompositeKind,
-                        ca.DisplayName,
-                        ca.RootGameObjectAssetUniqueID,
-                        ca.AnimatorAssetUniqueID,
-                        ca.AvatarAssetUniqueID,
-                        ca.SourceFileName,
-                        ca.MeshPartCount,
-                        COALESCE(ra.PathID, 0),
-                        COALESCE(sf.OriginalPath, '')
-                    FROM CompositeAssetParts cap
-                    INNER JOIN CompositeAssets ca
-                      ON ca.ProjectId = cap.ProjectId
-                     AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
-                    LEFT JOIN Assets ra
-                      ON ra.ProjectId = ca.ProjectId
-                     AND ra.UniqueID = COALESCE(NULLIF(ca.RootGameObjectAssetUniqueID, ''), NULLIF(ca.AnimatorAssetUniqueID, ''), NULLIF(ca.AvatarAssetUniqueID, ''), ca.CompositeAssetUniqueID)
-                    LEFT JOIN SourceFiles sf
-                      ON sf.ProjectId = ra.ProjectId
-                     AND sf.Id = ra.SourceFileId
-                    WHERE cap.ProjectId = @projectId
-                      AND cap.MeshAssetUniqueID IN ({placeholders})
-                    ORDER BY ca.DisplayName ASC, ca.CompositeAssetUniqueID ASC
-                    LIMIT @limit";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
-                ReadCompositeModelRows(cmd, items, seen, limit, ref truncated);
-            }
-
-            // D) ModelGroupMeshes -> ModelGroups (idx_model_group_meshes_candidate)
-            for (var offset = 0; offset < meshIds.Count && items.Count < limit; offset += chunkSize)
-            {
-                var chunk = meshIds.Skip(offset).Take(chunkSize).ToList();
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                var placeholders = AddChunkParameters(cmd, "@mgm", chunk);
-                cmd.CommandText = $@"
-                    SELECT DISTINCT
-                        mg.GroupAssetUniqueID,
-                        mg.GroupKind,
-                        mg.GroupName,
-                        mg.RootGameObjectAssetUniqueID,
-                        mg.AnimatorAssetUniqueID,
-                        mg.AvatarAssetUniqueID,
-                        mg.SourceFileName,
-                        COALESCE(ra.PathID, 0),
-                        COALESCE(sf.OriginalPath, '')
-                    FROM ModelGroupMeshes mgm
-                    INNER JOIN ModelGroups mg
-                      ON mg.ProjectId = mgm.ProjectId
-                     AND mg.GroupAssetUniqueID = mgm.GroupAssetUniqueID
-                    LEFT JOIN Assets ra
-                      ON ra.ProjectId = mg.ProjectId
-                     AND ra.UniqueID = COALESCE(NULLIF(mg.RootGameObjectAssetUniqueID, ''), NULLIF(mg.AnimatorAssetUniqueID, ''), NULLIF(mg.AvatarAssetUniqueID, ''), mg.GroupAssetUniqueID)
-                    LEFT JOIN SourceFiles sf
-                      ON sf.ProjectId = ra.ProjectId
-                     AND sf.Id = ra.SourceFileId
-                    WHERE mgm.ProjectId = @projectId
-                      AND mgm.MeshAssetUniqueID IN ({placeholders})
-                    ORDER BY mg.GroupName ASC, mg.GroupAssetUniqueID ASC
-                    LIMIT @limit";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    var groupId = reader.GetString(0);
-                    if (string.IsNullOrWhiteSpace(groupId))
+                var localTruncated = truncated;
+                ForEachChunk(
+                    conn,
+                    transaction,
+                    projectId,
+                    materialIds,
+                    "@mm",
+                    (c, tx, pid, pfx, count, ordered) => CreateChunkedCommand(
+                        c, tx, pid, pfx, count,
+                        ph => $@"
+                            SELECT
+                                mm.MeshAssetUniqueID,
+                                mm.SubMeshIndex,
+                                mm.MaterialAssetUniqueID,
+                                mm.RendererType,
+                                COALESCE(a.Name, ''),
+                                COALESCE(a.Type, 43),
+                                COALESCE(a.PathID, 0),
+                                COALESCE(sf.SerializedFileName, ''),
+                                COALESCE(sf.OriginalPath, ''),
+                                mm.MaterialScore
+                            FROM MeshMaterials mm
+                            LEFT JOIN Assets a
+                              ON a.ProjectId = mm.ProjectId
+                             AND a.UniqueID = mm.MeshAssetUniqueID
+                            LEFT JOIN SourceFiles sf
+                              ON sf.ProjectId = a.ProjectId
+                             AND sf.Id = a.SourceFileId
+                            WHERE mm.ProjectId = @projectId
+                              AND mm.MaterialAssetUniqueID IN ({ph})
+                              AND mm.MeshAssetUniqueID <> ''{(ordered ? "\nORDER BY mm.MaterialScore DESC, COALESCE(a.Name, '') ASC, mm.MeshAssetUniqueID ASC\nLIMIT @limit" : string.Empty)}",
+                        ordered ? fetchLimit : null),
+                    singleChunk,
+                    cmd =>
                     {
-                        continue;
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            var meshId = reader.GetString(0);
+                            if (string.IsNullOrWhiteSpace(meshId))
+                            {
+                                continue;
+                            }
+
+                            var subMesh = reader.GetInt32(1);
+                            var matId = reader.GetString(2);
+                            var rendererType = reader.GetString(3);
+                            var name = reader.GetString(4);
+                            var type = (ClassIDType)reader.GetInt32(5);
+                            if (type == ClassIDType.UnknownType) type = ClassIDType.Mesh;
+                            var pathId = reader.GetInt64(6);
+                            var sfName = reader.GetString(7);
+                            var origPath = reader.GetString(8);
+                            var score = reader.GetInt32(9);
+
+                            if (pending != null)
+                            {
+                                pending.Add((score, meshId, subMesh, matId, rendererType, name, type, pathId, sfName, origPath));
+                            }
+                            else
+                            {
+                                EmitRendererMesh(meshId, subMesh, matId, rendererType, name, type, pathId, sfName, origPath, ref localTruncated);
+                                if (items.Count >= limit && localTruncated)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                if (pending != null)
+                {
+                    pending.Sort(static (a, b) =>
+                    {
+                        var cmp = b.Score.CompareTo(a.Score);
+                        if (cmp != 0) return cmp;
+                        cmp = string.CompareOrdinal(a.Name, b.Name);
+                        if (cmp != 0) return cmp;
+                        return string.CompareOrdinal(a.MeshId, b.MeshId);
+                    });
+
+                    for (var i = 0; i < pending.Count; i++)
+                    {
+                        var row = pending[i];
+                        EmitRendererMesh(row.MeshId, row.SubMesh, row.MatId, row.RendererType, row.Name, row.Type, row.PathId, row.SfName, row.OrigPath, ref localTruncated);
+                        if (items.Count >= limit && localTruncated)
+                        {
+                            break;
+                        }
                     }
+                }
 
-                    var kind = reader.GetString(1);
-                    var groupName = reader.GetString(2);
-                    var rootGoId = reader.GetString(3);
-                    var animatorId = reader.GetString(4);
-                    var avatarId = reader.GetString(5);
-                    var sfName = reader.GetString(6);
-                    var pathId = reader.GetInt64(7);
-                    var origPath = reader.GetString(8);
+                truncated = localTruncated;
+            }
 
+            // CompositeAssetParts -> CompositeAssets by PrimaryMaterialAssetUniqueID (idx_composite_parts_primary_material)
+            if (items.Count < limit)
+            {
+                var singleChunk = materialIds.Count <= chunkSize;
+                if (singleChunk)
+                {
+                    var localTruncated = truncated;
+                    ForEachChunk(
+                        conn,
+                        transaction,
+                        projectId,
+                        materialIds,
+                        "@cm",
+                        (c, tx, pid, pfx, count, ordered) => CreateChunkedCommand(
+                            c, tx, pid, pfx, count,
+                            ph => $@"
+                                SELECT DISTINCT
+                                    ca.CompositeAssetUniqueID,
+                                    ca.CompositeKind,
+                                    ca.DisplayName,
+                                    ca.RootGameObjectAssetUniqueID,
+                                    ca.AnimatorAssetUniqueID,
+                                    ca.AvatarAssetUniqueID,
+                                    ca.SourceFileName,
+                                    ca.MeshPartCount,
+                                    COALESCE(ra.PathID, 0),
+                                    COALESCE(sf.OriginalPath, '')
+                                FROM CompositeAssetParts cap
+                                INNER JOIN CompositeAssets ca
+                                  ON ca.ProjectId = cap.ProjectId
+                                 AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
+                                LEFT JOIN Assets ra
+                                  ON ra.ProjectId = ca.ProjectId
+                                 AND ra.UniqueID = COALESCE(NULLIF(ca.RootGameObjectAssetUniqueID, ''), NULLIF(ca.AnimatorAssetUniqueID, ''), NULLIF(ca.AvatarAssetUniqueID, ''), ca.CompositeAssetUniqueID)
+                                LEFT JOIN SourceFiles sf
+                                  ON sf.ProjectId = ra.ProjectId
+                                 AND sf.Id = ra.SourceFileId
+                                WHERE cap.ProjectId = @projectId
+                                  AND cap.PrimaryMaterialAssetUniqueID <> ''
+                                  AND cap.PrimaryMaterialAssetUniqueID IN ({ph})
+                                ORDER BY ca.DisplayName ASC, ca.CompositeAssetUniqueID ASC
+                                LIMIT @limit",
+                            fetchLimit),
+                        singleChunkOrder: true,
+                        cmd => ReadCompositeModelRows(cmd, items, seen, limit, ref localTruncated));
+                    truncated = localTruncated;
+                }
+                else
+                {
+                    var compRows = new Dictionary<string, (string Kind, string DisplayName, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)>(StringComparer.Ordinal);
+                    ForEachChunk(
+                        conn,
+                        transaction,
+                        projectId,
+                        materialIds,
+                        "@cm",
+                        (c, tx, pid, pfx, count, _) => CreateChunkedCommand(
+                            c, tx, pid, pfx, count,
+                            ph => $@"
+                                SELECT DISTINCT
+                                    ca.CompositeAssetUniqueID,
+                                    ca.CompositeKind,
+                                    ca.DisplayName,
+                                    ca.RootGameObjectAssetUniqueID,
+                                    ca.AnimatorAssetUniqueID,
+                                    ca.AvatarAssetUniqueID,
+                                    ca.SourceFileName,
+                                    ca.MeshPartCount,
+                                    COALESCE(ra.PathID, 0),
+                                    COALESCE(sf.OriginalPath, '')
+                                FROM CompositeAssetParts cap
+                                INNER JOIN CompositeAssets ca
+                                  ON ca.ProjectId = cap.ProjectId
+                                 AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
+                                LEFT JOIN Assets ra
+                                  ON ra.ProjectId = ca.ProjectId
+                                 AND ra.UniqueID = COALESCE(NULLIF(ca.RootGameObjectAssetUniqueID, ''), NULLIF(ca.AnimatorAssetUniqueID, ''), NULLIF(ca.AvatarAssetUniqueID, ''), ca.CompositeAssetUniqueID)
+                                LEFT JOIN SourceFiles sf
+                                  ON sf.ProjectId = ra.ProjectId
+                                 AND sf.Id = ra.SourceFileId
+                                WHERE cap.ProjectId = @projectId
+                                  AND cap.PrimaryMaterialAssetUniqueID <> ''
+                                  AND cap.PrimaryMaterialAssetUniqueID IN ({ph})",
+                            null),
+                        singleChunkOrder: false,
+                        cmd => CollectCompositeModelRows(cmd, compRows));
+                    EmitOrderedCompositeModelRows(compRows, items, seen, limit, ref truncated);
+                }
+            }
+
+            // CompositeAssetParts -> CompositeAssets by downstream MeshAssetUniqueID (idx_composite_parts_mesh)
+            if (meshIds.Count > 0 && items.Count < limit)
+            {
+                var singleChunk = meshIds.Count <= chunkSize;
+                if (singleChunk)
+                {
+                    var localTruncated = truncated;
+                    ForEachChunk(
+                        conn,
+                        transaction,
+                        projectId,
+                        meshIds,
+                        "@pm",
+                        (c, tx, pid, pfx, count, ordered) => CreateChunkedCommand(
+                            c, tx, pid, pfx, count,
+                            ph => $@"
+                                SELECT DISTINCT
+                                    ca.CompositeAssetUniqueID,
+                                    ca.CompositeKind,
+                                    ca.DisplayName,
+                                    ca.RootGameObjectAssetUniqueID,
+                                    ca.AnimatorAssetUniqueID,
+                                    ca.AvatarAssetUniqueID,
+                                    ca.SourceFileName,
+                                    ca.MeshPartCount,
+                                    COALESCE(ra.PathID, 0),
+                                    COALESCE(sf.OriginalPath, '')
+                                FROM CompositeAssetParts cap
+                                INNER JOIN CompositeAssets ca
+                                  ON ca.ProjectId = cap.ProjectId
+                                 AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
+                                LEFT JOIN Assets ra
+                                  ON ra.ProjectId = ca.ProjectId
+                                 AND ra.UniqueID = COALESCE(NULLIF(ca.RootGameObjectAssetUniqueID, ''), NULLIF(ca.AnimatorAssetUniqueID, ''), NULLIF(ca.AvatarAssetUniqueID, ''), ca.CompositeAssetUniqueID)
+                                LEFT JOIN SourceFiles sf
+                                  ON sf.ProjectId = ra.ProjectId
+                                 AND sf.Id = ra.SourceFileId
+                                WHERE cap.ProjectId = @projectId
+                                  AND cap.MeshAssetUniqueID IN ({ph})
+                                ORDER BY ca.DisplayName ASC, ca.CompositeAssetUniqueID ASC
+                                LIMIT @limit",
+                            fetchLimit),
+                        singleChunkOrder: true,
+                        cmd => ReadCompositeModelRows(cmd, items, seen, limit, ref localTruncated));
+                    truncated = localTruncated;
+                }
+                else
+                {
+                    var compRows = new Dictionary<string, (string Kind, string DisplayName, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)>(StringComparer.Ordinal);
+                    ForEachChunk(
+                        conn,
+                        transaction,
+                        projectId,
+                        meshIds,
+                        "@pm",
+                        (c, tx, pid, pfx, count, _) => CreateChunkedCommand(
+                            c, tx, pid, pfx, count,
+                            ph => $@"
+                                SELECT DISTINCT
+                                    ca.CompositeAssetUniqueID,
+                                    ca.CompositeKind,
+                                    ca.DisplayName,
+                                    ca.RootGameObjectAssetUniqueID,
+                                    ca.AnimatorAssetUniqueID,
+                                    ca.AvatarAssetUniqueID,
+                                    ca.SourceFileName,
+                                    ca.MeshPartCount,
+                                    COALESCE(ra.PathID, 0),
+                                    COALESCE(sf.OriginalPath, '')
+                                FROM CompositeAssetParts cap
+                                INNER JOIN CompositeAssets ca
+                                  ON ca.ProjectId = cap.ProjectId
+                                 AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
+                                LEFT JOIN Assets ra
+                                  ON ra.ProjectId = ca.ProjectId
+                                 AND ra.UniqueID = COALESCE(NULLIF(ca.RootGameObjectAssetUniqueID, ''), NULLIF(ca.AnimatorAssetUniqueID, ''), NULLIF(ca.AvatarAssetUniqueID, ''), ca.CompositeAssetUniqueID)
+                                LEFT JOIN SourceFiles sf
+                                  ON sf.ProjectId = ra.ProjectId
+                                 AND sf.Id = ra.SourceFileId
+                                WHERE cap.ProjectId = @projectId
+                                  AND cap.MeshAssetUniqueID IN ({ph})",
+                            null),
+                        singleChunkOrder: false,
+                        cmd => CollectCompositeModelRows(cmd, compRows));
+                    EmitOrderedCompositeModelRows(compRows, items, seen, limit, ref truncated);
+                }
+            }
+
+            // ModelGroupMeshes -> ModelGroups (idx_model_group_meshes_candidate)
+            if (meshIds.Count > 0 && items.Count < limit)
+            {
+                var singleChunk = meshIds.Count <= chunkSize;
+                var groupRows = singleChunk
+                    ? null
+                    : new Dictionary<string, (string Kind, string GroupName, string RootGoId, string AnimatorId, string AvatarId, string SfName, long PathId, string OrigPath)>(StringComparer.Ordinal);
+                var localTruncated = truncated;
+
+                void EmitGroupRow(string groupId, string kind, string groupName, string rootGoId, string animatorId, string avatarId, string sfName, long pathId, string origPath, ref bool isTruncated)
+                {
                     var (navUid, navType) = ResolveModelNavigationTarget(rootGoId, animatorId, avatarId, groupId);
                     if (!seen.Add($"MODEL|{groupId}") || !seen.Add($"MODELNAV|{navUid}"))
                     {
-                        continue;
+                        return;
                     }
 
                     if (items.Count >= limit)
                     {
-                        truncated = true;
-                        break;
+                        isTruncated = true;
+                        return;
                     }
 
                     items.Add(new SemanticGraphUsageItem(
@@ -1760,6 +2263,174 @@ namespace AssetStudio.Indexing
                         SerializedFileName: sfName,
                         OriginalPath: origPath));
                 }
+
+                ForEachChunk(
+                    conn,
+                    transaction,
+                    projectId,
+                    meshIds,
+                    "@mgm",
+                    (c, tx, pid, pfx, count, ordered) => CreateChunkedCommand(
+                        c, tx, pid, pfx, count,
+                        ph => $@"
+                            SELECT DISTINCT
+                                mg.GroupAssetUniqueID,
+                                mg.GroupKind,
+                                mg.GroupName,
+                                mg.RootGameObjectAssetUniqueID,
+                                mg.AnimatorAssetUniqueID,
+                                mg.AvatarAssetUniqueID,
+                                mg.SourceFileName,
+                                COALESCE(ra.PathID, 0),
+                                COALESCE(sf.OriginalPath, '')
+                            FROM ModelGroupMeshes mgm
+                            INNER JOIN ModelGroups mg
+                              ON mg.ProjectId = mgm.ProjectId
+                             AND mg.GroupAssetUniqueID = mgm.GroupAssetUniqueID
+                            LEFT JOIN Assets ra
+                              ON ra.ProjectId = mg.ProjectId
+                             AND ra.UniqueID = COALESCE(NULLIF(mg.RootGameObjectAssetUniqueID, ''), NULLIF(mg.AnimatorAssetUniqueID, ''), NULLIF(mg.AvatarAssetUniqueID, ''), mg.GroupAssetUniqueID)
+                            LEFT JOIN SourceFiles sf
+                              ON sf.ProjectId = ra.ProjectId
+                             AND sf.Id = ra.SourceFileId
+                            WHERE mgm.ProjectId = @projectId
+                              AND mgm.MeshAssetUniqueID IN ({ph}){(ordered ? "\nORDER BY mg.GroupName ASC, mg.GroupAssetUniqueID ASC\nLIMIT @limit" : string.Empty)}",
+                        ordered ? fetchLimit : null),
+                    singleChunk,
+                    cmd =>
+                    {
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            var groupId = reader.GetString(0);
+                            if (string.IsNullOrWhiteSpace(groupId))
+                            {
+                                continue;
+                            }
+
+                            var kind = reader.GetString(1);
+                            var groupName = reader.GetString(2);
+                            var rootGoId = reader.GetString(3);
+                            var animatorId = reader.GetString(4);
+                            var avatarId = reader.GetString(5);
+                            var sfName = reader.GetString(6);
+                            var pathId = reader.GetInt64(7);
+                            var origPath = reader.GetString(8);
+
+                            if (groupRows != null)
+                            {
+                                groupRows.TryAdd(groupId, (kind, groupName, rootGoId, animatorId, avatarId, sfName, pathId, origPath));
+                            }
+                            else
+                            {
+                                EmitGroupRow(groupId, kind, groupName, rootGoId, animatorId, avatarId, sfName, pathId, origPath, ref localTruncated);
+                                if (items.Count >= limit && localTruncated)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                if (groupRows != null)
+                {
+                    var orderedGroups = new List<(string GroupName, string GroupId, string Kind, string RootGoId, string AnimatorId, string AvatarId, string SfName, long PathId, string OrigPath)>(groupRows.Count);
+                    foreach (var kv in groupRows)
+                    {
+                        orderedGroups.Add((kv.Value.GroupName, kv.Key, kv.Value.Kind, kv.Value.RootGoId, kv.Value.AnimatorId, kv.Value.AvatarId, kv.Value.SfName, kv.Value.PathId, kv.Value.OrigPath));
+                    }
+
+                    orderedGroups.Sort(static (a, b) =>
+                    {
+                        var cmp = string.CompareOrdinal(a.GroupName, b.GroupName);
+                        return cmp != 0 ? cmp : string.CompareOrdinal(a.GroupId, b.GroupId);
+                    });
+
+                    for (var i = 0; i < orderedGroups.Count; i++)
+                    {
+                        var g = orderedGroups[i];
+                        EmitGroupRow(g.GroupId, g.Kind, g.GroupName, g.RootGoId, g.AnimatorId, g.AvatarId, g.SfName, g.PathId, g.OrigPath, ref localTruncated);
+                        if (items.Count >= limit && localTruncated)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                truncated = localTruncated;
+            }
+        }
+
+        private static void CollectCompositeModelRows(
+            SqliteCommand cmd,
+            Dictionary<string, (string Kind, string DisplayName, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)> target)
+        {
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var compId = reader.GetString(0);
+                if (string.IsNullOrWhiteSpace(compId) || target.ContainsKey(compId))
+                {
+                    continue;
+                }
+
+                target[compId] = (
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.GetString(4),
+                    reader.GetString(5),
+                    reader.GetString(6),
+                    reader.GetInt32(7),
+                    reader.GetInt64(8),
+                    reader.GetString(9));
+            }
+        }
+
+        private static void EmitOrderedCompositeModelRows(
+            Dictionary<string, (string Kind, string DisplayName, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)> rows,
+            List<SemanticGraphUsageItem> items,
+            HashSet<string> seen,
+            int limit,
+            ref bool truncated)
+        {
+            var ordered = new List<(string DisplayName, string CompId, string Kind, string RootGoId, string AnimatorId, string AvatarId, string SfName, int PartCount, long PathId, string OrigPath)>(rows.Count);
+            foreach (var kv in rows)
+            {
+                ordered.Add((kv.Value.DisplayName, kv.Key, kv.Value.Kind, kv.Value.RootGoId, kv.Value.AnimatorId, kv.Value.AvatarId, kv.Value.SfName, kv.Value.PartCount, kv.Value.PathId, kv.Value.OrigPath));
+            }
+
+            ordered.Sort(static (a, b) =>
+            {
+                var cmp = string.CompareOrdinal(a.DisplayName, b.DisplayName);
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.CompId, b.CompId);
+            });
+
+            for (var i = 0; i < ordered.Count; i++)
+            {
+                var row = ordered[i];
+                var (navUid, navType) = ResolveModelNavigationTarget(row.RootGoId, row.AnimatorId, row.AvatarId, row.CompId);
+                if (!seen.Add($"MODEL|{row.CompId}") || !seen.Add($"MODELNAV|{navUid}"))
+                {
+                    continue;
+                }
+
+                if (items.Count >= limit)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                items.Add(new SemanticGraphUsageItem(
+                    AssetUniqueId: navUid,
+                    Name: string.IsNullOrWhiteSpace(row.DisplayName) ? $"Model ({row.CompId})" : row.DisplayName,
+                    AssetType: navType,
+                    TypeName: AssetItem.GetCachedTypeString(navType),
+                    Relation: string.IsNullOrWhiteSpace(row.Kind) ? "Model" : $"Model ({row.Kind})",
+                    Detail: $"{row.PartCount:N0} mesh part(s)",
+                    PathId: row.PathId,
+                    SerializedFileName: row.SfName,
+                    OriginalPath: row.OrigPath));
             }
         }
 
@@ -2023,19 +2694,6 @@ namespace AssetStudio.Indexing
             return string.Join(" • ", parts);
         }
 
-        private static string AddChunkParameters(SqliteCommand cmd, string prefix, IReadOnlyList<string> values)
-        {
-            var placeholders = new string[values.Count];
-            for (var i = 0; i < values.Count; i++)
-            {
-                var p = prefix + i.ToString(CultureInfo.InvariantCulture);
-                placeholders[i] = p;
-                cmd.Parameters.AddWithValue(p, values[i]);
-            }
-
-            return string.Join(",", placeholders);
-        }
-
         private static void AddNonEmpty(HashSet<string> set, string value)
         {
             if (!string.IsNullOrWhiteSpace(value))
@@ -2052,11 +2710,58 @@ namespace AssetStudio.Indexing
                 .Replace("_", "\\_", StringComparison.Ordinal);
         }
 
+        private static readonly (string TableName, string SelectColumn, string FilterColumn)[] UsingTermColumns =
+        {
+            ("AssetEdges", "SourceAssetUniqueID", "TargetAssetUniqueID"),
+            ("MaterialTextures", "MaterialAssetUniqueID", "TextureAssetUniqueID"),
+            ("MaterialCache", "MaterialAssetUniqueID", "MainTextureAssetUniqueID"),
+            ("MaterialCache", "MaterialAssetUniqueID", "ParentMaterialAssetUniqueID"),
+            ("MeshMaterials", "MeshAssetUniqueID", "MaterialAssetUniqueID"),
+            ("MeshMaterialResolvedCache", "MeshAssetUniqueID", "MaterialAssetUniqueID"),
+            ("AnimationClipTargets", "ClipAssetUniqueID", "AvatarAssetUniqueID"),
+            ("AnimationClipTargets", "ClipAssetUniqueID", "MeshAssetUniqueID"),
+            ("AnimationClipTargets", "ClipAssetUniqueID", "AnimatorAssetUniqueID")
+        };
+
+        private static readonly (string TableName, string SelectColumn, string FilterColumn)[] UsedByTermColumns =
+        {
+            ("AssetEdges", "TargetAssetUniqueID", "SourceAssetUniqueID"),
+            ("MaterialTextures", "TextureAssetUniqueID", "MaterialAssetUniqueID"),
+            ("MaterialCache", "MainTextureAssetUniqueID", "MaterialAssetUniqueID"),
+            ("MaterialCache", "ParentMaterialAssetUniqueID", "MaterialAssetUniqueID"),
+            ("MeshMaterials", "MaterialAssetUniqueID", "MeshAssetUniqueID"),
+            ("MeshMaterialResolvedCache", "MaterialAssetUniqueID", "MeshAssetUniqueID"),
+            ("AnimationClipTargets", "AvatarAssetUniqueID", "ClipAssetUniqueID"),
+            ("AnimationClipTargets", "MeshAssetUniqueID", "ClipAssetUniqueID"),
+            ("AnimationClipTargets", "AnimatorAssetUniqueID", "ClipAssetUniqueID")
+        };
+
         public HashSet<string> FindAssetUniqueIdsUsingTerm(
             string folderPath,
             string signature,
             string targetTerm,
             CancellationToken cancellationToken = default)
+        {
+            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds: null, cancellationToken);
+        }
+
+        internal HashSet<string> FindAssetUniqueIdsUsingTerm(
+            string folderPath,
+            string signature,
+            string targetTerm,
+            IReadOnlyCollection<string> preMatchedAssetIds,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(preMatchedAssetIds);
+            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds, cancellationToken);
+        }
+
+        private HashSet<string> FindAssetUniqueIdsUsingTermCore(
+            string folderPath,
+            string signature,
+            string targetTerm,
+            IReadOnlyCollection<string>? preMatchedAssetIds,
+            CancellationToken cancellationToken)
         {
             var results = new HashSet<string>(StringComparer.Ordinal);
             if (string.IsNullOrWhiteSpace(folderPath)
@@ -2073,9 +2778,11 @@ namespace AssetStudio.Indexing
 
             ExecuteProjectReadQuery(folderPath, signature, "assets using term", (conn, transaction, projectId) =>
             {
-                var matchedTargets = ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken);
+                var matchedTargets = preMatchedAssetIds != null
+                    ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
+                    : new List<string>(ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken));
 
-                // 1) MaterialCache ShaderName match (built-in or named shaders not present as Assets rows).
+                // MaterialCache ShaderName match (built-in or named shaders not present as Assets rows).
                 using (var shaderCmd = conn.CreateCommand())
                 {
                     shaderCmd.Transaction = transaction;
@@ -2086,8 +2793,8 @@ namespace AssetStudio.Indexing
                           AND MaterialAssetUniqueID <> ''
                           AND ShaderName <> ''
                           AND LOWER(ShaderName) LIKE LOWER(@likePattern) ESCAPE '\'";
-                    shaderCmd.Parameters.AddWithValue("@projectId", projectId);
-                    shaderCmd.Parameters.AddWithValue("@likePattern", likePattern);
+                    shaderCmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+                    shaderCmd.Parameters.Add("@likePattern", SqliteType.Text).Value = likePattern;
                     using var reader = shaderCmd.ExecuteReader();
                     while (reader.Read())
                     {
@@ -2101,23 +2808,7 @@ namespace AssetStudio.Indexing
                     return;
                 }
 
-                var targetList = matchedTargets.ToList();
-                const int chunkSize = 200;
-                for (int offset = 0; offset < targetList.Count; offset += chunkSize)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var chunk = targetList.Skip(offset).Take(chunkSize).ToList();
-
-                    CollectColumnMatches(conn, transaction, projectId, "AssetEdges", "SourceAssetUniqueID", "TargetAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MaterialTextures", "MaterialAssetUniqueID", "TextureAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "MaterialAssetUniqueID", "MainTextureAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "MaterialAssetUniqueID", "ParentMaterialAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterials", "MeshAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterialResolvedCache", "MeshAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "ClipAssetUniqueID", "AvatarAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "ClipAssetUniqueID", "MeshAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "ClipAssetUniqueID", "AnimatorAssetUniqueID", chunk, results, cancellationToken);
-                }
+                CollectRelationMatches(conn, transaction, projectId, UsingTermColumns, matchedTargets, results, cancellationToken);
             });
 
             return results;
@@ -2128,6 +2819,27 @@ namespace AssetStudio.Indexing
             string signature,
             string sourceTerm,
             CancellationToken cancellationToken = default)
+        {
+            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds: null, cancellationToken);
+        }
+
+        internal HashSet<string> FindAssetUniqueIdsUsedByTerm(
+            string folderPath,
+            string signature,
+            string sourceTerm,
+            IReadOnlyCollection<string> preMatchedAssetIds,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(preMatchedAssetIds);
+            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds, cancellationToken);
+        }
+
+        private HashSet<string> FindAssetUniqueIdsUsedByTermCore(
+            string folderPath,
+            string signature,
+            string sourceTerm,
+            IReadOnlyCollection<string>? preMatchedAssetIds,
+            CancellationToken cancellationToken)
         {
             var results = new HashSet<string>(StringComparer.Ordinal);
             if (string.IsNullOrWhiteSpace(folderPath)
@@ -2144,32 +2856,137 @@ namespace AssetStudio.Indexing
 
             ExecuteProjectReadQuery(folderPath, signature, "assets used by term", (conn, transaction, projectId) =>
             {
-                var matchedSources = ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken);
+                var matchedSources = preMatchedAssetIds != null
+                    ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
+                    : new List<string>(ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken));
                 if (matchedSources.Count == 0)
                 {
                     return;
                 }
 
-                var sourceList = matchedSources.ToList();
-                const int chunkSize = 200;
-                for (int offset = 0; offset < sourceList.Count; offset += chunkSize)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var chunk = sourceList.Skip(offset).Take(chunkSize).ToList();
-
-                    CollectColumnMatches(conn, transaction, projectId, "AssetEdges", "TargetAssetUniqueID", "SourceAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MaterialTextures", "TextureAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "MainTextureAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "ParentMaterialAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterials", "MaterialAssetUniqueID", "MeshAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterialResolvedCache", "MaterialAssetUniqueID", "MeshAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "AvatarAssetUniqueID", "ClipAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "MeshAssetUniqueID", "ClipAssetUniqueID", chunk, results, cancellationToken);
-                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "AnimatorAssetUniqueID", "ClipAssetUniqueID", chunk, results, cancellationToken);
-                }
+                CollectRelationMatches(conn, transaction, projectId, UsedByTermColumns, matchedSources, results, cancellationToken);
             });
 
             return results;
+        }
+
+        private static List<string> BuildTargetListFromPreMatched(IReadOnlyCollection<string> preMatchedAssetIds, string exactTerm)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var list = new List<string>(preMatchedAssetIds.Count + 1);
+            foreach (var id in preMatchedAssetIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                {
+                    list.Add(id);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(exactTerm) && seen.Add(exactTerm))
+            {
+                list.Add(exactTerm);
+            }
+
+            return list;
+        }
+
+        private static void CollectRelationMatches(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            (string TableName, string SelectColumn, string FilterColumn)[] specs,
+            List<string> filterValues,
+            HashSet<string> results,
+            CancellationToken cancellationToken)
+        {
+            const int chunkSize = 200;
+            for (var s = 0; s < specs.Length; s++)
+            {
+                var (tableName, selectColumn, filterColumn) = specs[s];
+                SqliteCommand? fullChunkCmd = null;
+                SqliteParameter[]? fullChunkParams = null;
+                try
+                {
+                    for (var offset = 0; offset < filterValues.Count; offset += chunkSize)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var chunkCount = Math.Min(chunkSize, filterValues.Count - offset);
+                        if (chunkCount == chunkSize)
+                        {
+                            if (fullChunkCmd == null)
+                            {
+                                fullChunkCmd = CreateColumnMatchCommand(conn, transaction, projectId, tableName, selectColumn, filterColumn, chunkSize, out fullChunkParams);
+                                fullChunkCmd.Prepare();
+                            }
+
+                            for (var i = 0; i < chunkSize; i++)
+                            {
+                                fullChunkParams![i].Value = filterValues[offset + i];
+                            }
+
+                            ReadColumnMatchRows(fullChunkCmd, results, cancellationToken);
+                        }
+                        else
+                        {
+                            using var tailCmd = CreateColumnMatchCommand(conn, transaction, projectId, tableName, selectColumn, filterColumn, chunkCount, out var tailParams);
+                            for (var i = 0; i < chunkCount; i++)
+                            {
+                                tailParams[i].Value = filterValues[offset + i];
+                            }
+
+                            ReadColumnMatchRows(tailCmd, results, cancellationToken);
+                        }
+                    }
+                }
+                finally
+                {
+                    fullChunkCmd?.Dispose();
+                }
+            }
+        }
+
+        private static SqliteCommand CreateColumnMatchCommand(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            string tableName,
+            string selectColumn,
+            string filterColumn,
+            int paramCount,
+            out SqliteParameter[] valueParams)
+        {
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            valueParams = new SqliteParameter[paramCount];
+            var placeholders = new string[paramCount];
+            for (var i = 0; i < paramCount; i++)
+            {
+                var pName = "@v" + i.ToString(CultureInfo.InvariantCulture);
+                placeholders[i] = pName;
+                valueParams[i] = cmd.Parameters.Add(pName, SqliteType.Text);
+            }
+
+            cmd.CommandText = $@"
+                SELECT {selectColumn}
+                FROM {tableName}
+                WHERE ProjectId = @projectId
+                  AND {filterColumn} IN ({string.Join(",", placeholders)})
+                  AND {selectColumn} <> ''";
+            return cmd;
+        }
+
+        private static void ReadColumnMatchRows(
+            SqliteCommand cmd,
+            HashSet<string> results,
+            CancellationToken cancellationToken)
+        {
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AddNonEmpty(results, reader.GetString(0));
+            }
         }
 
         public IndexedAssetProvenanceRecord? LoadAssetProvenanceMetadata(
@@ -2202,76 +3019,90 @@ namespace AssetStudio.Indexing
                     unityVersion = projCmd.ExecuteScalar()?.ToString() ?? string.Empty;
                 }
 
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                cmd.CommandText = @"
-                    SELECT
-                        a.UniqueID,
-                        COALESCE(a.Name, ''),
-                        a.Type,
-                        COALESCE(a.Container, ''),
-                        a.PathID,
-                        a.ByteStart,
-                        a.ByteSize,
-                        COALESCE(sf.SerializedFileName, ''),
-                        COALESCE(sf.OriginalPath, ''),
-                        COALESCE(sf.RelativePath, '')
-                    FROM Assets a
-                    LEFT JOIN SourceFiles sf
-                      ON sf.ProjectId = a.ProjectId
-                     AND sf.Id = a.SourceFileId
-                    WHERE a.ProjectId = @projectId
-                      AND a.UniqueID = @uid
-                    LIMIT 1;";
-                cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@uid", uid);
-                using var reader = cmd.ExecuteReader();
-                if (!reader.Read())
+                string foundUid;
+                string name;
+                ClassIDType assetType;
+                string container;
+                long pathId;
+                long byteStart;
+                long byteSize;
+                string serializedFileName;
+                string originalPath;
+                string relativePath;
+
+                using (var cmd = conn.CreateCommand())
                 {
-                    return;
+                    cmd.Transaction = transaction;
+                    cmd.CommandText = @"
+                        SELECT
+                            a.UniqueID,
+                            COALESCE(a.Name, ''),
+                            a.Type,
+                            COALESCE(a.Container, ''),
+                            a.PathID,
+                            a.ByteStart,
+                            a.ByteSize,
+                            COALESCE(sf.SerializedFileName, ''),
+                            COALESCE(sf.OriginalPath, ''),
+                            COALESCE(sf.RelativePath, '')
+                        FROM Assets a
+                        LEFT JOIN SourceFiles sf
+                          ON sf.ProjectId = a.ProjectId
+                         AND sf.Id = a.SourceFileId
+                        WHERE a.ProjectId = @projectId
+                          AND a.UniqueID = @uid
+                        LIMIT 1;";
+                    cmd.Parameters.AddWithValue("@projectId", projectId);
+                    cmd.Parameters.AddWithValue("@uid", uid);
+                    using var reader = cmd.ExecuteReader();
+                    if (!reader.Read())
+                    {
+                        return;
+                    }
+
+                    foundUid = reader.GetString(0);
+                    name = reader.GetString(1);
+                    assetType = (ClassIDType)reader.GetInt32(2);
+                    container = reader.GetString(3);
+                    pathId = reader.GetInt64(4);
+                    byteStart = reader.GetInt64(5);
+                    byteSize = reader.GetInt64(6);
+                    serializedFileName = reader.GetString(7);
+                    originalPath = reader.GetString(8);
+                    relativePath = reader.GetString(9);
                 }
+
+                var incoming = new List<AssetReferenceItem>();
+                var outgoing = new List<AssetReferenceItem>();
+                LoadAssetReferencesFromSemanticCacheCore(
+                    conn,
+                    transaction,
+                    projectId,
+                    uid,
+                    incoming,
+                    outgoing,
+                    int.MaxValue,
+                    knownAssetType: assetType);
 
                 record = new IndexedAssetProvenanceRecord
                 {
-                    AssetUniqueId = reader.GetString(0),
-                    Name = reader.GetString(1),
-                    AssetType = (ClassIDType)reader.GetInt32(2),
-                    Container = reader.GetString(3),
-                    PathId = reader.GetInt64(4),
-                    ByteStart = reader.GetInt64(5),
-                    ByteSize = reader.GetInt64(6),
-                    SerializedFileName = reader.GetString(7),
-                    OriginalPath = reader.GetString(8),
-                    RelativePath = reader.GetString(9),
-                    UnityVersion = unityVersion
+                    AssetUniqueId = foundUid,
+                    Name = name,
+                    AssetType = assetType,
+                    Container = container,
+                    PathId = pathId,
+                    ByteStart = byteStart,
+                    ByteSize = byteSize,
+                    SerializedFileName = serializedFileName,
+                    OriginalPath = originalPath,
+                    RelativePath = relativePath,
+                    UnityVersion = unityVersion,
+                    IncomingReferences = incoming,
+                    OutgoingReferences = outgoing
                 };
             });
 
-            if (record == null)
-            {
-                return null;
-            }
-
-            var incoming = new List<AssetReferenceItem>();
-            var outgoing = new List<AssetReferenceItem>();
-            LoadAssetReferencesFromSemanticCache(folderPath, signature, uid, incoming, outgoing, int.MaxValue);
-
-            return new IndexedAssetProvenanceRecord
-            {
-                AssetUniqueId = record.AssetUniqueId,
-                Name = record.Name,
-                AssetType = record.AssetType,
-                Container = record.Container,
-                PathId = record.PathId,
-                ByteStart = record.ByteStart,
-                ByteSize = record.ByteSize,
-                SerializedFileName = record.SerializedFileName,
-                OriginalPath = record.OriginalPath,
-                RelativePath = record.RelativePath,
-                UnityVersion = record.UnityVersion,
-                IncomingReferences = incoming,
-                OutgoingReferences = outgoing
-            };
+            return record;
         }
 
         private static HashSet<string> ResolveMatchingAssetIds(
@@ -2320,35 +3151,6 @@ namespace AssetStudio.Indexing
 
             matched.Add(exactTerm);
             return matched;
-        }
-
-        private static void CollectColumnMatches(
-            SqliteConnection conn,
-            SqliteTransaction transaction,
-            long projectId,
-            string tableName,
-            string selectColumn,
-            string filterColumn,
-            IReadOnlyList<string> filterValues,
-            HashSet<string> results,
-            CancellationToken cancellationToken)
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            string placeholders = AddChunkParameters(cmd, "@v", filterValues);
-            cmd.CommandText = $@"
-                SELECT {selectColumn}
-                FROM {tableName}
-                WHERE ProjectId = @projectId
-                  AND {filterColumn} IN ({placeholders})
-                  AND {selectColumn} <> ''";
-            cmd.Parameters.AddWithValue("@projectId", projectId);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                AddNonEmpty(results, reader.GetString(0));
-            }
         }
 
         private static int ClampAnalysisLimit(int maxResults)

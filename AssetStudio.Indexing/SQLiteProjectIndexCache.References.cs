@@ -68,142 +68,189 @@ namespace AssetStudio.Indexing
 
             ExecuteProjectReadQuery(folderPath, signature, "asset references", (conn, transaction, projectId) =>
             {
-                // 1) Outgoing AssetEdges (PK: ProjectId, SourceAssetUniqueID, ...)
-                using (var cmd = conn.CreateCommand())
+                LoadAssetReferencesFromSemanticCacheCore(
+                    conn,
+                    transaction,
+                    projectId,
+                    assetUniqueId,
+                    referencedByOut,
+                    referencesOut,
+                    maxPerDirection,
+                    knownAssetType: null);
+            });
+        }
+
+        internal static void LoadAssetReferencesFromSemanticCacheCore(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            string assetUniqueId,
+            List<AssetReferenceItem> referencedByOut,
+            List<AssetReferenceItem> referencesOut,
+            int maxPerDirection,
+            ClassIDType? knownAssetType = null)
+        {
+            if (string.IsNullOrWhiteSpace(assetUniqueId) || maxPerDirection <= 0)
+            {
+                return;
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            cmd.Parameters.Add("@assetId", SqliteType.Text).Value = assetUniqueId;
+            cmd.Parameters.Add("@limit", SqliteType.Integer).Value = maxPerDirection;
+
+            ClassIDType? resolvedType = knownAssetType;
+            if (resolvedType == null)
+            {
+                cmd.CommandText = @"
+                    SELECT Type
+                    FROM Assets
+                    WHERE ProjectId = @projectId
+                      AND UniqueID = @assetId
+                    LIMIT 1";
+                var rawType = cmd.ExecuteScalar();
+                if (rawType != null && rawType != DBNull.Value)
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            ae.TargetAssetUniqueID,
-                            ae.EdgeKind,
-                            ae.SlotName,
-                            ae.SlotIndex,
-                            COALESCE(a.Name, ''),
-                            COALESCE(a.Type, 0),
-                            COALESCE(a.PathID, ae.TargetPathID),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM AssetEdges ae
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = ae.ProjectId
-                         AND a.UniqueID = ae.TargetAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE ae.ProjectId = @projectId
-                          AND ae.SourceAssetUniqueID = @assetId
-                          AND ae.TargetAssetUniqueID <> ''
-                          AND ae.TargetAssetUniqueID <> @assetId
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    var candidate = (ClassIDType)Convert.ToInt32(rawType, CultureInfo.InvariantCulture);
+                    if (candidate != ClassIDType.UnknownType)
                     {
-                        var targetId = reader.GetString(0);
-                        var edgeKind = reader.GetString(1);
-                        var slotName = reader.GetString(2);
-                        var slotIndex = reader.GetInt32(3);
-                        var name = reader.GetString(4);
-                        var type = (ClassIDType)reader.GetInt32(5);
-                        var pathId = reader.GetInt64(6);
-                        var fileName = reader.GetString(7);
-                        referencesOut.Add(new AssetReferenceItem
-                        {
-                            AssetUniqueId = targetId,
-                            Name = string.IsNullOrWhiteSpace(name) ? $"{type} ({pathId})" : name,
-                            AssetType = type,
-                            TypeName = AssetItem.GetCachedTypeString(type),
-                            Relation = FormatEdgeRelation(edgeKind, slotName, slotIndex),
-                            PathId = pathId,
-                            SerializedFileName = fileName,
-                            Direction = AssetReferenceDirection.References
-                        });
+                        resolvedType = candidate;
                     }
                 }
+            }
 
-                // 2) Incoming AssetEdges (idx_asset_edges_target_kind: ProjectId, TargetAssetUniqueID, ...)
-                using (var cmd = conn.CreateCommand())
+            var runAllTyped = !resolvedType.HasValue || resolvedType.Value == ClassIDType.UnknownType;
+            var isMaterial = runAllTyped || IsMaterialLikeType(resolvedType!.Value);
+            var isTexture = runAllTyped || IsTextureLikeType(resolvedType!.Value);
+            var isMesh = runAllTyped || resolvedType!.Value == ClassIDType.Mesh;
+            var isClip = runAllTyped || resolvedType!.Value == ClassIDType.AnimationClip;
+            var isAvatar = runAllTyped || resolvedType!.Value == ClassIDType.Avatar;
+
+            // Outgoing AssetEdges (PK: ProjectId, SourceAssetUniqueID, ...)
+            cmd.CommandText = @"
+                SELECT
+                    ae.TargetAssetUniqueID,
+                    ae.EdgeKind,
+                    ae.SlotName,
+                    ae.SlotIndex,
+                    COALESCE(a.Name, ''),
+                    COALESCE(a.Type, 0),
+                    COALESCE(a.PathID, ae.TargetPathID),
+                    COALESCE(sf.SerializedFileName, '')
+                FROM AssetEdges ae
+                LEFT JOIN Assets a
+                  ON a.ProjectId = ae.ProjectId
+                 AND a.UniqueID = ae.TargetAssetUniqueID
+                LEFT JOIN SourceFiles sf
+                  ON sf.ProjectId = a.ProjectId
+                 AND sf.Id = a.SourceFileId
+                WHERE ae.ProjectId = @projectId
+                  AND ae.SourceAssetUniqueID = @assetId
+                  AND ae.TargetAssetUniqueID <> ''
+                  AND ae.TargetAssetUniqueID <> @assetId
+                LIMIT @limit";
+            using (var reader = cmd.ExecuteReader())
+            {
+                while (reader.Read())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            ae.SourceAssetUniqueID,
-                            ae.EdgeKind,
-                            ae.SlotName,
-                            ae.SlotIndex,
-                            COALESCE(a.Name, ''),
-                            COALESCE(a.Type, 0),
-                            COALESCE(a.PathID, ae.SourcePathID),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM AssetEdges ae
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = ae.ProjectId
-                         AND a.UniqueID = ae.SourceAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE ae.ProjectId = @projectId
-                          AND ae.TargetAssetUniqueID = @assetId
-                          AND ae.SourceAssetUniqueID <> ''
-                          AND ae.SourceAssetUniqueID <> @assetId
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
+                    var targetId = reader.GetString(0);
+                    var edgeKind = reader.GetString(1);
+                    var slotName = reader.GetString(2);
+                    var slotIndex = reader.GetInt32(3);
+                    var name = reader.GetString(4);
+                    var type = (ClassIDType)reader.GetInt32(5);
+                    var pathId = reader.GetInt64(6);
+                    var fileName = reader.GetString(7);
+                    referencesOut.Add(new AssetReferenceItem
                     {
-                        var sourceId = reader.GetString(0);
-                        var edgeKind = reader.GetString(1);
-                        var slotName = reader.GetString(2);
-                        var slotIndex = reader.GetInt32(3);
-                        var name = reader.GetString(4);
-                        var type = (ClassIDType)reader.GetInt32(5);
-                        var pathId = reader.GetInt64(6);
-                        var fileName = reader.GetString(7);
-                        referencedByOut.Add(new AssetReferenceItem
-                        {
-                            AssetUniqueId = sourceId,
-                            Name = string.IsNullOrWhiteSpace(name) ? $"{type} ({pathId})" : name,
-                            AssetType = type,
-                            TypeName = AssetItem.GetCachedTypeString(type),
-                            Relation = FormatEdgeRelation(edgeKind, slotName, slotIndex),
-                            PathId = pathId,
-                            SerializedFileName = fileName,
-                            Direction = AssetReferenceDirection.ReferencedBy
-                        });
-                    }
+                        AssetUniqueId = targetId,
+                        Name = string.IsNullOrWhiteSpace(name) ? $"{type} ({pathId})" : name,
+                        AssetType = type,
+                        TypeName = AssetItem.GetCachedTypeString(type),
+                        Relation = FormatEdgeRelation(edgeKind, slotName, slotIndex),
+                        PathId = pathId,
+                        SerializedFileName = fileName,
+                        Direction = AssetReferenceDirection.References
+                    });
                 }
+            }
 
-                // 3) Material -> Texture2D (MaterialTextures PK) & Texture2D <- Material (MaterialCache idx_material_cache_main_tex)
-                using (var cmd = conn.CreateCommand())
+            // Incoming AssetEdges (idx_asset_edges_target_kind)
+            cmd.CommandText = @"
+                SELECT
+                    ae.SourceAssetUniqueID,
+                    ae.EdgeKind,
+                    ae.SlotName,
+                    ae.SlotIndex,
+                    COALESCE(a.Name, ''),
+                    COALESCE(a.Type, 0),
+                    COALESCE(a.PathID, ae.SourcePathID),
+                    COALESCE(sf.SerializedFileName, '')
+                FROM AssetEdges ae
+                LEFT JOIN Assets a
+                  ON a.ProjectId = ae.ProjectId
+                 AND a.UniqueID = ae.SourceAssetUniqueID
+                LEFT JOIN SourceFiles sf
+                  ON sf.ProjectId = a.ProjectId
+                 AND sf.Id = a.SourceFileId
+                WHERE ae.ProjectId = @projectId
+                  AND ae.TargetAssetUniqueID = @assetId
+                  AND ae.SourceAssetUniqueID <> ''
+                  AND ae.SourceAssetUniqueID <> @assetId
+                LIMIT @limit";
+            using (var reader = cmd.ExecuteReader())
+            {
+                while (reader.Read())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            mt.TextureAssetUniqueID,
-                            mt.SlotName,
-                            mt.IsMainTexture,
-                            COALESCE(a.Name, ''),
-                            COALESCE(a.Type, 28),
-                            COALESCE(a.PathID, mt.TexturePathID),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM MaterialTextures mt
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = mt.ProjectId
-                         AND a.UniqueID = mt.TextureAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE mt.ProjectId = @projectId
-                          AND mt.MaterialAssetUniqueID = @assetId
-                          AND mt.TextureAssetUniqueID <> ''
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
+                    var sourceId = reader.GetString(0);
+                    var edgeKind = reader.GetString(1);
+                    var slotName = reader.GetString(2);
+                    var slotIndex = reader.GetInt32(3);
+                    var name = reader.GetString(4);
+                    var type = (ClassIDType)reader.GetInt32(5);
+                    var pathId = reader.GetInt64(6);
+                    var fileName = reader.GetString(7);
+                    referencedByOut.Add(new AssetReferenceItem
+                    {
+                        AssetUniqueId = sourceId,
+                        Name = string.IsNullOrWhiteSpace(name) ? $"{type} ({pathId})" : name,
+                        AssetType = type,
+                        TypeName = AssetItem.GetCachedTypeString(type),
+                        Relation = FormatEdgeRelation(edgeKind, slotName, slotIndex),
+                        PathId = pathId,
+                        SerializedFileName = fileName,
+                        Direction = AssetReferenceDirection.ReferencedBy
+                    });
+                }
+            }
+
+            if (isMaterial)
+            {
+                // Material -> Texture2D (MaterialTextures PK)
+                cmd.CommandText = @"
+                    SELECT
+                        mt.TextureAssetUniqueID,
+                        mt.SlotName,
+                        mt.IsMainTexture,
+                        COALESCE(a.Name, ''),
+                        COALESCE(a.Type, 28),
+                        COALESCE(a.PathID, mt.TexturePathID),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM MaterialTextures mt
+                    LEFT JOIN Assets a
+                      ON a.ProjectId = mt.ProjectId
+                     AND a.UniqueID = mt.TextureAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = a.ProjectId
+                     AND sf.Id = a.SourceFileId
+                    WHERE mt.ProjectId = @projectId
+                      AND mt.MaterialAssetUniqueID = @assetId
+                      AND mt.TextureAssetUniqueID <> ''
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
+                {
                     while (reader.Read())
                     {
                         var texId = reader.GetString(0);
@@ -227,32 +274,75 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                using (var cmd = conn.CreateCommand())
+                // Material <- Meshes (idx_mesh_mat_resolved_material)
+                cmd.CommandText = @"
+                    SELECT
+                        mrc.MeshAssetUniqueID,
+                        mrc.SubMeshIndex,
+                        COALESCE(a.Name, ''),
+                        COALESCE(a.Type, 43),
+                        COALESCE(a.PathID, 0),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM MeshMaterialResolvedCache mrc
+                    LEFT JOIN Assets a
+                      ON a.ProjectId = mrc.ProjectId
+                     AND a.UniqueID = mrc.MeshAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = a.ProjectId
+                     AND sf.Id = a.SourceFileId
+                    WHERE mrc.ProjectId = @projectId
+                      AND mrc.MaterialAssetUniqueID = @assetId
+                      AND mrc.MeshAssetUniqueID <> ''
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            mc.MaterialAssetUniqueID,
-                            mc.MainTextureSlotName,
-                            COALESCE(NULLIF(mc.MaterialName, ''), a.Name, ''),
-                            COALESCE(a.Type, 21),
-                            COALESCE(a.PathID, 0),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM MaterialCache mc
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = mc.ProjectId
-                         AND a.UniqueID = mc.MaterialAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE mc.ProjectId = @projectId
-                          AND mc.MainTextureAssetUniqueID = @assetId
-                          AND mc.MaterialAssetUniqueID <> ''
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        var meshId = reader.GetString(0);
+                        var subMesh = reader.GetInt32(1);
+                        var name = reader.GetString(2);
+                        var type = (ClassIDType)reader.GetInt32(3);
+                        var pathId = reader.GetInt64(4);
+                        var fileName = reader.GetString(5);
+                        referencedByOut.Add(new AssetReferenceItem
+                        {
+                            AssetUniqueId = meshId,
+                            Name = string.IsNullOrWhiteSpace(name) ? $"Mesh ({pathId})" : name,
+                            AssetType = type,
+                            TypeName = AssetItem.GetCachedTypeString(type),
+                            Relation = $"Mesh (SubMesh {subMesh})",
+                            PathId = pathId,
+                            SerializedFileName = fileName,
+                            Direction = AssetReferenceDirection.ReferencedBy
+                        });
+                    }
+                }
+            }
+
+            if (isTexture)
+            {
+                // Texture <- Material (MaterialCache idx_material_cache_main_tex)
+                cmd.CommandText = @"
+                    SELECT
+                        mc.MaterialAssetUniqueID,
+                        mc.MainTextureSlotName,
+                        COALESCE(NULLIF(mc.MaterialName, ''), a.Name, ''),
+                        COALESCE(a.Type, 21),
+                        COALESCE(a.PathID, 0),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM MaterialCache mc
+                    LEFT JOIN Assets a
+                      ON a.ProjectId = mc.ProjectId
+                     AND a.UniqueID = mc.MaterialAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = a.ProjectId
+                     AND sf.Id = a.SourceFileId
+                    WHERE mc.ProjectId = @projectId
+                      AND mc.MainTextureAssetUniqueID = @assetId
+                      AND mc.MaterialAssetUniqueID <> ''
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
+                {
                     while (reader.Read())
                     {
                         var matId = reader.GetString(0);
@@ -274,35 +364,33 @@ namespace AssetStudio.Indexing
                         });
                     }
                 }
+            }
 
-                // 4) Mesh -> Materials (MeshMaterialResolvedCache PK) & Material <- Meshes (idx_mesh_mat_resolved_material)
-                using (var cmd = conn.CreateCommand())
+            if (isMesh)
+            {
+                // Mesh -> Materials (MeshMaterialResolvedCache PK)
+                cmd.CommandText = @"
+                    SELECT
+                        mrc.MaterialAssetUniqueID,
+                        mrc.SubMeshIndex,
+                        COALESCE(NULLIF(mrc.MaterialName, ''), a.Name, ''),
+                        COALESCE(a.Type, 21),
+                        COALESCE(a.PathID, 0),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM MeshMaterialResolvedCache mrc
+                    LEFT JOIN Assets a
+                      ON a.ProjectId = mrc.ProjectId
+                     AND a.UniqueID = mrc.MaterialAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = a.ProjectId
+                     AND sf.Id = a.SourceFileId
+                    WHERE mrc.ProjectId = @projectId
+                      AND mrc.MeshAssetUniqueID = @assetId
+                      AND mrc.MaterialAssetUniqueID <> ''
+                    ORDER BY mrc.SubMeshIndex
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            mrc.MaterialAssetUniqueID,
-                            mrc.SubMeshIndex,
-                            COALESCE(NULLIF(mrc.MaterialName, ''), a.Name, ''),
-                            COALESCE(a.Type, 21),
-                            COALESCE(a.PathID, 0),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM MeshMaterialResolvedCache mrc
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = mrc.ProjectId
-                         AND a.UniqueID = mrc.MaterialAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE mrc.ProjectId = @projectId
-                          AND mrc.MeshAssetUniqueID = @assetId
-                          AND mrc.MaterialAssetUniqueID <> ''
-                        ORDER BY mrc.SubMeshIndex
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
                         var matId = reader.GetString(0);
@@ -325,89 +413,36 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                using (var cmd = conn.CreateCommand())
+                // Mesh <- Renderers / GameObjects (MeshRenderers PK)
+                cmd.CommandText = @"
+                    SELECT
+                        mr.RendererAssetUniqueID,
+                        mr.RendererType,
+                        COALESCE(mr.GameObjectAssetUniqueID, ''),
+                        COALESCE(mr.GameObjectName, ''),
+                        COALESCE(ra.Name, ''),
+                        COALESCE(ra.Type, 0),
+                        COALESCE(ra.PathID, 0),
+                        COALESCE(ga.Name, ''),
+                        COALESCE(ga.Type, 1),
+                        COALESCE(ga.PathID, 0),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM MeshRenderers mr
+                    LEFT JOIN Assets ra
+                      ON ra.ProjectId = mr.ProjectId
+                     AND ra.UniqueID = mr.RendererAssetUniqueID
+                    LEFT JOIN Assets ga
+                      ON ga.ProjectId = mr.ProjectId
+                     AND COALESCE(mr.GameObjectAssetUniqueID, '') <> ''
+                     AND ga.UniqueID = mr.GameObjectAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = ra.ProjectId
+                     AND sf.Id = ra.SourceFileId
+                    WHERE mr.ProjectId = @projectId
+                      AND mr.MeshAssetUniqueID = @assetId
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            mrc.MeshAssetUniqueID,
-                            mrc.SubMeshIndex,
-                            COALESCE(a.Name, ''),
-                            COALESCE(a.Type, 43),
-                            COALESCE(a.PathID, 0),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM MeshMaterialResolvedCache mrc
-                        LEFT JOIN Assets a
-                          ON a.ProjectId = mrc.ProjectId
-                         AND a.UniqueID = mrc.MeshAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = a.ProjectId
-                         AND sf.Id = a.SourceFileId
-                        WHERE mrc.ProjectId = @projectId
-                          AND mrc.MaterialAssetUniqueID = @assetId
-                          AND mrc.MeshAssetUniqueID <> ''
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        var meshId = reader.GetString(0);
-                        var subMesh = reader.GetInt32(1);
-                        var name = reader.GetString(2);
-                        var type = (ClassIDType)reader.GetInt32(3);
-                        var pathId = reader.GetInt64(4);
-                        var fileName = reader.GetString(5);
-                        referencedByOut.Add(new AssetReferenceItem
-                        {
-                            AssetUniqueId = meshId,
-                            Name = string.IsNullOrWhiteSpace(name) ? $"Mesh ({pathId})" : name,
-                            AssetType = type,
-                            TypeName = AssetItem.GetCachedTypeString(type),
-                            Relation = $"Mesh (SubMesh {subMesh})",
-                            PathId = pathId,
-                            SerializedFileName = fileName,
-                            Direction = AssetReferenceDirection.ReferencedBy
-                        });
-                    }
-                }
-
-                // 5) Mesh <- Renderers / GameObjects (MeshRenderers PK)
-                using (var cmd = conn.CreateCommand())
-                {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            mr.RendererAssetUniqueID,
-                            mr.RendererType,
-                            COALESCE(mr.GameObjectAssetUniqueID, ''),
-                            COALESCE(mr.GameObjectName, ''),
-                            COALESCE(ra.Name, ''),
-                            COALESCE(ra.Type, 0),
-                            COALESCE(ra.PathID, 0),
-                            COALESCE(ga.Name, ''),
-                            COALESCE(ga.Type, 1),
-                            COALESCE(ga.PathID, 0),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM MeshRenderers mr
-                        LEFT JOIN Assets ra
-                          ON ra.ProjectId = mr.ProjectId
-                         AND ra.UniqueID = mr.RendererAssetUniqueID
-                        LEFT JOIN Assets ga
-                          ON ga.ProjectId = mr.ProjectId
-                         AND COALESCE(mr.GameObjectAssetUniqueID, '') <> ''
-                         AND ga.UniqueID = mr.GameObjectAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = ra.ProjectId
-                         AND sf.Id = ra.SourceFileId
-                        WHERE mr.ProjectId = @projectId
-                          AND mr.MeshAssetUniqueID = @assetId
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
                         var rendererId = reader.GetString(0);
@@ -457,48 +492,55 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                // 6) Mesh <- ModelGroups / CompositeAssets (idx_composite_parts_mesh)
-                using (var cmd = conn.CreateCommand())
+                // Mesh <- ModelGroups / CompositeAssets (idx_composite_parts_mesh)
+                cmd.CommandText = @"
+                    SELECT
+                        ca.CompositeAssetUniqueID,
+                        ca.DisplayName,
+                        ca.CompositeKind,
+                        ca.MeshPartCount,
+                        ca.AvatarAssetUniqueID,
+                        ca.AnimatorAssetUniqueID,
+                        ca.RootGameObjectAssetUniqueID,
+                        COALESCE(av.Name, ''),
+                        COALESCE(av.PathID, 0),
+                        COALESCE(sfav.SerializedFileName, ''),
+                        COALESCE(an.Name, ''),
+                        COALESCE(an.PathID, 0),
+                        COALESCE(sfan.SerializedFileName, ''),
+                        COALESCE(go.Name, ''),
+                        COALESCE(go.PathID, 0),
+                        COALESCE(sfgo.SerializedFileName, '')
+                    FROM CompositeAssetParts cap
+                    INNER JOIN CompositeAssets ca
+                      ON ca.ProjectId = cap.ProjectId
+                     AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
+                    LEFT JOIN Assets av
+                      ON av.ProjectId = ca.ProjectId
+                     AND ca.AvatarAssetUniqueID <> ''
+                     AND av.UniqueID = ca.AvatarAssetUniqueID
+                    LEFT JOIN SourceFiles sfav
+                      ON sfav.ProjectId = av.ProjectId
+                     AND sfav.Id = av.SourceFileId
+                    LEFT JOIN Assets an
+                      ON an.ProjectId = ca.ProjectId
+                     AND ca.AnimatorAssetUniqueID <> ''
+                     AND an.UniqueID = ca.AnimatorAssetUniqueID
+                    LEFT JOIN SourceFiles sfan
+                      ON sfan.ProjectId = an.ProjectId
+                     AND sfan.Id = an.SourceFileId
+                    LEFT JOIN Assets go
+                      ON go.ProjectId = ca.ProjectId
+                     AND ca.RootGameObjectAssetUniqueID <> ''
+                     AND go.UniqueID = ca.RootGameObjectAssetUniqueID
+                    LEFT JOIN SourceFiles sfgo
+                      ON sfgo.ProjectId = go.ProjectId
+                     AND sfgo.Id = go.SourceFileId
+                    WHERE cap.ProjectId = @projectId
+                      AND cap.MeshAssetUniqueID = @assetId
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            ca.CompositeAssetUniqueID,
-                            ca.DisplayName,
-                            ca.CompositeKind,
-                            ca.MeshPartCount,
-                            ca.AvatarAssetUniqueID,
-                            ca.AnimatorAssetUniqueID,
-                            ca.RootGameObjectAssetUniqueID,
-                            COALESCE(av.Name, ''),
-                            COALESCE(av.PathID, 0),
-                            COALESCE(an.Name, ''),
-                            COALESCE(an.PathID, 0),
-                            COALESCE(go.Name, ''),
-                            COALESCE(go.PathID, 0)
-                        FROM CompositeAssetParts cap
-                        INNER JOIN CompositeAssets ca
-                          ON ca.ProjectId = cap.ProjectId
-                         AND ca.CompositeAssetUniqueID = cap.CompositeAssetUniqueID
-                        LEFT JOIN Assets av
-                          ON av.ProjectId = ca.ProjectId
-                         AND ca.AvatarAssetUniqueID <> ''
-                         AND av.UniqueID = ca.AvatarAssetUniqueID
-                        LEFT JOIN Assets an
-                          ON an.ProjectId = ca.ProjectId
-                         AND ca.AnimatorAssetUniqueID <> ''
-                         AND an.UniqueID = ca.AnimatorAssetUniqueID
-                        LEFT JOIN Assets go
-                          ON go.ProjectId = ca.ProjectId
-                         AND ca.RootGameObjectAssetUniqueID <> ''
-                         AND go.UniqueID = ca.RootGameObjectAssetUniqueID
-                        WHERE cap.ProjectId = @projectId
-                          AND cap.MeshAssetUniqueID = @assetId
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
                         var displayName = reader.GetString(1);
@@ -509,10 +551,13 @@ namespace AssetStudio.Indexing
                         var rootGoId = reader.GetString(6);
                         var avName = reader.GetString(7);
                         var avPathId = reader.GetInt64(8);
-                        var anName = reader.GetString(9);
-                        var anPathId = reader.GetInt64(10);
-                        var goName = reader.GetString(11);
-                        var goPathId = reader.GetInt64(12);
+                        var avFileName = reader.GetString(9);
+                        var anName = reader.GetString(10);
+                        var anPathId = reader.GetInt64(11);
+                        var anFileName = reader.GetString(12);
+                        var goName = reader.GetString(13);
+                        var goPathId = reader.GetInt64(14);
+                        var goFileName = reader.GetString(15);
 
                         var groupLabel = string.IsNullOrWhiteSpace(displayName)
                             ? $"{kind} ({partCount} parts)"
@@ -528,6 +573,7 @@ namespace AssetStudio.Indexing
                                 TypeName = "Avatar",
                                 Relation = groupLabel,
                                 PathId = avPathId,
+                                SerializedFileName = avFileName,
                                 Direction = AssetReferenceDirection.ReferencedBy
                             });
                         }
@@ -542,6 +588,7 @@ namespace AssetStudio.Indexing
                                 TypeName = "Animator",
                                 Relation = groupLabel,
                                 PathId = anPathId,
+                                SerializedFileName = anFileName,
                                 Direction = AssetReferenceDirection.ReferencedBy
                             });
                         }
@@ -556,50 +603,105 @@ namespace AssetStudio.Indexing
                                 TypeName = "GameObject",
                                 Relation = groupLabel,
                                 PathId = goPathId,
+                                SerializedFileName = goFileName,
                                 Direction = AssetReferenceDirection.ReferencedBy
                             });
                         }
                     }
                 }
 
-                // 7) AnimationClip -> Target Avatars/Meshes/Animators (idx_anim_clip_targets_clip_score)
-                using (var cmd = conn.CreateCommand())
+                // Mesh <- AnimationClips (idx_anim_clip_targets_mesh)
+                cmd.CommandText = @"
+                    SELECT
+                        t.ClipAssetUniqueID,
+                        t.RelationKind,
+                        t.MatchScore,
+                        COALESCE(c.Name, ''),
+                        COALESCE(c.PathID, 0),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM AnimationClipTargets t
+                    LEFT JOIN Assets c
+                      ON c.ProjectId = t.ProjectId
+                     AND c.UniqueID = t.ClipAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = c.ProjectId
+                     AND sf.Id = c.SourceFileId
+                    WHERE t.ProjectId = @projectId
+                      AND t.MeshAssetUniqueID = @assetId
+                    ORDER BY t.MatchScore DESC
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            t.AvatarAssetUniqueID,
-                            t.MeshAssetUniqueID,
-                            t.AnimatorAssetUniqueID,
-                            t.RelationKind,
-                            t.MatchScore,
-                            COALESCE(av.Name, ''),
-                            COALESCE(av.PathID, 0),
-                            COALESCE(ms.Name, ''),
-                            COALESCE(ms.PathID, 0),
-                            COALESCE(an.Name, ''),
-                            COALESCE(an.PathID, 0)
-                        FROM AnimationClipTargets t
-                        LEFT JOIN Assets av
-                          ON av.ProjectId = t.ProjectId
-                         AND t.AvatarAssetUniqueID <> ''
-                         AND av.UniqueID = t.AvatarAssetUniqueID
-                        LEFT JOIN Assets ms
-                          ON ms.ProjectId = t.ProjectId
-                         AND t.MeshAssetUniqueID <> ''
-                         AND ms.UniqueID = t.MeshAssetUniqueID
-                        LEFT JOIN Assets an
-                          ON an.ProjectId = t.ProjectId
-                         AND t.AnimatorAssetUniqueID <> ''
-                         AND an.UniqueID = t.AnimatorAssetUniqueID
-                        WHERE t.ProjectId = @projectId
-                          AND t.ClipAssetUniqueID = @assetId
-                        ORDER BY t.MatchScore DESC
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        var clipId = reader.GetString(0);
+                        var relKind = reader.GetString(1);
+                        var score = reader.GetInt32(2);
+                        var name = reader.GetString(3);
+                        var pathId = reader.GetInt64(4);
+                        var fileName = reader.GetString(5);
+                        referencedByOut.Add(new AssetReferenceItem
+                        {
+                            AssetUniqueId = clipId,
+                            Name = string.IsNullOrWhiteSpace(name) ? $"AnimationClip ({pathId})" : name,
+                            AssetType = ClassIDType.AnimationClip,
+                            TypeName = "AnimationClip",
+                            Relation = score > 0 ? $"Animation ({relKind}, {score})" : "AnimationClip",
+                            PathId = pathId,
+                            SerializedFileName = fileName,
+                            Direction = AssetReferenceDirection.ReferencedBy
+                        });
+                    }
+                }
+            }
+
+            if (isClip)
+            {
+                // AnimationClip -> Target Avatars/Meshes/Animators (idx_anim_clip_targets_clip_score)
+                cmd.CommandText = @"
+                    SELECT
+                        t.AvatarAssetUniqueID,
+                        t.MeshAssetUniqueID,
+                        t.AnimatorAssetUniqueID,
+                        t.RelationKind,
+                        t.MatchScore,
+                        COALESCE(av.Name, ''),
+                        COALESCE(av.PathID, 0),
+                        COALESCE(sfav.SerializedFileName, ''),
+                        COALESCE(ms.Name, ''),
+                        COALESCE(ms.PathID, 0),
+                        COALESCE(sfms.SerializedFileName, ''),
+                        COALESCE(an.Name, ''),
+                        COALESCE(an.PathID, 0),
+                        COALESCE(sfan.SerializedFileName, '')
+                    FROM AnimationClipTargets t
+                    LEFT JOIN Assets av
+                      ON av.ProjectId = t.ProjectId
+                     AND t.AvatarAssetUniqueID <> ''
+                     AND av.UniqueID = t.AvatarAssetUniqueID
+                    LEFT JOIN SourceFiles sfav
+                      ON sfav.ProjectId = av.ProjectId
+                     AND sfav.Id = av.SourceFileId
+                    LEFT JOIN Assets ms
+                      ON ms.ProjectId = t.ProjectId
+                     AND t.MeshAssetUniqueID <> ''
+                     AND ms.UniqueID = t.MeshAssetUniqueID
+                    LEFT JOIN SourceFiles sfms
+                      ON sfms.ProjectId = ms.ProjectId
+                     AND sfms.Id = ms.SourceFileId
+                    LEFT JOIN Assets an
+                      ON an.ProjectId = t.ProjectId
+                     AND t.AnimatorAssetUniqueID <> ''
+                     AND an.UniqueID = t.AnimatorAssetUniqueID
+                    LEFT JOIN SourceFiles sfan
+                      ON sfan.ProjectId = an.ProjectId
+                     AND sfan.Id = an.SourceFileId
+                    WHERE t.ProjectId = @projectId
+                      AND t.ClipAssetUniqueID = @assetId
+                    ORDER BY t.MatchScore DESC
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
+                {
                     while (reader.Read())
                     {
                         var avatarId = reader.GetString(0);
@@ -609,10 +711,13 @@ namespace AssetStudio.Indexing
                         var score = reader.GetInt32(4);
                         var avName = reader.GetString(5);
                         var avPathId = reader.GetInt64(6);
-                        var msName = reader.GetString(7);
-                        var msPathId = reader.GetInt64(8);
-                        var anName = reader.GetString(9);
-                        var anPathId = reader.GetInt64(10);
+                        var avFileName = reader.GetString(7);
+                        var msName = reader.GetString(8);
+                        var msPathId = reader.GetInt64(9);
+                        var msFileName = reader.GetString(10);
+                        var anName = reader.GetString(11);
+                        var anPathId = reader.GetInt64(12);
+                        var anFileName = reader.GetString(13);
                         var suffix = score > 0 ? $" ({relKind}, {score})" : (string.IsNullOrWhiteSpace(relKind) ? string.Empty : $" ({relKind})");
 
                         if (!string.IsNullOrWhiteSpace(avatarId))
@@ -625,6 +730,7 @@ namespace AssetStudio.Indexing
                                 TypeName = "Avatar",
                                 Relation = $"Target Avatar{suffix}",
                                 PathId = avPathId,
+                                SerializedFileName = avFileName,
                                 Direction = AssetReferenceDirection.References
                             });
                         }
@@ -639,6 +745,7 @@ namespace AssetStudio.Indexing
                                 TypeName = "Mesh",
                                 Relation = $"Target Mesh{suffix}",
                                 PathId = msPathId,
+                                SerializedFileName = msFileName,
                                 Direction = AssetReferenceDirection.References
                             });
                         }
@@ -653,39 +760,38 @@ namespace AssetStudio.Indexing
                                 TypeName = "Animator",
                                 Relation = $"Target Animator{suffix}",
                                 PathId = anPathId,
+                                SerializedFileName = anFileName,
                                 Direction = AssetReferenceDirection.References
                             });
                         }
                     }
                 }
+            }
 
-                // 8) Avatar / Mesh <- AnimationClips (idx_anim_clip_targets_avatar & idx_anim_clip_targets_mesh)
-                using (var cmd = conn.CreateCommand())
+            if (isAvatar)
+            {
+                // Avatar <- AnimationClips (idx_anim_clip_targets_avatar)
+                cmd.CommandText = @"
+                    SELECT
+                        t.ClipAssetUniqueID,
+                        t.RelationKind,
+                        t.MatchScore,
+                        COALESCE(c.Name, ''),
+                        COALESCE(c.PathID, 0),
+                        COALESCE(sf.SerializedFileName, '')
+                    FROM AnimationClipTargets t
+                    LEFT JOIN Assets c
+                      ON c.ProjectId = t.ProjectId
+                     AND c.UniqueID = t.ClipAssetUniqueID
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = c.ProjectId
+                     AND sf.Id = c.SourceFileId
+                    WHERE t.ProjectId = @projectId
+                      AND t.AvatarAssetUniqueID = @assetId
+                    ORDER BY t.MatchScore DESC
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            t.ClipAssetUniqueID,
-                            t.RelationKind,
-                            t.MatchScore,
-                            COALESCE(c.Name, ''),
-                            COALESCE(c.PathID, 0),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM AnimationClipTargets t
-                        LEFT JOIN Assets c
-                          ON c.ProjectId = t.ProjectId
-                         AND c.UniqueID = t.ClipAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = c.ProjectId
-                         AND sf.Id = c.SourceFileId
-                        WHERE t.ProjectId = @projectId
-                          AND t.AvatarAssetUniqueID = @assetId
-                        ORDER BY t.MatchScore DESC
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
                         var clipId = reader.GetString(0);
@@ -708,94 +814,53 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                using (var cmd = conn.CreateCommand())
+                // Avatar -> Meshes & Animators via CompositeAssets (idx_composite_assets_avatar)
+                cmd.CommandText = @"
+                    SELECT
+                        ca.DisplayName,
+                        ca.MeshPartCount,
+                        ca.AnimatorAssetUniqueID,
+                        ca.RootGameObjectAssetUniqueID,
+                        cap.MeshAssetUniqueID,
+                        COALESCE(m.Name, ''),
+                        COALESCE(m.PathID, 0),
+                        COALESCE(sfm.SerializedFileName, ''),
+                        COALESCE(an.Name, ''),
+                        COALESCE(an.PathID, 0),
+                        COALESCE(sfan.SerializedFileName, ''),
+                        COALESCE(go.Name, ''),
+                        COALESCE(go.PathID, 0),
+                        COALESCE(sfgo.SerializedFileName, '')
+                    FROM CompositeAssets ca
+                    LEFT JOIN CompositeAssetParts cap
+                      ON cap.ProjectId = ca.ProjectId
+                     AND cap.CompositeAssetUniqueID = ca.CompositeAssetUniqueID
+                    LEFT JOIN Assets m
+                      ON m.ProjectId = cap.ProjectId
+                     AND cap.MeshAssetUniqueID <> ''
+                     AND m.UniqueID = cap.MeshAssetUniqueID
+                    LEFT JOIN SourceFiles sfm
+                      ON sfm.ProjectId = m.ProjectId
+                     AND sfm.Id = m.SourceFileId
+                    LEFT JOIN Assets an
+                      ON an.ProjectId = ca.ProjectId
+                     AND ca.AnimatorAssetUniqueID <> ''
+                     AND an.UniqueID = ca.AnimatorAssetUniqueID
+                    LEFT JOIN SourceFiles sfan
+                      ON sfan.ProjectId = an.ProjectId
+                     AND sfan.Id = an.SourceFileId
+                    LEFT JOIN Assets go
+                      ON go.ProjectId = ca.ProjectId
+                     AND ca.RootGameObjectAssetUniqueID <> ''
+                     AND go.UniqueID = ca.RootGameObjectAssetUniqueID
+                    LEFT JOIN SourceFiles sfgo
+                      ON sfgo.ProjectId = go.ProjectId
+                     AND sfgo.Id = go.SourceFileId
+                    WHERE ca.ProjectId = @projectId
+                      AND ca.AvatarAssetUniqueID = @assetId
+                    LIMIT @limit";
+                using (var reader = cmd.ExecuteReader())
                 {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            t.ClipAssetUniqueID,
-                            t.RelationKind,
-                            t.MatchScore,
-                            COALESCE(c.Name, ''),
-                            COALESCE(c.PathID, 0),
-                            COALESCE(sf.SerializedFileName, '')
-                        FROM AnimationClipTargets t
-                        LEFT JOIN Assets c
-                          ON c.ProjectId = t.ProjectId
-                         AND c.UniqueID = t.ClipAssetUniqueID
-                        LEFT JOIN SourceFiles sf
-                          ON sf.ProjectId = c.ProjectId
-                         AND sf.Id = c.SourceFileId
-                        WHERE t.ProjectId = @projectId
-                          AND t.MeshAssetUniqueID = @assetId
-                        ORDER BY t.MatchScore DESC
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        var clipId = reader.GetString(0);
-                        var relKind = reader.GetString(1);
-                        var score = reader.GetInt32(2);
-                        var name = reader.GetString(3);
-                        var pathId = reader.GetInt64(4);
-                        var fileName = reader.GetString(5);
-                        referencedByOut.Add(new AssetReferenceItem
-                        {
-                            AssetUniqueId = clipId,
-                            Name = string.IsNullOrWhiteSpace(name) ? $"AnimationClip ({pathId})" : name,
-                            AssetType = ClassIDType.AnimationClip,
-                            TypeName = "AnimationClip",
-                            Relation = score > 0 ? $"Animation ({relKind}, {score})" : "AnimationClip",
-                            PathId = pathId,
-                            SerializedFileName = fileName,
-                            Direction = AssetReferenceDirection.ReferencedBy
-                        });
-                    }
-                }
-
-                // 9) Avatar -> Meshes & Animators via CompositeAssets (idx_composite_assets_avatar)
-                using (var cmd = conn.CreateCommand())
-                {
-                    cmd.Transaction = transaction;
-                    cmd.CommandText = @"
-                        SELECT
-                            ca.DisplayName,
-                            ca.MeshPartCount,
-                            ca.AnimatorAssetUniqueID,
-                            ca.RootGameObjectAssetUniqueID,
-                            cap.MeshAssetUniqueID,
-                            COALESCE(m.Name, ''),
-                            COALESCE(m.PathID, 0),
-                            COALESCE(an.Name, ''),
-                            COALESCE(an.PathID, 0),
-                            COALESCE(go.Name, ''),
-                            COALESCE(go.PathID, 0)
-                        FROM CompositeAssets ca
-                        LEFT JOIN CompositeAssetParts cap
-                          ON cap.ProjectId = ca.ProjectId
-                         AND cap.CompositeAssetUniqueID = ca.CompositeAssetUniqueID
-                        LEFT JOIN Assets m
-                          ON m.ProjectId = cap.ProjectId
-                         AND cap.MeshAssetUniqueID <> ''
-                         AND m.UniqueID = cap.MeshAssetUniqueID
-                        LEFT JOIN Assets an
-                          ON an.ProjectId = ca.ProjectId
-                         AND ca.AnimatorAssetUniqueID <> ''
-                         AND an.UniqueID = ca.AnimatorAssetUniqueID
-                        LEFT JOIN Assets go
-                          ON go.ProjectId = ca.ProjectId
-                         AND ca.RootGameObjectAssetUniqueID <> ''
-                         AND go.UniqueID = ca.RootGameObjectAssetUniqueID
-                        WHERE ca.ProjectId = @projectId
-                          AND ca.AvatarAssetUniqueID = @assetId
-                        LIMIT @limit";
-                    cmd.Parameters.AddWithValue("@projectId", projectId);
-                    cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
-                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
-                    using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
                         var displayName = reader.GetString(0);
@@ -805,10 +870,13 @@ namespace AssetStudio.Indexing
                         var meshId = reader.IsDBNull(4) ? string.Empty : reader.GetString(4);
                         var mName = reader.GetString(5);
                         var mPathId = reader.GetInt64(6);
-                        var anName = reader.GetString(7);
-                        var anPathId = reader.GetInt64(8);
-                        var goName = reader.GetString(9);
-                        var goPathId = reader.GetInt64(10);
+                        var mFileName = reader.GetString(7);
+                        var anName = reader.GetString(8);
+                        var anPathId = reader.GetInt64(9);
+                        var anFileName = reader.GetString(10);
+                        var goName = reader.GetString(11);
+                        var goPathId = reader.GetInt64(12);
+                        var goFileName = reader.GetString(13);
 
                         if (!string.IsNullOrWhiteSpace(meshId))
                         {
@@ -820,6 +888,7 @@ namespace AssetStudio.Indexing
                                 TypeName = "Mesh",
                                 Relation = $"ModelGroup Part ({displayName})",
                                 PathId = mPathId,
+                                SerializedFileName = mFileName,
                                 Direction = AssetReferenceDirection.References
                             });
                         }
@@ -834,6 +903,7 @@ namespace AssetStudio.Indexing
                                 TypeName = "Animator",
                                 Relation = $"Animator ({partCount} parts)",
                                 PathId = anPathId,
+                                SerializedFileName = anFileName,
                                 Direction = AssetReferenceDirection.ReferencedBy
                             });
                         }
@@ -848,13 +918,32 @@ namespace AssetStudio.Indexing
                                 TypeName = "GameObject",
                                 Relation = $"ModelGroup Root ({displayName})",
                                 PathId = goPathId,
+                                SerializedFileName = goFileName,
                                 Direction = AssetReferenceDirection.ReferencedBy
                             });
                         }
                     }
                 }
-            });
+            }
         }
+
+        private static bool IsMaterialLikeType(ClassIDType type) =>
+            type is ClassIDType.Material or ClassIDType.ProceduralMaterial;
+
+        private static bool IsTextureLikeType(ClassIDType type) =>
+            type is ClassIDType.Texture
+                or ClassIDType.Texture2D
+                or ClassIDType.Texture3D
+                or ClassIDType.Cubemap
+                or ClassIDType.RenderTexture
+                or ClassIDType.CustomRenderTexture
+                or ClassIDType.Texture2DArray
+                or ClassIDType.CubemapArray
+                or ClassIDType.SparseTexture
+                or ClassIDType.ProceduralTexture
+                or ClassIDType.MovieTexture
+                or ClassIDType.WebCamTexture
+                or ClassIDType.Sprite;
 
         private static string FormatEdgeRelation(string edgeKind, string slotName, int slotIndex)
         {

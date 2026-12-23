@@ -167,8 +167,18 @@ namespace AssetStudio.Avalonia.Services.Workspace
                         SemanticCacheLoader = lookup,
                         MaxItemsPerDirection = AssetReferenceBrowser.PageSize
                     };
-                    // Visual cards are a bounded preview, independent of the complete graph and its search filters.
-                    var cards = type == ReferencesTypeFilter.All && string.IsNullOrWhiteSpace(filter)
+                    // Visual cards are a bounded preview, independent of search filters; reuse the first
+                    // read whenever it already contains every reference BuildVisualSnapshot inspects.
+                    var canReuseFirstForCards = (type == ReferencesTypeFilter.All && string.IsNullOrWhiteSpace(filter))
+                        || obj is Renderer or Transform
+                        || (string.IsNullOrWhiteSpace(filter)
+                            && obj is Texture2D or Sprite
+                            && type == ReferencesTypeFilter.Materials)
+                        || (string.IsNullOrWhiteSpace(filter)
+                            && obj is not (Material or Texture2D or Sprite or Mesh or GameObject or Renderer or Transform)
+                            && assetItem.Type is not (ClassIDType.Material or ClassIDType.Mesh or ClassIDType.GameObject)
+                            && type == ReferencesTypeFilter.Textures);
+                    var cards = canReuseFirstForCards
                         ? first
                         : pending.ReadPages(token: token);
                     var snapshot = new AssetReferencesSnapshot
