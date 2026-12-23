@@ -10,6 +10,7 @@ using Avalonia.Data.Converters;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Media.Immutable;
+using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia.Controls;
 
@@ -83,6 +84,59 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
         return decoded;
     }
 
+    public static object? DecodeBitmapOffThread(byte[]? pngBytes)
+    {
+        if (pngBytes is not { Length: > 0 })
+        {
+            return null;
+        }
+
+        Bitmap? decoded = null;
+        try
+        {
+            using var ms = new ReadOnlyMemoryStream(pngBytes);
+            decoded = new Bitmap(ms);
+            return decoded;
+        }
+        catch
+        {
+            decoded?.Dispose();
+            return null;
+        }
+    }
+
+    public static void DisposeBitmapSafely(object? bitmap)
+    {
+        if (bitmap is not IDisposable disposable)
+        {
+            return;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            try
+            {
+                disposable.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                disposable.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }, DispatcherPriority.Background);
+    }
+
     public static void ClearDecodedBitmapCache()
     {
         List<Bitmap>? toDispose = null;
@@ -112,6 +166,21 @@ public sealed class PngBytesToBitmapConverter : IValueConverter
             }
         }
     }
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => BindingOperations.DoNothing;
+}
+
+/// <summary>
+/// View-layer converter that passes an already-decoded <see cref="IImage"/> instance straight to
+/// <c>Image.Source</c> under compiled bindings without invoking synchronous decoding on the UI thread.
+/// </summary>
+public sealed class DecodedBitmapToImageSourceConverter : IValueConverter
+{
+    public static readonly DecodedBitmapToImageSourceConverter Instance = new();
+
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => value as IImage;
 
     public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
         => BindingOperations.DoNothing;

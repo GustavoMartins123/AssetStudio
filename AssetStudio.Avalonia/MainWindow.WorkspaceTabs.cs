@@ -8,6 +8,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
@@ -22,6 +23,23 @@ public partial class MainWindow : IWorkspaceTabHost
 {
     private WorkspaceTabCoordinator? _workspaceTabCoordinator;
     private bool _workspaceTabsUiEventsAttached;
+
+    private static ScrollViewer? GetCachedControlScrollViewer(Control? control, ref ScrollViewer? cache)
+    {
+        if (control == null)
+        {
+            cache = null;
+            return null;
+        }
+
+        if (cache != null && cache.IsAttachedToVisualTree())
+        {
+            return cache;
+        }
+
+        cache = FindVisualChild<ScrollViewer>(control);
+        return cache;
+    }
 
     private WorkspaceTabCoordinator WorkspaceTabsCoordinator =>
         _workspaceTabCoordinator ??= new WorkspaceTabCoordinator(
@@ -84,6 +102,7 @@ public partial class MainWindow : IWorkspaceTabHost
             if (LeftTabControl != null) LeftTabControl.SelectionChanged -= OnWorkspaceTabsLeftTabChanged;
             if (RightTabControl != null) RightTabControl.SelectionChanged -= OnWorkspaceTabsRightTabChanged;
         }
+        _uiVirtualizationState.ClearWorkspaceTabScrollViewerCaches();
     }
 
     private void ResetFormPreservingWorkspaceTabs() => WorkspaceTabsCoordinator.ResetFormPreservingWorkspaceTabs();
@@ -215,16 +234,16 @@ public partial class MainWindow : IWorkspaceTabHost
     WorkspaceTabScrollOffsets IWorkspaceTabHost.CaptureScrollOffsets()
     {
         return new WorkspaceTabScrollOffsets(
-            FindVisualChild<ScrollViewer>(AssetListDataGrid)?.Offset.Y ?? 0.0,
-            FindVisualChild<ScrollViewer>(SceneTreeView)?.Offset.Y ?? 0.0,
-            FindVisualChild<ScrollViewer>(ContainersTreeView)?.Offset.Y ?? 0.0);
+            GetCachedAssetListScrollViewer()?.Offset.Y ?? 0.0,
+            GetCachedScrollViewer(SceneTreeView, ref _uiVirtualizationState.SceneTreeScrollViewer)?.Offset.Y ?? 0.0,
+            GetCachedScrollViewer(ContainersTreeView, ref _uiVirtualizationState.ContainersTreeScrollViewer)?.Offset.Y ?? 0.0);
     }
 
     void IWorkspaceTabHost.RestoreScrollOffsets(WorkspaceTabScrollOffsets offsets)
     {
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetListDataGrid), offsets.AssetListOffset);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(SceneTreeView), offsets.SceneTreeOffset);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(ContainersTreeView), offsets.ContainerTreeOffset);
+        RestoreScrollViewerVerticalOffset(GetCachedAssetListScrollViewer(), offsets.AssetListOffset);
+        RestoreScrollViewerVerticalOffset(GetCachedScrollViewer(SceneTreeView, ref _uiVirtualizationState.SceneTreeScrollViewer), offsets.SceneTreeOffset);
+        RestoreScrollViewerVerticalOffset(GetCachedScrollViewer(ContainersTreeView, ref _uiVirtualizationState.ContainersTreeScrollViewer), offsets.ContainerTreeOffset);
     }
 
     WorkspaceTabDockedEditorMetadata IWorkspaceTabHost.CaptureDockedEditorMetadata()
@@ -328,33 +347,35 @@ public partial class MainWindow : IWorkspaceTabHost
     WorkspaceTabExtendedScrollOffsets IWorkspaceTabHost.CaptureExtendedScrollOffsets()
     {
         return new WorkspaceTabExtendedScrollOffsets(
-            AssetListY: FindVisualChild<ScrollViewer>(AssetListDataGrid)?.Offset.Y ?? 0.0,
-            SceneTreeY: FindVisualChild<ScrollViewer>(SceneTreeView)?.Offset.Y ?? 0.0,
-            ContainerTreeY: FindVisualChild<ScrollViewer>(ContainersTreeView)?.Offset.Y ?? 0.0,
-            AssetClassesY: FindVisualChild<ScrollViewer>(AssetClassesDataGrid)?.Offset.Y ?? 0.0,
-            GalleryY: FindVisualChild<ScrollViewer>(AssetGalleryListBox)?.Offset.Y ?? 0.0,
-            TextDumpY: FindVisualChild<ScrollViewer>(DumpTextBox)?.Offset.Y
-                ?? FindVisualChild<ScrollViewer>(TextPreviewBox)?.Offset.Y
+            AssetListY: GetCachedAssetListScrollViewer()?.Offset.Y ?? 0.0,
+            SceneTreeY: GetCachedScrollViewer(SceneTreeView, ref _uiVirtualizationState.SceneTreeScrollViewer)?.Offset.Y ?? 0.0,
+            ContainerTreeY: GetCachedScrollViewer(ContainersTreeView, ref _uiVirtualizationState.ContainersTreeScrollViewer)?.Offset.Y ?? 0.0,
+            AssetClassesY: GetCachedAssetClassesScrollViewer()?.Offset.Y ?? 0.0,
+            GalleryY: GetCachedGalleryScrollViewer()?.Offset.Y ?? 0.0,
+            TextDumpY: GetCachedControlScrollViewer(DumpTextBox, ref _uiVirtualizationState.CachedDumpTextScrollViewer)?.Offset.Y
+                ?? GetCachedControlScrollViewer(TextPreviewBox, ref _uiVirtualizationState.CachedTextPreviewScrollViewer)?.Offset.Y
                 ?? 0.0,
-            ScriptY: FindVisualChild<ScrollViewer>(ScriptCodeTextBox)?.Offset.Y ?? 0.0,
-            ReferencesY: FindVisualChild<ScrollViewer>(ReferencesListBox)?.Offset.Y
-                ?? FindVisualChild<ScrollViewer>(ReferencedByListBox)?.Offset.Y
+            ScriptY: GetCachedControlScrollViewer(ScriptCodeTextBox, ref _uiVirtualizationState.CachedScriptCodeScrollViewer)?.Offset.Y ?? 0.0,
+            ReferencesY: GetCachedControlScrollViewer(ReferencesListBox, ref _uiVirtualizationState.CachedReferencesListScrollViewer)?.Offset.Y
+                ?? GetCachedControlScrollViewer(ReferencedByListBox, ref _uiVirtualizationState.CachedReferencedByListScrollViewer)?.Offset.Y
                 ?? 0.0);
     }
 
     void IWorkspaceTabHost.RestoreExtendedScrollOffsets(WorkspaceTabExtendedScrollOffsets offsets)
     {
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetListDataGrid), offsets.AssetListY);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(SceneTreeView), offsets.SceneTreeY);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(ContainersTreeView), offsets.ContainerTreeY);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetClassesDataGrid), offsets.AssetClassesY);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetGalleryListBox), offsets.GalleryY);
+        RestoreScrollViewerVerticalOffset(GetCachedAssetListScrollViewer(), offsets.AssetListY);
+        RestoreScrollViewerVerticalOffset(GetCachedScrollViewer(SceneTreeView, ref _uiVirtualizationState.SceneTreeScrollViewer), offsets.SceneTreeY);
+        RestoreScrollViewerVerticalOffset(GetCachedScrollViewer(ContainersTreeView, ref _uiVirtualizationState.ContainersTreeScrollViewer), offsets.ContainerTreeY);
+        RestoreScrollViewerVerticalOffset(GetCachedAssetClassesScrollViewer(), offsets.AssetClassesY);
+        RestoreScrollViewerVerticalOffset(GetCachedGalleryScrollViewer(), offsets.GalleryY);
         RestoreScrollViewerVerticalOffset(
-            FindVisualChild<ScrollViewer>(DumpTextBox) ?? FindVisualChild<ScrollViewer>(TextPreviewBox),
+            GetCachedControlScrollViewer(DumpTextBox, ref _uiVirtualizationState.CachedDumpTextScrollViewer)
+                ?? GetCachedControlScrollViewer(TextPreviewBox, ref _uiVirtualizationState.CachedTextPreviewScrollViewer),
             offsets.TextDumpY);
-        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(ScriptCodeTextBox), offsets.ScriptY);
+        RestoreScrollViewerVerticalOffset(GetCachedControlScrollViewer(ScriptCodeTextBox, ref _uiVirtualizationState.CachedScriptCodeScrollViewer), offsets.ScriptY);
         RestoreScrollViewerVerticalOffset(
-            FindVisualChild<ScrollViewer>(ReferencesListBox) ?? FindVisualChild<ScrollViewer>(ReferencedByListBox),
+            GetCachedControlScrollViewer(ReferencesListBox, ref _uiVirtualizationState.CachedReferencesListScrollViewer)
+                ?? GetCachedControlScrollViewer(ReferencedByListBox, ref _uiVirtualizationState.CachedReferencedByListScrollViewer),
             offsets.ReferencesY);
     }
 
@@ -389,18 +410,24 @@ public partial class MainWindow : IWorkspaceTabHost
             return;
         }
 
-        var targetKeys = new HashSet<string>(assetKeys, StringComparer.OrdinalIgnoreCase);
-        var matched = new List<AssetItem>(Math.Min(assetKeys.Count, visibleAssetItems.Count));
-        for (var i = 0; i < visibleAssetItems.Count && matched.Count < targetKeys.Count; i++)
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var matched = new List<AssetItem>(assetKeys.Count);
+        for (var i = 0; i < assetKeys.Count; i++)
         {
-            var candidate = visibleAssetItems[i];
-            if (candidate == null)
+            var key = assetKeys[i];
+            if (string.IsNullOrWhiteSpace(key) || !seenKeys.Add(key))
             {
                 continue;
             }
 
-            var key = ResolveCanonicalAssetUniqueId(candidate);
-            if (!string.IsNullOrWhiteSpace(key) && targetKeys.Contains(key))
+            var rowIndex = ViewModel.AssetList.LocateVisibleRowIndexByUniqueId(key);
+            if (rowIndex < 0 || rowIndex >= visibleAssetItems.Count)
+            {
+                continue;
+            }
+
+            var candidate = visibleAssetItems[rowIndex];
+            if (candidate != null)
             {
                 matched.Add(candidate);
             }

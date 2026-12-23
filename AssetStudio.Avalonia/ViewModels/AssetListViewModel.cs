@@ -22,10 +22,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private readonly Action<Action> _dispatchToUi;
         private readonly object _uiApplyLock = new();
+        private long _visibleApplyVersion;
+        private int _arenaViewportLruCapacity = ArenaViewportLruCapacity;
 
         private string _searchText = string.Empty;
         private string _classSearchText = string.Empty;
         private string _lastAppliedClassFilterTrimmed = string.Empty;
+        private AssetClassItem? _selectedAssetClass;
         private string? _sortColumn;
         private bool _sortAscending = true;
         private bool _isArenaMode;
@@ -164,14 +167,48 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _classSearchText, normalized))
                 {
                     var trimmed = normalized.Trim();
+                    PendingClassApply? pending = null;
                     lock (_uiApplyLock)
                     {
                         if (!string.Equals(trimmed, _lastAppliedClassFilterTrimmed, StringComparison.Ordinal))
                         {
-                            FilterAssetClassesCore();
+                            pending = PrepareFilterAssetClassesLocked();
                         }
                     }
+
+                    if (pending != null)
+                    {
+                        EmitPendingClassApply(pending);
+                    }
                 }
+            }
+        }
+
+        public AssetClassItem? SelectedAssetClass
+        {
+            get => _selectedAssetClass;
+            set => SetProperty(ref _selectedAssetClass, value);
+        }
+
+        public void SetClassSearchTextWithoutFiltering(string? text)
+        {
+            var normalized = text ?? string.Empty;
+            SetProperty(ref _classSearchText, normalized, nameof(ClassSearchText));
+        }
+
+        public void ConfigureViewportLruCapacity(int capacity)
+        {
+            var nextCapacity = Math.Max(1, capacity);
+            bool isArena;
+            lock (_uiApplyLock)
+            {
+                _arenaViewportLruCapacity = nextCapacity;
+                isArena = _isArenaMode;
+            }
+
+            if (isArena)
+            {
+                VisibleItems.ConfigureCacheCapacity(nextCapacity);
             }
         }
 
@@ -379,65 +416,96 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void SelectAllClassTypes()
         {
+            bool allTypesChanged;
             lock (_uiApplyLock)
             {
                 _selectedClassTypes.Clear();
-                IsAllTypesSelected = true;
-                OnPropertyChanged(nameof(SelectedClassTypes));
+                allTypesChanged = !_isAllTypesSelected;
+                _isAllTypesSelected = true;
             }
+
+            if (allTypesChanged)
+            {
+                OnPropertyChanged(nameof(IsAllTypesSelected));
+            }
+            OnPropertyChanged(nameof(SelectedClassTypes));
         }
 
         public void SetSelectedClassTypes(IEnumerable<ClassIDType>? types)
         {
+            bool allTypesChanged;
             lock (_uiApplyLock)
             {
                 _selectedClassTypes.Clear();
-                if (types == null)
-                {
-                    IsAllTypesSelected = true;
-                }
-                else
+                var nextAll = types == null;
+                if (types != null)
                 {
                     foreach (var t in types)
                     {
                         _selectedClassTypes.Add(t);
                     }
-                    IsAllTypesSelected = false;
                 }
 
-                OnPropertyChanged(nameof(SelectedClassTypes));
+                allTypesChanged = _isAllTypesSelected != nextAll;
+                _isAllTypesSelected = nextAll;
             }
+
+            if (allTypesChanged)
+            {
+                OnPropertyChanged(nameof(IsAllTypesSelected));
+            }
+            OnPropertyChanged(nameof(SelectedClassTypes));
         }
 
         public void SetClassTypeSelected(ClassIDType type, bool isSelected)
         {
+            bool allTypesChanged;
             lock (_uiApplyLock)
             {
-                if (isSelected)
-                {
-                    _selectedClassTypes.Add(type);
-                    IsAllTypesSelected = false;
-                }
-                else
-                {
-                    _selectedClassTypes.Remove(type);
-                    if (_selectedClassTypes.Count == 0)
-                    {
-                        IsAllTypesSelected = true;
-                    }
-                }
-
-                OnPropertyChanged(nameof(SelectedClassTypes));
+                allTypesChanged = SetClassTypeSelectedLocked(type, isSelected);
             }
+
+            if (allTypesChanged)
+            {
+                OnPropertyChanged(nameof(IsAllTypesSelected));
+            }
+            OnPropertyChanged(nameof(SelectedClassTypes));
         }
 
         public void ToggleClassType(ClassIDType type)
         {
+            bool allTypesChanged;
             lock (_uiApplyLock)
             {
                 var currentlySelected = !_isAllTypesSelected && _selectedClassTypes.Contains(type);
-                SetClassTypeSelected(type, !currentlySelected);
+                allTypesChanged = SetClassTypeSelectedLocked(type, !currentlySelected);
             }
+
+            if (allTypesChanged)
+            {
+                OnPropertyChanged(nameof(IsAllTypesSelected));
+            }
+            OnPropertyChanged(nameof(SelectedClassTypes));
+        }
+
+        private bool SetClassTypeSelectedLocked(ClassIDType type, bool isSelected)
+        {
+            var prevAll = _isAllTypesSelected;
+            if (isSelected)
+            {
+                _selectedClassTypes.Add(type);
+                _isAllTypesSelected = false;
+            }
+            else
+            {
+                _selectedClassTypes.Remove(type);
+                if (_selectedClassTypes.Count == 0)
+                {
+                    _isAllTypesSelected = true;
+                }
+            }
+
+            return prevAll != _isAllTypesSelected;
         }
 
         public void SetClassFilterOverride(AssetClassItem? classFilter)
@@ -452,6 +520,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void SetSelection(IEnumerable<AssetItem>? items, AssetItem? primaryItem = null)
         {
+            bool countChanged;
+            bool isArena;
+            int[]? pinnedRows;
             lock (_uiApplyLock)
             {
                 _selectedItems.Clear();
@@ -496,12 +567,33 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
                 }
 
-                SelectedAssetCount = _selectedItems.Count;
-                OnPropertyChanged(nameof(SelectedItems));
-                OnPropertyChanged(nameof(SelectedKeys));
-                OnPropertyChanged(nameof(PrimarySelectedItem));
-                OnPropertyChanged(nameof(PrimarySelectedKey));
+                var nextCount = _selectedItems.Count;
+                countChanged = _selectedAssetCount != nextCount;
+                _selectedAssetCount = nextCount;
+                isArena = _isArenaMode;
+                pinnedRows = isArena ? ComputePinnedVisibleRowIndicesLocked(_selectedItems) : null;
             }
+
+            if (isArena)
+            {
+                if (pinnedRows is { Length: > 0 })
+                {
+                    VisibleItems.SetPinnedRows(pinnedRows);
+                }
+                else
+                {
+                    VisibleItems.ClearPinnedRows();
+                }
+            }
+
+            if (countChanged)
+            {
+                OnPropertyChanged(nameof(SelectedAssetCount));
+            }
+            OnPropertyChanged(nameof(SelectedItems));
+            OnPropertyChanged(nameof(SelectedKeys));
+            OnPropertyChanged(nameof(PrimarySelectedItem));
+            OnPropertyChanged(nameof(PrimarySelectedKey));
         }
 
         public void SelectItem(AssetItem? item)
@@ -528,11 +620,16 @@ namespace AssetStudio.Avalonia.ViewModels
             HashSet<ClassIDType>? exportableTypes = null,
             bool applyFilterImmediately = true)
         {
+            bool arenaModeChanged;
+            PendingClassApply classApply;
+            PendingVisibleApply? visibleApply = null;
+            PendingCountsApply? countsApply = null;
             lock (_uiApplyLock)
             {
                 CancelPendingOperationsCore();
                 ResetArenaStateCore();
-                IsArenaMode = false;
+                arenaModeChanged = _isArenaMode;
+                _isArenaMode = false;
 
                 _eagerExportableAssets = exportableAssets is { Count: > 0 }
                     ? exportableAssets.Where(static x => x != null).ToList()
@@ -549,56 +646,90 @@ namespace AssetStudio.Avalonia.ViewModels
                     SyncExportableAssetHandleIdsCore();
                 }
 
-                OnPropertyChanged(nameof(AvailableClassTypes));
-
                 var effectiveClasses = classItems ?? BuildEagerAssetClassItems(_eagerExportableAssets);
-                SetAssetClassesCore(effectiveClasses);
+                classApply = PrepareSetAssetClassesLocked(effectiveClasses);
 
                 if (applyFilterImmediately)
                 {
                     var selectedTypes = GetEffectiveSelectedClassTypesSnapshot();
                     var filtered = AssetListQuery.Filter(_eagerExportableAssets, _classFilterOverride, selectedTypes, _searchText?.Trim(), CancellationToken.None);
                     var sorted = AssetListQuery.SortInPlace(filtered, _sortColumn, SortDescending);
-                    ReplaceVisibleEagerAssetsOwnedCore(sorted);
+                    visibleApply = PrepareReplaceVisibleEagerAssetsOwnedLocked(sorted);
                 }
                 else
                 {
-                    UpdateCountsAndSummary();
+                    countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands: true);
                 }
+            }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            OnPropertyChanged(nameof(AvailableClassTypes));
+            EmitPendingClassApply(classApply);
+            if (visibleApply != null)
+            {
+                EmitPendingVisibleApply(visibleApply);
+            }
+            else if (countsApply is { } pendingCounts)
+            {
+                EmitPendingCountsApply(pendingCounts);
             }
         }
 
         public void ReplaceVisibleEagerAssets(IReadOnlyList<AssetItem>? items)
         {
+            bool arenaModeChanged;
+            PendingVisibleApply visibleApply;
             lock (_uiApplyLock)
             {
-                IsArenaMode = false;
+                arenaModeChanged = _isArenaMode;
+                _isArenaMode = false;
                 var list = items is { Count: > 0 }
                     ? items.Where(static x => x != null).ToList()
                     : new List<AssetItem>();
-                ReplaceVisibleEagerAssetsOwnedCore(list);
+                visibleApply = PrepareReplaceVisibleEagerAssetsOwnedLocked(list);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            EmitPendingVisibleApply(visibleApply);
         }
 
         public void ReplaceVisibleEagerAssetsOwned(List<AssetItem> ownedItems)
         {
             ArgumentNullException.ThrowIfNull(ownedItems);
+            bool arenaModeChanged;
+            PendingVisibleApply visibleApply;
             lock (_uiApplyLock)
             {
-                IsArenaMode = false;
-                ReplaceVisibleEagerAssetsOwnedCore(ownedItems);
+                arenaModeChanged = _isArenaMode;
+                _isArenaMode = false;
+                visibleApply = PrepareReplaceVisibleEagerAssetsOwnedLocked(ownedItems);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            EmitPendingVisibleApply(visibleApply);
         }
 
-        private void ReplaceVisibleEagerAssetsOwnedCore(List<AssetItem> ownedItems)
+        private PendingVisibleApply PrepareReplaceVisibleEagerAssetsOwnedLocked(List<AssetItem> ownedItems)
         {
-            var capturedKeys = new HashSet<AssetSelectionKey>(_selectedKeys);
+            var capturedKeys = _selectedKeys.Count > 0 ? new HashSet<AssetSelectionKey>(_selectedKeys) : null;
             var capturedPrimaryKey = _primarySelectedKey;
 
             _eagerVisibleAssets = ownedItems;
-            VisibleItems.ReplaceBacking(_eagerVisibleAssets);
-            RestoreEagerSelectionCore(capturedKeys, capturedPrimaryKey);
-            UpdateCountsAndSummary(useFormattedThousands: false);
+            var applyVersion = Interlocked.Increment(ref _visibleApplyVersion);
+            var selectionApply = capturedKeys != null
+                ? (PendingSelectionApply?)PrepareRestoreEagerSelectionLocked(capturedKeys, capturedPrimaryKey)
+                : null;
+            var countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands: false);
+            return PendingVisibleApply.ForEager(applyVersion, ownedItems, selectionApply, countsApply);
         }
 
         public void SyncExportableAssetHandleIds()
@@ -606,8 +737,9 @@ namespace AssetStudio.Avalonia.ViewModels
             lock (_uiApplyLock)
             {
                 SyncExportableAssetHandleIdsCore();
-                OnPropertyChanged(nameof(AvailableClassTypes));
             }
+
+            OnPropertyChanged(nameof(AvailableClassTypes));
         }
 
         private void SyncExportableAssetHandleIdsCore()
@@ -631,15 +763,24 @@ namespace AssetStudio.Avalonia.ViewModels
             AssetIndexArena? arena = null,
             Func<int, AssetItem>? materializer = null)
         {
+            bool arenaModeChanged;
+            PendingCountsApply countsApply;
             lock (_uiApplyLock)
             {
                 CancelPendingArenaCoalescedSort();
                 _projectIndex = projectIndex;
                 _arena = arena ?? projectIndex?.Arena;
                 _customArenaMaterializer = materializer;
-                IsArenaMode = true;
-                UpdateCountsAndSummary(useFormattedThousands: true);
+                arenaModeChanged = !_isArenaMode;
+                _isArenaMode = true;
+                countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands: true);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            EmitPendingCountsApply(countsApply);
         }
 
         public void SetArenaAssets(
@@ -692,13 +833,18 @@ namespace AssetStudio.Avalonia.ViewModels
             Func<int, AssetItem>? materializer,
             bool applyFilterImmediately)
         {
+            bool arenaModeChanged;
+            PendingClassApply classApply;
+            PendingVisibleApply? visibleApply = null;
+            PendingCountsApply? countsApply = null;
             lock (_uiApplyLock)
             {
                 CancelPendingOperationsCore();
                 _projectIndex = projectIndex;
                 _arena = arena;
                 _customArenaMaterializer = materializer;
-                IsArenaMode = true;
+                arenaModeChanged = !_isArenaMode;
+                _isArenaMode = true;
 
                 _eagerExportableAssets.Clear();
                 _eagerExportableAssets.TrimExcess();
@@ -768,10 +914,9 @@ namespace AssetStudio.Avalonia.ViewModels
                         _exportableAssetTypes.Add(arena.GetType(_exportableArenaIndices[i]));
                     }
                 }
-                OnPropertyChanged(nameof(AvailableClassTypes));
 
                 var effectiveClasses = classItems ?? BuildArenaAssetClassItemsForIndices(arena, _exportableArenaIndices);
-                SetAssetClassesCore(effectiveClasses);
+                classApply = PrepareSetAssetClassesLocked(effectiveClasses);
 
                 if (applyFilterImmediately)
                 {
@@ -792,7 +937,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var isSorted = !string.IsNullOrEmpty(_sortColumn);
                     var isIdentity = !isSorted && IsIdentityArenaIndices(visible, visible.Length);
                     var isStrictlyIncreasing = !isSorted && (isIdentity || IsStrictlyIncreasingIndices(visible, visible.Length));
-                    ApplyVisibleArenaIndicesCore(visible, visible.Length, isStrictlyIncreasing, isIdentity);
+                    visibleApply = PrepareApplyVisibleArenaIndicesLocked(visible, visible.Length, isStrictlyIncreasing, isIdentity);
                     RecordLastArenaFilterStateCore(
                         arena,
                         mutationVersion,
@@ -808,8 +953,23 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
                 else
                 {
-                    UpdateCountsAndSummary(useFormattedThousands: true);
+                    countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands: true);
                 }
+            }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            OnPropertyChanged(nameof(AvailableClassTypes));
+            EmitPendingClassApply(classApply);
+            if (visibleApply != null)
+            {
+                EmitPendingVisibleApply(visibleApply);
+            }
+            else if (countsApply is { } pendingCounts)
+            {
+                EmitPendingCountsApply(pendingCounts);
             }
         }
 
@@ -827,12 +987,16 @@ namespace AssetStudio.Avalonia.ViewModels
             ArgumentNullException.ThrowIfNull(exportableIndices);
             ArgumentNullException.ThrowIfNull(visibleIndices);
 
+            bool arenaModeChanged;
+            PendingClassApply classApply;
+            PendingVisibleApply visibleApply;
             lock (_uiApplyLock)
             {
                 CancelPendingOperationsCore();
                 _projectIndex = projectIndex;
                 _arena = projectIndex.Arena;
-                IsArenaMode = true;
+                arenaModeChanged = !_isArenaMode;
+                _isArenaMode = true;
 
                 _exportableArenaIndices.Clear();
                 _exportableArenaIndices.AddRange(exportableIndices);
@@ -841,26 +1005,36 @@ namespace AssetStudio.Avalonia.ViewModels
                 _exportableIsFullIdentity = IsIdentityExportableList(_exportableArenaIndices, projectIndex.Arena.Count);
                 _exportableArenaBitset = exportableBitset ?? Array.Empty<ulong>();
                 _exportableAssetTypes = exportableTypes ?? new HashSet<ClassIDType>();
-                OnPropertyChanged(nameof(AvailableClassTypes));
 
-                SetAssetClassesCore(classItems ?? new List<AssetClassItem>());
-                ApplyVisibleArenaIndicesCore(visibleIndices, visibleIndices.Length, isStrictlyIncreasing, isIdentity);
+                classApply = PrepareSetAssetClassesLocked(classItems ?? new List<AssetClassItem>());
+                visibleApply = PrepareApplyVisibleArenaIndicesLocked(visibleIndices, visibleIndices.Length, isStrictlyIncreasing, isIdentity);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            OnPropertyChanged(nameof(AvailableClassTypes));
+            EmitPendingClassApply(classApply);
+            EmitPendingVisibleApply(visibleApply);
         }
 
         public void ApplyVisibleArenaIndices(int[] indices, int count, bool isStrictlyIncreasing, bool isIdentity)
         {
             ArgumentNullException.ThrowIfNull(indices);
+            PendingVisibleApply visibleApply;
             lock (_uiApplyLock)
             {
                 InvalidateLastArenaFilterStateCore();
-                ApplyVisibleArenaIndicesCore(indices, count, isStrictlyIncreasing, isIdentity);
+                visibleApply = PrepareApplyVisibleArenaIndicesLocked(indices, count, isStrictlyIncreasing, isIdentity);
             }
+
+            EmitPendingVisibleApply(visibleApply);
         }
 
-        private void ApplyVisibleArenaIndicesCore(int[] indices, int count, bool isStrictlyIncreasing, bool isIdentity)
+        private PendingVisibleApply PrepareApplyVisibleArenaIndicesLocked(int[] indices, int count, bool isStrictlyIncreasing, bool isIdentity)
         {
-            var capturedKeys = new HashSet<AssetSelectionKey>(_selectedKeys);
+            var capturedKeys = _selectedKeys.Count > 0 ? new HashSet<AssetSelectionKey>(_selectedKeys) : null;
             var capturedPrimaryKey = _primarySelectedKey;
 
             _visibleArenaIndices = indices;
@@ -869,14 +1043,37 @@ namespace AssetStudio.Avalonia.ViewModels
             _visibleArenaIsIdentity = isIdentity;
             _visibleArenaRowByArenaIndex = null;
 
-            VisibleItems.ReplaceWithProvider(
-                count,
-                row => MaterializeArenaAssetItem(_visibleArenaIndices[row]),
-                lruCapacity: ArenaViewportLruCapacity,
-                indexLocator: LocateVisibleArenaRowIndex);
+            var capturedIndices = indices;
+            var capturedArena = Arena;
+            var capturedCustomMaterializer = _customArenaMaterializer;
+            var capturedCapacity = _arenaViewportLruCapacity;
+            var applyVersion = Interlocked.Increment(ref _visibleApplyVersion);
 
-            RestoreArenaSelectionCore(capturedKeys, capturedPrimaryKey);
-            UpdateCountsAndSummary(useFormattedThousands: true);
+            Func<int, AssetItem> materializer = row =>
+            {
+                var arenaIndex = capturedIndices[row];
+                if (capturedCustomMaterializer != null)
+                {
+                    return capturedCustomMaterializer(arenaIndex);
+                }
+
+                var arena = capturedArena ?? throw new InvalidOperationException("Arena is not configured on AssetListViewModel.");
+                return new AssetItem(arena.MaterializeHandle(arenaIndex), arenaIndex);
+            };
+
+            var resolvedRows = capturedKeys != null
+                ? ResolveArenaVisibleRowsForKeysLocked(capturedKeys, capturedPrimaryKey)
+                : null;
+            var countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands: true);
+
+            return PendingVisibleApply.ForArena(
+                applyVersion,
+                count,
+                materializer,
+                capturedCapacity,
+                LocateVisibleArenaRowIndex,
+                resolvedRows,
+                countsApply);
         }
 
         public bool TryMarkExportableArenaIndex(int arenaIndex)
@@ -1076,6 +1273,64 @@ namespace AssetStudio.Avalonia.ViewModels
             return map.TryGetValue(arenaIndex, out var row) ? row : -1;
         }
 
+        public int LocateVisibleRowIndexByUniqueId(string? uniqueId)
+        {
+            if (string.IsNullOrEmpty(uniqueId))
+            {
+                return -1;
+            }
+
+            bool isArena;
+            ProjectIndex? projectIndex;
+            AssetIndexArena? arena;
+            List<AssetItem> eagerVisible;
+            lock (_uiApplyLock)
+            {
+                isArena = _isArenaMode;
+                projectIndex = _projectIndex;
+                arena = Arena;
+                eagerVisible = _eagerVisibleAssets;
+
+                if (isArena)
+                {
+                    if (projectIndex != null && projectIndex.TryGetIndexByUniqueId(uniqueId, out var arenaIndex))
+                    {
+                        return LocateVisibleArenaRowByArenaIndex(arenaIndex);
+                    }
+
+                    if (uniqueId.StartsWith(" #", StringComparison.Ordinal)
+                        && int.TryParse(uniqueId.AsSpan(2), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ordinalIndex)
+                        && arena != null
+                        && (uint)ordinalIndex < (uint)arena.Count)
+                    {
+                        return LocateVisibleArenaRowByArenaIndex(ordinalIndex);
+                    }
+
+                    return -1;
+                }
+            }
+
+            for (var i = 0; i < eagerVisible.Count; i++)
+            {
+                var candidate = eagerVisible[i];
+                if (candidate == null)
+                {
+                    continue;
+                }
+
+                var candidateId = candidate.Handle?.UniqueID
+                    ?? (candidate.SourceFile != null
+                        ? AssetHandle.BuildUniqueID(candidate.SourceFile, candidate.PathID)
+                        : candidate.UniqueID);
+                if (string.Equals(candidateId, uniqueId, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
         public static bool IsIdentityArenaIndices(int[] indices, int count)
         {
             for (var i = 0; i < count; i++)
@@ -1109,16 +1364,24 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            bool arenaModeChanged;
+            bool typesChanged = false;
+            PendingClassApply? classApply = null;
+            List<AssetItem>? mergedEagerList = null;
+            bool needsReplaceBacking = false;
+            bool hasMergedItems = false;
+            PendingCountsApply countsApply;
+
             lock (_uiApplyLock)
             {
-                IsArenaMode = false;
+                arenaModeChanged = _isArenaMode;
+                _isArenaMode = false;
                 var filterText = _searchText?.Trim();
                 var textFilter = AssetListQuery.TextFilter.Create(filterText);
                 var classFilter = _classFilterOverride;
                 var selectedTypes = GetEffectiveSelectedClassTypesSnapshot();
 
                 var matchingBatch = new List<AssetItem>(newItems.Count);
-                var typesChanged = false;
                 for (var i = 0; i < newItems.Count; i++)
                 {
                     var x = newItems[i];
@@ -1164,36 +1427,55 @@ namespace AssetStudio.Avalonia.ViewModels
                     matchingBatch.Add(x);
                 }
 
-                if (typesChanged)
-                {
-                    OnPropertyChanged(nameof(AvailableClassTypes));
-                }
-
                 if (addToExportable)
                 {
-                    SetAssetClassesCore(BuildEagerAssetClassItems(_eagerExportableAssets));
+                    classApply = PrepareSetAssetClassesLocked(BuildEagerAssetClassItems(_eagerExportableAssets));
                 }
 
                 if (matchingBatch.Count > 0)
                 {
-                    VisibleItems.BeginUpdate();
-                    try
-                    {
-                        if (!VisibleItems.IsBackedBy(_eagerVisibleAssets))
-                        {
-                            VisibleItems.ReplaceBacking(_eagerVisibleAssets);
-                        }
-
-                        AssetListQuery.MergeSortedBatch(_eagerVisibleAssets, matchingBatch, _sortColumn, SortDescending);
-                    }
-                    finally
-                    {
-                        VisibleItems.EndUpdate();
-                    }
+                    AssetListQuery.MergeSortedBatch(_eagerVisibleAssets, matchingBatch, _sortColumn, SortDescending);
+                    mergedEagerList = _eagerVisibleAssets;
+                    needsReplaceBacking = !VisibleItems.IsBackedBy(_eagerVisibleAssets);
+                    hasMergedItems = true;
                 }
 
-                UpdateCountsAndSummary(useFormattedThousands: false);
+                countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands: false);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            if (typesChanged)
+            {
+                OnPropertyChanged(nameof(AvailableClassTypes));
+            }
+            if (classApply != null)
+            {
+                EmitPendingClassApply(classApply);
+            }
+            if (hasMergedItems && mergedEagerList != null)
+            {
+                VisibleItems.BeginUpdate();
+                try
+                {
+                    if (needsReplaceBacking)
+                    {
+                        VisibleItems.ReplaceBacking(mergedEagerList);
+                    }
+                    else
+                    {
+                        VisibleItems.Refresh();
+                    }
+                }
+                finally
+                {
+                    VisibleItems.EndUpdate();
+                }
+            }
+
+            EmitPendingCountsApply(countsApply);
         }
 
         public int AppendLazyArenaIndices(
@@ -1210,9 +1492,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 return 0;
             }
 
+            bool arenaModeChanged;
+            int addedCount;
+            PendingArenaAppendResult appendResult;
             lock (_uiApplyLock)
             {
-                IsArenaMode = true;
+                arenaModeChanged = !_isArenaMode;
+                _isArenaMode = true;
                 var newExportableIndices = new List<int>(pendingIndices.Length);
                 var batchTypes = new ClassIDType[pendingIndices.Length];
                 var batchOriginIds = rememberOriginPaths != null ? new int[pendingIndices.Length] : Array.Empty<int>();
@@ -1293,14 +1579,20 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
                 }
 
-                if (filterTypesChanged)
-                {
-                    OnPropertyChanged(nameof(AvailableClassTypes));
-                }
-
-                AppendFilteredArenaIndicesToVisibleCore(newExportableIndices, updateClasses: false);
-                return newExportableIndices.Count;
+                addedCount = newExportableIndices.Count;
+                appendResult = PrepareAppendFilteredArenaIndicesLocked(newExportableIndices, updateClasses: false);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            if (filterTypesChanged)
+            {
+                OnPropertyChanged(nameof(AvailableClassTypes));
+            }
+            EmitPendingArenaAppend(appendResult);
+            return addedCount;
         }
 
         public void AppendFilteredArenaIndicesToVisible(IReadOnlyList<int>? newArenaIndices, bool addToExportable = false)
@@ -1316,15 +1608,18 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            bool arenaModeChanged;
+            bool typesChanged = false;
+            PendingArenaAppendResult appendResult;
             lock (_uiApplyLock)
             {
-                IsArenaMode = true;
+                arenaModeChanged = !_isArenaMode;
+                _isArenaMode = true;
                 IReadOnlyList<int> effectiveNewIndices = newArenaIndices;
                 if (addToExportable)
                 {
                     var added = new List<int>(newArenaIndices.Count);
                     var arenaCount = arena.Count;
-                    var typesChanged = false;
                     for (var i = 0; i < newArenaIndices.Count; i++)
                     {
                         var idx = newArenaIndices[i];
@@ -1342,36 +1637,39 @@ namespace AssetStudio.Avalonia.ViewModels
                         }
                     }
 
-                    if (typesChanged)
-                    {
-                        OnPropertyChanged(nameof(AvailableClassTypes));
-                    }
-
                     effectiveNewIndices = added;
                 }
 
-                AppendFilteredArenaIndicesToVisibleCore(effectiveNewIndices, updateClasses: addToExportable);
+                appendResult = PrepareAppendFilteredArenaIndicesLocked(effectiveNewIndices, updateClasses: addToExportable);
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            if (typesChanged)
+            {
+                OnPropertyChanged(nameof(AvailableClassTypes));
+            }
+            EmitPendingArenaAppend(appendResult);
         }
 
-        private void AppendFilteredArenaIndicesToVisibleCore(IReadOnlyList<int> newArenaIndices, bool updateClasses)
+        private PendingArenaAppendResult PrepareAppendFilteredArenaIndicesLocked(IReadOnlyList<int> newArenaIndices, bool updateClasses)
         {
             InvalidateLastArenaFilterStateCore();
             var arena = Arena;
             if (arena == null)
             {
-                return;
+                return default;
             }
 
-            if (updateClasses)
-            {
-                SetAssetClassesCore(BuildArenaAssetClassItemsForIndices(arena, _exportableArenaIndices));
-            }
+            PendingClassApply? classApply = updateClasses
+                ? PrepareSetAssetClassesLocked(BuildArenaAssetClassItemsForIndices(arena, _exportableArenaIndices))
+                : null;
 
             if (newArenaIndices.Count == 0)
             {
-                UpdateCountsAndSummary(useFormattedThousands: true);
-                return;
+                return new PendingArenaAppendResult(classApply, null, PrepareCountsAndSummaryLocked(useFormattedThousands: true), QueueSort: false);
             }
 
             var filterText = _searchText?.Trim();
@@ -1391,8 +1689,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (matchingIndices.Count == 0)
             {
-                UpdateCountsAndSummary(useFormattedThousands: true);
-                return;
+                return new PendingArenaAppendResult(classApply, null, PrepareCountsAndSummaryLocked(useFormattedThousands: true), QueueSort: false);
             }
 
             var sortMember = _sortColumn;
@@ -1428,7 +1725,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     prev = idx;
                 }
 
-                ApplyVisibleArenaIndicesCore(_visibleArenaIndices, newCount, strictlyIncreasing, identity);
+                var visibleApply = PrepareApplyVisibleArenaIndicesLocked(_visibleArenaIndices, newCount, strictlyIncreasing, identity);
+                return new PendingArenaAppendResult(classApply, visibleApply, null, QueueSort: false);
             }
             else if (_visibleArenaCount < ArenaInlineSortedMergeThreshold)
             {
@@ -1441,7 +1739,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     incomingArray.Length,
                     sortMember,
                     sortDescending);
-                ApplyVisibleArenaIndicesCore(merged, merged.Length, isStrictlyIncreasing: false, isIdentity: false);
+                var visibleApply = PrepareApplyVisibleArenaIndicesLocked(merged, merged.Length, isStrictlyIncreasing: false, isIdentity: false);
+                return new PendingArenaAppendResult(classApply, visibleApply, null, QueueSort: false);
             }
             else
             {
@@ -1454,7 +1753,29 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 matchingIndices.CopyTo(_visibleArenaIndices, oldCount);
-                ApplyVisibleArenaIndicesCore(_visibleArenaIndices, newCount, isStrictlyIncreasing: false, isIdentity: false);
+                var visibleApply = PrepareApplyVisibleArenaIndicesLocked(_visibleArenaIndices, newCount, isStrictlyIncreasing: false, isIdentity: false);
+                return new PendingArenaAppendResult(classApply, visibleApply, null, QueueSort: true);
+            }
+        }
+
+        private void EmitPendingArenaAppend(PendingArenaAppendResult result)
+        {
+            if (result.ClassApply != null)
+            {
+                EmitPendingClassApply(result.ClassApply);
+            }
+
+            if (result.VisibleApply != null)
+            {
+                EmitPendingVisibleApply(result.VisibleApply);
+            }
+            else if (result.CountsApply is { } pendingCounts)
+            {
+                EmitPendingCountsApply(pendingCounts);
+            }
+
+            if (result.QueueSort)
+            {
                 QueueCoalescedArenaSort();
             }
         }
@@ -1529,6 +1850,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 _dispatchToUi(() =>
                 {
+                    PendingVisibleApply? visibleApply = null;
                     lock (_uiApplyLock)
                     {
                         if (token.IsCancellationRequested
@@ -1542,10 +1864,15 @@ namespace AssetStudio.Avalonia.ViewModels
                             return;
                         }
 
+                        visibleApply = PrepareApplyVisibleArenaIndicesLocked(snapshot, snapshot.Length, isStrictlyIncreasing: false, isIdentity: false);
+                    }
+
+                    if (visibleApply != null)
+                    {
                         IsRefreshing = true;
                         try
                         {
-                            ApplyVisibleArenaIndicesCore(snapshot, snapshot.Length, isStrictlyIncreasing: false, isIdentity: false);
+                            EmitPendingVisibleApply(visibleApply);
                         }
                         finally
                         {
@@ -1689,6 +2016,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var applied = false;
                     _dispatchToUi(() =>
                     {
+                        PendingVisibleApply? visibleApply = null;
                         lock (_uiApplyLock)
                         {
                             if (localToken.IsCancellationRequested
@@ -1703,23 +2031,28 @@ namespace AssetStudio.Avalonia.ViewModels
                             var isIdentity = !isSorted && IsIdentityArenaIndices(arenaResult, arenaResult.Length);
                             var isStrictlyIncreasing = !isSorted && (isIdentity || IsStrictlyIncreasingIndices(arenaResult, arenaResult.Length));
 
+                            visibleApply = PrepareApplyVisibleArenaIndicesLocked(arenaResult, arenaResult.Length, isStrictlyIncreasing, isIdentity);
+                            RecordLastArenaFilterStateCore(
+                                arena,
+                                arenaMutationVersion,
+                                exportableVersion,
+                                arenaCount,
+                                filterText,
+                                classFilter,
+                                selectedTypes,
+                                arenaResult,
+                                arenaResult.Length,
+                                sortMember,
+                                sortDescending);
+                            applied = true;
+                        }
+
+                        if (visibleApply != null)
+                        {
                             IsRefreshing = true;
                             try
                             {
-                                ApplyVisibleArenaIndicesCore(arenaResult, arenaResult.Length, isStrictlyIncreasing, isIdentity);
-                                RecordLastArenaFilterStateCore(
-                                    arena,
-                                    arenaMutationVersion,
-                                    exportableVersion,
-                                    arenaCount,
-                                    filterText,
-                                    classFilter,
-                                    selectedTypes,
-                                    arenaResult,
-                                    arenaResult.Length,
-                                    sortMember,
-                                    sortDescending);
-                                applied = true;
+                                EmitPendingVisibleApply(visibleApply);
                             }
                             finally
                             {
@@ -1750,6 +2083,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var applied = false;
                     _dispatchToUi(() =>
                     {
+                        PendingVisibleApply? visibleApply = null;
                         lock (_uiApplyLock)
                         {
                             if (localToken.IsCancellationRequested || queryVersion != Volatile.Read(ref _queryVersion) || _isArenaMode)
@@ -1757,11 +2091,16 @@ namespace AssetStudio.Avalonia.ViewModels
                                 return;
                             }
 
+                            visibleApply = PrepareReplaceVisibleEagerAssetsOwnedLocked(result);
+                            applied = true;
+                        }
+
+                        if (visibleApply != null)
+                        {
                             IsRefreshing = true;
                             try
                             {
-                                ReplaceVisibleEagerAssetsOwnedCore(result);
-                                applied = true;
+                                EmitPendingVisibleApply(visibleApply);
                             }
                             finally
                             {
@@ -1798,17 +2137,34 @@ namespace AssetStudio.Avalonia.ViewModels
                 return Task.FromResult(false);
             }
 
+            bool sortColumnChanged;
+            bool sortAscendingChanged;
             lock (_uiApplyLock)
             {
                 if (string.Equals(_sortColumn, sortColumn, StringComparison.Ordinal))
                 {
-                    SortAscending = !_sortAscending;
+                    _sortAscending = !_sortAscending;
+                    sortColumnChanged = false;
+                    sortAscendingChanged = true;
                 }
                 else
                 {
-                    SortColumn = sortColumn;
-                    SortAscending = true;
+                    var normalized = string.IsNullOrWhiteSpace(sortColumn) ? null : sortColumn;
+                    sortColumnChanged = !string.Equals(_sortColumn, normalized, StringComparison.Ordinal);
+                    _sortColumn = normalized;
+                    sortAscendingChanged = !_sortAscending;
+                    _sortAscending = true;
                 }
+            }
+
+            if (sortColumnChanged)
+            {
+                OnPropertyChanged(nameof(SortColumn));
+            }
+            if (sortAscendingChanged)
+            {
+                OnPropertyChanged(nameof(SortAscending));
+                OnPropertyChanged(nameof(SortDescending));
             }
 
             return ApplySortAsync(cancellationToken);
@@ -1816,10 +2172,25 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public Task<bool> SortByColumnAsync(string? sortColumn, bool ascending, CancellationToken cancellationToken = default)
         {
+            bool sortColumnChanged;
+            bool sortAscendingChanged;
             lock (_uiApplyLock)
             {
-                SortColumn = sortColumn;
-                SortAscending = ascending;
+                var normalized = string.IsNullOrWhiteSpace(sortColumn) ? null : sortColumn;
+                sortColumnChanged = !string.Equals(_sortColumn, normalized, StringComparison.Ordinal);
+                _sortColumn = normalized;
+                sortAscendingChanged = _sortAscending != ascending;
+                _sortAscending = ascending;
+            }
+
+            if (sortColumnChanged)
+            {
+                OnPropertyChanged(nameof(SortColumn));
+            }
+            if (sortAscendingChanged)
+            {
+                OnPropertyChanged(nameof(SortAscending));
+                OnPropertyChanged(nameof(SortDescending));
             }
 
             return ApplySortAsync(cancellationToken);
@@ -1889,6 +2260,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var applied = false;
                     _dispatchToUi(() =>
                     {
+                        PendingVisibleApply? visibleApply = null;
                         lock (_uiApplyLock)
                         {
                             if (localToken.IsCancellationRequested || queryVersion != Volatile.Read(ref _queryVersion) || !_isArenaMode)
@@ -1900,26 +2272,31 @@ namespace AssetStudio.Avalonia.ViewModels
                             var isIdentity = !isSorted && IsIdentityArenaIndices(currentArenaIndices, currentArenaIndices.Length);
                             var isStrictlyIncreasing = !isSorted && (isIdentity || IsStrictlyIncreasingIndices(currentArenaIndices, currentArenaIndices.Length));
 
+                            visibleApply = PrepareApplyVisibleArenaIndicesLocked(currentArenaIndices, currentArenaIndices.Length, isStrictlyIncreasing, isIdentity);
+                            if (_hasLastFilterState
+                                && ReferenceEquals(_lastFilteredArena, arena)
+                                && _lastFilteredArenaMutationVersion == arena.MutationVersion
+                                && _lastFilteredExportableVersion == _exportableVersion
+                                && _lastFilteredArenaCount == arena.Count
+                                && _lastFilteredCount == currentArenaIndices.Length)
+                            {
+                                _lastFilteredIndices = currentArenaIndices;
+                                _lastFilteredSortColumn = sortMember;
+                                _lastFilteredSortDescending = sortDescending;
+                            }
+                            else
+                            {
+                                InvalidateLastArenaFilterStateCore();
+                            }
+                            applied = true;
+                        }
+
+                        if (visibleApply != null)
+                        {
                             IsRefreshing = true;
                             try
                             {
-                                ApplyVisibleArenaIndicesCore(currentArenaIndices, currentArenaIndices.Length, isStrictlyIncreasing, isIdentity);
-                                if (_hasLastFilterState
-                                    && ReferenceEquals(_lastFilteredArena, arena)
-                                    && _lastFilteredArenaMutationVersion == arena.MutationVersion
-                                    && _lastFilteredExportableVersion == _exportableVersion
-                                    && _lastFilteredArenaCount == arena.Count
-                                    && _lastFilteredCount == currentArenaIndices.Length)
-                                {
-                                    _lastFilteredIndices = currentArenaIndices;
-                                    _lastFilteredSortColumn = sortMember;
-                                    _lastFilteredSortDescending = sortDescending;
-                                }
-                                else
-                                {
-                                    InvalidateLastArenaFilterStateCore();
-                                }
-                                applied = true;
+                                EmitPendingVisibleApply(visibleApply);
                             }
                             finally
                             {
@@ -1948,6 +2325,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var applied = false;
                     _dispatchToUi(() =>
                     {
+                        PendingVisibleApply? visibleApply = null;
                         lock (_uiApplyLock)
                         {
                             if (localToken.IsCancellationRequested || queryVersion != Volatile.Read(ref _queryVersion) || _isArenaMode)
@@ -1955,11 +2333,16 @@ namespace AssetStudio.Avalonia.ViewModels
                                 return;
                             }
 
+                            visibleApply = PrepareReplaceVisibleEagerAssetsOwnedLocked(sorted);
+                            applied = true;
+                        }
+
+                        if (visibleApply != null)
+                        {
                             IsRefreshing = true;
                             try
                             {
-                                ReplaceVisibleEagerAssetsOwnedCore(sorted);
-                                applied = true;
+                                EmitPendingVisibleApply(visibleApply);
                             }
                             finally
                             {
@@ -1991,30 +2374,36 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void SetAssetClasses(IReadOnlyList<AssetClassItem>? classItems)
         {
+            PendingClassApply pending;
             lock (_uiApplyLock)
             {
-                SetAssetClassesCore(classItems);
+                pending = PrepareSetAssetClassesLocked(classItems);
             }
+
+            EmitPendingClassApply(pending);
         }
 
-        private void SetAssetClassesCore(IReadOnlyList<AssetClassItem>? classItems)
+        private PendingClassApply PrepareSetAssetClassesLocked(IReadOnlyList<AssetClassItem>? classItems)
         {
             _allAssetClasses = classItems is { Count: > 0 }
                 ? classItems.Where(static x => x != null).ToList()
                 : new List<AssetClassItem>();
-            OnPropertyChanged(nameof(AllAssetClasses));
-            FilterAssetClassesCore();
+            var filterApply = PrepareFilterAssetClassesLocked();
+            return filterApply with { NotifyAllAssetClasses = true };
         }
 
         public void FilterAssetClasses()
         {
+            PendingClassApply pending;
             lock (_uiApplyLock)
             {
-                FilterAssetClassesCore();
+                pending = PrepareFilterAssetClassesLocked();
             }
+
+            EmitPendingClassApply(pending);
         }
 
-        private void FilterAssetClassesCore()
+        private PendingClassApply PrepareFilterAssetClassesLocked()
         {
             var filter = _classSearchText?.Trim() ?? string.Empty;
             _lastAppliedClassFilterTrimmed = filter;
@@ -2037,15 +2426,26 @@ namespace AssetStudio.Avalonia.ViewModels
                 filtered = list;
             }
 
-            IsRefreshingClasses = true;
-            try
+            AssetClassItem? preservedSelection = null;
+            if (_selectedAssetClass != null)
             {
-                AssetClasses.ReplaceAll(filtered);
+                for (var i = 0; i < filtered.Count; i++)
+                {
+                    if (_selectedAssetClass.Equals(filtered[i]))
+                    {
+                        preservedSelection = filtered[i];
+                        break;
+                    }
+                }
             }
-            finally
-            {
-                IsRefreshingClasses = false;
-            }
+
+            return new PendingClassApply(
+                NotifyAllAssetClasses: false,
+                FilteredClasses: filtered,
+                CopyPairs: null,
+                StructureChanged: true,
+                UpdateSelectedClass: _selectedAssetClass != null,
+                NextSelectedClass: preservedSelection);
         }
 
         public void UpdateAssetClassesIncremental(IReadOnlyList<AssetClassItem>? updatedClassItems)
@@ -2055,38 +2455,133 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            PendingClassApply pending;
             lock (_uiApplyLock)
             {
                 _allAssetClasses = updatedClassItems.Where(static x => x != null).ToList();
-                OnPropertyChanged(nameof(AllAssetClasses));
 
-                var updatedLookup = new Dictionary<(int ClassID, string Name, string Namespace, string Assembly, string UnityVersion, string SourceFile, string SourceKind), AssetClassItem>();
-                foreach (var item in _allAssetClasses)
+                var updatedLookup = new Dictionary<AssetClassIdentityKey, AssetClassItem>(_allAssetClasses.Count);
+                for (var i = 0; i < _allAssetClasses.Count; i++)
                 {
-                    var key = (item.ClassID, item.Name, item.Namespace, item.Assembly, item.UnityVersion, item.SourceFile, item.SourceKind);
-                    updatedLookup[key] = item;
+                    var item = _allAssetClasses[i];
+                    updatedLookup[AssetClassIdentityKey.From(item)] = item;
                 }
 
-                foreach (var existing in AssetClasses)
+                var filter = _classSearchText?.Trim() ?? string.Empty;
+                var reconciled = new List<AssetClassItem>(Math.Max(AssetClasses.Count, _allAssetClasses.Count));
+                var copyPairs = new List<(AssetClassItem Target, AssetClassItem Source)>();
+                var structureChanged = false;
+
+                for (var i = 0; i < AssetClasses.Count; i++)
                 {
-                    var key = (existing.ClassID, existing.Name, existing.Namespace, existing.Assembly, existing.UnityVersion, existing.SourceFile, existing.SourceKind);
+                    var existing = AssetClasses[i];
+                    var key = AssetClassIdentityKey.From(existing);
                     if (updatedLookup.TryGetValue(key, out var updated))
                     {
-                        existing.CopyFrom(updated);
                         updatedLookup.Remove(key);
+                        if (filter.Length == 0 || MatchesClassSearchFilter(updated, filter))
+                        {
+                            copyPairs.Add((existing, updated));
+                            reconciled.Add(existing);
+                        }
+                        else
+                        {
+                            structureChanged = true;
+                        }
                     }
-                }
-
-                var filter = _classSearchText?.Trim();
-                foreach (var newItem in updatedLookup.Values)
-                {
-                    if (!string.IsNullOrEmpty(filter) && !MatchesClassSearchFilter(newItem, filter))
+                    else
                     {
-                        continue;
+                        structureChanged = true;
+                    }
+                }
+
+                if (updatedLookup.Count > 0)
+                {
+                    for (var i = 0; i < _allAssetClasses.Count; i++)
+                    {
+                        var candidate = _allAssetClasses[i];
+                        var key = AssetClassIdentityKey.From(candidate);
+                        if (!updatedLookup.Remove(key))
+                        {
+                            continue;
+                        }
+
+                        if (filter.Length > 0 && !MatchesClassSearchFilter(candidate, filter))
+                        {
+                            continue;
+                        }
+
+                        reconciled.Add(candidate);
+                        structureChanged = true;
+                    }
+                }
+
+                if (reconciled.Count != AssetClasses.Count)
+                {
+                    structureChanged = true;
+                }
+
+                AssetClassItem? nextSelected = null;
+                var updateSelected = false;
+                if (_selectedAssetClass != null)
+                {
+                    var selectedKey = AssetClassIdentityKey.From(_selectedAssetClass);
+                    for (var i = 0; i < reconciled.Count; i++)
+                    {
+                        if (AssetClassIdentityKey.From(reconciled[i]) == selectedKey)
+                        {
+                            nextSelected = reconciled[i];
+                            break;
+                        }
                     }
 
-                    AssetClasses.Add(newItem);
+                    updateSelected = !ReferenceEquals(_selectedAssetClass, nextSelected);
                 }
+
+                pending = new PendingClassApply(
+                    NotifyAllAssetClasses: true,
+                    FilteredClasses: reconciled,
+                    CopyPairs: copyPairs,
+                    StructureChanged: structureChanged,
+                    UpdateSelectedClass: updateSelected,
+                    NextSelectedClass: nextSelected);
+            }
+
+            EmitPendingClassApply(pending);
+        }
+
+        private void EmitPendingClassApply(PendingClassApply pending)
+        {
+            if (pending.NotifyAllAssetClasses)
+            {
+                OnPropertyChanged(nameof(AllAssetClasses));
+            }
+
+            if (pending.StructureChanged && pending.FilteredClasses != null)
+            {
+                IsRefreshingClasses = true;
+                try
+                {
+                    AssetClasses.ReplaceAll(pending.FilteredClasses);
+                }
+                finally
+                {
+                    IsRefreshingClasses = false;
+                }
+            }
+
+            if (pending.CopyPairs != null)
+            {
+                for (var i = 0; i < pending.CopyPairs.Count; i++)
+                {
+                    var pair = pending.CopyPairs[i];
+                    pair.Target.CopyFrom(pair.Source);
+                }
+            }
+
+            if (pending.UpdateSelectedClass)
+            {
+                SelectedAssetClass = pending.NextSelectedClass;
             }
         }
 
@@ -2233,13 +2728,8 @@ namespace AssetStudio.Avalonia.ViewModels
             return new HashSet<ClassIDType>(_selectedClassTypes);
         }
 
-        private void RestoreEagerSelectionCore(HashSet<AssetSelectionKey> selectedKeys, AssetSelectionKey primaryKey)
+        private PendingSelectionApply PrepareRestoreEagerSelectionLocked(HashSet<AssetSelectionKey> selectedKeys, AssetSelectionKey primaryKey)
         {
-            if (selectedKeys.Count == 0)
-            {
-                return;
-            }
-
             _selectedItems.Clear();
             _selectedKeys.Clear();
             _primarySelectedItem = null;
@@ -2269,111 +2759,367 @@ namespace AssetStudio.Avalonia.ViewModels
                 TryGetAssetSelectionKey(_primarySelectedItem, out _primarySelectedKey);
             }
 
-            SelectedAssetCount = _selectedItems.Count;
-            OnPropertyChanged(nameof(SelectedItems));
-            OnPropertyChanged(nameof(SelectedKeys));
-            OnPropertyChanged(nameof(PrimarySelectedItem));
-            OnPropertyChanged(nameof(PrimarySelectedKey));
+            var nextCount = _selectedItems.Count;
+            var countChanged = _selectedAssetCount != nextCount;
+            _selectedAssetCount = nextCount;
+            return new PendingSelectionApply(countChanged, PinnedRows: null);
         }
 
-        private void RestoreArenaSelectionCore(HashSet<AssetSelectionKey> selectedKeys, AssetSelectionKey primaryKey)
+        private List<(AssetSelectionKey Key, int VisibleRow, bool IsPrimary)> ResolveArenaVisibleRowsForKeysLocked(
+            HashSet<AssetSelectionKey> selectedKeys,
+            AssetSelectionKey primaryKey)
         {
-            if (selectedKeys.Count == 0)
-            {
-                return;
-            }
-
-            _selectedItems.Clear();
-            _selectedKeys.Clear();
-            _primarySelectedItem = null;
-            _primarySelectedKey = default;
+            var resolved = new List<(AssetSelectionKey Key, int VisibleRow, bool IsPrimary)>(selectedKeys.Count);
+            Dictionary<AssetHandleKey, List<AssetSelectionKey>>? unresolvedByHandleKey = null;
+            Dictionary<string, List<AssetSelectionKey>>? unresolvedByUniqueId = null;
 
             foreach (var key in selectedKeys)
             {
-                var arenaIdx = ResolveArenaIndexForSelectionKey(key);
-                if (arenaIdx < 0)
+                var arenaIdx = -1;
+                if (_projectIndex != null)
                 {
+                    if (!key.HandleKey.IsEmpty && _projectIndex.TryGetIndex(key.HandleKey, out var byKey))
+                    {
+                        arenaIdx = byKey;
+                    }
+                    else if (!string.IsNullOrEmpty(key.FallbackUniqueId) && _projectIndex.TryGetIndexByUniqueId(key.FallbackUniqueId, out var byUid))
+                    {
+                        arenaIdx = byUid;
+                    }
+                }
+
+                if (arenaIdx >= 0)
+                {
+                    var visibleRow = LocateVisibleArenaRowByArenaIndex(arenaIdx);
+                    if ((uint)visibleRow < (uint)_visibleArenaCount)
+                    {
+                        resolved.Add((key, visibleRow, !primaryKey.IsEmpty && key == primaryKey));
+                    }
                     continue;
                 }
 
-                var visibleRow = LocateVisibleArenaRowByArenaIndex(arenaIdx);
-                if ((uint)visibleRow < (uint)VisibleItems.Count)
+                if (!key.HandleKey.IsEmpty)
                 {
-                    var item = VisibleItems[visibleRow];
-                    if (_selectedKeys.Add(key))
+                    unresolvedByHandleKey ??= new Dictionary<AssetHandleKey, List<AssetSelectionKey>>();
+                    if (!unresolvedByHandleKey.TryGetValue(key.HandleKey, out var list))
                     {
-                        _selectedItems.Add(item);
+                        list = new List<AssetSelectionKey>(1);
+                        unresolvedByHandleKey[key.HandleKey] = list;
                     }
-
-                    if (!primaryKey.IsEmpty && key == primaryKey)
+                    list.Add(key);
+                }
+                else if (!string.IsNullOrEmpty(key.FallbackUniqueId))
+                {
+                    unresolvedByUniqueId ??= new Dictionary<string, List<AssetSelectionKey>>(StringComparer.Ordinal);
+                    if (!unresolvedByUniqueId.TryGetValue(key.FallbackUniqueId, out var list))
                     {
-                        _primarySelectedItem = item;
-                        _primarySelectedKey = key;
+                        list = new List<AssetSelectionKey>(1);
+                        unresolvedByUniqueId[key.FallbackUniqueId] = list;
                     }
-                }
-            }
-
-            if (_primarySelectedItem == null && _selectedItems.Count > 0)
-            {
-                _primarySelectedItem = _selectedItems[0];
-                TryGetAssetSelectionKey(_primarySelectedItem, out _primarySelectedKey);
-            }
-
-            SelectedAssetCount = _selectedItems.Count;
-            OnPropertyChanged(nameof(SelectedItems));
-            OnPropertyChanged(nameof(SelectedKeys));
-            OnPropertyChanged(nameof(PrimarySelectedItem));
-            OnPropertyChanged(nameof(PrimarySelectedKey));
-        }
-
-        private int ResolveArenaIndexForSelectionKey(AssetSelectionKey key)
-        {
-            if (_projectIndex != null)
-            {
-                if (!key.HandleKey.IsEmpty && _projectIndex.TryGetIndex(key.HandleKey, out var idx))
-                {
-                    return idx;
-                }
-
-                if (!string.IsNullOrEmpty(key.FallbackUniqueId) && _projectIndex.TryGetIndexByUniqueId(key.FallbackUniqueId, out idx))
-                {
-                    return idx;
+                    list.Add(key);
                 }
             }
 
             var arena = Arena;
-            if (arena != null)
+            if (arena != null && (unresolvedByHandleKey != null || unresolvedByUniqueId != null))
             {
-                for (var i = 0; i < _visibleArenaCount; i++)
+                var remaining = (unresolvedByHandleKey?.Count ?? 0) + (unresolvedByUniqueId?.Count ?? 0);
+                var needUid = unresolvedByUniqueId != null && unresolvedByUniqueId.Count > 0;
+                for (var row = 0; row < _visibleArenaCount && remaining > 0; row++)
                 {
-                    var candidateIdx = _visibleArenaIndices[i];
-                    var candidateKey = arena.GetKey(candidateIdx);
-                    if (!key.HandleKey.IsEmpty && candidateKey == key.HandleKey)
+                    var candidateIdx = _visibleArenaIndices[row];
+                    if (unresolvedByHandleKey != null && unresolvedByHandleKey.Count > 0)
                     {
-                        return candidateIdx;
+                        var candidateKey = arena.GetKey(candidateIdx);
+                        if (unresolvedByHandleKey.Remove(candidateKey, out var matchedKeys))
+                        {
+                            remaining--;
+                            for (var k = 0; k < matchedKeys.Count; k++)
+                            {
+                                var mk = matchedKeys[k];
+                                resolved.Add((mk, row, !primaryKey.IsEmpty && mk == primaryKey));
+                            }
+                        }
                     }
 
-                    if (!string.IsNullOrEmpty(key.FallbackUniqueId)
-                        && (string.Equals(arena.GetUniqueId(candidateIdx), key.FallbackUniqueId, StringComparison.Ordinal)
-                            || string.Equals(" #" + candidateIdx.ToString(CultureInfo.InvariantCulture), key.FallbackUniqueId, StringComparison.Ordinal)))
+                    if (needUid && unresolvedByUniqueId != null && unresolvedByUniqueId.Count > 0)
                     {
-                        return candidateIdx;
+                        var uid = arena.GetUniqueId(candidateIdx);
+                        if (!string.IsNullOrEmpty(uid) && unresolvedByUniqueId.Remove(uid, out var matchedUidKeys))
+                        {
+                            remaining--;
+                            for (var k = 0; k < matchedUidKeys.Count; k++)
+                            {
+                                var mk = matchedUidKeys[k];
+                                resolved.Add((mk, row, !primaryKey.IsEmpty && mk == primaryKey));
+                            }
+                        }
+
+                        if (unresolvedByUniqueId.Count > 0)
+                        {
+                            var ordinalUid = " #" + candidateIdx.ToString(CultureInfo.InvariantCulture);
+                            if (unresolvedByUniqueId.Remove(ordinalUid, out var matchedOrdKeys))
+                            {
+                                remaining--;
+                                for (var k = 0; k < matchedOrdKeys.Count; k++)
+                                {
+                                    var mk = matchedOrdKeys[k];
+                                    resolved.Add((mk, row, !primaryKey.IsEmpty && mk == primaryKey));
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            return -1;
+            return resolved;
+        }
+
+        private int[]? ComputePinnedVisibleRowIndicesLocked(IReadOnlyList<AssetItem> selectedItems)
+        {
+            if (selectedItems.Count == 0 || _visibleArenaCount <= 0)
+            {
+                return null;
+            }
+
+            var pinned = new List<int>(selectedItems.Count);
+            HashSet<AssetSelectionKey>? unresolvedKeys = null;
+            for (var i = 0; i < selectedItems.Count; i++)
+            {
+                var item = selectedItems[i];
+                var row = LocateVisibleArenaRowIndex(item);
+                if ((uint)row < (uint)_visibleArenaCount)
+                {
+                    pinned.Add(row);
+                }
+                else if (TryGetAssetSelectionKey(item, out var key))
+                {
+                    unresolvedKeys ??= new HashSet<AssetSelectionKey>();
+                    unresolvedKeys.Add(key);
+                }
+            }
+
+            if (unresolvedKeys != null)
+            {
+                var resolved = ResolveArenaVisibleRowsForKeysLocked(unresolvedKeys, default);
+                for (var i = 0; i < resolved.Count; i++)
+                {
+                    pinned.Add(resolved[i].VisibleRow);
+                }
+            }
+
+            return pinned.Count > 0 ? pinned.ToArray() : null;
+        }
+
+        private PendingCountsApply PrepareCountsAndSummaryLocked(bool useFormattedThousands = true)
+        {
+            var total = _isArenaMode ? _exportableArenaIndices.Count : _eagerExportableAssets.Count;
+            var visible = _isArenaMode ? _visibleArenaCount : _eagerVisibleAssets.Count;
+            var summary = useFormattedThousands || _isArenaMode
+                ? $"Showing {visible:N0} assets"
+                : $"Showing {visible} assets";
+
+            var totalChanged = _totalAssetCount != total;
+            var visibleChanged = _visibleAssetCount != visible;
+            var summaryChanged = !string.Equals(_statusSummary, summary, StringComparison.Ordinal);
+
+            _totalAssetCount = total;
+            _visibleAssetCount = visible;
+            _statusSummary = summary;
+            return new PendingCountsApply(totalChanged, visibleChanged, summaryChanged);
+        }
+
+        private void EmitPendingCountsApply(PendingCountsApply apply)
+        {
+            if (apply.TotalChanged)
+            {
+                OnPropertyChanged(nameof(TotalAssetCount));
+                OnPropertyChanged(nameof(ExportableAssetCount));
+            }
+            if (apply.VisibleChanged)
+            {
+                OnPropertyChanged(nameof(VisibleAssetCount));
+            }
+            if (apply.SummaryChanged)
+            {
+                OnPropertyChanged(nameof(StatusSummary));
+            }
+        }
+
+        private void EmitPendingVisibleApply(PendingVisibleApply apply)
+        {
+            if (Volatile.Read(ref _visibleApplyVersion) == apply.ApplyVersion)
+            {
+                if (apply.IsArena)
+                {
+                    VisibleItems.ReplaceWithProvider(
+                        apply.ArenaCount,
+                        apply.ArenaMaterializer!,
+                        apply.ArenaLruCapacity,
+                        apply.ArenaIndexLocator);
+
+                    if (apply.ResolvedArenaSelection != null)
+                    {
+                        var pinned = apply.ResolvedArenaSelection.Count > 0
+                            ? new int[apply.ResolvedArenaSelection.Count]
+                            : Array.Empty<int>();
+                        for (var i = 0; i < apply.ResolvedArenaSelection.Count; i++)
+                        {
+                            pinned[i] = apply.ResolvedArenaSelection[i].VisibleRow;
+                        }
+
+                        if (pinned.Length > 0)
+                        {
+                            VisibleItems.SetPinnedRows(pinned);
+                        }
+                        else
+                        {
+                            VisibleItems.ClearPinnedRows();
+                        }
+
+                        var materialized = new List<(AssetSelectionKey Key, AssetItem Item, bool IsPrimary)>(apply.ResolvedArenaSelection.Count);
+                        for (var i = 0; i < apply.ResolvedArenaSelection.Count; i++)
+                        {
+                            var entry = apply.ResolvedArenaSelection[i];
+                            if ((uint)entry.VisibleRow < (uint)VisibleItems.Count)
+                            {
+                                materialized.Add((entry.Key, VisibleItems[entry.VisibleRow], entry.IsPrimary));
+                            }
+                        }
+
+                        bool countChanged;
+                        lock (_uiApplyLock)
+                        {
+                            _selectedItems.Clear();
+                            _selectedKeys.Clear();
+                            _primarySelectedItem = null;
+                            _primarySelectedKey = default;
+                            for (var i = 0; i < materialized.Count; i++)
+                            {
+                                var entry = materialized[i];
+                                if (_selectedKeys.Add(entry.Key))
+                                {
+                                    _selectedItems.Add(entry.Item);
+                                }
+                                if (entry.IsPrimary)
+                                {
+                                    _primarySelectedItem = entry.Item;
+                                    _primarySelectedKey = entry.Key;
+                                }
+                            }
+
+                            if (_primarySelectedItem == null && _selectedItems.Count > 0)
+                            {
+                                _primarySelectedItem = _selectedItems[0];
+                                TryGetAssetSelectionKey(_primarySelectedItem, out _primarySelectedKey);
+                            }
+
+                            var nextCount = _selectedItems.Count;
+                            countChanged = _selectedAssetCount != nextCount;
+                            _selectedAssetCount = nextCount;
+                        }
+
+                        if (countChanged)
+                        {
+                            OnPropertyChanged(nameof(SelectedAssetCount));
+                        }
+                        OnPropertyChanged(nameof(SelectedItems));
+                        OnPropertyChanged(nameof(SelectedKeys));
+                        OnPropertyChanged(nameof(PrimarySelectedItem));
+                        OnPropertyChanged(nameof(PrimarySelectedKey));
+                    }
+                }
+                else
+                {
+                    VisibleItems.ClearPinnedRows();
+                    VisibleItems.ReplaceBacking(apply.EagerItems!);
+                    if (apply.EagerSelection is { } eagerSelection)
+                    {
+                        if (eagerSelection.CountChanged)
+                        {
+                            OnPropertyChanged(nameof(SelectedAssetCount));
+                        }
+                        OnPropertyChanged(nameof(SelectedItems));
+                        OnPropertyChanged(nameof(SelectedKeys));
+                        OnPropertyChanged(nameof(PrimarySelectedItem));
+                        OnPropertyChanged(nameof(PrimarySelectedKey));
+                    }
+                }
+            }
+
+            EmitPendingCountsApply(apply.Counts);
         }
 
         private void UpdateCountsAndSummary(bool useFormattedThousands = true)
         {
-            var total = _isArenaMode ? _exportableArenaIndices.Count : _eagerExportableAssets.Count;
-            var visible = _isArenaMode ? _visibleArenaCount : _eagerVisibleAssets.Count;
-            TotalAssetCount = total;
-            VisibleAssetCount = visible;
-            StatusSummary = useFormattedThousands || _isArenaMode
-                ? $"Showing {visible:N0} assets"
-                : $"Showing {visible} assets";
+            PendingCountsApply countsApply;
+            lock (_uiApplyLock)
+            {
+                countsApply = PrepareCountsAndSummaryLocked(useFormattedThousands);
+            }
+
+            EmitPendingCountsApply(countsApply);
+        }
+
+        private readonly record struct AssetClassIdentityKey(
+            int ClassID,
+            string Name,
+            string Namespace,
+            string Assembly,
+            string UnityVersion,
+            string SourceFile,
+            string SourceKind)
+        {
+            public static AssetClassIdentityKey From(AssetClassItem item)
+                => new(item.ClassID, item.Name, item.Namespace, item.Assembly, item.UnityVersion, item.SourceFile, item.SourceKind);
+        }
+
+        private readonly record struct PendingCountsApply(bool TotalChanged, bool VisibleChanged, bool SummaryChanged);
+
+        private readonly record struct PendingSelectionApply(bool CountChanged, int[]? PinnedRows);
+
+        private sealed record PendingClassApply(
+            bool NotifyAllAssetClasses,
+            IReadOnlyList<AssetClassItem>? FilteredClasses,
+            List<(AssetClassItem Target, AssetClassItem Source)>? CopyPairs,
+            bool StructureChanged,
+            bool UpdateSelectedClass,
+            AssetClassItem? NextSelectedClass);
+
+        private readonly record struct PendingArenaAppendResult(
+            PendingClassApply? ClassApply,
+            PendingVisibleApply? VisibleApply,
+            PendingCountsApply? CountsApply,
+            bool QueueSort);
+
+        private sealed record PendingVisibleApply(
+            long ApplyVersion,
+            bool IsArena,
+            List<AssetItem>? EagerItems,
+            PendingSelectionApply? EagerSelection,
+            int ArenaCount,
+            Func<int, AssetItem>? ArenaMaterializer,
+            int ArenaLruCapacity,
+            Func<AssetItem, int>? ArenaIndexLocator,
+            List<(AssetSelectionKey Key, int VisibleRow, bool IsPrimary)>? ResolvedArenaSelection,
+            PendingCountsApply Counts)
+        {
+            public static PendingVisibleApply ForEager(
+                long applyVersion,
+                List<AssetItem> eagerItems,
+                PendingSelectionApply? selection,
+                PendingCountsApply counts)
+                => new(applyVersion, false, eagerItems, selection, 0, null, 0, null, null, counts);
+
+            public static PendingVisibleApply ForArena(
+                long applyVersion,
+                int count,
+                Func<int, AssetItem> materializer,
+                int lruCapacity,
+                Func<AssetItem, int> indexLocator,
+                List<(AssetSelectionKey Key, int VisibleRow, bool IsPrimary)>? resolvedSelection,
+                PendingCountsApply counts)
+                => new(applyVersion, true, null, null, count, materializer, lruCapacity, indexLocator, resolvedSelection, counts);
         }
 
         public void Dispose()
@@ -2442,12 +3188,21 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ResetArenaState()
         {
+            bool arenaModeChanged;
+            PendingCountsApply countsApply;
             lock (_uiApplyLock)
             {
                 ResetArenaStateCore();
-                IsArenaMode = false;
-                UpdateCountsAndSummary();
+                arenaModeChanged = _isArenaMode;
+                _isArenaMode = false;
+                countsApply = PrepareCountsAndSummaryLocked();
             }
+
+            if (arenaModeChanged)
+            {
+                OnPropertyChanged(nameof(IsArenaMode));
+            }
+            EmitPendingCountsApply(countsApply);
         }
 
         private void ResetArenaStateCore()
@@ -2593,11 +3348,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void Reset()
         {
+            List<AssetItem> emptyVisible;
+            long applyVersion;
+            bool arenaModeChanged;
+            bool allTypesChanged;
+            bool hadClassFilterOverride;
+            bool searchChanged;
+            bool classSearchChanged;
+            bool sortColumnChanged;
+            bool sortAscendingChanged;
+            bool selectedAssetClassChanged;
+            bool selectedCountChanged;
+            bool refreshingChanged;
+            bool refreshingClassesChanged;
+            bool totalChanged;
+            bool visibleChanged;
+            bool summaryChanged;
+
             lock (_uiApplyLock)
             {
                 CancelPendingOperationsCore();
                 ResetArenaStateCore();
-                IsArenaMode = false;
+                arenaModeChanged = _isArenaMode;
+                _isArenaMode = false;
 
                 _eagerExportableAssets.Clear();
                 _eagerExportableAssets.TrimExcess();
@@ -2605,16 +3378,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 _eagerVisibleAssets.Clear();
                 _eagerVisibleAssets.TrimExcess();
                 _eagerVisibleAssets = new List<AssetItem>();
-                VisibleItems.BeginUpdate();
-                try
-                {
-                    VisibleItems.Clear();
-                    VisibleItems.ReplaceBacking(_eagerVisibleAssets);
-                }
-                finally
-                {
-                    VisibleItems.EndUpdate();
-                }
+                emptyVisible = _eagerVisibleAssets;
+                applyVersion = Interlocked.Increment(ref _visibleApplyVersion);
 
                 _lazyAssetItemsByHandleId.Clear();
                 _lazyAssetItemsByHandleId.TrimExcess();
@@ -2625,24 +3390,29 @@ namespace AssetStudio.Avalonia.ViewModels
                 _exportableAssetTypes.Clear();
                 _exportableAssetTypes.TrimExcess();
                 _exportableAssetTypes = new HashSet<ClassIDType>();
-                OnPropertyChanged(nameof(AvailableClassTypes));
 
                 _allAssetClasses.Clear();
                 _allAssetClasses.TrimExcess();
                 _allAssetClasses = new List<AssetClassItem>();
-                OnPropertyChanged(nameof(AllAssetClasses));
-                AssetClasses.Clear();
+                _lastAppliedClassFilterTrimmed = string.Empty;
+                selectedAssetClassChanged = _selectedAssetClass != null;
+                _selectedAssetClass = null;
 
                 _selectedClassTypes.Clear();
                 _selectedClassTypes.TrimExcess();
-                IsAllTypesSelected = true;
-                OnPropertyChanged(nameof(SelectedClassTypes));
+                allTypesChanged = !_isAllTypesSelected;
+                _isAllTypesSelected = true;
 
-                ClassFilterOverride = null;
-                SearchText = string.Empty;
-                ClassSearchText = string.Empty;
-                SortColumn = null;
-                SortAscending = true;
+                hadClassFilterOverride = _classFilterOverride != null;
+                _classFilterOverride = null;
+                searchChanged = _searchText.Length != 0;
+                _searchText = string.Empty;
+                classSearchChanged = _classSearchText.Length != 0;
+                _classSearchText = string.Empty;
+                sortColumnChanged = _sortColumn != null;
+                _sortColumn = null;
+                sortAscendingChanged = !_sortAscending;
+                _sortAscending = true;
 
                 _selectedItems.Clear();
                 _selectedItems.TrimExcess();
@@ -2650,18 +3420,70 @@ namespace AssetStudio.Avalonia.ViewModels
                 _selectedKeys.TrimExcess();
                 _primarySelectedItem = null;
                 _primarySelectedKey = default;
-                SelectedAssetCount = 0;
-                OnPropertyChanged(nameof(SelectedItems));
-                OnPropertyChanged(nameof(SelectedKeys));
-                OnPropertyChanged(nameof(PrimarySelectedItem));
-                OnPropertyChanged(nameof(PrimarySelectedKey));
+                selectedCountChanged = _selectedAssetCount != 0;
+                _selectedAssetCount = 0;
 
-                IsRefreshing = false;
-                IsRefreshingClasses = false;
-                TotalAssetCount = 0;
-                VisibleAssetCount = 0;
-                StatusSummary = "Ready";
+                refreshingChanged = _isRefreshing;
+                _isRefreshing = false;
+                refreshingClassesChanged = _isRefreshingClasses;
+                _isRefreshingClasses = false;
+                totalChanged = _totalAssetCount != 0;
+                _totalAssetCount = 0;
+                visibleChanged = _visibleAssetCount != 0;
+                _visibleAssetCount = 0;
+                summaryChanged = !string.Equals(_statusSummary, "Ready", StringComparison.Ordinal);
+                _statusSummary = "Ready";
             }
+
+            if (Volatile.Read(ref _visibleApplyVersion) == applyVersion)
+            {
+                VisibleItems.BeginUpdate();
+                try
+                {
+                    VisibleItems.Clear();
+                    VisibleItems.ReplaceBacking(emptyVisible);
+                }
+                finally
+                {
+                    VisibleItems.EndUpdate();
+                }
+            }
+
+            if (arenaModeChanged) OnPropertyChanged(nameof(IsArenaMode));
+            OnPropertyChanged(nameof(AvailableClassTypes));
+            OnPropertyChanged(nameof(AllAssetClasses));
+            if (AssetClasses.Count > 0) AssetClasses.Clear();
+            if (selectedAssetClassChanged) OnPropertyChanged(nameof(SelectedAssetClass));
+            if (allTypesChanged) OnPropertyChanged(nameof(IsAllTypesSelected));
+            OnPropertyChanged(nameof(SelectedClassTypes));
+            if (hadClassFilterOverride)
+            {
+                OnPropertyChanged(nameof(ClassFilterOverride));
+                OnPropertyChanged(nameof(HasClassFilterOverride));
+                OnPropertyChanged(nameof(ClassFilterButtonText));
+            }
+            if (searchChanged) OnPropertyChanged(nameof(SearchText));
+            if (classSearchChanged) OnPropertyChanged(nameof(ClassSearchText));
+            if (sortColumnChanged) OnPropertyChanged(nameof(SortColumn));
+            if (sortAscendingChanged)
+            {
+                OnPropertyChanged(nameof(SortAscending));
+                OnPropertyChanged(nameof(SortDescending));
+            }
+            if (selectedCountChanged) OnPropertyChanged(nameof(SelectedAssetCount));
+            OnPropertyChanged(nameof(SelectedItems));
+            OnPropertyChanged(nameof(SelectedKeys));
+            OnPropertyChanged(nameof(PrimarySelectedItem));
+            OnPropertyChanged(nameof(PrimarySelectedKey));
+            if (refreshingChanged) OnPropertyChanged(nameof(IsRefreshing));
+            if (refreshingClassesChanged) OnPropertyChanged(nameof(IsRefreshingClasses));
+            if (totalChanged)
+            {
+                OnPropertyChanged(nameof(TotalAssetCount));
+                OnPropertyChanged(nameof(ExportableAssetCount));
+            }
+            if (visibleChanged) OnPropertyChanged(nameof(VisibleAssetCount));
+            if (summaryChanged) OnPropertyChanged(nameof(StatusSummary));
         }
     }
 }

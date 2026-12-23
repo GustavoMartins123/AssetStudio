@@ -461,8 +461,24 @@ public partial class MainWindow
         if (MeshMaterialBlueLabel != null) MeshMaterialBlueLabel.Text = display.BlueLabel;
         if (MeshMaterialColorSwatch != null)
         {
-            MeshMaterialColorSwatch.Background = new SolidColorBrush(
-                global::Avalonia.Media.Color.FromArgb(255, display.SwatchR, display.SwatchG, display.SwatchB));
+            var swatchColor = global::Avalonia.Media.Color.FromArgb(255, display.SwatchR, display.SwatchG, display.SwatchB);
+            if (_uiVirtualizationState.MeshMaterialColorSwatchBrush == null)
+            {
+                _uiVirtualizationState.MeshMaterialColorSwatchBrush = new SolidColorBrush(swatchColor);
+                MeshMaterialColorSwatch.Background = _uiVirtualizationState.MeshMaterialColorSwatchBrush;
+            }
+            else
+            {
+                if (_uiVirtualizationState.MeshMaterialColorSwatchBrush.Color != swatchColor)
+                {
+                    _uiVirtualizationState.MeshMaterialColorSwatchBrush.Color = swatchColor;
+                }
+
+                if (!ReferenceEquals(MeshMaterialColorSwatch.Background, _uiVirtualizationState.MeshMaterialColorSwatchBrush))
+                {
+                    MeshMaterialColorSwatch.Background = _uiVirtualizationState.MeshMaterialColorSwatchBrush;
+                }
+            }
         }
     }
 }

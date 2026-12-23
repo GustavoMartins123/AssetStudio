@@ -21,8 +21,21 @@ public sealed partial class PreviewSessionViewModel
     private readonly AsyncPreviewRequestCoordinator _fallbackReferenceFilterCoordinator = new();
     private AssetReferenceBrowser? _referenceBrowser;
     private AssetReferencePages? _referencePages;
+    private string? _referenceBrowserAssetKey;
+    private string? _referenceBrowserSessionKey;
+    private string? _lastCompletedReferencesFilterText;
+    private ReferencesTypeFilter _lastCompletedReferencesTypeFilter;
     private int? _pendingIncomingOffset;
     private int? _pendingOutgoingOffset;
+    private bool _hasNotifiedPageState;
+    private bool _lastHasIncomingPages;
+    private bool _lastHasOutgoingPages;
+    private bool _lastCanPreviousIncoming;
+    private bool _lastCanNextIncoming;
+    private bool _lastCanPreviousOutgoing;
+    private bool _lastCanNextOutgoing;
+    private int _lastTotalIncomingCount;
+    private int _lastTotalOutgoingCount;
     private AsyncRelayCommand? _previousIncomingPageCommand;
     private AsyncRelayCommand? _nextIncomingPageCommand;
     private AsyncRelayCommand? _previousOutgoingPageCommand;
@@ -75,18 +88,133 @@ public sealed partial class PreviewSessionViewModel
 
     private void NotifyPageState()
     {
-        OnPropertyChanged(nameof(HasIncomingPages));
-        OnPropertyChanged(nameof(HasOutgoingPages));
-        OnPropertyChanged(nameof(CanPreviousIncoming));
-        OnPropertyChanged(nameof(CanNextIncoming));
-        OnPropertyChanged(nameof(CanPreviousOutgoing));
-        OnPropertyChanged(nameof(CanNextOutgoing));
-        OnPropertyChanged(nameof(TotalReferencedByCount));
-        OnPropertyChanged(nameof(TotalReferencesCount));
-        _previousIncomingPageCommand?.NotifyCanExecuteChanged();
-        _nextIncomingPageCommand?.NotifyCanExecuteChanged();
-        _previousOutgoingPageCommand?.NotifyCanExecuteChanged();
-        _nextOutgoingPageCommand?.NotifyCanExecuteChanged();
+        var hasIncomingPages = HasIncomingPages;
+        var hasOutgoingPages = HasOutgoingPages;
+        var canPrevIncoming = CanPreviousIncoming;
+        var canNextIncoming = CanNextIncoming;
+        var canPrevOutgoing = CanPreviousOutgoing;
+        var canNextOutgoing = CanNextOutgoing;
+        var totalIncoming = TotalReferencedByCount;
+        var totalOutgoing = TotalReferencesCount;
+
+        var first = !_hasNotifiedPageState;
+        _hasNotifiedPageState = true;
+
+        var incomingCommandsChanged = first || canPrevIncoming != _lastCanPreviousIncoming || canNextIncoming != _lastCanNextIncoming;
+        var outgoingCommandsChanged = first || canPrevOutgoing != _lastCanPreviousOutgoing || canNextOutgoing != _lastCanNextOutgoing;
+
+        if (first || hasIncomingPages != _lastHasIncomingPages)
+        {
+            _lastHasIncomingPages = hasIncomingPages;
+            OnPropertyChanged(nameof(HasIncomingPages));
+        }
+
+        if (first || hasOutgoingPages != _lastHasOutgoingPages)
+        {
+            _lastHasOutgoingPages = hasOutgoingPages;
+            OnPropertyChanged(nameof(HasOutgoingPages));
+        }
+
+        if (first || canPrevIncoming != _lastCanPreviousIncoming)
+        {
+            _lastCanPreviousIncoming = canPrevIncoming;
+            OnPropertyChanged(nameof(CanPreviousIncoming));
+        }
+
+        if (first || canNextIncoming != _lastCanNextIncoming)
+        {
+            _lastCanNextIncoming = canNextIncoming;
+            OnPropertyChanged(nameof(CanNextIncoming));
+        }
+
+        if (first || canPrevOutgoing != _lastCanPreviousOutgoing)
+        {
+            _lastCanPreviousOutgoing = canPrevOutgoing;
+            OnPropertyChanged(nameof(CanPreviousOutgoing));
+        }
+
+        if (first || canNextOutgoing != _lastCanNextOutgoing)
+        {
+            _lastCanNextOutgoing = canNextOutgoing;
+            OnPropertyChanged(nameof(CanNextOutgoing));
+        }
+
+        if (first || totalIncoming != _lastTotalIncomingCount)
+        {
+            _lastTotalIncomingCount = totalIncoming;
+            OnPropertyChanged(nameof(TotalReferencedByCount));
+        }
+
+        if (first || totalOutgoing != _lastTotalOutgoingCount)
+        {
+            _lastTotalOutgoingCount = totalOutgoing;
+            OnPropertyChanged(nameof(TotalReferencesCount));
+        }
+
+        if (incomingCommandsChanged)
+        {
+            _previousIncomingPageCommand?.NotifyCanExecuteChanged();
+            _nextIncomingPageCommand?.NotifyCanExecuteChanged();
+        }
+
+        if (outgoingCommandsChanged)
+        {
+            _previousOutgoingPageCommand?.NotifyCanExecuteChanged();
+            _nextOutgoingPageCommand?.NotifyCanExecuteChanged();
+        }
+    }
+
+    private void SuspendReferencesForHiddenTab()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
+        CancelCoordinatorSafely(_referencePageCoordinator);
+        CancelCoordinatorSafely(_referencesCoordinator);
+        _pendingIncomingOffset = null;
+        _pendingOutgoingOffset = null;
+        IsReferencesLoading = false;
+    }
+
+    internal bool TryReusePreservedReferenceBrowser(
+        string? assetUniqueId,
+        string? sessionKey,
+        string filter,
+        ReferencesTypeFilter type,
+        out long requestId)
+    {
+        requestId = 0;
+        if (IsDisposed
+            || _referenceBrowser == null
+            || _referencePages == null
+            || string.IsNullOrEmpty(assetUniqueId)
+            || !string.Equals(_referenceBrowserAssetKey, assetUniqueId, StringComparison.Ordinal)
+            || !string.Equals(_referenceBrowserSessionKey ?? string.Empty, sessionKey ?? string.Empty, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        requestId = _referencesCoordinator.CurrentRequestId;
+        if (requestId == 0)
+        {
+            return false;
+        }
+
+        IsReferencesLoading = false;
+        if (!string.Equals(filter, _lastCompletedReferencesFilterText, StringComparison.Ordinal)
+            || type != _lastCompletedReferencesTypeFilter)
+        {
+            AsyncTaskObserver.Observe(LoadReferencePagesAsync(0, 0), "reload-preserved-reference-pages");
+        }
+        else
+        {
+            NotifyPageState();
+        }
+
+        return true;
     }
 
     private void CloseReferenceBrowser()
@@ -98,6 +226,10 @@ public sealed partial class PreviewSessionViewModel
         _referenceBrowser?.Dispose();
         _referenceBrowser = null;
         _referencePages = null;
+        _referenceBrowserAssetKey = null;
+        _referenceBrowserSessionKey = null;
+        _lastCompletedReferencesFilterText = null;
+        _lastCompletedReferencesTypeFilter = ReferencesTypeFilter.All;
         if (hadState)
             NotifyPageState();
     }
@@ -105,15 +237,22 @@ public sealed partial class PreviewSessionViewModel
     // Called on the UI thread once the new graph and its first pages are ready.
     internal bool CompleteReferenceBrowserRequest(long requestId, AssetReferenceBrowser browser,
         AssetReferencePages pages, string initialFilter, ReferencesTypeFilter initialType)
+        => CompleteReferenceBrowserRequest(requestId, browser, pages, initialFilter, initialType, assetUniqueId: null, sessionKey: null);
+
+    internal bool CompleteReferenceBrowserRequest(long requestId, AssetReferenceBrowser browser,
+        AssetReferencePages pages, string initialFilter, ReferencesTypeFilter initialType,
+        string? assetUniqueId, string? sessionKey)
     {
         if (!_referencesCoordinator.IsCurrent(requestId))
             return false;
         CancelCoordinatorSafely(_fallbackReferenceFilterCoordinator);
         _referenceBrowser = browser;
+        _referenceBrowserAssetKey = assetUniqueId;
+        _referenceBrowserSessionKey = sessionKey;
         if (initialFilter != ReferencesFilterText || initialType != ActiveReferencesTypeFilter)
             AsyncTaskObserver.Observe(LoadReferencePagesAsync(0, 0), "load-reference-pages");
         else
-            ShowReferencePages(pages);
+            ShowReferencePages(pages, initialFilter, initialType);
         return true;
     }
 
@@ -187,7 +326,7 @@ public sealed partial class PreviewSessionViewModel
                     || !ReferenceEquals(browser, _referenceBrowser))
                     return;
                 IsReferencesLoading = true;
-                SelectedReferenceItem = null;
+                ClearSelectedReferenceItemsCore();
                 NotifyPageState();
             });
 
@@ -203,7 +342,7 @@ public sealed partial class PreviewSessionViewModel
                 if (IsCoordinatorCurrent(_referencePageCoordinator, pageId, token)
                     && IsCoordinatorCurrent(_referencesCoordinator, requestId)
                     && ReferenceEquals(browser, _referenceBrowser))
-                    ShowReferencePages(pages);
+                    ShowReferencePages(pages, filter, type);
             });
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -282,7 +421,7 @@ public sealed partial class PreviewSessionViewModel
                 if (!IsFallbackFilterCurrent(filterId, requestId, incoming, outgoing, token))
                     return;
                 IsReferencesLoading = true;
-                SelectedReferenceItem = null;
+                ClearSelectedReferenceItemsCore();
             });
 
             var projection = await Task.Run(
@@ -334,15 +473,17 @@ public sealed partial class PreviewSessionViewModel
             && ReferenceEquals(outgoing, _allReferences);
     }
 
-    private void ShowReferencePages(AssetReferencePages pages)
+    private void ShowReferencePages(AssetReferencePages pages, string completedFilter, ReferencesTypeFilter completedType)
     {
         _pendingIncomingOffset = null;
         _pendingOutgoingOffset = null;
         _referencePages = pages;
+        _lastCompletedReferencesFilterText = completedFilter;
+        _lastCompletedReferencesTypeFilter = completedType;
         var incoming = pages.Incoming;
         var outgoing = pages.Outgoing;
         var projection = PreviewSessionFormattingService.BuildPagedReferencesProjection(pages);
-        SelectedReferenceItem = null;
+        ClearSelectedReferenceItemsCore();
         FilteredReferencedByItems.ReplaceAll(incoming.Items);
         FilteredReferencesItems.ReplaceAll(outgoing.Items);
         HasReferencedByItems = incoming.Items.Count != 0;

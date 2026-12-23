@@ -22,73 +22,63 @@ public enum AssetGalleryTileSize
     Large = 164
 }
 
-public sealed class AssetGalleryCardViewModel : ViewModelBase
+public sealed class AssetGalleryCardViewModel : ViewModelBase, IDisposable
 {
+    private AssetItem _item;
     private byte[]? _thumbnailPngBytes;
+    private object? _decodedBitmap;
+    private Action<object?>? _bitmapDisposer;
     private string _subtitle;
     private string? _swatchHex;
+    private double _cardWidth;
+    private double _thumbHeight;
     private bool _isSelected;
+    private bool _isHydrated;
+    private bool _disposed;
 
     public AssetGalleryCardViewModel(
         AssetItem item,
         string uniqueKey,
         double cardWidth,
         double thumbHeight,
-        bool isSelected)
+        bool isSelected,
+        Action<object?>? bitmapDisposer = null)
     {
-        Item = item ?? throw new ArgumentNullException(nameof(item));
+        _item = item ?? throw new ArgumentNullException(nameof(item));
         UniqueKey = uniqueKey;
         DisplayName = !string.IsNullOrWhiteSpace(item.Name) ? item.Name : $"{item.DisplayType} #{item.PathID}";
         AssetType = item.Type;
         var (badge, accent) = AssetGalleryThumbnailCache.GetTypeVisualBadge(item.Type);
         TypeBadge = badge;
         TypeAccentHex = accent;
-        CardWidth = cardWidth;
-        ThumbHeight = thumbHeight;
+        _cardWidth = cardWidth;
+        _thumbHeight = thumbHeight;
         _isSelected = isSelected;
+        _bitmapDisposer = bitmapDisposer;
         _subtitle = FormatDefaultSubtitle(item);
         TooltipText = $"{DisplayName}\nType: {item.DisplayType}\nPathID: {item.PathID}\nSize: {FormatSize(item.FullSize)}";
     }
 
-    public AssetItem Item { get; }
+    public AssetItem Item => _item;
     public string UniqueKey { get; }
     public string DisplayName { get; }
     public ClassIDType AssetType { get; }
     public string TypeBadge { get; }
     public string TypeAccentHex { get; }
-    public double CardWidth { get; }
-    public double ThumbHeight { get; }
+    public double CardWidth => _cardWidth;
+    public double ThumbHeight => _thumbHeight;
     public string TooltipText { get; }
 
-    public byte[]? ThumbnailPngBytes
-    {
-        get => _thumbnailPngBytes;
-        private set
-        {
-            if (SetProperty(ref _thumbnailPngBytes, value))
-            {
-                OnPropertyChanged(nameof(HasThumbnail));
-                OnPropertyChanged(nameof(HasSwatch));
-                OnPropertyChanged(nameof(ShowPlaceholderBadge));
-            }
-        }
-    }
+    public byte[]? ThumbnailPngBytes => _thumbnailPngBytes;
 
-    public bool HasThumbnail => _thumbnailPngBytes is { Length: > 0 };
+    public object? DecodedBitmap => _decodedBitmap;
+
+    public bool HasThumbnail => _decodedBitmap != null || _thumbnailPngBytes is { Length: > 0 };
     public bool HasSwatch => !string.IsNullOrWhiteSpace(_swatchHex) && !HasThumbnail;
     public bool ShowPlaceholderBadge => !HasThumbnail;
+    public bool IsHydrated => _isHydrated || HasThumbnail || HasSwatch;
 
-    public string? SwatchHex
-    {
-        get => _swatchHex;
-        private set
-        {
-            if (SetProperty(ref _swatchHex, value))
-            {
-                OnPropertyChanged(nameof(HasSwatch));
-            }
-        }
-    }
+    public string? SwatchHex => _swatchHex;
 
     public string Subtitle
     {
@@ -102,24 +92,182 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase
         set => SetProperty(ref _isSelected, value);
     }
 
+    internal void UpdateItem(AssetItem item)
+    {
+        _item = item ?? throw new ArgumentNullException(nameof(item));
+    }
+
+    internal void UpdateDimensions(double cardWidth, double thumbHeight)
+    {
+        SetProperty(ref _cardWidth, cardWidth, nameof(CardWidth));
+        SetProperty(ref _thumbHeight, thumbHeight, nameof(ThumbHeight));
+    }
+
+    public void SetBitmapDisposer(Action<object?>? disposer)
+    {
+        _bitmapDisposer = disposer;
+    }
+
+    public void MarkHydrated()
+    {
+        _isHydrated = true;
+    }
+
     public void ApplyHydratedThumbnail(
         byte[]? pngBytes,
         string? subtitle,
         string? swatchHex)
+        => ApplyHydratedThumbnail(pngBytes, subtitle, swatchHex, decodedBitmap: null);
+
+    public void ApplyHydratedThumbnail(
+        byte[]? pngBytes,
+        string? subtitle,
+        string? swatchHex,
+        object? decodedBitmap)
     {
-        if (pngBytes is { Length: > 0 })
+        if (_disposed)
         {
-            ThumbnailPngBytes = pngBytes;
+            DisposeBitmapObject(decodedBitmap);
+            return;
         }
 
-        if (!string.IsNullOrWhiteSpace(subtitle))
+        var prevHasThumbnail = HasThumbnail;
+        var prevHasSwatch = HasSwatch;
+        var prevShowPlaceholder = ShowPlaceholderBadge;
+
+        var bytesChanged = false;
+        var bitmapChanged = false;
+        var subtitleChanged = false;
+        var swatchChanged = false;
+        object? oldBitmapToDispose = null;
+
+        if (pngBytes is { Length: > 0 } && !ReferenceEquals(_thumbnailPngBytes, pngBytes))
         {
-            Subtitle = subtitle!;
+            _thumbnailPngBytes = pngBytes;
+            bytesChanged = true;
         }
 
-        if (!string.IsNullOrWhiteSpace(swatchHex))
+        if (decodedBitmap != null && !ReferenceEquals(_decodedBitmap, decodedBitmap))
         {
-            SwatchHex = swatchHex;
+            oldBitmapToDispose = _decodedBitmap;
+            _decodedBitmap = decodedBitmap;
+            bitmapChanged = true;
+        }
+
+        var nextHasThumbnail = HasThumbnail;
+
+        if (!string.IsNullOrWhiteSpace(subtitle) && !string.Equals(_subtitle, subtitle, StringComparison.Ordinal))
+        {
+            _subtitle = subtitle!;
+            subtitleChanged = true;
+        }
+
+        if (!nextHasThumbnail && !string.IsNullOrWhiteSpace(swatchHex) && !string.Equals(_swatchHex, swatchHex, StringComparison.Ordinal))
+        {
+            _swatchHex = swatchHex;
+            swatchChanged = true;
+        }
+
+        _isHydrated = true;
+
+        if (bytesChanged)
+        {
+            OnPropertyChanged(nameof(ThumbnailPngBytes));
+        }
+
+        if (bitmapChanged)
+        {
+            OnPropertyChanged(nameof(DecodedBitmap));
+        }
+
+        if (subtitleChanged)
+        {
+            OnPropertyChanged(nameof(Subtitle));
+        }
+
+        if (swatchChanged)
+        {
+            OnPropertyChanged(nameof(SwatchHex));
+        }
+
+        if (nextHasThumbnail != prevHasThumbnail)
+        {
+            OnPropertyChanged(nameof(HasThumbnail));
+        }
+
+        if (HasSwatch != prevHasSwatch)
+        {
+            OnPropertyChanged(nameof(HasSwatch));
+        }
+
+        if (ShowPlaceholderBadge != prevShowPlaceholder)
+        {
+            OnPropertyChanged(nameof(ShowPlaceholderBadge));
+        }
+
+        if (oldBitmapToDispose != null)
+        {
+            DisposeBitmapObject(oldBitmapToDispose);
+        }
+    }
+
+    public void ReleaseDecodedBitmap()
+    {
+        var oldBitmap = _decodedBitmap;
+        if (oldBitmap == null)
+        {
+            return;
+        }
+
+        var prevHasThumbnail = HasThumbnail;
+        var prevHasSwatch = HasSwatch;
+        var prevShowPlaceholder = ShowPlaceholderBadge;
+        _decodedBitmap = null;
+
+        OnPropertyChanged(nameof(DecodedBitmap));
+        if (HasThumbnail != prevHasThumbnail)
+        {
+            OnPropertyChanged(nameof(HasThumbnail));
+        }
+
+        if (HasSwatch != prevHasSwatch)
+        {
+            OnPropertyChanged(nameof(HasSwatch));
+        }
+
+        if (ShowPlaceholderBadge != prevShowPlaceholder)
+        {
+            OnPropertyChanged(nameof(ShowPlaceholderBadge));
+        }
+
+        DisposeBitmapObject(oldBitmap);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        ReleaseDecodedBitmap();
+        _disposed = true;
+    }
+
+    private void DisposeBitmapObject(object? bitmap)
+    {
+        if (bitmap == null)
+        {
+            return;
+        }
+
+        if (_bitmapDisposer != null)
+        {
+            _bitmapDisposer(bitmap);
+        }
+        else if (bitmap is IDisposable disposable)
+        {
+            disposable.Dispose();
         }
     }
 
@@ -156,35 +304,49 @@ public sealed class AssetGalleryRowViewModel
 
 /// <summary>
 /// Row-virtualized <see cref="IList"/> adapter over <see cref="VirtualAssetList"/> for the Asset List visual gallery.
-/// Only materializes the rows currently requested by the virtualizing list host, keeping a tiny bounded
-/// row cache so projects with hundreds of thousands of assets scroll smoothly with minimal RAM.
+/// Only materializes the rows currently requested by the virtualizing list host, keeping a bounded
+/// adaptive row cache and reusing card view models across column-count reflows.
 /// </summary>
-public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalleryRowViewModel>, INotifyCollectionChanged, INotifyPropertyChanged
+public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalleryRowViewModel>, INotifyCollectionChanged, INotifyPropertyChanged, IDisposable
 {
-    private const int MaxCachedRows = 48;
+    private const int DefaultMaxCachedRows = 48;
+    private const int MinCachedRows = 4;
+
+    private static readonly PropertyChangedEventArgs CountChangedArgs = new(nameof(Count));
+    private static readonly PropertyChangedEventArgs IndexerChangedArgs = new("Item[]");
+    private static readonly NotifyCollectionChangedEventArgs ResetChangedArgs = new(NotifyCollectionChangedAction.Reset);
 
     private readonly VirtualAssetList _source;
     private readonly Func<AssetItem, string> _keySelector;
     private readonly Func<AssetItem, bool> _isSelectedSelector;
     private readonly Action<AssetGalleryCardViewModel>? _onCardCreated;
+    private readonly Action<AssetGalleryCardViewModel>? _onCardEvicted;
+    private readonly Action<object?>? _bitmapDisposer;
 
+    private int _maxCachedRows = DefaultMaxCachedRows;
     private int _columnsPerRow = 3;
     private double _cardWidth = (double)AssetGalleryTileSize.Medium;
     private double _thumbHeight = 82.0;
 
-    private readonly Dictionary<int, LinkedListNode<(int RowIndex, AssetGalleryRowViewModel Row)>> _rowCache = new(MaxCachedRows);
+    private readonly Dictionary<int, LinkedListNode<(int RowIndex, AssetGalleryRowViewModel Row)>> _rowCache = new(DefaultMaxCachedRows);
     private readonly LinkedList<(int RowIndex, AssetGalleryRowViewModel Row)> _rowLru = new();
+    private readonly Dictionary<string, AssetGalleryCardViewModel> _cardReusePool = new(StringComparer.Ordinal);
+    private bool _disposed;
 
     public VirtualAssetGalleryRowList(
         VirtualAssetList source,
         Func<AssetItem, string> keySelector,
         Func<AssetItem, bool> isSelectedSelector,
-        Action<AssetGalleryCardViewModel>? onCardCreated = null)
+        Action<AssetGalleryCardViewModel>? onCardCreated = null,
+        Action<AssetGalleryCardViewModel>? onCardEvicted = null,
+        Action<object?>? bitmapDisposer = null)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _keySelector = keySelector ?? throw new ArgumentNullException(nameof(keySelector));
         _isSelectedSelector = isSelectedSelector ?? throw new ArgumentNullException(nameof(isSelectedSelector));
         _onCardCreated = onCardCreated;
+        _onCardEvicted = onCardEvicted;
+        _bitmapDisposer = bitmapDisposer;
         _source.CollectionChanged += OnSourceCollectionChanged;
     }
 
@@ -194,6 +356,7 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
     public int ColumnsPerRow => _columnsPerRow;
     public double CardWidth => _cardWidth;
     public double ThumbHeight => _thumbHeight;
+    public int MaxCachedRows => _maxCachedRows;
 
     public int Count
     {
@@ -232,22 +395,33 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
             {
                 var item = _source[i];
                 var key = _keySelector(item);
-                var card = new AssetGalleryCardViewModel(
-                    item,
-                    key,
-                    _cardWidth,
-                    _thumbHeight,
-                    _isSelectedSelector(item));
-                _onCardCreated?.Invoke(card);
+                AssetGalleryCardViewModel card;
+                if (_cardReusePool.Remove(key, out var reused))
+                {
+                    reused.UpdateItem(item);
+                    reused.UpdateDimensions(_cardWidth, _thumbHeight);
+                    reused.IsSelected = _isSelectedSelector(item);
+                    card = reused;
+                }
+                else
+                {
+                    card = new AssetGalleryCardViewModel(
+                        item,
+                        key,
+                        _cardWidth,
+                        _thumbHeight,
+                        _isSelectedSelector(item),
+                        _bitmapDisposer);
+                    _onCardCreated?.Invoke(card);
+                }
+
                 cards.Add(card);
             }
 
             var row = new AssetGalleryRowViewModel(rowIndex, cards);
-            if (_rowCache.Count >= MaxCachedRows && _rowLru.Last != null)
+            while (_rowCache.Count >= _maxCachedRows && _rowLru.Last != null)
             {
-                var victim = _rowLru.Last;
-                _rowLru.RemoveLast();
-                _rowCache.Remove(victim.Value.RowIndex);
+                EvictLastRow();
             }
 
             var node = new LinkedListNode<(int, AssetGalleryRowViewModel)>((rowIndex, row));
@@ -257,9 +431,18 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
         }
     }
 
+    public void ConfigureCacheCapacity(int maxCachedRows)
+    {
+        _maxCachedRows = Math.Max(MinCachedRows, maxCachedRows);
+        while (_rowCache.Count > _maxCachedRows && _rowLru.Last != null)
+        {
+            EvictLastRow();
+        }
+    }
+
     public void UpdateLayout(int columnsPerRow, double cardWidth, double thumbHeight)
     {
-        int clampedCols = Math.Clamp(columnsPerRow, 1, 16);
+        int clampedCols = Math.Max(1, columnsPerRow);
         if (_columnsPerRow == clampedCols
             && Math.Abs(_cardWidth - cardWidth) < 0.5
             && Math.Abs(_thumbHeight - thumbHeight) < 0.5)
@@ -270,7 +453,22 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
         _columnsPerRow = clampedCols;
         _cardWidth = cardWidth;
         _thumbHeight = thumbHeight;
-        ResetRows();
+        ResetRows(preserveCardsForReflow: true);
+    }
+
+    public void TrimReusePool()
+    {
+        if (_cardReusePool.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var card in _cardReusePool.Values)
+        {
+            EvictCard(card);
+        }
+
+        _cardReusePool.Clear();
     }
 
     public void SyncSelectionStates()
@@ -298,25 +496,129 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
         }
     }
 
-    public void ResetRows()
+    public void ResetRows() => ResetRows(preserveCardsForReflow: false);
+
+    public void ResetRows(bool preserveCardsForReflow)
     {
+        List<AssetGalleryCardViewModel>? cardsToEvict = null;
+        if (preserveCardsForReflow)
+        {
+            foreach (var entry in _rowLru)
+            {
+                var cards = entry.Row.Cards;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    var card = cards[i];
+                    if (!_cardReusePool.TryAdd(card.UniqueKey, card))
+                    {
+                        cardsToEvict ??= new List<AssetGalleryCardViewModel>();
+                        cardsToEvict.Add(card);
+                    }
+                }
+            }
+        }
+        else
+        {
+            cardsToEvict = CollectAllCachedCards();
+        }
+
         _rowCache.Clear();
         _rowLru.Clear();
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Count)));
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("Item[]"));
-        CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        PropertyChanged?.Invoke(this, CountChangedArgs);
+        PropertyChanged?.Invoke(this, IndexerChangedArgs);
+        CollectionChanged?.Invoke(this, ResetChangedArgs);
+
+        if (cardsToEvict != null)
+        {
+            for (int i = 0; i < cardsToEvict.Count; i++)
+            {
+                EvictCard(cardsToEvict[i]);
+            }
+        }
     }
 
     public void Detach()
     {
         _source.CollectionChanged -= OnSourceCollectionChanged;
+        var cardsToEvict = CollectAllCachedCards();
         _rowCache.Clear();
         _rowLru.Clear();
+        if (cardsToEvict != null)
+        {
+            for (int i = 0; i < cardsToEvict.Count; i++)
+            {
+                EvictCard(cardsToEvict[i]);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Detach();
+    }
+
+    private void EvictLastRow()
+    {
+        var victim = _rowLru.Last;
+        if (victim == null)
+        {
+            return;
+        }
+
+        _rowLru.RemoveLast();
+        _rowCache.Remove(victim.Value.RowIndex);
+        var cards = victim.Value.Row.Cards;
+        for (int i = 0; i < cards.Count; i++)
+        {
+            EvictCard(cards[i]);
+        }
+    }
+
+    private List<AssetGalleryCardViewModel>? CollectAllCachedCards()
+    {
+        List<AssetGalleryCardViewModel>? collected = null;
+        foreach (var entry in _rowLru)
+        {
+            var cards = entry.Row.Cards;
+            if (cards.Count > 0)
+            {
+                collected ??= new List<AssetGalleryCardViewModel>();
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    collected.Add(cards[i]);
+                }
+            }
+        }
+
+        if (_cardReusePool.Count > 0)
+        {
+            collected ??= new List<AssetGalleryCardViewModel>(_cardReusePool.Count);
+            foreach (var card in _cardReusePool.Values)
+            {
+                collected.Add(card);
+            }
+
+            _cardReusePool.Clear();
+        }
+
+        return collected;
+    }
+
+    private void EvictCard(AssetGalleryCardViewModel card)
+    {
+        _onCardEvicted?.Invoke(card);
+        card.Dispose();
     }
 
     private void OnSourceCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        ResetRows();
+        ResetRows(preserveCardsForReflow: false);
     }
 
     // IList explicit implementation for virtualizing panel compatibility

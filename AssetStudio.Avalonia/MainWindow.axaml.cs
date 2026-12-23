@@ -913,6 +913,17 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private async Task CopyMonoBehaviourJsonCommandHandlerAsync()
     {
         var json = PreviewSession.MonoBehaviourFullJsonText;
+        if (string.IsNullOrEmpty(json) && PreviewSession.HasDeferredMonoBehaviourJson)
+        {
+            var materialized = await PreviewSession.EnsureMonoBehaviourJsonMaterializedAsync();
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+
+            json = materialized.FullText;
+        }
+
         if (!string.IsNullOrEmpty(json) && await ViewModel.DialogService.CopyTextToClipboardAsync(json))
         {
             StatusStripUpdate("Copied MonoBehaviour JSON to clipboard.");
@@ -1577,6 +1588,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             Interlocked.Exchange(ref _meshPreviewCoordinator, null)?.Dispose();
             Interlocked.Exchange(ref _scene3DCoordinator, null)?.Dispose();
             TeardownWorkspaceUx();
+            DetachAssetListScrollViewer();
+            DetachAssetClassesScrollViewer();
+            _uiVirtualizationState.Dispose();
+            Interlocked.Exchange(ref _assetReferenceCoordinator, null)?.Dispose();
             Interlocked.Exchange(ref _assetNavigationCoordinator, null)?.Dispose();
         };
 
@@ -1721,6 +1736,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         ViewModel.CommandHandlers.Clear();
         CloseAllDockedEditors(restoreLivePreview: false);
         DisposeAssetGallery();
+        DetachAssetListScrollViewer();
+        DetachAssetClassesScrollViewer();
+        _uiVirtualizationState.Dispose();
+        Interlocked.Exchange(ref _assetReferenceCoordinator, null)?.Dispose();
         Interlocked.Exchange(ref _assetNavigationCoordinator, null)?.Dispose();
     }
     void IResourceLifetimeTeardownHost.DetachUiEventHandlersAndTimers()

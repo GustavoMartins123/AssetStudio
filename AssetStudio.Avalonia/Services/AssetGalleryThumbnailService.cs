@@ -24,7 +24,7 @@ public sealed class AssetGalleryThumbnailCache
     public const int DefaultThumbnailSide = 96;
 
     private readonly object _gate = new();
-    private readonly int _maxEntries;
+    private int _maxEntries;
     private readonly Dictionary<string, LinkedListNode<(string Key, AssetGalleryThumbnailResult Value)>> _map;
     private readonly LinkedList<(string Key, AssetGalleryThumbnailResult Value)> _lru = new();
 
@@ -43,7 +43,45 @@ public sealed class AssetGalleryThumbnailCache
         get { lock (_gate) { return _map.Count; } }
     }
 
-    public int Capacity => _maxEntries;
+    public int Capacity
+    {
+        get { lock (_gate) { return _maxEntries; } }
+    }
+
+    public void SetCapacity(int maxEntries)
+    {
+        int nextCapacity = Math.Max(8, maxEntries);
+        int evicted;
+        lock (_gate)
+        {
+            _maxEntries = nextCapacity;
+            evicted = TrimToCountLocked(_maxEntries).EvictedCount;
+        }
+
+        if (evicted > 0)
+        {
+            Interlocked.Add(ref _evictions, evicted);
+        }
+    }
+
+    public static int ComputeAdaptiveCapacity(
+        int visibleRows,
+        int columnsPerRow,
+        long thumbnailBudgetBytes = 0,
+        int thumbnailSide = DefaultThumbnailSide)
+    {
+        long visibleCards = (long)Math.Max(1, visibleRows) * Math.Max(1, columnsPerRow);
+        long targetEntries = Math.Max(64L, visibleCards * 3L);
+
+        if (thumbnailBudgetBytes > 0)
+        {
+            long estimatedEntryBytes = Math.Max(2048L, ((long)thumbnailSide * thumbnailSide) / 2L);
+            long budgetEntries = Math.Max(16L, thumbnailBudgetBytes / estimatedEntryBytes);
+            targetEntries = Math.Min(targetEntries, budgetEntries);
+        }
+
+        return (int)Math.Clamp(targetEntries, 8L, int.MaxValue);
+    }
     public long Hits => Volatile.Read(ref _hits);
     public long Misses => Volatile.Read(ref _misses);
     public long Evictions => Volatile.Read(ref _evictions);

@@ -1,9 +1,11 @@
 using Avalonia.Controls;
 using Avalonia.Input;
 using AssetStudio;
+using AssetStudio.Avalonia.Controls;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -85,6 +87,13 @@ public partial class MainWindow
         public AssetItem? SelectedAssetListItem => window.AssetListDataGrid.SelectedItem as AssetItem;
 
         public string? GetCurrentCacheFolderPath() => window.GetCurrentCacheFolderPath();
+        public string? GetCurrentSessionKey()
+        {
+            var token = window.CaptureCurrentExecutionToken();
+            return token.IsEmpty ? window.GetCurrentCacheFolderPath() : $"{token.SessionId}:{token.SessionGeneration}";
+        }
+        public Func<byte[]?, object?>? DecodeThumbnailBitmap => PngBytesToBitmapConverter.DecodeBitmapOffThread;
+        public Action<object?>? DisposeThumbnailBitmap => PngBytesToBitmapConverter.DisposeBitmapSafely;
         public void PrioritizeUserInteraction() => window.PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
         public IReadOnlyList<SerializedFile> GetLoadedFilesSnapshot() => window.GetLoadedFilesSnapshot();
         public bool IsInspectionTargetStillCurrent(AssetItem assetItem, bool isSceneTarget, Scene3DRenderItem? pickedItem) =>
@@ -102,7 +111,15 @@ public partial class MainWindow
         public void SelectAndScrollAssetListItem(AssetItem item)
         {
             window.AssetListDataGrid.SelectedItem = item;
-            window.AssetListDataGrid.ScrollIntoView(item, null);
+            if (window.ViewModel.AssetList.IsGalleryViewMode)
+            {
+                window.SyncAssetGallerySelection();
+                window.ScrollGalleryItemIntoView(item);
+            }
+            else
+            {
+                window.AssetListDataGrid.ScrollIntoView(item, null);
+            }
         }
 
         public void ActivateRightPreviewTabOrQueuePreview(AssetItem item)

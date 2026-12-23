@@ -87,14 +87,40 @@ public sealed class AssetSelectionHostContext
     public Func<ProjectSelectionState?>? GetProjectSelectionState { get; init; }
     public Func<MemoryBudgetTracker?>? GetMemoryBudgetTracker { get; init; }
     public Func<AdaptiveMemoryCoordinator?>? GetAdaptiveMemoryCoordinator { get; init; }
+    public Func<byte[]?, object?>? DecodeThumbnailBitmap { get; init; }
+    public Action<object?>? DisposeThumbnailBitmap { get; init; }
+    public Func<int>? GetGalleryVisibleRowCount { get; init; }
 }
 
 public sealed class AssetSelectionCoordinator : IDisposable
 {
     public const int DefaultSearchDebounceMilliseconds = 800;
+    public const int DefaultGalleryResizeDebounceMilliseconds = 75;
     public const double DefaultGalleryAvailableWidth = 420.0;
     public const double GalleryCardSpacing = 8.0;
     public const double GalleryScrollbarMargin = 26.0;
+    private const double GalleryCommitFrameBudgetMilliseconds = 6.0;
+
+    private sealed class CardHydrationGate : IDisposable
+    {
+        public CancellationTokenSource Cts = new();
+        public int RefCount = 1;
+
+        public void Dispose()
+        {
+            try { Cts.Cancel(); } catch (ObjectDisposedException) { }
+            try { Cts.Dispose(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private readonly record struct PendingGalleryCommit(
+        AssetGalleryCardViewModel Card,
+        AssetGalleryThumbnailResult Result,
+        object? DecodedBitmap,
+        ExecutionContextToken CapturedToken,
+        long Generation,
+        CancellationToken CardToken,
+        bool ApplyMetadataOnly);
 
     private readonly AssetSelectionHostContext _host;
     private readonly IUiDispatcher _uiDispatcher;
@@ -102,12 +128,15 @@ public sealed class AssetSelectionCoordinator : IDisposable
     private IDisposable? _thumbnailRecoveryRegistration;
     private readonly SemaphoreSlim _galleryDecodeSemaphore;
     private readonly ConcurrentDictionary<string, long> _galleryInFlightKeys = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<PendingGalleryCommit> _pendingGalleryCommits = new();
+    private readonly Dictionary<string, CardHydrationGate> _galleryCardGates = new(StringComparer.Ordinal);
     private readonly object _gallerySessionLock = new();
     private readonly object _galleryCtsLock = new();
     private readonly object _sortCtsLock = new();
     private static readonly object s_loopOwnedSearchDebounceMarker = new();
     private readonly ConditionalWeakTable<CancellationTokenSource, object> _loopOwnedSearchDebounces = new();
     private CancellationTokenSource? _listSearchDebounce;
+    private CancellationTokenSource? _galleryResizeDebounceCts;
     private CancellationTokenSource? _galleryDecodeCts = new();
     private CancellationTokenSource? _activeSortCts;
     private VirtualAssetGalleryRowList? _galleryRowList;
@@ -116,6 +145,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
     private string _lastGallerySessionId = string.Empty;
     private long _lastGallerySessionGeneration;
     private int _activeGalleryDecodeCount;
+    private int _galleryFlushScheduled;
     private int _disposed;
     private volatile bool _isAssetListTabActive;
     private volatile bool _isGallerySuspendedForHiddenTab;
@@ -652,17 +682,21 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
     public static bool IsStrictlyIncreasingIndices(int[] indices, int count) => AssetListViewModel.IsStrictlyIncreasingIndices(indices, count);
 
+    public VirtualAssetGalleryRowList? GalleryRowList => _galleryRowList;
+
     public VirtualAssetGalleryRowList InitializeGallery(bool isAssetListTabActive)
     {
         _isAssetListTabActive = isAssetListTabActive;
         var assetList = _host.GetAssetListViewModel();
 
-        _galleryRowList?.Detach();
+        _galleryRowList?.Dispose();
         _galleryRowList = new VirtualAssetGalleryRowList(
             assetList.VisibleItems,
             keySelector: BuildGalleryItemKey,
             isSelectedSelector: IsGalleryItemSelected,
-            onCardCreated: OnGalleryCardCreated);
+            onCardCreated: OnGalleryCardCreated,
+            onCardEvicted: null,
+            bitmapDisposer: _host.DisposeThumbnailBitmap);
 
         assetList.PropertyChanged -= OnAssetListGalleryPropertyChanged;
         assetList.PropertyChanged += OnAssetListGalleryPropertyChanged;
@@ -673,12 +707,13 @@ public sealed class AssetSelectionCoordinator : IDisposable
     public void DisposeGallery()
     {
         _isAssetListTabActive = false;
+        CancelGalleryResizeDebounce();
         CancelPendingGalleryDecodes();
 
         var assetList = _host.GetAssetListViewModel();
         assetList.PropertyChanged -= OnAssetListGalleryPropertyChanged;
 
-        _galleryRowList?.Detach();
+        _galleryRowList?.Dispose();
         _galleryRowList = null;
         _galleryInFlightKeys.Clear();
         _galleryThumbnailCache.Clear();
@@ -774,10 +809,21 @@ public sealed class AssetSelectionCoordinator : IDisposable
     public void CancelPendingGalleryDecodes()
     {
         CancellationTokenSource? previous;
+        List<CancellationTokenSource>? cardCtsToDispose = null;
         lock (_galleryCtsLock)
         {
             Interlocked.Increment(ref _galleryDecodeGeneration);
             _galleryInFlightKeys.Clear();
+            if (_galleryCardGates.Count > 0)
+            {
+                cardCtsToDispose = new List<CancellationTokenSource>(_galleryCardGates.Count);
+                foreach (var gate in _galleryCardGates.Values)
+                {
+                    cardCtsToDispose.Add(gate.Cts);
+                }
+                _galleryCardGates.Clear();
+            }
+
             previous = _galleryDecodeCts;
             _galleryDecodeCts = IsDisposed ? null : new CancellationTokenSource();
             if (previous != null)
@@ -786,10 +832,129 @@ public sealed class AssetSelectionCoordinator : IDisposable
             }
         }
 
+        if (cardCtsToDispose != null)
+        {
+            for (int i = 0; i < cardCtsToDispose.Count; i++)
+            {
+                CancelAndDisposeQuietly(cardCtsToDispose[i]);
+            }
+        }
+
         if (previous != null)
         {
             try { previous.Dispose(); } catch (ObjectDisposedException) { }
         }
+
+        DrainAndDisposePendingGalleryCommits();
+    }
+
+    private void CancelGalleryResizeDebounce()
+    {
+        CancellationTokenSource? cts;
+        lock (_galleryCtsLock)
+        {
+            cts = _galleryResizeDebounceCts;
+            _galleryResizeDebounceCts = null;
+        }
+
+        CancelAndDisposeQuietly(cts);
+    }
+
+    private void DrainAndDisposePendingGalleryCommits()
+    {
+        while (_pendingGalleryCommits.TryDequeue(out var commit))
+        {
+            DisposeDecodedBitmapQuietly(commit.DecodedBitmap);
+        }
+    }
+
+    private void DisposeDecodedBitmapQuietly(object? bitmap)
+    {
+        if (bitmap == null)
+        {
+            return;
+        }
+
+        if (_host.DisposeThumbnailBitmap != null)
+        {
+            _host.DisposeThumbnailBitmap(bitmap);
+        }
+        else if (bitmap is IDisposable disposable)
+        {
+            try { disposable.Dispose(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private bool TryCreateLinkedGalleryToken(
+        string cacheKey,
+        CancellationToken decodeCt,
+        out CancellationTokenSource? linkedCts,
+        out CancellationToken effectiveCt)
+    {
+        lock (_galleryCtsLock)
+        {
+            if (IsDisposed || decodeCt.IsCancellationRequested)
+            {
+                linkedCts = null;
+                effectiveCt = default;
+                return false;
+            }
+
+            if (_galleryCardGates.TryGetValue(cacheKey, out var gate))
+            {
+                if (gate.Cts.IsCancellationRequested)
+                {
+                    linkedCts = null;
+                    effectiveCt = default;
+                    return false;
+                }
+
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(decodeCt, gate.Cts.Token);
+                effectiveCt = linkedCts.Token;
+                return true;
+            }
+
+            linkedCts = null;
+            effectiveCt = decodeCt;
+            return true;
+        }
+    }
+
+    private CancellationToken RegisterGalleryCardVisibility(string cacheKey)
+    {
+        lock (_galleryCtsLock)
+        {
+            if (_galleryCardGates.TryGetValue(cacheKey, out var existing))
+            {
+                existing.RefCount++;
+                return existing.Cts.Token;
+            }
+
+            var gate = new CardHydrationGate();
+            _galleryCardGates[cacheKey] = gate;
+            return gate.Cts.Token;
+        }
+    }
+
+    private void UnregisterGalleryCardVisibility(string cacheKey)
+    {
+        CancellationTokenSource? ctsToCancel = null;
+        lock (_galleryCtsLock)
+        {
+            if (!_galleryCardGates.TryGetValue(cacheKey, out var gate))
+            {
+                return;
+            }
+
+            gate.RefCount--;
+            if (gate.RefCount <= 0)
+            {
+                _galleryCardGates.Remove(cacheKey);
+                ctsToCancel = gate.Cts;
+            }
+        }
+
+        CancelAndDisposeQuietly(ctsToCancel);
     }
 
     private bool TryBeginGalleryDecode(out long generation, out CancellationToken token)
@@ -859,9 +1024,65 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
     public void HandleGalleryViewportResized()
     {
-        if (IsGalleryActivelyVisible)
+        if (!IsGalleryActivelyVisible)
         {
-            UpdateGalleryLayout();
+            return;
+        }
+
+        CancellationTokenSource cts;
+        CancellationTokenSource? previous;
+        lock (_galleryCtsLock)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            previous = _galleryResizeDebounceCts;
+            cts = new CancellationTokenSource();
+            _galleryResizeDebounceCts = cts;
+        }
+
+        CancelQuietly(previous);
+        var token = cts.Token;
+        AsyncTaskObserver.Observe(RunDebouncedGalleryResizeAsync(cts, token), "gallery-viewport-resize-debounce");
+    }
+
+    private async Task RunDebouncedGalleryResizeAsync(CancellationTokenSource cts, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(DefaultGalleryResizeDebounceMilliseconds, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested || !IsGalleryActivelyVisible)
+            {
+                return;
+            }
+
+            _uiDispatcher.Post(() =>
+            {
+                if (!token.IsCancellationRequested && IsGalleryActivelyVisible)
+                {
+                    UpdateGalleryLayout();
+                }
+            }, UiDispatchPriority.Normal);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            lock (_galleryCtsLock)
+            {
+                if (ReferenceEquals(_galleryResizeDebounceCts, cts))
+                {
+                    _galleryResizeDebounceCts = null;
+                }
+            }
+
+            try { cts.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -882,7 +1103,22 @@ public sealed class AssetSelectionCoordinator : IDisposable
         }
 
         int columns = CalculateGalleryColumns(availableWidth, cardWidth);
+        int visibleRows = _host.GetGalleryVisibleRowCount?.Invoke()
+            ?? Math.Max(4, (int)Math.Ceiling(480.0 / Math.Max(48.0, thumbHeight + 48.0)));
+        long thumbnailBudgetBytes = _host.GetMemoryBudgetTracker?.Invoke()?.Policy.GetCategoryBudgetBytes(MemoryBudgetCategory.Thumbnails) ?? 0L;
+
+        _galleryRowList.ConfigureCacheCapacity(Math.Max(16, visibleRows * 3));
+        _galleryThumbnailCache.SetCapacity(AssetGalleryThumbnailCache.ComputeAdaptiveCapacity(visibleRows, columns, thumbnailBudgetBytes));
+
         _galleryRowList.UpdateLayout(columns, cardWidth, thumbHeight);
+
+        _uiDispatcher.Post(() =>
+        {
+            if (!IsDisposed)
+            {
+                _galleryRowList?.TrimReusePool();
+            }
+        }, UiDispatchPriority.Background);
     }
 
     public static int CalculateGalleryColumns(double availableWidth, double cardWidth)
@@ -904,9 +1140,43 @@ public sealed class AssetSelectionCoordinator : IDisposable
             return;
         }
 
+        var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
+        EnsureGalleryCacheBoundToSession(capturedToken);
+
         for (int i = 0; i < row.Cards.Count; i++)
         {
-            HydrateOrQueueGalleryCard(row.Cards[i]);
+            var card = row.Cards[i];
+            if (!AssetGalleryThumbnailCache.SupportsVisualThumbnail(card.AssetType))
+            {
+                continue;
+            }
+
+            if (card.IsHydrated && (card.DecodedBitmap != null || _host.DecodeThumbnailBitmap == null || card.ThumbnailPngBytes is not { Length: > 0 }))
+            {
+                continue;
+            }
+
+            var cacheKey = BuildSessionScopedThumbnailCacheKey(capturedToken, card.UniqueKey);
+            var cardToken = RegisterGalleryCardVisibility(cacheKey);
+            HydrateOrQueueGalleryCard(card, capturedToken, cacheKey, cardToken);
+        }
+    }
+
+    public void HandleGalleryRowCleared(AssetGalleryRowViewModel row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+
+        var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
+        for (int i = 0; i < row.Cards.Count; i++)
+        {
+            var card = row.Cards[i];
+            if (!AssetGalleryThumbnailCache.SupportsVisualThumbnail(card.AssetType))
+            {
+                continue;
+            }
+
+            var cacheKey = BuildSessionScopedThumbnailCacheKey(capturedToken, card.UniqueKey);
+            UnregisterGalleryCardVisibility(cacheKey);
         }
     }
 
@@ -917,17 +1187,40 @@ public sealed class AssetSelectionCoordinator : IDisposable
             return;
         }
 
+        var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
+        EnsureGalleryCacheBoundToSession(capturedToken);
+
         _galleryRowList.ForEachMaterializedCard(card =>
         {
-            if (!card.HasThumbnail && !card.HasSwatch)
+            if (!AssetGalleryThumbnailCache.SupportsVisualThumbnail(card.AssetType))
             {
-                HydrateOrQueueGalleryCard(card);
+                return;
             }
+
+            if (card.IsHydrated && (card.DecodedBitmap != null || _host.DecodeThumbnailBitmap == null || card.ThumbnailPngBytes is not { Length: > 0 }))
+            {
+                return;
+            }
+
+            var cacheKey = BuildSessionScopedThumbnailCacheKey(capturedToken, card.UniqueKey);
+            HydrateOrQueueGalleryCard(card, capturedToken, cacheKey, CancellationToken.None);
         });
     }
 
     public bool IsGalleryItemSelected(AssetItem item)
     {
+        var assetList = _host.GetAssetListViewModel();
+        var selectedKeys = assetList.SelectedKeys;
+        if (selectedKeys.Count > 0)
+        {
+            if (AssetListViewModel.TryGetAssetSelectionKey(item, out var key) && selectedKeys.Contains(key))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         var selected = _host.GetPrimarySelectedAsset();
         if (selected == null)
         {
@@ -1001,12 +1294,10 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
     private void OnGalleryCardCreated(AssetGalleryCardViewModel card)
     {
-        if (!IsGalleryActivelyVisible)
+        if (_host.DisposeThumbnailBitmap != null)
         {
-            return;
+            card.SetBitmapDisposer(_host.DisposeThumbnailBitmap);
         }
-
-        HydrateOrQueueGalleryCard(card);
     }
 
     private void EnsureGalleryCacheBoundToSession(ExecutionContextToken token)
@@ -1076,18 +1367,19 @@ public sealed class AssetSelectionCoordinator : IDisposable
         return true;
     }
 
-    private void HydrateOrQueueGalleryCard(AssetGalleryCardViewModel card)
+    private void HydrateOrQueueGalleryCard(
+        AssetGalleryCardViewModel card,
+        ExecutionContextToken capturedToken,
+        string cacheKey,
+        CancellationToken cardToken)
     {
-        if (!IsGalleryActivelyVisible || !AssetGalleryThumbnailCache.SupportsVisualThumbnail(card.AssetType))
+        if (!IsGalleryActivelyVisible || cardToken.IsCancellationRequested || !AssetGalleryThumbnailCache.SupportsVisualThumbnail(card.AssetType))
         {
             return;
         }
 
-        var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
-        EnsureGalleryCacheBoundToSession(capturedToken);
-        var cacheKey = BuildSessionScopedThumbnailCacheKey(capturedToken, card.UniqueKey);
-
-        if (_galleryThumbnailCache.TryGet(cacheKey, out var cached))
+        var hasCached = _galleryThumbnailCache.TryGet(cacheKey, out var cached);
+        if (hasCached && (cached.PngBytes is not { Length: > 0 } || _host.DecodeThumbnailBitmap == null || card.DecodedBitmap != null))
         {
             card.ApplyHydratedThumbnail(cached.PngBytes, cached.Subtitle, cached.SwatchHex);
             return;
@@ -1103,6 +1395,12 @@ public sealed class AssetSelectionCoordinator : IDisposable
             return;
         }
 
+        if (!TryCreateLinkedGalleryToken(cacheKey, decodeCt, out var linkedCts, out var effectiveCt))
+        {
+            _galleryInFlightKeys.TryRemove(new KeyValuePair<string, long>(cacheKey, generation));
+            return;
+        }
+
         var assetItem = card.Item;
 
         var decodeTask = Task.Run(async () =>
@@ -1112,66 +1410,83 @@ public sealed class AssetSelectionCoordinator : IDisposable
             Interlocked.Increment(ref _activeGalleryDecodeCount);
             try
             {
-                if (IsDisposed || decodeCt.IsCancellationRequested || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
+                if (IsDisposed || effectiveCt.IsCancellationRequested || !IsGalleryDecodeCurrent(capturedToken, generation, effectiveCt))
                 {
                     return;
                 }
 
-                var budgetTracker = _host.GetMemoryBudgetTracker?.Invoke();
-                if (budgetTracker != null)
+                AssetGalleryThumbnailResult decoded;
+                if (hasCached)
                 {
-                    budgetCpuLease = await budgetTracker.AcquireCpuSlotAsync(WorkPriority.Batch, decodeCt).ConfigureAwait(false);
+                    decoded = cached;
                 }
                 else
                 {
-                    await _galleryDecodeSemaphore.WaitAsync(decodeCt).ConfigureAwait(false);
-                    acquired = true;
-                }
-
-                if (IsDisposed || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
-                {
-                    return;
-                }
-
-                AssetStudio.Object? obj = assetItem.Asset;
-                if (obj == null && assetItem.Handle != null)
-                {
-                    if (assetItem.Handle.RealObject != null)
+                    var budgetTracker = _host.GetMemoryBudgetTracker?.Invoke();
+                    if (budgetTracker != null)
                     {
-                        obj = assetItem.Handle.RealObject;
+                        budgetCpuLease = await budgetTracker.AcquireCpuSlotAsync(WorkPriority.Batch, effectiveCt).ConfigureAwait(false);
                     }
-                    else if (assetItem.Handle.SourceFile != null)
+                    else
                     {
-                        obj = _host.GetAssetsManager().ResolveHandle(assetItem.Handle);
+                        await _galleryDecodeSemaphore.WaitAsync(effectiveCt).ConfigureAwait(false);
+                        acquired = true;
                     }
-                }
 
-                if (obj == null || IsDisposed || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
-                {
-                    return;
-                }
-
-                var decoded = AssetGalleryThumbnailCache.DecodeForObject(obj, AssetGalleryThumbnailCache.DefaultThumbnailSide);
-                if (IsDisposed || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
-                {
-                    return;
-                }
-
-                _galleryThumbnailCache.Put(cacheKey, decoded);
-                if (IsDisposed || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
-                {
-                    return;
-                }
-
-                _uiDispatcher.Post(() =>
-                {
-                    if (IsDisposed || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
+                    if (IsDisposed || effectiveCt.IsCancellationRequested || !IsGalleryDecodeCurrent(capturedToken, generation, effectiveCt))
                     {
                         return;
                     }
 
-                    card.ApplyHydratedThumbnail(decoded.PngBytes, decoded.Subtitle, decoded.SwatchHex);
-                }, UiDispatchPriority.Background);
+                    AssetStudio.Object? obj = assetItem.Asset;
+                    if (obj == null && assetItem.Handle != null)
+                    {
+                        if (assetItem.Handle.RealObject != null)
+                        {
+                            obj = assetItem.Handle.RealObject;
+                        }
+                        else if (assetItem.Handle.SourceFile != null)
+                        {
+                            obj = _host.GetAssetsManager().ResolveHandle(assetItem.Handle);
+                        }
+                    }
+
+                    if (obj == null || IsDisposed || effectiveCt.IsCancellationRequested || !IsGalleryDecodeCurrent(capturedToken, generation, effectiveCt))
+                    {
+                        return;
+                    }
+
+                    decoded = AssetGalleryThumbnailCache.DecodeForObject(obj, AssetGalleryThumbnailCache.DefaultThumbnailSide, effectiveCt);
+                    if (IsDisposed || effectiveCt.IsCancellationRequested || !IsGalleryDecodeCurrent(capturedToken, generation, effectiveCt))
+                    {
+                        return;
+                    }
+
+                    _galleryThumbnailCache.Put(cacheKey, decoded);
+                }
+
+                object? decodedBitmap = null;
+                if (decoded.PngBytes is { Length: > 0 } && _host.DecodeThumbnailBitmap != null)
+                {
+                    decodedBitmap = _host.DecodeThumbnailBitmap(decoded.PngBytes);
+                }
+
+                if (IsDisposed || effectiveCt.IsCancellationRequested || !IsGalleryDecodeCurrent(capturedToken, generation, effectiveCt))
+                {
+                    DisposeDecodedBitmapQuietly(decodedBitmap);
+                    return;
+                }
+
+                var applyMetadataOnly = decoded.PngBytes is not { Length: > 0 } && string.IsNullOrWhiteSpace(decoded.SwatchHex) && string.IsNullOrWhiteSpace(decoded.Subtitle);
+                _pendingGalleryCommits.Enqueue(new PendingGalleryCommit(
+                    card,
+                    decoded,
+                    decodedBitmap,
+                    capturedToken,
+                    generation,
+                    effectiveCt,
+                    applyMetadataOnly));
+                ScheduleGalleryCommitFlush();
             }
             catch (OperationCanceledException)
             {
@@ -1185,6 +1500,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
             }
             finally
             {
+                linkedCts?.Dispose();
                 budgetCpuLease?.Dispose();
                 if (acquired)
                 {
@@ -1202,6 +1518,76 @@ public sealed class AssetSelectionCoordinator : IDisposable
             }
         }, CancellationToken.None);
         AsyncTaskObserver.Observe(decodeTask, "gallery-thumbnail-decode");
+    }
+
+    private void ScheduleGalleryCommitFlush()
+    {
+        if (IsDisposed)
+        {
+            DrainAndDisposePendingGalleryCommits();
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _galleryFlushScheduled, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _uiDispatcher.Post(FlushPendingGalleryCommits, UiDispatchPriority.Background);
+    }
+
+    private void FlushPendingGalleryCommits()
+    {
+        var startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        var ticksPerMs = System.Diagnostics.Stopwatch.Frequency / 1000.0;
+
+        try
+        {
+            while (_pendingGalleryCommits.TryDequeue(out var commit))
+            {
+                if (IsDisposed
+                    || commit.CardToken.IsCancellationRequested
+                    || !IsGalleryDecodeCurrent(commit.CapturedToken, commit.Generation, commit.CardToken))
+                {
+                    DisposeDecodedBitmapQuietly(commit.DecodedBitmap);
+                    continue;
+                }
+
+                if (commit.ApplyMetadataOnly)
+                {
+                    DisposeDecodedBitmapQuietly(commit.DecodedBitmap);
+                    commit.Card.MarkHydrated();
+                }
+                else
+                {
+                    commit.Card.ApplyHydratedThumbnail(
+                        commit.Result.PngBytes,
+                        commit.Result.Subtitle,
+                        commit.Result.SwatchHex,
+                        commit.DecodedBitmap);
+                }
+
+                if ((System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) / ticksPerMs >= GalleryCommitFrameBudgetMilliseconds)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _galleryFlushScheduled, 0);
+            if (!_pendingGalleryCommits.IsEmpty)
+            {
+                if (IsDisposed)
+                {
+                    DrainAndDisposePendingGalleryCommits();
+                }
+                else
+                {
+                    ScheduleGalleryCommitFlush();
+                }
+            }
+        }
     }
 
     public static List<AssetClassItem> BuildAssetClassItems(AssetsManager assetsManager)
@@ -1290,13 +1676,14 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
     public AssetClassItem? FilterAssetClasses(string? classSearchText, AssetClassItem? selectedItem)
     {
-        AssetClassSelectionKey? selectedKey = selectedItem != null
-            ? AssetClassSelectionKey.From(selectedItem)
+        var assetList = _host.GetAssetListViewModel();
+        var effectiveSelected = selectedItem ?? assetList.SelectedAssetClass;
+        AssetClassSelectionKey? selectedKey = effectiveSelected != null
+            ? AssetClassSelectionKey.From(effectiveSelected)
             : null;
 
         var rawText = classSearchText ?? string.Empty;
         var trimmed = rawText.Trim();
-        var assetList = _host.GetAssetListViewModel();
         if (!string.Equals(assetList.ClassSearchText, rawText, StringComparison.Ordinal))
         {
             assetList.ClassSearchText = rawText;
@@ -1307,7 +1694,13 @@ public sealed class AssetSelectionCoordinator : IDisposable
             assetList.FilterAssetClasses();
         }
 
-        return FindMatchingAssetClass(assetList.AssetClasses, selectedKey);
+        var match = FindMatchingAssetClass(assetList.AssetClasses, selectedKey);
+        if (!ReferenceEquals(assetList.SelectedAssetClass, match))
+        {
+            assetList.SelectedAssetClass = match;
+        }
+
+        return match;
     }
 
     public static AssetClassItem? FindMatchingAssetClass(
@@ -1413,7 +1806,53 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
         if (targetList == null || targetList.Count == 0)
         {
-            collection.Clear();
+            if (collection.Count > 0)
+            {
+                collection.Clear();
+            }
+            return;
+        }
+
+        if (collection is BulkObservableCollection<AssetClassItem> bulk)
+        {
+            var existingByItem = new Dictionary<AssetClassItem, AssetClassItem>(collection.Count);
+            for (int i = 0; i < collection.Count; i++)
+            {
+                existingByItem.TryAdd(collection[i], collection[i]);
+            }
+
+            var reconciled = new List<AssetClassItem>(targetList.Count);
+            var copyPairs = new List<(AssetClassItem Target, AssetClassItem Source)>();
+            var structureChanged = collection.Count != targetList.Count;
+            for (int i = 0; i < targetList.Count; i++)
+            {
+                var targetItem = targetList[i];
+                if (existingByItem.TryGetValue(targetItem, out var existing))
+                {
+                    copyPairs.Add((existing, targetItem));
+                    reconciled.Add(existing);
+                    if (!structureChanged && !ReferenceEquals(collection[i], existing))
+                    {
+                        structureChanged = true;
+                    }
+                }
+                else
+                {
+                    reconciled.Add(targetItem);
+                    structureChanged = true;
+                }
+            }
+
+            if (structureChanged)
+            {
+                bulk.ReplaceAll(reconciled);
+            }
+
+            for (int i = 0; i < copyPairs.Count; i++)
+            {
+                copyPairs[i].Target.CopyFrom(copyPairs[i].Source);
+            }
+
             return;
         }
 

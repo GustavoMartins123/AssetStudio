@@ -1,8 +1,10 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Controls;
 using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
 using System;
@@ -15,6 +17,81 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
+    private readonly MainWindowUiVirtualizationState _uiVirtualizationState = new();
+
+    private sealed class MainWindowUiVirtualizationState : IDisposable
+    {
+        public ScrollViewer? CachedAssetListScrollViewer;
+        public bool AssetListScrollHooksAttached;
+        public long AssetListScrollVersion;
+        public long AssetListScrollRestoreVersion;
+        public bool IsApplyingProgrammaticAssetListScroll;
+
+        public ScrollViewer? CachedAssetClassesScrollViewer;
+        public bool AssetClassesScrollHooksAttached;
+        public long AssetClassesScrollVersion;
+        public long AssetClassesScrollRestoreVersion;
+        public bool IsApplyingProgrammaticAssetClassesScroll;
+        public AssetClassSelectionKey? LastKnownSelectedAssetClassKey;
+
+        public ScrollViewer? CachedGalleryScrollViewer;
+        public int GallerySelectionAnchorIndex = -1;
+
+        public bool LastSceneTreeRebuildWasIncremental;
+        public ScrollViewer? SceneTreeScrollViewer;
+        public bool LastContainerTreeRebuildWasIncremental;
+        public ScrollViewer? ContainersTreeScrollViewer;
+
+        public ScrollViewer? CachedDumpTextScrollViewer;
+        public ScrollViewer? CachedTextPreviewScrollViewer;
+        public ScrollViewer? CachedScriptCodeScrollViewer;
+        public ScrollViewer? CachedReferencesListScrollViewer;
+        public ScrollViewer? CachedReferencedByListScrollViewer;
+
+        public global::Avalonia.Media.SolidColorBrush? MeshMaterialColorSwatchBrush;
+
+        public int PendingExportLoadingProgress;
+        public int ExportLoadingProgressDispatchPending;
+        public int PendingExportProgressBarValue;
+        public int ExportProgressBarDispatchPending;
+
+        public CancellationTokenSource? StructuredLivePreviewCts;
+        public long StructuredLivePreviewVersion;
+
+        public void ClearWorkspaceTabScrollViewerCaches()
+        {
+            CachedDumpTextScrollViewer = null;
+            CachedTextPreviewScrollViewer = null;
+            CachedScriptCodeScrollViewer = null;
+            CachedReferencesListScrollViewer = null;
+            CachedReferencedByListScrollViewer = null;
+        }
+
+        public void ClearScrollViewerCaches()
+        {
+            CachedAssetListScrollViewer = null;
+            CachedAssetClassesScrollViewer = null;
+            CachedGalleryScrollViewer = null;
+            SceneTreeScrollViewer = null;
+            ContainersTreeScrollViewer = null;
+            ClearWorkspaceTabScrollViewerCaches();
+        }
+
+        public void Dispose()
+        {
+            var cts = Interlocked.Exchange(ref StructuredLivePreviewCts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
+            }
+
+            ClearScrollViewerCaches();
+            MeshMaterialColorSwatchBrush = null;
+            LastKnownSelectedAssetClassKey = null;
+        }
+    }
+
     private AssetSelectionCoordinator? _assetSelectionCoordinator;
 
     private AssetSelectionCoordinator SelectionCoordinator =>
@@ -66,9 +143,101 @@ public partial class MainWindow
                 CaptureExecutionContextToken = () => CaptureCurrentExecutionToken(),
                 GetProjectSelectionState = () => _projectSessionScope?.Selection,
                 GetMemoryBudgetTracker = () => CompositionRoot?.Scope.MemoryBudget,
-                GetAdaptiveMemoryCoordinator = () => CompositionRoot?.Scope.AdaptiveMemory
+                GetAdaptiveMemoryCoordinator = () => CompositionRoot?.Scope.AdaptiveMemory,
+                DecodeThumbnailBitmap = PngBytesToBitmapConverter.DecodeBitmapOffThread,
+                DisposeThumbnailBitmap = PngBytesToBitmapConverter.DisposeBitmapSafely,
+                GetGalleryVisibleRowCount = () => GetGalleryVisibleRowCount()
             },
             CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
+    }
+
+    private ScrollViewer? GetCachedAssetListScrollViewer()
+    {
+        if (AssetListDataGrid == null)
+        {
+            DetachAssetListScrollViewer();
+            return null;
+        }
+
+        if (!_uiVirtualizationState.AssetListScrollHooksAttached)
+        {
+            _uiVirtualizationState.AssetListScrollHooksAttached = true;
+            AssetListDataGrid.DetachedFromVisualTree += AssetListDataGrid_DetachedFromVisualTree;
+            AssetListDataGrid.Unloaded += AssetListDataGrid_Unloaded;
+            AssetListDataGrid.SizeChanged += AssetListDataGrid_SizeChanged;
+        }
+
+        if (_uiVirtualizationState.CachedAssetListScrollViewer == null)
+        {
+            _uiVirtualizationState.CachedAssetListScrollViewer = FindVisualChild<ScrollViewer>(AssetListDataGrid);
+            if (_uiVirtualizationState.CachedAssetListScrollViewer != null)
+            {
+                _uiVirtualizationState.CachedAssetListScrollViewer.ScrollChanged += AssetListScrollViewer_ScrollChanged;
+                UpdateAssetListViewportCacheCapacity();
+            }
+        }
+
+        return _uiVirtualizationState.CachedAssetListScrollViewer;
+    }
+
+    private void DetachAssetListScrollViewer()
+    {
+        if (_uiVirtualizationState.CachedAssetListScrollViewer != null)
+        {
+            _uiVirtualizationState.CachedAssetListScrollViewer.ScrollChanged -= AssetListScrollViewer_ScrollChanged;
+            _uiVirtualizationState.CachedAssetListScrollViewer = null;
+        }
+
+        if (_uiVirtualizationState.AssetListScrollHooksAttached && AssetListDataGrid != null)
+        {
+            AssetListDataGrid.DetachedFromVisualTree -= AssetListDataGrid_DetachedFromVisualTree;
+            AssetListDataGrid.Unloaded -= AssetListDataGrid_Unloaded;
+            AssetListDataGrid.SizeChanged -= AssetListDataGrid_SizeChanged;
+        }
+
+        _uiVirtualizationState.AssetListScrollHooksAttached = false;
+    }
+
+    private void AssetListDataGrid_DetachedFromVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
+        => DetachAssetListScrollViewer();
+
+    private void AssetListDataGrid_Unloaded(object? sender, RoutedEventArgs e)
+        => DetachAssetListScrollViewer();
+
+    private void AssetListDataGrid_SizeChanged(object? sender, SizeChangedEventArgs e)
+        => UpdateAssetListViewportCacheCapacity();
+
+    private void AssetListScrollViewer_ScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (!_uiVirtualizationState.IsApplyingProgrammaticAssetListScroll)
+        {
+            Interlocked.Increment(ref _uiVirtualizationState.AssetListScrollVersion);
+        }
+
+        if (ViewModel.AssetList.IsArenaMode && _uiVirtualizationState.CachedAssetListScrollViewer != null && visibleAssetItems.Count > 0)
+        {
+            var sv = _uiVirtualizationState.CachedAssetListScrollViewer;
+            double rowHeight = Math.Max(18.0, AssetListDataGrid?.RowHeight is > 0 ? AssetListDataGrid.RowHeight : 24.0);
+            int visibleRows = Math.Max(1, (int)Math.Ceiling(sv.Viewport.Height / rowHeight));
+            int overscan = Math.Max(8, visibleRows);
+            int firstVisible = Math.Max(0, (int)Math.Floor(sv.Offset.Y / rowHeight));
+            visibleAssetItems.PrefetchRange(Math.Max(0, firstVisible - overscan), visibleRows + (overscan * 2));
+        }
+    }
+
+    private void UpdateAssetListViewportCacheCapacity()
+    {
+        var sv = _uiVirtualizationState.CachedAssetListScrollViewer;
+        double viewportHeight = sv?.Viewport.Height ?? AssetListDataGrid?.Bounds.Height ?? 0.0;
+        if (viewportHeight <= 10.0)
+        {
+            return;
+        }
+
+        double rowHeight = Math.Max(18.0, AssetListDataGrid?.RowHeight is > 0 ? AssetListDataGrid.RowHeight : 24.0);
+        int visibleRows = Math.Max(1, (int)Math.Ceiling(viewportHeight / rowHeight));
+        int targetCapacity = Math.Max(AssetListViewModel.ArenaViewportLruCapacity, visibleRows * 4);
+        ViewModel.AssetList.ConfigureViewportLruCapacity(targetCapacity);
     }
 
     private async void ListSearch_TextChanged(object? sender, TextChangedEventArgs e)
@@ -149,9 +318,57 @@ public partial class MainWindow
             return;
         }
 
-        selectedItems.Clear();
         var vmSelected = ViewModel.AssetList.SelectedItems;
-        for (var i = 0; i < vmSelected.Count; i++) selectedItems.Add(vmSelected[i]);
+        var previousRefreshing = isRefreshingFilterList;
+        isRefreshingFilterList = true;
+        try
+        {
+            if (vmSelected.Count == 0)
+            {
+                if (selectedItems.Count > 0)
+                {
+                    selectedItems.Clear();
+                }
+                AssetListDataGrid.SelectedItem = null;
+                return;
+            }
+
+            if (vmSelected.Count == 1)
+            {
+                if (selectedItems.Count != 1 || !ReferenceEquals(selectedItems[0], vmSelected[0]))
+                {
+                    if (selectedItems.Count > 1)
+                    {
+                        selectedItems.Clear();
+                    }
+                    AssetListDataGrid.SelectedItem = vmSelected[0];
+                }
+                return;
+            }
+
+            var targetSet = new HashSet<AssetItem>(vmSelected);
+            for (var i = selectedItems.Count - 1; i >= 0; i--)
+            {
+                if (selectedItems[i] is not AssetItem existing || !targetSet.Contains(existing))
+                {
+                    selectedItems.RemoveAt(i);
+                }
+            }
+
+            var currentSet = new HashSet<AssetItem>(selectedItems.OfType<AssetItem>());
+            for (var i = 0; i < vmSelected.Count; i++)
+            {
+                var item = vmSelected[i];
+                if (currentSet.Add(item))
+                {
+                    selectedItems.Add(item);
+                }
+            }
+        }
+        finally
+        {
+            isRefreshingFilterList = previousRefreshing;
+        }
     }
 
     private async Task FilterAssetListAsync(CancellationToken token)
@@ -159,8 +376,11 @@ public partial class MainWindow
         var capturedToken = CaptureCurrentExecutionToken();
         SyncFilterInputsToAssetListViewModel();
         var oldSelectedKey = CaptureDataGridSelectionToViewModel();
-        var scrollViewer = FindVisualChild<ScrollViewer>(AssetListDataGrid);
+        var preFilterCount = ViewModel.AssetList.VisibleAssetCount;
+        var scrollViewer = GetCachedAssetListScrollViewer();
         var scrollOffset = scrollViewer?.Offset ?? default;
+        var scrollVersion = Volatile.Read(ref _uiVirtualizationState.AssetListScrollVersion);
+        var restoreVersion = Interlocked.Increment(ref _uiVirtualizationState.AssetListScrollRestoreVersion);
 
         try
         {
@@ -169,6 +389,7 @@ public partial class MainWindow
             if (!await ViewModel.AssetList.FilterAsync(token)) return;
             if (token.IsCancellationRequested || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
 
+            var postFilterCount = ViewModel.AssetList.VisibleAssetCount;
             isRefreshingFilterList = true;
             try
             {
@@ -180,11 +401,42 @@ public partial class MainWindow
 
             if (scrollViewer != null && scrollOffset != default)
             {
+                var narrowed = postFilterCount < preFilterCount || postFilterCount == 0;
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (!token.IsCancellationRequested && IsExecutionTokenCurrentForActiveContext(capturedToken))
+                    if (token.IsCancellationRequested
+                        || !IsExecutionTokenCurrentForActiveContext(capturedToken)
+                        || restoreVersion != Volatile.Read(ref _uiVirtualizationState.AssetListScrollRestoreVersion)
+                        || scrollVersion != Volatile.Read(ref _uiVirtualizationState.AssetListScrollVersion))
                     {
-                        scrollViewer.Offset = scrollOffset;
+                        return;
+                    }
+
+                    var target = GetCachedAssetListScrollViewer();
+                    if (target == null)
+                    {
+                        return;
+                    }
+
+                    _uiVirtualizationState.IsApplyingProgrammaticAssetListScroll = true;
+                    try
+                    {
+                        if (narrowed)
+                        {
+                            target.Offset = new Vector(scrollOffset.X, 0.0);
+                        }
+                        else
+                        {
+                            var maxX = Math.Max(0.0, target.Extent.Width - target.Viewport.Width);
+                            var maxY = Math.Max(0.0, target.Extent.Height - target.Viewport.Height);
+                            target.Offset = new Vector(
+                                Math.Clamp(scrollOffset.X, 0.0, maxX),
+                                Math.Clamp(scrollOffset.Y, 0.0, maxY));
+                        }
+                    }
+                    finally
+                    {
+                        _uiVirtualizationState.IsApplyingProgrammaticAssetListScroll = false;
                     }
                 }, DispatcherPriority.Background);
             }

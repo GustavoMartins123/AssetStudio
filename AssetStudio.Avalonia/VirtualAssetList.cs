@@ -89,6 +89,7 @@ public sealed class VirtualAssetList :
     private int _generation;
     private int _updateDepth;
     private bool _pendingReset;
+    private int _lastNotifiedCount;
 
     private Dictionary<AssetItem, int>? _indexCache;
     private int _indexLookupCount;
@@ -102,6 +103,11 @@ public sealed class VirtualAssetList :
     private int _lruHead = -1;
     private int _lruTail = -1;
 
+    // Pinned rows retained outside LRU eviction to preserve selection identity across scrolling.
+    private Dictionary<int, AssetItem>? _pinnedRows;
+    private Dictionary<AssetItem, int>? _pinnedItemToIndex;
+    private HashSet<int>? _pinnedPendingIndices;
+
     private CultureInfo _culture = CultureInfo.InvariantCulture;
     private Func<object, bool>? _filter;
     private DataGridSortDescriptionCollection? _sortDescriptions;
@@ -114,6 +120,8 @@ public sealed class VirtualAssetList :
     {
         _mode = BackingMode.List;
         _list = new List<AssetItem>();
+        _count = 0;
+        _lastNotifiedCount = 0;
     }
 
     public VirtualAssetList(List<AssetItem> initialItems)
@@ -121,6 +129,8 @@ public sealed class VirtualAssetList :
         ArgumentNullException.ThrowIfNull(initialItems);
         _mode = BackingMode.List;
         _list = initialItems;
+        _count = initialItems.Count;
+        _lastNotifiedCount = initialItems.Count;
     }
 
     public event NotifyCollectionChangedEventHandler? CollectionChanged;
@@ -131,6 +141,10 @@ public sealed class VirtualAssetList :
     public int Count => _mode == BackingMode.List ? _list!.Count : _count;
 
     public int CachedItemCount => _mode == BackingMode.Provider ? _lruCount : 0;
+
+    public int PinnedItemCount => _mode == BackingMode.Provider ? (_pinnedRows?.Count ?? 0) : 0;
+
+    public int CacheCapacity => _lruCapacity;
 
     public bool IsReadOnly => _mode != BackingMode.List;
 
@@ -222,6 +236,190 @@ public sealed class VirtualAssetList :
     public bool IsCurrentBeforeFirst => _isCurrentBeforeFirst;
 
     internal bool IsBackedBy(List<AssetItem> list) => _mode == BackingMode.List && ReferenceEquals(_list, list);
+
+    /// <summary>
+    /// Pins <paramref name="index"/> outside LRU eviction so its materialized <see cref="AssetItem"/>
+    /// instance preserves reference identity across viewport scrolling.
+    /// </summary>
+    public void PinRow(int index)
+    {
+        if (_mode != BackingMode.Provider)
+        {
+            return;
+        }
+
+        if ((uint)index >= (uint)_count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
+        PinRowCore(index);
+    }
+
+    /// <summary>
+    /// Removes <paramref name="index"/> from the pinned dictionary so it may be collected or cached by LRU.
+    /// </summary>
+    public void UnpinRow(int index)
+    {
+        if (_mode != BackingMode.Provider)
+        {
+            return;
+        }
+
+        _pinnedPendingIndices?.Remove(index);
+        if (_pinnedRows != null && _pinnedRows.Remove(index, out var item))
+        {
+            if (item != null && _pinnedItemToIndex != null && _pinnedItemToIndex.TryGetValue(item, out var mapped) && mapped == index)
+            {
+                _pinnedItemToIndex.Remove(item);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replaces the pinned row set with <paramref name="indices"/>, retaining existing pinned instances
+    /// for indices that remain pinned and releasing indices that are no longer pinned.
+    /// </summary>
+    public void SetPinnedRows(IEnumerable<int>? indices)
+    {
+        if (_mode != BackingMode.Provider)
+        {
+            return;
+        }
+
+        if (indices == null)
+        {
+            ClearPinnedRows();
+            return;
+        }
+
+        var nextSet = new HashSet<int>();
+        foreach (var index in indices)
+        {
+            if ((uint)index < (uint)_count)
+            {
+                nextSet.Add(index);
+            }
+        }
+
+        if (nextSet.Count == 0)
+        {
+            ClearPinnedRows();
+            return;
+        }
+
+        if (_pinnedPendingIndices != null)
+        {
+            _pinnedPendingIndices.IntersectWith(nextSet);
+        }
+
+        if (_pinnedRows != null && _pinnedRows.Count > 0)
+        {
+            List<int>? toRemove = null;
+            foreach (var key in _pinnedRows.Keys)
+            {
+                if (!nextSet.Contains(key))
+                {
+                    toRemove ??= new List<int>();
+                    toRemove.Add(key);
+                }
+            }
+
+            if (toRemove != null)
+            {
+                for (var i = 0; i < toRemove.Count; i++)
+                {
+                    UnpinRow(toRemove[i]);
+                }
+            }
+        }
+
+        foreach (var index in nextSet)
+        {
+            PinRowCore(index);
+        }
+    }
+
+    /// <summary>
+    /// Releases all pinned row references without affecting LRU entries.
+    /// </summary>
+    public void ClearPinnedRows()
+    {
+        _pinnedRows?.Clear();
+        _pinnedItemToIndex?.Clear();
+        _pinnedPendingIndices?.Clear();
+    }
+
+    /// <summary>
+    /// Adaptively resizes the LRU cache capacity in virtual provider mode, evicting least-recently-used
+    /// unpinned entries when shrinking without disturbing pinned rows.
+    /// </summary>
+    public void ConfigureCacheCapacity(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        _lruCapacity = capacity;
+        if (_mode != BackingMode.Provider)
+        {
+            return;
+        }
+
+        while (_lruCount > _lruCapacity && _lruTail != -1)
+        {
+            RemoveSlotFromLru(_lruTail);
+        }
+    }
+
+    /// <summary>
+    /// Materializes missing entries within the requested viewport/overscan window without exceeding
+    /// the configured cache capacity or thrashing already-cached entries.
+    /// </summary>
+    public void PrefetchRange(int startIndex, int count)
+    {
+        if (_mode != BackingMode.Provider || _count == 0 || count <= 0 || _lruCapacity <= 0 || _provider == null)
+        {
+            return;
+        }
+
+        var clampedStart = Math.Clamp(startIndex, 0, _count - 1);
+        var maxSpan = Math.Min(count, _lruCapacity);
+        var end = clampedStart + Math.Min(maxSpan, _count - clampedStart);
+
+        for (var i = clampedStart; i < end; i++)
+        {
+            if (_pinnedRows != null && _pinnedRows.ContainsKey(i))
+            {
+                continue;
+            }
+
+            if (_lruIndexToSlot != null && _lruIndexToSlot.TryGetValue(i, out var existingSlot))
+            {
+                MoveSlotToHead(existingSlot);
+            }
+        }
+
+        for (var i = clampedStart; i < end; i++)
+        {
+            if (_pinnedRows != null && _pinnedRows.ContainsKey(i))
+            {
+                continue;
+            }
+
+            if (_lruIndexToSlot != null && _lruIndexToSlot.ContainsKey(i))
+            {
+                continue;
+            }
+
+            var created = _provider(i);
+            if (_pinnedPendingIndices != null && _pinnedPendingIndices.Remove(i))
+            {
+                StorePinnedItem(i, created);
+            }
+            else
+            {
+                InsertIntoLru(i, created);
+            }
+        }
+    }
 
     /// <summary>
     /// Swaps the backing store to <paramref name="items"/> in O(1) with zero element copies
@@ -398,6 +596,7 @@ public sealed class VirtualAssetList :
             return;
         }
 
+        _lastNotifiedCount = _list.Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, item, index));
@@ -429,6 +628,7 @@ public sealed class VirtualAssetList :
             return;
         }
 
+        _lastNotifiedCount = _list.Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, item, index));
@@ -489,6 +689,7 @@ public sealed class VirtualAssetList :
             return;
         }
 
+        _lastNotifiedCount = _list.Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, removed, index));
@@ -575,7 +776,7 @@ public sealed class VirtualAssetList :
             case BackingMode.Provider:
                 for (var i = 0; i < count; i++)
                 {
-                    array[arrayIndex + i] = TryPeekExistingItem(i) ?? _provider!(i);
+                    array[arrayIndex + i] = GetProviderItemForCopy(i);
                 }
                 break;
         }
@@ -604,7 +805,10 @@ public sealed class VirtualAssetList :
 
         for (var i = 0; i < count; i++)
         {
-            array.SetValue(this[i], index + i);
+            var value = _mode == BackingMode.Provider
+                ? GetProviderItemForCopy(i)
+                : this[i];
+            array.SetValue(value, index + i);
         }
     }
 
@@ -701,7 +905,7 @@ public sealed class VirtualAssetList :
             }
 
             yield return isProvider
-                ? (TryPeekExistingItem(i) ?? _provider!(i))
+                ? GetProviderItemForCopy(i)
                 : this[i];
         }
     }
@@ -716,11 +920,37 @@ public sealed class VirtualAssetList :
         return _array![index];
     }
 
+    private AssetItem GetProviderItemForCopy(int index)
+    {
+        if (_pinnedRows != null && _pinnedRows.TryGetValue(index, out var pinned))
+        {
+            return pinned;
+        }
+
+        if (_lruIndexToSlot != null && _lruIndexToSlot.TryGetValue(index, out var slot))
+        {
+            return _lruSlots![slot].Value;
+        }
+
+        var created = _provider!(index);
+        if (_pinnedPendingIndices != null && _pinnedPendingIndices.Remove(index))
+        {
+            StorePinnedItem(index, created);
+        }
+
+        return created;
+    }
+
     private AssetItem GetProviderItem(int index)
     {
         if ((uint)index >= (uint)_count)
         {
             throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
+        if (_pinnedRows != null && _pinnedRows.TryGetValue(index, out var pinned))
+        {
+            return pinned;
         }
 
         if (_lruIndexToSlot!.TryGetValue(index, out var slot))
@@ -730,8 +960,111 @@ public sealed class VirtualAssetList :
         }
 
         var created = _provider!(index);
+        if (_pinnedPendingIndices != null && _pinnedPendingIndices.Remove(index))
+        {
+            StorePinnedItem(index, created);
+            return created;
+        }
+
         InsertIntoLru(index, created);
         return created;
+    }
+
+    private void PinRowCore(int index)
+    {
+        if (_pinnedRows != null && _pinnedRows.ContainsKey(index))
+        {
+            return;
+        }
+
+        if (_lruIndexToSlot != null && _lruIndexToSlot.TryGetValue(index, out var slot))
+        {
+            var existing = _lruSlots![slot].Value;
+            RemoveSlotFromLru(slot);
+            StorePinnedItem(index, existing);
+            return;
+        }
+
+        _pinnedPendingIndices ??= new HashSet<int>();
+        _pinnedPendingIndices.Add(index);
+    }
+
+    private void StorePinnedItem(int index, AssetItem item)
+    {
+        _pinnedRows ??= new Dictionary<int, AssetItem>();
+        _pinnedItemToIndex ??= new Dictionary<AssetItem, int>(ReferenceItemEqualityComparer.Instance);
+        _pinnedRows[index] = item;
+        if (item != null)
+        {
+            _pinnedItemToIndex[item] = index;
+        }
+    }
+
+    private void RemoveSlotFromLru(int slot)
+    {
+        var lastSlot = _lruCount - 1;
+        if ((uint)slot >= (uint)_lruCount || _lruSlots == null)
+        {
+            return;
+        }
+
+        ref var removed = ref _lruSlots[slot];
+        var oldKey = removed.Key;
+        var oldItem = removed.Value;
+        var prev = removed.Prev;
+        var next = removed.Next;
+
+        if (prev != -1)
+        {
+            _lruSlots[prev].Next = next;
+        }
+        else
+        {
+            _lruHead = next;
+        }
+
+        if (next != -1)
+        {
+            _lruSlots[next].Prev = prev;
+        }
+        else
+        {
+            _lruTail = prev;
+        }
+
+        _lruIndexToSlot?.Remove(oldKey);
+        if (oldItem != null && _lruItemToIndex != null && _lruItemToIndex.TryGetValue(oldItem, out var mappedIdx) && mappedIdx == oldKey)
+        {
+            _lruItemToIndex.Remove(oldItem);
+        }
+
+        if (slot != lastSlot)
+        {
+            var moved = _lruSlots[lastSlot];
+            _lruSlots[slot] = moved;
+            if (moved.Prev != -1)
+            {
+                _lruSlots[moved.Prev].Next = slot;
+            }
+            else
+            {
+                _lruHead = slot;
+            }
+
+            if (moved.Next != -1)
+            {
+                _lruSlots[moved.Next].Prev = slot;
+            }
+            else
+            {
+                _lruTail = slot;
+            }
+
+            _lruIndexToSlot![moved.Key] = slot;
+        }
+
+        _lruSlots[lastSlot] = default;
+        _lruCount--;
     }
 
     private void InsertIntoLru(int index, AssetItem item)
@@ -857,11 +1190,17 @@ public sealed class VirtualAssetList :
 
         _lruIndexToSlot?.Clear();
         _lruItemToIndex?.Clear();
+        _pinnedRows?.Clear();
+        _pinnedItemToIndex?.Clear();
+        _pinnedPendingIndices?.Clear();
         if (releaseBackingStorage)
         {
             _lruSlots = null;
             _lruIndexToSlot = null;
             _lruItemToIndex = null;
+            _pinnedRows = null;
+            _pinnedItemToIndex = null;
+            _pinnedPendingIndices = null;
         }
 
         _lruCount = 0;
@@ -928,6 +1267,11 @@ public sealed class VirtualAssetList :
 
     private int IndexOfInProvider(AssetItem item)
     {
+        if (_pinnedItemToIndex != null && _pinnedItemToIndex.TryGetValue(item, out var pinnedIdx))
+        {
+            return pinnedIdx;
+        }
+
         if (_lruItemToIndex != null && _lruItemToIndex.TryGetValue(item, out var idx))
         {
             return idx;
@@ -963,6 +1307,13 @@ public sealed class VirtualAssetList :
 
     private void EmitReset()
     {
+        var currentCount = Count;
+        if (_lastNotifiedCount == 0 && currentCount == 0)
+        {
+            return;
+        }
+
+        _lastNotifiedCount = currentCount;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, ResetChangedArgs);
@@ -1000,9 +1351,11 @@ public sealed class VirtualAssetList :
         {
             BackingMode.List => _list![index],
             BackingMode.Array => _array![index],
-            BackingMode.Provider => _lruIndexToSlot != null && _lruIndexToSlot.TryGetValue(index, out var slot)
-                ? _lruSlots![slot].Value
-                : null,
+            BackingMode.Provider => _pinnedRows != null && _pinnedRows.TryGetValue(index, out var pinned)
+                ? pinned
+                : (_lruIndexToSlot != null && _lruIndexToSlot.TryGetValue(index, out var slot)
+                    ? _lruSlots![slot].Value
+                    : null),
             _ => null,
         };
     }
