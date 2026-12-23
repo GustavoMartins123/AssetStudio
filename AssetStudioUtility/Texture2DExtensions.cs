@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.IO;
 using System.Threading;
+using Texture2DDecoder;
 
 namespace AssetStudio
 {
@@ -500,16 +501,24 @@ namespace AssetStudio
             try
             {
                 floatBuffer = ArrayPool<float>.Shared.Rent(floatCount);
+                var floatSpan = floatBuffer.AsSpan(0, floatCount);
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!HdrTextureExporter.TryDecodeLinearRgbaFloatInto(
-                    texture,
-                    floatBuffer.AsSpan(0, floatCount),
-                    out int decodedW,
-                    out int decodedH,
-                    flipVertical: false,
-                    mipLevel: mipLevel)
-                    || decodedW != mipW
-                    || decodedH != mipH)
+
+                bool decoded = TryDecodeBc6hNativePooled(texture, mipLevel, mipW, mipH, floatSpan);
+                if (!decoded)
+                {
+                    decoded = HdrTextureExporter.TryDecodeLinearRgbaFloatInto(
+                        texture,
+                        floatSpan,
+                        out int decodedW,
+                        out int decodedH,
+                        flipVertical: false,
+                        mipLevel: mipLevel)
+                        && decodedW == mipW
+                        && decodedH == mipH;
+                }
+
+                if (!decoded)
                 {
                     return null;
                 }
@@ -520,18 +529,18 @@ namespace AssetStudio
                 bitmap = new SKBitmap(info);
                 var dstPixels = bitmap.GetWritablePixelSpan();
                 int rowBytes = bitmap.RowBytes;
-                for (int y = 0; y < mipH; y++)
+                int expectedRowBytes = checked(mipW * 4);
+                if (rowBytes == expectedRowBytes && dstPixels.Length >= expectedRowBytes * mipH)
                 {
-                    int srcRow = y * mipW * 4;
-                    var dstRow = dstPixels.Slice(y * rowBytes, mipW * 4);
-                    for (int x = 0; x < mipW; x++)
+                    TextureSimdKernels.ConvertRgbaFloatToBgraToneMapped(floatSpan, dstPixels.Slice(0, expectedRowBytes * mipH));
+                }
+                else
+                {
+                    for (int y = 0; y < mipH; y++)
                     {
-                        int si = srcRow + x * 4;
-                        int di = x * 4;
-                        dstRow[di] = Texture2DConverter.ToneMapHdrToSrgbByte(floatBuffer[si + 2]);
-                        dstRow[di + 1] = Texture2DConverter.ToneMapHdrToSrgbByte(floatBuffer[si + 1]);
-                        dstRow[di + 2] = Texture2DConverter.ToneMapHdrToSrgbByte(floatBuffer[si]);
-                        dstRow[di + 3] = Texture2DConverter.FloatToByte(floatBuffer[si + 3]);
+                        TextureSimdKernels.ConvertRgbaFloatToBgraToneMapped(
+                            floatSpan.Slice(y * mipW * 4, mipW * 4),
+                            dstPixels.Slice(y * rowBytes, expectedRowBytes));
                     }
                 }
 
@@ -551,6 +560,61 @@ namespace AssetStudio
                 if (floatBuffer != null)
                 {
                     ArrayPool<float>.Shared.Return(floatBuffer);
+                }
+            }
+        }
+
+        private static bool TryDecodeBc6hNativePooled(
+            Texture2D texture,
+            int mipLevel,
+            int mipW,
+            int mipH,
+            Span<float> floatOutput)
+        {
+            if (texture.image_data == null)
+            {
+                return false;
+            }
+
+            var chain = TextureMipmapService.ComputeMipChain(texture);
+            if (mipLevel < 0 || mipLevel >= chain.Count)
+            {
+                return false;
+            }
+
+            var mipInfo = chain[mipLevel];
+            if (!mipInfo.IsAvailable || mipInfo.Width != mipW || mipInfo.Height != mipH || mipInfo.ByteSize <= 0 || mipInfo.ByteSize > int.MaxValue)
+            {
+                return false;
+            }
+
+            int byteSize = (int)mipInfo.ByteSize;
+            byte[]? rawBuffer = null;
+            try
+            {
+                rawBuffer = BigArrayPool<byte>.Shared.Rent(byteSize);
+                using var session = texture.image_data.OpenReadSession();
+                if (mipInfo.ByteOffset < 0 || mipInfo.ByteOffset > session.Size - byteSize)
+                {
+                    return false;
+                }
+
+                if (session.ReadSegment(mipInfo.ByteOffset, rawBuffer, 0, byteSize) != byteSize)
+                {
+                    return false;
+                }
+
+                return TextureDecoder.DecodeBC6Float(rawBuffer.AsSpan(0, byteSize), mipW, mipH, floatOutput, isSigned: false);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException or IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (rawBuffer != null)
+                {
+                    BigArrayPool<byte>.Shared.Return(rawBuffer);
                 }
             }
         }
@@ -590,7 +654,7 @@ namespace AssetStudio
             return result;
         }
 
-        internal static bool HasNonOpaqueAlpha(SKBitmap bitmap)
+        internal static bool HasNonOpaqueAlpha(SKBitmap bitmap, bool forceScalar = false)
         {
             if (bitmap == null || bitmap.AlphaType == SKAlphaType.Opaque)
             {
@@ -617,15 +681,19 @@ namespace AssetStudio
                 return true;
             }
 
+            if (rowBytes == rowSpanBytes && pixels.Length >= rowSpanBytes * height)
+            {
+                bool hasAlpha = TextureSimdKernels.HasNonOpaqueAlpha(pixels.Slice(0, rowSpanBytes * height), forceScalar);
+                GC.KeepAlive(bitmap);
+                return hasAlpha;
+            }
+
             for (int y = 0; y < height; y++)
             {
-                var row = pixels.Slice(y * rowBytes, rowSpanBytes);
-                for (int x = 3; x < rowSpanBytes; x += 4)
+                if (TextureSimdKernels.HasNonOpaqueAlpha(pixels.Slice(y * rowBytes, rowSpanBytes), forceScalar))
                 {
-                    if (row[x] != 255)
-                    {
-                        return true;
-                    }
+                    GC.KeepAlive(bitmap);
+                    return true;
                 }
             }
 
@@ -633,7 +701,7 @@ namespace AssetStudio
             return false;
         }
 
-        private static bool CopyPremultipliedBgra(SKBitmap src, SKBitmap dst)
+        internal static bool CopyPremultipliedBgra(SKBitmap src, SKBitmap dst, bool forceScalar = false)
         {
             SKBitmap effectiveSrc = src;
             SKBitmap? converted = null;
@@ -655,34 +723,20 @@ namespace AssetStudio
                 int dstRowBytes = dst.RowBytes;
                 int rowSpanBytes = effectiveSrc.Width * 4;
 
-                for (int y = 0; y < effectiveSrc.Height; y++)
+                if (srcRowBytes == rowSpanBytes && dstRowBytes == rowSpanBytes
+                    && srcPixels.Length >= rowSpanBytes * effectiveSrc.Height
+                    && dstPixels.Length >= rowSpanBytes * effectiveSrc.Height)
                 {
-                    var srcRow = srcPixels.Slice(y * srcRowBytes, rowSpanBytes);
-                    var dstRow = dstPixels.Slice(y * dstRowBytes, rowSpanBytes);
-                    for (int i = 0; i < rowSpanBytes; i += 4)
+                    int totalBytes = rowSpanBytes * effectiveSrc.Height;
+                    TextureSimdKernels.PremultiplyBgra(srcPixels.Slice(0, totalBytes), dstPixels.Slice(0, totalBytes), forceScalar);
+                }
+                else
+                {
+                    for (int y = 0; y < effectiveSrc.Height; y++)
                     {
-                        int a = srcRow[i + 3];
-                        if (a == 255)
-                        {
-                            dstRow[i] = srcRow[i];
-                            dstRow[i + 1] = srcRow[i + 1];
-                            dstRow[i + 2] = srcRow[i + 2];
-                            dstRow[i + 3] = 255;
-                        }
-                        else if (a == 0)
-                        {
-                            dstRow[i] = 0;
-                            dstRow[i + 1] = 0;
-                            dstRow[i + 2] = 0;
-                            dstRow[i + 3] = 0;
-                        }
-                        else
-                        {
-                            dstRow[i] = (byte)((srcRow[i] * a + 127) / 255);
-                            dstRow[i + 1] = (byte)((srcRow[i + 1] * a + 127) / 255);
-                            dstRow[i + 2] = (byte)((srcRow[i + 2] * a + 127) / 255);
-                            dstRow[i + 3] = (byte)a;
-                        }
+                        var srcRow = srcPixels.Slice(y * srcRowBytes, rowSpanBytes);
+                        var dstRow = dstPixels.Slice(y * dstRowBytes, rowSpanBytes);
+                        TextureSimdKernels.PremultiplyBgra(srcRow, dstRow, forceScalar);
                     }
                 }
 
@@ -696,7 +750,7 @@ namespace AssetStudio
             }
         }
 
-        private static void CopyUnpremultipliedBgra(SKBitmap src, SKBitmap dst)
+        internal static void CopyUnpremultipliedBgra(SKBitmap src, SKBitmap dst, bool forceScalar = false)
         {
             var srcPixels = src.GetPixelSpan();
             var dstPixels = dst.GetWritablePixelSpan();
@@ -704,35 +758,20 @@ namespace AssetStudio
             int dstRowBytes = dst.RowBytes;
             int rowSpanBytes = src.Width * 4;
 
-            for (int y = 0; y < src.Height; y++)
+            if (srcRowBytes == rowSpanBytes && dstRowBytes == rowSpanBytes
+                && srcPixels.Length >= rowSpanBytes * src.Height
+                && dstPixels.Length >= rowSpanBytes * src.Height)
             {
-                var srcRow = srcPixels.Slice(y * srcRowBytes, rowSpanBytes);
-                var dstRow = dstPixels.Slice(y * dstRowBytes, rowSpanBytes);
-                for (int i = 0; i < rowSpanBytes; i += 4)
+                int totalBytes = rowSpanBytes * src.Height;
+                TextureSimdKernels.UnpremultiplyBgra(srcPixels.Slice(0, totalBytes), dstPixels.Slice(0, totalBytes), forceScalar);
+            }
+            else
+            {
+                for (int y = 0; y < src.Height; y++)
                 {
-                    int a = srcRow[i + 3];
-                    if (a == 255)
-                    {
-                        dstRow[i] = srcRow[i];
-                        dstRow[i + 1] = srcRow[i + 1];
-                        dstRow[i + 2] = srcRow[i + 2];
-                        dstRow[i + 3] = 255;
-                    }
-                    else if (a == 0)
-                    {
-                        dstRow[i] = 0;
-                        dstRow[i + 1] = 0;
-                        dstRow[i + 2] = 0;
-                        dstRow[i + 3] = 0;
-                    }
-                    else
-                    {
-                        int half = a >> 1;
-                        dstRow[i] = (byte)Math.Min(255, (srcRow[i] * 255 + half) / a);
-                        dstRow[i + 1] = (byte)Math.Min(255, (srcRow[i + 1] * 255 + half) / a);
-                        dstRow[i + 2] = (byte)Math.Min(255, (srcRow[i + 2] * 255 + half) / a);
-                        dstRow[i + 3] = (byte)a;
-                    }
+                    var srcRow = srcPixels.Slice(y * srcRowBytes, rowSpanBytes);
+                    var dstRow = dstPixels.Slice(y * dstRowBytes, rowSpanBytes);
+                    TextureSimdKernels.UnpremultiplyBgra(srcRow, dstRow, forceScalar);
                 }
             }
 
@@ -863,12 +902,13 @@ namespace AssetStudio
             }
         }
 
-        private static void ApplyColorOptionsToSpan(
+        internal static void ApplyColorOptionsToSpan(
             Span<byte> bgra,
             TextureFormat format,
             TextureThumbnailColorOptions options,
             bool alreadyHdrToneMapped,
-            bool normalUnpacked)
+            bool normalUnpacked,
+            bool forceScalar = false)
         {
             int byteCount = bgra.Length & ~3;
             if (byteCount == 0)
@@ -876,15 +916,10 @@ namespace AssetStudio
                 return;
             }
 
+            var slice = bgra.Slice(0, byteCount);
             if (options.ConvertLinearToSrgb && !alreadyHdrToneMapped && !normalUnpacked)
             {
-                var lut = s_linearToSrgbLut;
-                for (int i = 0; i < byteCount; i += 4)
-                {
-                    bgra[i] = lut[bgra[i]];
-                    bgra[i + 1] = lut[bgra[i + 1]];
-                    bgra[i + 2] = lut[bgra[i + 2]];
-                }
+                TextureSimdKernels.ApplyLinearToSrgbLut(slice, s_linearToSrgbLut, forceScalar);
             }
 
             byte mask = (byte)(options.ChannelMask & 0x0F);
@@ -894,95 +929,20 @@ namespace AssetStudio
                 {
                     if ((mask & 0x08) == 0 || mask == 0x0F)
                     {
-                        for (int i = 0; i < byteCount; i += 4)
-                        {
-                            byte a = bgra[i + 3];
-                            bgra[i] = a;
-                            bgra[i + 1] = a;
-                            bgra[i + 2] = a;
-                            bgra[i + 3] = 255;
-                        }
+                        TextureSimdKernels.ApplySingleChannelGrayscale(slice, isAlpha8: true, forceScalar);
                     }
                 }
                 else if (IsSingleChannelRedFormat(format))
                 {
-                    for (int i = 0; i < byteCount; i += 4)
-                    {
-                        byte r = bgra[i + 2];
-                        bgra[i] = r;
-                        bgra[i + 1] = r;
-                    }
+                    TextureSimdKernels.ApplySingleChannelGrayscale(slice, isAlpha8: false, forceScalar);
                 }
             }
 
-            ApplyChannelMaskToSpan(bgra.Slice(0, byteCount), mask);
+            ApplyChannelMaskToSpan(slice, mask, forceScalar);
         }
 
-        private static void ApplyChannelMaskToSpan(Span<byte> bgra, byte mask)
-        {
-            int byteCount = bgra.Length & ~3;
-            if (byteCount == 0 || mask == 0x0F)
-            {
-                return;
-            }
-
-            switch (mask)
-            {
-                case 0x01:
-                    for (int i = 0; i < byteCount; i += 4)
-                    {
-                        byte v = bgra[i + 2];
-                        bgra[i] = v;
-                        bgra[i + 1] = v;
-                        bgra[i + 2] = v;
-                        bgra[i + 3] = 255;
-                    }
-                    break;
-                case 0x02:
-                    for (int i = 0; i < byteCount; i += 4)
-                    {
-                        byte v = bgra[i + 1];
-                        bgra[i] = v;
-                        bgra[i + 1] = v;
-                        bgra[i + 2] = v;
-                        bgra[i + 3] = 255;
-                    }
-                    break;
-                case 0x04:
-                    for (int i = 0; i < byteCount; i += 4)
-                    {
-                        byte v = bgra[i];
-                        bgra[i] = v;
-                        bgra[i + 1] = v;
-                        bgra[i + 2] = v;
-                        bgra[i + 3] = 255;
-                    }
-                    break;
-                case 0x08:
-                    for (int i = 0; i < byteCount; i += 4)
-                    {
-                        byte v = bgra[i + 3];
-                        bgra[i] = v;
-                        bgra[i + 1] = v;
-                        bgra[i + 2] = v;
-                        bgra[i + 3] = 255;
-                    }
-                    break;
-                default:
-                    bool keepR = (mask & 0x01) != 0;
-                    bool keepG = (mask & 0x02) != 0;
-                    bool keepB = (mask & 0x04) != 0;
-                    bool keepA = (mask & 0x08) != 0;
-                    for (int i = 0; i < byteCount; i += 4)
-                    {
-                        if (!keepB) bgra[i] = 0;
-                        if (!keepG) bgra[i + 1] = 0;
-                        if (!keepR) bgra[i + 2] = 0;
-                        if (!keepA) bgra[i + 3] = 255;
-                    }
-                    break;
-            }
-        }
+        internal static void ApplyChannelMaskToSpan(Span<byte> bgra, byte mask, bool forceScalar = false)
+            => TextureSimdKernels.ApplyChannelMask(bgra, mask, forceScalar);
 
         private static bool IsSingleChannelRedFormat(TextureFormat format)
         {

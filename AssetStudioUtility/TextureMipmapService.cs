@@ -47,25 +47,78 @@ namespace AssetStudio
         }
 
         public static IReadOnlyList<TextureMipLevelInfo> ComputeMipChain(Texture2D? texture)
+            => ComputeMipChain(texture, sliceIndex: 0);
+
+        public static IReadOnlyList<TextureMipLevelInfo> ComputeMipChain(Texture2D? texture, int sliceIndex)
+            => ComputeMipChainCore(texture, sliceIndex, defaultSliceCount: 1, fallbackVersion: null);
+
+        private static IReadOnlyList<TextureMipLevelInfo> ComputeMipChainCore(Texture2D? texture, int sliceIndex, int defaultSliceCount, int[]? fallbackVersion)
         {
-            if (texture == null || texture.m_Width <= 0 || texture.m_Height <= 0)
+            if (texture == null || texture.m_Width <= 0 || texture.m_Height <= 0 || sliceIndex < 0)
             {
                 return Array.Empty<TextureMipLevelInfo>();
             }
 
-            long availableBytes = texture.image_data?.LongSize ?? 0L;
-            if (availableBytes < 0 || availableBytes > int.MaxValue)
+            int sliceCount = texture.m_ImageCount > 0 ? texture.m_ImageCount : Math.Max(1, defaultSliceCount);
+            if (sliceIndex >= sliceCount)
             {
-                availableBytes = 0;
+                return Array.Empty<TextureMipLevelInfo>();
             }
+
+            long availableBytes = Math.Max(0L, texture.image_data?.LongSize ?? 0L);
 
             if (texture.platform == BuildTarget.Switch)
             {
-                return SwitchTextureDeswizzler.ComputeSwitchMipChain(texture, out _);
+                if (texture.m_ImageCount <= 0 && defaultSliceCount > 1)
+                {
+                    int switchMaxMips = ComputeMaxMipLevels(texture.m_Width, texture.m_Height);
+                    int switchTargetMips = texture.m_MipCount > 0
+                        ? Math.Min(texture.m_MipCount, switchMaxMips)
+                        : (texture.m_MipMap ? switchMaxMips : 1);
+                    if (!SwitchTextureDeswizzler.TryComputeSliceLayout(
+                        texture.m_TextureFormat,
+                        texture.m_Width,
+                        texture.m_Height,
+                        sliceCount,
+                        switchTargetMips,
+                        texture.version ?? fallbackVersion,
+                        texture.m_PlatformBlob,
+                        out var switchLayout,
+                        out _))
+                    {
+                        return Array.Empty<TextureMipLevelInfo>();
+                    }
+
+                    long switchSliceBase = switchLayout.SliceStrideBytes > 0 && sliceIndex <= long.MaxValue / switchLayout.SliceStrideBytes
+                        ? sliceIndex * switchLayout.SliceStrideBytes
+                        : long.MaxValue;
+                    var switchLevels = new List<TextureMipLevelInfo>(switchLayout.MipLevels.Count);
+                    for (int i = 0; i < switchLayout.MipLevels.Count; i++)
+                    {
+                        var mip = switchLayout.MipLevels[i];
+                        long absoluteOffset = switchSliceBase <= long.MaxValue - mip.ByteOffset
+                            ? switchSliceBase + mip.ByteOffset
+                            : long.MaxValue;
+                        bool isAvailable = mip.ByteSize > 0
+                            && absoluteOffset >= 0
+                            && availableBytes > 0
+                            && absoluteOffset <= availableBytes
+                            && mip.ByteSize <= availableBytes - absoluteOffset;
+                        switchLevels.Add(new TextureMipLevelInfo(mip.Level, mip.Width, mip.Height, absoluteOffset, mip.ByteSize, isAvailable));
+                    }
+                    return switchLevels;
+                }
+
+                return SwitchTextureDeswizzler.ComputeSwitchMipChain(texture, sliceIndex, out _);
             }
 
             if (IsCrunchedFormat(texture.m_TextureFormat))
             {
+                if (sliceIndex != 0)
+                {
+                    return Array.Empty<TextureMipLevelInfo>();
+                }
+
                 return new[]
                 {
                     new TextureMipLevelInfo(
@@ -74,13 +127,18 @@ namespace AssetStudio
                         Height: texture.m_Height,
                         ByteOffset: 0L,
                         ByteSize: availableBytes,
-                        IsAvailable: availableBytes > 0)
+                        IsAvailable: availableBytes > 0 && availableBytes <= int.MaxValue)
                 };
             }
 
             long mip0Size = Texture2DConverter.GetMipLevelStorageSize(texture.m_TextureFormat, texture.m_Width, texture.m_Height);
             if (mip0Size <= 0)
             {
+                if (sliceIndex != 0)
+                {
+                    return Array.Empty<TextureMipLevelInfo>();
+                }
+
                 return new[]
                 {
                     new TextureMipLevelInfo(
@@ -108,6 +166,33 @@ namespace AssetStudio
                 targetMipCount = 1;
             }
 
+            long rawSliceBytes = 0;
+            for (int level = 0; level < targetMipCount; level++)
+            {
+                int mipW = Math.Max(1, texture.m_Width >> level);
+                int mipH = Math.Max(1, texture.m_Height >> level);
+                long levelSize = Texture2DConverter.GetMipLevelStorageSize(texture.m_TextureFormat, mipW, mipH);
+                if (levelSize > 0 && rawSliceBytes <= long.MaxValue - levelSize)
+                {
+                    rawSliceBytes += levelSize;
+                }
+                else
+                {
+                    rawSliceBytes = long.MaxValue;
+                }
+
+                if (mipW == 1 && mipH == 1)
+                {
+                    break;
+                }
+            }
+
+            long sliceBaseOffset = sliceIndex == 0
+                ? 0L
+                : (rawSliceBytes > 0 && rawSliceBytes < long.MaxValue && sliceIndex <= long.MaxValue / rawSliceBytes
+                    ? sliceIndex * rawSliceBytes
+                    : long.MaxValue);
+
             var levels = new List<TextureMipLevelInfo>(targetMipCount);
             long offset = 0;
             for (int level = 0; level < targetMipCount; level++)
@@ -115,18 +200,21 @@ namespace AssetStudio
                 int mipW = Math.Max(1, texture.m_Width >> level);
                 int mipH = Math.Max(1, texture.m_Height >> level);
                 long levelSize = Texture2DConverter.GetMipLevelStorageSize(texture.m_TextureFormat, mipW, mipH);
+                long absoluteOffset = (sliceBaseOffset <= long.MaxValue - offset)
+                    ? sliceBaseOffset + offset
+                    : long.MaxValue;
 
                 bool isAvailable = levelSize > 0
-                    && offset >= 0
+                    && absoluteOffset >= 0
                     && availableBytes > 0
-                    && offset <= availableBytes
-                    && levelSize <= availableBytes - offset;
+                    && absoluteOffset <= availableBytes
+                    && levelSize <= availableBytes - absoluteOffset;
 
                 levels.Add(new TextureMipLevelInfo(
                     Level: level,
                     Width: mipW,
                     Height: mipH,
-                    ByteOffset: offset,
+                    ByteOffset: absoluteOffset,
                     ByteSize: levelSize,
                     IsAvailable: isAvailable));
 
@@ -146,6 +234,155 @@ namespace AssetStudio
             }
 
             return levels;
+        }
+
+        public static IReadOnlyList<TextureMipLevelInfo> ComputeMipChain(Texture2DArray? texture2DArray, int sliceIndex)
+        {
+            if (texture2DArray == null || texture2DArray.m_Width <= 0 || texture2DArray.m_Height <= 0 || sliceIndex < 0)
+            {
+                return Array.Empty<TextureMipLevelInfo>();
+            }
+
+            int sliceCount = Math.Max(0, texture2DArray.m_Depth);
+            if (sliceCount <= 0 || sliceIndex >= sliceCount)
+            {
+                return Array.Empty<TextureMipLevelInfo>();
+            }
+
+            long availableBytes = Math.Max(0L, texture2DArray.image_data?.LongSize ?? 0L);
+            int maxPossibleMips = ComputeMaxMipLevels(texture2DArray.m_Width, texture2DArray.m_Height);
+            int targetMipCount = texture2DArray.m_MipCount > 0
+                ? Math.Min(texture2DArray.m_MipCount, maxPossibleMips)
+                : 1;
+
+            if (texture2DArray.platform == BuildTarget.Switch)
+            {
+                if (!SwitchTextureDeswizzler.TryComputeSliceLayout(
+                    texture2DArray.m_TextureFormat,
+                    texture2DArray.m_Width,
+                    texture2DArray.m_Height,
+                    sliceCount,
+                    targetMipCount,
+                    texture2DArray.version,
+                    platformBlob: null,
+                    out var switchLayout,
+                    out _,
+                    allowDefaultLayoutWhenBlobMissing: true))
+                {
+                    return Array.Empty<TextureMipLevelInfo>();
+                }
+
+                long switchSliceBase = switchLayout.SliceStrideBytes > 0 && sliceIndex <= long.MaxValue / switchLayout.SliceStrideBytes
+                    ? sliceIndex * switchLayout.SliceStrideBytes
+                    : long.MaxValue;
+                var switchLevels = new List<TextureMipLevelInfo>(switchLayout.MipLevels.Count);
+                for (int i = 0; i < switchLayout.MipLevels.Count; i++)
+                {
+                    var mip = switchLayout.MipLevels[i];
+                    long absoluteOffset = switchSliceBase <= long.MaxValue - mip.ByteOffset
+                        ? switchSliceBase + mip.ByteOffset
+                        : long.MaxValue;
+                    bool isAvailable = mip.ByteSize > 0
+                        && absoluteOffset >= 0
+                        && availableBytes > 0
+                        && absoluteOffset <= availableBytes
+                        && mip.ByteSize <= availableBytes - absoluteOffset;
+                    switchLevels.Add(new TextureMipLevelInfo(mip.Level, mip.Width, mip.Height, absoluteOffset, mip.ByteSize, isAvailable));
+                }
+                return switchLevels;
+            }
+
+            if (IsCrunchedFormat(texture2DArray.m_TextureFormat))
+            {
+                return Array.Empty<TextureMipLevelInfo>();
+            }
+
+            long mip0Size = Texture2DConverter.GetMipLevelStorageSize(texture2DArray.m_TextureFormat, texture2DArray.m_Width, texture2DArray.m_Height);
+            if (mip0Size <= 0)
+            {
+                return Array.Empty<TextureMipLevelInfo>();
+            }
+
+            long rawSliceBytes = 0;
+            for (int level = 0; level < targetMipCount; level++)
+            {
+                int mipW = Math.Max(1, texture2DArray.m_Width >> level);
+                int mipH = Math.Max(1, texture2DArray.m_Height >> level);
+                long levelSize = Texture2DConverter.GetMipLevelStorageSize(texture2DArray.m_TextureFormat, mipW, mipH);
+                if (levelSize > 0 && rawSliceBytes <= long.MaxValue - levelSize)
+                {
+                    rawSliceBytes += levelSize;
+                }
+                else
+                {
+                    rawSliceBytes = long.MaxValue;
+                }
+
+                if (mipW == 1 && mipH == 1)
+                {
+                    break;
+                }
+            }
+
+            long sliceStride = rawSliceBytes;
+            if (texture2DArray.m_DataSize > 0 && texture2DArray.m_DataSize % (uint)sliceCount == 0)
+            {
+                long declaredSlice = texture2DArray.m_DataSize / (uint)sliceCount;
+                if (declaredSlice >= mip0Size)
+                {
+                    sliceStride = declaredSlice;
+                }
+            }
+
+            long sliceBaseOffset = sliceStride > 0 && sliceStride < long.MaxValue && sliceIndex <= long.MaxValue / sliceStride
+                ? sliceIndex * sliceStride
+                : long.MaxValue;
+
+            var levels = new List<TextureMipLevelInfo>(targetMipCount);
+            long offset = 0;
+            for (int level = 0; level < targetMipCount; level++)
+            {
+                int mipW = Math.Max(1, texture2DArray.m_Width >> level);
+                int mipH = Math.Max(1, texture2DArray.m_Height >> level);
+                long levelSize = Texture2DConverter.GetMipLevelStorageSize(texture2DArray.m_TextureFormat, mipW, mipH);
+                long absoluteOffset = (sliceBaseOffset <= long.MaxValue - offset)
+                    ? sliceBaseOffset + offset
+                    : long.MaxValue;
+
+                bool isAvailable = levelSize > 0
+                    && absoluteOffset >= 0
+                    && availableBytes > 0
+                    && absoluteOffset <= availableBytes
+                    && levelSize <= availableBytes - absoluteOffset;
+
+                levels.Add(new TextureMipLevelInfo(level, mipW, mipH, absoluteOffset, levelSize, isAvailable));
+
+                if (levelSize > 0 && offset <= long.MaxValue - levelSize)
+                {
+                    offset += levelSize;
+                }
+                else
+                {
+                    offset = long.MaxValue;
+                }
+
+                if (mipW == 1 && mipH == 1)
+                {
+                    break;
+                }
+            }
+
+            return levels;
+        }
+
+        public static IReadOnlyList<TextureMipLevelInfo> ComputeMipChain(Cubemap? cubemap, int faceIndex)
+        {
+            if (cubemap == null || faceIndex < 0 || faceIndex >= 6)
+            {
+                return Array.Empty<TextureMipLevelInfo>();
+            }
+
+            return ComputeMipChainCore(cubemap.Image, faceIndex, defaultSliceCount: 6, fallbackVersion: cubemap.version);
         }
 
         public static byte[]? ReadMipRawBytes(Texture2D? texture, int mipLevel, out TextureMipLevelInfo mipInfo)
@@ -170,9 +407,13 @@ namespace AssetStudio
 
             try
             {
-                if (mipInfo.ByteOffset < 0
-                    || mipInfo.ByteOffset > long.MaxValue - mipInfo.ByteSize
-                    || !texture.image_data.TryValidateAvailableRange(mipInfo.ByteOffset + mipInfo.ByteSize))
+                if (mipInfo.ByteOffset < 0 || mipInfo.ByteOffset > long.MaxValue - mipInfo.ByteSize)
+                {
+                    return null;
+                }
+
+                if (texture.image_data.LongSize <= int.MaxValue
+                    && !texture.image_data.TryValidateAvailableRange(mipInfo.ByteOffset + mipInfo.ByteSize))
                 {
                     return null;
                 }

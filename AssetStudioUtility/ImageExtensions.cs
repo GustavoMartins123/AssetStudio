@@ -1,5 +1,6 @@
 ﻿using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -11,6 +12,14 @@ namespace AssetStudio
     public static class ImageExtensions
     {
         private static readonly SKBitmapReleaseDelegate s_pinnedHandleReleaseDelegate = static (_, context) =>
+        {
+            if (context is GCHandle handle && handle.IsAllocated)
+            {
+                handle.Free();
+            }
+        };
+
+        private static readonly SKDataReleaseDelegate s_pinnedDataReleaseDelegate = static (_, context) =>
         {
             if (context is GCHandle handle && handle.IsAllocated)
             {
@@ -126,35 +135,73 @@ namespace AssetStudio
                 return null;
             }
 
-            using var skData = SKData.CreateCopy(data);
-            using var codec = SKCodec.Create(skData);
-            if (codec == null)
-            {
-                return null;
-            }
-
-            var srcInfo = codec.Info;
-            if (srcInfo.Width <= 0 || srcInfo.Height <= 0)
-            {
-                return null;
-            }
-
-            var dstInfo = new SKImageInfo(srcInfo.Width, srcInfo.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-            var bitmap = new SKBitmap(dstInfo);
+            SKData? skData = null;
+            SKCodec? codec = null;
+            MemoryStream? fallbackStream = null;
+            var handle = GCHandle.Alloc(data, GCHandleType.Pinned);
+            bool ownershipTransferred = false;
             try
             {
-                var result = codec.GetPixels(dstInfo, bitmap.GetPixels());
-                if (result != SKCodecResult.Success && result != SKCodecResult.IncompleteInput)
+                skData = SKData.Create(handle.AddrOfPinnedObject(), data.Length, s_pinnedDataReleaseDelegate, handle);
+                if (skData != null)
                 {
-                    bitmap.Dispose();
+                    ownershipTransferred = true;
+                }
+            }
+            finally
+            {
+                if (!ownershipTransferred && handle.IsAllocated)
+                {
+                    handle.Free();
+                }
+            }
+
+            try
+            {
+                if (skData != null)
+                {
+                    codec = SKCodec.Create(skData);
+                }
+                else
+                {
+                    fallbackStream = new MemoryStream(data, writable: false);
+                    codec = SKCodec.Create(fallbackStream);
+                }
+
+                if (codec == null)
+                {
                     return null;
                 }
-                return bitmap;
+
+                var srcInfo = codec.Info;
+                if (srcInfo.Width <= 0 || srcInfo.Height <= 0)
+                {
+                    return null;
+                }
+
+                var dstInfo = new SKImageInfo(srcInfo.Width, srcInfo.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                var bitmap = new SKBitmap(dstInfo);
+                try
+                {
+                    var result = codec.GetPixels(dstInfo, bitmap.GetPixels());
+                    if (result != SKCodecResult.Success && result != SKCodecResult.IncompleteInput)
+                    {
+                        bitmap.Dispose();
+                        return null;
+                    }
+                    return bitmap;
+                }
+                catch
+                {
+                    bitmap.Dispose();
+                    throw;
+                }
             }
-            catch
+            finally
             {
-                bitmap.Dispose();
-                throw;
+                codec?.Dispose();
+                skData?.Dispose();
+                fallbackStream?.Dispose();
             }
         }
 
@@ -538,9 +585,29 @@ namespace AssetStudio
                 var pixels = source.GetPixelSpan();
                 int srcRowBytes = source.RowBytes;
                 int dstRowBytes = width * 4;
-                for (int y = height - 1; y >= 0; y--)
+                const int TargetChunkBytes = 256 * 1024;
+                int rowsPerChunk = Math.Clamp(TargetChunkBytes / Math.Max(1, dstRowBytes), 1, height);
+                int chunkCapacity = checked(rowsPerChunk * dstRowBytes);
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkCapacity);
+                try
                 {
-                    stream.Write(pixels.Slice(y * srcRowBytes, dstRowBytes));
+                    int y = height - 1;
+                    while (y >= 0)
+                    {
+                        int rowsInChunk = Math.Min(rowsPerChunk, y + 1);
+                        int dstOffset = 0;
+                        for (int r = 0; r < rowsInChunk; r++)
+                        {
+                            pixels.Slice((y - r) * srcRowBytes, dstRowBytes).CopyTo(buffer.AsSpan(dstOffset, dstRowBytes));
+                            dstOffset += dstRowBytes;
+                        }
+                        stream.Write(buffer, 0, dstOffset);
+                        y -= rowsInChunk;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
                 GC.KeepAlive(source);
             }
@@ -587,9 +654,34 @@ namespace AssetStudio
                 var pixels = source.GetPixelSpan();
                 int srcRowBytes = source.RowBytes;
                 int dstRowBytes = width * 4;
-                for (int y = 0; y < height; y++)
+                if (srcRowBytes == dstRowBytes)
                 {
-                    stream.Write(pixels.Slice(y * srcRowBytes, dstRowBytes));
+                    stream.Write(pixels.Slice(0, checked(height * dstRowBytes)));
+                }
+                else
+                {
+                    const int TargetChunkBytes = 256 * 1024;
+                    int rowsPerChunk = Math.Clamp(TargetChunkBytes / Math.Max(1, dstRowBytes), 1, height);
+                    int chunkCapacity = checked(rowsPerChunk * dstRowBytes);
+                    byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkCapacity);
+                    try
+                    {
+                        for (int y = 0; y < height; y += rowsPerChunk)
+                        {
+                            int rowsInChunk = Math.Min(rowsPerChunk, height - y);
+                            int dstOffset = 0;
+                            for (int r = 0; r < rowsInChunk; r++)
+                            {
+                                pixels.Slice((y + r) * srcRowBytes, dstRowBytes).CopyTo(buffer.AsSpan(dstOffset, dstRowBytes));
+                                dstOffset += dstRowBytes;
+                            }
+                            stream.Write(buffer, 0, dstOffset);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    }
                 }
                 GC.KeepAlive(source);
             }

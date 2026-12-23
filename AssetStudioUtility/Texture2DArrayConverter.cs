@@ -68,6 +68,197 @@ namespace AssetStudio
             ? $"{name}_{CubeFaces[slice]}"
             : FormattableString.Invariant($"{name}_slice{slice:D3}");
 
+        public SKBitmap? ConvertSliceToImage(int sliceIndex, int maxSide, bool flip = true)
+        {
+            if (maxSide <= 0 || MipCount <= 1 || IsCrunchedFormat(Format))
+            {
+                return ConvertSliceToImage(sliceIndex, flip);
+            }
+
+            if (IsTruncated || !IsFormatSupported || Width <= 0 || Height <= 0 || SliceCount <= 0 || sliceIndex < 0 || sliceIndex >= SliceCount || !Texture2DConverter.IsSupportedFormat(Format))
+            {
+                return null;
+            }
+
+            try
+            {
+                if (source.platform == BuildTarget.Switch)
+                {
+                    var switchBitmap = DecodeSwitchSliceForMaxSide(sliceIndex, maxSide, flip);
+                    return source is Cubemap ? switchBitmap : (switchBitmap ?? ConvertSliceToImage(sliceIndex, flip));
+                }
+
+                if (!TryGetLayout(out long totalBytes, out long sliceStride, out _, out _))
+                {
+                    return null;
+                }
+
+                if (sliceStride <= 0 || sliceIndex > long.MaxValue / sliceStride)
+                {
+                    return null;
+                }
+
+                int maxPossibleMips = ComputeMaxMipLevels(Width, Height);
+                int effectiveMipCount = Math.Min(Math.Max(1, MipCount), maxPossibleMips);
+                int selectedMip = 0;
+                int selectedW = Width;
+                int selectedH = Height;
+                long selectedMipOffset = 0;
+                long selectedMipBytes = 0;
+                long runningOffset = 0;
+                long sliceOffset = (long)sliceIndex * sliceStride;
+
+                for (int level = 0; level < effectiveMipCount; level++)
+                {
+                    int mipW = SwitchTextureDeswizzler.ComputeMipDimension(Width, level);
+                    int mipH = SwitchTextureDeswizzler.ComputeMipDimension(Height, level);
+                    long mipBytes = Texture2DConverter.GetMipLevelStorageSize(Format, mipW, mipH);
+                    if (mipBytes <= 0 || mipBytes > int.MaxValue || runningOffset > sliceStride - mipBytes)
+                    {
+                        break;
+                    }
+
+                    if (level > 0)
+                    {
+                        if (Math.Max(mipW, mipH) < maxSide)
+                        {
+                            break;
+                        }
+
+                        long mipOutputSize = (long)mipW * mipH * 4L;
+                        if (mipOutputSize > 0
+                            && mipOutputSize <= int.MaxValue
+                            && sliceOffset >= 0
+                            && runningOffset <= long.MaxValue - sliceOffset
+                            && sliceOffset + runningOffset <= totalBytes - mipBytes)
+                        {
+                            selectedMip = level;
+                            selectedW = mipW;
+                            selectedH = mipH;
+                            selectedMipOffset = runningOffset;
+                            selectedMipBytes = mipBytes;
+                        }
+                    }
+
+                    runningOffset += mipBytes;
+                    if (mipW == 1 && mipH == 1)
+                    {
+                        break;
+                    }
+                }
+
+                if (selectedMip == 0)
+                {
+                    return ConvertSliceToImage(sliceIndex, flip);
+                }
+
+                long outputSize = (long)selectedW * selectedH * 4L;
+                using var session = data.OpenReadSession();
+                return DecodeSingleSliceMip(session, sliceOffset + selectedMipOffset, (int)selectedMipBytes, selectedW, selectedH, Format, (int)outputSize, flip);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+            {
+                Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}' slice {sliceIndex} (maxSide={maxSide}): {ex.Message}");
+                return null;
+            }
+        }
+
+        private SKBitmap? DecodeSwitchSliceForMaxSide(int sliceIndex, int maxSide, bool flip)
+        {
+            int maxPossibleMips = ComputeMaxMipLevels(Width, Height);
+            int effectiveMipCount = Math.Min(Math.Max(1, MipCount), maxPossibleMips);
+            long availableBytes = data?.LongSize ?? 0L;
+            byte[]? platformBlob;
+            int[]? version;
+            bool allowDefaultLayoutWhenBlobMissing;
+            if (source is Cubemap cubemapSource)
+            {
+                platformBlob = cubemapSource.Image.m_PlatformBlob;
+                version = cubemapSource.Image.version ?? cubemapSource.version;
+                allowDefaultLayoutWhenBlobMissing = false;
+            }
+            else
+            {
+                platformBlob = null;
+                version = source.version;
+                allowDefaultLayoutWhenBlobMissing = true;
+            }
+
+            if (!SwitchTextureDeswizzler.TryComputeSliceLayout(
+                Format,
+                Width,
+                Height,
+                SliceCount,
+                effectiveMipCount,
+                version,
+                platformBlob,
+                out var switchLayout,
+                out _,
+                allowDefaultLayoutWhenBlobMissing))
+            {
+                return null;
+            }
+
+            int selectedMip = 0;
+            for (int level = 1; level < switchLayout.MipLevels.Count; level++)
+            {
+                var mip = switchLayout.MipLevels[level];
+                if (Math.Max(mip.Width, mip.Height) < maxSide)
+                {
+                    break;
+                }
+
+                var validation = SwitchTextureDeswizzler.ValidateSliceLayout(
+                    BuildTarget.Switch,
+                    Format,
+                    Width,
+                    Height,
+                    SliceCount,
+                    effectiveMipCount,
+                    version,
+                    platformBlob,
+                    availableBytes,
+                    sliceIndex,
+                    level,
+                    allowDefaultLayoutWhenBlobMissing);
+                if (validation.Status != SwitchDeswizzleStatus.Success)
+                {
+                    break;
+                }
+
+                selectedMip = level;
+            }
+
+            Texture2DConverter converter;
+            if (source is Texture2DArray t2dArray)
+            {
+                converter = Texture2DConverter.CreateForTexture2DArraySlice(t2dArray, sliceIndex, selectedMip);
+            }
+            else if (source is Cubemap cubemap)
+            {
+                converter = Texture2DConverter.CreateForCubemapFace(cubemap, sliceIndex, selectedMip);
+            }
+            else
+            {
+                return null;
+            }
+
+            if (!converter.CanDecode())
+            {
+                return null;
+            }
+
+            int mipW = SwitchTextureDeswizzler.ComputeMipDimension(Width, selectedMip);
+            int mipH = SwitchTextureDeswizzler.ComputeMipDimension(Height, selectedMip);
+            long outputSizeLong = (long)mipW * mipH * 4L;
+            if (mipW <= 0 || mipH <= 0 || outputSizeLong <= 0 || outputSizeLong > int.MaxValue)
+            {
+                return null;
+            }
+
+            return DecodeWithConverter(converter, mipW, mipH, (int)outputSizeLong, flip);
+        }
+
         public SKBitmap? ConvertSliceToImage(int sliceIndex, bool flip = true)
         {
             if (!TryGetLayout(out long totalBytes, out long sliceStride, out long mip0Bytes, out long outputSize))
@@ -249,6 +440,10 @@ namespace AssetStudio
             long outputSize,
             bool flip)
         {
+            if (sliceStride <= 0 || sliceIndex < 0 || sliceIndex > long.MaxValue / sliceStride)
+            {
+                return null;
+            }
             long sliceOffset = (long)sliceIndex * sliceStride;
             long requiredBytes = mip0Bytes > 0 ? mip0Bytes : sliceStride;
             if (sliceOffset < 0 || requiredBytes <= 0 || sliceOffset > totalBytes - requiredBytes)
@@ -265,9 +460,29 @@ namespace AssetStudio
             }
 
             int bytesToRead = (int)bytesToReadLong;
-            var sliceBytes = new byte[bytesToRead];
-            session.ReadSegment(sliceOffset, sliceBytes, 0, bytesToRead);
-            return DecodeRawSliceBytes(sliceBytes, Format, (int)outputSize, flip);
+            return DecodeSingleSliceMip(session, sliceOffset, bytesToRead, Width, Height, Format, (int)outputSize, flip);
+        }
+
+        private SKBitmap? DecodeSingleSliceMip(
+            ResourceReader.ReadSession session,
+            long byteOffset,
+            int bytesToRead,
+            int width,
+            int height,
+            TextureFormat decodeFormat,
+            int outputSize,
+            bool flip)
+        {
+            byte[] sliceBytes = BigArrayPool<byte>.Shared.Rent(bytesToRead);
+            try
+            {
+                session.ReadSegment(byteOffset, sliceBytes, 0, bytesToRead);
+                return DecodeRawSliceBytes(sliceBytes, bytesToRead, width, height, decodeFormat, outputSize, flip);
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(sliceBytes);
+            }
         }
 
         private SKBitmap? DecodeCrunchedSlice(int sliceIndex, int faceMip0Bytes, int outputSize, bool flip)
@@ -541,12 +756,17 @@ namespace AssetStudio
         };
 
         private SKBitmap? DecodeRawSliceBytes(byte[] sliceBytes, TextureFormat decodeFormat, int outputSize, bool flip)
+            => DecodeRawSliceBytes(sliceBytes, sliceBytes.Length, Width, Height, decodeFormat, outputSize, flip);
+
+        private SKBitmap? DecodeRawSliceBytes(byte[] sliceBytes, int validLength, int width, int height, TextureFormat decodeFormat, int outputSize, bool flip)
         {
-            var sliceReader = new ResourceReader(sliceBytes);
+            using var ms = new MemoryStream(sliceBytes, 0, validLength, writable: false, publiclyVisible: true);
+            using var br = new BinaryReader(ms);
+            var sliceReader = new ResourceReader(br, 0, validLength);
             var converter = new Texture2DConverter(
                 sliceReader,
-                Width,
-                Height,
+                width,
+                height,
                 decodeFormat,
                 source.version,
                 source.platform);
@@ -556,12 +776,17 @@ namespace AssetStudio
                 return null;
             }
 
-            var info = new SKImageInfo(Width, Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            return DecodeWithConverter(converter, width, height, outputSize, flip);
+        }
+
+        private static SKBitmap? DecodeWithConverter(Texture2DConverter converter, int width, int height, int outputSize, bool flip)
+        {
+            var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
             var bitmap = new SKBitmap(info);
             try
             {
                 var dstSpan = bitmap.GetWritablePixelSpan();
-                int expectedRowBytes = checked(Width * 4);
+                int expectedRowBytes = checked(width * 4);
                 if (bitmap.RowBytes == expectedRowBytes && dstSpan.Length >= outputSize)
                 {
                     var pixelSpan = dstSpan.Slice(0, outputSize);
@@ -586,16 +811,28 @@ namespace AssetStudio
                 }
                 if (flip)
                 {
-                    int rowBytes = checked(Width * 4);
-                    ImageExtensions.FlipVerticalInPlace(pixels, rowBytes, rowBytes, Height);
+                    int rowBytes = checked(width * 4);
+                    ImageExtensions.FlipVerticalInPlace(pixels, rowBytes, rowBytes, height);
                 }
-                return ImageExtensions.WrapBgraUnpremulBitmap(pixels, Width, Height);
+                return ImageExtensions.WrapBgraUnpremulBitmap(pixels, width, height);
             }
             catch
             {
                 bitmap.Dispose();
                 throw;
             }
+        }
+
+        private static int ComputeMaxMipLevels(int width, int height)
+        {
+            int maxDim = Math.Max(width, height);
+            int levels = 1;
+            while (maxDim > 1)
+            {
+                maxDim >>= 1;
+                levels++;
+            }
+            return levels;
         }
 
         private static long ComputeMipChainSize(TextureFormat format, int width, int height, int mipCount)

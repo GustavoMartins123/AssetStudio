@@ -4,6 +4,9 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace AssetStudio
 {
@@ -1124,8 +1127,20 @@ namespace AssetStudio
             }
 
             int normalizedGobs = NormalizeGobsPerBlock(mipGobsPerBlock);
+            long requiredSwizzled = ComputeSwizzledMipByteSize(formatInfo, mipWidth, mipHeight, normalizedGobs);
+            if (requiredSwizzled <= 0 || requiredSwizzled > swizzled.Length)
+            {
+                throw new ArgumentException($"Swizzled buffer ({swizzled.Length} bytes) is smaller than required size ({requiredSwizzled} bytes).", nameof(swizzled));
+            }
+
             int widthInGobs = DivideRoundUp(linearRowBytes, GobWidthBytes);
             int blockHeightRows = normalizedGobs * GobHeightRows;
+            long gobRowStride = (long)widthInGobs * normalizedGobs * GobSizeBytes;
+            long gobXStride = (long)normalizedGobs * GobSizeBytes;
+            int fullSectorsEnd = linearRowBytes & ~(SectorWidthBytes - 1);
+            int tailLen = linearRowBytes - fullSectorsEnd;
+            ref byte srcBase = ref MemoryMarshal.GetReference(swizzled);
+            ref byte dstBase = ref MemoryMarshal.GetReference(destination);
 
             for (int y = 0; y < blocksY; y++)
             {
@@ -1133,20 +1148,35 @@ namespace AssetStudio
                 int gobInBlock = (y % blockHeightRows) / GobHeightRows;
                 int yInGob = y % GobHeightRows;
                 int yGobOffset = ((yInGob & 6) << 5) | ((yInGob & 1) << 4);
-                long gobRowBase = gobY * widthInGobs;
+                long yBase = gobY * gobRowStride + (long)gobInBlock * GobSizeBytes + yGobOffset;
                 int linearRowOffset = y * linearRowBytes;
 
-                for (int sectorX = 0; sectorX < linearRowBytes; sectorX += SectorWidthBytes)
+                for (int sectorX = 0; sectorX < fullSectorsEnd; sectorX += SectorWidthBytes)
                 {
-                    int chunkLen = Math.Min(SectorWidthBytes, linearRowBytes - sectorX);
-                    long gobX = sectorX >> 6;
-                    int xInGob = sectorX & (GobWidthBytes - 1);
-                    int xGobOffset = ((xInGob & 32) << 3) | ((xInGob & 16) << 1);
-                    int swizzledOffset = (int)(((gobRowBase + gobX) * normalizedGobs + gobInBlock) * GobSizeBytes)
-                        + xGobOffset
-                        + yGobOffset;
+                    int xGobOffset = ((sectorX & 32) << 3) | ((sectorX & 16) << 1);
+                    int swizzledOffset = (int)(yBase + (sectorX >> 6) * gobXStride) + xGobOffset;
+                    if (Vector128.IsHardwareAccelerated)
+                    {
+                        Vector128.LoadUnsafe(ref srcBase, (nuint)swizzledOffset)
+                            .StoreUnsafe(ref dstBase, (nuint)(linearRowOffset + sectorX));
+                    }
+                    else
+                    {
+                        Unsafe.CopyBlockUnaligned(
+                            ref Unsafe.Add(ref dstBase, linearRowOffset + sectorX),
+                            ref Unsafe.Add(ref srcBase, swizzledOffset),
+                            SectorWidthBytes);
+                    }
+                }
 
-                    swizzled.Slice(swizzledOffset, chunkLen).CopyTo(destination.Slice(linearRowOffset + sectorX, chunkLen));
+                if (tailLen > 0)
+                {
+                    int xGobOffset = ((fullSectorsEnd & 32) << 3) | ((fullSectorsEnd & 16) << 1);
+                    int swizzledOffset = (int)(yBase + (fullSectorsEnd >> 6) * gobXStride) + xGobOffset;
+                    Unsafe.CopyBlockUnaligned(
+                        ref Unsafe.Add(ref dstBase, linearRowOffset + fullSectorsEnd),
+                        ref Unsafe.Add(ref srcBase, swizzledOffset),
+                        (uint)tailLen);
                 }
             }
 
@@ -1163,12 +1193,24 @@ namespace AssetStudio
             int blocksX = DivideRoundUp(mipWidth, formatInfo.BlockWidth);
             int blocksY = DivideRoundUp(mipHeight, formatInfo.BlockHeight);
             int linearRowBytes = checked(blocksX * formatInfo.BytesPerBlock);
+            int linearSize = checked(linearRowBytes * blocksY);
+            if (linearData.Length < linearSize)
+            {
+                throw new ArgumentException($"Linear buffer ({linearData.Length} bytes) is smaller than required size ({linearSize} bytes).", nameof(linearData));
+            }
+
             int normalizedGobs = NormalizeGobsPerBlock(mipGobsPerBlock);
             long swizzledSize = ComputeSwizzledMipByteSize(formatInfo, mipWidth, mipHeight, normalizedGobs);
             var swizzled = new byte[checked((int)swizzledSize)];
 
             int widthInGobs = DivideRoundUp(linearRowBytes, GobWidthBytes);
             int blockHeightRows = normalizedGobs * GobHeightRows;
+            long gobRowStride = (long)widthInGobs * normalizedGobs * GobSizeBytes;
+            long gobXStride = (long)normalizedGobs * GobSizeBytes;
+            int fullSectorsEnd = linearRowBytes & ~(SectorWidthBytes - 1);
+            int tailLen = linearRowBytes - fullSectorsEnd;
+            ref byte srcBase = ref MemoryMarshal.GetReference(linearData);
+            ref byte dstBase = ref MemoryMarshal.GetReference(swizzled.AsSpan());
 
             // Within every 16-byte-aligned horizontal sector (xInGob & ~15), low 4 bits x3..x0
             // map linearly with stride 1 inside the GOB, so copying up to 16 bytes per sector
@@ -1179,20 +1221,35 @@ namespace AssetStudio
                 int gobInBlock = (y % blockHeightRows) / GobHeightRows;
                 int yInGob = y % GobHeightRows;
                 int yGobOffset = ((yInGob & 6) << 5) | ((yInGob & 1) << 4);
-                long gobRowBase = gobY * widthInGobs;
+                long yBase = gobY * gobRowStride + (long)gobInBlock * GobSizeBytes + yGobOffset;
                 int linearRowOffset = y * linearRowBytes;
 
-                for (int sectorX = 0; sectorX < linearRowBytes; sectorX += SectorWidthBytes)
+                for (int sectorX = 0; sectorX < fullSectorsEnd; sectorX += SectorWidthBytes)
                 {
-                    int chunkLen = Math.Min(SectorWidthBytes, linearRowBytes - sectorX);
-                    long gobX = sectorX >> 6;
-                    int xInGob = sectorX & (GobWidthBytes - 1);
-                    int xGobOffset = ((xInGob & 32) << 3) | ((xInGob & 16) << 1);
-                    int swizzledOffset = (int)(((gobRowBase + gobX) * normalizedGobs + gobInBlock) * GobSizeBytes)
-                        + xGobOffset
-                        + yGobOffset;
+                    int xGobOffset = ((sectorX & 32) << 3) | ((sectorX & 16) << 1);
+                    int swizzledOffset = (int)(yBase + (sectorX >> 6) * gobXStride) + xGobOffset;
+                    if (Vector128.IsHardwareAccelerated)
+                    {
+                        Vector128.LoadUnsafe(ref srcBase, (nuint)(linearRowOffset + sectorX))
+                            .StoreUnsafe(ref dstBase, (nuint)swizzledOffset);
+                    }
+                    else
+                    {
+                        Unsafe.CopyBlockUnaligned(
+                            ref Unsafe.Add(ref dstBase, swizzledOffset),
+                            ref Unsafe.Add(ref srcBase, linearRowOffset + sectorX),
+                            SectorWidthBytes);
+                    }
+                }
 
-                    linearData.Slice(linearRowOffset + sectorX, chunkLen).CopyTo(swizzled.AsSpan(swizzledOffset, chunkLen));
+                if (tailLen > 0)
+                {
+                    int xGobOffset = ((fullSectorsEnd & 32) << 3) | ((fullSectorsEnd & 16) << 1);
+                    int swizzledOffset = (int)(yBase + (fullSectorsEnd >> 6) * gobXStride) + xGobOffset;
+                    Unsafe.CopyBlockUnaligned(
+                        ref Unsafe.Add(ref dstBase, swizzledOffset),
+                        ref Unsafe.Add(ref srcBase, linearRowOffset + fullSectorsEnd),
+                        (uint)tailLen);
                 }
             }
 

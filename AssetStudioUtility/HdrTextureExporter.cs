@@ -2,7 +2,9 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using Texture2DDecoder;
 
 namespace AssetStudio
 {
@@ -89,7 +91,7 @@ namespace AssetStudio
                 return false;
             }
 
-            var rawBytes = TextureMipmapService.ReadMipRawBytes(texture, mipLevel, out var mipInfo);
+            var rawBytes = ReadLinearMipRawBytes(texture, mipLevel, out var mipInfo);
             if (rawBytes == null || mipInfo.Width <= 0 || mipInfo.Height <= 0)
             {
                 return false;
@@ -144,7 +146,7 @@ namespace AssetStudio
                 return false;
             }
 
-            var rawBytes = TextureMipmapService.ReadMipRawBytes(texture, mipLevel, out var mipInfo);
+            var rawBytes = ReadLinearMipRawBytes(texture, mipLevel, out var mipInfo);
             if (rawBytes == null || mipInfo.Width <= 0 || mipInfo.Height <= 0)
             {
                 return false;
@@ -240,10 +242,70 @@ namespace AssetStudio
                     return DecodeRgb9e5Float(rawBytes, output, width, height, flipVertical);
                 case TextureFormat.BC6H:
                     preservedTrueFloatRange = true;
+                    if (TryDecodeBc6hNative(rawBytes, output, width, height, flipVertical))
+                    {
+                        return true;
+                    }
                     return DecodeBc6hUf16(rawBytes, output, width, height, flipVertical);
                 default:
                     preservedTrueFloatRange = false;
                     return DecodeViaConverterFallback(texture, rawBytes, output, width, height, flipVertical);
+            }
+        }
+
+        private static byte[]? ReadLinearMipRawBytes(Texture2D texture, int mipLevel, out TextureMipLevelInfo mipInfo)
+        {
+            var rawBytes = TextureMipmapService.ReadMipRawBytes(texture, mipLevel, out mipInfo);
+            if (rawBytes == null || texture.platform != BuildTarget.Switch)
+            {
+                return rawBytes;
+            }
+
+            var deswizzled = SwitchTextureDeswizzler.TryDeswizzleMipLevel(
+                rawBytes,
+                texture.m_TextureFormat,
+                texture.m_Width,
+                texture.m_Height,
+                texture.version,
+                texture.m_PlatformBlob,
+                mipLevel);
+            if (deswizzled.Status == SwitchDeswizzleStatus.Success && deswizzled.DeswizzledData != null)
+            {
+                return deswizzled.DeswizzledData;
+            }
+
+            if (!string.IsNullOrWhiteSpace(deswizzled.Diagnostic))
+            {
+                Logger.Warning(deswizzled.Diagnostic);
+            }
+            return null;
+        }
+
+        private static bool TryDecodeBc6hNative(ReadOnlySpan<byte> src, Span<float> dst, int width, int height, bool flipVertical)
+        {
+            try
+            {
+                int requiredFloats = checked(width * height * 4);
+                if (!TextureDecoder.DecodeBC6Float(src, width, height, dst.Slice(0, requiredFloats), isSigned: false))
+                {
+                    return false;
+                }
+
+                if (flipVertical && height > 1)
+                {
+                    int rowBytes = checked(width * 16);
+                    ImageExtensions.FlipVerticalInPlace(
+                        MemoryMarshal.AsBytes(dst.Slice(0, requiredFloats)),
+                        rowBytes,
+                        rowBytes,
+                        height);
+                }
+
+                return true;
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)
+            {
+                return false;
             }
         }
 
@@ -1148,13 +1210,14 @@ namespace AssetStudio
             }
 
             var reader = new ResourceReader(rawBytes);
+            var converterPlatform = texture.platform == BuildTarget.Switch ? BuildTarget.NoTarget : texture.platform;
             var converter = new Texture2DConverter(
                 reader,
                 width,
                 height,
                 texture.m_TextureFormat,
                 texture.version ?? Array.Empty<int>(),
-                texture.platform);
+                converterPlatform);
 
             if (!converter.CanDecode())
             {

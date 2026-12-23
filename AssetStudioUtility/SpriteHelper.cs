@@ -238,7 +238,7 @@ namespace AssetStudio
             bool isTight = settingsRaw != null && settingsRaw.packingMode == SpritePackingMode.Tight;
             int totalMipCount = Texture2DExtensions.ComputeEffectiveMipCount(texture);
             int selectedMip = 0;
-            bool canUseFastPath = !isTight && Texture2DExtensions.CanUseDeterministicMipFastPath(texture, out totalMipCount);
+            bool canUseFastPath = Texture2DExtensions.CanUseDeterministicMipFastPath(texture, out totalMipCount);
             if (!canUseFastPath)
             {
                 totalMipCount = Texture2DExtensions.ComputeEffectiveMipCount(texture);
@@ -1095,20 +1095,7 @@ namespace AssetStudio
                 return;
             }
 
-            var pixels = bitmap.GetWritablePixelSpan();
-            int rowBytes = bitmap.RowBytes;
-            int halfWidth = width / 2;
-            for (int y = 0; y < height; y++)
-            {
-                var row = MemoryMarshal.Cast<byte, uint>(pixels.Slice(y * rowBytes, width * 4));
-                for (int x = 0; x < halfWidth; x++)
-                {
-                    int mirrorX = width - 1 - x;
-                    uint tmp = row[x];
-                    row[x] = row[mirrorX];
-                    row[mirrorX] = tmp;
-                }
-            }
+            TextureSimdKernels.FlipHorizontalBgra32InPlace(bitmap.GetWritablePixelSpan(), bitmap.RowBytes, width, height);
             GC.KeepAlive(bitmap);
         }
 
@@ -1131,15 +1118,44 @@ namespace AssetStudio
                 int srcRowBytes = source.RowBytes;
                 int dstRowBytes = rotated.RowBytes;
 
-                for (int y = 0; y < srcHeight; y++)
+                if ((srcRowBytes & 3) == 0 && (dstRowBytes & 3) == 0)
                 {
-                    var srcRow = MemoryMarshal.Cast<byte, uint>(srcPixels.Slice(y * srcRowBytes, srcWidth * 4));
-                    int dstX = y;
-                    for (int x = 0; x < srcWidth; x++)
+                    const int TileSize = 16;
+                    int srcStride = srcRowBytes >> 2;
+                    int dstStride = dstRowBytes >> 2;
+                    ref uint srcBase = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(srcPixels));
+                    ref uint dstBase = ref Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(dstPixels));
+
+                    for (int ty = 0; ty < srcHeight; ty += TileSize)
                     {
-                        int dstY = srcWidth - 1 - x;
-                        var dstRow = MemoryMarshal.Cast<byte, uint>(dstPixels.Slice(dstY * dstRowBytes, srcHeight * 4));
-                        dstRow[dstX] = srcRow[x];
+                        int yEnd = Math.Min(ty + TileSize, srcHeight);
+                        for (int tx = 0; tx < srcWidth; tx += TileSize)
+                        {
+                            int xEnd = Math.Min(tx + TileSize, srcWidth);
+                            for (int y = ty; y < yEnd; y++)
+                            {
+                                nint srcRowOffset = (nint)y * srcStride;
+                                for (int x = tx; x < xEnd; x++)
+                                {
+                                    Unsafe.Add(ref dstBase, (nint)(srcWidth - 1 - x) * dstStride + y) =
+                                        Unsafe.Add(ref srcBase, srcRowOffset + x);
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (int y = 0; y < srcHeight; y++)
+                    {
+                        var srcRow = MemoryMarshal.Cast<byte, uint>(srcPixels.Slice(y * srcRowBytes, srcWidth * 4));
+                        int dstX = y;
+                        for (int x = 0; x < srcWidth; x++)
+                        {
+                            int dstY = srcWidth - 1 - x;
+                            var dstRow = MemoryMarshal.Cast<byte, uint>(dstPixels.Slice(dstY * dstRowBytes, srcHeight * 4));
+                            dstRow[dstX] = srcRow[x];
+                        }
                     }
                 }
                 GC.KeepAlive(source);
@@ -2074,11 +2090,7 @@ namespace AssetStudio
                 {
                     var alphaRow = alphaPixels.Slice((rect.Top + y) * alphaRowBytes + alphaXBytes, rowCopyBytes);
                     var dstRow = dstPixels.Slice(y * dstRowBytes, rowCopyBytes);
-                    for (int x = 0; x < copyWidth; x++)
-                    {
-                        int offset = x * 4;
-                        dstRow[offset + 3] = alphaRow[offset + alphaChannelIndex];
-                    }
+                    TextureSimdKernels.ApplyAlphaChannelFromBgra(alphaRow, dstRow, alphaChannelIndex);
                 }
 
                 GC.KeepAlive(alphaImage);

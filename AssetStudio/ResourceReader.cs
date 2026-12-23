@@ -629,6 +629,63 @@ namespace AssetStudio
             }
         }
 
+        public bool TryValidateSegmentRange(long segmentOffset, long byteCount)
+        {
+            if (offset < 0
+                || size < 0
+                || segmentOffset < 0
+                || byteCount < 0
+                || segmentOffset > size
+                || byteCount > size - segmentOffset
+                || offset > long.MaxValue - segmentOffset)
+            {
+                return false;
+            }
+
+            if (rawData != null)
+            {
+                return segmentOffset <= rawData.Length && byteCount <= rawData.Length - segmentOffset;
+            }
+
+            long targetOffset = offset + segmentOffset;
+            BinaryReader binaryReader;
+            bool shouldDispose;
+            try
+            {
+                binaryReader = GetReader(out shouldDispose);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException or ObjectDisposedException or InvalidDataException)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (shouldDispose || SupportsRandomAccessRead(binaryReader.BaseStream))
+                {
+                    var stream = binaryReader.BaseStream;
+                    return !stream.CanSeek || (targetOffset <= stream.Length && byteCount <= stream.Length - targetOffset);
+                }
+
+                lock (GetStreamSyncRoot(binaryReader))
+                {
+                    var stream = binaryReader.BaseStream;
+                    return !stream.CanSeek || (targetOffset <= stream.Length && byteCount <= stream.Length - targetOffset);
+                }
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or IOException or NotSupportedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    binaryReader.Dispose();
+                }
+            }
+        }
+
         private static void ValidateStreamRange(Stream stream, long targetOffset, long byteCount, string resourcePath)
         {
             if (targetOffset < 0 || byteCount < 0)
