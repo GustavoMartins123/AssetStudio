@@ -161,6 +161,21 @@ public static class SqliteAtomicMigrationRunner
 
     public static SqliteAtomicMigrationResult MigrateIfNeeded(SqliteAtomicMigrationOptions options)
     {
+        return MigrateIfNeededCore(existingConnection: null, options);
+    }
+
+    internal static SqliteAtomicMigrationResult MigrateIfNeeded(
+        SqliteConnection existingConnection,
+        SqliteAtomicMigrationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(existingConnection);
+        return MigrateIfNeededCore(existingConnection, options);
+    }
+
+    private static SqliteAtomicMigrationResult MigrateIfNeededCore(
+        SqliteConnection? existingConnection,
+        SqliteAtomicMigrationOptions options)
+    {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.DatabasePath))
         {
@@ -190,18 +205,27 @@ public static class SqliteAtomicMigrationRunner
 
         string? createdBackupPath = null;
         int? initialVersion = null;
-        SqliteConnection? conn = null;
+        var ownsConnection = existingConnection == null;
+        SqliteConnection? conn = existingConnection;
 
         try
         {
-            conn = OpenMigrationConnection(dbPath, options.BusyTimeoutSeconds, isNewOrEmpty ? options.InitialPageSizeBytes : null);
-            ConfigureBasePragmas(conn);
+            if (conn == null)
+            {
+                conn = OpenMigrationConnection(dbPath, options.BusyTimeoutSeconds, isNewOrEmpty ? options.InitialPageSizeBytes : null);
+            }
+            else if (isNewOrEmpty && options.InitialPageSizeBytes is >= 512)
+            {
+                using var pageCmd = conn.CreateCommand();
+                pageCmd.CommandText = $"PRAGMA page_size = {options.InitialPageSizeBytes.Value};";
+                pageCmd.ExecuteNonQuery();
+            }
 
             initialVersion = options.ReadCurrentVersion(conn);
 
-            // Fast path: already at target schema version.
             if (initialVersion == options.TargetSchemaVersion)
             {
+                EnsureWalAndBasePragmasIfNeeded(conn);
                 EnsureLedgerAndPostEnsureOnUpToDate(conn, options, minCompatibleReader);
                 return new SqliteAtomicMigrationResult(
                     Outcome: SqliteMigrationOutcome.UpToDate,
@@ -211,6 +235,8 @@ public static class SqliteAtomicMigrationRunner
                     BackupPath: null,
                     IntegrityVerified: true);
             }
+
+            ConfigureBasePragmas(conn);
 
             // Fresh database initialization (single transaction, no backup needed).
             if (initialVersion == null)
@@ -260,13 +286,14 @@ public static class SqliteAtomicMigrationRunner
                         IntegrityVerified: true);
                 }
 
-                createdBackupPath = CreateVerifiedPreMigrationBackup(
-                    conn,
-                    dbPath,
-                    backupDir,
-                    currentVersion,
-                    options.TargetSchemaVersion,
-                    options.MaxRetainedBackups);
+                    createdBackupPath = CreateVerifiedPreMigrationBackup(
+                        conn,
+                        dbPath,
+                        backupDir,
+                        currentVersion,
+                        options.TargetSchemaVersion,
+                        options.MaxRetainedBackups,
+                        options.BusyTimeoutSeconds);
 
                 if (options.FutureVersionPolicy == SqliteFutureSchemaPolicy.BackupAndThrow
                     || options.RebuildLegacyOrIncompatibleSchema == null)
@@ -305,7 +332,8 @@ public static class SqliteAtomicMigrationRunner
                 backupDir,
                 currentVersion,
                 options.TargetSchemaVersion,
-                options.MaxRetainedBackups);
+                options.MaxRetainedBackups,
+                options.BusyTimeoutSeconds);
 
             var canUpgradeIncrementally = options.CanUpgradeIncrementally == null || options.CanUpgradeIncrementally(conn, currentVersion);
             var plannedSteps = canUpgradeIncrementally
@@ -398,14 +426,20 @@ public static class SqliteAtomicMigrationRunner
         }
         catch (SqliteSchemaVersionTooNewException)
         {
-            DisposeConnectionQuietly(conn);
+            if (ownsConnection)
+            {
+                DisposeConnectionQuietly(conn);
+            }
             conn = null;
             throw;
         }
         catch (Exception ex)
         {
-            DisposeConnectionQuietly(conn);
-            conn = null;
+            if (ownsConnection || (!string.IsNullOrWhiteSpace(createdBackupPath) && File.Exists(createdBackupPath)))
+            {
+                DisposeConnectionQuietly(conn);
+                conn = null;
+            }
 
             var restored = false;
             if (!string.IsNullOrWhiteSpace(createdBackupPath) && File.Exists(createdBackupPath))
@@ -423,7 +457,10 @@ public static class SqliteAtomicMigrationRunner
         }
         finally
         {
-            DisposeConnectionQuietly(conn);
+            if (ownsConnection)
+            {
+                DisposeConnectionQuietly(conn);
+            }
         }
     }
 
@@ -445,7 +482,7 @@ public static class SqliteAtomicMigrationRunner
         }
 
         using var conn = OpenMigrationConnection(fullDbPath, busyTimeoutSeconds: 30, pageSizeBytes: null);
-        return CreateVerifiedPreMigrationBackup(conn, fullDbPath, Path.GetFullPath(backupDirectory), label, maxRetainedBackups);
+        return CreateVerifiedPreMigrationBackup(conn, fullDbPath, Path.GetFullPath(backupDirectory), label, maxRetainedBackups, restoreBusyTimeoutSeconds: 30);
     }
 
     public static void CheckpointWalAndClearPools(string databasePath, int busyTimeoutSeconds = 10)
@@ -461,9 +498,7 @@ public static class SqliteAtomicMigrationRunner
             try
             {
                 using var conn = OpenMigrationConnection(fullPath, busyTimeoutSeconds, pageSizeBytes: null);
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-                cmd.ExecuteNonQuery();
+                TryCheckpointWalTruncateWithPassiveFallback(conn, Math.Max(5, busyTimeoutSeconds));
             }
             catch
             {
@@ -589,12 +624,12 @@ public static class SqliteAtomicMigrationRunner
 
         var ordered = steps.OrderBy(static s => s.FromVersion).ThenByDescending(static s => s.ToVersion).ToList();
         var plan = new List<SqliteAtomicMigrationStep>();
+        var visited = new HashSet<int>();
         var cursor = startVersion;
-        var guard = 0;
 
         while (cursor < targetVersion)
         {
-            if (++guard > 1024)
+            if (!visited.Add(cursor))
             {
                 return null;
             }
@@ -621,10 +656,11 @@ public static class SqliteAtomicMigrationRunner
         string backupDirectory,
         int fromVersion,
         int toVersion,
-        int maxRetainedBackups)
+        int maxRetainedBackups,
+        int restoreBusyTimeoutSeconds)
     {
         var label = $"v{fromVersion}-to-v{toVersion}";
-        return CreateVerifiedPreMigrationBackup(sourceConn, sourceDbPath, backupDirectory, label, maxRetainedBackups);
+        return CreateVerifiedPreMigrationBackup(sourceConn, sourceDbPath, backupDirectory, label, maxRetainedBackups, restoreBusyTimeoutSeconds);
     }
 
     private static string CreateVerifiedPreMigrationBackup(
@@ -632,20 +668,12 @@ public static class SqliteAtomicMigrationRunner
         string sourceDbPath,
         string backupDirectory,
         string label,
-        int maxRetainedBackups)
+        int maxRetainedBackups,
+        int restoreBusyTimeoutSeconds)
     {
         Directory.CreateDirectory(backupDirectory);
-
-        try
-        {
-            using var checkpointCmd = sourceConn.CreateCommand();
-            checkpointCmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-            checkpointCmd.ExecuteNonQuery();
-        }
-        catch
-        {
-            // BackupDatabase still captures a consistent snapshot even if WAL checkpoint is busy.
-        }
+        EnsureSufficientDiskSpaceForBackup(sourceDbPath, backupDirectory);
+        TryCheckpointWalTruncateWithPassiveFallback(sourceConn, Math.Max(5, restoreBusyTimeoutSeconds));
 
         var safeDbName = Path.GetFileNameWithoutExtension(sourceDbPath);
         if (string.IsNullOrWhiteSpace(safeDbName))
@@ -775,6 +803,140 @@ public static class SqliteAtomicMigrationRunner
         }
 
         return conn;
+    }
+
+    private static void EnsureSufficientDiskSpaceForBackup(string sourceDbPath, string backupDirectory)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(backupDirectory));
+            if (string.IsNullOrEmpty(root))
+            {
+                return;
+            }
+
+            var drive = new DriveInfo(root);
+            if (!drive.IsReady)
+            {
+                return;
+            }
+
+            long sourceBytes = 0;
+            if (File.Exists(sourceDbPath))
+            {
+                sourceBytes += new FileInfo(sourceDbPath).Length;
+            }
+
+            var walPath = sourceDbPath + "-wal";
+            if (File.Exists(walPath))
+            {
+                sourceBytes += new FileInfo(walPath).Length;
+            }
+
+            var marginBytes = Math.Max(4L * 1024 * 1024, sourceBytes / 10);
+            var requiredBytes = sourceBytes + marginBytes;
+            if (drive.AvailableFreeSpace < requiredBytes)
+            {
+                throw new IOException(
+                    $"Insufficient disk space for SQLite backup in '{backupDirectory}'. Available: {drive.AvailableFreeSpace:N0} bytes, required: {requiredBytes:N0} bytes.");
+            }
+        }
+        catch (IOException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Ignore DriveInfo probing failures on virtual/UNC paths and let SQLite report any real write error.
+        }
+    }
+
+    private static void TryCheckpointWalTruncateWithPassiveFallback(SqliteConnection conn, int restoreBusyTimeoutSeconds)
+    {
+        var originalBusyTimeoutMs = Math.Max(0, restoreBusyTimeoutSeconds) * 1000;
+        var busyTimeoutReset = false;
+        var fallbackToPassive = false;
+        try
+        {
+            using (var readTimeoutCmd = conn.CreateCommand())
+            {
+                readTimeoutCmd.CommandText = "PRAGMA busy_timeout;";
+                var rawTimeout = readTimeoutCmd.ExecuteScalar();
+                if (rawTimeout != null && rawTimeout != DBNull.Value)
+                {
+                    originalBusyTimeoutMs = Math.Max(0, Convert.ToInt32(rawTimeout, CultureInfo.InvariantCulture));
+                }
+            }
+
+            using (var timeoutCmd = conn.CreateCommand())
+            {
+                timeoutCmd.CommandText = "PRAGMA busy_timeout = 0;";
+                timeoutCmd.ExecuteNonQuery();
+                busyTimeoutReset = true;
+            }
+
+            using var checkpointCmd = conn.CreateCommand();
+            checkpointCmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            using var reader = checkpointCmd.ExecuteReader();
+            if (reader.Read() && reader.FieldCount > 0 && !reader.IsDBNull(0) && reader.GetInt32(0) != 0)
+            {
+                fallbackToPassive = true;
+            }
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+        {
+            fallbackToPassive = true;
+        }
+        catch
+        {
+            // BackupDatabase still captures a consistent snapshot even if WAL checkpoint is busy.
+        }
+        finally
+        {
+            if (busyTimeoutReset && conn.State == ConnectionState.Open)
+            {
+                try
+                {
+                    using var restoreCmd = conn.CreateCommand();
+                    restoreCmd.CommandText = $"PRAGMA busy_timeout = {originalBusyTimeoutMs};";
+                    restoreCmd.ExecuteNonQuery();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        if (fallbackToPassive && conn.State == ConnectionState.Open)
+        {
+            try
+            {
+                using var passiveCmd = conn.CreateCommand();
+                passiveCmd.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
+                passiveCmd.ExecuteNonQuery();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static void EnsureWalAndBasePragmasIfNeeded(SqliteConnection conn)
+    {
+        using var modeCmd = conn.CreateCommand();
+        modeCmd.CommandText = "PRAGMA journal_mode;";
+        var mode = modeCmd.ExecuteScalar()?.ToString();
+        if (!string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase))
+        {
+            ConfigureBasePragmas(conn);
+            return;
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;";
+        cmd.ExecuteNonQuery();
     }
 
     private static void ConfigureBasePragmas(SqliteConnection conn)
@@ -932,6 +1094,8 @@ public static class SqliteAtomicMigrationRunner
     {
         try
         {
+            SQLiteProjectIndexCache.ClearStaticReadPoolsForDb(dbPath);
+
             using (var c1 = new SqliteConnection($"Data Source={dbPath}"))
             {
                 SqliteConnection.ClearPool(c1);
@@ -946,7 +1110,58 @@ public static class SqliteAtomicMigrationRunner
                 SqliteConnection.ClearPool(c2);
             }
 
-            SqliteConnection.ClearAllPools();
+            using (var c3 = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = true,
+                DefaultTimeout = 5
+            }.ToString()))
+            {
+                SqliteConnection.ClearPool(c3);
+            }
+
+            using (var c4 = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = true
+            }.ToString()))
+            {
+                SqliteConnection.ClearPool(c4);
+            }
+
+            using (var c5 = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = true,
+                DefaultTimeout = 60
+            }.ToString()))
+            {
+                SqliteConnection.ClearPool(c5);
+            }
+
+            using (var c6 = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = true
+            }.ToString()))
+            {
+                SqliteConnection.ClearPool(c6);
+            }
+
+            using (var c7 = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = true,
+                DefaultTimeout = 60
+            }.ToString()))
+            {
+                SqliteConnection.ClearPool(c7);
+            }
         }
         catch
         {

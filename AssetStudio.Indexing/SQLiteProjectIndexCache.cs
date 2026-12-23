@@ -59,8 +59,11 @@ namespace AssetStudio.Indexing
         private const int WriteBusyTimeoutSeconds = 60;
         private const int ReadBusyTimeoutSeconds = 5;
         private const int DefaultPageSizeBytes = 8192;
-        private const int ConnectionCacheSizeKiB = -8192;
+        internal const int ConnectionCacheSizeKiB = -8192;
         private const long ConnectionMmapSizeBytes = 268435456;
+        private const long WriteJournalSizeLimitBytes = 67108864;
+        private const int WriteWalAutoCheckpointPages = 1000;
+        private const int PreviewTouchDebounceMs = 500;
         private const int SqliteErrorGeneric = 1;
         private const int SqliteErrorCantOpen = 14;
         private const int SqliteErrorNotADb = 26;
@@ -70,6 +73,11 @@ namespace AssetStudio.Indexing
 
         [ThreadStatic]
         private static Dictionary<string, int>? t_heldWriteKeys;
+
+        internal static IDisposable AcquireWriteLockForDb(string dbPath, CancellationToken cancellationToken = default)
+        {
+            return AcquireDbWriteLock(dbPath, cancellationToken);
+        }
 
         private static IDisposable AcquireDbWriteLock(string dbPath, CancellationToken cancellationToken = default)
         {
@@ -195,12 +203,16 @@ namespace AssetStudio.Indexing
         private static readonly Dictionary<string, PooledDbTrackingState> s_pooledDbStates =
             new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private static long s_nextPooledDbGeneration;
+        private static readonly ConcurrentDictionary<string, ReadConnectionPoolBucket> s_staticReadPools =
+            new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private static readonly object s_dbLifecycleLock = new();
         private readonly string _cacheDir;
         private readonly bool _caseSensitivePaths;
         private readonly StringComparer _pathComparer;
         private readonly StringComparison _pathComparison;
         private readonly ConcurrentDictionary<string, byte> _initializedDbs;
+        private readonly ConcurrentDictionary<string, VerifiedDbState> _verifiedDbStates;
+        private readonly ConcurrentDictionary<string, OwnedWriteConnectionSlot> _writeConnections;
         private readonly ConcurrentDictionary<string, byte> _ownedDbPaths;
         private readonly ConcurrentDictionary<string, long> _mutatedDbPaths;
         private readonly object _initLock = new object();
@@ -212,14 +224,17 @@ namespace AssetStudio.Indexing
         private readonly Dictionary<string, PendingLazySemanticWrite> _pendingLazySemanticWritesByKey = new(StringComparer.Ordinal);
         private readonly Queue<PendingPreviewCacheWrite> _pendingPreviewCacheWrites = new();
         private readonly Dictionary<string, PendingPreviewCacheWrite> _pendingPreviewCacheWritesByKey = new(StringComparer.Ordinal);
+        private long _pendingPreviewQueuedBytes;
+        private readonly object _previewTouchLock = new();
+        private readonly Dictionary<string, Dictionary<long, string>> _pendingPreviewTouchesByDb;
+        private Timer? _previewTouchFlushTimer;
+        private int _previewTouchFlushScheduled;
         private readonly CancellationTokenSource _bgWriterCts = new();
         private bool _bgWriterActive;
         private bool _bgWriterIdleEventDisposed;
         private int _bgWriterStopped;
         private Task? _bgWriterTask;
         private readonly ManualResetEventSlim _bgWriterIdleEvent = new(initialState: true);
-        private const int MaxPendingLazySemanticWrites = 256;
-        private const int MaxPendingPreviewCacheWrites = 128;
         private long _physicalReadConnectionsOpened;
         private long _readPoolHits;
         private int _disposed;
@@ -245,9 +260,12 @@ namespace AssetStudio.Indexing
             _pathComparer = _caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
             _pathComparison = _caseSensitivePaths ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
             _initializedDbs = new ConcurrentDictionary<string, byte>(_pathComparer);
+            _verifiedDbStates = new ConcurrentDictionary<string, VerifiedDbState>(_pathComparer);
+            _writeConnections = new ConcurrentDictionary<string, OwnedWriteConnectionSlot>(_pathComparer);
             _ownedDbPaths = new ConcurrentDictionary<string, byte>(_pathComparer);
             _mutatedDbPaths = new ConcurrentDictionary<string, long>(_pathComparer);
             _readConnectionPools = new ConcurrentDictionary<string, ReadConnectionPoolBucket>(_pathComparer);
+            _pendingPreviewTouchesByDb = new Dictionary<string, Dictionary<long, string>>(_pathComparer);
             Directory.CreateDirectory(_cacheDir);
         }
 
@@ -397,9 +415,105 @@ namespace AssetStudio.Indexing
             }
         }
 
+        internal static long ReadCommitGeneration(SqliteConnection connection, SqliteTransaction? transaction = null)
+        {
+            ArgumentNullException.ThrowIfNull(connection);
+            try
+            {
+                using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = "SELECT Value FROM CacheSchema WHERE Key = 'commit_generation' LIMIT 1;";
+                var raw = cmd.ExecuteScalar()?.ToString();
+                return long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                    ? parsed
+                    : 0L;
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == SqliteErrorGeneric && ex.Message.Contains("no such table", StringComparison.OrdinalIgnoreCase))
+            {
+                return 0L;
+            }
+        }
+
+        internal static long IncrementCommitGeneration(SqliteConnection connection, SqliteTransaction transaction)
+        {
+            ArgumentNullException.ThrowIfNull(connection);
+            ArgumentNullException.ThrowIfNull(transaction);
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    using var cmd = connection.CreateCommand();
+                    cmd.Transaction = transaction;
+                    cmd.CommandText = @"
+                        INSERT INTO CacheSchema (Key, Value)
+                        VALUES ('commit_generation', '1')
+                        ON CONFLICT(Key) DO UPDATE SET
+                            Value = CAST(COALESCE(CAST(CacheSchema.Value AS INTEGER), 0) + 1 AS TEXT)
+                        RETURNING CAST(Value AS INTEGER);";
+                    var result = cmd.ExecuteScalar();
+                    return result == null || result == DBNull.Value
+                        ? 1L
+                        : Convert.ToInt64(result, CultureInfo.InvariantCulture);
+                }
+                catch (SqliteException ex) when (attempt == 0 && ex.SqliteErrorCode == SqliteErrorGeneric && ex.Message.Contains("no such table", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var createCmd = connection.CreateCommand();
+                    createCmd.Transaction = transaction;
+                    createCmd.CommandText = @"
+                        CREATE TABLE IF NOT EXISTS CacheSchema (
+                            Key TEXT PRIMARY KEY,
+                            Value TEXT NOT NULL
+                        );";
+                    createCmd.ExecuteNonQuery();
+                }
+            }
+
+            return 1L;
+        }
+
+        internal static long ComputeBackgroundQueueMemoryBudgetBytes()
+        {
+            var info = GC.GetGCMemoryInfo();
+            var referenceBytes = info.HighMemoryLoadThresholdBytes > 0
+                ? info.HighMemoryLoadThresholdBytes
+                : (info.TotalAvailableMemoryBytes > 0 ? info.TotalAvailableMemoryBytes : 512L * 1024 * 1024);
+            var available = info.HighMemoryLoadThresholdBytes > 0
+                ? Math.Max(0L, info.HighMemoryLoadThresholdBytes - info.MemoryLoadBytes)
+                : referenceBytes / 4;
+            var headroomShare = Math.Max(8L * 1024 * 1024, available / 8);
+            var referenceShare = Math.Max(8L * 1024 * 1024, referenceBytes / 16);
+            return Math.Min(headroomShare, referenceShare);
+        }
+
+        internal static void ClearStaticReadPoolsForDb(string dbPath)
+        {
+            if (string.IsNullOrWhiteSpace(dbPath))
+            {
+                return;
+            }
+
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            if (s_staticReadPools.TryRemove(normalizedDbPath, out var staticBucket))
+            {
+                InvalidateBucket(staticBucket);
+            }
+        }
+
         internal bool IsDatabaseInitializedTracked(string dbPath)
         {
-            return !string.IsNullOrWhiteSpace(dbPath) && _initializedDbs.ContainsKey(dbPath);
+            if (string.IsNullOrWhiteSpace(dbPath))
+            {
+                return false;
+            }
+
+            if (_initializedDbs.ContainsKey(dbPath))
+            {
+                return true;
+            }
+
+            var normalized = NormalizeDbPath(dbPath);
+            return !string.Equals(normalized, dbPath, _pathComparison) && _initializedDbs.ContainsKey(normalized);
         }
 
         internal void ForgetInitializedDatabase(string dbPath)
@@ -413,11 +527,14 @@ namespace AssetStudio.Indexing
             {
                 _initializedDbs.TryRemove(dbPath, out _);
                 var normalized = NormalizeDbPath(dbPath);
+                _verifiedDbStates.TryRemove(normalized, out _);
                 if (!string.Equals(normalized, dbPath, _pathComparison))
                 {
                     _initializedDbs.TryRemove(normalized, out _);
                 }
             }
+
+            ClearNonNormalizedSourceNameCache(dbPath);
         }
 
         internal void ClearInitializedDatabaseTracking()
@@ -425,10 +542,12 @@ namespace AssetStudio.Indexing
             lock (_initLock)
             {
                 _initializedDbs.Clear();
+                _verifiedDbStates.Clear();
             }
 
             _projectIdCache.Clear();
             _semanticStatusCache.Clear();
+            ClearNonNormalizedSourceNameCache(null);
         }
 
         internal bool TryRecoverCorruptSidecar(string idxPath, string reason)
@@ -506,9 +625,15 @@ namespace AssetStudio.Indexing
             }
 
             _initializedDbs.TryRemove(dbPath, out _);
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            _initializedDbs.TryRemove(normalizedDbPath, out _);
+            _verifiedDbStates.TryRemove(normalizedDbPath, out _);
+            DiscardPendingPreviewTouches(dbPath);
+            ClearOwnedWriteConnection(dbPath);
             InvalidateReadConnectionPool(dbPath);
             ClearConnectionPoolsForDb(dbPath);
             InvalidateProjectIdCacheForDb(dbPath);
+            ClearNonNormalizedSourceNameCache(dbPath);
             NotifyDatabaseMutated(dbPath);
             MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
 
@@ -1183,6 +1308,11 @@ namespace AssetStudio.Indexing
                 using (AcquireDbWriteLock(dbPath))
                 {
                     _initializedDbs.TryRemove(dbPath, out _);
+                    var normalizedDbPath = NormalizeDbPath(dbPath);
+                    _initializedDbs.TryRemove(normalizedDbPath, out _);
+                    _verifiedDbStates.TryRemove(normalizedDbPath, out _);
+                    DiscardPendingPreviewTouches(dbPath);
+                    ClearOwnedWriteConnection(dbPath);
                     InvalidateReadConnectionPool(dbPath);
                     ClearConnectionPoolsForDb(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
@@ -1227,6 +1357,11 @@ namespace AssetStudio.Indexing
             }
 
             var normalizedDbPath = NormalizeDbPath(dbPath);
+            if (s_staticReadPools.TryRemove(normalizedDbPath, out var staticBucket))
+            {
+                InvalidateBucket(staticBucket);
+            }
+
             var hadTrackedEntry = false;
             var capturedGeneration = 0L;
             lock (s_dbLifecycleLock)
@@ -1487,7 +1622,7 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private void NotifyDatabaseMutated(string dbPath)
+        internal void NotifyDatabaseMutated(string dbPath)
         {
             if (string.IsNullOrWhiteSpace(dbPath))
             {
@@ -1555,7 +1690,9 @@ namespace AssetStudio.Indexing
                 string previewKind,
                 int algorithmVersion,
                 string parameters,
-                byte[] payloadBytes,
+                byte[]? payloadBytes,
+                long payloadLength,
+                string? spilledTempPath,
                 string? externalFilePathFallback,
                 string? payloadHash)
             {
@@ -1567,6 +1704,8 @@ namespace AssetStudio.Indexing
                 AlgorithmVersion = algorithmVersion;
                 Parameters = parameters;
                 PayloadBytes = payloadBytes;
+                PayloadLength = payloadLength;
+                SpilledTempPath = spilledTempPath;
                 ExternalFilePathFallback = externalFilePathFallback;
                 PayloadHash = payloadHash;
             }
@@ -1578,7 +1717,9 @@ namespace AssetStudio.Indexing
             public string PreviewKind { get; }
             public int AlgorithmVersion { get; }
             public string Parameters { get; }
-            public byte[] PayloadBytes { get; }
+            public byte[]? PayloadBytes { get; }
+            public long PayloadLength { get; }
+            public string? SpilledTempPath { get; }
             public string? ExternalFilePathFallback { get; }
             public string? PayloadHash { get; }
         }
@@ -1629,6 +1770,77 @@ namespace AssetStudio.Indexing
             return projectId;
         }
 
+        private static long TryReadFileCreationUtcTicks(string path)
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                return info.Exists ? info.CreationTimeUtc.Ticks : 0L;
+            }
+            catch
+            {
+                return 0L;
+            }
+        }
+
+        private bool IsDatabaseVerifiedCurrent(string dbPath)
+        {
+            if (!IsDatabaseInitializedTracked(dbPath))
+            {
+                return false;
+            }
+
+            var normalized = NormalizeDbPath(dbPath);
+            if (!_verifiedDbStates.TryGetValue(normalized, out var state))
+            {
+                return File.Exists(dbPath);
+            }
+
+            try
+            {
+                var info = new FileInfo(normalized);
+                if (!info.Exists || info.Length == 0)
+                {
+                    return false;
+                }
+
+                if (state.FileCreationUtcTicks == 0 || info.CreationTimeUtc.Ticks != state.FileCreationUtcTicks)
+                {
+                    return false;
+                }
+
+                return state.SchemaVersion == SemanticSchemaVersion;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool IsPreviewCacheBlobColumnsVerified(string dbPath)
+        {
+            var normalized = NormalizeDbPath(dbPath);
+            return _verifiedDbStates.TryGetValue(normalized, out var state) && state.HasPreviewBlobColumns;
+        }
+
+        private void MarkPreviewCacheBlobColumnsVerified(string dbPath)
+        {
+            var normalized = NormalizeDbPath(dbPath);
+            _verifiedDbStates.AddOrUpdate(
+                normalized,
+                _ => new VerifiedDbState(SemanticSchemaVersion, TryReadFileCreationUtcTicks(normalized), HasPreviewBlobColumns: true),
+                static (_, existing) => existing with { HasPreviewBlobColumns = true });
+        }
+
+        private void RecordVerifiedDatabaseState(string dbPath, bool hasPreviewBlobColumns)
+        {
+            var normalized = NormalizeDbPath(dbPath);
+            _verifiedDbStates[normalized] = new VerifiedDbState(
+                SemanticSchemaVersion,
+                TryReadFileCreationUtcTicks(normalized),
+                hasPreviewBlobColumns);
+        }
+
         internal void EnsureInitialized(string folderPath)
         {
             EnsureInitializedByDbPath(GetDbPath(folderPath));
@@ -1638,7 +1850,7 @@ namespace AssetStudio.Indexing
         {
             lock (_initLock)
             {
-                if (_initializedDbs.ContainsKey(dbPath) && File.Exists(dbPath))
+                if (IsDatabaseVerifiedCurrent(dbPath))
                 {
                     TrackOwnedDbPath(dbPath);
                     return;
@@ -1649,7 +1861,7 @@ namespace AssetStudio.Indexing
             {
                 lock (_initLock)
                 {
-                    if (_initializedDbs.ContainsKey(dbPath) && File.Exists(dbPath))
+                    if (IsDatabaseVerifiedCurrent(dbPath))
                     {
                         TrackOwnedDbPath(dbPath);
                         return;
@@ -1666,7 +1878,7 @@ namespace AssetStudio.Indexing
             bool alreadyInitialized;
             lock (_initLock)
             {
-                alreadyInitialized = _initializedDbs.ContainsKey(dbPath) && File.Exists(dbPath);
+                alreadyInitialized = IsDatabaseVerifiedCurrent(dbPath);
             }
 
             if (alreadyInitialized)
@@ -1687,21 +1899,28 @@ namespace AssetStudio.Indexing
 
         private void UpdateInitializedDatabaseState(string dbPath, bool initialized)
         {
+            var normalized = NormalizeDbPath(dbPath);
             lock (_initLock)
             {
                 if (initialized)
                 {
-                    _initializedDbs[dbPath] = 0;
+                    _initializedDbs[normalized] = 0;
+                    if (!string.Equals(normalized, dbPath, _pathComparison))
+                    {
+                        _initializedDbs[dbPath] = 0;
+                    }
                 }
                 else
                 {
                     _initializedDbs.TryRemove(dbPath, out _);
+                    _initializedDbs.TryRemove(normalized, out _);
+                    _verifiedDbStates.TryRemove(normalized, out _);
                 }
             }
 
             if (initialized)
             {
-                TrackOwnedDbPath(dbPath);
+                TrackOwnedDbPath(normalized);
             }
         }
 
@@ -1836,6 +2055,8 @@ namespace AssetStudio.Indexing
                     PRAGMA foreign_keys = ON;
                     PRAGMA busy_timeout = {WriteBusyTimeoutSeconds * 1000};
                     PRAGMA synchronous = NORMAL;
+                    PRAGMA journal_size_limit = {WriteJournalSizeLimitBytes};
+                    PRAGMA wal_autocheckpoint = {WriteWalAutoCheckpointPages};
                     PRAGMA temp_store = MEMORY;
                     PRAGMA cache_size = {ConnectionCacheSizeKiB};
                     PRAGMA mmap_size = {ConnectionMmapSizeBytes};"
@@ -1843,6 +2064,8 @@ namespace AssetStudio.Indexing
                     PRAGMA foreign_keys = ON;
                     PRAGMA busy_timeout = {WriteBusyTimeoutSeconds * 1000};
                     PRAGMA synchronous = NORMAL;
+                    PRAGMA journal_size_limit = {WriteJournalSizeLimitBytes};
+                    PRAGMA wal_autocheckpoint = {WriteWalAutoCheckpointPages};
                     PRAGMA temp_store = MEMORY;
                     PRAGMA cache_size = {ConnectionCacheSizeKiB};
                     PRAGMA mmap_size = {ConnectionMmapSizeBytes};";
@@ -1965,6 +2188,179 @@ namespace AssetStudio.Indexing
                 : 0;
         }
 
+        internal static SqliteConnection RentPooledReadConnection(string dbPath)
+        {
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            var bucket = s_staticReadPools.GetOrAdd(normalizedDbPath, static _ => new ReadConnectionPoolBucket());
+            while (true)
+            {
+                var generation = Volatile.Read(ref bucket.Generation);
+                if (!bucket.IdleConnections.TryTake(out var idleConn))
+                {
+                    break;
+                }
+
+                Interlocked.Decrement(ref bucket.IdleCount);
+                if (Volatile.Read(ref bucket.Generation) == generation && idleConn.State == ConnectionState.Open)
+                {
+                    return idleConn;
+                }
+
+                DisposeQuietly(idleConn);
+            }
+
+            return CreateReadConnectionCore(normalizedDbPath, pooling: false);
+        }
+
+        internal static void ReturnPooledReadConnection(string dbPath, SqliteConnection connection, bool healthy = true)
+        {
+            if (connection == null)
+            {
+                return;
+            }
+
+            if (!healthy || string.IsNullOrWhiteSpace(dbPath) || connection.State != ConnectionState.Open)
+            {
+                DisposeQuietly(connection);
+                return;
+            }
+
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            var bucket = s_staticReadPools.GetOrAdd(normalizedDbPath, static _ => new ReadConnectionPoolBucket());
+            var generation = Volatile.Read(ref bucket.Generation);
+            Interlocked.Increment(ref bucket.PendingReturns);
+            try
+            {
+                if (connection.State != ConnectionState.Open
+                    || Volatile.Read(ref bucket.Invalidated)
+                    || Volatile.Read(ref bucket.Generation) != generation
+                    || !s_staticReadPools.TryGetValue(normalizedDbPath, out var currentBucket)
+                    || !ReferenceEquals(currentBucket, bucket)
+                    || !TryReserveIdleSlot(bucket))
+                {
+                    DisposeQuietly(connection);
+                    return;
+                }
+
+                bucket.IdleConnections.Add(connection);
+                if (Volatile.Read(ref bucket.Invalidated)
+                    || Volatile.Read(ref bucket.Generation) != generation
+                    || !s_staticReadPools.TryGetValue(normalizedDbPath, out var postAddBucket)
+                    || !ReferenceEquals(postAddBucket, bucket))
+                {
+                    DrainBucket(bucket);
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref bucket.PendingReturns);
+            }
+        }
+
+        internal PooledWriteConnectionLease RentWriteConnection(string dbPath)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            TrackOwnedDbPath(normalizedDbPath);
+            var slot = _writeConnections.GetOrAdd(normalizedDbPath, static _ => new OwnedWriteConnectionSlot());
+
+            SqliteConnection? staleToDispose = null;
+            lock (slot.Sync)
+            {
+                if (!slot.CheckedOut && slot.Connection != null)
+                {
+                    var currentCreationTicks = TryReadFileCreationUtcTicks(normalizedDbPath);
+                    var identityMatches = slot.FileCreationUtcTicks != 0
+                        && currentCreationTicks != 0
+                        && slot.FileCreationUtcTicks == currentCreationTicks;
+                    if (slot.Connection.State == ConnectionState.Open && identityMatches)
+                    {
+                        slot.CheckedOut = true;
+                        return new PooledWriteConnectionLease(this, slot, slot.Connection, slot.Generation, isOwnedSlot: true);
+                    }
+
+                    staleToDispose = slot.Connection;
+                    slot.Connection = null;
+                    slot.FileCreationUtcTicks = 0;
+                }
+            }
+
+            if (staleToDispose != null)
+            {
+                DisposeQuietly(staleToDispose);
+            }
+
+            var freshConn = CreateConnectionByDbPathCore(normalizedDbPath, initializePageSize: false, pooling: false);
+            var creationTicks = TryReadFileCreationUtcTicks(normalizedDbPath);
+            lock (slot.Sync)
+            {
+                if (!slot.CheckedOut && slot.Connection == null && Volatile.Read(ref _disposed) == 0)
+                {
+                    slot.Connection = freshConn;
+                    slot.FileCreationUtcTicks = creationTicks;
+                    slot.CheckedOut = true;
+                    return new PooledWriteConnectionLease(this, slot, freshConn, slot.Generation, isOwnedSlot: true);
+                }
+            }
+
+            return new PooledWriteConnectionLease(this, slot, freshConn, generation: 0, isOwnedSlot: false);
+        }
+
+        private void ReturnWriteConnection(OwnedWriteConnectionSlot slot, SqliteConnection conn, long generation, bool isOwnedSlot, bool healthy)
+        {
+            if (!isOwnedSlot)
+            {
+                DisposeQuietly(conn);
+                return;
+            }
+
+            var disposeConn = false;
+            lock (slot.Sync)
+            {
+                slot.CheckedOut = false;
+                if (!healthy
+                    || Volatile.Read(ref _disposed) != 0
+                    || conn.State != ConnectionState.Open
+                    || slot.Generation != generation
+                    || !ReferenceEquals(slot.Connection, conn))
+                {
+                    if (ReferenceEquals(slot.Connection, conn))
+                    {
+                        slot.Connection = null;
+                        slot.FileCreationUtcTicks = 0;
+                    }
+
+                    disposeConn = true;
+                }
+            }
+
+            if (disposeConn)
+            {
+                DisposeQuietly(conn);
+            }
+        }
+
+        internal void ClearOwnedWriteConnection(string? dbPath = null)
+        {
+            if (string.IsNullOrWhiteSpace(dbPath))
+            {
+                foreach (var slot in _writeConnections.Values)
+                {
+                    slot.Dispose();
+                }
+
+                return;
+            }
+
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            if (!_writeConnections.TryGetValue(normalizedDbPath, out var targetSlot))
+            {
+                return;
+            }
+
+            targetSlot.Dispose();
+        }
+
         internal PooledReadConnectionLease RentReadConnection(string dbPath)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -2063,13 +2459,14 @@ namespace AssetStudio.Indexing
 
         private static void InvalidateBucket(ReadConnectionPoolBucket bucket)
         {
+            Volatile.Write(ref bucket.Invalidated, true);
             Interlocked.Increment(ref bucket.Generation);
             DrainBucket(bucket);
 
             var spin = new SpinWait();
             while (Volatile.Read(ref bucket.PendingReturns) > 0)
             {
-                spin.SpinOnce();
+                spin.SpinOnce(sleep1Threshold: 10);
             }
 
             DrainBucket(bucket);
@@ -2105,6 +2502,13 @@ namespace AssetStudio.Indexing
                 }
             }
             foreach (var path in _mutatedDbPaths.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    result.Add(NormalizeDbPath(path));
+                }
+            }
+            foreach (var path in _writeConnections.Keys)
             {
                 if (!string.IsNullOrWhiteSpace(path))
                 {
@@ -2170,6 +2574,7 @@ namespace AssetStudio.Indexing
             }
 
             var fullPath = NormalizeDbPath(dbPath);
+            ClearOwnedWriteConnection(fullPath);
             var hasMutationEntry = _mutatedDbPaths.TryGetValue(fullPath, out var mutatedGeneration);
             var needsCheckpoint = ShouldCheckpointWalOnClose(fullPath, hasMutationEntry);
             var checkpointCleared = !needsCheckpoint;
@@ -2223,10 +2628,15 @@ namespace AssetStudio.Indexing
             Task? bgTask;
             lock (_bgWriteLock)
             {
+                foreach (var pendingPreview in _pendingPreviewCacheWritesByKey.Values)
+                {
+                    TryDeleteSpilledTempFile(pendingPreview.SpilledTempPath);
+                }
                 _pendingLazySemanticWrites.Clear();
                 _pendingLazySemanticWritesByKey.Clear();
                 _pendingPreviewCacheWrites.Clear();
                 _pendingPreviewCacheWritesByKey.Clear();
+                _pendingPreviewQueuedBytes = 0;
                 bgTask = _bgWriterTask;
                 try
                 {
@@ -2284,9 +2694,31 @@ namespace AssetStudio.Indexing
             if (string.IsNullOrWhiteSpace(dbPath))
             {
                 var ownedDbs = CollectOwnedDbPathsSnapshot();
+                ClearOwnedWriteConnection(dbPath: null);
                 foreach (var bucket in _readConnectionPools.Values)
                 {
                     InvalidateBucket(bucket);
+                }
+
+                if (clearAllProcessPools)
+                {
+                    foreach (var key in s_staticReadPools.Keys)
+                    {
+                        if (s_staticReadPools.TryRemove(key, out var staticBucket))
+                        {
+                            InvalidateBucket(staticBucket);
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var ownedDb in ownedDbs)
+                    {
+                        if (s_staticReadPools.TryRemove(ownedDb, out var staticBucket))
+                        {
+                            InvalidateBucket(staticBucket);
+                        }
+                    }
                 }
 
                 foreach (var ownedDb in ownedDbs)
@@ -2302,9 +2734,15 @@ namespace AssetStudio.Indexing
             else
             {
                 var normalizedDbPath = NormalizeDbPath(dbPath);
+                ClearOwnedWriteConnection(normalizedDbPath);
                 if (_readConnectionPools.TryGetValue(normalizedDbPath, out var bucket))
                 {
                     InvalidateBucket(bucket);
+                }
+
+                if (s_staticReadPools.TryRemove(normalizedDbPath, out var staticBucket))
+                {
+                    InvalidateBucket(staticBucket);
                 }
 
                 ClearPooledConnectionsIfTracked(normalizedDbPath);
@@ -2328,9 +2766,18 @@ namespace AssetStudio.Indexing
 
         public void PrepareForShutdown(bool clearAllProcessPools)
         {
+            lock (_previewTouchLock)
+            {
+                Interlocked.Exchange(ref _bgWriterStopped, 1);
+            }
+
+            StopPreviewTouchTimer();
             StopAndDrainBackgroundWriter();
+            FlushPendingPreviewTouches(targetDbPath: null, lockTimeout: TimeSpan.FromSeconds(5), allowWhenDisposed: true);
+            SweepOrphanedPreviewSpillFiles();
             var trackedDbs = CollectOwnedDbPathsSnapshot();
 
+            ClearOwnedWriteConnection(dbPath: null);
             InvalidateReadConnectionPool(dbPath: null, clearAllProcessPools: false);
             foreach (var dbPath in trackedDbs)
             {
@@ -2342,6 +2789,7 @@ namespace AssetStudio.Indexing
                 SqliteConnection.ClearAllPools();
             }
 
+            _writeConnections.Clear();
             _readConnectionPools.Clear();
             ClearInitializedDatabaseTracking();
             ReleaseAllOwnedDbPaths();
@@ -2354,8 +2802,19 @@ namespace AssetStudio.Indexing
                 return;
             }
 
+            lock (_previewTouchLock)
+            {
+                Interlocked.Exchange(ref _bgWriterStopped, 1);
+            }
+
+            StopPreviewTouchTimer();
             StopAndDrainBackgroundWriter();
+            FlushPendingPreviewTouches(targetDbPath: null, lockTimeout: TimeSpan.FromSeconds(2), allowWhenDisposed: true);
+            SweepOrphanedPreviewSpillFiles();
             var trackedDbs = CollectOwnedDbPathsSnapshot();
+
+            ClearOwnedWriteConnection(dbPath: null);
+            _writeConnections.Clear();
 
             foreach (var bucket in _readConnectionPools.Values)
             {
@@ -2365,6 +2824,11 @@ namespace AssetStudio.Indexing
 
             foreach (var dbPath in trackedDbs)
             {
+                if (s_staticReadPools.TryRemove(dbPath, out var staticBucket))
+                {
+                    InvalidateBucket(staticBucket);
+                }
+
                 CheckpointWalAndClearOwnedPools(dbPath, busyTimeoutSeconds: 5);
             }
 
@@ -2425,12 +2889,96 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private readonly record struct VerifiedDbState(
+            int SchemaVersion,
+            long FileCreationUtcTicks,
+            bool HasPreviewBlobColumns);
+
+        internal sealed class OwnedWriteConnectionSlot : IDisposable
+        {
+            public readonly object Sync = new();
+            public SqliteConnection? Connection;
+            public long Generation;
+            public long FileCreationUtcTicks;
+            public bool CheckedOut;
+
+            public void Dispose()
+            {
+                SqliteConnection? toDispose = null;
+                lock (Sync)
+                {
+                    Generation++;
+                    if (!CheckedOut && Connection != null)
+                    {
+                        toDispose = Connection;
+                        Connection = null;
+                        FileCreationUtcTicks = 0;
+                    }
+                }
+
+                if (toDispose != null)
+                {
+                    DisposeQuietly(toDispose);
+                }
+            }
+        }
+
+        internal struct PooledWriteConnectionLease : IDisposable
+        {
+            private SQLiteProjectIndexCache? _owner;
+            private OwnedWriteConnectionSlot? _slot;
+            private SqliteConnection? _connection;
+            private readonly long _generation;
+            private readonly bool _isOwnedSlot;
+            private bool _healthy;
+
+            internal PooledWriteConnectionLease(
+                SQLiteProjectIndexCache owner,
+                OwnedWriteConnectionSlot slot,
+                SqliteConnection connection,
+                long generation,
+                bool isOwnedSlot)
+            {
+                _owner = owner;
+                _slot = slot;
+                _connection = connection;
+                _generation = generation;
+                _isOwnedSlot = isOwnedSlot;
+                _healthy = true;
+            }
+
+            public SqliteConnection Connection =>
+                _connection ?? throw new ObjectDisposedException(nameof(PooledWriteConnectionLease));
+
+            public void MarkUnhealthy()
+            {
+                _healthy = false;
+            }
+
+            public void Dispose()
+            {
+                var conn = _connection;
+                var owner = _owner;
+                var slot = _slot;
+                if (conn == null || owner == null || slot == null)
+                {
+                    return;
+                }
+
+                _connection = null;
+                _owner = null;
+                _slot = null;
+                owner.ReturnWriteConnection(slot, conn, _generation, _isOwnedSlot, _healthy);
+            }
+        }
+
         internal sealed class ReadConnectionPoolBucket
         {
             public readonly ConcurrentBag<SqliteConnection> IdleConnections = new();
             public int IdleCount;
             public long Generation;
             public int PendingReturns;
+            public bool Invalidated;
         }
 
         internal struct PooledReadConnectionLease : IDisposable
@@ -2487,6 +3035,7 @@ namespace AssetStudio.Indexing
         private bool InitializeDatabaseByPathLocked(string dbPath, bool keepConnectionOpen, out SqliteConnection? openConnection)
         {
             openConnection = null;
+            ClearNonNormalizedSourceNameCache(dbPath);
             try
             {
                 for (var attempt = 0; attempt < 2; attempt++)
@@ -2505,12 +3054,15 @@ namespace AssetStudio.Indexing
                         }
 
                         var isNewOrEmptyDb = !File.Exists(dbPath) || new FileInfo(dbPath).Length == 0;
+                        conn = CreateConnectionByDbPathCore(dbPath, initializePageSize: isNewOrEmptyDb, pooling: false);
+
                         var migrationResult = MigrateAndEnsureSchemaAtomically(
                             dbPath,
                             _cacheDir,
                             _caseSensitivePaths,
                             isNewOrEmptyDb ? DefaultPageSizeBytes : 0,
-                            WriteBusyTimeoutSeconds);
+                            WriteBusyTimeoutSeconds,
+                            existingConnection: conn);
 
                         if (migrationResult.Outcome is SqliteMigrationOutcome.Migrated
                             or SqliteMigrationOutcome.RebuiltLegacy
@@ -2522,27 +3074,24 @@ namespace AssetStudio.Indexing
                             MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
                         }
 
-                        conn = CreateConnectionByDbPathCore(dbPath, initializePageSize: false, pooling: false);
-                        using (var pragma = conn.CreateCommand())
+                        if (migrationResult.Outcome != SqliteMigrationOutcome.InitializedFresh)
                         {
-                            pragma.CommandText = @"
-                                PRAGMA journal_mode = WAL;
-                                PRAGMA synchronous = NORMAL;
-                                PRAGMA wal_autocheckpoint = 1000;";
-                            pragma.ExecuteNonQuery();
+                            EnsureV16SourceFilesColumns(conn, transaction: null);
+                            EnsureV16SceneTablesAndIndexes(conn, transaction: null);
+                            EnsureIndexingCheckpointTables(conn, transaction: null);
+                            EnsurePreviewCacheSchemaUpgrades(conn, transaction: null);
+                            EnsureReferenceLookupIndexes(conn, tx: null);
+                            EnsureV16SemanticAdditiveIndexes(conn, transaction: null);
                         }
 
-                        // Idempotent additive column/table guards for existing v16 caches.
-                        EnsureV16SceneTablesAndIndexes(conn, transaction: null);
-                        EnsureIndexingCheckpointTables(conn, transaction: null);
-                        EnsureReferenceLookupIndexes(conn, tx: null);
+                        RecordVerifiedDatabaseState(dbPath, hasPreviewBlobColumns: true);
 
                         if (keepConnectionOpen)
                         {
                             openConnection = conn;
                             conn = null;
                         }
-                        else
+                        else if (migrationResult.Outcome != SqliteMigrationOutcome.InitializedFresh)
                         {
                             TryOptimizeDatabase(conn, "database initialization");
                         }
@@ -2669,7 +3218,7 @@ namespace AssetStudio.Indexing
             try
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "PRAGMA optimize=0x10002; ANALYZE;";
+                cmd.CommandText = "ANALYZE;";
                 cmd.ExecuteNonQuery();
             }
             catch (Exception ex)
@@ -2828,7 +3377,7 @@ namespace AssetStudio.Indexing
             Action<SqliteConnection, SqliteTransaction, long> query)
         {
             var dbPath = GetDbPath(folderPath);
-            if (!_initializedDbs.ContainsKey(dbPath))
+            if (!IsDatabaseInitializedTracked(dbPath))
             {
                 EnsureInitializedByDbPath(dbPath);
             }

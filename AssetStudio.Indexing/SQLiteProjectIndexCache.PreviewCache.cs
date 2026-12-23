@@ -120,6 +120,22 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private bool HasPreviewCacheBlobColumnsCached(string dbPath, SqliteConnection conn)
+        {
+            if (IsPreviewCacheBlobColumnsVerified(dbPath))
+            {
+                return true;
+            }
+
+            var hasColumns = HasPreviewCacheBlobColumns(conn);
+            if (hasColumns)
+            {
+                MarkPreviewCacheBlobColumnsVerified(dbPath);
+            }
+
+            return hasColumns;
+        }
+
         private static bool HasPreviewCacheBlobColumns(SqliteConnection conn)
         {
             bool hasPayloadBlob = false;
@@ -154,7 +170,7 @@ namespace AssetStudio.Indexing
             return hasPayloadBlob && hasPayloadCompression && hasUncompressedByteSize;
         }
 
-        private static void TryEnsurePreviewCacheColumnsByDbPath(string dbPath)
+        private void TryEnsurePreviewCacheColumnsByDbPath(string dbPath)
         {
             if (string.IsNullOrWhiteSpace(dbPath) || !File.Exists(dbPath))
             {
@@ -172,6 +188,10 @@ namespace AssetStudio.Indexing
 
                 using var writeConn = CreateConnectionByDbPath(dbPath);
                 EnsurePreviewCacheColumns(writeConn);
+                if (HasPreviewCacheBlobColumns(writeConn))
+                {
+                    MarkPreviewCacheBlobColumnsVerified(dbPath);
+                }
             }
             catch
             {
@@ -478,6 +498,7 @@ namespace AssetStudio.Indexing
 
                         entry = QueryLatestPreviewCacheEntryByPrefix(
                             conn,
+                            dbPath,
                             projectId.Value,
                             assetUniqueId,
                             previewKind,
@@ -495,6 +516,7 @@ namespace AssetStudio.Indexing
                             {
                                 entry = QueryLatestPreviewCacheEntryByPrefix(
                                     conn,
+                                    dbPath,
                                     verifiedProjectId.Value,
                                     assetUniqueId,
                                     previewKind,
@@ -562,8 +584,9 @@ namespace AssetStudio.Indexing
             return false;
         }
 
-        private static PreviewCacheEntry? QueryLatestPreviewCacheEntryByPrefix(
+        private PreviewCacheEntry? QueryLatestPreviewCacheEntryByPrefix(
             SqliteConnection conn,
+            string dbPath,
             long projectId,
             string assetUniqueId,
             string previewKind,
@@ -572,15 +595,15 @@ namespace AssetStudio.Indexing
             out long? hitEntryId)
         {
             hitEntryId = null;
-            var hasBlobColumns = HasPreviewCacheBlobColumns(conn);
+            var hasBlobColumns = HasPreviewCacheBlobColumnsCached(dbPath, conn);
             var prefix = parametersPrefix ?? string.Empty;
-            var prefixUpper = prefix.Length > 0
-                ? prefix.Substring(0, prefix.Length - 1) + (char)(prefix[^1] + 1)
-                : string.Empty;
+            var hasUpperBound = TryComputePrefixUpperBound(prefix, out var prefixUpper);
 
             using var cmd = conn.CreateCommand();
             var rangeFilter = prefix.Length > 0
-                ? " AND Parameters >= @paramStart AND Parameters < @paramEnd"
+                ? (hasUpperBound
+                    ? " AND Parameters >= @paramStart AND Parameters < @paramEnd"
+                    : " AND Parameters >= @paramStart")
                 : string.Empty;
             cmd.CommandText = hasBlobColumns
                 ? $@"
@@ -610,7 +633,10 @@ namespace AssetStudio.Indexing
             if (prefix.Length > 0)
             {
                 cmd.Parameters.AddWithValue("@paramStart", prefix);
-                cmd.Parameters.AddWithValue("@paramEnd", prefixUpper);
+                if (hasUpperBound)
+                {
+                    cmd.Parameters.AddWithValue("@paramEnd", prefixUpper);
+                }
             }
 
             using var reader = cmd.ExecuteReader();
@@ -686,43 +712,347 @@ namespace AssetStudio.Indexing
             }
 
             var key = string.Join("\u001f", folderPath, signature, assetUniqueId, previewKind, algorithmVersion.ToString(CultureInfo.InvariantCulture), parameters ?? string.Empty);
-            var item = new PendingPreviewCacheWrite(
-                key,
-                folderPath,
-                signature,
-                assetUniqueId,
-                previewKind,
-                algorithmVersion,
-                parameters ?? string.Empty,
-                payloadBytes,
-                externalFilePathFallback,
-                payloadHash);
+            var payloadLength = payloadBytes.LongLength;
+            var budgetBytes = ComputeBackgroundQueueMemoryBudgetBytes();
 
-            lock (_bgWriteLock)
+            while (true)
             {
-                if (Volatile.Read(ref _disposed) != 0)
+                PendingPreviewCacheWrite? drainHead = null;
+                var spillIncomingNow = false;
+                lock (_bgWriteLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
+                    {
+                        return;
+                    }
+
+                    if (_pendingPreviewCacheWritesByKey.Count == 0)
+                    {
+                        _pendingPreviewQueuedBytes = 0;
+                    }
+
+                    var queuedBytes = _pendingPreviewQueuedBytes;
+                    if (queuedBytes + payloadLength > budgetBytes)
+                    {
+                        long recomputedBytes = 0;
+                        foreach (var existing in _pendingPreviewCacheWritesByKey.Values)
+                        {
+                            if (existing.PayloadBytes != null)
+                            {
+                                recomputedBytes += existing.PayloadBytes.LongLength;
+                            }
+                        }
+
+                        queuedBytes = recomputedBytes;
+                        _pendingPreviewQueuedBytes = recomputedBytes;
+                    }
+
+                    if (queuedBytes + payloadLength <= budgetBytes)
+                    {
+                        var item = new PendingPreviewCacheWrite(
+                            key,
+                            folderPath,
+                            signature,
+                            assetUniqueId,
+                            previewKind,
+                            algorithmVersion,
+                            parameters ?? string.Empty,
+                            payloadBytes,
+                            payloadLength,
+                            spilledTempPath: null,
+                            externalFilePathFallback,
+                            payloadHash);
+
+                        if (_pendingPreviewCacheWritesByKey.TryGetValue(key, out var previous))
+                        {
+                            if (previous.PayloadBytes != null)
+                            {
+                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - previous.PayloadBytes.LongLength);
+                            }
+
+                            TryDeleteSpilledTempFile(previous.SpilledTempPath);
+                            _pendingPreviewCacheWritesByKey[key] = item;
+                        }
+                        else
+                        {
+                            _pendingPreviewCacheWrites.Enqueue(item);
+                            _pendingPreviewCacheWritesByKey[key] = item;
+                        }
+
+                        _pendingPreviewQueuedBytes += payloadLength;
+                        EnsureBackgroundWriterRunningLocked();
+                        return;
+                    }
+
+                    if (_pendingPreviewCacheWrites.Count == 0)
+                    {
+                        spillIncomingNow = true;
+                    }
+                    else
+                    {
+                        var head = _pendingPreviewCacheWrites.Dequeue();
+                        if (_pendingPreviewCacheWritesByKey.Remove(head.Key, out var latest))
+                        {
+                            if (latest.PayloadBytes != null)
+                            {
+                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - latest.PayloadBytes.LongLength);
+                            }
+
+                            drainHead = latest;
+                        }
+                    }
+                }
+
+                if (spillIncomingNow)
+                {
+                    var spilledOnly = TrySpillPreviewPayloadToTempFile(payloadBytes);
+                    var incomingOnly = new PendingPreviewCacheWrite(
+                        key,
+                        folderPath,
+                        signature,
+                        assetUniqueId,
+                        previewKind,
+                        algorithmVersion,
+                        parameters ?? string.Empty,
+                        spilledOnly != null ? null : payloadBytes,
+                        payloadLength,
+                        spilledOnly,
+                        externalFilePathFallback,
+                        payloadHash);
+                    lock (_bgWriteLock)
+                    {
+                        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
+                        {
+                            TryDeleteSpilledTempFile(spilledOnly);
+                            return;
+                        }
+
+                        if (_pendingPreviewCacheWritesByKey.TryGetValue(key, out var previous))
+                        {
+                            if (previous.PayloadBytes != null)
+                            {
+                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - previous.PayloadBytes.LongLength);
+                            }
+
+                            TryDeleteSpilledTempFile(previous.SpilledTempPath);
+                            _pendingPreviewCacheWritesByKey[key] = incomingOnly;
+                        }
+                        else
+                        {
+                            _pendingPreviewCacheWrites.Enqueue(incomingOnly);
+                            _pendingPreviewCacheWritesByKey[key] = incomingOnly;
+                        }
+
+                        if (incomingOnly.PayloadBytes != null)
+                        {
+                            _pendingPreviewQueuedBytes += incomingOnly.PayloadBytes.LongLength;
+                        }
+
+                        EnsureBackgroundWriterRunningLocked();
+                        return;
+                    }
+                }
+
+                if (drainHead == null)
+                {
+                    continue;
+                }
+
+                if (!TrySavePreviewCachePayloadNonBlocking(drainHead))
+                {
+                    var itemToRequeue = drainHead;
+                    string? newlySpilledHead = null;
+                    if (drainHead.PayloadBytes != null)
+                    {
+                        newlySpilledHead = TrySpillPreviewPayloadToTempFile(drainHead.PayloadBytes);
+                        if (newlySpilledHead != null)
+                        {
+                            itemToRequeue = new PendingPreviewCacheWrite(
+                                drainHead.Key,
+                                drainHead.FolderPath,
+                                drainHead.Signature,
+                                drainHead.AssetUniqueId,
+                                drainHead.PreviewKind,
+                                drainHead.AlgorithmVersion,
+                                drainHead.Parameters,
+                                payloadBytes: null,
+                                drainHead.PayloadLength,
+                                newlySpilledHead,
+                                drainHead.ExternalFilePathFallback,
+                                drainHead.PayloadHash);
+                        }
+                    }
+
+                    var spilledIncoming = TrySpillPreviewPayloadToTempFile(payloadBytes);
+                    var incoming = new PendingPreviewCacheWrite(
+                        key,
+                        folderPath,
+                        signature,
+                        assetUniqueId,
+                        previewKind,
+                        algorithmVersion,
+                        parameters ?? string.Empty,
+                        spilledIncoming != null ? null : payloadBytes,
+                        payloadLength,
+                        spilledIncoming,
+                        externalFilePathFallback,
+                        payloadHash);
+
+                    lock (_bgWriteLock)
+                    {
+                        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
+                        {
+                            TryDeleteSpilledTempFile(itemToRequeue.SpilledTempPath);
+                            TryDeleteSpilledTempFile(spilledIncoming);
+                            return;
+                        }
+
+                        if (!_pendingPreviewCacheWritesByKey.ContainsKey(itemToRequeue.Key))
+                        {
+                            _pendingPreviewCacheWrites.Enqueue(itemToRequeue);
+                            _pendingPreviewCacheWritesByKey[itemToRequeue.Key] = itemToRequeue;
+                            if (itemToRequeue.PayloadBytes != null)
+                            {
+                                _pendingPreviewQueuedBytes += itemToRequeue.PayloadBytes.LongLength;
+                            }
+                        }
+                        else
+                        {
+                            TryDeleteSpilledTempFile(newlySpilledHead ?? drainHead.SpilledTempPath);
+                        }
+
+                        if (_pendingPreviewCacheWritesByKey.TryGetValue(key, out var previous))
+                        {
+                            if (previous.PayloadBytes != null)
+                            {
+                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - previous.PayloadBytes.LongLength);
+                            }
+
+                            TryDeleteSpilledTempFile(previous.SpilledTempPath);
+                            _pendingPreviewCacheWritesByKey[key] = incoming;
+                        }
+                        else
+                        {
+                            _pendingPreviewCacheWrites.Enqueue(incoming);
+                            _pendingPreviewCacheWritesByKey[key] = incoming;
+                        }
+
+                        if (incoming.PayloadBytes != null)
+                        {
+                            _pendingPreviewQueuedBytes += incoming.PayloadBytes.LongLength;
+                        }
+
+                        EnsureBackgroundWriterRunningLocked();
+                        return;
+                    }
+                }
+
+                TryDeleteSpilledTempFile(drainHead.SpilledTempPath);
+            }
+        }
+
+        private void SweepOrphanedPreviewSpillFiles()
+        {
+            try
+            {
+                var spillDir = Path.Combine(_cacheDir, "PreviewPayloads", "_spill");
+                if (!Directory.Exists(spillDir))
                 {
                     return;
                 }
 
-                if (_pendingPreviewCacheWritesByKey.ContainsKey(key))
+                var currentPid = Environment.ProcessId;
+                foreach (var file in Directory.EnumerateFiles(spillDir, "preview.*.tmp", SearchOption.TopDirectoryOnly))
                 {
-                    _pendingPreviewCacheWritesByKey[key] = item;
-                }
-                else
-                {
-                    while (_pendingPreviewCacheWrites.Count >= MaxPendingPreviewCacheWrites)
+                    var name = Path.GetFileName(file);
+                    var firstDot = name.IndexOf('.');
+                    var secondDot = firstDot >= 0 ? name.IndexOf('.', firstDot + 1) : -1;
+                    if (firstDot < 0 || secondDot <= firstDot + 1)
                     {
-                        var dropped = _pendingPreviewCacheWrites.Dequeue();
-                        _pendingPreviewCacheWritesByKey.Remove(dropped.Key);
+                        continue;
                     }
 
-                    _pendingPreviewCacheWrites.Enqueue(item);
-                    _pendingPreviewCacheWritesByKey[key] = item;
-                }
+                    if (!int.TryParse(name.AsSpan(firstDot + 1, secondDot - firstDot - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid)
+                        || pid <= 0
+                        || pid == currentPid)
+                    {
+                        continue;
+                    }
 
-                EnsureBackgroundWriterRunningLocked();
+                    var alive = true;
+                    try
+                    {
+                        using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                        alive = !proc.HasExited;
+                    }
+                    catch (ArgumentException)
+                    {
+                        alive = false;
+                    }
+                    catch
+                    {
+                        alive = true;
+                    }
+
+                    if (!alive)
+                    {
+                        TryDeleteSpilledTempFile(file);
+                    }
+                }
             }
+            catch
+            {
+            }
+        }
+
+        private string? TrySpillPreviewPayloadToTempFile(byte[] payloadBytes)
+        {
+            try
+            {
+                var spillDir = Path.Combine(_cacheDir, "PreviewPayloads", "_spill");
+                Directory.CreateDirectory(spillDir);
+                var spillPath = Path.Combine(spillDir, $"preview.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+                File.WriteAllBytes(spillPath, payloadBytes);
+                return spillPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void TryDeleteSpilledTempFile(string? spillPath)
+        {
+            if (string.IsNullOrWhiteSpace(spillPath))
+            {
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(spillPath))
+                {
+                    File.Delete(spillPath);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool TryComputePrefixUpperBound(string prefix, out string upperBound)
+        {
+            for (var i = prefix.Length - 1; i >= 0; i--)
+            {
+                if (prefix[i] < char.MaxValue)
+                {
+                    upperBound = prefix.Substring(0, i) + (char)(prefix[i] + 1);
+                    return true;
+                }
+            }
+
+            upperBound = string.Empty;
+            return false;
         }
 
         private bool TrySavePreviewCachePayloadNonBlocking(PendingPreviewCacheWrite item)
@@ -731,38 +1061,60 @@ namespace AssetStudio.Indexing
                 || Volatile.Read(ref _bgWriterStopped) != 0
                 || string.IsNullOrWhiteSpace(item.FolderPath))
             {
+                TryDeleteSpilledTempFile(item.SpilledTempPath);
                 return true;
             }
 
             var dbPath = GetDbPath(item.FolderPath);
-            if (!_initializedDbs.ContainsKey(dbPath) || !File.Exists(dbPath))
+            if (!IsDatabaseInitializedTracked(dbPath) || !File.Exists(dbPath))
             {
+                TryDeleteSpilledTempFile(item.SpilledTempPath);
                 return true;
             }
 
+            byte[]? payloadBytes = item.PayloadBytes;
+            if (payloadBytes == null || payloadBytes.Length == 0)
+            {
+                if (string.IsNullOrWhiteSpace(item.SpilledTempPath) || !File.Exists(item.SpilledTempPath))
+                {
+                    return true;
+                }
+
+                try
+                {
+                    payloadBytes = File.ReadAllBytes(item.SpilledTempPath);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to read spilled preview cache payload '{item.SpilledTempPath}': {ex.Message}");
+                    TryDeleteSpilledTempFile(item.SpilledTempPath);
+                    return true;
+                }
+            }
+
             var effectiveHash = string.IsNullOrWhiteSpace(item.PayloadHash)
-                ? Convert.ToHexStringLower(SHA256.HashData(item.PayloadBytes))
+                ? Convert.ToHexStringLower(SHA256.HashData(payloadBytes))
                 : item.PayloadHash;
             var inlineLimit = Math.Max(0, PreviewCacheInlineBlobMaxBytes);
-            var uncompressedByteSize = item.PayloadBytes.LongLength;
+            var uncompressedByteSize = payloadBytes.LongLength;
 
-            if (item.PayloadBytes.Length <= inlineLimit)
+            if (payloadBytes.Length <= inlineLimit)
             {
-                var pickled = LZ4Pickler.Pickle(item.PayloadBytes);
+                var pickled = LZ4Pickler.Pickle(payloadBytes);
                 byte[] storedBytes;
                 int compression;
-                if (pickled != null && pickled.Length > 0 && pickled.Length < item.PayloadBytes.Length)
+                if (pickled != null && pickled.Length > 0 && pickled.Length < payloadBytes.Length)
                 {
                     storedBytes = pickled;
                     compression = PreviewPayloadCompressionLz4Pickler;
                 }
                 else
                 {
-                    storedBytes = item.PayloadBytes;
+                    storedBytes = payloadBytes;
                     compression = PreviewPayloadCompressionNone;
                 }
 
-                return TryUpsertPreviewCacheEntryCore(
+                var inlineCompleted = TryUpsertPreviewCacheEntryCore(
                     item.FolderPath,
                     item.Signature,
                     item.AssetUniqueId,
@@ -777,6 +1129,12 @@ namespace AssetStudio.Indexing
                     uncompressedByteSize: uncompressedByteSize,
                     lockTimeout: TimeSpan.Zero,
                     ensureInitialized: false);
+                if (inlineCompleted)
+                {
+                    TryDeleteSpilledTempFile(item.SpilledTempPath);
+                }
+
+                return inlineCompleted;
             }
 
             string targetFilePath;
@@ -803,23 +1161,25 @@ namespace AssetStudio.Indexing
                         Directory.CreateDirectory(directory);
                     }
 
-                    File.WriteAllBytes(tempPath, item.PayloadBytes);
+                    File.WriteAllBytes(tempPath, payloadBytes);
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning($"Failed to write external preview cache payload file '{targetFilePath}': {ex.Message}");
+                    TryDeleteSpilledTempFile(item.SpilledTempPath);
                     return true;
                 }
 
                 if (Volatile.Read(ref _disposed) != 0
                     || Volatile.Read(ref _bgWriterStopped) != 0
-                    || !_initializedDbs.ContainsKey(dbPath)
+                    || !IsDatabaseInitializedTracked(dbPath)
                     || !File.Exists(dbPath))
                 {
+                    TryDeleteSpilledTempFile(item.SpilledTempPath);
                     return true;
                 }
 
-                return TryUpsertPreviewCacheEntryCore(
+                var extCompleted = TryUpsertPreviewCacheEntryCore(
                     item.FolderPath,
                     item.Signature,
                     item.AssetUniqueId,
@@ -836,6 +1196,12 @@ namespace AssetStudio.Indexing
                     ensureInitialized: false,
                     stagedTempPath: tempPath,
                     allowOverwriteExternalPayload: !isDefaultExternalPath);
+                if (extCompleted)
+                {
+                    TryDeleteSpilledTempFile(item.SpilledTempPath);
+                }
+
+                return extCompleted;
             }
             finally
             {
@@ -852,7 +1218,7 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static PreviewCacheEntry? QueryPreviewCacheEntry(
+        private PreviewCacheEntry? QueryPreviewCacheEntry(
             SqliteConnection conn,
             string dbPath,
             long projectId,
@@ -863,11 +1229,11 @@ namespace AssetStudio.Indexing
             out long? hitEntryId)
         {
             hitEntryId = null;
-            var hasBlobColumns = HasPreviewCacheBlobColumns(conn);
+            var hasBlobColumns = HasPreviewCacheBlobColumnsCached(dbPath, conn);
             if (!hasBlobColumns)
             {
                 TryEnsurePreviewCacheColumnsByDbPath(dbPath);
-                hasBlobColumns = HasPreviewCacheBlobColumns(conn);
+                hasBlobColumns = HasPreviewCacheBlobColumnsCached(dbPath, conn);
             }
 
             using var cmd = conn.CreateCommand();
@@ -1147,7 +1513,7 @@ namespace AssetStudio.Indexing
             }
             else if (Volatile.Read(ref _disposed) != 0
                 || Volatile.Read(ref _bgWriterStopped) != 0
-                || !_initializedDbs.ContainsKey(dbPath)
+                || !IsDatabaseInitializedTracked(dbPath)
                 || !File.Exists(dbPath))
             {
                 return true;
@@ -1173,132 +1539,163 @@ namespace AssetStudio.Indexing
                     if (!ensureInitialized
                         && (Volatile.Read(ref _disposed) != 0
                             || Volatile.Read(ref _bgWriterStopped) != 0
-                            || !_initializedDbs.ContainsKey(dbPath)
+                            || !IsDatabaseInitializedTracked(dbPath)
                             || !File.Exists(dbPath)))
                     {
                         return true;
                     }
 
-                    using var conn = CreateConnectionByDbPath(dbPath);
-                    using var transaction = conn.BeginTransaction();
-                    EnsurePreviewCacheColumns(conn, transaction);
-
-                    var projectId = FindProjectId(conn, transaction, folderPath, signature, _caseSensitivePaths);
-                    if (projectId == null)
+                    using var writeLeaseConn = RentWriteConnection(dbPath);
+                    var conn = writeLeaseConn.Connection;
+                    Dictionary<long, string>? pendingTouches = null;
+                    try
                     {
-                        EvictProjectIdCacheEntry(dbPath, folderPath, signature);
-                        return true;
-                    }
-
-                    CacheProjectId(dbPath, folderPath, signature, projectId.Value);
-
-                    if (!string.IsNullOrWhiteSpace(stagedTempPath))
-                    {
-                        if (!ensureInitialized
-                            && (Volatile.Read(ref _disposed) != 0
-                                || Volatile.Read(ref _bgWriterStopped) != 0
-                                || !_initializedDbs.ContainsKey(dbPath)
-                                || !File.Exists(dbPath)))
+                        using var transaction = conn.BeginTransaction();
+                        var ensuredBlobColumns = false;
+                        if (!IsPreviewCacheBlobColumnsVerified(dbPath))
                         {
+                            EnsurePreviewCacheColumns(conn, transaction);
+                            ensuredBlobColumns = true;
+                        }
+
+                        var projectId = FindProjectId(conn, transaction, folderPath, signature, _caseSensitivePaths);
+                        if (projectId == null)
+                        {
+                            EvictProjectIdCacheEntry(dbPath, folderPath, signature);
                             return true;
                         }
 
-                        if (allowOverwriteExternalPayload)
+                        CacheProjectId(dbPath, folderPath, signature, projectId.Value);
+
+                        if (!string.IsNullOrWhiteSpace(stagedTempPath))
                         {
-                            var targetExisted = File.Exists(payloadPath);
-                            File.Move(stagedTempPath, payloadPath, overwrite: true);
-                            createdTargetFile = !targetExisted;
-                        }
-                        else if (!File.Exists(payloadPath))
-                        {
-                            try
+                            if (!ensureInitialized
+                                && (Volatile.Read(ref _disposed) != 0
+                                    || Volatile.Read(ref _bgWriterStopped) != 0
+                                    || !IsDatabaseInitializedTracked(dbPath)
+                                    || !File.Exists(dbPath)))
                             {
-                                File.Move(stagedTempPath, payloadPath, overwrite: false);
-                                createdTargetFile = true;
+                                return true;
                             }
-                            catch (IOException) when (File.Exists(payloadPath))
+
+                            if (allowOverwriteExternalPayload)
                             {
+                                var targetExisted = File.Exists(payloadPath);
+                                File.Move(stagedTempPath, payloadPath, overwrite: true);
+                                createdTargetFile = !targetExisted;
+                            }
+                            else if (!File.Exists(payloadPath))
+                            {
+                                try
+                                {
+                                    File.Move(stagedTempPath, payloadPath, overwrite: false);
+                                    createdTargetFile = true;
+                                }
+                                catch (IOException) when (File.Exists(payloadPath))
+                                {
+                                }
                             }
                         }
-                    }
 
-                    using (var cmd = conn.CreateCommand())
-                    {
-                        cmd.Transaction = transaction;
-                        cmd.CommandText = @"
-                            INSERT INTO PreviewCacheEntries (
-                                ProjectId, AssetUniqueID, PreviewKind, AlgorithmVersion, Parameters,
-                                PayloadHash, PayloadPath, PayloadBlob, PayloadCompression,
-                                ByteSize, UncompressedByteSize, UpdatedUtc, LastAccessedUtc)
-                            VALUES (
-                                @projectId, @assetUniqueId, @previewKind, @algorithmVersion, @parameters,
-                                @payloadHash, @payloadPath, @payloadBlob, @payloadCompression,
-                                @byteSize, @uncompressedByteSize, @nowUtc, @nowUtc)
-                            ON CONFLICT(ProjectId, AssetUniqueID, PreviewKind, AlgorithmVersion, Parameters)
-                            DO UPDATE SET
-                                PayloadHash = excluded.PayloadHash,
-                                PayloadPath = excluded.PayloadPath,
-                                PayloadBlob = excluded.PayloadBlob,
-                                PayloadCompression = excluded.PayloadCompression,
-                                ByteSize = excluded.ByteSize,
-                                UncompressedByteSize = excluded.UncompressedByteSize,
-                                UpdatedUtc = excluded.UpdatedUtc,
-                                LastAccessedUtc = excluded.LastAccessedUtc,
-                                LastAccessed = CURRENT_TIMESTAMP";
-                        cmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                        cmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
-                        cmd.Parameters.AddWithValue("@previewKind", previewKind);
-                        cmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
-                        cmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
-                        cmd.Parameters.AddWithValue("@payloadHash", payloadHash);
-                        cmd.Parameters.AddWithValue("@payloadPath", payloadPath ?? string.Empty);
-                        var blobParam = cmd.Parameters.Add("@payloadBlob", SqliteType.Blob);
-                        blobParam.Value = payloadBlob != null ? payloadBlob : DBNull.Value;
-                        cmd.Parameters.AddWithValue("@payloadCompression", payloadCompression);
-                        cmd.Parameters.AddWithValue("@byteSize", byteSize);
-                        cmd.Parameters.AddWithValue("@uncompressedByteSize", uncompressedByteSize);
-                        cmd.Parameters.AddWithValue("@nowUtc", nowUtc);
-                        cmd.ExecuteNonQuery();
-                    }
-
-                    long? savedEntryId = null;
-                    using (var idCmd = conn.CreateCommand())
-                    {
-                        idCmd.Transaction = transaction;
-                        idCmd.CommandText = @"
-                            SELECT Id
-                            FROM PreviewCacheEntries
-                            WHERE ProjectId = @projectId
-                              AND AssetUniqueID = @assetUniqueId
-                              AND PreviewKind = @previewKind
-                              AND AlgorithmVersion = @algorithmVersion
-                              AND Parameters = @parameters
-                            LIMIT 1";
-                        idCmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                        idCmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
-                        idCmd.Parameters.AddWithValue("@previewKind", previewKind);
-                        idCmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
-                        idCmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
-                        var rawId = idCmd.ExecuteScalar();
-                        if (rawId != null && rawId != DBNull.Value)
+                        using (var cmd = conn.CreateCommand())
                         {
-                            savedEntryId = Convert.ToInt64(rawId);
+                            cmd.Transaction = transaction;
+                            cmd.CommandText = @"
+                                INSERT INTO PreviewCacheEntries (
+                                    ProjectId, AssetUniqueID, PreviewKind, AlgorithmVersion, Parameters,
+                                    PayloadHash, PayloadPath, PayloadBlob, PayloadCompression,
+                                    ByteSize, UncompressedByteSize, UpdatedUtc, LastAccessedUtc)
+                                VALUES (
+                                    @projectId, @assetUniqueId, @previewKind, @algorithmVersion, @parameters,
+                                    @payloadHash, @payloadPath, @payloadBlob, @payloadCompression,
+                                    @byteSize, @uncompressedByteSize, @nowUtc, @nowUtc)
+                                ON CONFLICT(ProjectId, AssetUniqueID, PreviewKind, AlgorithmVersion, Parameters)
+                                DO UPDATE SET
+                                    PayloadHash = excluded.PayloadHash,
+                                    PayloadPath = excluded.PayloadPath,
+                                    PayloadBlob = excluded.PayloadBlob,
+                                    PayloadCompression = excluded.PayloadCompression,
+                                    ByteSize = excluded.ByteSize,
+                                    UncompressedByteSize = excluded.UncompressedByteSize,
+                                    UpdatedUtc = excluded.UpdatedUtc,
+                                    LastAccessedUtc = excluded.LastAccessedUtc,
+                                    LastAccessed = CURRENT_TIMESTAMP";
+                            cmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                            cmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
+                            cmd.Parameters.AddWithValue("@previewKind", previewKind);
+                            cmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
+                            cmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
+                            cmd.Parameters.AddWithValue("@payloadHash", payloadHash);
+                            cmd.Parameters.AddWithValue("@payloadPath", payloadPath ?? string.Empty);
+                            var blobParam = cmd.Parameters.Add("@payloadBlob", SqliteType.Blob);
+                            blobParam.Value = payloadBlob != null ? payloadBlob : DBNull.Value;
+                            cmd.Parameters.AddWithValue("@payloadCompression", payloadCompression);
+                            cmd.Parameters.AddWithValue("@byteSize", byteSize);
+                            cmd.Parameters.AddWithValue("@uncompressedByteSize", uncompressedByteSize);
+                            cmd.Parameters.AddWithValue("@nowUtc", nowUtc);
+                            cmd.ExecuteNonQuery();
+                        }
+
+                        pendingTouches = DrainPendingPreviewTouchesForDb(dbPath);
+                        if (pendingTouches != null && pendingTouches.Count > 0)
+                        {
+                            ApplyPendingPreviewTouchesInTransaction(conn, transaction, pendingTouches);
+                        }
+
+                        long? savedEntryId = null;
+                        using (var idCmd = conn.CreateCommand())
+                        {
+                            idCmd.Transaction = transaction;
+                            idCmd.CommandText = @"
+                                SELECT Id
+                                FROM PreviewCacheEntries
+                                WHERE ProjectId = @projectId
+                                  AND AssetUniqueID = @assetUniqueId
+                                  AND PreviewKind = @previewKind
+                                  AND AlgorithmVersion = @algorithmVersion
+                                  AND Parameters = @parameters
+                                LIMIT 1";
+                            idCmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                            idCmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
+                            idCmd.Parameters.AddWithValue("@previewKind", previewKind);
+                            idCmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
+                            idCmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
+                            var rawId = idCmd.ExecuteScalar();
+                            if (rawId != null && rawId != DBNull.Value)
+                            {
+                                savedEntryId = Convert.ToInt64(rawId);
+                            }
+                        }
+
+                        filesToDelete = EvictPreviewCacheEntriesInTransaction(
+                            conn,
+                            transaction,
+                            PreviewCacheMaxTotalBytes,
+                            PreviewCacheMaxEntryCount,
+                            protectedEntryId: savedEntryId,
+                            out _,
+                            out _,
+                            out _,
+                            out _);
+
+                        transaction.Commit();
+                        transactionCommitted = true;
+                        pendingTouches = null;
+                        if (ensuredBlobColumns)
+                        {
+                            MarkPreviewCacheBlobColumnsVerified(dbPath);
                         }
                     }
+                    catch
+                    {
+                        if (pendingTouches != null && pendingTouches.Count > 0)
+                        {
+                            RequeuePendingPreviewTouches(dbPath, pendingTouches);
+                        }
 
-                    filesToDelete = EvictPreviewCacheEntriesInTransaction(
-                        conn,
-                        transaction,
-                        PreviewCacheMaxTotalBytes,
-                        PreviewCacheMaxEntryCount,
-                        protectedEntryId: savedEntryId,
-                        out _,
-                        out _,
-                        out _,
-                        out _);
-
-                    transaction.Commit();
-                    transactionCommitted = true;
+                        writeLeaseConn.MarkUnhealthy();
+                        throw;
+                    }
                 }
                 finally
                 {
@@ -1492,20 +1889,52 @@ namespace AssetStudio.Indexing
             {
                 using (AcquireDbWriteLock(dbPath))
                 {
-                    using var conn = CreateConnectionByDbPath(dbPath);
-                    using var transaction = conn.BeginTransaction();
-                    EnsurePreviewCacheColumns(conn, transaction);
-                    filesToDelete = EvictPreviewCacheEntriesInTransaction(
-                        conn,
-                        transaction,
-                        maxTotalBytes,
-                        maxEntryCount,
-                        protectedEntryId: null,
-                        out evictedEntries,
-                        out evictedBytes,
-                        out remainingEntries,
-                        out remainingBytes);
-                    transaction.Commit();
+                    using var writeLease = RentWriteConnection(dbPath);
+                    var conn = writeLease.Connection;
+                    Dictionary<long, string>? pendingTouches = null;
+                    try
+                    {
+                        using var transaction = conn.BeginTransaction();
+                        var ensuredBlobColumns = false;
+                        if (!IsPreviewCacheBlobColumnsVerified(dbPath))
+                        {
+                            EnsurePreviewCacheColumns(conn, transaction);
+                            ensuredBlobColumns = true;
+                        }
+
+                        pendingTouches = DrainPendingPreviewTouchesForDb(dbPath);
+                        if (pendingTouches != null && pendingTouches.Count > 0)
+                        {
+                            ApplyPendingPreviewTouchesInTransaction(conn, transaction, pendingTouches);
+                        }
+
+                        filesToDelete = EvictPreviewCacheEntriesInTransaction(
+                            conn,
+                            transaction,
+                            maxTotalBytes,
+                            maxEntryCount,
+                            protectedEntryId: null,
+                            out evictedEntries,
+                            out evictedBytes,
+                            out remainingEntries,
+                            out remainingBytes);
+                        transaction.Commit();
+                        pendingTouches = null;
+                        if (ensuredBlobColumns)
+                        {
+                            MarkPreviewCacheBlobColumnsVerified(dbPath);
+                        }
+                    }
+                    catch
+                    {
+                        if (pendingTouches != null && pendingTouches.Count > 0)
+                        {
+                            RequeuePendingPreviewTouches(dbPath, pendingTouches);
+                        }
+
+                        writeLease.MarkUnhealthy();
+                        throw;
+                    }
                 }
             }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
@@ -1521,6 +1950,7 @@ namespace AssetStudio.Indexing
             }
 
             DeleteEvictedPreviewFiles(filesToDelete, out var deletedFiles, out var failedDeletes);
+            SweepOrphanedPreviewSpillFiles();
 
             return new PreviewCacheEvictionResult(
                 evictedEntries,
@@ -1545,7 +1975,7 @@ namespace AssetStudio.Indexing
                 var conn = lease.Connection;
                 try
                 {
-                    var hasBlobColumns = HasPreviewCacheBlobColumns(conn);
+                    var hasBlobColumns = HasPreviewCacheBlobColumnsCached(dbPath, conn);
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = hasBlobColumns
                         ? @"
@@ -1672,6 +2102,7 @@ namespace AssetStudio.Indexing
                 deleteCmd.Transaction = transaction;
                 deleteCmd.CommandText = "DELETE FROM PreviewCacheEntries WHERE Id = @id";
                 var idParam = deleteCmd.Parameters.Add("@id", SqliteType.Integer);
+                deleteCmd.Prepare();
 
                 for (int i = 0; i < entriesToDelete.Count; i++)
                 {
@@ -1690,8 +2121,9 @@ namespace AssetStudio.Indexing
             {
                 using var refCheckCmd = conn.CreateCommand();
                 refCheckCmd.Transaction = transaction;
-                refCheckCmd.CommandText = "SELECT 1 FROM PreviewCacheEntries WHERE PayloadPath = @path LIMIT 1";
+                refCheckCmd.CommandText = "SELECT 1 FROM PreviewCacheEntries WHERE PayloadPath = @path AND PayloadPath IS NOT NULL AND PayloadPath <> '' LIMIT 1";
                 var pathParam = refCheckCmd.Parameters.Add("@path", SqliteType.Text);
+                refCheckCmd.Prepare();
 
                 foreach (var candidatePath in candidatePaths)
                 {
@@ -1709,35 +2141,297 @@ namespace AssetStudio.Indexing
 
         private void TryTouchPreviewCacheEntryLastAccessed(string folderPath, long entryId)
         {
-            var dbPath = GetDbPath(folderPath);
-            IDisposable? writeLease = null;
-            try
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0 || string.IsNullOrWhiteSpace(folderPath))
             {
-                writeLease = TryAcquireDbWriteLock(dbPath, TimeSpan.Zero);
-                if (writeLease == null)
+                return;
+            }
+
+            var dbPath = NormalizeDbPath(GetDbPath(folderPath));
+            var nowUtc = NextMonotonicUtcTimestamp();
+            lock (_previewTouchLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
                 {
                     return;
                 }
 
-                var nowUtc = NextMonotonicUtcTimestamp();
-                using var conn = CreateConnection(folderPath);
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
-                    UPDATE PreviewCacheEntries
-                    SET LastAccessedUtc = @nowUtc,
-                        LastAccessed = CURRENT_TIMESTAMP
-                    WHERE Id = @id";
-                cmd.Parameters.AddWithValue("@nowUtc", nowUtc);
-                cmd.Parameters.AddWithValue("@id", entryId);
+                if (!_pendingPreviewTouchesByDb.TryGetValue(dbPath, out var dbTouches))
+                {
+                    dbTouches = new Dictionary<long, string>();
+                    _pendingPreviewTouchesByDb[dbPath] = dbTouches;
+                }
+
+                dbTouches[entryId] = nowUtc;
+                SchedulePreviewTouchFlushLocked();
+            }
+        }
+
+        private void SchedulePreviewTouchFlushLocked()
+        {
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _previewTouchFlushScheduled, 1, 0) == 0)
+            {
+                _previewTouchFlushTimer ??= new Timer(OnPreviewTouchTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
+                try
+                {
+                    _previewTouchFlushTimer.Change(PreviewTouchDebounceMs, Timeout.Infinite);
+                }
+                catch (ObjectDisposedException)
+                {
+                    Interlocked.Exchange(ref _previewTouchFlushScheduled, 0);
+                }
+            }
+        }
+
+        private void StopPreviewTouchTimer()
+        {
+            Timer? timer;
+            lock (_previewTouchLock)
+            {
+                timer = _previewTouchFlushTimer;
+                _previewTouchFlushTimer = null;
+                Interlocked.Exchange(ref _previewTouchFlushScheduled, 0);
+            }
+
+            if (timer != null)
+            {
+                using var waitHandle = new ManualResetEvent(false);
+                if (timer.Dispose(waitHandle))
+                {
+                    waitHandle.WaitOne();
+                }
+            }
+        }
+
+        private void DiscardPendingPreviewTouches(string dbPath)
+        {
+            if (string.IsNullOrWhiteSpace(dbPath))
+            {
+                return;
+            }
+
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            lock (_previewTouchLock)
+            {
+                _pendingPreviewTouchesByDb.Remove(normalizedDbPath);
+            }
+        }
+
+        private Dictionary<long, string>? DrainPendingPreviewTouchesForDb(string dbPath)
+        {
+            var normalizedDbPath = NormalizeDbPath(dbPath);
+            lock (_previewTouchLock)
+            {
+                if (!_pendingPreviewTouchesByDb.Remove(normalizedDbPath, out var touches) || touches.Count == 0)
+                {
+                    return null;
+                }
+
+                return touches;
+            }
+        }
+
+        private void OnPreviewTouchTimerElapsed(object? state)
+        {
+            Interlocked.Exchange(ref _previewTouchFlushScheduled, 0);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            FlushPendingPreviewTouches(targetDbPath: null, lockTimeout: TimeSpan.Zero, allowWhenDisposed: false, allowRequeueWhileStopping: true);
+        }
+
+        private bool RequeuePendingPreviewTouches(string dbPath, Dictionary<long, string> touches, bool allowWhenStopping = false)
+        {
+            if (touches.Count == 0 || Volatile.Read(ref _disposed) != 0 || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0))
+            {
+                return false;
+            }
+
+            var normalized = NormalizeDbPath(dbPath);
+            lock (_previewTouchLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0))
+                {
+                    return false;
+                }
+
+                if (!_pendingPreviewTouchesByDb.TryGetValue(normalized, out var existing))
+                {
+                    _pendingPreviewTouchesByDb[normalized] = touches;
+                }
+                else
+                {
+                    foreach (var kv in touches)
+                    {
+                        if (!existing.TryGetValue(kv.Key, out var currentTs) || string.CompareOrdinal(kv.Value, currentTs) > 0)
+                        {
+                            existing[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+
+                if (Volatile.Read(ref _bgWriterStopped) == 0)
+                {
+                    SchedulePreviewTouchFlushLocked();
+                }
+
+                return true;
+            }
+        }
+
+        private void FlushPendingPreviewTouches(
+            string? targetDbPath,
+            TimeSpan lockTimeout,
+            bool allowWhenDisposed = false,
+            bool allowRequeueWhileStopping = false)
+        {
+            if (!allowWhenDisposed && !allowRequeueWhileStopping && (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0))
+            {
+                return;
+            }
+
+            if (!allowWhenDisposed && Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            List<(string DbPath, Dictionary<long, string> Touches)>? batch = null;
+            lock (_previewTouchLock)
+            {
+                if (_pendingPreviewTouchesByDb.Count == 0)
+                {
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(targetDbPath))
+                {
+                    var normalized = NormalizeDbPath(targetDbPath);
+                    if (_pendingPreviewTouchesByDb.Remove(normalized, out var touches) && touches.Count > 0)
+                    {
+                        batch = new List<(string, Dictionary<long, string>)>(1) { (normalized, touches) };
+                    }
+                }
+                else
+                {
+                    batch = new List<(string, Dictionary<long, string>)>(_pendingPreviewTouchesByDb.Count);
+                    foreach (var pair in _pendingPreviewTouchesByDb)
+                    {
+                        if (pair.Value.Count > 0)
+                        {
+                            batch.Add((pair.Key, pair.Value));
+                        }
+                    }
+
+                    _pendingPreviewTouchesByDb.Clear();
+                }
+            }
+
+            if (batch == null || batch.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var (dbPath, touches) in batch)
+            {
+                if (!IsDatabaseInitializedTracked(dbPath) || !File.Exists(dbPath))
+                {
+                    continue;
+                }
+
+                IDisposable? writeLease = null;
+                var committed = false;
+                try
+                {
+                    writeLease = TryAcquireDbWriteLock(dbPath, lockTimeout);
+                    if (writeLease == null)
+                    {
+                        if (!allowWhenDisposed)
+                        {
+                            RequeuePendingPreviewTouches(dbPath, touches, allowWhenStopping: allowRequeueWhileStopping);
+                        }
+
+                        continue;
+                    }
+
+                    if (!allowWhenDisposed && Volatile.Read(ref _disposed) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (allowWhenDisposed)
+                    {
+                        using var conn = CreateConnectionByDbPath(dbPath);
+                        using var tx = conn.BeginTransaction();
+                        ApplyPendingPreviewTouchesInTransaction(conn, tx, touches);
+                        tx.Commit();
+                        committed = true;
+                    }
+                    else
+                    {
+                        using var ownedWrite = RentWriteConnection(dbPath);
+                        var ownedConn = ownedWrite.Connection;
+                        try
+                        {
+                            using var tx = ownedConn.BeginTransaction();
+                            ApplyPendingPreviewTouchesInTransaction(ownedConn, tx, touches);
+                            tx.Commit();
+                            committed = true;
+                        }
+                        catch
+                        {
+                            ownedWrite.MarkUnhealthy();
+                            throw;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!committed && !allowWhenDisposed)
+                    {
+                        RequeuePendingPreviewTouches(dbPath, touches, allowWhenStopping: allowRequeueWhileStopping);
+                    }
+
+                    Logger.Warning($"Failed to update preview cache LastAccessedUtc (tolerated): {ex.Message}");
+                }
+                finally
+                {
+                    writeLease?.Dispose();
+                }
+            }
+        }
+
+        private static void ApplyPendingPreviewTouchesInTransaction(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            Dictionary<long, string> touches)
+        {
+            if (touches.Count == 0)
+            {
+                return;
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = @"
+                UPDATE PreviewCacheEntries
+                SET LastAccessedUtc = CASE WHEN LastAccessedUtc < @nowUtc THEN @nowUtc ELSE LastAccessedUtc END,
+                    LastAccessed = CURRENT_TIMESTAMP
+                WHERE Id = @id";
+            var nowParam = cmd.Parameters.Add("@nowUtc", SqliteType.Text);
+            var idParam = cmd.Parameters.Add("@id", SqliteType.Integer);
+            cmd.Prepare();
+
+            foreach (var (entryId, timestamp) in touches)
+            {
+                nowParam.Value = timestamp;
+                idParam.Value = entryId;
                 cmd.ExecuteNonQuery();
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Failed to update preview cache LastAccessedUtc (tolerated): {ex.Message}");
-            }
-            finally
-            {
-                writeLease?.Dispose();
             }
         }
 

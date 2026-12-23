@@ -41,7 +41,8 @@ namespace AssetStudio.Indexing
             string cacheDirectory,
             bool caseSensitivePaths,
             int initialPageSizeBytes,
-            int busyTimeoutSeconds)
+            int busyTimeoutSeconds,
+            SqliteConnection? existingConnection = null)
         {
             var backupDir = System.IO.Path.Combine(cacheDirectory, "MigrationBackups");
 
@@ -152,7 +153,9 @@ namespace AssetStudio.Indexing
                 }
             };
 
-            return SqliteAtomicMigrationRunner.MigrateIfNeeded(options);
+            return existingConnection != null
+                ? SqliteAtomicMigrationRunner.MigrateIfNeeded(existingConnection, options)
+                : SqliteAtomicMigrationRunner.MigrateIfNeeded(options);
         }
 
         private static int? ReadMinCompatibleReaderVersion(SqliteConnection conn)
@@ -511,7 +514,8 @@ namespace AssetStudio.Indexing
                 ("FileSize", "ALTER TABLE SourceFiles ADD COLUMN FileSize INTEGER NOT NULL DEFAULT 0;"),
                 ("LastWriteUtcTicks", "ALTER TABLE SourceFiles ADD COLUMN LastWriteUtcTicks INTEGER NOT NULL DEFAULT 0;"),
                 ("ContentSampleHash", "ALTER TABLE SourceFiles ADD COLUMN ContentSampleHash INTEGER NOT NULL DEFAULT 0;"),
-                ("FileKind", "ALTER TABLE SourceFiles ADD COLUMN FileKind INTEGER NOT NULL DEFAULT 0;")
+                ("FileKind", "ALTER TABLE SourceFiles ADD COLUMN FileKind INTEGER NOT NULL DEFAULT 0;"),
+                ("DecryptionContextDigest", "ALTER TABLE SourceFiles ADD COLUMN DecryptionContextDigest TEXT NOT NULL DEFAULT '';")
             };
 
             foreach (var (name, ddl) in additions)
@@ -586,9 +590,30 @@ namespace AssetStudio.Indexing
                     FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
                 ) WITHOUT ROWID;
 
-                CREATE INDEX IF NOT EXISTS idx_source_externals_lookup ON SourceFileExternals(ProjectId, SourceFileId);
-                CREATE INDEX IF NOT EXISTS idx_scenes_project_build ON Scenes(ProjectId, BuildIndex, Name);";
+                DROP INDEX IF EXISTS idx_source_externals_lookup;
+                CREATE INDEX IF NOT EXISTS idx_source_externals_name_nocase ON SourceFileExternals(ProjectId, ExternalFileName COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS idx_scenes_project_build ON Scenes(ProjectId, BuildIndex, Name);
+                CREATE INDEX IF NOT EXISTS idx_scene_hierarchy_source_file ON SceneHierarchyCache(ProjectId, SerializedFileName) WHERE SerializedFileName <> '';";
             cmd.ExecuteNonQuery();
+
+            string? existingSceneEntryIdxSql;
+            using (var idxSqlCmd = conn.CreateCommand())
+            {
+                idxSqlCmd.Transaction = transaction;
+                idxSqlCmd.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_scenes_entry_source_file' LIMIT 1;";
+                existingSceneEntryIdxSql = idxSqlCmd.ExecuteScalar()?.ToString();
+            }
+
+            if (string.IsNullOrWhiteSpace(existingSceneEntryIdxSql)
+                || existingSceneEntryIdxSql.IndexOf("EntrySourceFileId > 0", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                using var sceneIdxCmd = conn.CreateCommand();
+                sceneIdxCmd.Transaction = transaction;
+                sceneIdxCmd.CommandText = @"
+                    DROP INDEX IF EXISTS idx_scenes_entry_source_file;
+                    CREATE INDEX IF NOT EXISTS idx_scenes_entry_source_file ON Scenes(ProjectId, EntrySourceFileId) WHERE EntrySourceFileId > 0;";
+                sceneIdxCmd.ExecuteNonQuery();
+            }
 
             // Idempotent migration for existing databases created before scene stats columns existed.
             var sceneCols = GetTableColumnNames(conn, "Scenes", transaction);
@@ -722,7 +747,9 @@ namespace AssetStudio.Indexing
                 CREATE INDEX IF NOT EXISTS idx_composite_assets_root_go ON CompositeAssets(ProjectId, RootGameObjectAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_composite_assets_avatar ON CompositeAssets(ProjectId, AvatarAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_composite_assets_animator ON CompositeAssets(ProjectId, AnimatorAssetUniqueID);
-                CREATE INDEX IF NOT EXISTS idx_composite_parts_mesh ON CompositeAssetParts(ProjectId, MeshAssetUniqueID, CompositeAssetUniqueID);";
+                CREATE INDEX IF NOT EXISTS idx_composite_assets_source_file ON CompositeAssets(ProjectId, SourceFileName) WHERE SourceFileName <> '';
+                CREATE INDEX IF NOT EXISTS idx_composite_parts_mesh ON CompositeAssetParts(ProjectId, MeshAssetUniqueID, CompositeAssetUniqueID);
+                CREATE INDEX IF NOT EXISTS idx_composite_parts_primary_material ON CompositeAssetParts(ProjectId, PrimaryMaterialAssetUniqueID) WHERE PrimaryMaterialAssetUniqueID <> '';";
             cmd.ExecuteNonQuery();
         }
 
@@ -1222,7 +1249,8 @@ namespace AssetStudio.Indexing
                                 FileSize INTEGER NOT NULL DEFAULT 0,
                                 LastWriteUtcTicks INTEGER NOT NULL DEFAULT 0,
                                 ContentSampleHash INTEGER NOT NULL DEFAULT 0,
-                                FileKind INTEGER NOT NULL DEFAULT 0
+                                FileKind INTEGER NOT NULL DEFAULT 0,
+                                DecryptionContextDigest TEXT NOT NULL DEFAULT ''
                             );
 
                             CREATE TABLE IF NOT EXISTS Assets (
@@ -1464,8 +1492,9 @@ namespace AssetStudio.Indexing
                             CREATE UNIQUE INDEX IF NOT EXISTS idx_model_groups_unique ON ModelGroups(ProjectId, GroupAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_model_groups_avatar ON ModelGroups(ProjectId, AvatarAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_asset_edges_kind_source ON AssetEdges(ProjectId, EdgeKind, SourceAssetUniqueID, SlotName, TargetAssetUniqueID, SlotIndex);
-                CREATE INDEX IF NOT EXISTS idx_model_groups_animator ON ModelGroups(ProjectId, AnimatorAssetUniqueID);
-                CREATE INDEX IF NOT EXISTS idx_model_groups_controller ON ModelGroups(ProjectId, ControllerAssetUniqueID);
+                            CREATE INDEX IF NOT EXISTS idx_model_groups_animator ON ModelGroups(ProjectId, AnimatorAssetUniqueID);
+                            CREATE INDEX IF NOT EXISTS idx_model_groups_controller ON ModelGroups(ProjectId, ControllerAssetUniqueID);
+                            CREATE INDEX IF NOT EXISTS idx_model_groups_source_file ON ModelGroups(ProjectId, SourceFileName) WHERE SourceFileName <> '';
                             CREATE UNIQUE INDEX IF NOT EXISTS idx_model_group_meshes_unique ON ModelGroupMeshes(ProjectId, GroupAssetUniqueID, MeshAssetUniqueID, RendererAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_model_group_meshes_group ON ModelGroupMeshes(ProjectId, GroupAssetUniqueID, SlotIndex, MeshAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_model_group_meshes_candidate ON ModelGroupMeshes(ProjectId, MeshAssetUniqueID, GroupAssetUniqueID);
@@ -1475,10 +1504,13 @@ namespace AssetStudio.Indexing
                             CREATE INDEX IF NOT EXISTS idx_composite_assets_root_go ON CompositeAssets(ProjectId, RootGameObjectAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_composite_assets_avatar ON CompositeAssets(ProjectId, AvatarAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_composite_assets_animator ON CompositeAssets(ProjectId, AnimatorAssetUniqueID);
+                            CREATE INDEX IF NOT EXISTS idx_composite_assets_source_file ON CompositeAssets(ProjectId, SourceFileName) WHERE SourceFileName <> '';
                             CREATE INDEX IF NOT EXISTS idx_composite_parts_mesh ON CompositeAssetParts(ProjectId, MeshAssetUniqueID, CompositeAssetUniqueID);
+                            CREATE INDEX IF NOT EXISTS idx_composite_parts_primary_material ON CompositeAssetParts(ProjectId, PrimaryMaterialAssetUniqueID) WHERE PrimaryMaterialAssetUniqueID <> '';
                             CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_clip_score ON AnimationClipTargets(ProjectId, ClipAssetUniqueID, MatchScore DESC, MatchedBoneCount DESC);
                             CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_mesh ON AnimationClipTargets(ProjectId, MeshAssetUniqueID, MatchScore DESC, ClipAssetUniqueID);
                             CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_avatar ON AnimationClipTargets(ProjectId, AvatarAssetUniqueID, MatchScore DESC, ClipAssetUniqueID);
+                            CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_model_group ON AnimationClipTargets(ProjectId, ModelGroupId) WHERE ModelGroupId <> '';
                             CREATE UNIQUE INDEX IF NOT EXISTS idx_preview_cache_unique ON PreviewCacheEntries(ProjectId, AssetUniqueID, PreviewKind, AlgorithmVersion, Parameters);
                             CREATE INDEX IF NOT EXISTS idx_indexing_read_files_project ON IndexingReadFiles(ProjectId, ReadOrder);
                             CREATE UNIQUE INDEX IF NOT EXISTS idx_indexing_read_files_unique ON IndexingReadFiles(ProjectId, FilePath);
@@ -1499,6 +1531,20 @@ namespace AssetStudio.Indexing
             EnsureV16SceneTablesAndIndexes(conn, transaction);
             EnsureIndexingCheckpointTables(conn, transaction);
             EnsurePreviewCacheSchemaUpgrades(conn, transaction);
+            EnsureReferenceLookupIndexes(conn, transaction);
+            EnsureV16SemanticAdditiveIndexes(conn, transaction);
+        }
+
+        private static void EnsureV16SemanticAdditiveIndexes(SqliteConnection conn, SqliteTransaction? transaction)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = @"
+                CREATE INDEX IF NOT EXISTS idx_model_groups_source_file ON ModelGroups(ProjectId, SourceFileName) WHERE SourceFileName <> '';
+                CREATE INDEX IF NOT EXISTS idx_composite_assets_source_file ON CompositeAssets(ProjectId, SourceFileName) WHERE SourceFileName <> '';
+                CREATE INDEX IF NOT EXISTS idx_composite_parts_primary_material ON CompositeAssetParts(ProjectId, PrimaryMaterialAssetUniqueID) WHERE PrimaryMaterialAssetUniqueID <> '';
+                CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_model_group ON AnimationClipTargets(ProjectId, ModelGroupId) WHERE ModelGroupId <> '';";
+            cmd.ExecuteNonQuery();
         }
 
         internal static void EnsureIndexingCheckpointTables(SqliteConnection conn, SqliteTransaction? transaction)
@@ -1589,7 +1635,8 @@ namespace AssetStudio.Indexing
                     FileSize INTEGER NOT NULL DEFAULT 0,
                     LastWriteUtcTicks INTEGER NOT NULL DEFAULT 0,
                     ContentSampleHash INTEGER NOT NULL DEFAULT 0,
-                    FileKind INTEGER NOT NULL DEFAULT 0
+                    FileKind INTEGER NOT NULL DEFAULT 0,
+                    DecryptionContextDigest TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS Assets (
@@ -1845,6 +1892,7 @@ namespace AssetStudio.Indexing
                 DROP INDEX IF EXISTS idx_model_groups_avatar;
                 DROP INDEX IF EXISTS idx_model_groups_animator;
                 DROP INDEX IF EXISTS idx_model_groups_controller;
+                DROP INDEX IF EXISTS idx_model_groups_source_file;
                 DROP INDEX IF EXISTS idx_model_group_meshes_group;
                 DROP INDEX IF EXISTS idx_model_group_meshes_candidate;
                 DROP INDEX IF EXISTS idx_material_textures_preview_lookup;
@@ -1853,10 +1901,13 @@ namespace AssetStudio.Indexing
                 DROP INDEX IF EXISTS idx_composite_assets_root_go;
                 DROP INDEX IF EXISTS idx_composite_assets_avatar;
                 DROP INDEX IF EXISTS idx_composite_assets_animator;
+                DROP INDEX IF EXISTS idx_composite_assets_source_file;
                 DROP INDEX IF EXISTS idx_composite_parts_mesh;
+                DROP INDEX IF EXISTS idx_composite_parts_primary_material;
                 DROP INDEX IF EXISTS idx_anim_clip_targets_clip_score;
                 DROP INDEX IF EXISTS idx_anim_clip_targets_mesh;
-                DROP INDEX IF EXISTS idx_anim_clip_targets_avatar;";
+                DROP INDEX IF EXISTS idx_anim_clip_targets_avatar;
+                DROP INDEX IF EXISTS idx_anim_clip_targets_model_group;";
             cmd.ExecuteNonQuery();
         }
 
@@ -1870,6 +1921,7 @@ namespace AssetStudio.Indexing
                 CREATE INDEX IF NOT EXISTS idx_asset_edges_kind_source ON AssetEdges(ProjectId, EdgeKind, SourceAssetUniqueID, SlotName, TargetAssetUniqueID, SlotIndex);
                 CREATE INDEX IF NOT EXISTS idx_model_groups_animator ON ModelGroups(ProjectId, AnimatorAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_model_groups_controller ON ModelGroups(ProjectId, ControllerAssetUniqueID);
+                CREATE INDEX IF NOT EXISTS idx_model_groups_source_file ON ModelGroups(ProjectId, SourceFileName) WHERE SourceFileName <> '';
                 CREATE INDEX IF NOT EXISTS idx_model_group_meshes_group ON ModelGroupMeshes(ProjectId, GroupAssetUniqueID, SlotIndex, MeshAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_model_group_meshes_candidate ON ModelGroupMeshes(ProjectId, MeshAssetUniqueID, GroupAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_material_textures_preview_lookup ON MaterialTextures(ProjectId, PreviewMaterialAssetUniqueID, SlotName, IsMainTexture DESC, SlotIndex, TextureAssetUniqueID);
@@ -1888,10 +1940,13 @@ namespace AssetStudio.Indexing
                 CREATE INDEX IF NOT EXISTS idx_composite_assets_root_go ON CompositeAssets(ProjectId, RootGameObjectAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_composite_assets_avatar ON CompositeAssets(ProjectId, AvatarAssetUniqueID);
                 CREATE INDEX IF NOT EXISTS idx_composite_assets_animator ON CompositeAssets(ProjectId, AnimatorAssetUniqueID);
+                CREATE INDEX IF NOT EXISTS idx_composite_assets_source_file ON CompositeAssets(ProjectId, SourceFileName) WHERE SourceFileName <> '';
                 CREATE INDEX IF NOT EXISTS idx_composite_parts_mesh ON CompositeAssetParts(ProjectId, MeshAssetUniqueID, CompositeAssetUniqueID);
+                CREATE INDEX IF NOT EXISTS idx_composite_parts_primary_material ON CompositeAssetParts(ProjectId, PrimaryMaterialAssetUniqueID) WHERE PrimaryMaterialAssetUniqueID <> '';
                 CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_clip_score ON AnimationClipTargets(ProjectId, ClipAssetUniqueID, MatchScore DESC, MatchedBoneCount DESC);
                 CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_mesh ON AnimationClipTargets(ProjectId, MeshAssetUniqueID, MatchScore DESC, ClipAssetUniqueID);
-                CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_avatar ON AnimationClipTargets(ProjectId, AvatarAssetUniqueID, MatchScore DESC, ClipAssetUniqueID);";
+                CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_avatar ON AnimationClipTargets(ProjectId, AvatarAssetUniqueID, MatchScore DESC, ClipAssetUniqueID);
+                CREATE INDEX IF NOT EXISTS idx_anim_clip_targets_model_group ON AnimationClipTargets(ProjectId, ModelGroupId) WHERE ModelGroupId <> '';";
             cmd.ExecuteNonQuery();
         }
 
@@ -2182,7 +2237,12 @@ namespace AssetStudio.Indexing
                 indexCmd.Transaction = transaction;
                 indexCmd.CommandText = @"
                     CREATE INDEX IF NOT EXISTS IX_PreviewCacheEntries_LastAccessed
-                    ON PreviewCacheEntries(LastAccessedUtc, UpdatedUtc, Id);";
+                    ON PreviewCacheEntries(LastAccessedUtc, UpdatedUtc, Id);
+                    CREATE INDEX IF NOT EXISTS idx_preview_cache_payload_path
+                    ON PreviewCacheEntries(PayloadPath)
+                    WHERE PayloadPath IS NOT NULL AND PayloadPath <> '';
+                    CREATE INDEX IF NOT EXISTS idx_preview_cache_lookup_latest
+                    ON PreviewCacheEntries(ProjectId, AssetUniqueID, PreviewKind, AlgorithmVersion, LastAccessedUtc DESC, Id DESC, Parameters);";
                 indexCmd.ExecuteNonQuery();
             }
         }

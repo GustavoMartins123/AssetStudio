@@ -124,8 +124,10 @@ namespace AssetStudio.Indexing
 
     public partial class SQLiteProjectIndexCache
     {
-        internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 34;
+        internal const int SceneHierarchyCacheFormatVersion = 3;
+        internal const int Scene3DLayoutCacheFormatVersion = 35;
+        private const int LegacySceneHierarchyCacheFormatVersion = 2;
+        private const int LegacyScene3DLayoutCacheFormatVersion = 34;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -217,34 +219,43 @@ namespace AssetStudio.Indexing
             {
                 using (AcquireDbWriteLock(dbPath))
                 {
-                    using var conn = CreateConnectionByDbPath(dbPath);
-                    var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
-                    if (projectId == null)
+                    using var writeLease = RentWriteConnection(dbPath);
+                    var conn = writeLease.Connection;
+                    try
                     {
-                        return false;
-                    }
+                        var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
+                        if (projectId == null)
+                        {
+                            return false;
+                        }
 
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"
-                        INSERT OR REPLACE INTO SceneHierarchyCache (
-                            ProjectId, SceneKey, SerializedFileName, TotalGameObjects, RendererCount,
-                            CompanionAttachmentCount, FormatVersion, UncompressedBytes, PayloadBlob, UpdatedUtc)
-                        VALUES (
-                            @projectId, @sceneKey, @sfName, @totalGo, @rendererCount,
-                            @companionCount, @formatVersion, @uncompressedBytes, @payload, @updatedUtc);";
-                    cmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                    cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
-                    cmd.Parameters.AddWithValue("@sfName", serializedFileName ?? string.Empty);
-                    cmd.Parameters.AddWithValue("@totalGo", totalGameObjects);
-                    cmd.Parameters.AddWithValue("@rendererCount", rendererCount);
-                    cmd.Parameters.AddWithValue("@companionCount", companionAttachmentCount);
-                    cmd.Parameters.AddWithValue("@formatVersion", SceneHierarchyCacheFormatVersion);
-                    cmd.Parameters.AddWithValue("@uncompressedBytes", uncompressedBytes);
-                    cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
-                    cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-                    cmd.ExecuteNonQuery();
-                    NotifyDatabaseMutated(dbPath);
-                    return true;
+                        using var cmd = conn.CreateCommand();
+                        cmd.CommandText = @"
+                            INSERT OR REPLACE INTO SceneHierarchyCache (
+                                ProjectId, SceneKey, SerializedFileName, TotalGameObjects, RendererCount,
+                                CompanionAttachmentCount, FormatVersion, UncompressedBytes, PayloadBlob, UpdatedUtc)
+                            VALUES (
+                                @projectId, @sceneKey, @sfName, @totalGo, @rendererCount,
+                                @companionCount, @formatVersion, @uncompressedBytes, @payload, @updatedUtc);";
+                        cmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                        cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
+                        cmd.Parameters.AddWithValue("@sfName", serializedFileName ?? string.Empty);
+                        cmd.Parameters.AddWithValue("@totalGo", totalGameObjects);
+                        cmd.Parameters.AddWithValue("@rendererCount", rendererCount);
+                        cmd.Parameters.AddWithValue("@companionCount", companionAttachmentCount);
+                        cmd.Parameters.AddWithValue("@formatVersion", SceneHierarchyCacheFormatVersion);
+                        cmd.Parameters.AddWithValue("@uncompressedBytes", uncompressedBytes);
+                        cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
+                        cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                        cmd.ExecuteNonQuery();
+                        NotifyDatabaseMutated(dbPath);
+                        return true;
+                    }
+                    catch
+                    {
+                        writeLease.MarkUnhealthy();
+                        throw;
+                    }
                 }
             }
             catch (Exception ex)
@@ -305,7 +316,8 @@ namespace AssetStudio.Indexing
                 }
             });
 
-            if (payload == null || payload.Length == 0 || formatVersion != SceneHierarchyCacheFormatVersion)
+            if (payload == null || payload.Length == 0
+                || (formatVersion != SceneHierarchyCacheFormatVersion && formatVersion != LegacySceneHierarchyCacheFormatVersion))
             {
                 return false;
             }
@@ -369,54 +381,63 @@ namespace AssetStudio.Indexing
             {
                 using (AcquireDbWriteLock(dbPath))
                 {
-                    using var conn = CreateConnectionByDbPath(dbPath);
-                    var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
-                    if (projectId == null)
+                    using var writeLease = RentWriteConnection(dbPath);
+                    var conn = writeLease.Connection;
+                    try
                     {
-                        return false;
-                    }
+                        var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
+                        if (projectId == null)
+                        {
+                            return false;
+                        }
 
-                    using var tx = conn.BeginTransaction();
-                    int pipeIdx = sceneKey.IndexOf('|');
-                    string sceneKeyPrefix = pipeIdx >= 0 ? sceneKey[..pipeIdx] : sceneKey;
-                    if (!string.IsNullOrEmpty(sceneKeyPrefix))
+                        using var tx = conn.BeginTransaction();
+                        int pipeIdx = sceneKey.IndexOf('|');
+                        string sceneKeyPrefix = pipeIdx >= 0 ? sceneKey[..pipeIdx] : sceneKey;
+                        if (!string.IsNullOrEmpty(sceneKeyPrefix))
+                        {
+                            using var pruneCmd = conn.CreateCommand();
+                            pruneCmd.Transaction = tx;
+                            pruneCmd.CommandText = @"
+                                DELETE FROM Scene3DLayoutCache
+                                WHERE ProjectId = @projectId
+                                  AND FormatVersion != @formatVersion
+                                  AND (SceneKey = @basePrefix OR SceneKey LIKE @basePrefixLike ESCAPE '\');";
+                            pruneCmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                            pruneCmd.Parameters.AddWithValue("@formatVersion", Scene3DLayoutCacheFormatVersion);
+                            pruneCmd.Parameters.AddWithValue("@basePrefix", sceneKeyPrefix);
+                            pruneCmd.Parameters.AddWithValue("@basePrefixLike", EscapeSqliteLikePattern(sceneKeyPrefix) + "|%");
+                            pruneCmd.ExecuteNonQuery();
+                        }
+
+                        using var cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = @"
+                            INSERT OR REPLACE INTO Scene3DLayoutCache (
+                                ProjectId, SceneKey, RendererCount, ColliderCount, UniqueMeshCount,
+                                FormatVersion, UncompressedBytes, PayloadBlob, UpdatedUtc)
+                            VALUES (
+                                @projectId, @sceneKey, @rendererCount, @colliderCount, @uniqueMeshCount,
+                                @formatVersion, @uncompressedBytes, @payload, @updatedUtc);";
+                        cmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                        cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
+                        cmd.Parameters.AddWithValue("@rendererCount", snapshot.RendererItemCount);
+                        cmd.Parameters.AddWithValue("@colliderCount", snapshot.ColliderItemCount);
+                        cmd.Parameters.AddWithValue("@uniqueMeshCount", snapshot.UniqueMeshCount);
+                        cmd.Parameters.AddWithValue("@formatVersion", Scene3DLayoutCacheFormatVersion);
+                        cmd.Parameters.AddWithValue("@uncompressedBytes", uncompressedBytes);
+                        cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
+                        cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                        cmd.ExecuteNonQuery();
+                        tx.Commit();
+                        NotifyDatabaseMutated(dbPath);
+                        return true;
+                    }
+                    catch
                     {
-                        using var pruneCmd = conn.CreateCommand();
-                        pruneCmd.Transaction = tx;
-                        pruneCmd.CommandText = @"
-                            DELETE FROM Scene3DLayoutCache
-                            WHERE ProjectId = @projectId
-                              AND FormatVersion != @formatVersion
-                              AND (SceneKey = @basePrefix OR SceneKey LIKE @basePrefixLike ESCAPE '\');";
-                        pruneCmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                        pruneCmd.Parameters.AddWithValue("@formatVersion", Scene3DLayoutCacheFormatVersion);
-                        pruneCmd.Parameters.AddWithValue("@basePrefix", sceneKeyPrefix);
-                        pruneCmd.Parameters.AddWithValue("@basePrefixLike", EscapeSqliteLikePattern(sceneKeyPrefix) + "|%");
-                        pruneCmd.ExecuteNonQuery();
+                        writeLease.MarkUnhealthy();
+                        throw;
                     }
-
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = tx;
-                    cmd.CommandText = @"
-                        INSERT OR REPLACE INTO Scene3DLayoutCache (
-                            ProjectId, SceneKey, RendererCount, ColliderCount, UniqueMeshCount,
-                            FormatVersion, UncompressedBytes, PayloadBlob, UpdatedUtc)
-                        VALUES (
-                            @projectId, @sceneKey, @rendererCount, @colliderCount, @uniqueMeshCount,
-                            @formatVersion, @uncompressedBytes, @payload, @updatedUtc);";
-                    cmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                    cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
-                    cmd.Parameters.AddWithValue("@rendererCount", snapshot.RendererItemCount);
-                    cmd.Parameters.AddWithValue("@colliderCount", snapshot.ColliderItemCount);
-                    cmd.Parameters.AddWithValue("@uniqueMeshCount", snapshot.UniqueMeshCount);
-                    cmd.Parameters.AddWithValue("@formatVersion", Scene3DLayoutCacheFormatVersion);
-                    cmd.Parameters.AddWithValue("@uncompressedBytes", uncompressedBytes);
-                    cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
-                    cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-                    cmd.ExecuteNonQuery();
-                    tx.Commit();
-                    NotifyDatabaseMutated(dbPath);
-                    return true;
                 }
             }
             catch (Exception ex)
@@ -469,7 +490,8 @@ namespace AssetStudio.Indexing
                 }
             });
 
-            if (payload == null || payload.Length == 0 || formatVersion != Scene3DLayoutCacheFormatVersion)
+            if (payload == null || payload.Length == 0
+                || (formatVersion != Scene3DLayoutCacheFormatVersion && formatVersion != LegacyScene3DLayoutCacheFormatVersion))
             {
                 return false;
             }
@@ -505,10 +527,10 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            var fileNameToIndex = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
+            var fileNameToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var fileNames = new List<string>();
 
-            short InternFileName(string? name)
+            int InternFileName(string? name)
             {
                 if (string.IsNullOrEmpty(name))
                 {
@@ -520,12 +542,7 @@ namespace AssetStudio.Indexing
                     return existing;
                 }
 
-                if (fileNames.Count >= short.MaxValue)
-                {
-                    return -1;
-                }
-
-                var idx = (short)fileNames.Count;
+                var idx = fileNames.Count;
                 fileNames.Add(name);
                 fileNameToIndex[name] = idx;
                 return idx;
@@ -576,7 +593,7 @@ namespace AssetStudio.Indexing
                     var go = node.GameObject;
                     long pathId = go != null ? go.m_PathID : node.CachedGameObjectPathId;
                     var sfName = go?.assetsFile?.fileName ?? node.CachedSerializedFileName;
-                    short sfIdx = InternFileName(sfName);
+                    int sfIdx = InternFileName(sfName);
 
                     bool isInactive = node.IsInactiveGameObject;
                     bool hasRenderer = go != null
@@ -620,25 +637,39 @@ namespace AssetStudio.Indexing
 
             int magic = br.ReadInt32();
             int version = br.ReadInt32();
-            if (magic != SceneHierarchyMagic || version != SceneHierarchyCacheFormatVersion)
+            if (magic != SceneHierarchyMagic
+                || (version != SceneHierarchyCacheFormatVersion && version != LegacySceneHierarchyCacheFormatVersion))
             {
                 return null;
             }
+
+            bool useIntStringIndices = version >= SceneHierarchyCacheFormatVersion;
+            int minNodeBytes = useIntStringIndices ? 18 : 16;
 
             int nodeCount = br.ReadInt32();
             int totalGo = br.ReadInt32();
             int rendererCount = br.ReadInt32();
             int companionCount = br.ReadInt32();
-            if (nodeCount < 0 || nodeCount > 5_000_000)
+            if (nodeCount < 0 || (long)nodeCount * minNodeBytes > br.BaseStream.Length - br.BaseStream.Position)
             {
                 return null;
             }
 
             int fileNameCount = br.ReadInt32();
+            if (fileNameCount < 0 || fileNameCount > br.BaseStream.Length - br.BaseStream.Position)
+            {
+                return null;
+            }
+
             var fileNames = fileNameCount > 0 ? new string[fileNameCount] : Array.Empty<string>();
             for (int i = 0; i < fileNameCount; i++)
             {
                 fileNames[i] = br.ReadString();
+            }
+
+            if ((long)nodeCount * minNodeBytes > br.BaseStream.Length - br.BaseStream.Position)
+            {
+                return null;
             }
 
             var nodes = new GameObjectNode[nodeCount];
@@ -648,7 +679,7 @@ namespace AssetStudio.Indexing
             {
                 int parentIdx = br.ReadInt32();
                 long pathId = br.ReadInt64();
-                short sfIdx = br.ReadInt16();
+                int sfIdx = ReadStringIndex(br, useIntStringIndices);
                 byte nodeFlags = br.ReadByte();
                 string name = br.ReadString();
                 bool isInactive = (nodeFlags & HierarchyNodeFlagInactive) != 0;
@@ -692,11 +723,11 @@ namespace AssetStudio.Indexing
 
         internal static byte[] SerializeScene3DLayoutBlob(Scene3DPreviewSnapshot snapshot, out int uncompressedBytes)
         {
-            var fileNameToIndex = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
+            var fileNameToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var fileNames = new List<string>();
-            var materialNameToIndex = new Dictionary<string, short>(StringComparer.Ordinal);
+            var materialNameToIndex = new Dictionary<string, int>(StringComparer.Ordinal);
             var materialNames = new List<string>();
-            var shaderNameToIndex = new Dictionary<string, short>(StringComparer.Ordinal);
+            var shaderNameToIndex = new Dictionary<string, int>(StringComparer.Ordinal);
             var shaderNames = new List<string>();
             var originIndices = new Dictionary<string, int>(StringComparer.Ordinal);
             var assetOriginList = new List<string>();
@@ -732,9 +763,9 @@ namespace AssetStudio.Indexing
             }
             var assetOrigins = assetOriginList.ToArray();
 
-            static short InternString(
+            static int InternString(
                 string? value,
-                Dictionary<string, short> map,
+                Dictionary<string, int> map,
                 List<string> table)
             {
                 if (string.IsNullOrEmpty(value))
@@ -747,20 +778,15 @@ namespace AssetStudio.Indexing
                     return existing;
                 }
 
-                if (table.Count >= short.MaxValue)
-                {
-                    return -1;
-                }
-
-                var idx = (short)table.Count;
+                var idx = table.Count;
                 table.Add(value);
                 map[value] = idx;
                 return idx;
             }
 
-            short InternFileName(string? name) => InternString(name, fileNameToIndex, fileNames);
-            short InternMaterialName(string? name) => InternString(name, materialNameToIndex, materialNames);
-            short InternShaderName(string? name) => InternString(name, shaderNameToIndex, shaderNames);
+            int InternFileName(string? name) => InternString(name, fileNameToIndex, fileNames);
+            int InternMaterialName(string? name) => InternString(name, materialNameToIndex, materialNames);
+            int InternShaderName(string? name) => InternString(name, shaderNameToIndex, shaderNames);
 
             // Pre-populate string tables so we can write them once in the header
             for (int u = 0; u < snapshot.UniqueMeshes.Count; u++)
@@ -1294,10 +1320,13 @@ namespace AssetStudio.Indexing
 
             int magic = br.ReadInt32();
             int version = br.ReadInt32();
-            if (magic != Scene3DLayoutMagic || version != Scene3DLayoutCacheFormatVersion)
+            if (magic != Scene3DLayoutMagic
+                || (version != Scene3DLayoutCacheFormatVersion && version != LegacyScene3DLayoutCacheFormatVersion))
             {
                 return null;
             }
+
+            bool useIntStringIndices = version >= Scene3DLayoutCacheFormatVersion;
 
             string title = br.ReadString();
             var boundsMin = ReadVec3(br);
@@ -1309,6 +1338,8 @@ namespace AssetStudio.Indexing
             int unassignedMeshRenderers = br.ReadInt32();
 
             int fileNameCount = br.ReadInt32();
+            if (fileNameCount < 0 || fileNameCount > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid scene file name table.");
             var fileNames = fileNameCount > 0 ? new string[fileNameCount] : Array.Empty<string>();
             for (int i = 0; i < fileNameCount; i++)
             {
@@ -1316,6 +1347,8 @@ namespace AssetStudio.Indexing
             }
 
             int materialNameCount = br.ReadInt32();
+            if (materialNameCount < 0 || materialNameCount > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid scene material name table.");
             var materialNames = materialNameCount > 0 ? new string[materialNameCount] : Array.Empty<string>();
             for (int i = 0; i < materialNameCount; i++)
             {
@@ -1323,6 +1356,8 @@ namespace AssetStudio.Indexing
             }
 
             int shaderNameCount = br.ReadInt32();
+            if (shaderNameCount < 0 || shaderNameCount > br.BaseStream.Length - br.BaseStream.Position)
+                throw new InvalidDataException("Invalid scene shader name table.");
             var shaderNames = shaderNameCount > 0 ? new string[shaderNameCount] : Array.Empty<string>();
             for (int i = 0; i < shaderNameCount; i++)
             {
@@ -1337,7 +1372,7 @@ namespace AssetStudio.Indexing
                 assetOrigins[i] = br.ReadString();
 
             int uniqueCount = br.ReadInt32();
-            if (uniqueCount < 0 || uniqueCount > 1_000_000)
+            if (uniqueCount < 0 || (long)uniqueCount * 26 > br.BaseStream.Length - br.BaseStream.Position)
             {
                 return null;
             }
@@ -1365,8 +1400,11 @@ namespace AssetStudio.Indexing
                 }
                 else if (kind != 1)
                 {
-                    short sfIdx = br.ReadInt16();
-                    string meshOrigin = assetOrigins[br.ReadInt32()];
+                    int sfIdx = ReadStringIndex(br, useIntStringIndices);
+                    int meshOriginIdx = br.ReadInt32();
+                    if ((uint)meshOriginIdx >= (uint)assetOrigins.Length)
+                        throw new InvalidDataException("Invalid mesh asset origin index.");
+                    string meshOrigin = assetOrigins[meshOriginIdx];
                     long meshPathId = br.ReadInt64();
                     int firstSub = br.ReadInt32();
                     int subCount = br.ReadInt32();
@@ -1390,18 +1428,24 @@ namespace AssetStudio.Indexing
                     var colKind = (ColliderKind)br.ReadByte();
                     bool isTrigger = br.ReadBoolean();
                     int posCount = br.ReadInt32();
+                    if (posCount < 0 || (long)posCount * 12 > br.BaseStream.Length - br.BaseStream.Position)
+                        throw new InvalidDataException("Invalid collider position count.");
                     var positions = new AssetStudio.Vector3[posCount];
                     for (int p = 0; p < posCount; p++)
                     {
                         positions[p] = new AssetStudio.Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                     }
                     int normCount = br.ReadInt32();
+                    if (normCount < 0 || (long)normCount * 12 > br.BaseStream.Length - br.BaseStream.Position)
+                        throw new InvalidDataException("Invalid collider normal count.");
                     var normals = new AssetStudio.Vector3[normCount];
                     for (int n = 0; n < normCount; n++)
                     {
                         normals[n] = new AssetStudio.Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
                     }
                     int idxCount = br.ReadInt32();
+                    if (idxCount < 0 || (long)idxCount * 4 > br.BaseStream.Length - br.BaseStream.Position)
+                        throw new InvalidDataException("Invalid collider index count.");
                     var indices = new int[idxCount];
                     for (int t = 0; t < idxCount; t++)
                     {
@@ -1429,7 +1473,7 @@ namespace AssetStudio.Indexing
             }
 
             int uniqueTexCount = br.ReadInt32();
-            if (uniqueTexCount < 0 || uniqueTexCount > 1_000_000)
+            if (uniqueTexCount < 0 || (long)uniqueTexCount * 7 > br.BaseStream.Length - br.BaseStream.Position)
             {
                 return null;
             }
@@ -1454,7 +1498,7 @@ namespace AssetStudio.Indexing
             }
 
             int lodGroupCount = br.ReadInt32();
-            if (lodGroupCount < 0 || lodGroupCount > 5_000_000 || lodGroupCount > (br.BaseStream.Length - br.BaseStream.Position) / 22)
+            if (lodGroupCount < 0 || (long)lodGroupCount * 22 > br.BaseStream.Length - br.BaseStream.Position)
             {
                 throw new InvalidDataException("Invalid scene LODGroup count.");
             }
@@ -1484,7 +1528,8 @@ namespace AssetStudio.Indexing
             }
 
             int itemCount = br.ReadInt32();
-            if (itemCount < 0 || itemCount > 5_000_000)
+            int minItemBytes = useIntStringIndices ? 261 : 253;
+            if (itemCount < 0 || (long)itemCount * minItemBytes > br.BaseStream.Length - br.BaseStream.Position)
             {
                 return null;
             }
@@ -1519,11 +1564,14 @@ namespace AssetStudio.Indexing
                 float alphaCutoff = br.ReadSingle();
                 var emissionColor = ReadVec3(br);
                 long goPathId = br.ReadInt64();
-                short sfIdx = br.ReadInt16();
-                short matNameIdx = br.ReadInt16();
-                short shaderNameIdx = br.ReadInt16();
-                short matSfIdx = br.ReadInt16();
-                string materialAssetId = assetOrigins[br.ReadInt32()];
+                int sfIdx = ReadStringIndex(br, useIntStringIndices);
+                int matNameIdx = ReadStringIndex(br, useIntStringIndices);
+                int shaderNameIdx = ReadStringIndex(br, useIntStringIndices);
+                int matSfIdx = ReadStringIndex(br, useIntStringIndices);
+                int matOriginIdx = br.ReadInt32();
+                if ((uint)matOriginIdx >= (uint)assetOrigins.Length)
+                    throw new InvalidDataException("Invalid material asset origin index.");
+                string materialAssetId = assetOrigins[matOriginIdx];
                 long matPathId = br.ReadInt64();
                 byte castShadows = br.ReadByte();
                 byte receiveShadows = br.ReadByte();
@@ -1639,7 +1687,7 @@ namespace AssetStudio.Indexing
                     int lightmapping = br.ReadInt32();
                     float bounceIntensity = br.ReadSingle();
                     uint lightRenderLayerMask = br.ReadUInt32();
-                    short lightSfIdx = br.ReadInt16();
+                    int lightSfIdx = ReadStringIndex(br, useIntStringIndices);
                     long lightPathId = br.ReadInt64();
                     bool isSun = br.ReadBoolean();
                     int bakingOutputLightmapType = br.ReadInt32();
@@ -1705,7 +1753,7 @@ namespace AssetStudio.Indexing
                                 BarnDoorAngle: br.ReadSingle(),
                                 BarnDoorLength: br.ReadSingle(),
                                 SpotIesCutoffPercent: br.ReadSingle(),
-                                CookieTextureRef: br.ReadBoolean() ? ReadAssetRef(br, fileNames) : null,
+                                CookieTextureRef: br.ReadBoolean() ? ReadAssetRef(br, fileNames, useIntStringIndices) : null,
                                 CookieMode: br.ReadInt32(),
                                 AngularDiameter: br.ReadSingle()) : null });
                 }
@@ -1742,17 +1790,17 @@ namespace AssetStudio.Indexing
                 var cameras = ReadCameras(br);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
-                var hdrpVolumes = ReadHdrpVolumes(br, fileNames);
-                var hdrpDecalProjectors = ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins);
+                var hdrpVolumes = ReadHdrpVolumes(br, fileNames, useIntStringIndices);
+                var hdrpDecalProjectors = ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins, useIntStringIndices);
                 var urpSettings = ReadUrpSettings(br);
                 Scene3DHdrpDecalProjectorInfo[]? urpDecalProjectors = br.ReadBoolean()
-                    ? ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins)
+                    ? ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins, useIntStringIndices)
                     : null;
                 var shaderVectors = ReadShaderVectors(br);
                 Scene3DHeightFog? fog = null;
                 if (br.ReadBoolean())
                 {
-                    var owner = ReadAssetRef(br, fileNames);
+                    var owner = ReadAssetRef(br, fileNames, useIntStringIndices);
                     int queue = br.ReadInt32();
                     System.Numerics.Matrix4x4? basis = br.ReadBoolean() ? ReadMat4(br) : null;
                     int n = br.ReadInt32();
@@ -1762,8 +1810,8 @@ namespace AssetStudio.Indexing
                     for (int i = 0; i < n; i++) volumes[i] = new(ReadCollider(br), br.ReadSingle(), ReadShaderVectors(br));
                     fog = new(owner, queue, basis, volumes);
                 }
-                var skyboxMat = ReadAssetRef(br, fileNames);
-                var sunLight = ReadAssetRef(br, fileNames);
+                var skyboxMat = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var sunLight = ReadAssetRef(br, fileNames, useIntStringIndices);
                 int ambientMode = br.ReadInt32();
                 var ambientSky = ReadVec3(br);
                 var ambientEquator = ReadVec3(br);
@@ -1783,8 +1831,8 @@ namespace AssetStudio.Indexing
                 int defaultReflRes = br.ReadInt32();
                 float reflIntensity = br.ReadSingle();
                 int reflBounces = br.ReadInt32();
-                var customRefl = ReadAssetRef(br, fileNames);
-                var genSkyRefl = ReadAssetRef(br, fileNames);
+                var customRefl = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var genSkyRefl = ReadAssetRef(br, fileNames, useIntStringIndices);
                 bool fogEnabled = br.ReadBoolean();
                 int fogMode = br.ReadInt32();
                 var fogColor = ReadVec3(br);
@@ -1793,7 +1841,7 @@ namespace AssetStudio.Indexing
                 float linearFogEnd = br.ReadSingle();
                 int lightmapsMode = br.ReadInt32();
                 bool useShadowmask = br.ReadBoolean();
-                var lightProbesAsset = ReadAssetRef(br, fileNames);
+                var lightProbesAsset = ReadAssetRef(br, fileNames, useIntStringIndices);
 
                 environment = new Scene3DEnvironmentInfo
                 {
@@ -1838,85 +1886,87 @@ namespace AssetStudio.Indexing
             }
 
             int lightmapCount = br.ReadInt32();
-            var lightmaps = lightmapCount > 0 && lightmapCount <= 4096
-                ? new List<Scene3DLightmapEntry>(lightmapCount)
-                : new List<Scene3DLightmapEntry>();
-            if (lightmapCount > 0 && lightmapCount <= 4096)
+            int minLightmapBytes = useIntStringIndices ? 43 : 37;
+            if (lightmapCount < 0 || (long)lightmapCount * minLightmapBytes > br.BaseStream.Length - br.BaseStream.Position)
             {
-                for (int i = 0; i < lightmapCount; i++)
-                {
-                    int idx = br.ReadInt32();
-                    var colorLm = ReadAssetRef(br, fileNames);
-                    var dirLm = ReadAssetRef(br, fileNames);
-                    var shadowMask = ReadAssetRef(br, fileNames);
-                    lightmaps.Add(new Scene3DLightmapEntry(idx, colorLm, dirLm, shadowMask));
-                }
+                throw new InvalidDataException("Invalid scene lightmap count.");
+            }
+
+            var lightmaps = new List<Scene3DLightmapEntry>(lightmapCount);
+            for (int i = 0; i < lightmapCount; i++)
+            {
+                int idx = br.ReadInt32();
+                var colorLm = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var dirLm = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var shadowMask = ReadAssetRef(br, fileNames, useIntStringIndices);
+                lightmaps.Add(new Scene3DLightmapEntry(idx, colorLm, dirLm, shadowMask));
             }
 
             int probeCount = br.ReadInt32();
-            var reflectionProbes = probeCount > 0 && probeCount <= 4096
-                ? new List<Scene3DReflectionProbeInfo>(probeCount)
-                : new List<Scene3DReflectionProbeInfo>();
-            if (probeCount > 0 && probeCount <= 4096)
+            int minProbeBytes = useIntStringIndices ? 193 : 187;
+            if (probeCount < 0 || (long)probeCount * minProbeBytes > br.BaseStream.Length - br.BaseStream.Position)
             {
-                for (int i = 0; i < probeCount; i++)
+                throw new InvalidDataException("Invalid scene reflection probe count.");
+            }
+
+            var reflectionProbes = new List<Scene3DReflectionProbeInfo>(probeCount);
+            for (int i = 0; i < probeCount; i++)
+            {
+                string probeName = br.ReadString();
+                var worldPos = ReadVec3(br);
+                var boxSize = ReadVec3(br);
+                var boxOffset = ReadVec3(br);
+                float intensity = br.ReadSingle();
+                float blendDist = br.ReadSingle();
+                bool boxProj = br.ReadBoolean();
+                int importance = br.ReadInt32();
+                bool isHdr = br.ReadBoolean();
+                int mode = br.ReadInt32();
+                bool isEnabled = br.ReadBoolean();
+                var bakedTex = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var customBakedTex = ReadAssetRef(br, fileNames, useIntStringIndices);
+                var q = ReadVec4(br);
+                uint lightLayerMask = br.ReadUInt32();
+                float probeWeight = br.ReadSingle();
+                bool isSphereInfluence = br.ReadBoolean();
+                float sphereRadius = br.ReadSingle();
+                bool isHdrpProbe = br.ReadBoolean();
+                int probeSfIdx = ReadStringIndex(br, useIntStringIndices);
+                long probeGoPathId = br.ReadInt64();
+                int probeType = br.ReadInt32();
+                var blendPos = ReadVec3(br);
+                var blendNeg = ReadVec3(br);
+                float sphereBlendDist = br.ReadSingle();
+                bool useInfAsProxy = br.ReadBoolean();
+                int proxyShape = br.ReadInt32();
+                var proxyBoxSize = ReadVec3(br);
+                float proxySphereRadius = br.ReadSingle();
+                var capturePosProxy = ReadVec3(br);
+                float minProjDist = br.ReadSingle();
+                string probeSourceFile = (probeSfIdx >= 0 && probeSfIdx < fileNames.Length) ? fileNames[probeSfIdx] : string.Empty;
+                reflectionProbes.Add(new Scene3DReflectionProbeInfo(
+                    probeName, worldPos, boxSize, boxOffset, intensity, blendDist,
+                    boxProj, importance, isHdr, mode, isEnabled, bakedTex, customBakedTex)
                 {
-                    string probeName = br.ReadString();
-                    var worldPos = ReadVec3(br);
-                    var boxSize = ReadVec3(br);
-                    var boxOffset = ReadVec3(br);
-                    float intensity = br.ReadSingle();
-                    float blendDist = br.ReadSingle();
-                    bool boxProj = br.ReadBoolean();
-                    int importance = br.ReadInt32();
-                    bool isHdr = br.ReadBoolean();
-                    int mode = br.ReadInt32();
-                    bool isEnabled = br.ReadBoolean();
-                    var bakedTex = ReadAssetRef(br, fileNames);
-                    var customBakedTex = ReadAssetRef(br, fileNames);
-                    var q = ReadVec4(br);
-                    uint lightLayerMask = br.ReadUInt32();
-                    float probeWeight = br.ReadSingle();
-                    bool isSphereInfluence = br.ReadBoolean();
-                    float sphereRadius = br.ReadSingle();
-                    bool isHdrpProbe = br.ReadBoolean();
-                    short probeSfIdx = br.ReadInt16();
-                    long probeGoPathId = br.ReadInt64();
-                    int probeType = br.ReadInt32();
-                    var blendPos = ReadVec3(br);
-                    var blendNeg = ReadVec3(br);
-                    float sphereBlendDist = br.ReadSingle();
-                    bool useInfAsProxy = br.ReadBoolean();
-                    int proxyShape = br.ReadInt32();
-                    var proxyBoxSize = ReadVec3(br);
-                    float proxySphereRadius = br.ReadSingle();
-                    var capturePosProxy = ReadVec3(br);
-                    float minProjDist = br.ReadSingle();
-                    string probeSourceFile = (probeSfIdx >= 0 && probeSfIdx < fileNames.Length) ? fileNames[probeSfIdx] : string.Empty;
-                    reflectionProbes.Add(new Scene3DReflectionProbeInfo(
-                        probeName, worldPos, boxSize, boxOffset, intensity, blendDist,
-                        boxProj, importance, isHdr, mode, isEnabled, bakedTex, customBakedTex)
-                    {
-                        WorldToProbeRotationUnity = new System.Numerics.Quaternion(q.X, q.Y, q.Z, q.W),
-                        LightLayerMask = lightLayerMask,
-                        ProbeWeight = probeWeight,
-                        IsSphereInfluence = isSphereInfluence,
-                        SphereRadius = sphereRadius,
-                        IsHdrpProbe = isHdrpProbe,
-                        SourceFileName = probeSourceFile,
-                        GameObjectPathId = probeGoPathId,
-                        ProbeType = probeType,
-                        BlendDistancePositive = blendPos,
-                        BlendDistanceNegative = blendNeg,
-                        SphereBlendDistance = sphereBlendDist,
-                        UseInfluenceVolumeAsProxyVolume = useInfAsProxy,
-                        ProxyShape = proxyShape,
-                        ProxyBoxSize = proxyBoxSize,
-                        ProxySphereRadius = proxySphereRadius,
-                        CapturePositionProxySpace = capturePosProxy,
-                        MinProjectionDistance = minProjDist
-                    });
-                }
+                    WorldToProbeRotationUnity = new System.Numerics.Quaternion(q.X, q.Y, q.Z, q.W),
+                    LightLayerMask = lightLayerMask,
+                    ProbeWeight = probeWeight,
+                    IsSphereInfluence = isSphereInfluence,
+                    SphereRadius = sphereRadius,
+                    IsHdrpProbe = isHdrpProbe,
+                    SourceFileName = probeSourceFile,
+                    GameObjectPathId = probeGoPathId,
+                    ProbeType = probeType,
+                    BlendDistancePositive = blendPos,
+                    BlendDistanceNegative = blendNeg,
+                    SphereBlendDistance = sphereBlendDist,
+                    UseInfluenceVolumeAsProxyVolume = useInfAsProxy,
+                    ProxyShape = proxyShape,
+                    ProxyBoxSize = proxyBoxSize,
+                    ProxySphereRadius = proxySphereRadius,
+                    CapturePositionProxySpace = capturePosProxy,
+                    MinProjectionDistance = minProjDist
+                });
             }
 
             return new CachedScene3DLayoutData
@@ -2078,16 +2128,19 @@ namespace AssetStudio.Indexing
             };
         }
 
-        private static void WriteAssetRef(BinaryWriter bw, Scene3DAssetRef assetRef, Func<string?, short> internFileName)
+        private static int ReadStringIndex(BinaryReader br, bool useIntStringIndices) =>
+            useIntStringIndices ? br.ReadInt32() : br.ReadInt16();
+
+        private static void WriteAssetRef(BinaryWriter bw, Scene3DAssetRef assetRef, Func<string?, int> internFileName)
         {
             bw.Write(internFileName(assetRef.SourceFileName));
             bw.Write(assetRef.PathId);
             bw.Write(assetRef.AssetUniqueId ?? string.Empty);
         }
 
-        private static Scene3DAssetRef ReadAssetRef(BinaryReader br, string[] fileNames)
+        private static Scene3DAssetRef ReadAssetRef(BinaryReader br, string[] fileNames, bool useIntStringIndices)
         {
-            short sfIdx = br.ReadInt16();
+            int sfIdx = ReadStringIndex(br, useIntStringIndices);
             long pathId = br.ReadInt64();
             string uniqueId = br.ReadString();
             string sfName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty;
@@ -2508,7 +2561,7 @@ namespace AssetStudio.Indexing
             };
         }
 
-        private static void WriteHdrpVolumes(BinaryWriter bw, Scene3DHdrpVolumeStack? stack, Func<string?, short> internFileName)
+        private static void WriteHdrpVolumes(BinaryWriter bw, Scene3DHdrpVolumeStack? stack, Func<string?, int> internFileName)
         {
             bw.Write(stack != null);
             if (stack == null) return;
@@ -2547,19 +2600,19 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static Scene3DHdrpVolumeStack? ReadHdrpVolumes(BinaryReader br, string[] fileNames)
+        private static Scene3DHdrpVolumeStack? ReadHdrpVolumes(BinaryReader br, string[] fileNames, bool useIntStringIndices)
         {
             if (!br.ReadBoolean()) return null;
             int lensMode = br.ReadInt32();
             uint defaultLayerMask = br.ReadUInt32();
-            Scene3DHdrpVolume? defaultProfile = br.ReadBoolean() ? ReadHdrpVolume(br, fileNames) : null;
+            Scene3DHdrpVolume? defaultProfile = br.ReadBoolean() ? ReadHdrpVolume(br, fileNames, useIntStringIndices) : null;
             int count = br.ReadInt32();
             if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 19)
                 throw new InvalidDataException("Invalid HDRP volume count.");
             var volumes = new Scene3DHdrpVolume[count];
             for (int i = 0; i < count; i++)
             {
-                volumes[i] = ReadHdrpVolume(br, fileNames);
+                volumes[i] = ReadHdrpVolume(br, fileNames, useIntStringIndices);
             }
             int dpCount = br.ReadInt32();
             if (dpCount < 0 || dpCount > 256 || dpCount > (br.BaseStream.Length - br.BaseStream.Position) / 56)
@@ -2586,7 +2639,7 @@ namespace AssetStudio.Indexing
             return new Scene3DHdrpVolumeStack(defaultProfile, volumes, lensMode, defaultLayerMask, diffProfiles);
         }
 
-        private static void WriteHdrpVolume(BinaryWriter bw, Scene3DHdrpVolume volume, Func<string?, short> internFileName)
+        private static void WriteHdrpVolume(BinaryWriter bw, Scene3DHdrpVolume volume, Func<string?, int> internFileName)
         {
             bw.Write(volume.IsGlobal);
             bw.Write(volume.Priority);
@@ -2766,7 +2819,7 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static Scene3DHdrpVolume ReadHdrpVolume(BinaryReader br, string[] fileNames)
+        private static Scene3DHdrpVolume ReadHdrpVolume(BinaryReader br, string[] fileNames, bool useIntStringIndices)
         {
             bool isGlobal = br.ReadBoolean();
             float priority = br.ReadSingle();
@@ -2807,7 +2860,7 @@ namespace AssetStudio.Indexing
             if ((flags & (1 << 1)) != 0)
             {
                 var sky = ReadHdrpSkyBase(br);
-                Scene3DAssetRef? cube = br.ReadBoolean() ? ReadAssetRef(br, fileNames) : null;
+                Scene3DAssetRef? cube = br.ReadBoolean() ? ReadAssetRef(br, fileNames, useIntStringIndices) : null;
                 hdri = new Scene3DHdrpHdriSkyOverride(sky, cube);
             }
             if ((flags & (1 << 2)) != 0)
@@ -2967,8 +3020,8 @@ namespace AssetStudio.Indexing
         private static void WriteHdrpDecalProjectors(
             BinaryWriter bw,
             IReadOnlyList<Scene3DHdrpDecalProjectorInfo>? projectors,
-            Func<string?, short> internFileName,
-            Func<string?, short> internMaterialName,
+            Func<string?, int> internFileName,
+            Func<string?, int> internMaterialName,
             Dictionary<string, int> originIndices)
         {
             int count = projectors?.Count ?? 0;
@@ -3014,7 +3067,8 @@ namespace AssetStudio.Indexing
             BinaryReader br,
             string[] fileNames,
             string[] materialNames,
-            string[] assetOrigins)
+            string[] assetOrigins,
+            bool useIntStringIndices)
         {
             int count = br.ReadInt32();
             if (count == 0) return Array.Empty<Scene3DHdrpDecalProjectorInfo>();
@@ -3029,9 +3083,9 @@ namespace AssetStudio.Indexing
                 int layer = br.ReadByte();
                 if ((uint)layer >= 32u)
                     throw new InvalidDataException("Invalid HDRP decal projector layer.");
-                short sfIdx = br.ReadInt16();
-                short matNameIdx = br.ReadInt16();
-                short matSfIdx = br.ReadInt16();
+                int sfIdx = ReadStringIndex(br, useIntStringIndices);
+                int matNameIdx = ReadStringIndex(br, useIntStringIndices);
+                int matSfIdx = ReadStringIndex(br, useIntStringIndices);
                 int originIdx = br.ReadInt32();
                 if ((uint)originIdx >= (uint)assetOrigins.Length)
                     throw new InvalidDataException("Invalid HDRP decal projector material origin index.");
