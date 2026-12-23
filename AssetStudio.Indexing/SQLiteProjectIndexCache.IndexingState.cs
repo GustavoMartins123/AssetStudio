@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using AssetStudio;
 using Microsoft.Data.Sqlite;
 
@@ -107,6 +108,7 @@ namespace AssetStudio.Indexing
                             var pFilePath = cmd.Parameters.Add("@filePath", SqliteType.Text);
                             var pFileName = cmd.Parameters.Add("@fileName", SqliteType.Text);
                             var pReadOrder = cmd.Parameters.Add("@readOrder", SqliteType.Integer);
+                            cmd.Prepare();
                             pProjectId.Value = projectId;
 
                             var firstReadOrder = Math.Max(1, update.ProcessedFiles - update.NewlyReadFiles.Count + 1);
@@ -746,6 +748,8 @@ namespace AssetStudio.Indexing
                         clearPrevCmd.ExecuteNonQuery();
                     }
 
+                    DeleteTableRowsIfExists(conn, tx, "CacheArtifactEntries", projectId.Value);
+
                     UpsertProjectIndexingStateRow(
                         conn,
                         tx,
@@ -761,8 +765,18 @@ namespace AssetStudio.Indexing
                         string.Empty,
                         completed: false);
 
+                    IncrementCommitGeneration(conn, tx);
                     tx.Commit();
                     NotifyDatabaseMutated(dbPath);
+                }
+
+                try
+                {
+                    _ = UnreadableFilesSidecar.Load(dbPath);
+                }
+                catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+                {
+                    UnreadableFilesSidecar.Delete(dbPath);
                 }
 
                 RecordDiagnostic(
@@ -884,6 +898,7 @@ namespace AssetStudio.Indexing
                         var pFingerprint = upsertFileCmd.Parameters.Add("@fingerprint", SqliteType.Text);
                         var pStage = upsertFileCmd.Parameters.Add("@stage", SqliteType.Text);
                         var pCommittedAt = upsertFileCmd.Parameters.Add("@committedAt", SqliteType.Text);
+                        upsertFileCmd.Prepare();
                         pProjectId.Value = projectId;
 
                         foreach (var file in newlyCommittedFiles)
@@ -972,6 +987,11 @@ namespace AssetStudio.Indexing
                         currentFile: normalizedStage,
                         lastReadFile: lastFile,
                         completed: false);
+
+                    if (newlyCommittedHandles != null && newlyCommittedHandles.Count > 0)
+                    {
+                        IncrementCommitGeneration(conn, tx);
+                    }
 
                     tx.Commit();
                     CacheProjectId(dbPath, folderPath, signature, projectId);
@@ -1143,6 +1163,78 @@ namespace AssetStudio.Indexing
             }
 
             var keyComparer = _caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var committedRelKeys = new HashSet<string>(keyComparer);
+            var committedFullKeys = new HashSet<string>(keyComparer);
+            var verifiedSourceDb = false;
+            var dbPath = GetDbPath(folderPath);
+            if (File.Exists(dbPath))
+            {
+                try
+                {
+                    using var lease = RentReadConnection(dbPath);
+                    var conn = lease.Connection;
+                    try
+                    {
+                        var projectId = !string.IsNullOrWhiteSpace(checkpoint.FolderSignature)
+                            ? FindProjectId(conn, null, folderPath, checkpoint.FolderSignature, _caseSensitivePaths)
+                            : FindLatestProjectId(conn, null, folderPath, _caseSensitivePaths);
+                        if (projectId.HasValue)
+                        {
+                            var rootFull = string.IsNullOrWhiteSpace(currentManifest.RootPath)
+                                ? string.Empty
+                                : TrimTrailingDirectorySeparatorsPreservingRoot(GetFullPathOrOriginal(currentManifest.RootPath));
+                            using var sfCmd = conn.CreateCommand();
+                            sfCmd.CommandText = @"
+                                SELECT sf.RelativePath, sf.OriginalPath
+                                FROM SourceFiles sf
+                                WHERE sf.ProjectId = @projectId;";
+                            sfCmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                            using var reader = sfCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                var rel = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+                                var orig = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                                if (!string.IsNullOrWhiteSpace(rel))
+                                {
+                                    committedRelKeys.Add(rel.Replace('\\', '/'));
+                                }
+                                else if (!string.IsNullOrWhiteSpace(orig))
+                                {
+                                    committedRelKeys.Add(NormalizeRelativeManifestPath(rootFull, orig, caseSensitive: _caseSensitivePaths));
+                                }
+
+                                if (!string.IsNullOrWhiteSpace(orig))
+                                {
+                                    committedFullKeys.Add(NormalizeFolderPathKey(orig, _caseSensitivePaths));
+                                }
+                            }
+                            verifiedSourceDb = true;
+                        }
+                    }
+                    catch
+                    {
+                        lease.MarkUnhealthy();
+                        throw;
+                    }
+                }
+                catch (Exception ex) when (ex is SqliteException or IOException)
+                {
+                    Logger.Warning($"Failed to verify committed SourceFiles for resumable indexing plan '{folderPath}': {ex.Message}");
+                }
+            }
+
+            if (!verifiedSourceDb)
+            {
+                return new IndexingResumePlan
+                {
+                    CanResume = false,
+                    ResumeBlockedReason = "Unable to verify committed SourceFiles rows matching the checkpoint signature.",
+                    Checkpoint = checkpoint,
+                    PendingFiles = currentManifest.Entries.ToList(),
+                    StaleCommittedFiles = checkpoint.CommittedFiles.ToList()
+                };
+            }
+
             var committedByRel = new Dictionary<string, IndexingCheckpointFile>(checkpoint.CommittedFiles.Count, keyComparer);
             for (var i = 0; i < checkpoint.CommittedFiles.Count; i++)
             {
@@ -1155,6 +1247,7 @@ namespace AssetStudio.Indexing
             var pending = new List<FolderManifestEntry>();
             var stale = new List<IndexingCheckpointFile>();
             var matchedKeys = new HashSet<string>(keyComparer);
+            var missingCommittedCount = 0;
 
             for (var i = 0; i < currentManifest.Entries.Count; i++)
             {
@@ -1166,12 +1259,22 @@ namespace AssetStudio.Indexing
                     bool fingerprintMatches = committed.FileSize == entry.Size
                         && committed.LastWriteTimeUtcTicks == entry.LastWriteTimeUtcTicks
                         && string.Equals(committed.ContentFingerprint, entry.ContentFingerprint, StringComparison.Ordinal);
-                    if (fingerprintMatches)
+                    bool hasCommittedRows = committedRelKeys.Contains(relKey)
+                        || (!string.IsNullOrWhiteSpace(committed.OriginalPath)
+                            && committedFullKeys.Contains(NormalizeFolderPathKey(committed.OriginalPath, _caseSensitivePaths)))
+                        || (!string.IsNullOrWhiteSpace(entry.FullPath)
+                            && committedFullKeys.Contains(NormalizeFolderPathKey(entry.FullPath, _caseSensitivePaths)));
+
+                    if (fingerprintMatches && hasCommittedRows)
                     {
                         skipped.Add(entry);
                     }
                     else
                     {
+                        if (fingerprintMatches && !hasCommittedRows)
+                        {
+                            missingCommittedCount++;
+                        }
                         stale.Add(committed);
                         pending.Add(entry);
                     }
@@ -1192,10 +1295,18 @@ namespace AssetStudio.Indexing
                 }
             }
 
+            string? blockedReason = null;
+            if (skipped.Count == 0)
+            {
+                blockedReason = missingCommittedCount > 0
+                    ? "Checkpointed files are missing committed SourceFiles rows."
+                    : "All checkpointed files changed or were removed.";
+            }
+
             return new IndexingResumePlan
             {
                 CanResume = skipped.Count > 0,
-                ResumeBlockedReason = skipped.Count > 0 ? null : "All checkpointed files changed or were removed.",
+                ResumeBlockedReason = blockedReason,
                 Checkpoint = checkpoint,
                 SkippedCommittedFiles = skipped,
                 PendingFiles = pending,
@@ -1221,8 +1332,14 @@ namespace AssetStudio.Indexing
             var stagedIdxPath = string.Empty;
             EnsureInitialized(folderPath);
 
+            var committedGeneration = 0L;
+            var hasCommitted = false;
             try
             {
+                long committedProjectId;
+                long committedLastIndexedUtcTicks;
+                long committedAssetCount;
+                bool finalizeComplete;
                 using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
@@ -1230,9 +1347,10 @@ namespace AssetStudio.Indexing
                     InvalidateProjectIdCacheForDb(dbPath);
 
                     var scanLookup = BuildScanFileLookup(folderPath, finalScanResult, _caseSensitivePaths);
-                    long committedProjectId;
+                    var resourceSnapshot = BuildResourceFileManifestSnapshot(finalScanResult, scanLookup.RootFullPath, _caseSensitivePaths);
+                    var unreadableKeys = LoadUnreadableFileKeys(dbPath, folderPath, finalScanResult, _caseSensitivePaths);
 
-                    SetSynchronousMode(conn, "OFF");
+                    SetTempStoreMode(conn, "FILE");
                     SetForeignKeysMode(conn, enabled: false);
                     try
                     {
@@ -1259,7 +1377,8 @@ namespace AssetStudio.Indexing
                                     projectId,
                                     dirtyIds,
                                     preserveSemanticRelations: false,
-                                    requiresFullSemanticClear: false);
+                                    requiresFullSemanticClear: false,
+                                    caseSensitivePaths: _caseSensitivePaths);
                             }
                         }
 
@@ -1275,56 +1394,99 @@ namespace AssetStudio.Indexing
                                 _caseSensitivePaths);
                         }
 
-                        var completedFiles = Math.Max(1, finalScanResult.TotalFiles);
-                        SaveProjectIndexingState(
-                            conn,
-                            tx,
-                            projectId,
-                            "completed",
-                            completedFiles,
-                            completedFiles,
-                            "Resumed indexing completed",
-                            completed: true);
+                        var postCommitSources = LoadStoredSourceFiles(conn, tx, projectId);
+                        var missingFiles = FindMissingScanAssetFiles(
+                            folderPath,
+                            finalScanResult,
+                            postCommitSources,
+                            unreadableKeys.FullKeys,
+                            unreadableKeys.RelKeys,
+                            _caseSensitivePaths);
+                        finalizeComplete = missingFiles.Count == 0;
 
-                        ClearIndexingCheckpointRows(conn, tx, projectId);
+                        using (var countCmd = conn.CreateCommand())
+                        {
+                            countCmd.Transaction = tx;
+                            countCmd.CommandText = "SELECT COUNT(*) FROM Assets WHERE ProjectId = @projectId;";
+                            countCmd.Parameters.AddWithValue("@projectId", projectId);
+                            committedAssetCount = Convert.ToInt64(countCmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
+                        }
+
+                        SaveResourceFileManifest(conn, tx, projectId, resourceSnapshot);
+
+                        var totalFiles = Math.Max(1, finalScanResult.TotalFiles);
+                        if (finalizeComplete)
+                        {
+                            SaveProjectIndexingState(
+                                conn,
+                                tx,
+                                projectId,
+                                "completed",
+                                totalFiles,
+                                totalFiles,
+                                "Resumed indexing completed",
+                                completed: true);
+                            ClearIndexingCheckpointRows(conn, tx, projectId);
+                        }
+                        else
+                        {
+                            var sample = string.Join(", ", missingFiles.Take(3));
+                            var processedFiles = Math.Clamp(totalFiles - missingFiles.Count, 0, totalFiles);
+                            SaveProjectIndexingState(
+                                conn,
+                                tx,
+                                projectId,
+                                "failed",
+                                processedFiles,
+                                totalFiles,
+                                $"Resumed indexing incomplete ({missingFiles.Count} missing)",
+                                completed: false);
+                            Logger.Warning(
+                                $"Resumed indexing for '{folderPath}' committed available files, but {missingFiles.Count} asset file(s) lack committed SourceFiles rows (e.g. {sample}); leaving index incomplete.");
+                        }
+
+                        committedGeneration = IncrementCommitGeneration(conn, tx);
+                        committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
                         MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
 
                         tx.Commit();
+                        hasCommitted = true;
                         committedProjectId = projectId;
                     }
                     finally
                     {
                         SetForeignKeysMode(conn, enabled: true);
-                        SetSynchronousMode(conn, "NORMAL");
+                        SetTempStoreMode(conn, "MEMORY");
                     }
 
                     CacheProjectId(dbPath, folderPath, signature, committedProjectId);
                     NotifyDatabaseMutated(dbPath);
+                    TryCheckpointWal(conn, "resumed indexing finalize");
+                }
 
-                    var allHandles = LoadAssetHandlesForProject(conn, committedProjectId, out _);
-                    if (MmapProjectIndexSidecar.TryStageSidecar(
+                if (finalizeComplete && committedAssetCount > 0)
+                {
+                    var outcome = StageAndPublishSidecarFromSqlite(
+                        dbPath,
                         idxPath,
+                        folderPath,
                         signature,
-                        SemanticSchemaVersion,
-                        allHandles,
-                        _caseSensitivePaths,
-                        out stagedIdxPath,
-                        out _,
-                        beforeValidateHook: null,
-                        isAlreadyNormalizedAndOrdered: true)
-                        && MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
+                        committedProjectId,
+                        committedGeneration,
+                        committedLastIndexedUtcTicks,
+                        out stagedIdxPath);
+                    if (outcome == SidecarPublishOutcome.Published)
                     {
                         stagedIdxPath = string.Empty;
                     }
-                    else
+                    else if (outcome == SidecarPublishOutcome.Failed)
                     {
-                        MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                        TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
                     }
-
-                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
-                    TryCheckpointWal(conn, "resumed indexing finalize");
-                    return true;
                 }
+
+                MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+                return finalizeComplete;
             }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
             {
@@ -1334,7 +1496,10 @@ namespace AssetStudio.Indexing
             }
             catch (Exception ex)
             {
-                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                if (hasCommitted)
+                {
+                    TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                }
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
                 Logger.Warning($"Failed to finalize resumed indexing for '{folderPath}': {ex.Message}");
                 return false;
@@ -1388,6 +1553,176 @@ namespace AssetStudio.Indexing
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
                 return false;
             }
+        }
+
+        private static void DeleteTableRowsIfExists(SqliteConnection conn, SqliteTransaction tx, string tableName, long projectId)
+        {
+            using var existsCmd = conn.CreateCommand();
+            existsCmd.Transaction = tx;
+            existsCmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = @name LIMIT 1;";
+            existsCmd.Parameters.AddWithValue("@name", tableName);
+            if (existsCmd.ExecuteScalar() == null)
+            {
+                return;
+            }
+
+            using var deleteCmd = conn.CreateCommand();
+            deleteCmd.Transaction = tx;
+            deleteCmd.CommandText = $"DELETE FROM {tableName} WHERE ProjectId = @projectId;";
+            deleteCmd.Parameters.AddWithValue("@projectId", projectId);
+            deleteCmd.ExecuteNonQuery();
+        }
+
+        private static (HashSet<string> FullKeys, HashSet<string> RelKeys) LoadUnreadableFileKeys(
+            string dbPath,
+            string folderPath,
+            ProjectScanResult finalScanResult,
+            bool caseSensitivePaths)
+        {
+            var comparer = caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var fullKeys = new HashSet<string>(comparer);
+            var relKeys = new HashSet<string>(comparer);
+            IReadOnlyList<UnreadableFileRecord> records;
+            try
+            {
+                records = UnreadableFilesSidecar.Load(dbPath);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                return (fullKeys, relKeys);
+            }
+
+            if (records.Count == 0)
+            {
+                return (fullKeys, relKeys);
+            }
+
+            var rootSource = !string.IsNullOrWhiteSpace(finalScanResult.RootPath) ? finalScanResult.RootPath : folderPath;
+            var rootFull = string.IsNullOrWhiteSpace(rootSource)
+                ? string.Empty
+                : TrimTrailingDirectorySeparatorsPreservingRoot(GetFullPathOrOriginal(rootSource));
+            var scanByFull = new Dictionary<string, ScannedFileInfo>(finalScanResult.Files.Count, comparer);
+            var scanByRel = new Dictionary<string, ScannedFileInfo>(finalScanResult.Files.Count, comparer);
+            for (var i = 0; i < finalScanResult.Files.Count; i++)
+            {
+                var file = finalScanResult.Files[i];
+                if (file == null || string.IsNullOrWhiteSpace(file.Path))
+                {
+                    continue;
+                }
+
+                scanByFull[NormalizeFolderPathKey(file.Path, caseSensitivePaths)] = file;
+                scanByRel[NormalizeRelativeManifestPath(rootFull, file.Path, caseSensitivePaths)] = file;
+            }
+
+            for (var i = 0; i < records.Count; i++)
+            {
+                var rec = records[i];
+                if (rec == null)
+                {
+                    continue;
+                }
+
+                ScannedFileInfo? matched = null;
+                if (!string.IsNullOrWhiteSpace(rec.SourcePath))
+                {
+                    var srcFull = NormalizeFolderPathKey(rec.SourcePath, caseSensitivePaths);
+                    var srcRel = NormalizeRelativeManifestPath(rootFull, rec.SourcePath, caseSensitivePaths);
+                    if (!scanByFull.TryGetValue(srcFull, out matched))
+                    {
+                        scanByRel.TryGetValue(srcRel, out matched);
+                    }
+                }
+
+                if (matched == null && !string.IsNullOrWhiteSpace(rec.Path))
+                {
+                    var pathFull = NormalizeFolderPathKey(rec.Path, caseSensitivePaths);
+                    var pathRel = NormalizeRelativeManifestPath(rootFull, rec.Path, caseSensitivePaths);
+                    if (!scanByFull.TryGetValue(pathFull, out matched))
+                    {
+                        scanByRel.TryGetValue(pathRel, out matched);
+                    }
+                }
+
+                if (matched == null
+                    || matched.Size != rec.SourceSize
+                    || matched.LastWriteTimeUtcTicks != rec.SourceLastWriteUtcTicks)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(rec.SourcePath))
+                {
+                    fullKeys.Add(NormalizeFolderPathKey(rec.SourcePath, caseSensitivePaths));
+                    relKeys.Add(NormalizeRelativeManifestPath(rootFull, rec.SourcePath, caseSensitivePaths));
+                }
+
+                if (!string.IsNullOrWhiteSpace(rec.Path))
+                {
+                    fullKeys.Add(NormalizeFolderPathKey(rec.Path, caseSensitivePaths));
+                    relKeys.Add(NormalizeRelativeManifestPath(rootFull, rec.Path, caseSensitivePaths));
+                }
+            }
+
+            return (fullKeys, relKeys);
+        }
+
+        private static List<string> FindMissingScanAssetFiles(
+            string folderPath,
+            ProjectScanResult finalScanResult,
+            IReadOnlyList<StoredSourceFileEntry> committedSources,
+            HashSet<string> unreadableFullKeys,
+            HashSet<string> unreadableRelKeys,
+            bool caseSensitivePaths)
+        {
+            var comparer = caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var committedRelKeys = new HashSet<string>(committedSources.Count, comparer);
+            var committedFullKeys = new HashSet<string>(committedSources.Count, comparer);
+            for (var i = 0; i < committedSources.Count; i++)
+            {
+                var src = committedSources[i];
+                var relKey = ResolveStoredSourceRelativeKey(folderPath, src, caseSensitivePaths);
+                if (!string.IsNullOrEmpty(relKey))
+                {
+                    committedRelKeys.Add(relKey);
+                }
+
+                if (!string.IsNullOrWhiteSpace(src.OriginalPath))
+                {
+                    committedFullKeys.Add(NormalizeFolderPathKey(src.OriginalPath, caseSensitivePaths));
+                }
+            }
+
+            var rootSource = !string.IsNullOrWhiteSpace(finalScanResult.RootPath) ? finalScanResult.RootPath : folderPath;
+            var rootFull = string.IsNullOrWhiteSpace(rootSource)
+                ? string.Empty
+                : TrimTrailingDirectorySeparatorsPreservingRoot(GetFullPathOrOriginal(rootSource));
+
+            var missing = new List<string>();
+            for (var i = 0; i < finalScanResult.Files.Count; i++)
+            {
+                var file = finalScanResult.Files[i];
+                if (file == null
+                    || (file.Kind != ProjectFileKind.UnityBundle && file.Kind != ProjectFileKind.SerializedFile)
+                    || string.IsNullOrWhiteSpace(file.Path))
+                {
+                    continue;
+                }
+
+                var relKey = NormalizeRelativeManifestPath(rootFull, file.Path, caseSensitivePaths);
+                var fullKey = NormalizeFolderPathKey(file.Path, caseSensitivePaths);
+                if (unreadableRelKeys.Contains(relKey) || unreadableFullKeys.Contains(fullKey))
+                {
+                    continue;
+                }
+
+                if (!committedRelKeys.Contains(relKey) && !committedFullKeys.Contains(fullKey))
+                {
+                    missing.Add(file.Path);
+                }
+            }
+
+            return missing;
         }
 
         private static bool IsTerminalIndexingStatus(string? status)

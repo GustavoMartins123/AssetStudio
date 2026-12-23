@@ -575,7 +575,7 @@ namespace AssetStudio.Indexing
                         previewDbEntryCount += entry.PreviewEntryCount;
                         previewDbInlineBytes += entry.PreviewEntryBytes;
 
-                        if (entry.IsCorrupt || entry.IsSidecarCorrupt)
+                        if (entry.IsCorrupt || entry.IsSidecarCorrupt || entry.Status == CacheHealthStatus.Corrupt)
                         {
                             anyCorruption = true;
                         }
@@ -819,9 +819,27 @@ namespace AssetStudio.Indexing
                         }
                     }
 
+                    if (!UnreadableFilesSidecar.IsPathValidOrCorrupt(dbPath, out _))
+                    {
+                        var unreadablePath = UnreadableFilesSidecar.GetPath(dbPath);
+                        var bytes = TryDeleteSingleFileConfined(effectiveIndexRoot, unreadablePath, _caseSensitivePaths, out var deleted);
+                        if (deleted)
+                        {
+                            removedCorruptSidecars++;
+                            reclaimedBytes += bytes;
+                            events.Add(new CacheDiagnosticEvent(
+                                DateTime.UtcNow,
+                                CacheFailureKind.Corruption,
+                                "UnreadableFilesSidecar",
+                                unreadablePath,
+                                $"Removed corrupt unreadable-files sidecar ({FormatBytes(bytes)}).",
+                                RecoveredAutomatically: true));
+                        }
+                    }
+
                     if (health.IsInterruptedIndexing)
                     {
-                        if (TryResetInterruptedDatabaseState(effectiveIndexRoot, dbPath, _caseSensitivePaths, out var sidecarBytes))
+                        if (TryResetInterruptedDatabaseState(effectiveIndexRoot, dbPath, _caseSensitivePaths, sqliteCache, out var sidecarBytes))
                         {
                             resetInterruptedStates++;
                             reclaimedBytes += sidecarBytes;
@@ -856,6 +874,27 @@ namespace AssetStudio.Indexing
                                     "MmapSidecar",
                                     idxPath,
                                     $"Removed orphaned mmap sidecar without a backing SQLite database ({FormatBytes(bytes)}).",
+                                    RecoveredAutomatically: true));
+                            }
+                        }
+                    }
+                    foreach (var unreadablePath in Directory.GetFiles(effectiveIndexRoot, "project_index_*.db.unreadable.json", SearchOption.TopDirectoryOnly))
+                    {
+                        var expectedDb = unreadablePath.Substring(0, unreadablePath.Length - ".unreadable.json".Length);
+                        if (!File.Exists(expectedDb))
+                        {
+                            var bytes = TryDeleteSingleFileConfined(effectiveIndexRoot, unreadablePath, _caseSensitivePaths, out var deleted);
+                            UnreadableFilesSidecar.CleanupOrphanedTempFiles(expectedDb);
+                            if (deleted)
+                            {
+                                removedCorruptSidecars++;
+                                reclaimedBytes += bytes;
+                                events.Add(new CacheDiagnosticEvent(
+                                    DateTime.UtcNow,
+                                    CacheFailureKind.Corruption,
+                                    "UnreadableFilesSidecar",
+                                    unreadablePath,
+                                    $"Removed orphaned unreadable-files sidecar without a backing SQLite database ({FormatBytes(bytes)}).",
                                     RecoveredAutomatically: true));
                             }
                         }
@@ -1433,21 +1472,50 @@ namespace AssetStudio.Indexing
                     }
                 }
 
+                var dbCommitGeneration = TableExists(conn, "CacheSchema")
+                    ? SQLiteProjectIndexCache.ReadCommitGeneration(conn)
+                    : 0L;
+
                 var isSidecarCorrupt = false;
                 string? diagnosticMessage = null;
                 if (File.Exists(idxPath))
                 {
-                    var sidecarValid = !string.IsNullOrWhiteSpace(latestSignature)
-                        && MmapProjectIndexSidecar.ValidateFileImage(
-                            idxPath,
-                            latestSignature,
-                            SQLiteProjectIndexCache.SemanticSchemaVersion,
-                            out _);
-                    if (!sidecarValid)
+                    if (string.IsNullOrWhiteSpace(latestSignature))
                     {
                         isSidecarCorrupt = true;
                         diagnosticMessage = "Paired mmap .idx sidecar is corrupt, truncated, or mismatched with database signature.";
                     }
+                    else if (!MmapProjectIndexSidecar.TryOpenSnapshot(
+                        idxPath,
+                        latestSignature,
+                        SQLiteProjectIndexCache.SemanticSchemaVersion,
+                        out var snapshot)
+                        || snapshot == null)
+                    {
+                        isSidecarCorrupt = true;
+                        diagnosticMessage = "Paired mmap .idx sidecar is corrupt, truncated, or mismatched with database signature.";
+                    }
+                    else
+                    {
+                        using (snapshot)
+                        {
+                            if (snapshot.FormatVersion >= 2
+                                && snapshot.CommitGeneration != dbCommitGeneration)
+                            {
+                                isSidecarCorrupt = true;
+                                diagnosticMessage = $"Paired mmap .idx sidecar commit generation ({snapshot.CommitGeneration}) does not match database commit generation ({dbCommitGeneration}).";
+                            }
+                        }
+                    }
+                }
+
+                var isUnreadableSidecarCorrupt = !UnreadableFilesSidecar.IsPathValidOrCorrupt(dbPath, out var unreadableError);
+                if (isUnreadableSidecarCorrupt)
+                {
+                    var unreadableMsg = $"Paired .unreadable.json sidecar is corrupt or unreadable ({unreadableError}).";
+                    diagnosticMessage = string.IsNullOrEmpty(diagnosticMessage)
+                        ? unreadableMsg
+                        : $"{diagnosticMessage} {unreadableMsg}";
                 }
 
                 if (isInterrupted)
@@ -1457,7 +1525,7 @@ namespace AssetStudio.Indexing
                         : $"{diagnosticMessage} Indexing state is incomplete ('{indexingStatus}').";
                 }
 
-                var status = isSidecarCorrupt
+                var status = isSidecarCorrupt || isUnreadableSidecarCorrupt
                     ? CacheHealthStatus.Corrupt
                     : isInterrupted
                         ? CacheHealthStatus.Degraded
@@ -1512,80 +1580,133 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static bool TableExists(SqliteConnection conn, string tableName)
+        private static bool TableExists(SqliteConnection conn, string tableName, SqliteTransaction? transaction = null)
         {
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
             cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = @name;";
             cmd.Parameters.AddWithValue("@name", tableName);
             return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L) > 0;
         }
 
-        private static bool TryResetInterruptedDatabaseState(string indexCacheRoot, string dbPath, bool caseSensitivePaths, out long removedSidecarBytes)
+        private static bool TryResetInterruptedDatabaseState(
+            string indexCacheRoot,
+            string dbPath,
+            bool caseSensitivePaths,
+            SQLiteProjectIndexCache? sqliteCache,
+            out long removedSidecarBytes)
         {
             removedSidecarBytes = 0;
             try
             {
-                var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
-                if (File.Exists(idxPath))
+                using (SQLiteProjectIndexCache.AcquireWriteLockForDb(dbPath))
                 {
-                    removedSidecarBytes = TryDeleteSingleFileConfined(indexCacheRoot, idxPath, caseSensitivePaths, out _);
-                }
+                    var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
+                    var resetAny = false;
 
-                using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
-                using var tx = conn.BeginTransaction();
-                SQLiteProjectIndexCache.DropSemanticStagingTables(conn, tx);
+                    using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
+                    using var tx = conn.BeginTransaction();
+                    SQLiteProjectIndexCache.DropSemanticStagingTables(conn, tx);
 
-                if (TableExists(conn, "ProjectIndexingState"))
-                {
-                    using var findCmd = conn.CreateCommand();
-                    findCmd.Transaction = tx;
-                    findCmd.CommandText = "SELECT ProjectId, Status FROM ProjectIndexingState;";
-                    var incompleteIds = new List<long>();
-                    using (var reader = findCmd.ExecuteReader())
+                    if (TableExists(conn, "ProjectIndexingState", tx))
                     {
-                        while (reader.Read())
+                        using var findCmd = conn.CreateCommand();
+                        findCmd.Transaction = tx;
+                        findCmd.CommandText = "SELECT ProjectId, Status FROM ProjectIndexingState;";
+                        var incompleteIds = new List<long>();
+                        using (var reader = findCmd.ExecuteReader())
                         {
-                            var pid = reader.GetInt64(0);
-                            var status = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                            if (SQLiteProjectIndexCache.IsInterruptedOrIncompleteIndexingStatus(status))
+                            while (reader.Read())
                             {
-                                incompleteIds.Add(pid);
+                                var pid = reader.GetInt64(0);
+                                var status = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                                if (SQLiteProjectIndexCache.IsInterruptedOrIncompleteIndexingStatus(status))
+                                {
+                                    incompleteIds.Add(pid);
+                                }
+                            }
+                        }
+
+                        string[] tablesToClear =
+                        {
+                            "AnimationClipTargets",
+                            "CompositeAssetParts",
+                            "CompositeAssets",
+                            "MeshMaterialResolvedCache",
+                            "MaterialCache",
+                            "MaterialTextures",
+                            "MeshMaterials",
+                            "MeshRenderers",
+                            "ModelGroupMeshes",
+                            "ModelGroups",
+                            "AssetEdges",
+                            "Scene3DLayoutCache",
+                            "SceneHierarchyCache",
+                            "Scenes",
+                            "SourceFileExternals",
+                            "CacheArtifactEntries",
+                            "PreviewCacheEntries",
+                            "IndexingReadFiles",
+                            "IndexingCheckpointFiles",
+                            "IndexingCheckpoints",
+                            "Assets",
+                            "SourceFiles"
+                        };
+
+                        var existingTables = new List<string>(tablesToClear.Length);
+                        foreach (var table in tablesToClear)
+                        {
+                            if (TableExists(conn, table, tx))
+                            {
+                                existingTables.Add(table);
+                            }
+                        }
+
+                        foreach (var pid in incompleteIds)
+                        {
+                            foreach (var table in existingTables)
+                            {
+                                using var delCmd = conn.CreateCommand();
+                                delCmd.Transaction = tx;
+                                delCmd.CommandText = $"DELETE FROM {table} WHERE ProjectId = @pid;";
+                                delCmd.Parameters.AddWithValue("@pid", pid);
+                                delCmd.ExecuteNonQuery();
+                            }
+
+                            using var updCmd = conn.CreateCommand();
+                            updCmd.Transaction = tx;
+                            updCmd.CommandText = @"
+                                UPDATE ProjectIndexingState
+                                SET Status = 'failed',
+                                    CurrentFile = 'Recovered from interrupted indexing; rebuild required',
+                                    CompletedAt = NULL,
+                                    UpdatedAt = CURRENT_TIMESTAMP
+                                WHERE ProjectId = @pid;";
+                            updCmd.Parameters.AddWithValue("@pid", pid);
+                            updCmd.ExecuteNonQuery();
+                        }
+
+                        if (incompleteIds.Count > 0)
+                        {
+                            resetAny = true;
+                            if (TableExists(conn, "CacheSchema", tx))
+                            {
+                                SQLiteProjectIndexCache.IncrementCommitGeneration(conn, tx);
                             }
                         }
                     }
 
-                    foreach (var pid in incompleteIds)
+                    tx.Commit();
+                    if (resetAny && File.Exists(idxPath))
                     {
-                        foreach (var table in new[] { "Assets", "SourceFiles", "PreviewCacheEntries", "IndexingReadFiles" })
-                        {
-                            if (!TableExists(conn, table))
-                            {
-                                continue;
-                            }
-
-                            using var delCmd = conn.CreateCommand();
-                            delCmd.Transaction = tx;
-                            delCmd.CommandText = $"DELETE FROM {table} WHERE ProjectId = @pid;";
-                            delCmd.Parameters.AddWithValue("@pid", pid);
-                            delCmd.ExecuteNonQuery();
-                        }
-
-                        using var updCmd = conn.CreateCommand();
-                        updCmd.Transaction = tx;
-                        updCmd.CommandText = @"
-                            UPDATE ProjectIndexingState
-                            SET Status = 'failed',
-                                CurrentFile = 'Recovered from interrupted indexing; rebuild required',
-                                CompletedAt = NULL,
-                                UpdatedAt = CURRENT_TIMESTAMP
-                            WHERE ProjectId = @pid;";
-                        updCmd.Parameters.AddWithValue("@pid", pid);
-                        updCmd.ExecuteNonQuery();
+                        removedSidecarBytes = TryDeleteSingleFileConfined(indexCacheRoot, idxPath, caseSensitivePaths, out _);
                     }
+                    if (resetAny)
+                    {
+                        sqliteCache?.NotifyDatabaseMutated(dbPath);
+                    }
+                    return resetAny;
                 }
-
-                tx.Commit();
-                return true;
             }
             catch (Exception ex)
             {
@@ -1886,7 +2007,8 @@ namespace AssetStudio.Indexing
                 dbPath + "-shm",
                 dbPath + "-journal",
                 idxPath,
-                MmapProjectIndexSidecar.GetTempSidecarPath(idxPath)
+                MmapProjectIndexSidecar.GetTempSidecarPath(idxPath),
+                UnreadableFilesSidecar.GetPath(dbPath)
             };
 
             foreach (var file in candidates)
@@ -1904,6 +2026,7 @@ namespace AssetStudio.Indexing
             }
 
             MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+            UnreadableFilesSidecar.CleanupOrphanedTempFiles(dbPath);
             return reclaimed;
         }
 

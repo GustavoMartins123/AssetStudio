@@ -463,8 +463,9 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            // Pair removed + added entries with identical (FileSize, EffectiveContentKey) as Moves/Renames.
-            var removedByContent = new Dictionary<(long Size, string ContentKey), Queue<TrackedProjectFileState>>();
+            // Pair removed and added entries as moves/renames only when (FileSize, EffectiveContentKey)
+            // uniquely identifies one removed file and one added file. Duplicate groups stay remove + add.
+            var removedByContent = new Dictionary<(long Size, string ContentKey), List<TrackedProjectFileState>>();
             for (int i = 0; i < candidateRemoved.Count; i++)
             {
                 var removed = candidateRemoved[i];
@@ -475,12 +476,27 @@ namespace AssetStudio.Indexing
                 }
 
                 var tuple = (removed.FileSize, contentKey);
-                if (!removedByContent.TryGetValue(tuple, out var queue))
+                if (!removedByContent.TryGetValue(tuple, out var list))
                 {
-                    queue = new Queue<TrackedProjectFileState>();
-                    removedByContent[tuple] = queue;
+                    list = new List<TrackedProjectFileState>();
+                    removedByContent[tuple] = list;
                 }
-                queue.Enqueue(removed);
+                list.Add(removed);
+            }
+
+            var addedCountsByContent = new Dictionary<(long Size, string ContentKey), int>();
+            for (int i = 0; i < candidateAdded.Count; i++)
+            {
+                var addedItem = candidateAdded[i];
+                var contentKey = addedItem.EffectiveContentKey;
+                if (string.IsNullOrEmpty(contentKey))
+                {
+                    continue;
+                }
+
+                var tuple = (addedItem.FileSize, contentKey);
+                addedCountsByContent.TryGetValue(tuple, out var count);
+                addedCountsByContent[tuple] = count + 1;
             }
 
             var added = new List<TrackedProjectFileState>();
@@ -491,11 +507,14 @@ namespace AssetStudio.Indexing
             {
                 var addedItem = candidateAdded[i];
                 var contentKey = addedItem.EffectiveContentKey;
+                var tuple = (addedItem.FileSize, contentKey);
                 if (!string.IsNullOrEmpty(contentKey)
-                    && removedByContent.TryGetValue((addedItem.FileSize, contentKey), out var queue)
-                    && queue.Count > 0)
+                    && removedByContent.TryGetValue(tuple, out var removedMatches)
+                    && removedMatches.Count == 1
+                    && addedCountsByContent.TryGetValue(tuple, out var addedCount)
+                    && addedCount == 1)
                 {
-                    var oldItem = queue.Dequeue();
+                    var oldItem = removedMatches[0];
                     matchedRemovedKeys.Add(NormalizeRelativePath(oldItem.RelativePath, caseSensitive));
                     moved.Add(new MovedProjectFile(
                         PreviousRelativePath: oldItem.RelativePath,
@@ -810,6 +829,9 @@ namespace AssetStudio.Indexing
             var externalFilesToDelete = new HashSet<string>(
                 cache.CaseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
+            var mutated = false;
+            var shouldDeleteIdxSidecar = false;
+            using (SQLiteProjectIndexCache.AcquireWriteLockForDb(dbPath))
             using (var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false))
             using (var tx = conn.BeginTransaction())
             {
@@ -1028,48 +1050,47 @@ namespace AssetStudio.Indexing
                         }
                     }
 
-                    foreach (var sfId in dirtySourceIds)
+                    if (dirtySourceIds.Count > 0)
                     {
-                        using (var pPathCmd = conn.CreateCommand())
+                        var invalidateDerivedIndexState = !artifactKindFilter.HasValue
+                            || artifactKindFilter.Value == CacheArtifactKind.Index;
+                        removedPreviews += InvalidateDependentDatabaseRowsLocked(
+                            conn,
+                            tx,
+                            projectId.Value,
+                            dirtySourceIds,
+                            invalidateDerivedIndexState,
+                            cache.CaseSensitivePaths,
+                            externalFilesToDelete);
+                        if (invalidateDerivedIndexState)
                         {
-                            pPathCmd.Transaction = tx;
-                            pPathCmd.CommandText = @"
-                                SELECT PayloadPath FROM PreviewCacheEntries
-                                WHERE ProjectId = @projectId
-                                  AND PayloadPath IS NOT NULL AND PayloadPath <> ''
-                                  AND AssetUniqueID IN (
-                                      SELECT UniqueID FROM Assets WHERE ProjectId = @projectId AND SourceFileId = @sfId
-                                  );";
-                            pPathCmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                            pPathCmd.Parameters.AddWithValue("@sfId", sfId);
-                            using var reader = pPathCmd.ExecuteReader();
-                            while (reader.Read())
+                            if (TableExists(conn, tx, "CacheSchema"))
                             {
-                                if (!reader.IsDBNull(0))
-                                {
-                                    externalFilesToDelete.Add(reader.GetString(0));
-                                }
+                                SQLiteProjectIndexCache.IncrementCommitGeneration(conn, tx);
                             }
-                        }
 
-                        using var delPrevCmd = conn.CreateCommand();
-                        delPrevCmd.Transaction = tx;
-                        delPrevCmd.CommandText = @"
-                            DELETE FROM PreviewCacheEntries
-                            WHERE ProjectId = @projectId
-                              AND AssetUniqueID IN (
-                                  SELECT UniqueID FROM Assets WHERE ProjectId = @projectId AND SourceFileId = @sfId
-                              );";
-                        delPrevCmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                        delPrevCmd.Parameters.AddWithValue("@sfId", sfId);
-                        removedPreviews += delPrevCmd.ExecuteNonQuery();
+                            shouldDeleteIdxSidecar = true;
+                        }
                     }
                 }
 
                 tx.Commit();
+                if (shouldDeleteIdxSidecar)
+                {
+                    MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
+                }
+
+                mutated = removedArtifacts > 0 || remappedMoves > 0 || removedPreviews > 0 || shouldDeleteIdxSidecar;
+                if (mutated)
+                {
+                    cache.NotifyDatabaseMutated(dbPath);
+                }
             }
 
-            cache.ReleaseReadConnections();
+            if (mutated)
+            {
+                cache.ReleaseReadConnections();
+            }
 
             int deletedFiles = 0;
             foreach (var file in externalFilesToDelete)
@@ -2086,6 +2107,467 @@ namespace AssetStudio.Indexing
                     targetPaths.Add(reader.GetString(0));
                 }
             }
+        }
+
+        private static int InvalidateDependentDatabaseRowsLocked(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            long projectId,
+            IReadOnlyList<long> dirtySourceIds,
+            bool invalidateDerivedIndexState,
+            bool caseSensitivePaths,
+            HashSet<string> externalFilesToDelete)
+        {
+            var removedPreviews = 0;
+            var hasAssets = TableExists(conn, tx, "Assets");
+            var hasPreviewCache = TableExists(conn, tx, "PreviewCacheEntries");
+            var hasSourceFileExternals = invalidateDerivedIndexState && TableExists(conn, tx, "SourceFileExternals");
+            var hasScenes = invalidateDerivedIndexState && TableExists(conn, tx, "Scenes");
+            var hasSceneHierarchyCache = invalidateDerivedIndexState && TableExists(conn, tx, "SceneHierarchyCache");
+            var hasScene3DLayoutCache = invalidateDerivedIndexState && TableExists(conn, tx, "Scene3DLayoutCache");
+
+            using (var setupCmd = conn.CreateCommand())
+            {
+                setupCmd.Transaction = tx;
+                setupCmd.CommandText = @"
+                    CREATE TEMP TABLE IF NOT EXISTS _inv_dirty_sources (Id INTEGER PRIMARY KEY);
+                    CREATE TEMP TABLE IF NOT EXISTS _inv_sem_sources (Id INTEGER PRIMARY KEY);
+                    CREATE TEMP TABLE IF NOT EXISTS _inv_dirty_assets (UniqueID TEXT PRIMARY KEY) WITHOUT ROWID;
+                    CREATE TEMP TABLE IF NOT EXISTS _inv_sem_assets (UniqueID TEXT PRIMARY KEY) WITHOUT ROWID;
+                    DELETE FROM temp._inv_dirty_sources;
+                    DELETE FROM temp._inv_sem_sources;
+                    DELETE FROM temp._inv_dirty_assets;
+                    DELETE FROM temp._inv_sem_assets;";
+                setupCmd.ExecuteNonQuery();
+            }
+
+            try
+            {
+                using (var insCmd = conn.CreateCommand())
+                {
+                    insCmd.Transaction = tx;
+                    insCmd.CommandText = @"
+                        INSERT OR IGNORE INTO temp._inv_dirty_sources (Id) VALUES (@id);
+                        INSERT OR IGNORE INTO temp._inv_sem_sources (Id) VALUES (@id);";
+                    var pId = insCmd.Parameters.Add("@id", SqliteType.Integer);
+                    insCmd.Prepare();
+                    for (var i = 0; i < dirtySourceIds.Count; i++)
+                    {
+                        pId.Value = dirtySourceIds[i];
+                        insCmd.ExecuteNonQuery();
+                    }
+                }
+
+                if (hasSourceFileExternals)
+                {
+                    using var bfsCmd = conn.CreateCommand();
+                    bfsCmd.Transaction = tx;
+                    var pathCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                    bfsCmd.CommandText = $@"
+                        INSERT OR IGNORE INTO temp._inv_sem_sources (Id)
+                        SELECT DISTINCT ext.SourceFileId
+                        FROM SourceFileExternals ext
+                        JOIN SourceFiles target
+                          ON target.ProjectId = @projectId
+                         AND target.Id IN (SELECT Id FROM temp._inv_sem_sources)
+                        WHERE ext.ProjectId = @projectId
+                          AND (
+                              (ext.ExternalFileName <> '' AND target.SerializedFileName <> '' AND ext.ExternalFileName COLLATE NOCASE = target.SerializedFileName)
+                              OR (ext.ExternalPathName <> '' AND (
+                                  (target.OriginalPath <> '' AND ext.ExternalPathName{pathCollation} = target.OriginalPath)
+                                  OR (target.RelativePath <> '' AND ext.ExternalPathName{pathCollation} = target.RelativePath)
+                              ))
+                          );";
+                    bfsCmd.Parameters.AddWithValue("@projectId", projectId);
+                    bfsCmd.Prepare();
+                    while (bfsCmd.ExecuteNonQuery() > 0)
+                    {
+                    }
+                }
+
+                if (hasAssets)
+                {
+                    using var collectDirtyCmd = conn.CreateCommand();
+                    collectDirtyCmd.Transaction = tx;
+                    collectDirtyCmd.CommandText = @"
+                        INSERT OR IGNORE INTO temp._inv_dirty_assets (UniqueID)
+                        SELECT UniqueID FROM Assets
+                        WHERE ProjectId = @projectId
+                          AND SourceFileId IN (SELECT Id FROM temp._inv_dirty_sources);";
+                    collectDirtyCmd.Parameters.AddWithValue("@projectId", projectId);
+                    collectDirtyCmd.ExecuteNonQuery();
+
+                    if (invalidateDerivedIndexState)
+                    {
+                        using var collectSemCmd = conn.CreateCommand();
+                        collectSemCmd.Transaction = tx;
+                        collectSemCmd.CommandText = @"
+                            INSERT OR IGNORE INTO temp._inv_sem_assets (UniqueID)
+                            SELECT UniqueID FROM Assets
+                            WHERE ProjectId = @projectId
+                              AND SourceFileId IN (SELECT Id FROM temp._inv_sem_sources);";
+                        collectSemCmd.Parameters.AddWithValue("@projectId", projectId);
+                        collectSemCmd.ExecuteNonQuery();
+                    }
+                }
+
+                if (hasPreviewCache && hasAssets)
+                {
+                    using (var pPathCmd = conn.CreateCommand())
+                    {
+                        pPathCmd.Transaction = tx;
+                        pPathCmd.CommandText = @"
+                            SELECT PayloadPath FROM PreviewCacheEntries
+                            WHERE ProjectId = @projectId
+                              AND PayloadPath IS NOT NULL AND PayloadPath <> ''
+                              AND AssetUniqueID IN (SELECT UniqueID FROM temp._inv_dirty_assets);";
+                        pPathCmd.Parameters.AddWithValue("@projectId", projectId);
+                        using var reader = pPathCmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            if (!reader.IsDBNull(0))
+                            {
+                                externalFilesToDelete.Add(reader.GetString(0));
+                            }
+                        }
+                    }
+
+                    using var delPrevCmd = conn.CreateCommand();
+                    delPrevCmd.Transaction = tx;
+                    delPrevCmd.CommandText = @"
+                        DELETE FROM PreviewCacheEntries
+                        WHERE ProjectId = @projectId
+                          AND AssetUniqueID IN (SELECT UniqueID FROM temp._inv_dirty_assets);";
+                    delPrevCmd.Parameters.AddWithValue("@projectId", projectId);
+                    removedPreviews = delPrevCmd.ExecuteNonQuery();
+                }
+
+                if (!invalidateDerivedIndexState)
+                {
+                    return removedPreviews;
+                }
+
+                if (hasSceneHierarchyCache)
+                {
+                    var nameCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        hasScenes
+                            ? $@"DELETE FROM SceneHierarchyCache
+                                WHERE ProjectId = @projectId
+                                  AND (
+                                      (SerializedFileName <> '' AND SerializedFileName{nameCollation} IN (
+                                          SELECT SerializedFileName{nameCollation} FROM SourceFiles
+                                          WHERE ProjectId = @projectId
+                                            AND SerializedFileName <> ''
+                                            AND Id IN (SELECT Id FROM temp._inv_sem_sources)
+                                      ))
+                                      OR (SceneKey <> '' AND SceneKey IN (
+                                          SELECT ScenePath FROM Scenes
+                                          WHERE ProjectId = @projectId
+                                            AND EntrySourceFileId IN (SELECT Id FROM temp._inv_sem_sources)
+                                            AND ScenePath <> ''
+                                      ))
+                                      OR (SceneKey <> '' AND SceneKey IN (
+                                          SELECT ContainerKey FROM Scenes
+                                          WHERE ProjectId = @projectId
+                                            AND EntrySourceFileId IN (SELECT Id FROM temp._inv_sem_sources)
+                                            AND ContainerKey <> ''
+                                      ))
+                                  );"
+                            : $@"DELETE FROM SceneHierarchyCache
+                                WHERE ProjectId = @projectId
+                                  AND SerializedFileName <> ''
+                                  AND SerializedFileName{nameCollation} IN (
+                                      SELECT SerializedFileName{nameCollation} FROM SourceFiles
+                                      WHERE ProjectId = @projectId
+                                        AND SerializedFileName <> ''
+                                        AND Id IN (SELECT Id FROM temp._inv_sem_sources)
+                                  );");
+                }
+
+                if (hasScene3DLayoutCache && hasScenes)
+                {
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        @"DELETE FROM Scene3DLayoutCache
+                          WHERE ProjectId = @projectId
+                            AND SceneKey <> ''
+                            AND (
+                                SceneKey IN (
+                                    SELECT ScenePath FROM Scenes
+                                    WHERE ProjectId = @projectId
+                                      AND EntrySourceFileId IN (SELECT Id FROM temp._inv_sem_sources)
+                                      AND ScenePath <> ''
+                                )
+                                OR SceneKey IN (
+                                    SELECT ContainerKey FROM Scenes
+                                    WHERE ProjectId = @projectId
+                                      AND EntrySourceFileId IN (SELECT Id FROM temp._inv_sem_sources)
+                                      AND ContainerKey <> ''
+                                )
+                            );");
+                }
+
+                if (hasSourceFileExternals)
+                {
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        @"DELETE FROM SourceFileExternals
+                          WHERE ProjectId = @projectId
+                            AND SourceFileId IN (SELECT Id FROM temp._inv_dirty_sources);");
+                }
+
+                if (hasScenes)
+                {
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        @"DELETE FROM Scenes
+                          WHERE ProjectId = @projectId
+                            AND EntrySourceFileId IN (SELECT Id FROM temp._inv_dirty_sources);");
+                }
+
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "AssetEdges",
+                    @"DELETE FROM AssetEdges
+                      WHERE ProjectId = @projectId
+                        AND (SourceAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR TargetAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "MeshRenderers",
+                    @"DELETE FROM MeshRenderers
+                      WHERE ProjectId = @projectId
+                        AND (MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR RendererAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "MeshMaterials",
+                    @"DELETE FROM MeshMaterials
+                      WHERE ProjectId = @projectId
+                        AND (MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR MaterialAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR RendererAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "MaterialTextures",
+                    @"DELETE FROM MaterialTextures
+                      WHERE ProjectId = @projectId
+                        AND (MaterialAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR TextureAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "MaterialCache",
+                    @"DELETE FROM MaterialCache
+                      WHERE ProjectId = @projectId
+                        AND (MaterialAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR MainTextureAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "MeshMaterialResolvedCache",
+                    @"DELETE FROM MeshMaterialResolvedCache
+                      WHERE ProjectId = @projectId
+                        AND (MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR MaterialAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+
+                if (TableExists(conn, tx, "CompositeAssetParts"))
+                {
+                    var nameCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                    var hasCompositeAssets = TableExists(conn, tx, "CompositeAssets");
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        hasCompositeAssets
+                            ? $@"DELETE FROM CompositeAssetParts
+                                WHERE ProjectId = @projectId
+                                  AND (CompositeAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                                    OR MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                                    OR CompositeAssetUniqueID IN (
+                                        SELECT CompositeAssetUniqueID FROM CompositeAssets
+                                        WHERE ProjectId = @projectId
+                                          AND SourceFileName <> ''
+                                          AND SourceFileName{nameCollation} IN (
+                                              SELECT SerializedFileName{nameCollation} FROM SourceFiles
+                                              WHERE ProjectId = @projectId
+                                                AND SerializedFileName <> ''
+                                                AND Id IN (SELECT Id FROM temp._inv_sem_sources)
+                                          )
+                                    ));"
+                            : @"DELETE FROM CompositeAssetParts
+                                WHERE ProjectId = @projectId
+                                  AND (CompositeAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                                    OR MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                }
+
+                {
+                    var nameCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                    DeleteIfTableExists(
+                        conn,
+                        tx,
+                        projectId,
+                        "CompositeAssets",
+                        $@"DELETE FROM CompositeAssets
+                          WHERE ProjectId = @projectId
+                            AND (CompositeAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                              OR RootGameObjectAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                              OR (SourceFileName <> '' AND SourceFileName{nameCollation} IN (
+                                  SELECT SerializedFileName{nameCollation} FROM SourceFiles
+                                  WHERE ProjectId = @projectId
+                                    AND SerializedFileName <> ''
+                                    AND Id IN (SELECT Id FROM temp._inv_sem_sources)
+                              )));");
+                }
+
+                if (TableExists(conn, tx, "ModelGroupMeshes"))
+                {
+                    var nameCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                    var hasModelGroups = TableExists(conn, tx, "ModelGroups");
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        hasModelGroups
+                            ? $@"DELETE FROM ModelGroupMeshes
+                                WHERE ProjectId = @projectId
+                                  AND (GroupAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                                    OR MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                                    OR GroupAssetUniqueID IN (
+                                        SELECT GroupAssetUniqueID FROM ModelGroups
+                                        WHERE ProjectId = @projectId
+                                          AND SourceFileName <> ''
+                                          AND SourceFileName{nameCollation} IN (
+                                              SELECT SerializedFileName{nameCollation} FROM SourceFiles
+                                              WHERE ProjectId = @projectId
+                                                AND SerializedFileName <> ''
+                                                AND Id IN (SELECT Id FROM temp._inv_sem_sources)
+                                          )
+                                    ));"
+                            : @"DELETE FROM ModelGroupMeshes
+                                WHERE ProjectId = @projectId
+                                  AND (GroupAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                                    OR MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+                }
+
+                {
+                    var nameCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                    DeleteIfTableExists(
+                        conn,
+                        tx,
+                        projectId,
+                        "ModelGroups",
+                        $@"DELETE FROM ModelGroups
+                          WHERE ProjectId = @projectId
+                            AND (GroupAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                              OR RootGameObjectAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                              OR (SourceFileName <> '' AND SourceFileName{nameCollation} IN (
+                                  SELECT SerializedFileName{nameCollation} FROM SourceFiles
+                                  WHERE ProjectId = @projectId
+                                    AND SerializedFileName <> ''
+                                    AND Id IN (SELECT Id FROM temp._inv_sem_sources)
+                              )));");
+                }
+
+                DeleteIfTableExists(
+                    conn,
+                    tx,
+                    projectId,
+                    "AnimationClipTargets",
+                    @"DELETE FROM AnimationClipTargets
+                      WHERE ProjectId = @projectId
+                        AND (ClipAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR AvatarAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets)
+                          OR MeshAssetUniqueID IN (SELECT UniqueID FROM temp._inv_sem_assets));");
+
+                if (hasAssets)
+                {
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        @"DELETE FROM Assets
+                          WHERE ProjectId = @projectId
+                            AND SourceFileId IN (SELECT Id FROM temp._inv_dirty_sources);");
+                }
+
+                if (TableExists(conn, tx, "SourceFiles"))
+                {
+                    ExecuteProjectDelete(
+                        conn,
+                        tx,
+                        projectId,
+                        @"DELETE FROM SourceFiles
+                          WHERE ProjectId = @projectId
+                            AND Id IN (SELECT Id FROM temp._inv_dirty_sources);");
+                }
+
+                return removedPreviews;
+            }
+            finally
+            {
+                try
+                {
+                    using var dropCmd = conn.CreateCommand();
+                    dropCmd.Transaction = tx;
+                    dropCmd.CommandText = @"
+                        DROP TABLE IF EXISTS temp._inv_dirty_sources;
+                        DROP TABLE IF EXISTS temp._inv_sem_sources;
+                        DROP TABLE IF EXISTS temp._inv_dirty_assets;
+                        DROP TABLE IF EXISTS temp._inv_sem_assets;";
+                    dropCmd.ExecuteNonQuery();
+                }
+                catch
+                {
+                    // Preserve the original failure when transaction teardown already aborted temp cleanup.
+                }
+            }
+        }
+
+        private static void DeleteIfTableExists(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            long projectId,
+            string tableName,
+            string sql)
+        {
+            if (TableExists(conn, tx, tableName))
+            {
+                ExecuteProjectDelete(conn, tx, projectId, sql);
+            }
+        }
+
+        private static void ExecuteProjectDelete(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            long projectId,
+            string sql)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = sql;
+            cmd.Parameters.AddWithValue("@projectId", projectId);
+            cmd.ExecuteNonQuery();
         }
 
         private static bool TableExists(SqliteConnection conn, SqliteTransaction? transaction, string tableName)

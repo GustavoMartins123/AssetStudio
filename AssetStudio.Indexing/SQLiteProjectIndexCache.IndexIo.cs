@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace AssetStudio.Indexing
 {
@@ -145,7 +147,8 @@ namespace AssetStudio.Indexing
                         targetIndex,
                         out var sqliteSourceFiles,
                         out hasMissingOriginalPaths,
-                        out var incomplete);
+                        out var incomplete,
+                        statusAlreadyVerified: true);
                     if (incomplete || loaded == 0)
                     {
                         targetIndex.Clear();
@@ -191,16 +194,20 @@ namespace AssetStudio.Indexing
             ProjectIndex targetIndex,
             out List<SourceFileMetadata> sourceFiles,
             out bool hasMissingOriginalPaths,
-            out bool incomplete)
+            out bool incomplete,
+            bool statusAlreadyVerified = false)
         {
             sourceFiles = new List<SourceFileMetadata>();
             hasMissingOriginalPaths = false;
 
-            var indexingStatus = LoadProjectIndexingStatus(conn, projectId);
-            if (IsIncompleteIndexCacheStatus(indexingStatus))
+            if (!statusAlreadyVerified)
             {
-                incomplete = true;
-                return 0;
+                var indexingStatus = LoadProjectIndexingStatus(conn, projectId);
+                if (IsIncompleteIndexCacheStatus(indexingStatus))
+                {
+                    incomplete = true;
+                    return 0;
+                }
             }
 
             incomplete = false;
@@ -471,7 +478,7 @@ namespace AssetStudio.Indexing
                         }
                     }
 
-                    var handles = LoadAssetHandlesForProject(conn, projectId.Value, out var incomplete);
+                    var handles = LoadAssetHandlesForProject(conn, projectId.Value, out var incomplete, statusAlreadyVerified: true);
                     if (incomplete)
                     {
                         return null;
@@ -501,13 +508,20 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static List<AssetHandle> LoadAssetHandlesForProject(SqliteConnection conn, long projectId, out bool incomplete)
+        private static List<AssetHandle> LoadAssetHandlesForProject(
+            SqliteConnection conn,
+            long projectId,
+            out bool incomplete,
+            bool statusAlreadyVerified = false)
         {
-            var indexingStatus = LoadProjectIndexingStatus(conn, projectId);
-            if (IsIncompleteIndexCacheStatus(indexingStatus))
+            if (!statusAlreadyVerified)
             {
-                incomplete = true;
-                return new List<AssetHandle>();
+                var indexingStatus = LoadProjectIndexingStatus(conn, projectId);
+                if (IsIncompleteIndexCacheStatus(indexingStatus))
+                {
+                    incomplete = true;
+                    return new List<AssetHandle>();
+                }
             }
 
             incomplete = false;
@@ -601,7 +615,8 @@ namespace AssetStudio.Indexing
             bool preserveSemanticRelations,
             Action<int, int, string>? progress,
             bool markIndexingCompleted,
-            Action<string>? beforeSidecarValidateHook)
+            Action<string>? beforeSidecarValidateHook,
+            bool persistSavingStatus = false)
         {
             var dbPath = GetDbPath(folderPath);
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
@@ -609,6 +624,8 @@ namespace AssetStudio.Indexing
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 stagedIdxPath = string.Empty;
+                var committedGeneration = 0L;
+                var hasCommitted = false;
                 try
                 {
                     var arenaCount = arena.Count;
@@ -619,6 +636,8 @@ namespace AssetStudio.Indexing
                     var orderedIndices = MmapProjectIndexSidecar.BuildOrderedUniqueArenaIndices(arena);
 
                     reporter.Report("Waiting for SQLite writer", force: true);
+                    long committedLastIndexedUtcTicks;
+                    var hasAssets = orderedIndices.Length > 0;
                     using (AcquireDbWriteLock(dbPath))
                     {
                         reporter.Report("Opening SQLite connection", force: true);
@@ -627,7 +646,9 @@ namespace AssetStudio.Indexing
                             InvalidateProjectIdCacheForDb(dbPath);
                             long committedProjectId;
                             var scanLookup = BuildScanFileLookup(folderPath, scanResult, _caseSensitivePaths);
+                            var resourceSnapshot = BuildResourceFileManifestSnapshot(scanResult, scanLookup.RootFullPath, _caseSensitivePaths);
 
+                            SetTempStoreMode(conn, "FILE");
                             SetSynchronousMode(conn, "OFF");
                             SetForeignKeysMode(conn, enabled: false);
                             try
@@ -663,7 +684,30 @@ namespace AssetStudio.Indexing
                                             out var dirtySourceIds,
                                             out var dirtyRatio);
 
-                                        var useBulkRecreate = orderedIndices.Length >= 250_000 && dirtyRatio > 0.40;
+                                        var changedResourceFiles = DiffResourceFileManifests(
+                                            conn,
+                                            transaction,
+                                            projectId,
+                                            resourceSnapshot,
+                                            out var hasUnmappedResourceBaseline);
+                                        var hasUnmappedResourceChange = hasUnmappedResourceBaseline;
+                                        if (changedResourceFiles.Count > 0)
+                                        {
+                                            ApplyChangedResourceDependencies(
+                                                conn,
+                                                transaction,
+                                                projectId,
+                                                existingSources,
+                                                changedResourceFiles,
+                                                unchangedSourceIds,
+                                                dirtySourceIds,
+                                                out var unmappedResChange);
+                                            hasUnmappedResourceChange |= unmappedResChange;
+                                            var denominator = Math.Max(1, existingSources.Count);
+                                            dirtyRatio = Math.Max(dirtyRatio, (double)(dirtySourceIds.Count + changedResourceFiles.Count) / denominator);
+                                        }
+
+                                        var useBulkRecreate = hasUnmappedResourceChange || (orderedIndices.Length >= 250_000 && dirtyRatio > 0.40);
                                         if (unchangedSourceIds.Count > 0 && !useBulkRecreate)
                                         {
                                             var requiresFullSemanticClear = !preserveSemanticRelations && dirtyRatio > 0.25;
@@ -673,7 +717,8 @@ namespace AssetStudio.Indexing
                                                 projectId,
                                                 dirtySourceIds,
                                                 preserveSemanticRelations,
-                                                requiresFullSemanticClear);
+                                                requiresFullSemanticClear,
+                                                caseSensitivePaths: _caseSensitivePaths);
 
                                             var deltaIndices = FilterArenaIndicesExcludingUnchangedSources(
                                                 arena,
@@ -741,6 +786,8 @@ namespace AssetStudio.Indexing
                                             isFreshInsert: true);
                                     }
 
+                                    SaveResourceFileManifest(conn, transaction, projectId, resourceSnapshot);
+
                                     if (markIndexingCompleted)
                                     {
                                         var completedFiles = Math.Max(1, scanResult.TotalFiles);
@@ -755,10 +802,26 @@ namespace AssetStudio.Indexing
                                             completed: true);
                                         ClearIndexingCheckpointRows(conn, transaction, projectId);
                                     }
+                                    else if (persistSavingStatus)
+                                    {
+                                        var totalFiles = Math.Max(1, scanResult.TotalFiles);
+                                        SaveProjectIndexingState(
+                                            conn,
+                                            transaction,
+                                            projectId,
+                                            "saving_index",
+                                            Math.Max(0, totalFiles - 1),
+                                            totalFiles,
+                                            "Saving index metadata",
+                                            completed: false);
+                                    }
 
+                                    committedGeneration = IncrementCommitGeneration(conn, transaction);
+                                    committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
                                     MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                                     reporter.Report("Committing SQLite transaction", force: true);
                                     transaction.Commit();
+                                    hasCommitted = true;
                                     committedProjectId = projectId;
                                 }
                             }
@@ -766,6 +829,7 @@ namespace AssetStudio.Indexing
                             {
                                 SetForeignKeysMode(conn, enabled: true);
                                 SetSynchronousMode(conn, "NORMAL");
+                                SetTempStoreMode(conn, "MEMORY");
                             }
 
                             CacheProjectId(dbPath, folderPath, signature, committedProjectId);
@@ -774,43 +838,40 @@ namespace AssetStudio.Indexing
                             TryAnalyzeDatabase(conn, "index cache");
                             reporter.Report("Checkpointing SQLite WAL", force: true);
                             TryCheckpointWalTruncateOrPassive(conn, dbPath, "index cache");
-
-                            reporter.Report("Staging mmap .idx sidecar", force: true);
-                            var stagedOk = MmapProjectIndexSidecar.TryStageSidecar(
-                                idxPath,
-                                signature,
-                                SemanticSchemaVersion,
-                                arena,
-                                _caseSensitivePaths,
-                                out stagedIdxPath,
-                                beforeSidecarValidateHook,
-                                preOrderedArenaIndices: orderedIndices);
-                            reporter.Report("Publishing mmap .idx sidecar cache", force: true);
-                            if (stagedOk)
-                            {
-                                if (!MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
-                                {
-                                    MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                                    Logger.Warning($"Failed to publish verified mmap .idx sidecar for '{folderPath}'; deleted stale sidecar.");
-                                }
-                                else
-                                {
-                                    stagedIdxPath = string.Empty;
-                                }
-                            }
-                            else
-                            {
-                                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                                Logger.Warning($"Post-commit mmap .idx sidecar staging failed for '{folderPath}'; SQLite cache remains valid.");
-                            }
-
-                            MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
-                            reporter.MarkCompleted("SQLite index cache saved");
-                            reporter.Report("SQLite index cache saved", force: true);
-                            Logger.Info($"Saved index cache in SQLite for: {folderPath}");
-                            return true;
                         }
                     }
+
+                    if (hasAssets)
+                    {
+                        reporter.Report("Staging mmap .idx sidecar", force: true);
+                        var outcome = StageAndPublishSidecarFromArena(
+                            dbPath,
+                            idxPath,
+                            folderPath,
+                            signature,
+                            committedGeneration,
+                            committedLastIndexedUtcTicks,
+                            arena,
+                            orderedIndices,
+                            beforeSidecarValidateHook,
+                            out stagedIdxPath);
+                        reporter.Report("Publishing mmap .idx sidecar cache", force: true);
+                        if (outcome == SidecarPublishOutcome.Published)
+                        {
+                            stagedIdxPath = string.Empty;
+                        }
+                        else if (outcome == SidecarPublishOutcome.Failed)
+                        {
+                            TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
+                            Logger.Warning($"Post-commit mmap .idx sidecar staging/publish failed for '{folderPath}'; SQLite cache remains valid.");
+                        }
+                    }
+
+                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+                    reporter.MarkCompleted("SQLite index cache saved");
+                    reporter.Report("SQLite index cache saved", force: true);
+                    Logger.Info($"Saved index cache in SQLite for: {folderPath}");
+                    return true;
                 }
                 catch (SqliteException ex) when (IsSqliteCorruptionException(ex) && attempt == 0)
                 {
@@ -819,7 +880,10 @@ namespace AssetStudio.Indexing
                 }
                 catch (Exception ex)
                 {
-                    MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                    if (hasCommitted)
+                    {
+                        TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                    }
                     RecordClassifiedException("SqliteIndex", dbPath, ex);
                     Logger.Warning($"Failed to save SQLite index cache: {ex.Message}");
                     return false;
@@ -869,7 +933,8 @@ namespace AssetStudio.Indexing
             bool preserveSemanticRelations,
             Action<int, int, string>? progress,
             bool markIndexingCompleted,
-            Action<string>? beforeSidecarValidateHook)
+            Action<string>? beforeSidecarValidateHook,
+            bool persistSavingStatus = false)
         {
             var dbPath = GetDbPath(folderPath);
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
@@ -877,6 +942,8 @@ namespace AssetStudio.Indexing
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 stagedIdxPath = string.Empty;
+                var committedGeneration = 0L;
+                var hasCommitted = false;
                 try
                 {
                     var handleCollection = handles as IReadOnlyCollection<AssetHandle> ?? handles?.ToList() ?? new List<AssetHandle>();
@@ -891,6 +958,7 @@ namespace AssetStudio.Indexing
                     var orderedHandles = MmapProjectIndexSidecar.NormalizeAndDeduplicateHandles(handleCollection);
 
                     reporter.Report("Waiting for SQLite writer", force: true);
+                    long committedLastIndexedUtcTicks;
                     using (AcquireDbWriteLock(dbPath))
                     {
                         reporter.Report("Opening SQLite connection", force: true);
@@ -899,7 +967,9 @@ namespace AssetStudio.Indexing
                             InvalidateProjectIdCacheForDb(dbPath);
                             long committedProjectId;
                             var scanLookup = BuildScanFileLookup(folderPath, scanResult, _caseSensitivePaths);
+                            var resourceSnapshot = BuildResourceFileManifestSnapshot(scanResult, scanLookup.RootFullPath, _caseSensitivePaths);
 
+                            SetTempStoreMode(conn, "FILE");
                             SetSynchronousMode(conn, "OFF");
                             SetForeignKeysMode(conn, enabled: false);
                             try
@@ -935,9 +1005,32 @@ namespace AssetStudio.Indexing
                                             out var dirtySourceIds,
                                             out var dirtyRatio);
 
+                                        var changedResourceFiles = DiffResourceFileManifests(
+                                            conn,
+                                            transaction,
+                                            projectId,
+                                            resourceSnapshot,
+                                            out var hasUnmappedResourceBaseline);
+                                        var hasUnmappedResourceChange = hasUnmappedResourceBaseline;
+                                        if (changedResourceFiles.Count > 0)
+                                        {
+                                            ApplyChangedResourceDependencies(
+                                                conn,
+                                                transaction,
+                                                projectId,
+                                                existingSources,
+                                                changedResourceFiles,
+                                                unchangedSourceIds,
+                                                dirtySourceIds,
+                                                out var unmappedResChange);
+                                            hasUnmappedResourceChange |= unmappedResChange;
+                                            var denominator = Math.Max(1, existingSources.Count);
+                                            dirtyRatio = Math.Max(dirtyRatio, (double)(dirtySourceIds.Count + changedResourceFiles.Count) / denominator);
+                                        }
+
                                         // Only switch to O(1) table recreate + ordered bulk insert for very large changes
                                         // where row-by-row DELETE/UPSERT would rewrite hundreds of thousands of rows.
-                                        var useBulkRecreate = orderedHandles.Count >= 250_000 && dirtyRatio > 0.40;
+                                        var useBulkRecreate = hasUnmappedResourceChange || (orderedHandles.Count >= 250_000 && dirtyRatio > 0.40);
                                         if (unchangedSourceIds.Count > 0 && !useBulkRecreate)
                                         {
                                             var requiresFullSemanticClear = !preserveSemanticRelations && dirtyRatio > 0.25;
@@ -947,7 +1040,8 @@ namespace AssetStudio.Indexing
                                                 projectId,
                                                 dirtySourceIds,
                                                 preserveSemanticRelations,
-                                                requiresFullSemanticClear);
+                                                requiresFullSemanticClear,
+                                                caseSensitivePaths: _caseSensitivePaths);
 
                                             // Keep unchanged SourceFiles (preserving SourceFiles.Id) and unchanged Assets;
                                             // upsert incoming handles for modified/added files and prune any removed handles.
@@ -992,6 +1086,8 @@ namespace AssetStudio.Indexing
                                         InsertSourceFilesAndAssets(conn, transaction, projectId, folderPath, scanLookup, orderedHandles, _caseSensitivePaths, reporter.Advance, isAlreadyOrderedByUniqueId: true, isFreshInsert: true);
                                     }
 
+                                    SaveResourceFileManifest(conn, transaction, projectId, resourceSnapshot);
+
                                     if (markIndexingCompleted)
                                     {
                                         var completedFiles = Math.Max(1, scanResult.TotalFiles);
@@ -1006,6 +1102,22 @@ namespace AssetStudio.Indexing
                                             completed: true);
                                         ClearIndexingCheckpointRows(conn, transaction, projectId);
                                     }
+                                    else if (persistSavingStatus)
+                                    {
+                                        var totalFiles = Math.Max(1, scanResult.TotalFiles);
+                                        SaveProjectIndexingState(
+                                            conn,
+                                            transaction,
+                                            projectId,
+                                            "saving_index",
+                                            Math.Max(0, totalFiles - 1),
+                                            totalFiles,
+                                            "Saving index metadata",
+                                            completed: false);
+                                    }
+
+                                    committedGeneration = IncrementCommitGeneration(conn, transaction);
+                                    committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
 
                                     // Remove any prior .idx right before SQLite commit so a crash between commit and
                                     // sidecar publish can never leave a stale .idx paired with updated DB rows.
@@ -1013,6 +1125,7 @@ namespace AssetStudio.Indexing
 
                                     reporter.Report("Committing SQLite transaction", force: true);
                                     transaction.Commit();
+                                    hasCommitted = true;
                                     committedProjectId = projectId;
                                 }
                             }
@@ -1020,6 +1133,7 @@ namespace AssetStudio.Indexing
                             {
                                 SetForeignKeysMode(conn, enabled: true);
                                 SetSynchronousMode(conn, "NORMAL");
+                                SetTempStoreMode(conn, "MEMORY");
                             }
 
                             CacheProjectId(dbPath, folderPath, signature, committedProjectId);
@@ -1028,44 +1142,39 @@ namespace AssetStudio.Indexing
                             TryAnalyzeDatabase(conn, "index cache");
                             reporter.Report("Checkpointing SQLite WAL", force: true);
                             TryCheckpointWalTruncateOrPassive(conn, dbPath, "index cache");
-
-                            reporter.Report("Staging mmap .idx sidecar", force: true);
-                            var stagedOk = MmapProjectIndexSidecar.TryStageSidecar(
-                                idxPath,
-                                signature,
-                                SemanticSchemaVersion,
-                                orderedHandles,
-                                _caseSensitivePaths,
-                                out stagedIdxPath,
-                                out _,
-                                beforeSidecarValidateHook,
-                                isAlreadyNormalizedAndOrdered: true);
-                            reporter.Report("Publishing mmap .idx sidecar cache", force: true);
-                            if (stagedOk)
-                            {
-                                if (!MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
-                                {
-                                    MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                                    Logger.Warning($"Failed to publish verified mmap .idx sidecar for '{folderPath}'; deleted stale sidecar.");
-                                }
-                                else
-                                {
-                                    stagedIdxPath = string.Empty;
-                                }
-                            }
-                            else
-                            {
-                                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                                Logger.Warning($"Post-commit mmap .idx sidecar staging failed for '{folderPath}'; SQLite cache remains valid.");
-                            }
-
-                            MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
-                            reporter.MarkCompleted("SQLite index cache saved");
-                            reporter.Report("SQLite index cache saved", force: true);
-                            Logger.Info($"Saved index cache in SQLite for: {folderPath}");
-                            return true;
                         }
                     }
+
+                    if (orderedHandles.Count > 0)
+                    {
+                        reporter.Report("Staging mmap .idx sidecar", force: true);
+                        var outcome = StageAndPublishSidecarFromHandles(
+                            dbPath,
+                            idxPath,
+                            folderPath,
+                            signature,
+                            committedGeneration,
+                            committedLastIndexedUtcTicks,
+                            orderedHandles,
+                            beforeSidecarValidateHook,
+                            out stagedIdxPath);
+                        reporter.Report("Publishing mmap .idx sidecar cache", force: true);
+                        if (outcome == SidecarPublishOutcome.Published)
+                        {
+                            stagedIdxPath = string.Empty;
+                        }
+                        else if (outcome == SidecarPublishOutcome.Failed)
+                        {
+                            TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
+                            Logger.Warning($"Post-commit mmap .idx sidecar staging/publish failed for '{folderPath}'; SQLite cache remains valid.");
+                        }
+                    }
+
+                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+                    reporter.MarkCompleted("SQLite index cache saved");
+                    reporter.Report("SQLite index cache saved", force: true);
+                    Logger.Info($"Saved index cache in SQLite for: {folderPath}");
+                    return true;
                 }
                 catch (SqliteException ex) when (IsSqliteCorruptionException(ex) && attempt == 0)
                 {
@@ -1074,7 +1183,10 @@ namespace AssetStudio.Indexing
                 }
                 catch (Exception ex)
                 {
-                    MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                    if (hasCommitted)
+                    {
+                        TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                    }
                     RecordClassifiedException("SqliteIndex", dbPath, ex);
                     Logger.Warning($"Failed to save SQLite index cache: {ex.Message}");
                     return false;
@@ -1103,6 +1215,7 @@ namespace AssetStudio.Indexing
             public long LastWriteUtcTicks { get; init; }
             public ulong ContentSampleHash { get; init; }
             public ProjectFileKind FileKind { get; init; }
+            public string DecryptionContextDigest { get; init; } = string.Empty;
         }
 
         internal sealed class IncrementalProjectDeltaPlan
@@ -1112,12 +1225,15 @@ namespace AssetStudio.Indexing
             public bool CanApplyIncremental { get; init; }
             public bool RequiresFullSemanticRebuild { get; init; }
             public double DirtyRatio { get; init; }
+            public bool HasResourceFileChanges => ChangedResourceFilePaths.Count > 0 || HasUnmappedResourceChanges;
+            public bool HasUnmappedResourceChanges { get; init; }
             public List<long> UnchangedSourceFileIds { get; } = new();
             public List<long> DirtySourceFileIds { get; } = new();
             public List<string> UnchangedFilePaths { get; } = new();
             public List<string> FilesToReindex { get; } = new();
             public List<string> DeletedFilePaths { get; } = new();
             public List<string> AffectedSemanticFilePaths { get; } = new();
+            public List<string> ChangedResourceFilePaths { get; } = new();
         }
 
         internal IncrementalProjectDeltaPlan PlanIncrementalDelta(string folderPath, ProjectScanResult newScanResult)
@@ -1168,6 +1284,7 @@ namespace AssetStudio.Indexing
                     }
 
                     var scanLookup = BuildScanFileLookup(folderPath, newScanResult, _caseSensitivePaths);
+                    var resourceSnapshot = BuildResourceFileManifestSnapshot(newScanResult, scanLookup.RootFullPath, _caseSensitivePaths);
                     PartitionStoredSourcesForDelta(
                         folderPath,
                         storedSources,
@@ -1177,16 +1294,41 @@ namespace AssetStudio.Indexing
                         out var dirtyIds,
                         out var dirtyRatio);
 
+                    var changedResourceFiles = DiffResourceFileManifests(
+                        conn,
+                        transaction: null,
+                        projectId.Value,
+                        resourceSnapshot,
+                        out var hasUnmappedResourceBaseline);
+                    var hasUnmappedResourceChanges = hasUnmappedResourceBaseline;
+                    if (changedResourceFiles.Count > 0)
+                    {
+                        ApplyChangedResourceDependencies(
+                            conn,
+                            transaction: null,
+                            projectId.Value,
+                            storedSources,
+                            changedResourceFiles,
+                            unchangedIds,
+                            dirtyIds,
+                            out var unmappedFromDiff);
+                        hasUnmappedResourceChanges |= unmappedFromDiff;
+                        var denominator = Math.Max(1, storedSources.Count);
+                        dirtyRatio = Math.Max(dirtyRatio, (double)(dirtyIds.Count + changedResourceFiles.Count) / denominator);
+                    }
+
                     var plan = new IncrementalProjectDeltaPlan
                     {
                         ProjectId = projectId.Value,
                         PreviousSignature = prevSig,
-                        CanApplyIncremental = unchangedIds.Count > 0,
-                        RequiresFullSemanticRebuild = dirtyRatio > 0.25,
-                        DirtyRatio = dirtyRatio
+                        CanApplyIncremental = unchangedIds.Count > 0 && !hasUnmappedResourceChanges,
+                        RequiresFullSemanticRebuild = dirtyRatio > 0.25 || hasUnmappedResourceChanges,
+                        DirtyRatio = dirtyRatio,
+                        HasUnmappedResourceChanges = hasUnmappedResourceChanges
                     };
                     plan.UnchangedSourceFileIds.AddRange(unchangedIds);
                     plan.DirtySourceFileIds.AddRange(dirtyIds);
+                    plan.ChangedResourceFilePaths.AddRange(changedResourceFiles);
 
                     var seenUnchangedPaths = new HashSet<string>(_pathComparer);
                     var seenStoredRelPaths = new HashSet<string>(_pathComparer);
@@ -1423,7 +1565,8 @@ namespace AssetStudio.Indexing
             IReadOnlySet<string>? reindexedFilePaths,
             AssetIndexArena arena,
             bool markIndexingCompleted = false,
-            Action<int, int, string>? progress = null)
+            Action<int, int, string>? progress = null,
+            bool persistSavingStatus = false)
         {
             ArgumentNullException.ThrowIfNull(deltaPlan);
             ArgumentNullException.ThrowIfNull(scanResult);
@@ -1433,6 +1576,8 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
             var stagedIdxPath = string.Empty;
+            var committedGeneration = 0L;
+            var hasCommitted = false;
             try
             {
                 var prepReporter = new ThrottledProgressReporter(Math.Max(1, arena.Count + Math.Max(1, scanResult.TotalFiles)), progress);
@@ -1450,15 +1595,18 @@ namespace AssetStudio.Indexing
                 var reporter = new ThrottledProgressReporter(totalWork, progress);
 
                 reporter.Report("Waiting for SQLite writer", force: true);
+                long committedLastIndexedUtcTicks;
+                long committedProjectId;
+                var usedBulkRecreate = false;
+                var hasAssets = allOrderedIndices.Length > 0;
                 using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
                     var scanLookup = BuildScanFileLookup(folderPath, scanResult, _caseSensitivePaths);
-                    long committedProjectId;
-                    var usedBulkRecreate = false;
+                    var resourceSnapshot = BuildResourceFileManifestSnapshot(scanResult, scanLookup.RootFullPath, _caseSensitivePaths);
 
-                    SetSynchronousMode(conn, "OFF");
+                    SetTempStoreMode(conn, "FILE");
                     SetForeignKeysMode(conn, enabled: false);
                     try
                     {
@@ -1493,7 +1641,8 @@ namespace AssetStudio.Indexing
                                         requiresFullSemanticClear: false,
                                         skipAssetsAndSourceFilesDelete: true,
                                         skipPreviewDelete: true,
-                                        reportStage: stage => reporter.Report(stage, force: true));
+                                        reportStage: stage => reporter.Report(stage, force: true),
+                                        caseSensitivePaths: _caseSensitivePaths);
                                 }
 
                                 reporter.Report("Resetting index tables (O(1))", force: true);
@@ -1524,7 +1673,8 @@ namespace AssetStudio.Indexing
                                     deltaPlan.DirtySourceFileIds,
                                     preserveSemanticRelations: false,
                                     requiresFullSemanticClear: deltaPlan.RequiresFullSemanticRebuild,
-                                    reportStage: stage => reporter.Report(stage, force: true));
+                                    reportStage: stage => reporter.Report(stage, force: true),
+                                    caseSensitivePaths: _caseSensitivePaths);
 
                                 if (deltaIndices.Length > 0)
                                 {
@@ -1542,6 +1692,8 @@ namespace AssetStudio.Indexing
                                 }
                             }
 
+                            SaveResourceFileManifest(conn, transaction, projectId, resourceSnapshot);
+
                             if (markIndexingCompleted)
                             {
                                 var completedFiles = Math.Max(1, scanResult.TotalFiles);
@@ -1555,44 +1707,37 @@ namespace AssetStudio.Indexing
                                     "Incremental SQLite index cache saved",
                                     completed: true);
                             }
+                            else if (persistSavingStatus)
+                            {
+                                var totalFiles = Math.Max(1, scanResult.TotalFiles);
+                                SaveProjectIndexingState(
+                                    conn,
+                                    transaction,
+                                    projectId,
+                                    "saving_index",
+                                    Math.Max(0, totalFiles - 1),
+                                    totalFiles,
+                                    "Saving index metadata",
+                                    completed: false);
+                            }
 
+                            committedGeneration = IncrementCommitGeneration(conn, transaction);
+                            committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
                             MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                             reporter.Report("Committing incremental SQLite delta", force: true);
                             transaction.Commit();
+                            hasCommitted = true;
                             committedProjectId = projectId;
                         }
                     }
                     finally
                     {
                         SetForeignKeysMode(conn, enabled: true);
-                        SetSynchronousMode(conn, "NORMAL");
+                        SetTempStoreMode(conn, "MEMORY");
                     }
 
                     CacheProjectId(dbPath, folderPath, newSignature, committedProjectId);
                     NotifyDatabaseMutated(dbPath);
-
-                    reporter.Report("Publishing updated .idx sidecar", force: true);
-                    var stagedOk = MmapProjectIndexSidecar.TryStageSidecar(
-                        idxPath,
-                        newSignature,
-                        SemanticSchemaVersion,
-                        arena,
-                        _caseSensitivePaths,
-                        out stagedIdxPath,
-                        beforeValidateHook: null,
-                        preOrderedArenaIndices: allOrderedIndices);
-
-                    if (stagedOk && MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
-                    {
-                        stagedIdxPath = string.Empty;
-                    }
-                    else
-                    {
-                        MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                        Logger.Warning($"Failed to publish incremental mmap .idx sidecar for '{folderPath}'; deleted stale sidecar.");
-                    }
-
-                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
                     reporter.Report("Checkpointing SQLite WAL", force: true);
                     if (usedBulkRecreate)
                     {
@@ -1603,10 +1748,37 @@ namespace AssetStudio.Indexing
                         TryOptimizeDatabase(conn, "incremental index cache");
                     }
                     TryCheckpointWal(conn, "incremental index cache");
-                    reporter.MarkCompleted("Incremental SQLite index cache saved");
-                    reporter.Report("Incremental SQLite index cache saved", force: true);
-                    return true;
                 }
+
+                if (hasAssets)
+                {
+                    reporter.Report("Publishing updated .idx sidecar", force: true);
+                    var outcome = StageAndPublishSidecarFromArena(
+                        dbPath,
+                        idxPath,
+                        folderPath,
+                        newSignature,
+                        committedGeneration,
+                        committedLastIndexedUtcTicks,
+                        arena,
+                        allOrderedIndices,
+                        beforeSidecarValidateHook: null,
+                        out stagedIdxPath);
+                    if (outcome == SidecarPublishOutcome.Published)
+                    {
+                        stagedIdxPath = string.Empty;
+                    }
+                    else if (outcome == SidecarPublishOutcome.Failed)
+                    {
+                        TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
+                        Logger.Warning($"Failed to publish incremental mmap .idx sidecar for '{folderPath}'; deleted stale sidecar.");
+                    }
+                }
+
+                MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+                reporter.MarkCompleted("Incremental SQLite index cache saved");
+                reporter.Report("Incremental SQLite index cache saved", force: true);
+                return true;
             }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
             {
@@ -1617,7 +1789,10 @@ namespace AssetStudio.Indexing
             }
             catch (Exception ex)
             {
-                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                if (hasCommitted)
+                {
+                    TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                }
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
                 Logger.Warning($"Failed to save incremental SQLite index delta: {ex.Message}");
                 return false;
@@ -1642,7 +1817,8 @@ namespace AssetStudio.Indexing
             IReadOnlyCollection<AssetHandle> updatedHandles,
             IReadOnlyCollection<AssetHandle>? allMergedHandles = null,
             bool markIndexingCompleted = false,
-            Action<int, int, string>? progress = null)
+            Action<int, int, string>? progress = null,
+            bool persistSavingStatus = false)
         {
             ArgumentNullException.ThrowIfNull(deltaPlan);
             ArgumentNullException.ThrowIfNull(scanResult);
@@ -1651,6 +1827,8 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
             var stagedIdxPath = string.Empty;
+            var committedGeneration = 0L;
+            var hasCommitted = false;
             try
             {
                 var deltaHandlesList = updatedHandles?.ToList() ?? new List<AssetHandle>();
@@ -1675,15 +1853,18 @@ namespace AssetStudio.Indexing
                 var reporter = new ThrottledProgressReporter(totalWork, progress);
 
                 reporter.Report("Waiting for SQLite writer", force: true);
+                long committedLastIndexedUtcTicks;
+                long committedProjectId;
+                long committedAssetCount;
+                var usedBulkRecreate = false;
                 using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
                     var scanLookup = BuildScanFileLookup(folderPath, scanResult, _caseSensitivePaths);
-                    long committedProjectId;
-                    var usedBulkRecreate = false;
+                    var resourceSnapshot = BuildResourceFileManifestSnapshot(scanResult, scanLookup.RootFullPath, _caseSensitivePaths);
 
-                    SetSynchronousMode(conn, "OFF");
+                    SetTempStoreMode(conn, "FILE");
                     // Disable FK enforcement inside this atomic transaction so deleting dirty SourceFiles
                     // does NOT trigger an O(M * N) full-table scan of unindexed Assets(SourceFileId) for
                     // ON DELETE SET NULL; all dirty Assets/Externals/Scenes/Previews are explicitly deleted here.
@@ -1721,7 +1902,8 @@ namespace AssetStudio.Indexing
                                         requiresFullSemanticClear: false,
                                         skipAssetsAndSourceFilesDelete: true,
                                         skipPreviewDelete: true,
-                                        reportStage: stage => reporter.Report(stage, force: true));
+                                        reportStage: stage => reporter.Report(stage, force: true),
+                                        caseSensitivePaths: _caseSensitivePaths);
                                 }
 
                                 reporter.Report("Resetting index tables (O(1))", force: true);
@@ -1752,7 +1934,8 @@ namespace AssetStudio.Indexing
                                     deltaPlan.DirtySourceFileIds,
                                     preserveSemanticRelations: false,
                                     requiresFullSemanticClear: deltaPlan.RequiresFullSemanticRebuild,
-                                    reportStage: stage => reporter.Report(stage, force: true));
+                                    reportStage: stage => reporter.Report(stage, force: true),
+                                    caseSensitivePaths: _caseSensitivePaths);
 
                                 if (deltaHandlesList.Count > 0)
                                 {
@@ -1768,6 +1951,16 @@ namespace AssetStudio.Indexing
                                 }
                             }
 
+                            SaveResourceFileManifest(conn, transaction, projectId, resourceSnapshot);
+
+                            using (var countCmd = conn.CreateCommand())
+                            {
+                                countCmd.Transaction = transaction;
+                                countCmd.CommandText = "SELECT COUNT(*) FROM Assets WHERE ProjectId = @projectId;";
+                                countCmd.Parameters.AddWithValue("@projectId", projectId);
+                                committedAssetCount = Convert.ToInt64(countCmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
+                            }
+
                             if (markIndexingCompleted)
                             {
                                 var completedFiles = Math.Max(1, scanResult.TotalFiles);
@@ -1778,51 +1971,40 @@ namespace AssetStudio.Indexing
                                     "completed",
                                     completedFiles,
                                     completedFiles,
-                                    "Incremental SQLite index cache saved",
+                                    "SQLite index cache saved",
                                     completed: true);
                             }
+                            else if (persistSavingStatus)
+                            {
+                                var totalFiles = Math.Max(1, scanResult.TotalFiles);
+                                SaveProjectIndexingState(
+                                    conn,
+                                    transaction,
+                                    projectId,
+                                    "saving_index",
+                                    Math.Max(0, totalFiles - 1),
+                                    totalFiles,
+                                    "Saving index metadata",
+                                    completed: false);
+                            }
 
+                            committedGeneration = IncrementCommitGeneration(conn, transaction);
+                            committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
                             MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                             reporter.Report("Committing incremental SQLite delta", force: true);
                             transaction.Commit();
+                            hasCommitted = true;
                             committedProjectId = projectId;
                         }
                     }
                     finally
                     {
                         SetForeignKeysMode(conn, enabled: true);
-                        SetSynchronousMode(conn, "NORMAL");
+                        SetTempStoreMode(conn, "MEMORY");
                     }
 
                     CacheProjectId(dbPath, folderPath, newSignature, committedProjectId);
                     NotifyDatabaseMutated(dbPath);
-
-                    reporter.Report("Publishing updated .idx sidecar", force: true);
-                    var mergedHandlesForSidecar = preOrderedMergedHandles
-                        ?? allMergedHandles
-                        ?? LoadAssetHandlesForProject(conn, committedProjectId, out _);
-                    var stagedOk = MmapProjectIndexSidecar.TryStageSidecar(
-                        idxPath,
-                        newSignature,
-                        SemanticSchemaVersion,
-                        mergedHandlesForSidecar,
-                        _caseSensitivePaths,
-                        out stagedIdxPath,
-                        out _,
-                        beforeValidateHook: null,
-                        isAlreadyNormalizedAndOrdered: preOrderedMergedHandles != null);
-
-                    if (stagedOk && MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
-                    {
-                        stagedIdxPath = string.Empty;
-                    }
-                    else
-                    {
-                        MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                        Logger.Warning($"Failed to publish incremental mmap .idx sidecar for '{folderPath}'; deleted stale sidecar.");
-                    }
-
-                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
                     reporter.Report("Checkpointing SQLite WAL", force: true);
                     if (usedBulkRecreate)
                     {
@@ -1833,10 +2015,67 @@ namespace AssetStudio.Indexing
                         TryOptimizeDatabase(conn, "incremental index cache");
                     }
                     TryCheckpointWal(conn, "incremental index cache");
-                    reporter.MarkCompleted("Incremental SQLite index cache saved");
-                    reporter.Report("Incremental SQLite index cache saved", force: true);
-                    return true;
                 }
+
+                if (committedAssetCount > 0)
+                {
+                    reporter.Report("Publishing updated .idx sidecar", force: true);
+                    SidecarPublishOutcome outcome;
+                    if (preOrderedMergedHandles != null)
+                    {
+                        outcome = StageAndPublishSidecarFromHandles(
+                            dbPath,
+                            idxPath,
+                            folderPath,
+                            newSignature,
+                            committedGeneration,
+                            committedLastIndexedUtcTicks,
+                            preOrderedMergedHandles,
+                            beforeSidecarValidateHook: null,
+                            out stagedIdxPath);
+                    }
+                    else if (allMergedHandles != null)
+                    {
+                        var normalizedMerged = MmapProjectIndexSidecar.NormalizeAndDeduplicateHandles(allMergedHandles);
+                        outcome = StageAndPublishSidecarFromHandles(
+                            dbPath,
+                            idxPath,
+                            folderPath,
+                            newSignature,
+                            committedGeneration,
+                            committedLastIndexedUtcTicks,
+                            normalizedMerged,
+                            beforeSidecarValidateHook: null,
+                            out stagedIdxPath);
+                    }
+                    else
+                    {
+                        outcome = StageAndPublishSidecarFromSqlite(
+                            dbPath,
+                            idxPath,
+                            folderPath,
+                            newSignature,
+                            committedProjectId,
+                            committedGeneration,
+                            committedLastIndexedUtcTicks,
+                            out stagedIdxPath);
+                    }
+
+                    if (outcome == SidecarPublishOutcome.Published)
+                    {
+                        stagedIdxPath = string.Empty;
+                    }
+                    else if (outcome == SidecarPublishOutcome.Failed)
+                    {
+                        TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
+                        Logger.Warning($"Failed to publish incremental mmap .idx sidecar for '{folderPath}'; deleted stale sidecar.");
+                    }
+                }
+
+                MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+                reporter.MarkCompleted("Incremental SQLite index cache saved");
+                reporter.Report("Incremental SQLite index cache saved", force: true);
+                return true;
             }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
             {
@@ -1847,7 +2086,10 @@ namespace AssetStudio.Indexing
             }
             catch (Exception ex)
             {
-                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                if (hasCommitted)
+                {
+                    TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                }
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
                 Logger.Warning($"Failed to save incremental SQLite index delta: {ex.Message}");
                 return false;
@@ -2029,6 +2271,8 @@ namespace AssetStudio.Indexing
             var tables = preserveSemanticRelations
                 ? new[]
                 {
+                    "Scene3DLayoutCache",
+                    "SceneHierarchyCache",
                     "Scenes",
                     "SourceFileExternals",
                     "Assets",
@@ -2036,6 +2280,8 @@ namespace AssetStudio.Indexing
                 }
                 : new[]
                 {
+                    "Scene3DLayoutCache",
+                    "SceneHierarchyCache",
                     "Scenes",
                     "SourceFileExternals",
                     "AnimationClipTargets",
@@ -2067,15 +2313,18 @@ namespace AssetStudio.Indexing
         {
             public ScanFileLookup(
                 string rootFullPath,
+                string decryptionContextDigest,
                 Dictionary<string, (ScannedFileInfo File, string RelativePath)> byFullKey,
                 Dictionary<string, (ScannedFileInfo File, string RelativePath)> byRelativeKey)
             {
                 RootFullPath = rootFullPath;
+                DecryptionContextDigest = decryptionContextDigest;
                 ByFullKey = byFullKey;
                 ByRelativeKey = byRelativeKey;
             }
 
             public string RootFullPath { get; }
+            public string DecryptionContextDigest { get; }
             public Dictionary<string, (ScannedFileInfo File, string RelativePath)> ByFullKey { get; }
             public Dictionary<string, (ScannedFileInfo File, string RelativePath)> ByRelativeKey { get; }
         }
@@ -2106,7 +2355,7 @@ namespace AssetStudio.Indexing
                 byRelativeKey[relLookupKey] = (file, relNormalized);
             }
 
-            return new ScanFileLookup(rootFull, byFullKey, byRelativeKey);
+            return new ScanFileLookup(rootFull, scanResult.DecryptionContextDigest ?? string.Empty, byFullKey, byRelativeKey);
         }
 
         private static bool TryResolveScanFileMetadata(
@@ -2151,7 +2400,7 @@ namespace AssetStudio.Indexing
             using var cmd = conn.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = @"
-                SELECT Id, SerializedFileName, OriginalPath, RelativePath, FileSize, LastWriteUtcTicks, ContentSampleHash, FileKind
+                SELECT Id, SerializedFileName, OriginalPath, RelativePath, FileSize, LastWriteUtcTicks, ContentSampleHash, FileKind, DecryptionContextDigest
                 FROM SourceFiles
                 WHERE ProjectId = @projectId";
             cmd.Parameters.AddWithValue("@projectId", projectId);
@@ -2167,7 +2416,8 @@ namespace AssetStudio.Indexing
                     FileSize = reader.IsDBNull(4) ? 0L : reader.GetInt64(4),
                     LastWriteUtcTicks = reader.IsDBNull(5) ? 0L : reader.GetInt64(5),
                     ContentSampleHash = reader.IsDBNull(6) ? 0UL : unchecked((ulong)reader.GetInt64(6)),
-                    FileKind = reader.IsDBNull(7) ? ProjectFileKind.Other : (ProjectFileKind)reader.GetInt32(7)
+                    FileKind = reader.IsDBNull(7) ? ProjectFileKind.Other : (ProjectFileKind)reader.GetInt32(7),
+                    DecryptionContextDigest = reader.IsDBNull(8) ? string.Empty : reader.GetString(8)
                 });
             }
 
@@ -2227,7 +2477,11 @@ namespace AssetStudio.Indexing
                     && current.File.Size == src.FileSize
                     && current.File.LastWriteTimeUtcTicks == src.LastWriteUtcTicks
                     && current.File.ContentSampleHash == src.ContentSampleHash
-                    && current.File.Kind == src.FileKind)
+                    && current.File.Kind == src.FileKind
+                    && string.Equals(
+                        src.DecryptionContextDigest ?? string.Empty,
+                        BuildSourceDecryptionDigest(scanLookup.DecryptionContextDigest, current.File.AppliedDecryptionProvider),
+                        StringComparison.Ordinal))
                 {
                     unchangedSourceIds.Add(src.Id);
                     matchedScanRelKeys.Add(relKey);
@@ -2320,36 +2574,15 @@ namespace AssetStudio.Indexing
                 return;
             }
 
-            var dirtySet = new HashSet<long>(dirtySourceIds);
-            var dirtyFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var dirtyPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var sourceById = new Dictionary<long, StoredSourceFileEntry>(storedSources.Count);
             for (var i = 0; i < storedSources.Count; i++)
             {
                 var src = storedSources[i];
                 sourceById[src.Id] = src;
-                if (dirtySet.Contains(src.Id))
-                {
-                    if (!string.IsNullOrEmpty(src.SerializedFileName))
-                    {
-                        dirtyFileNames.Add(src.SerializedFileName);
-                    }
-                    if (!string.IsNullOrEmpty(src.OriginalPath))
-                    {
-                        dirtyPaths.Add(src.OriginalPath);
-                    }
-                    if (!string.IsNullOrEmpty(src.RelativePath))
-                    {
-                        dirtyPaths.Add(src.RelativePath);
-                    }
-                }
             }
 
-            if (dirtyFileNames.Count == 0 && dirtyPaths.Count == 0)
-            {
-                return;
-            }
-
+            var reverseByExtName = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+            var reverseByExtPath = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 using var cmd = conn.CreateCommand();
@@ -2362,33 +2595,99 @@ namespace AssetStudio.Indexing
                 while (reader.Read())
                 {
                     var srcId = reader.GetInt64(0);
-                    if (!unchangedSourceIds.Contains(srcId))
+                    if (!sourceById.ContainsKey(srcId))
                     {
                         continue;
                     }
 
                     var extName = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                    var extPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-                    var referencesDirty = (!string.IsNullOrEmpty(extName) && dirtyFileNames.Contains(extName))
-                        || (!string.IsNullOrEmpty(extPath) && dirtyPaths.Contains(extPath));
-                    if (referencesDirty
-                        && sourceById.TryGetValue(srcId, out var dependentSrc)
-                        && !string.IsNullOrWhiteSpace(dependentSrc.OriginalPath)
-                        && seenAffectedPaths.Add(dependentSrc.OriginalPath))
+                    if (!string.IsNullOrEmpty(extName))
                     {
-                        affectedPaths.Add(dependentSrc.OriginalPath);
+                        if (!reverseByExtName.TryGetValue(extName, out var list))
+                        {
+                            list = new List<long>();
+                            reverseByExtName[extName] = list;
+                        }
+                        list.Add(srcId);
+                    }
+
+                    var extPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                    if (!string.IsNullOrEmpty(extPath))
+                    {
+                        if (!reverseByExtPath.TryGetValue(extPath, out var list))
+                        {
+                            list = new List<long>();
+                            reverseByExtPath[extPath] = list;
+                        }
+                        list.Add(srcId);
                     }
                 }
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode == 1)
             {
-                // Older DB without SourceFileExternals; safely skip dependent path collection.
+                return;
             }
             catch (SqliteException ex)
             {
                 var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: conn.DataSource);
                 Logger.Warning(
                     $"[{classified.Code}] Failed to query SourceFileExternals for dependent paths: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                return;
+            }
+
+            if (reverseByExtName.Count == 0 && reverseByExtPath.Count == 0)
+            {
+                return;
+            }
+
+            var visited = new HashSet<long>(dirtySourceIds.Count);
+            var queue = new Queue<long>(dirtySourceIds.Count);
+            for (var i = 0; i < dirtySourceIds.Count; i++)
+            {
+                var id = dirtySourceIds[i];
+                if (visited.Add(id))
+                {
+                    queue.Enqueue(id);
+                }
+            }
+
+            while (queue.Count > 0)
+            {
+                var currentId = queue.Dequeue();
+                if (!sourceById.TryGetValue(currentId, out var currentSrc))
+                {
+                    continue;
+                }
+
+                EnqueueMatchingDependents(reverseByExtName, currentSrc.SerializedFileName);
+                EnqueueMatchingDependents(reverseByExtPath, currentSrc.OriginalPath);
+                EnqueueMatchingDependents(reverseByExtPath, currentSrc.RelativePath);
+            }
+
+            void EnqueueMatchingDependents(Dictionary<string, List<long>> map, string key)
+            {
+                if (string.IsNullOrEmpty(key) || !map.TryGetValue(key, out var dependents))
+                {
+                    return;
+                }
+
+                for (var i = 0; i < dependents.Count; i++)
+                {
+                    var depId = dependents[i];
+                    if (!visited.Add(depId))
+                    {
+                        continue;
+                    }
+
+                    queue.Enqueue(depId);
+                    if (unchangedSourceIds.Contains(depId)
+                        && sourceById.TryGetValue(depId, out var dependentSrc)
+                        && !string.IsNullOrWhiteSpace(dependentSrc.OriginalPath)
+                        && seenAffectedPaths.Add(dependentSrc.OriginalPath))
+                    {
+                        affectedPaths.Add(dependentSrc.OriginalPath);
+                    }
+                }
             }
         }
 
@@ -2427,6 +2726,7 @@ namespace AssetStudio.Indexing
                 insertCmd.Transaction = transaction;
                 insertCmd.CommandText = "INSERT OR IGNORE INTO temp._delta_dirty_preview_sources (Id) VALUES (@id);";
                 var pId = insertCmd.Parameters.Add("@id", SqliteType.Integer);
+                insertCmd.Prepare();
                 foreach (var id in dirtySourceIds)
                 {
                     pId.Value = id;
@@ -2461,7 +2761,8 @@ namespace AssetStudio.Indexing
             bool requiresFullSemanticClear,
             bool skipAssetsAndSourceFilesDelete = false,
             bool skipPreviewDelete = false,
-            Action<string>? reportStage = null)
+            Action<string>? reportStage = null,
+            bool caseSensitivePaths = false)
         {
             if (dirtySourceIds.Count == 0 && (!requiresFullSemanticClear || preserveSemanticRelations))
             {
@@ -2475,6 +2776,8 @@ namespace AssetStudio.Indexing
                 && !requiresFullSemanticClear
                 && dirtySourceIds.Count > 0
                 && HasAnySemanticRelationRows(conn, transaction, projectId);
+            var needsSemanticSourceClosure = dirtySourceIds.Count > 0
+                && (needsTargetedSemanticCleanup || !skipAssetsAndSourceFilesDelete);
 
             using (var setupCmd = conn.CreateCommand())
             {
@@ -2482,10 +2785,14 @@ namespace AssetStudio.Indexing
                 setupCmd.CommandText = @"
                     CREATE TEMP TABLE IF NOT EXISTS _delta_dirty_sources (Id INTEGER PRIMARY KEY);
                     CREATE TEMP TABLE IF NOT EXISTS _delta_semantic_sources (Id INTEGER PRIMARY KEY);
+                    CREATE TEMP TABLE IF NOT EXISTS _delta_frontier_sources (Id INTEGER PRIMARY KEY);
+                    CREATE TEMP TABLE IF NOT EXISTS _delta_next_sources (Id INTEGER PRIMARY KEY);
                     CREATE TEMP TABLE IF NOT EXISTS _delta_dirty_assets (UniqueID TEXT PRIMARY KEY) WITHOUT ROWID;
                     CREATE TEMP TABLE IF NOT EXISTS _delta_semantic_assets (UniqueID TEXT PRIMARY KEY) WITHOUT ROWID;
                     DELETE FROM temp._delta_dirty_sources;
                     DELETE FROM temp._delta_semantic_sources;
+                    DELETE FROM temp._delta_frontier_sources;
+                    DELETE FROM temp._delta_next_sources;
                     DELETE FROM temp._delta_dirty_assets;
                     DELETE FROM temp._delta_semantic_assets;";
                 setupCmd.ExecuteNonQuery();
@@ -2500,6 +2807,7 @@ namespace AssetStudio.Indexing
                         insertSrcCmd.Transaction = transaction;
                         insertSrcCmd.CommandText = "INSERT OR IGNORE INTO temp._delta_dirty_sources (Id) VALUES (@id);";
                         var pId = insertSrcCmd.Parameters.Add("@id", SqliteType.Integer);
+                        insertSrcCmd.Prepare();
                         foreach (var id in dirtySourceIds)
                         {
                             pId.Value = id;
@@ -2523,35 +2831,101 @@ namespace AssetStudio.Indexing
                         collectDirtyCmd.ExecuteNonQuery();
                     }
 
-                    if (needsTargetedSemanticCleanup)
+                    if (needsSemanticSourceClosure)
                     {
                         reportStage?.Invoke("Collecting affected semantic relations");
-                        using var collectSemCmd = conn.CreateCommand();
-                        collectSemCmd.Transaction = transaction;
-                        collectSemCmd.CommandText = @"
-                            INSERT OR IGNORE INTO temp._delta_semantic_sources (Id)
-                            SELECT Id FROM temp._delta_dirty_sources;
+                        using (var seedCmd = conn.CreateCommand())
+                        {
+                            seedCmd.Transaction = transaction;
+                            seedCmd.CommandText = @"
+                                INSERT OR IGNORE INTO temp._delta_semantic_sources (Id)
+                                SELECT Id FROM temp._delta_dirty_sources;
+                                INSERT OR IGNORE INTO temp._delta_frontier_sources (Id)
+                                SELECT Id FROM temp._delta_dirty_sources;";
+                            seedCmd.ExecuteNonQuery();
+                        }
 
-                            -- Include unchanged SourceFiles that reference any dirty source file via m_Externals.
-                            INSERT OR IGNORE INTO temp._delta_semantic_sources (Id)
-                            SELECT DISTINCT ext.SourceFileId
-                            FROM SourceFileExternals ext
-                            JOIN SourceFiles dirty
-                              ON dirty.ProjectId = @projectId
-                             AND dirty.Id IN (SELECT Id FROM temp._delta_dirty_sources)
-                            WHERE ext.ProjectId = @projectId
-                              AND (
-                                  (ext.ExternalFileName <> '' AND ext.ExternalFileName = dirty.SerializedFileName)
-                                  OR (ext.ExternalPathName <> '' AND (ext.ExternalPathName = dirty.OriginalPath OR ext.ExternalPathName = dirty.RelativePath))
-                              );
+                        var pathCollation = caseSensitivePaths ? string.Empty : " COLLATE NOCASE";
+                        using (var expandCmd = conn.CreateCommand())
+                        using (var advanceCmd = conn.CreateCommand())
+                        {
+                            expandCmd.Transaction = transaction;
+                            expandCmd.CommandText = $@"
+                                DELETE FROM temp._delta_next_sources;
+                                INSERT OR IGNORE INTO temp._delta_next_sources (Id)
+                                SELECT ext.SourceFileId
+                                FROM temp._delta_frontier_sources f
+                                JOIN SourceFiles src
+                                  ON src.ProjectId = @projectId
+                                 AND src.Id = f.Id
+                                JOIN SourceFileExternals ext
+                                  ON ext.ProjectId = @projectId
+                                 AND ext.ExternalFileName <> ''
+                                 AND ext.ExternalFileName = src.SerializedFileName COLLATE NOCASE
+                                LEFT JOIN temp._delta_semantic_sources seen
+                                  ON seen.Id = ext.SourceFileId
+                                WHERE src.SerializedFileName <> ''
+                                  AND seen.Id IS NULL
+                                UNION
+                                SELECT ext.SourceFileId
+                                FROM temp._delta_frontier_sources f
+                                JOIN SourceFiles src
+                                  ON src.ProjectId = @projectId
+                                 AND src.Id = f.Id
+                                JOIN SourceFileExternals ext
+                                  ON ext.ProjectId = @projectId
+                                 AND ext.ExternalPathName <> ''
+                                 AND (
+                                     (src.OriginalPath <> '' AND ext.ExternalPathName = src.OriginalPath{pathCollation})
+                                     OR (src.RelativePath <> '' AND ext.ExternalPathName = src.RelativePath{pathCollation})
+                                 )
+                                LEFT JOIN temp._delta_semantic_sources seen
+                                  ON seen.Id = ext.SourceFileId
+                                WHERE seen.Id IS NULL;";
+                            expandCmd.Parameters.AddWithValue("@projectId", projectId);
 
-                            INSERT OR IGNORE INTO temp._delta_semantic_assets (UniqueID)
-                            SELECT UniqueID
-                            FROM Assets
-                            WHERE ProjectId = @projectId
-                              AND SourceFileId IN (SELECT Id FROM temp._delta_semantic_sources);";
-                        collectSemCmd.Parameters.AddWithValue("@projectId", projectId);
-                        collectSemCmd.ExecuteNonQuery();
+                            advanceCmd.Transaction = transaction;
+                            advanceCmd.CommandText = @"
+                                INSERT OR IGNORE INTO temp._delta_semantic_sources (Id)
+                                SELECT Id FROM temp._delta_next_sources;
+                                DELETE FROM temp._delta_frontier_sources;
+                                INSERT OR IGNORE INTO temp._delta_frontier_sources (Id)
+                                SELECT Id FROM temp._delta_next_sources;";
+
+                            try
+                            {
+                                expandCmd.Prepare();
+                                advanceCmd.Prepare();
+                                while (true)
+                                {
+                                    var added = expandCmd.ExecuteNonQuery();
+                                    if (added <= 0)
+                                    {
+                                        break;
+                                    }
+
+                                    advanceCmd.ExecuteNonQuery();
+                                }
+                            }
+                            catch (SqliteException ex) when (ex.SqliteErrorCode == 1)
+                            {
+                                // Older DB without SourceFileExternals; keep direct dirty set only.
+                            }
+                        }
+
+                        if (needsTargetedSemanticCleanup)
+                        {
+                            using var collectSemAssetsCmd = conn.CreateCommand();
+                            collectSemAssetsCmd.Transaction = transaction;
+                            collectSemAssetsCmd.CommandText = @"
+                                INSERT OR IGNORE INTO temp._delta_semantic_assets (UniqueID)
+                                SELECT UniqueID
+                                FROM Assets
+                                WHERE ProjectId = @projectId
+                                  AND SourceFileId IN (SELECT Id FROM temp._delta_semantic_sources);";
+                            collectSemAssetsCmd.Parameters.AddWithValue("@projectId", projectId);
+                            collectSemAssetsCmd.ExecuteNonQuery();
+                        }
                     }
 
                     // 1. Delete dirty PreviewCacheEntries (preserving valid entries for unchanged bundles!)
@@ -2567,7 +2941,7 @@ namespace AssetStudio.Indexing
                         delPrevCmd.ExecuteNonQuery();
                     }
 
-                    // 2. Delete dirty SourceFileExternals, Scenes, and Scene caches
+                    // Delete direct dirty externals/scenes and invalidate scene caches for dirty + transitive dependents.
                     if (!skipAssetsAndSourceFilesDelete)
                     {
                         using var delDirectCmd = conn.CreateCommand();
@@ -2576,20 +2950,21 @@ namespace AssetStudio.Indexing
                             DELETE FROM SceneHierarchyCache
                             WHERE ProjectId = @projectId
                               AND (
-                                  SerializedFileName IN (
+                                  (SerializedFileName <> '' AND SerializedFileName IN (
                                       SELECT SerializedFileName FROM SourceFiles
                                       WHERE ProjectId = @projectId
-                                        AND Id IN (SELECT Id FROM temp._delta_dirty_sources)
-                                  )
+                                        AND Id IN (SELECT Id FROM temp._delta_semantic_sources)
+                                        AND SerializedFileName <> ''
+                                  ))
                                   OR SceneKey IN (
                                       SELECT ScenePath FROM Scenes
                                       WHERE ProjectId = @projectId
-                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_dirty_sources)
+                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_semantic_sources)
                                   )
                                   OR SceneKey IN (
                                       SELECT ContainerKey FROM Scenes
                                       WHERE ProjectId = @projectId
-                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_dirty_sources)
+                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_semantic_sources)
                                         AND ContainerKey <> ''
                                   )
                               );
@@ -2600,12 +2975,12 @@ namespace AssetStudio.Indexing
                                   SceneKey IN (
                                       SELECT ScenePath FROM Scenes
                                       WHERE ProjectId = @projectId
-                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_dirty_sources)
+                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_semantic_sources)
                                   )
                                   OR SceneKey IN (
                                       SELECT ContainerKey FROM Scenes
                                       WHERE ProjectId = @projectId
-                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_dirty_sources)
+                                        AND EntrySourceFileId IN (SELECT Id FROM temp._delta_semantic_sources)
                                         AND ContainerKey <> ''
                                   )
                               );
@@ -2702,10 +3077,12 @@ namespace AssetStudio.Indexing
                                 OR CompositeAssetUniqueID IN (
                                     SELECT CompositeAssetUniqueID FROM CompositeAssets
                                     WHERE ProjectId = @projectId
+                                      AND SourceFileName <> ''
                                       AND SourceFileName IN (
                                           SELECT SerializedFileName FROM SourceFiles
                                           WHERE ProjectId = @projectId
                                             AND Id IN (SELECT Id FROM temp._delta_semantic_sources)
+                                            AND SerializedFileName <> ''
                                       )
                                 ));
 
@@ -2713,11 +3090,12 @@ namespace AssetStudio.Indexing
                             WHERE ProjectId = @projectId
                               AND (CompositeAssetUniqueID IN (SELECT UniqueID FROM temp._delta_semantic_assets)
                                 OR RootGameObjectAssetUniqueID IN (SELECT UniqueID FROM temp._delta_semantic_assets)
-                                OR SourceFileName IN (
+                                OR (SourceFileName <> '' AND SourceFileName IN (
                                     SELECT SerializedFileName FROM SourceFiles
                                     WHERE ProjectId = @projectId
                                       AND Id IN (SELECT Id FROM temp._delta_semantic_sources)
-                                ));
+                                      AND SerializedFileName <> ''
+                                )));
 
                             DELETE FROM ModelGroupMeshes
                             WHERE ProjectId = @projectId
@@ -2726,10 +3104,12 @@ namespace AssetStudio.Indexing
                                 OR GroupAssetUniqueID IN (
                                     SELECT GroupAssetUniqueID FROM ModelGroups
                                     WHERE ProjectId = @projectId
+                                      AND SourceFileName <> ''
                                       AND SourceFileName IN (
                                           SELECT SerializedFileName FROM SourceFiles
                                           WHERE ProjectId = @projectId
                                             AND Id IN (SELECT Id FROM temp._delta_semantic_sources)
+                                            AND SerializedFileName <> ''
                                       )
                                 ));
 
@@ -2737,11 +3117,12 @@ namespace AssetStudio.Indexing
                             WHERE ProjectId = @projectId
                               AND (GroupAssetUniqueID IN (SELECT UniqueID FROM temp._delta_semantic_assets)
                                 OR RootGameObjectAssetUniqueID IN (SELECT UniqueID FROM temp._delta_semantic_assets)
-                                OR SourceFileName IN (
+                                OR (SourceFileName <> '' AND SourceFileName IN (
                                     SELECT SerializedFileName FROM SourceFiles
                                     WHERE ProjectId = @projectId
                                       AND Id IN (SELECT Id FROM temp._delta_semantic_sources)
-                                ));
+                                      AND SerializedFileName <> ''
+                                )));
 
                             DELETE FROM AnimationClipTargets
                             WHERE ProjectId = @projectId
@@ -2778,6 +3159,8 @@ namespace AssetStudio.Indexing
                 dropCmd.CommandText = @"
                     DROP TABLE IF EXISTS temp._delta_semantic_assets;
                     DROP TABLE IF EXISTS temp._delta_dirty_assets;
+                    DROP TABLE IF EXISTS temp._delta_next_sources;
+                    DROP TABLE IF EXISTS temp._delta_frontier_sources;
                     DROP TABLE IF EXISTS temp._delta_semantic_sources;
                     DROP TABLE IF EXISTS temp._delta_dirty_sources;";
                 dropCmd.ExecuteNonQuery();
@@ -3031,10 +3414,10 @@ namespace AssetStudio.Indexing
                 upsertSourceCmd.CommandText = @"
                     INSERT INTO SourceFiles (
                         ProjectId, SerializedFileName, OriginalPath, UnityVersion, ObjectCount,
-                        RelativePath, FileSize, LastWriteUtcTicks, ContentSampleHash, FileKind)
+                        RelativePath, FileSize, LastWriteUtcTicks, ContentSampleHash, FileKind, DecryptionContextDigest)
                     VALUES (
                         @projectId, @serializedFileName, @originalPath, '', @objectCount,
-                        @relativePath, @fileSize, @lastWriteUtcTicks, @contentSampleHash, @fileKind)
+                        @relativePath, @fileSize, @lastWriteUtcTicks, @contentSampleHash, @fileKind, @decryptionContextDigest)
                     ON CONFLICT(ProjectId, SerializedFileName, OriginalPath)
                     DO UPDATE SET
                         ObjectCount = excluded.ObjectCount,
@@ -3043,7 +3426,8 @@ namespace AssetStudio.Indexing
                         FileSize = excluded.FileSize,
                         LastWriteUtcTicks = excluded.LastWriteUtcTicks,
                         ContentSampleHash = excluded.ContentSampleHash,
-                        FileKind = excluded.FileKind
+                        FileKind = excluded.FileKind,
+                        DecryptionContextDigest = excluded.DecryptionContextDigest
                     RETURNING Id";
                 var pSrcProjectId = upsertSourceCmd.Parameters.Add("@projectId", SqliteType.Integer);
                 var pSerializedFileName = upsertSourceCmd.Parameters.Add("@serializedFileName", SqliteType.Text);
@@ -3054,6 +3438,8 @@ namespace AssetStudio.Indexing
                 var pLastWriteTicks = upsertSourceCmd.Parameters.Add("@lastWriteUtcTicks", SqliteType.Integer);
                 var pSampleHash = upsertSourceCmd.Parameters.Add("@contentSampleHash", SqliteType.Integer);
                 var pFileKind = upsertSourceCmd.Parameters.Add("@fileKind", SqliteType.Integer);
+                var pDecryptDigest = upsertSourceCmd.Parameters.Add("@decryptionContextDigest", SqliteType.Text);
+                upsertSourceCmd.Prepare();
                 pSrcProjectId.Value = projectId;
 
                 for (var i = 0; i < sourceList.Count; i++)
@@ -3070,6 +3456,7 @@ namespace AssetStudio.Indexing
                         pLastWriteTicks.Value = scanned.LastWriteTimeUtcTicks;
                         pSampleHash.Value = unchecked((long)scanned.ContentSampleHash);
                         pFileKind.Value = (int)scanned.Kind;
+                        pDecryptDigest.Value = BuildSourceDecryptionDigest(scanLookup.DecryptionContextDigest, scanned.AppliedDecryptionProvider);
                     }
                     else
                     {
@@ -3078,6 +3465,7 @@ namespace AssetStudio.Indexing
                         pLastWriteTicks.Value = 0L;
                         pSampleHash.Value = 0L;
                         pFileKind.Value = (int)ProjectFileKind.Other;
+                        pDecryptDigest.Value = scanLookup.DecryptionContextDigest;
                     }
 
                     var id = upsertSourceCmd.ExecuteScalar();
@@ -3091,28 +3479,22 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            var sourceFileIdByOrigin = new object[originToSourceKey.Length];
+            var sourceFileIdByOrigin = new long[originToSourceKey.Length];
+            var hasSourceFileIdByOrigin = new bool[originToSourceKey.Length];
             for (var o = 0; o < originToSourceKey.Length; o++)
             {
                 if (originHasSourceKey[o] && sourceFileIds.TryGetValue(originToSourceKey[o], out var sfId))
                 {
                     sourceFileIdByOrigin[o] = sfId;
-                }
-                else
-                {
-                    sourceFileIdByOrigin[o] = DBNull.Value;
+                    hasSourceFileIdByOrigin[o] = true;
                 }
             }
 
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = isFreshInsert
-                ? @"
-                    INSERT OR REPLACE INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize)
-                    VALUES (@projectId, @sourceFileId, @uniqueId, @name, @type, @container, @pathId, @byteStart, @byteSize)"
-                : @"
-                    INSERT INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize)
-                    VALUES (@projectId, @sourceFileId, @uniqueId, @name, @type, @container, @pathId, @byteStart, @byteSize)
+            var db = GetRawHandle(conn);
+            var insertSql = isFreshInsert
+                ? "INSERT INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
+                : @"INSERT INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                     ON CONFLICT(ProjectId, UniqueID)
                     DO UPDATE SET
                         SourceFileId = excluded.SourceFileId,
@@ -3121,28 +3503,24 @@ namespace AssetStudio.Indexing
                         Container = excluded.Container,
                         PathID = excluded.PathID,
                         ByteStart = excluded.ByteStart,
-                        ByteSize = excluded.ByteSize";
+                        ByteSize = excluded.ByteSize;";
+            using var stmt = PrepareRawStatement(db, insertSql);
+            BindInt64Raw(db, stmt, 1, projectId);
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pSourceFileId = cmd.Parameters.Add("@sourceFileId", SqliteType.Integer);
-            var pUniqueId = cmd.Parameters.Add("@uniqueId", SqliteType.Text);
-            var pName = cmd.Parameters.Add("@name", SqliteType.Text);
-            var pType = cmd.Parameters.Add("@type", SqliteType.Integer);
-            var pContainer = cmd.Parameters.Add("@container", SqliteType.Text);
-            var pPathId = cmd.Parameters.Add("@pathId", SqliteType.Integer);
-            var pByteStart = cmd.Parameters.Add("@byteStart", SqliteType.Integer);
-            var pByteSize = cmd.Parameters.Add("@byteSize", SqliteType.Integer);
-
-            pProjectId.Value = projectId;
+            string? lastBoundName = null;
+            string? lastBoundContainer = null;
+            var lastBoundOriginId = -1;
             var nameCache = System.Buffers.ArrayPool<CachedNameStringSlot>.Shared.Rent(4096);
             var containerCache = System.Buffers.ArrayPool<CachedContainerStringSlot>.Shared.Rent(4096);
             try
             {
-                const int batchSize = 4096;
+                var batchSizer = new AdaptiveWriteBatchSizer();
                 var assetRowIndex = 0;
-                for (var start = 0; start < orderedIndices.Length; start += batchSize)
+                for (var start = 0; start < orderedIndices.Length;)
                 {
+                    var batchSize = Math.Max(1, batchSizer.CurrentBatchSize);
                     var end = Math.Min(orderedIndices.Length, start + batchSize);
+                    var batchStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                     arena.ExecuteReadLocked(0, (view, _) =>
                     {
                         for (var i = start; i < end; i++)
@@ -3192,21 +3570,33 @@ namespace AssetStudio.Indexing
                                 }
                             }
 
-                            pSourceFileId.Value = (uint)rec.OriginId < (uint)sourceFileIdByOrigin.Length
-                                ? sourceFileIdByOrigin[rec.OriginId]
-                                : DBNull.Value;
-                            pUniqueId.Value = view.GetUniqueId(idx);
-                            pName.Value = name;
-                            pType.Value = (int)rec.ClassId;
-                            pContainer.Value = container;
-                            pPathId.Value = rec.PathId;
-                            pByteStart.Value = rec.ByteStart;
-                            pByteSize.Value = rec.ByteSize;
-                            cmd.ExecuteNonQuery();
+                            if (rec.OriginId != lastBoundOriginId)
+                            {
+                                lastBoundOriginId = rec.OriginId;
+                                if ((uint)rec.OriginId < (uint)hasSourceFileIdByOrigin.Length && hasSourceFileIdByOrigin[rec.OriginId])
+                                {
+                                    BindInt64Raw(db, stmt, 2, sourceFileIdByOrigin[rec.OriginId]);
+                                }
+                                else
+                                {
+                                    BindNullRaw(db, stmt, 2);
+                                }
+                            }
+
+                            BindTextRaw(db, stmt, 3, view.GetUniqueId(idx));
+                            BindTextIfChanged(db, stmt, 4, name, ref lastBoundName);
+                            BindIntRaw(db, stmt, 5, (int)rec.ClassId);
+                            BindTextIfChanged(db, stmt, 6, container, ref lastBoundContainer);
+                            BindInt64Raw(db, stmt, 7, rec.PathId);
+                            BindInt64Raw(db, stmt, 8, rec.ByteStart);
+                            BindInt64Raw(db, stmt, 9, rec.ByteSize);
+                            StepAndResetRaw(db, stmt);
                             assetRowIndex++;
                             advanceProgress?.Invoke($"Saving asset rows: {assetRowIndex:N0}/{orderedIndices.Length:N0}");
                         }
                     });
+                    batchSizer.RecordBatch(end - start, System.Diagnostics.Stopwatch.GetElapsedTime(batchStartTicks));
+                    start = end;
                 }
             }
             finally
@@ -3293,10 +3683,10 @@ namespace AssetStudio.Indexing
                 upsertSourceCmd.CommandText = @"
                     INSERT INTO SourceFiles (
                         ProjectId, SerializedFileName, OriginalPath, UnityVersion, ObjectCount,
-                        RelativePath, FileSize, LastWriteUtcTicks, ContentSampleHash, FileKind)
+                        RelativePath, FileSize, LastWriteUtcTicks, ContentSampleHash, FileKind, DecryptionContextDigest)
                     VALUES (
                         @projectId, @serializedFileName, @originalPath, '', @objectCount,
-                        @relativePath, @fileSize, @lastWriteUtcTicks, @contentSampleHash, @fileKind)
+                        @relativePath, @fileSize, @lastWriteUtcTicks, @contentSampleHash, @fileKind, @decryptionContextDigest)
                     ON CONFLICT(ProjectId, SerializedFileName, OriginalPath)
                     DO UPDATE SET
                         ObjectCount = excluded.ObjectCount,
@@ -3305,7 +3695,8 @@ namespace AssetStudio.Indexing
                         FileSize = excluded.FileSize,
                         LastWriteUtcTicks = excluded.LastWriteUtcTicks,
                         ContentSampleHash = excluded.ContentSampleHash,
-                        FileKind = excluded.FileKind
+                        FileKind = excluded.FileKind,
+                        DecryptionContextDigest = excluded.DecryptionContextDigest
                     RETURNING Id";
                 var pSrcProjectId = upsertSourceCmd.Parameters.Add("@projectId", SqliteType.Integer);
                 var pSerializedFileName = upsertSourceCmd.Parameters.Add("@serializedFileName", SqliteType.Text);
@@ -3316,6 +3707,8 @@ namespace AssetStudio.Indexing
                 var pLastWriteTicks = upsertSourceCmd.Parameters.Add("@lastWriteUtcTicks", SqliteType.Integer);
                 var pSampleHash = upsertSourceCmd.Parameters.Add("@contentSampleHash", SqliteType.Integer);
                 var pFileKind = upsertSourceCmd.Parameters.Add("@fileKind", SqliteType.Integer);
+                var pDecryptDigest = upsertSourceCmd.Parameters.Add("@decryptionContextDigest", SqliteType.Text);
+                upsertSourceCmd.Prepare();
                 pSrcProjectId.Value = projectId;
 
                 for (var i = 0; i < sourceList.Count; i++)
@@ -3332,6 +3725,7 @@ namespace AssetStudio.Indexing
                         pLastWriteTicks.Value = scanned.LastWriteTimeUtcTicks;
                         pSampleHash.Value = unchecked((long)scanned.ContentSampleHash);
                         pFileKind.Value = (int)scanned.Kind;
+                        pDecryptDigest.Value = BuildSourceDecryptionDigest(scanLookup.DecryptionContextDigest, scanned.AppliedDecryptionProvider);
                     }
                     else
                     {
@@ -3340,6 +3734,7 @@ namespace AssetStudio.Indexing
                         pLastWriteTicks.Value = 0L;
                         pSampleHash.Value = 0L;
                         pFileKind.Value = (int)ProjectFileKind.Other;
+                        pDecryptDigest.Value = scanLookup.DecryptionContextDigest;
                     }
 
                     var id = upsertSourceCmd.ExecuteScalar();
@@ -3353,94 +3748,98 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            using (var cmd = conn.CreateCommand())
+            var db = GetRawHandle(conn);
+            var insertSql = isFreshInsert
+                ? "INSERT INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
+                : @"INSERT INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ON CONFLICT(ProjectId, UniqueID)
+                    DO UPDATE SET
+                        SourceFileId = excluded.SourceFileId,
+                        Name = excluded.Name,
+                        Type = excluded.Type,
+                        Container = excluded.Container,
+                        PathID = excluded.PathID,
+                        ByteStart = excluded.ByteStart,
+                        ByteSize = excluded.ByteSize;";
+            using var stmt = PrepareRawStatement(db, insertSql);
+            BindInt64Raw(db, stmt, 1, projectId);
+
+            var assetRowIndex = 0;
+            // Insert in PRIMARY KEY order so the WITHOUT ROWID B-tree is filled by sequential appends
+            // instead of random page splits; reuse already-ordered list from sidecar staging when available.
+            IEnumerable<AssetHandle> orderedForInsert;
+            if (isAlreadyOrderedByUniqueId)
             {
-                cmd.Transaction = transaction;
-                cmd.CommandText = isFreshInsert
-                    ? @"
-                        INSERT OR REPLACE INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize)
-                        VALUES (@projectId, @sourceFileId, @uniqueId, @name, @type, @container, @pathId, @byteStart, @byteSize)"
-                    : @"
-                        INSERT INTO Assets (ProjectId, SourceFileId, UniqueID, Name, Type, Container, PathID, ByteStart, ByteSize)
-                        VALUES (@projectId, @sourceFileId, @uniqueId, @name, @type, @container, @pathId, @byteStart, @byteSize)
-                        ON CONFLICT(ProjectId, UniqueID)
-                        DO UPDATE SET
-                            SourceFileId = excluded.SourceFileId,
-                            Name = excluded.Name,
-                            Type = excluded.Type,
-                            Container = excluded.Container,
-                            PathID = excluded.PathID,
-                            ByteStart = excluded.ByteStart,
-                            ByteSize = excluded.ByteSize";
-
-                var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-                var pSourceFileId = cmd.Parameters.Add("@sourceFileId", SqliteType.Integer);
-                var pUniqueId = cmd.Parameters.Add("@uniqueId", SqliteType.Text);
-                var pName = cmd.Parameters.Add("@name", SqliteType.Text);
-                var pType = cmd.Parameters.Add("@type", SqliteType.Integer);
-                var pContainer = cmd.Parameters.Add("@container", SqliteType.Text);
-                var pPathId = cmd.Parameters.Add("@pathId", SqliteType.Integer);
-                var pByteStart = cmd.Parameters.Add("@byteStart", SqliteType.Integer);
-                var pByteSize = cmd.Parameters.Add("@byteSize", SqliteType.Integer);
-
-                pProjectId.Value = projectId;
-                var assetRowIndex = 0;
-                // Insert in PRIMARY KEY order so the WITHOUT ROWID B-tree is filled by sequential appends
-                // instead of random page splits; reuse already-ordered list from sidecar staging when available.
-                IEnumerable<AssetHandle> orderedForInsert;
-                if (isAlreadyOrderedByUniqueId)
+                orderedForInsert = handles;
+            }
+            else
+            {
+                var indexed = new List<(string UniqueId, AssetHandle Handle, int OriginalIndex)>(handles.Count);
+                int idx = 0;
+                foreach (var h in handles)
                 {
-                    orderedForInsert = handles;
+                    indexed.Add((h.UniqueID ?? string.Empty, h, idx++));
                 }
-                else
+                indexed.Sort(static (a, b) =>
                 {
-                    var indexed = new List<(string UniqueId, AssetHandle Handle, int OriginalIndex)>(handles.Count);
-                    int idx = 0;
-                    foreach (var h in handles)
+                    int cmp = string.CompareOrdinal(a.UniqueId, b.UniqueId);
+                    return cmp != 0 ? cmp : a.OriginalIndex.CompareTo(b.OriginalIndex);
+                });
+                var sorted = new List<AssetHandle>(indexed.Count);
+                for (int i = 0; i < indexed.Count; i++)
+                {
+                    sorted.Add(indexed[i].Handle);
+                }
+                orderedForInsert = sorted;
+            }
+
+            string? lastAssetSfn = null;
+            string? lastAssetOrig = null;
+            string? lastBoundName = null;
+            string? lastBoundContainer = null;
+            var hasLastSourceId = false;
+            var lastSourceFileId = 0L;
+            var batchSizer = new AdaptiveWriteBatchSizer();
+            var batchRows = 0;
+            var batchStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            foreach (var handle in orderedForInsert)
+            {
+                var sfn = handle.SerializedFileName ?? string.Empty;
+                var orig = handle.OriginalPath ?? string.Empty;
+                if (!ReferenceEquals(sfn, lastAssetSfn) || !ReferenceEquals(orig, lastAssetOrig))
+                {
+                    lastAssetSfn = sfn;
+                    lastAssetOrig = orig;
+                    hasLastSourceId = sourceFileIds.TryGetValue((sfn, orig), out lastSourceFileId);
+                    if (hasLastSourceId)
                     {
-                        indexed.Add((h.UniqueID ?? string.Empty, h, idx++));
+                        BindInt64Raw(db, stmt, 2, lastSourceFileId);
                     }
-                    indexed.Sort(static (a, b) =>
+                    else
                     {
-                        int cmp = string.CompareOrdinal(a.UniqueId, b.UniqueId);
-                        return cmp != 0 ? cmp : a.OriginalIndex.CompareTo(b.OriginalIndex);
-                    });
-                    var sorted = new List<AssetHandle>(indexed.Count);
-                    for (int i = 0; i < indexed.Count; i++)
-                    {
-                        sorted.Add(indexed[i].Handle);
+                        BindNullRaw(db, stmt, 2);
                     }
-                    orderedForInsert = sorted;
                 }
 
-                string? lastSfn = null;
-                string? lastOrig = null;
-                object lastSourceFileIdValue = DBNull.Value;
-                foreach (var handle in orderedForInsert)
+                BindTextRaw(db, stmt, 3, handle.UniqueID ?? string.Empty);
+                BindTextIfChanged(db, stmt, 4, handle.Name ?? string.Empty, ref lastBoundName);
+                BindIntRaw(db, stmt, 5, (int)handle.Type);
+                BindTextIfChanged(db, stmt, 6, handle.Container ?? string.Empty, ref lastBoundContainer);
+                BindInt64Raw(db, stmt, 7, handle.PathID);
+                BindInt64Raw(db, stmt, 8, handle.ByteStart);
+                BindInt64Raw(db, stmt, 9, handle.ByteSize);
+                StepAndResetRaw(db, stmt);
+                assetRowIndex++;
+                batchRows++;
+                if (batchRows >= batchSizer.CurrentBatchSize)
                 {
-                    var sfn = handle.SerializedFileName ?? string.Empty;
-                    var orig = handle.OriginalPath ?? string.Empty;
-                    if (!ReferenceEquals(sfn, lastSfn) || !ReferenceEquals(orig, lastOrig))
-                    {
-                        lastSfn = sfn;
-                        lastOrig = orig;
-                        lastSourceFileIdValue = sourceFileIds.TryGetValue((sfn, orig), out var sourceFileId)
-                            ? sourceFileId
-                            : DBNull.Value;
-                    }
-
-                    pSourceFileId.Value = lastSourceFileIdValue;
-                    pUniqueId.Value = handle.UniqueID ?? string.Empty;
-                    pName.Value = handle.Name ?? string.Empty;
-                    pType.Value = (int)handle.Type;
-                    pContainer.Value = handle.Container ?? string.Empty;
-                    pPathId.Value = handle.PathID;
-                    pByteStart.Value = handle.ByteStart;
-                    pByteSize.Value = handle.ByteSize;
-                    cmd.ExecuteNonQuery();
-                    assetRowIndex++;
-                    advanceProgress?.Invoke($"Saving asset rows: {assetRowIndex:N0}/{handles.Count:N0}");
+                    batchSizer.RecordBatch(batchRows, System.Diagnostics.Stopwatch.GetElapsedTime(batchStartTicks));
+                    batchRows = 0;
+                    batchStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
+
+                advanceProgress?.Invoke($"Saving asset rows: {assetRowIndex:N0}/{handles.Count:N0}");
             }
         }
 
@@ -3540,25 +3939,28 @@ namespace AssetStudio.Indexing
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
             var stagedIdxPath = string.Empty;
 
+            var committedGeneration = 0L;
+            var hasCommitted = false;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                long projectId;
+                int removedSourceCount;
+                int removedAssetCount = 0;
+                int preservedSourceCount;
+                int preservedAssetCount;
+                long committedLastIndexedUtcTicks;
+                string effectiveTargetSignature;
                 using (AcquireDbWriteLock(dbPath, cancellationToken))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
 
-                    var effectiveTargetSignature = !string.IsNullOrWhiteSpace(newSignature)
+                    effectiveTargetSignature = !string.IsNullOrWhiteSpace(newSignature)
                         ? newSignature!
                         : (updatedScanResult != null ? GetFolderSignature(updatedScanResult) : signature);
 
-                    long projectId;
-                    int removedSourceCount;
-                    int removedAssetCount = 0;
-                    int preservedSourceCount;
-                    int preservedAssetCount;
-
-                    SetSynchronousMode(conn, "OFF");
+                    SetTempStoreMode(conn, "FILE");
                     SetForeignKeysMode(conn, enabled: false);
                     try
                     {
@@ -3592,7 +3994,8 @@ namespace AssetStudio.Indexing
                                     projectId,
                                     dirtySourceIds,
                                     preserveSemanticRelations: false,
-                                    requiresFullSemanticClear: false);
+                                    requiresFullSemanticClear: false,
+                                    caseSensitivePaths: _caseSensitivePaths);
 
                                 var assetsAfter = Convert.ToInt32(countBeforeCmd.ExecuteScalar() ?? 0, CultureInfo.InvariantCulture);
                                 removedAssetCount = Math.Max(0, assetsBefore - assetsAfter);
@@ -3621,6 +4024,16 @@ namespace AssetStudio.Indexing
                             updateProjCmd.ExecuteNonQuery();
                         }
 
+                        if (updatedScanResult != null)
+                        {
+                            var rootSource = !string.IsNullOrWhiteSpace(updatedScanResult.RootPath) ? updatedScanResult.RootPath : folderPath;
+                            var rootFull = string.IsNullOrWhiteSpace(rootSource)
+                                ? string.Empty
+                                : TrimTrailingDirectorySeparatorsPreservingRoot(GetFullPathOrOriginal(rootSource));
+                            var resourceSnapshot = BuildResourceFileManifestSnapshot(updatedScanResult, rootFull, _caseSensitivePaths);
+                            SaveResourceFileManifest(conn, tx, projectId, resourceSnapshot);
+                        }
+
                         using (var countsCmd = conn.CreateCommand())
                         {
                             countsCmd.Transaction = tx;
@@ -3633,13 +4046,16 @@ namespace AssetStudio.Indexing
                         }
 
                         cancellationToken.ThrowIfCancellationRequested();
+                        committedGeneration = IncrementCommitGeneration(conn, tx);
+                        committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
                         MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                         tx.Commit();
+                        hasCommitted = true;
                     }
                     finally
                     {
                         SetForeignKeysMode(conn, enabled: true);
-                        SetSynchronousMode(conn, "NORMAL");
+                        SetTempStoreMode(conn, "MEMORY");
                     }
 
                     if (!string.IsNullOrWhiteSpace(effectiveTargetSignature))
@@ -3647,46 +4063,44 @@ namespace AssetStudio.Indexing
                         CacheProjectId(dbPath, folderPath, effectiveTargetSignature, projectId);
                     }
                     NotifyDatabaseMutated(dbPath);
-
-                    bool sidecarRefreshed = false;
-                    if (!string.IsNullOrWhiteSpace(effectiveTargetSignature) && preservedAssetCount > 0)
-                    {
-                        var remainingHandles = LoadAssetHandlesForProject(conn, projectId, out _);
-                        if (MmapProjectIndexSidecar.TryStageSidecar(
-                            idxPath,
-                            effectiveTargetSignature,
-                            SemanticSchemaVersion,
-                            remainingHandles,
-                            _caseSensitivePaths,
-                            out stagedIdxPath,
-                            out _,
-                            beforeValidateHook: null,
-                            isAlreadyNormalizedAndOrdered: true)
-                            && MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
-                        {
-                            stagedIdxPath = string.Empty;
-                            sidecarRefreshed = true;
-                        }
-                        else
-                        {
-                            MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                        }
-                    }
-
-                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
                     TryCheckpointWal(conn, "granular invalidation");
-
-                    return new GranularInvalidationResult
-                    {
-                        Success = true,
-                        RemovedSourceFileCount = removedSourceCount,
-                        RemovedAssetCount = removedAssetCount,
-                        PreservedSourceFileCount = preservedSourceCount,
-                        PreservedAssetCount = preservedAssetCount,
-                        SidecarRefreshed = sidecarRefreshed,
-                        ActiveSignature = effectiveTargetSignature ?? string.Empty
-                    };
                 }
+
+                bool sidecarRefreshed = false;
+                if (!string.IsNullOrWhiteSpace(effectiveTargetSignature) && preservedAssetCount > 0)
+                {
+                    var outcome = StageAndPublishSidecarFromSqlite(
+                        dbPath,
+                        idxPath,
+                        folderPath,
+                        effectiveTargetSignature,
+                        projectId,
+                        committedGeneration,
+                        committedLastIndexedUtcTicks,
+                        out stagedIdxPath);
+                    if (outcome == SidecarPublishOutcome.Published)
+                    {
+                        stagedIdxPath = string.Empty;
+                        sidecarRefreshed = true;
+                    }
+                    else if (outcome == SidecarPublishOutcome.Failed)
+                    {
+                        TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
+                    }
+                }
+
+                MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
+
+                return new GranularInvalidationResult
+                {
+                    Success = true,
+                    RemovedSourceFileCount = removedSourceCount,
+                    RemovedAssetCount = removedAssetCount,
+                    PreservedSourceFileCount = preservedSourceCount,
+                    PreservedAssetCount = preservedAssetCount,
+                    SidecarRefreshed = sidecarRefreshed,
+                    ActiveSignature = effectiveTargetSignature ?? string.Empty
+                };
             }
             catch (OperationCanceledException)
             {
@@ -3700,7 +4114,10 @@ namespace AssetStudio.Indexing
             }
             catch (Exception ex)
             {
-                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                if (hasCommitted)
+                {
+                    TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                }
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
                 Logger.Warning($"Failed granular source invalidation for '{folderPath}': {ex.Message}");
                 return new GranularInvalidationResult { Success = false };
@@ -3835,6 +4252,8 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
             var stagedIdxPath = string.Empty;
+            var committedGeneration = 0L;
+            var hasCommitted = false;
 
             try
             {
@@ -3871,6 +4290,7 @@ namespace AssetStudio.Indexing
                 }
 
                 long committedProjectId;
+                long committedLastIndexedUtcTicks;
                 int invalidatedCount;
                 int preservedSourceCount;
                 int totalAssetCount;
@@ -3882,8 +4302,9 @@ namespace AssetStudio.Indexing
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
                     var scanLookup = BuildScanFileLookup(folderPath, updatedScanResult, _caseSensitivePaths);
+                    var resourceSnapshot = BuildResourceFileManifestSnapshot(updatedScanResult, scanLookup.RootFullPath, _caseSensitivePaths);
 
-                    SetSynchronousMode(conn, "OFF");
+                    SetTempStoreMode(conn, "FILE");
                     SetForeignKeysMode(conn, enabled: false);
                     try
                     {
@@ -3911,7 +4332,8 @@ namespace AssetStudio.Indexing
                                 projectId,
                                 dirtySourceIds,
                                 preserveSemanticRelations: false,
-                                requiresFullSemanticClear: false);
+                                requiresFullSemanticClear: false,
+                                caseSensitivePaths: _caseSensitivePaths);
                         }
 
                         if (replacementList.Count > 0)
@@ -3925,6 +4347,8 @@ namespace AssetStudio.Indexing
                                 replacementList,
                                 _caseSensitivePaths);
                         }
+
+                        SaveResourceFileManifest(conn, tx, projectId, resourceSnapshot);
 
                         if (markIndexingCompleted)
                         {
@@ -3950,14 +4374,17 @@ namespace AssetStudio.Indexing
                         }
 
                         cancellationToken.ThrowIfCancellationRequested();
+                        committedGeneration = IncrementCommitGeneration(conn, tx);
+                        committedLastIndexedUtcTicks = DateTime.UtcNow.Ticks;
                         MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                         tx.Commit();
+                        hasCommitted = true;
                         committedProjectId = projectId;
                     }
                     finally
                     {
                         SetForeignKeysMode(conn, enabled: true);
-                        SetSynchronousMode(conn, "NORMAL");
+                        SetTempStoreMode(conn, "MEMORY");
                     }
 
                     CacheProjectId(dbPath, folderPath, newSignature, committedProjectId);
@@ -3976,35 +4403,35 @@ namespace AssetStudio.Indexing
                     if (replacementRelations != null)
                     {
                         SaveSemanticRelationsIncremental(conn, committedProjectId, replacementRelations, new ThrottledProgressReporter(1, null));
+                        committedGeneration = ReadCommitGeneration(conn);
                     }
 
-                    if (totalAssetCount > 0)
-                    {
-                        var allHandles = LoadAssetHandlesForProject(conn, committedProjectId, out _);
-                        if (MmapProjectIndexSidecar.TryStageSidecar(
-                            idxPath,
-                            newSignature,
-                            SemanticSchemaVersion,
-                            allHandles,
-                            _caseSensitivePaths,
-                            out stagedIdxPath,
-                            out _,
-                            beforeValidateHook: null,
-                            isAlreadyNormalizedAndOrdered: true)
-                            && MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated: true))
-                        {
-                            stagedIdxPath = string.Empty;
-                            sidecarPublished = true;
-                        }
-                        else
-                        {
-                            MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
-                        }
-                    }
-
-                    MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
                     TryCheckpointWal(conn, "incremental bundle update");
                 }
+
+                if (totalAssetCount > 0)
+                {
+                    var outcome = StageAndPublishSidecarFromSqlite(
+                        dbPath,
+                        idxPath,
+                        folderPath,
+                        newSignature,
+                        committedProjectId,
+                        committedGeneration,
+                        committedLastIndexedUtcTicks,
+                        out stagedIdxPath);
+                    if (outcome == SidecarPublishOutcome.Published)
+                    {
+                        stagedIdxPath = string.Empty;
+                        sidecarPublished = true;
+                    }
+                    else if (outcome == SidecarPublishOutcome.Failed)
+                    {
+                        TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, committedGeneration);
+                    }
+                }
+
+                MmapProjectIndexSidecar.CleanupOrphanedTempSidecars(idxPath);
 
                 return new IncrementalBundleUpdateResult
                 {
@@ -4029,7 +4456,10 @@ namespace AssetStudio.Indexing
             }
             catch (Exception ex)
             {
-                MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                if (hasCommitted)
+                {
+                    TryDeleteSidecarIfGenerationMatchesQuietly(dbPath, idxPath, committedGeneration);
+                }
                 RecordClassifiedException("SqliteIndex", dbPath, ex);
                 Logger.Warning($"Failed incremental bundle update for '{folderPath}': {ex.Message}");
                 return new IncrementalBundleUpdateResult { Success = false };
@@ -4147,6 +4577,922 @@ namespace AssetStudio.Indexing
         private static string GetSourceFileKey(string serializedFileName, string originalPath)
         {
             return $"{serializedFileName}\u001f{originalPath}";
+        }
+
+        private static string BuildSourceDecryptionDigest(string? contextDigest, string? appliedProvider)
+        {
+            var ctx = contextDigest ?? string.Empty;
+            if (string.IsNullOrEmpty(appliedProvider))
+            {
+                return ctx;
+            }
+
+            return string.IsNullOrEmpty(ctx)
+                ? $"provider:{appliedProvider}"
+                : $"{ctx}|provider:{appliedProvider}";
+        }
+
+        private static void SetTempStoreMode(SqliteConnection conn, string mode)
+        {
+            if (conn.State != System.Data.ConnectionState.Open)
+            {
+                return;
+            }
+
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"PRAGMA temp_store = {mode};";
+                cmd.ExecuteNonQuery();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to set SQLite PRAGMA temp_store = {mode}: {ex.Message}");
+            }
+        }
+
+        private static void BindNullRaw(sqlite3 db, sqlite3_stmt stmt, int index)
+        {
+            int rc = raw.sqlite3_bind_null(stmt, index);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private static void BindTextRaw(sqlite3 db, sqlite3_stmt stmt, int index, string? value)
+        {
+            int rc = raw.sqlite3_bind_text(stmt, index, value ?? string.Empty);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private sealed record ResourceFileManifestEntry(
+            string RelativeKey,
+            string RelativePath,
+            long FileSize,
+            long LastWriteUtcTicks,
+            ulong ContentSampleHash);
+
+        private static string GetResourceFileManifestKey(long projectId) =>
+            $"resource_files:{projectId.ToString(CultureInfo.InvariantCulture)}";
+
+        private static List<ResourceFileManifestEntry> BuildResourceFileManifestSnapshot(
+            ProjectScanResult scanResult,
+            string rootFullPath,
+            bool caseSensitivePaths)
+        {
+            var result = new List<ResourceFileManifestEntry>();
+            if (scanResult.ResourceFileCount <= 0 || scanResult.Files.Count == 0)
+            {
+                return result;
+            }
+
+            for (var i = 0; i < scanResult.Files.Count; i++)
+            {
+                var file = scanResult.Files[i];
+                if (file == null || file.Kind != ProjectFileKind.ResourceFile || string.IsNullOrWhiteSpace(file.Path))
+                {
+                    continue;
+                }
+
+                var relPath = NormalizeRelativeManifestPath(rootFullPath, file.Path, caseSensitive: true);
+                var relKey = caseSensitivePaths ? relPath : relPath.ToUpperInvariant();
+                result.Add(new ResourceFileManifestEntry(
+                    relKey,
+                    relPath,
+                    file.Size,
+                    file.LastWriteTimeUtcTicks,
+                    file.ContentSampleHash));
+            }
+
+            result.Sort(static (a, b) => string.CompareOrdinal(a.RelativeKey, b.RelativeKey));
+            return result;
+        }
+
+        private static void SaveResourceFileManifest(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            IReadOnlyList<ResourceFileManifestEntry> snapshot)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = @"
+                INSERT OR REPLACE INTO CacheSchema (Key, Value)
+                VALUES (@key, @value);";
+            cmd.Parameters.AddWithValue("@key", GetResourceFileManifestKey(projectId));
+            cmd.Parameters.AddWithValue("@value", snapshot.Count == 0 ? "[]" : JsonSerializer.Serialize(snapshot));
+            cmd.ExecuteNonQuery();
+        }
+
+        private static List<string> DiffResourceFileManifests(
+            SqliteConnection conn,
+            SqliteTransaction? transaction,
+            long projectId,
+            IReadOnlyList<ResourceFileManifestEntry> currentSnapshot,
+            out bool missingBaselineWithResources)
+        {
+            missingBaselineWithResources = false;
+            string? storedJson = null;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandText = "SELECT Value FROM CacheSchema WHERE Key = @key LIMIT 1;";
+                cmd.Parameters.AddWithValue("@key", GetResourceFileManifestKey(projectId));
+                storedJson = cmd.ExecuteScalar() as string;
+            }
+
+            if (storedJson == null)
+            {
+                if (currentSnapshot.Count > 0)
+                {
+                    missingBaselineWithResources = true;
+                    var all = new List<string>(currentSnapshot.Count);
+                    for (var i = 0; i < currentSnapshot.Count; i++)
+                    {
+                        all.Add(currentSnapshot[i].RelativePath);
+                    }
+                    return all;
+                }
+
+                return new List<string>();
+            }
+
+            List<ResourceFileManifestEntry> previous;
+            try
+            {
+                previous = JsonSerializer.Deserialize<List<ResourceFileManifestEntry>>(storedJson)
+                    ?? new List<ResourceFileManifestEntry>();
+            }
+            catch (JsonException)
+            {
+                missingBaselineWithResources = currentSnapshot.Count > 0;
+                var all = new List<string>(currentSnapshot.Count);
+                for (var i = 0; i < currentSnapshot.Count; i++)
+                {
+                    all.Add(currentSnapshot[i].RelativePath);
+                }
+                return all;
+            }
+
+            var prevByKey = new Dictionary<string, ResourceFileManifestEntry>(previous.Count, StringComparer.Ordinal);
+            for (var i = 0; i < previous.Count; i++)
+            {
+                prevByKey[previous[i].RelativeKey] = previous[i];
+            }
+
+            var changed = new List<string>();
+            var matchedKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < currentSnapshot.Count; i++)
+            {
+                var cur = currentSnapshot[i];
+                matchedKeys.Add(cur.RelativeKey);
+                if (!prevByKey.TryGetValue(cur.RelativeKey, out var prev)
+                    || prev.FileSize != cur.FileSize
+                    || prev.LastWriteUtcTicks != cur.LastWriteUtcTicks
+                    || prev.ContentSampleHash != cur.ContentSampleHash)
+                {
+                    changed.Add(cur.RelativePath);
+                }
+            }
+
+            for (var i = 0; i < previous.Count; i++)
+            {
+                var prev = previous[i];
+                if (!matchedKeys.Contains(prev.RelativeKey))
+                {
+                    changed.Add(prev.RelativePath);
+                }
+            }
+
+            return changed;
+        }
+
+        private static void ApplyChangedResourceDependencies(
+            SqliteConnection conn,
+            SqliteTransaction? transaction,
+            long projectId,
+            IReadOnlyList<StoredSourceFileEntry> storedSources,
+            IReadOnlyList<string> changedResourcePaths,
+            HashSet<long> unchangedSourceIds,
+            List<long> dirtySourceIds,
+            out bool hasUnmappedResourceChange)
+        {
+            hasUnmappedResourceChange = false;
+            if (changedResourcePaths.Count == 0)
+            {
+                return;
+            }
+
+            var resourceNamesByPath = new Dictionary<string, (string FileName, string BaseName)>(changedResourcePaths.Count, StringComparer.OrdinalIgnoreCase);
+            var changedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var changedBaseNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var mappedResourcePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < changedResourcePaths.Count; i++)
+            {
+                var relPath = changedResourcePaths[i];
+                var fileName = Path.GetFileName(relPath);
+                var baseName = StripResourceFileExtension(fileName);
+                resourceNamesByPath[relPath] = (fileName, baseName);
+                if (!string.IsNullOrEmpty(fileName))
+                {
+                    changedNames.Add(fileName);
+                }
+                if (!string.IsNullOrEmpty(baseName))
+                {
+                    changedBaseNames.Add(baseName);
+                }
+            }
+
+            var dirtySet = new HashSet<long>(dirtySourceIds);
+            var matchedSourceIds = new HashSet<long>();
+            var matchedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = @"
+                    SELECT SourceFileId, ExternalFileName, ExternalPathName
+                    FROM SourceFileExternals
+                    WHERE ProjectId = @projectId;";
+                cmd.Parameters.AddWithValue("@projectId", projectId);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var srcId = reader.GetInt64(0);
+                    var extName = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                    var extPath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                    var extLeaf = !string.IsNullOrEmpty(extName) ? extName : Path.GetFileName(extPath);
+                    if (!string.IsNullOrEmpty(extLeaf) && changedNames.Contains(extLeaf))
+                    {
+                        matchedSourceIds.Add(srcId);
+                        matchedNames.Add(extLeaf);
+                    }
+                }
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 1)
+            {
+                // Older DB without SourceFileExternals; rely on companion filename matching.
+            }
+
+            for (var i = 0; i < storedSources.Count; i++)
+            {
+                var src = storedSources[i];
+                var serName = src.SerializedFileName;
+                var relLeaf = string.IsNullOrEmpty(src.RelativePath) ? string.Empty : Path.GetFileName(src.RelativePath);
+                var origLeaf = string.IsNullOrEmpty(src.OriginalPath) ? string.Empty : Path.GetFileName(src.OriginalPath);
+
+                if ((!string.IsNullOrEmpty(serName) && changedBaseNames.Contains(serName))
+                    || (!string.IsNullOrEmpty(relLeaf) && changedBaseNames.Contains(relLeaf))
+                    || (!string.IsNullOrEmpty(origLeaf) && changedBaseNames.Contains(origLeaf)))
+                {
+                    matchedSourceIds.Add(src.Id);
+                    if (!string.IsNullOrEmpty(serName))
+                    {
+                        matchedNames.Add(serName);
+                    }
+                    if (!string.IsNullOrEmpty(relLeaf))
+                    {
+                        matchedNames.Add(relLeaf);
+                    }
+                    if (!string.IsNullOrEmpty(origLeaf))
+                    {
+                        matchedNames.Add(origLeaf);
+                    }
+                }
+            }
+
+            foreach (var srcId in matchedSourceIds)
+            {
+                if (unchangedSourceIds.Remove(srcId) && dirtySet.Add(srcId))
+                {
+                    dirtySourceIds.Add(srcId);
+                }
+            }
+
+            foreach (var kv in resourceNamesByPath)
+            {
+                if ((!string.IsNullOrEmpty(kv.Value.FileName) && matchedNames.Contains(kv.Value.FileName))
+                    || (!string.IsNullOrEmpty(kv.Value.BaseName) && matchedNames.Contains(kv.Value.BaseName)))
+                {
+                    mappedResourcePaths.Add(kv.Key);
+                }
+            }
+
+            if (mappedResourcePaths.Count < changedResourcePaths.Count)
+            {
+                hasUnmappedResourceChange = true;
+            }
+        }
+
+        private static string StripResourceFileExtension(string fileName)
+        {
+            if (fileName.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
+            {
+                return fileName.Substring(0, fileName.Length - 5);
+            }
+
+            if (fileName.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
+            {
+                return fileName.Substring(0, fileName.Length - 9);
+            }
+
+            return fileName;
+        }
+
+        private enum SidecarPublishOutcome
+        {
+            Published,
+            Superseded,
+            Failed
+        }
+
+        private static string CreateStagedSidecarPath(string idxPath) =>
+            $"{idxPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.staging.tmp";
+
+        private SidecarPublishOutcome StageAndPublishSidecarFromArena(
+            string dbPath,
+            string idxPath,
+            string folderPath,
+            string signature,
+            long expectedCommitGeneration,
+            long lastIndexedUtcTicks,
+            AssetIndexArena arena,
+            int[] orderedIndices,
+            Action<string>? beforeSidecarValidateHook,
+            out string stagedIdxPath)
+        {
+            stagedIdxPath = string.Empty;
+            if (orderedIndices.Length == 0)
+            {
+                return SidecarPublishOutcome.Failed;
+            }
+
+            if (!IsCommitGenerationCurrent(dbPath, expectedCommitGeneration))
+            {
+                return SidecarPublishOutcome.Superseded;
+            }
+
+            stagedIdxPath = CreateStagedSidecarPath(idxPath);
+            var completed = false;
+            var nameCache = System.Buffers.ArrayPool<CachedNameStringSlot>.Shared.Rent(4096);
+            var containerCache = System.Buffers.ArrayPool<CachedContainerStringSlot>.Shared.Rent(4096);
+            try
+            {
+                using (var writer = MmapSidecarStreamingWriter.Begin(
+                    stagedIdxPath,
+                    folderPath,
+                    signature,
+                    SemanticSchemaVersion,
+                    lastIndexedUtcTicks,
+                    expectedCommitGeneration))
+                {
+                    var originToSidecarSource = Array.Empty<int>();
+                    arena.ExecuteReadLocked(0, (view, _) =>
+                    {
+                        var originCount = view.OriginCount;
+                        originToSidecarSource = new int[originCount + 1];
+                        Array.Fill(originToSidecarSource, -1);
+                        for (var o = 1; o <= originCount; o++)
+                        {
+                            var origin = view.GetOriginById(o);
+                            originToSidecarSource[o] = writer.RegisterSourceFile(
+                                origin.SerializedFileName ?? string.Empty,
+                                origin.OriginalPath ?? string.Empty,
+                                origin.UniqueIdPrefix ?? string.Empty);
+                        }
+                    });
+
+                    var emptySourceIndex = -1;
+                    const int batchSize = 4096;
+                    for (var start = 0; start < orderedIndices.Length; start += batchSize)
+                    {
+                        var end = Math.Min(orderedIndices.Length, start + batchSize);
+                        arena.ExecuteReadLocked(0, (view, _) =>
+                        {
+                            for (var i = start; i < end; i++)
+                            {
+                                var idx = orderedIndices[i];
+                                var rec = view.GetCompactRecord(idx);
+
+                                int sourceIndex;
+                                if ((uint)rec.OriginId < (uint)originToSidecarSource.Length && originToSidecarSource[rec.OriginId] >= 0)
+                                {
+                                    sourceIndex = originToSidecarSource[rec.OriginId];
+                                }
+                                else
+                                {
+                                    if (emptySourceIndex < 0)
+                                    {
+                                        emptySourceIndex = writer.RegisterSourceFile(string.Empty, string.Empty, string.Empty);
+                                    }
+                                    sourceIndex = emptySourceIndex;
+                                }
+
+                                string name;
+                                if (rec.NameId == 0)
+                                {
+                                    name = string.Empty;
+                                }
+                                else
+                                {
+                                    ref var slot = ref nameCache[rec.NameId & 4095];
+                                    if (slot.Id == rec.NameId && slot.Value != null)
+                                    {
+                                        name = slot.Value;
+                                    }
+                                    else
+                                    {
+                                        name = view.GetName(idx);
+                                        slot.Id = rec.NameId;
+                                        slot.Value = name;
+                                    }
+                                }
+
+                                string container;
+                                if (rec.ContainerDirId == 0 && rec.ContainerLeafId == 0)
+                                {
+                                    container = string.Empty;
+                                }
+                                else
+                                {
+                                    var contSlotIdx = ((rec.ContainerDirId * 397) ^ rec.ContainerLeafId) & 4095;
+                                    ref var cSlot = ref containerCache[contSlotIdx];
+                                    if (cSlot.DirId == rec.ContainerDirId && cSlot.LeafId == rec.ContainerLeafId && cSlot.Value != null)
+                                    {
+                                        container = cSlot.Value;
+                                    }
+                                    else
+                                    {
+                                        container = view.GetContainer(idx);
+                                        cSlot.DirId = rec.ContainerDirId;
+                                        cSlot.LeafId = rec.ContainerLeafId;
+                                        cSlot.Value = container;
+                                    }
+                                }
+
+                                var explicitUid = view.HasCustomUniqueId(idx)
+                                    ? view.GetUniqueId(idx).AsSpan()
+                                    : ReadOnlySpan<char>.Empty;
+                                writer.AddAsset(
+                                    sourceIndex,
+                                    rec.PathId,
+                                    (int)rec.ClassId,
+                                    rec.ByteStart,
+                                    rec.ByteSize,
+                                    name.AsSpan(),
+                                    container.AsSpan(),
+                                    explicitUid);
+                            }
+                        });
+                    }
+
+                    completed = writer.TryComplete(out var error);
+                    if (!completed && !string.IsNullOrEmpty(error))
+                    {
+                        Logger.Warning($"Streaming mmap .idx sidecar completion failed: {error}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed staging mmap .idx sidecar from arena: {ex.Message}");
+                return SidecarPublishOutcome.Failed;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<CachedNameStringSlot>.Shared.Return(nameCache, clearArray: true);
+                System.Buffers.ArrayPool<CachedContainerStringSlot>.Shared.Return(containerCache, clearArray: true);
+            }
+
+            if (!completed)
+            {
+                return SidecarPublishOutcome.Failed;
+            }
+
+            try
+            {
+                beforeSidecarValidateHook?.Invoke(stagedIdxPath);
+            }
+            catch
+            {
+                MmapProjectIndexSidecar.UnregisterActiveStagedPath(stagedIdxPath);
+                throw;
+            }
+            return TryPublishStagedSidecarIfGenerationMatches(
+                dbPath,
+                idxPath,
+                stagedIdxPath,
+                expectedCommitGeneration,
+                alreadyValidated: beforeSidecarValidateHook == null);
+        }
+
+        private SidecarPublishOutcome StageAndPublishSidecarFromHandles(
+            string dbPath,
+            string idxPath,
+            string folderPath,
+            string signature,
+            long expectedCommitGeneration,
+            long lastIndexedUtcTicks,
+            IReadOnlyCollection<AssetHandle> orderedHandles,
+            Action<string>? beforeSidecarValidateHook,
+            out string stagedIdxPath)
+        {
+            stagedIdxPath = string.Empty;
+            if (orderedHandles.Count == 0)
+            {
+                return SidecarPublishOutcome.Failed;
+            }
+
+            if (!IsCommitGenerationCurrent(dbPath, expectedCommitGeneration))
+            {
+                return SidecarPublishOutcome.Superseded;
+            }
+
+            stagedIdxPath = CreateStagedSidecarPath(idxPath);
+            var completed = false;
+            try
+            {
+                using (var writer = MmapSidecarStreamingWriter.Begin(
+                    stagedIdxPath,
+                    folderPath,
+                    signature,
+                    SemanticSchemaVersion,
+                    lastIndexedUtcTicks,
+                    expectedCommitGeneration))
+                {
+                    var tupleComparer = _caseSensitivePaths ? SourceFileTupleComparer.Ordinal : SourceFileTupleComparer.OrdinalIgnoreCase;
+                    var sourceIndexByKey = new Dictionary<(string SerializedFileName, string OriginalPath), (int SourceIndex, string Prefix)>(tupleComparer);
+                    string? lastSfn = null;
+                    string? lastOrig = null;
+                    var lastSourceIndex = -1;
+                    var lastPrefix = string.Empty;
+
+                    foreach (var handle in orderedHandles)
+                    {
+                        if (handle == null)
+                        {
+                            continue;
+                        }
+
+                        var sfn = handle.SerializedFileName ?? string.Empty;
+                        var orig = handle.OriginalPath ?? string.Empty;
+                        if (!ReferenceEquals(sfn, lastSfn) || !ReferenceEquals(orig, lastOrig))
+                        {
+                            lastSfn = sfn;
+                            lastOrig = orig;
+                            var key = (sfn, orig);
+                            if (!sourceIndexByKey.TryGetValue(key, out var registered))
+                            {
+                                var origin = handle.Origin ?? AssetHandleOrigin.Intern(sfn, orig);
+                                var prefix = origin.UniqueIdPrefix ?? string.Empty;
+                                registered = (writer.RegisterSourceFile(sfn, orig, prefix), prefix);
+                                sourceIndexByKey[key] = registered;
+                            }
+
+                            lastSourceIndex = registered.SourceIndex;
+                            lastPrefix = registered.Prefix;
+                        }
+
+                        var uid = handle.UniqueID ?? string.Empty;
+                        var isCanonical = !string.IsNullOrEmpty(lastPrefix)
+                            && IsCanonicalUniqueIdForOrigin(uid.AsSpan(), lastPrefix.AsSpan(), handle.PathID);
+                        writer.AddAsset(
+                            lastSourceIndex,
+                            handle.PathID,
+                            (int)handle.Type,
+                            handle.ByteStart,
+                            handle.ByteSize,
+                            (handle.Name ?? string.Empty).AsSpan(),
+                            (handle.Container ?? string.Empty).AsSpan(),
+                            isCanonical ? ReadOnlySpan<char>.Empty : uid.AsSpan());
+                    }
+
+                    completed = writer.TryComplete(out var error);
+                    if (!completed && !string.IsNullOrEmpty(error))
+                    {
+                        Logger.Warning($"Streaming mmap .idx sidecar completion failed: {error}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed staging mmap .idx sidecar from handles: {ex.Message}");
+                return SidecarPublishOutcome.Failed;
+            }
+
+            if (!completed)
+            {
+                return SidecarPublishOutcome.Failed;
+            }
+
+            try
+            {
+                beforeSidecarValidateHook?.Invoke(stagedIdxPath);
+            }
+            catch
+            {
+                MmapProjectIndexSidecar.UnregisterActiveStagedPath(stagedIdxPath);
+                throw;
+            }
+            return TryPublishStagedSidecarIfGenerationMatches(
+                dbPath,
+                idxPath,
+                stagedIdxPath,
+                expectedCommitGeneration,
+                alreadyValidated: beforeSidecarValidateHook == null);
+        }
+
+        private SidecarPublishOutcome StageAndPublishSidecarFromSqlite(
+            string dbPath,
+            string idxPath,
+            string folderPath,
+            string signature,
+            long projectId,
+            long expectedCommitGeneration,
+            long lastIndexedUtcTicks,
+            out string stagedIdxPath)
+        {
+            stagedIdxPath = string.Empty;
+            var completed = false;
+            var hasRows = false;
+            try
+            {
+                var conn = RentPooledReadConnection(dbPath);
+                var healthy = true;
+                try
+                {
+                    using var readTx = conn.BeginTransaction(deferred: true);
+                    if (ReadCommitGeneration(conn, readTx) != expectedCommitGeneration)
+                    {
+                        return SidecarPublishOutcome.Superseded;
+                    }
+
+                    var sources = new Dictionary<long, (int SourceIndex, string Prefix)>();
+                    stagedIdxPath = CreateStagedSidecarPath(idxPath);
+                    using (var writer = MmapSidecarStreamingWriter.Begin(
+                        stagedIdxPath,
+                        folderPath,
+                        signature,
+                        SemanticSchemaVersion,
+                        lastIndexedUtcTicks,
+                        expectedCommitGeneration))
+                    {
+                        using (var srcCmd = conn.CreateCommand())
+                        {
+                            srcCmd.Transaction = readTx;
+                            srcCmd.CommandText = @"
+                                SELECT Id, SerializedFileName, OriginalPath
+                                FROM SourceFiles
+                                WHERE ProjectId = @projectId
+                                ORDER BY Id ASC;";
+                            srcCmd.Parameters.AddWithValue("@projectId", projectId);
+                            using var srcReader = srcCmd.ExecuteReader();
+                            while (srcReader.Read())
+                            {
+                                var id = srcReader.GetInt64(0);
+                                var sfn = srcReader.IsDBNull(1) ? string.Empty : srcReader.GetString(1);
+                                var orig = srcReader.IsDBNull(2) ? string.Empty : srcReader.GetString(2);
+                                var origin = AssetHandleOrigin.Intern(sfn, orig);
+                                var prefix = origin.UniqueIdPrefix ?? string.Empty;
+                                var sourceIdx = writer.RegisterSourceFile(sfn, orig, prefix);
+                                sources[id] = (sourceIdx, prefix);
+                            }
+                        }
+
+                        var emptySourceIndex = -1;
+                        var lastSourceId = long.MinValue;
+                        var lastSourceIndex = -1;
+                        var lastPrefix = string.Empty;
+                        using (var assetCmd = conn.CreateCommand())
+                        {
+                            assetCmd.Transaction = readTx;
+                            assetCmd.CommandText = @"
+                                SELECT SourceFileId, PathID, Type, ByteStart, ByteSize, Name, Container, UniqueID
+                                FROM Assets
+                                WHERE ProjectId = @projectId
+                                ORDER BY UniqueID ASC;";
+                            assetCmd.Parameters.AddWithValue("@projectId", projectId);
+                            using var reader = assetCmd.ExecuteReader();
+                            while (reader.Read())
+                            {
+                                int sourceIdx;
+                                string prefix;
+                                if (reader.IsDBNull(0))
+                                {
+                                    if (emptySourceIndex < 0)
+                                    {
+                                        emptySourceIndex = writer.RegisterSourceFile(string.Empty, string.Empty, string.Empty);
+                                    }
+                                    sourceIdx = emptySourceIndex;
+                                    prefix = string.Empty;
+                                }
+                                else
+                                {
+                                    var sfId = reader.GetInt64(0);
+                                    if (sfId != lastSourceId)
+                                    {
+                                        lastSourceId = sfId;
+                                        if (sources.TryGetValue(sfId, out var resolved))
+                                        {
+                                            lastSourceIndex = resolved.SourceIndex;
+                                            lastPrefix = resolved.Prefix;
+                                        }
+                                        else
+                                        {
+                                            if (emptySourceIndex < 0)
+                                            {
+                                                emptySourceIndex = writer.RegisterSourceFile(string.Empty, string.Empty, string.Empty);
+                                            }
+                                            lastSourceIndex = emptySourceIndex;
+                                            lastPrefix = string.Empty;
+                                        }
+                                    }
+
+                                    sourceIdx = lastSourceIndex;
+                                    prefix = lastPrefix;
+                                }
+
+                                var pathId = reader.GetInt64(1);
+                                var typeId = reader.GetInt32(2);
+                                var byteStart = reader.GetInt64(3);
+                                var byteSize = reader.GetInt64(4);
+                                var name = reader.IsDBNull(5) ? string.Empty : reader.GetString(5);
+                                var container = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
+                                var uniqueId = reader.IsDBNull(7) ? string.Empty : reader.GetString(7);
+                                var isCanonical = !string.IsNullOrEmpty(prefix)
+                                    && IsCanonicalUniqueIdForOrigin(uniqueId.AsSpan(), prefix.AsSpan(), pathId);
+
+                                writer.AddAsset(
+                                    sourceIdx,
+                                    pathId,
+                                    typeId,
+                                    byteStart,
+                                    byteSize,
+                                    name.AsSpan(),
+                                    container.AsSpan(),
+                                    isCanonical ? ReadOnlySpan<char>.Empty : uniqueId.AsSpan());
+                                hasRows = true;
+                            }
+                        }
+
+                        if (!hasRows)
+                        {
+                            return SidecarPublishOutcome.Failed;
+                        }
+
+                        completed = writer.TryComplete(out var error);
+                        if (!completed && !string.IsNullOrEmpty(error))
+                        {
+                            Logger.Warning($"Streaming mmap .idx sidecar completion failed: {error}");
+                        }
+                    }
+                }
+                catch
+                {
+                    healthy = false;
+                    throw;
+                }
+                finally
+                {
+                    ReturnPooledReadConnection(dbPath, conn, healthy);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed streaming mmap .idx sidecar from SQLite: {ex.Message}");
+                return SidecarPublishOutcome.Failed;
+            }
+
+            if (!completed)
+            {
+                return SidecarPublishOutcome.Failed;
+            }
+
+            return TryPublishStagedSidecarIfGenerationMatches(
+                dbPath,
+                idxPath,
+                stagedIdxPath,
+                expectedCommitGeneration,
+                alreadyValidated: true);
+        }
+
+        private bool IsCommitGenerationCurrent(string dbPath, long expectedCommitGeneration)
+        {
+            var conn = RentPooledReadConnection(dbPath);
+            var healthy = true;
+            try
+            {
+                return ReadCommitGeneration(conn) == expectedCommitGeneration;
+            }
+            catch
+            {
+                healthy = false;
+                throw;
+            }
+            finally
+            {
+                ReturnPooledReadConnection(dbPath, conn, healthy);
+            }
+        }
+
+        private SidecarPublishOutcome TryPublishStagedSidecarIfGenerationMatches(
+            string dbPath,
+            string idxPath,
+            string stagedIdxPath,
+            long expectedCommitGeneration,
+            bool alreadyValidated)
+        {
+            var calledPublish = false;
+            try
+            {
+                using (AcquireDbWriteLock(dbPath))
+                {
+                    var conn = RentPooledReadConnection(dbPath);
+                    var healthy = true;
+                    bool isCurrent;
+                    try
+                    {
+                        isCurrent = ReadCommitGeneration(conn) == expectedCommitGeneration;
+                    }
+                    catch
+                    {
+                        healthy = false;
+                        throw;
+                    }
+                    finally
+                    {
+                        ReturnPooledReadConnection(dbPath, conn, healthy);
+                    }
+
+                    if (!isCurrent)
+                    {
+                        return SidecarPublishOutcome.Superseded;
+                    }
+
+                    calledPublish = true;
+                    return MmapProjectIndexSidecar.TryPublishStagedSidecar(stagedIdxPath, idxPath, alreadyValidated)
+                        ? SidecarPublishOutcome.Published
+                        : SidecarPublishOutcome.Failed;
+                }
+            }
+            finally
+            {
+                if (!calledPublish)
+                {
+                    MmapProjectIndexSidecar.UnregisterActiveStagedPath(stagedIdxPath);
+                }
+            }
+        }
+
+        private static void TryDeleteSidecarIfGenerationMatches(
+            string dbPath,
+            string idxPath,
+            long expectedCommitGeneration)
+        {
+            using (AcquireDbWriteLock(dbPath))
+            {
+                var conn = RentPooledReadConnection(dbPath);
+                var healthy = true;
+                bool isCurrent;
+                try
+                {
+                    isCurrent = ReadCommitGeneration(conn) == expectedCommitGeneration;
+                }
+                catch
+                {
+                    healthy = false;
+                    throw;
+                }
+                finally
+                {
+                    ReturnPooledReadConnection(dbPath, conn, healthy);
+                }
+
+                if (isCurrent)
+                {
+                    MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
+                }
+            }
+        }
+
+        private static void TryDeleteSidecarIfGenerationMatchesQuietly(
+            string dbPath,
+            string idxPath,
+            long expectedCommitGeneration)
+        {
+            try
+            {
+                TryDeleteSidecarIfGenerationMatches(dbPath, idxPath, expectedCommitGeneration);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed generation-checked .idx cleanup for '{idxPath}': {ex.Message}");
+            }
         }
     }
 }

@@ -60,7 +60,7 @@ namespace AssetStudio.Modding
                 }
 
                 var saved = materializedHandles != null
-                    ? sqliteCache.SaveIndexCache(
+                    ? sqliteCache.SaveIndexCacheCore(
                         folderPath,
                         signature,
                         scanResult,
@@ -68,8 +68,10 @@ namespace AssetStudio.Modding
                         materializedHandles,
                         preserveSemanticRelations,
                         ReportSaveProgress,
-                        markIndexingCompleted: true)
-                    : sqliteCache.SaveIndexCache(
+                        markIndexingCompleted: false,
+                        beforeSidecarValidateHook: null,
+                        persistSavingStatus: true)
+                    : sqliteCache.SaveIndexCacheFromArenaCore(
                         folderPath,
                         signature,
                         scanResult,
@@ -77,22 +79,75 @@ namespace AssetStudio.Modding
                         assetsManager.ProjectIndex.Arena,
                         preserveSemanticRelations,
                         ReportSaveProgress,
-                        markIndexingCompleted: true);
+                        markIndexingCompleted: false,
+                        beforeSidecarValidateHook: null,
+                        persistSavingStatus: true);
 
                 if (saved)
                 {
+                    PublishDatabaseWriteProgress(
+                        sqliteCache,
+                        folderPath,
+                        scanResult,
+                        "saving_index",
+                        0,
+                        1,
+                        "Persisting discovered scenes and externals",
+                        persist: false,
+                        showProgressPanel);
+
+                    var scenesPersisted = false;
+                    string? scenesError = null;
                     try
                     {
-                        DiscoverAndPersistScenesAndExternals(
+                        scenesPersisted = TryDiscoverAndPersistScenesAndExternals(
                             sqliteCache,
                             assetsManager,
                             folderPath,
                             signature,
-                            materializedHandles);
+                            materializedHandles,
+                            incrementalReindexedPaths: null);
                     }
                     catch (Exception ex)
                     {
+                        scenesError = ex.Message;
                         Logger.Warning($"Failed to persist discovered scenes/externals for '{folderPath}': {ex.Message}");
+                        sqliteCache.RecordDiagnostic(
+                            CacheFailureKind.ReadOrAccessFailure,
+                            "ScenesAndExternals",
+                            sqliteCache.GetDbPath(folderPath),
+                            $"Failed to persist discovered scenes/externals: {ex.Message}",
+                            recoveredAutomatically: false,
+                            exception: ex);
+                    }
+
+                    if (!scenesPersisted)
+                    {
+                        var detail = string.IsNullOrWhiteSpace(scenesError)
+                            ? "Failed to persist discovered scenes/externals"
+                            : $"Failed to persist discovered scenes/externals: {scenesError}";
+                        if (string.IsNullOrWhiteSpace(scenesError))
+                        {
+                            Logger.Warning($"Failed to persist discovered scenes/externals for '{folderPath}'.");
+                            sqliteCache.RecordDiagnostic(
+                                CacheFailureKind.Unknown,
+                                "ScenesAndExternals",
+                                sqliteCache.GetDbPath(folderPath),
+                                detail,
+                                recoveredAutomatically: false);
+                        }
+
+                        PublishDatabaseWriteProgress(
+                            sqliteCache,
+                            folderPath,
+                            scanResult,
+                            "failed",
+                            1,
+                            1,
+                            detail,
+                            persist: true,
+                            showProgressPanel);
+                        return;
                     }
 
                     PublishDatabaseWriteProgress(
@@ -103,7 +158,7 @@ namespace AssetStudio.Modding
                         1,
                         1,
                         "SQLite index cache saved",
-                        persist: false,
+                        persist: true,
                         showProgressPanel);
                 }
                 else
@@ -167,6 +222,7 @@ namespace AssetStudio.Modding
                     }
                 }
 
+                var hasReindexedFiles = reindexedSet != null && reindexedSet.Count > 0;
                 PublishDatabaseWriteProgress(
                     sqliteCache,
                     folderPath,
@@ -201,26 +257,90 @@ namespace AssetStudio.Modding
                     deltaPlan,
                     reindexedSet,
                     assetsManager.ProjectIndex.Arena,
-                    markIndexingCompleted: true,
-                    progress: ReportSaveProgress);
+                    markIndexingCompleted: !hasReindexedFiles,
+                    progress: ReportSaveProgress,
+                    persistSavingStatus: hasReindexedFiles);
 
                 if (saved)
                 {
-                    if (reindexedSet != null && reindexedSet.Count > 0)
+                    if (hasReindexedFiles)
                     {
+                        PublishDatabaseWriteProgress(
+                            sqliteCache,
+                            folderPath,
+                            scanResult,
+                            "saving_index",
+                            0,
+                            1,
+                            "Updating scenes and externals for changed files",
+                            persist: false,
+                            showProgressPanel);
+
+                        var scenesPersisted = false;
+                        string? scenesError = null;
                         try
                         {
-                            DiscoverAndPersistScenesAndExternals(
+                            scenesPersisted = TryDiscoverAndPersistScenesAndExternals(
                                 sqliteCache,
                                 assetsManager,
                                 folderPath,
                                 signature,
-                                handles: null);
+                                handles: null,
+                                incrementalReindexedPaths: reindexedSet);
                         }
                         catch (Exception ex)
                         {
+                            scenesError = ex.Message;
                             Logger.Warning($"Failed to refresh scenes/externals after incremental index update for '{folderPath}': {ex.Message}");
+                            sqliteCache.RecordDiagnostic(
+                                CacheFailureKind.ReadOrAccessFailure,
+                                "ScenesAndExternals",
+                                sqliteCache.GetDbPath(folderPath),
+                                $"Failed to refresh scenes/externals after incremental index update: {ex.Message}",
+                                recoveredAutomatically: false,
+                                exception: ex);
                         }
+
+                        if (!scenesPersisted)
+                        {
+                            var detail = string.IsNullOrWhiteSpace(scenesError)
+                                ? "Failed to refresh scenes/externals after incremental index update"
+                                : $"Failed to refresh scenes/externals after incremental index update: {scenesError}";
+                            if (string.IsNullOrWhiteSpace(scenesError))
+                            {
+                                Logger.Warning($"Failed to refresh scenes/externals after incremental index update for '{folderPath}'.");
+                                sqliteCache.RecordDiagnostic(
+                                    CacheFailureKind.Unknown,
+                                    "ScenesAndExternals",
+                                    sqliteCache.GetDbPath(folderPath),
+                                    detail,
+                                    recoveredAutomatically: false);
+                            }
+
+                            PublishDatabaseWriteProgress(
+                                sqliteCache,
+                                folderPath,
+                                scanResult,
+                                "failed",
+                                1,
+                                1,
+                                detail,
+                                persist: true,
+                                showProgressPanel);
+                            return false;
+                        }
+
+                        PublishDatabaseWriteProgress(
+                            sqliteCache,
+                            folderPath,
+                            scanResult,
+                            "completed",
+                            1,
+                            1,
+                            "Incremental SQLite index cache saved",
+                            persist: true,
+                            showProgressPanel);
+                        return true;
                     }
 
                     PublishDatabaseWriteProgress(

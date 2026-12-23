@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -743,6 +744,14 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                     host.StatusStripUpdate("Loading project index from cache...");
                     var warmResult = await Task.Run(() =>
                     {
+                        if (previousIndexingState != null
+                            && (string.Equals(previousIndexingState.Status, "running", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(previousIndexingState.Status, "saving_index", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(previousIndexingState.Status, "cancelling", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            host.SqliteCache.TryRecoverInterruptedIndexing(folderPath, signature);
+                        }
+
                         if (!host.SqliteCache.LoadIndexCacheIntoProjectIndex(
                             folderPath,
                             signature,
@@ -791,8 +800,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                         var (localExportable, bitset, localTypes) = BuildExportableArenaSnapshot(arena, displayAllChecked, snapshotCt);
 
                         var classItems = AssetListQuery.BuildArenaAssetClassItems(arena);
-                        var exportableSnapshot = localExportable.ToArray();
-                        var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, classFilter, selectedTypes, filterText, snapshotCt);
+                        var visible = AssetListQuery.FilterArena(arena, CollectionsMarshal.AsSpan(localExportable), classFilter, selectedTypes, filterText, snapshotCt);
                         AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, sortMember, sortDescending);
 
                         AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(snapshotCt);
@@ -964,8 +972,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                     var (localExportable, bitset, localTypes) = BuildExportableArenaSnapshot(arena, incDisplayAll, incCt);
 
                     var classItems = AssetListQuery.BuildArenaAssetClassItems(arena);
-                    var exportableSnapshot = localExportable.ToArray();
-                    var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, incClassFilter, incSelectedTypes, incFilterText, incCt);
+                    var visible = AssetListQuery.FilterArena(arena, CollectionsMarshal.AsSpan(localExportable), incClassFilter, incSelectedTypes, incFilterText, incCt);
                     AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, incSortMember, incSortDescending);
 
                     AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(incCt);
@@ -1012,6 +1019,32 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
 
                     if (coldPlanResult.FilesToIndex.Count == 0 && incScanSnapshot != null)
                     {
+                        var currentIncSignature = host.SqliteCache.GetFolderSignature(incScanSnapshot);
+                        var hasUnexplainedSignatureDrift = coldPlanResult.DeltaPlan.HasUnmappedResourceChanges
+                            || (coldPlanResult.DeltaPlan.DeletedFilePaths.Count == 0
+                                && (coldPlanResult.DeltaPlan.HasResourceFileChanges
+                                    || !string.Equals(coldPlanResult.DeltaPlan.PreviousSignature, currentIncSignature, StringComparison.Ordinal)));
+                        if (hasUnexplainedSignatureDrift)
+                        {
+                            Logger.Warning(
+                                $"Folder signature changed for '{folderPath}' with no dirty serialized/bundle files; rebuilding index to avoid stamping stale previews or dependents.");
+                            host.AssetsManager.ProjectIndex.Clear();
+                            var fallbackFiles = ResolveColdIndexFiles(folderPath, incScanSnapshot);
+                            if (fallbackFiles.Count == 0)
+                            {
+                                host.StatusStripUpdate("No Unity files found.");
+                                return;
+                            }
+
+                            foreach (var file in fallbackFiles)
+                            {
+                                host.RememberLazySourcePath(file);
+                            }
+
+                            StartProgressiveIndexing(host, fallbackFiles, paths);
+                            return;
+                        }
+
                         host.ViewModel.IsIndexingActive = true;
                         host.ViewModel.IsPauseEnabled = false;
                         host.ViewModel.IsResumeEnabled = false;

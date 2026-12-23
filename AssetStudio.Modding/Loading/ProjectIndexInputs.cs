@@ -84,13 +84,29 @@ namespace AssetStudio.Modding
                 if (!hasSplitFiles)
                 {
                     var plan = sqliteCache.PlanIncrementalDelta(folderPath, scanResult);
-                    if (plan.CanApplyIncremental
-                        && plan.DirtyRatio <= maxDirtyRatio
-                        && sqliteCache.TryLoadUnchangedAssetsForIncrementalUpdate(folderPath, plan, targetIndex, out var loadedSources))
+                    if (plan.CanApplyIncremental && plan.DirtyRatio <= maxDirtyRatio)
                     {
-                        deltaPlan = plan;
-                        unchangedSourceFiles = loadedSources;
-                        return plan.FilesToReindex.ToList();
+                        // Refuse a zero-file incremental commit when the folder signature drifted
+                        // (for example, added/modified/removed .resS/.resource files or decryption drift).
+                        var currentSignature = sqliteCache.GetFolderSignature(scanResult);
+                        var hasUnexplainedSignatureDrift = plan.HasUnmappedResourceChanges
+                            || (plan.FilesToReindex.Count == 0
+                                && plan.DeletedFilePaths.Count == 0
+                                && (plan.HasResourceFileChanges
+                                    || !string.Equals(plan.PreviousSignature, currentSignature, StringComparison.Ordinal)));
+                        if (hasUnexplainedSignatureDrift)
+                        {
+                            Logger.Warning(
+                                $"Folder signature changed for '{folderPath}' with no dirty serialized/bundle files; falling back to full index rebuild to avoid stale previews or dependents.");
+                            return ResolveColdIndexFiles(folderPath, scanResult);
+                        }
+
+                        if (sqliteCache.TryLoadUnchangedAssetsForIncrementalUpdate(folderPath, plan, targetIndex, out var loadedSources))
+                        {
+                            deltaPlan = plan;
+                            unchangedSourceFiles = loadedSources;
+                            return plan.FilesToReindex.ToList();
+                        }
                     }
                 }
             }

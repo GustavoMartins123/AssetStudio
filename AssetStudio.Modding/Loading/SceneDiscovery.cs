@@ -180,25 +180,237 @@ namespace AssetStudio.Modding
             string signature,
             IReadOnlyList<AssetHandle>? handles = null)
         {
+            _ = TryDiscoverAndPersistScenesAndExternals(
+                sqliteCache,
+                assetsManager,
+                folderPath,
+                signature,
+                handles,
+                incrementalReindexedPaths: null);
+        }
+
+        internal static bool TryDiscoverAndPersistScenesAndExternals(
+            SQLiteProjectIndexCache sqliteCache,
+            AssetsManager? assetsManager,
+            string folderPath,
+            string signature,
+            IReadOnlyList<AssetHandle>? handles = null,
+            IReadOnlySet<string>? incrementalReindexedPaths = null)
+        {
             if (sqliteCache == null || string.IsNullOrWhiteSpace(folderPath) || string.IsNullOrWhiteSpace(signature))
             {
-                return;
+                return true;
+            }
+
+            SceneIndexingMetadataCollector? collector = null;
+            if (assetsManager != null)
+            {
+                SceneMetadataCollectors.TryGetValue(assetsManager, out collector);
+            }
+
+            if (incrementalReindexedPaths != null && incrementalReindexedPaths.Count == 0)
+            {
+                collector?.Clear();
+                return true;
+            }
+
+            var hasReindexedBuildSettings = false;
+            if (incrementalReindexedPaths != null && collector != null)
+            {
+                var bsMappings = new List<(string LevelFileName, int BuildIndex, string ScenePath, string SourceOriginalPath)>();
+                collector.CopyTo(
+                    new List<SourceFileExternalRecord>(),
+                    new List<IndexedSceneRecord>(),
+                    new List<IndexedSceneRecord>(),
+                    bsMappings);
+                for (var i = 0; i < bsMappings.Count; i++)
+                {
+                    if (IsPathInSet(bsMappings[i].SourceOriginalPath, incrementalReindexedPaths))
+                    {
+                        hasReindexedBuildSettings = true;
+                        break;
+                    }
+                }
             }
 
             var discovered = DiscoverScenesAndExternals(assetsManager, folderPath, handles);
-            if (discovered.Externals.Count > 0)
+            var succeeded = true;
+
+            if (incrementalReindexedPaths == null)
             {
-                sqliteCache.SaveSourceFileExternals(folderPath, signature, discovered.Externals, replaceExisting: true);
+                if (discovered.Externals.Count > 0)
+                {
+                    succeeded &= sqliteCache.SaveSourceFileExternals(folderPath, signature, discovered.Externals, replaceExisting: true);
+                }
+
+                if (discovered.Scenes.Count > 0)
+                {
+                    succeeded &= sqliteCache.SaveScenes(folderPath, signature, discovered.Scenes, replaceExisting: true);
+                }
+            }
+            else
+            {
+                var externalsToSave = new List<SourceFileExternalRecord>();
+                for (var i = 0; i < discovered.Externals.Count; i++)
+                {
+                    var ext = discovered.Externals[i];
+                    if (ext != null && IsPathInSet(ext.SourceOriginalPath, incrementalReindexedPaths))
+                    {
+                        externalsToSave.Add(ext);
+                    }
+                }
+
+                if (externalsToSave.Count > 0)
+                {
+                    succeeded &= sqliteCache.SaveSourceFileExternals(folderPath, signature, externalsToSave, replaceExisting: false);
+                }
+
+                var reindexedScenes = new List<IndexedSceneRecord>();
+                for (var i = 0; i < discovered.Scenes.Count; i++)
+                {
+                    var scene = discovered.Scenes[i];
+                    if (scene == null)
+                    {
+                        continue;
+                    }
+
+                    if (IsPathInSet(scene.EntryOriginalPath, incrementalReindexedPaths)
+                        || (hasReindexedBuildSettings && string.Equals(scene.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        reindexedScenes.Add(new IndexedSceneRecord
+                        {
+                            SceneId = 0,
+                            Name = scene.Name,
+                            ScenePath = scene.ScenePath,
+                            BuildIndex = scene.BuildIndex,
+                            EntrySourceFileId = scene.EntrySourceFileId,
+                            EntrySerializedFileName = scene.EntrySerializedFileName,
+                            EntryOriginalPath = scene.EntryOriginalPath,
+                            ContainerKey = scene.ContainerKey,
+                            SourceKind = scene.SourceKind,
+                            GameObjectCount = scene.GameObjectCount,
+                            RendererCount = scene.RendererCount
+                        });
+                    }
+                }
+
+                if (reindexedScenes.Count > 0)
+                {
+                    var existingScenes = sqliteCache.GetIndexedScenes(folderPath, signature);
+                    var mergedScenes = MergeIncrementalScenes(
+                        existingScenes,
+                        reindexedScenes,
+                        incrementalReindexedPaths,
+                        hasReindexedBuildSettings);
+                    succeeded &= sqliteCache.SaveScenes(folderPath, signature, mergedScenes, replaceExisting: true);
+                }
             }
 
-            if (discovered.Scenes.Count > 0)
+            if (succeeded)
             {
-                sqliteCache.SaveScenes(folderPath, signature, discovered.Scenes, replaceExisting: true);
+                collector?.Clear();
             }
 
-            if (assetsManager != null && SceneMetadataCollectors.TryGetValue(assetsManager, out var collector))
+            return succeeded;
+        }
+
+        private static List<IndexedSceneRecord> MergeIncrementalScenes(
+            IReadOnlyList<IndexedSceneRecord> existingScenes,
+            IReadOnlyList<IndexedSceneRecord> reindexedScenes,
+            IReadOnlySet<string> reindexedPaths,
+            bool hasReindexedBuildSettings)
+        {
+            var supersededPathAndOrig = new HashSet<string>(PathComparer);
+            var supersededPathContainerKind = new HashSet<string>(PathComparer);
+            var supersededBuildIndices = new HashSet<int>();
+
+            for (var i = 0; i < reindexedScenes.Count; i++)
             {
-                collector.Clear();
+                var s = reindexedScenes[i];
+                var normScene = NormalizeScenePath(s.ScenePath);
+                if (normScene.Length > 0 && !string.IsNullOrWhiteSpace(s.EntryOriginalPath))
+                {
+                    supersededPathAndOrig.Add($"{normScene}\u001f{NormalizeSceneStatsPath(s.EntryOriginalPath)}");
+                }
+                if (normScene.Length > 0 && !string.IsNullOrWhiteSpace(s.ContainerKey))
+                {
+                    supersededPathContainerKind.Add($"{normScene}\u001f{s.ContainerKey}\u001f{s.SourceKind}");
+                }
+                if (hasReindexedBuildSettings
+                    && string.Equals(s.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)
+                    && s.BuildIndex >= 0)
+                {
+                    supersededBuildIndices.Add(s.BuildIndex);
+                }
+            }
+
+            var merged = new List<IndexedSceneRecord>(existingScenes.Count + reindexedScenes.Count);
+            for (var i = 0; i < existingScenes.Count; i++)
+            {
+                var existing = existingScenes[i];
+                if (existing == null)
+                {
+                    continue;
+                }
+
+                if (IsPathInSet(existing.EntryOriginalPath, reindexedPaths))
+                {
+                    continue;
+                }
+
+                var normScene = NormalizeScenePath(existing.ScenePath);
+                if (normScene.Length > 0
+                    && !string.IsNullOrWhiteSpace(existing.EntryOriginalPath)
+                    && supersededPathAndOrig.Contains($"{normScene}\u001f{NormalizeSceneStatsPath(existing.EntryOriginalPath)}"))
+                {
+                    continue;
+                }
+
+                if (normScene.Length > 0
+                    && !string.IsNullOrWhiteSpace(existing.ContainerKey)
+                    && supersededPathContainerKind.Contains($"{normScene}\u001f{existing.ContainerKey}\u001f{existing.SourceKind}"))
+                {
+                    continue;
+                }
+
+                if (hasReindexedBuildSettings
+                    && string.Equals(existing.SourceKind, "BuildSettings", StringComparison.OrdinalIgnoreCase)
+                    && existing.BuildIndex >= 0
+                    && supersededBuildIndices.Contains(existing.BuildIndex))
+                {
+                    continue;
+                }
+
+                merged.Add(existing);
+            }
+
+            for (var i = 0; i < reindexedScenes.Count; i++)
+            {
+                merged.Add(reindexedScenes[i]);
+            }
+
+            return merged;
+        }
+
+        private static bool IsPathInSet(string? path, IReadOnlySet<string> pathSet)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            if (pathSet.Contains(path))
+            {
+                return true;
+            }
+
+            try
+            {
+                return pathSet.Contains(Path.GetFullPath(path));
+            }
+            catch
+            {
+                return false;
             }
         }
     }
