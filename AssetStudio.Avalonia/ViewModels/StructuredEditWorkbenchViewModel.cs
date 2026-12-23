@@ -1,15 +1,20 @@
 #nullable enable
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Editing;
 using AssetStudio.Editing;
+using AssetStudio.Models;
+using UnityObject = AssetStudio.Object;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -388,9 +393,39 @@ namespace AssetStudio.Avalonia.ViewModels
             "Transactional In-Place (WAL Journal + SHA-256 Guard + Backup)"
         };
 
+        private const int FilterDebounceMilliseconds = 120;
+        private const int OffUiFilterThreshold = 256;
+
         private readonly StructuredEditWorkbenchService _workbenchService;
         private readonly long? _initialTargetPathId;
         private readonly string? _initialSerializedFileName;
+        private readonly SynchronizationContext? _uiContext;
+        private readonly object _readerCacheLock = new();
+        private string _cachedContainerPath = string.Empty;
+        private long _cachedContainerLength = -1;
+        private DateTime _cachedContainerLastWriteUtc;
+        private UnitySplitArchive? _cachedSplitArchive;
+        private AssetsManager? _cachedAssetsManager;
+        private CancellationTokenSource? _inspectCts;
+        private CancellationTokenSource? _filterCts;
+        private CancellationTokenSource? _journalCts;
+        private long _inspectGeneration;
+        private long _filterGeneration;
+        private long _journalGeneration;
+
+        private readonly BulkObservableCollection<EditableObjectEntry> _editableObjects = new();
+        private readonly BulkObservableCollection<EditableObjectEntry> _filteredEditableObjects = new();
+        private readonly BulkObservableCollection<CapabilityMatrixRowViewModel> _classCapabilities = new();
+        private readonly BulkObservableCollection<EditableFieldRow> _editableFields = new();
+        private readonly BulkObservableCollection<EditableMaterialColorRow> _materialColors = new();
+        private readonly BulkObservableCollection<EditableMaterialFloatRow> _materialFloats = new();
+        private readonly BulkObservableCollection<AssetEditValidationIssue> _validationIssues = new();
+        private readonly BulkObservableCollection<string> _validationIssueMessages = new();
+        private readonly BulkObservableCollection<string> _previewSidecarFiles = new();
+        private readonly BulkObservableCollection<string> _previewValidationIssues = new();
+        private readonly BulkObservableCollection<string> _verificationIssues = new();
+        private readonly BulkObservableCollection<TransactionJournalRowViewModel> _journals = new();
+        private readonly BulkObservableCollection<string> _recoveryLogEntries = new();
 
         private bool _disposed;
         private int _selectedTabIndex;
@@ -421,6 +456,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _capabilityMatrixSummaryText = "Probe a container to inspect the 11-dimension per-asset-class edit capability matrix.";
 
         private string _objectFilterText = string.Empty;
+        private string _objectFilterTextInput = string.Empty;
         private EditableObjectEntry? _selectedObject;
         private EditableFieldRow? _selectedField;
         private bool _isTransformSelected;
@@ -508,6 +544,7 @@ namespace AssetStudio.Avalonia.ViewModels
             StructuredEditWorkbenchService? workbenchService)
         {
             _workbenchService = workbenchService ?? new StructuredEditWorkbenchService(capabilityRegistry);
+            _uiContext = SynchronizationContext.Current;
             _initialTargetPathId = initialTargetPathId;
             _initialSerializedFileName = string.IsNullOrWhiteSpace(initialSerializedFileName)
                 ? null
@@ -522,23 +559,24 @@ namespace AssetStudio.Avalonia.ViewModels
                 _containerFilePath = initialContainerFilePath.Trim();
             }
 
-            EditableObjects = new ObservableCollection<EditableObjectEntry>();
-            FilteredEditableObjects = new ObservableCollection<EditableObjectEntry>();
-            ClassCapabilities = new ObservableCollection<CapabilityMatrixRowViewModel>();
-            EditableFields = new ObservableCollection<EditableFieldRow>();
-            MaterialColors = new ObservableCollection<EditableMaterialColorRow>();
-            MaterialFloats = new ObservableCollection<EditableMaterialFloatRow>();
-            ValidationIssues = new ObservableCollection<AssetEditValidationIssue>();
-            ValidationIssueMessages = new ObservableCollection<string>();
+            EditableObjects = _editableObjects;
+            FilteredEditableObjects = _filteredEditableObjects;
+            ClassCapabilities = _classCapabilities;
+            EditableFields = _editableFields;
+            MaterialColors = _materialColors;
+            MaterialFloats = _materialFloats;
+            ValidationIssues = _validationIssues;
+            ValidationIssueMessages = _validationIssueMessages;
             StagedEdits = new ReadOnlyObservableCollection<StagedEditCommandRow>(_stagedEdits);
-            PreviewSidecarFiles = new ObservableCollection<string>();
-            PreviewValidationIssues = new ObservableCollection<string>();
-            VerificationIssues = new ObservableCollection<string>();
-            Journals = new ObservableCollection<TransactionJournalRowViewModel>();
-            RecoveryLogEntries = new ObservableCollection<string>();
+            PreviewSidecarFiles = _previewSidecarFiles;
+            PreviewValidationIssues = _previewValidationIssues;
+            VerificationIssues = _verificationIssues;
+            Journals = _journals;
+            RecoveryLogEntries = _recoveryLogEntries;
 
             BrowseContainerCommand = new AsyncRelayCommand(BrowseContainerAsync, () => !IsBusy);
             ProbeContainerCommand = new RelayCommand(() => ProbeContainer(), () => !IsBusy && !string.IsNullOrWhiteSpace(ContainerFilePath));
+            ProbeContainerAsyncCommand = new AsyncRelayCommand(ct => ProbeContainerAsync(ct), () => !IsBusy && !string.IsNullOrWhiteSpace(ContainerFilePath));
             BrowseOutputCopyCommand = new AsyncRelayCommand(BrowseOutputCopyAsync, () => !IsBusy);
             BrowseJournalDirectoryCommand = new AsyncRelayCommand(BrowseJournalDirectoryAsync, () => !IsBusy);
 
@@ -552,6 +590,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ClearStagedEditsCommand = new RelayCommand(ClearStagedEdits, () => !IsBusy && (_stagedEditHistory.CanUndo || _stagedEditHistory.CanRedo));
             UndoStagedEditCommand = new RelayCommand(() => UndoStagedEdit(), () => !IsBusy && _stagedEditHistory.CanUndo);
             RedoStagedEditCommand = new RelayCommand(() => RedoStagedEdit(), () => !IsBusy && _stagedEditHistory.CanRedo);
+            UndoStagedEditAsyncCommand = new AsyncRelayCommand(ct => UndoStagedEditAsync(ct), () => !IsBusy && _stagedEditHistory.CanUndo);
+            RedoStagedEditAsyncCommand = new AsyncRelayCommand(ct => RedoStagedEditAsync(ct), () => !IsBusy && _stagedEditHistory.CanRedo);
 
             PreviewImpactCommand = new AsyncRelayCommand(ct => PreviewImpactAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
             ExecuteCommitCommand = new AsyncRelayCommand(ct => ExecuteCommitAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
@@ -559,6 +599,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ExecuteNoOpRepackCommand = new AsyncRelayCommand(ct => ExecuteNoOpRepackAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
 
             RefreshJournalsCommand = new RelayCommand(RefreshJournals, () => !IsBusy);
+            RefreshJournalsAsyncCommand = new AsyncRelayCommand(ct => RefreshJournalsAsync(ct), () => !IsBusy);
             RecoverIncompleteJournalsCommand = new AsyncRelayCommand(ct => RecoverIncompleteJournalsAsync(ct), () => !IsBusy && !string.IsNullOrWhiteSpace(JournalDirectoryPath));
             OpenJournalFolderCommand = new RelayCommand(OpenJournalFolder, () => !string.IsNullOrWhiteSpace(JournalDirectoryPath));
             CloseCommand = new RelayCommand(() => RequestClose?.Invoke());
@@ -664,6 +705,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public RelayCommand ProbeContainerCommand { get; }
 
+        public AsyncRelayCommand ProbeContainerAsyncCommand { get; }
+
         public AsyncRelayCommand BrowseOutputCopyCommand { get; }
 
         public AsyncRelayCommand BrowseJournalDirectoryCommand { get; }
@@ -689,6 +732,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public RelayCommand RedoStagedEditCommand { get; }
 
+        public AsyncRelayCommand UndoStagedEditAsyncCommand { get; }
+
+        public AsyncRelayCommand RedoStagedEditAsyncCommand { get; }
+
         public AsyncRelayCommand PreviewImpactCommand { get; }
 
         public AsyncRelayCommand ExecuteCommitCommand { get; }
@@ -698,6 +745,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ExecuteNoOpRepackCommand { get; }
 
         public RelayCommand RefreshJournalsCommand { get; }
+
+        public AsyncRelayCommand RefreshJournalsAsyncCommand { get; }
 
         public AsyncRelayCommand RecoverIncompleteJournalsCommand { get; }
 
@@ -710,9 +759,29 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _selectedTabIndex;
             set
             {
-                if (SetProperty(ref _selectedTabIndex, value) && value == 2)
+                if (SetProperty(ref _selectedTabIndex, value))
                 {
-                    RefreshJournals();
+                    OnPropertyChanged(nameof(SelectedTabIndexInput));
+                    if (value == 2)
+                    {
+                        RefreshJournals();
+                    }
+                }
+            }
+        }
+
+        public int SelectedTabIndexInput
+        {
+            get => _selectedTabIndex;
+            set
+            {
+                if (SetProperty(ref _selectedTabIndex, value, nameof(SelectedTabIndex)))
+                {
+                    OnPropertyChanged(nameof(SelectedTabIndexInput));
+                    if (value == 2)
+                    {
+                        _ = RefreshJournalsAsync();
+                    }
                 }
             }
         }
@@ -870,11 +939,41 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _objectFilterText;
             set
             {
-                if (SetProperty(ref _objectFilterText, value ?? string.Empty))
+                string next = value ?? string.Empty;
+                CancelPendingObjectFilter();
+                bool inputChanged = SetProperty(ref _objectFilterTextInput, next, nameof(ObjectFilterTextInput));
+                if (SetProperty(ref _objectFilterText, next) || inputChanged)
                 {
                     ApplyObjectFilter();
                 }
             }
+        }
+
+        public string ObjectFilterTextInput
+        {
+            get => _objectFilterTextInput;
+            set
+            {
+                string next = value ?? string.Empty;
+                if (!SetProperty(ref _objectFilterTextInput, next))
+                {
+                    return;
+                }
+
+                ScheduleDebouncedObjectFilter(next);
+            }
+        }
+
+        public void FlushPendingObjectFilter()
+        {
+            CancelPendingObjectFilter();
+            if (!string.Equals(_objectFilterText, _objectFilterTextInput, StringComparison.Ordinal))
+            {
+                _objectFilterText = _objectFilterTextInput;
+                OnPropertyChanged(nameof(ObjectFilterText));
+            }
+
+            ApplyObjectFilter();
         }
 
         public EditableObjectEntry? SelectedObject
@@ -882,12 +981,30 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _selectedObject;
             set
             {
+                CancelPendingInspect();
                 if (SetProperty(ref _selectedObject, value))
                 {
+                    OnPropertyChanged(nameof(SelectedObjectAsyncInput));
                     OnPropertyChanged(nameof(HasSelectedObject));
                     OnPropertyChanged(nameof(SelectedObjectHeaderText));
                     LoadSelectedObjectDetails();
                     NotifyCommandStates();
+                }
+            }
+        }
+
+        public EditableObjectEntry? SelectedObjectAsyncInput
+        {
+            get => _selectedObject;
+            set
+            {
+                if (SetProperty(ref _selectedObject, value, nameof(SelectedObject)))
+                {
+                    OnPropertyChanged(nameof(SelectedObjectAsyncInput));
+                    OnPropertyChanged(nameof(HasSelectedObject));
+                    OnPropertyChanged(nameof(SelectedObjectHeaderText));
+                    NotifyCommandStates();
+                    _ = LoadSelectedObjectDetailsAsync();
                 }
             }
         }
@@ -1378,11 +1495,35 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusMessage = $"Probing '{StructuredEditWorkbenchService.GetContainerFileName(candidatePath)}' in background...";
             try
             {
-                StructuredWorkbenchProbeResult result = await _workbenchService
-                    .ProbeContainerAsync(candidatePath, OutputCopyPath, cancellationToken)
-                    .ConfigureAwait(true);
+                StructuredWorkbenchProbeResult result = await Task.Run(() =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string fullPath = Path.GetFullPath(candidatePath);
+                    lock (_readerCacheLock)
+                    {
+                        var cachedManager = EnsureCachedManagerLocked(fullPath, forceReload: true);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return _workbenchService.ProbeContainer(fullPath, OutputCopyPath, cachedManager);
+                    }
+                }, cancellationToken).ConfigureAwait(true);
 
-                return ApplyProbeResult(result, preserveVerificationState: false);
+                if (_disposed)
+                {
+                    return false;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                bool applied = ApplyProbeResult(result, preserveVerificationState: false, useAsyncSelection: true);
+                if (applied)
+                {
+                    await LoadSelectedObjectDetailsAsync(cancellationToken).ConfigureAwait(true);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await RefreshJournalsAsync(cancellationToken).ConfigureAwait(true);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    NotifyCommandStates();
+                }
+
+                return applied;
             }
             catch (OperationCanceledException)
             {
@@ -1403,19 +1544,47 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private bool ProbeContainer(AssetsManager? preloadedManager, bool preserveVerificationState)
         {
-            StructuredWorkbenchProbeResult result = _workbenchService.ProbeContainer(
-                ContainerFilePath,
-                OutputCopyPath,
-                preloadedManager);
+            StructuredWorkbenchProbeResult result;
+            if (preloadedManager == null && !string.IsNullOrWhiteSpace(ContainerFilePath) && File.Exists(ContainerFilePath))
+            {
+                string fullPath = Path.GetFullPath(ContainerFilePath.Trim());
+                lock (_readerCacheLock)
+                {
+                    AssetsManager? managerToUse = null;
+                    try
+                    {
+                        managerToUse = EnsureCachedManagerLocked(fullPath, forceReload: true);
+                    }
+                    catch
+                    {
+                        InvalidateCachedReaderLocked();
+                        managerToUse = null;
+                    }
 
-            return ApplyProbeResult(result, preserveVerificationState);
+                    result = _workbenchService.ProbeContainer(
+                        ContainerFilePath,
+                        OutputCopyPath,
+                        managerToUse);
+                }
+            }
+            else
+            {
+                result = _workbenchService.ProbeContainer(
+                    ContainerFilePath,
+                    OutputCopyPath,
+                    preloadedManager);
+            }
+
+            return ApplyProbeResult(result, preserveVerificationState, useAsyncSelection: false);
         }
 
-        private bool ApplyProbeResult(StructuredWorkbenchProbeResult result, bool preserveVerificationState)
+        private bool ApplyProbeResult(StructuredWorkbenchProbeResult result, bool preserveVerificationState, bool useAsyncSelection)
         {
-            EditableObjects.Clear();
-            FilteredEditableObjects.Clear();
-            ClassCapabilities.Clear();
+            CancelPendingInspect();
+            CancelPendingObjectFilter();
+            _editableObjects.ReplaceAll(Array.Empty<EditableObjectEntry>());
+            _filteredEditableObjects.ReplaceAll(Array.Empty<EditableObjectEntry>());
+            _classCapabilities.ReplaceAll(Array.Empty<CapabilityMatrixRowViewModel>());
             CapabilityMatrices = Array.Empty<ContainerEditCapabilityMatrix>();
             ClearSelectedObjectEditorState();
             ClearValidationIssues();
@@ -1427,6 +1596,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (result.IsUnprobedError)
             {
+                InvalidateCachedReader();
                 SetUnprobedState(result.Diagnostics);
                 StatusMessage = result.StatusMessage;
                 return false;
@@ -1445,18 +1615,21 @@ namespace AssetStudio.Avalonia.ViewModels
             SourceSha256 = result.SourceSha256;
             SourceByteLength = result.SourceByteLength;
 
+            var capRows = new List<CapabilityMatrixRowViewModel>(result.ClassCapabilities.Count);
             foreach (var cap in result.ClassCapabilities)
             {
-                ClassCapabilities.Add(new CapabilityMatrixRowViewModel(cap.SerializedFileName, cap.Entry));
+                capRows.Add(new CapabilityMatrixRowViewModel(cap.SerializedFileName, cap.Entry));
             }
+            _classCapabilities.ReplaceAll(capRows);
 
             CapabilityMatrices = result.CapabilityMatrices;
             CapabilityMatrixSummaryText = result.CapabilityMatrixSummaryText;
             OnPropertyChanged(nameof(HasClassCapabilities));
 
+            var objRows = new List<EditableObjectEntry>(result.Objects.Count);
             foreach (var obj in result.Objects)
             {
-                EditableObjects.Add(new EditableObjectEntry(
+                objRows.Add(new EditableObjectEntry(
                     serializedFileName: obj.SerializedFileName,
                     pathId: obj.PathId,
                     classId: obj.ClassId,
@@ -1466,6 +1639,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     supportLevel: obj.SupportLevel,
                     supportReason: obj.SupportReason));
             }
+            _editableObjects.ReplaceAll(objRows);
 
             ProbedSupportLevel = result.SupportLevel;
             SupportLevelText = result.SupportLevel.ToString();
@@ -1480,17 +1654,36 @@ namespace AssetStudio.Avalonia.ViewModels
                 EditableObjectEntry? targetSelection = null;
                 if (_initialTargetPathId.HasValue)
                 {
-                    targetSelection = EditableObjects.FirstOrDefault(o =>
+                    targetSelection = _editableObjects.FirstOrDefault(o =>
                         o.PathId == _initialTargetPathId.Value
                         && (string.IsNullOrWhiteSpace(_initialSerializedFileName)
                             || string.Equals(o.SerializedFileName, _initialSerializedFileName, StringComparison.OrdinalIgnoreCase)));
                 }
 
-                SelectedObject = targetSelection ?? FilteredEditableObjects.FirstOrDefault();
+                var initial = targetSelection ?? _filteredEditableObjects.FirstOrDefault();
+                if (useAsyncSelection)
+                {
+                    if (!ReferenceEquals(_selectedObject, initial))
+                    {
+                        _selectedObject = initial;
+                        OnPropertyChanged(nameof(SelectedObject));
+                        OnPropertyChanged(nameof(SelectedObjectAsyncInput));
+                        OnPropertyChanged(nameof(HasSelectedObject));
+                        OnPropertyChanged(nameof(SelectedObjectHeaderText));
+                    }
+                }
+                else
+                {
+                    SelectedObject = initial;
+                }
             }
 
             StatusMessage = result.StatusMessage;
-            RefreshJournals();
+            if (!useAsyncSelection)
+            {
+                RefreshJournals();
+            }
+
             NotifyCommandStates();
             return result.Success;
         }
@@ -1841,6 +2034,46 @@ namespace AssetStudio.Avalonia.ViewModels
             return true;
         }
 
+        public async Task<bool> UndoStagedEditAsync(CancellationToken cancellationToken = default)
+        {
+            if (IsBusy)
+            {
+                StatusMessage = "Wait for the current operation to finish before undoing a staged edit.";
+                return false;
+            }
+
+            if (_stagedEditHistory.Undo() is null)
+            {
+                StatusMessage = "No staged edit to undo.";
+                return false;
+            }
+
+            var row = RemoveStagedEditRow(_stagedEdits.Count - 1);
+            await NotifyStagedQueueChangedAsync(cancellationToken).ConfigureAwait(true);
+            StatusMessage = $"Undid staged edit ({row.KindText} on {row.TargetSummary}).";
+            return true;
+        }
+
+        public async Task<bool> RedoStagedEditAsync(CancellationToken cancellationToken = default)
+        {
+            if (IsBusy)
+            {
+                StatusMessage = "Wait for the current operation to finish before redoing a staged edit.";
+                return false;
+            }
+
+            if (_stagedEditHistory.Redo() is not { } command)
+            {
+                StatusMessage = "No staged edit to redo.";
+                return false;
+            }
+
+            var row = AddStagedEditRow(command);
+            await NotifyStagedQueueChangedAsync(cancellationToken).ConfigureAwait(true);
+            StatusMessage = $"Restored staged edit ({row.KindText} on {row.TargetSummary}).";
+            return true;
+        }
+
         public void ClearStagedEdits()
         {
             if (!_stagedEditHistory.CanUndo && !_stagedEditHistory.CanRedo)
@@ -1864,16 +2097,15 @@ namespace AssetStudio.Avalonia.ViewModels
             if (!ValidateSelectedCompressionForContainer(out string compressionError))
             {
                 HasImpactPreview = false;
-                PreviewValidationIssues.Clear();
-                PreviewValidationIssues.Add(compressionError);
+                _previewValidationIssues.ReplaceAll(new[] { compressionError });
                 PreviewSummaryText = compressionError;
                 StatusMessage = compressionError;
                 return false;
             }
 
             IsBusy = true;
-            PreviewSidecarFiles.Clear();
-            PreviewValidationIssues.Clear();
+            _previewSidecarFiles.ReplaceAll(Array.Empty<string>());
+            _previewValidationIssues.ReplaceAll(Array.Empty<string>());
 
             try
             {
@@ -1889,15 +2121,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 PreviewByteSizeDelta = result.ByteSizeDelta;
                 PreviewAffectedObjectCount = result.AffectedObjectCount;
 
-                foreach (string sidecar in result.SidecarFiles)
-                {
-                    PreviewSidecarFiles.Add(sidecar);
-                }
-
-                foreach (string issue in result.ValidationIssues)
-                {
-                    PreviewValidationIssues.Add(issue);
-                }
+                _previewSidecarFiles.ReplaceAll(result.SidecarFiles);
+                _previewValidationIssues.ReplaceAll(result.ValidationIssues);
 
                 PreviewSummaryText = result.SummaryText;
                 HasImpactPreview = true;
@@ -1912,7 +2137,7 @@ namespace AssetStudio.Avalonia.ViewModels
             catch (Exception ex)
             {
                 HasImpactPreview = false;
-                PreviewValidationIssues.Add(ex.Message);
+                _previewValidationIssues.ReplaceAll(new[] { ex.Message });
                 PreviewSummaryText = $"Impact preview failed: {ex.Message}";
                 StatusMessage = PreviewSummaryText;
                 return false;
@@ -2019,18 +2244,72 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void RefreshJournals()
         {
-            Journals.Clear();
-            SelectedJournal = null;
-
+            CancelPendingJournalRefresh();
             StructuredJournalScanResult scan = _workbenchService.ScanJournals(JournalDirectoryPath);
+            ApplyJournalScan(scan);
+        }
+
+        public async Task RefreshJournalsAsync(CancellationToken cancellationToken = default)
+        {
+            CancelPendingJournalRefresh();
+            if (_disposed)
+            {
+                return;
+            }
+
+            long generation = Interlocked.Increment(ref _journalGeneration);
+            var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _journalCts = linkedCts;
+            var ct = linkedCts.Token;
+            string journalDir = JournalDirectoryPath;
+
+            try
+            {
+                StructuredJournalScanResult scan = await Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return _workbenchService.ScanJournals(journalDir);
+                }, ct).ConfigureAwait(false);
+
+                if (_disposed || generation != Volatile.Read(ref _journalGeneration))
+                {
+                    return;
+                }
+
+                await RunOnUiAsync(() =>
+                {
+                    if (_disposed || generation != Volatile.Read(ref _journalGeneration))
+                    {
+                        return;
+                    }
+
+                    ApplyJournalScan(scan);
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _journalCts, null, linkedCts), linkedCts))
+                {
+                    linkedCts.Dispose();
+                }
+            }
+        }
+
+        private void ApplyJournalScan(StructuredJournalScanResult scan)
+        {
+            SelectedJournal = null;
             if (!string.IsNullOrWhiteSpace(scan.ErrorMessage))
             {
                 RecoverySummaryText = scan.ErrorMessage;
             }
 
+            var rows = new List<TransactionJournalRowViewModel>(scan.Entries.Count);
             foreach (var entry in scan.Entries)
             {
-                Journals.Add(new TransactionJournalRowViewModel(
+                rows.Add(new TransactionJournalRowViewModel(
                     transactionId: entry.TransactionId,
                     state: entry.State,
                     createdUtc: entry.CreatedUtc,
@@ -2041,8 +2320,9 @@ namespace AssetStudio.Avalonia.ViewModels
                     isCorruptedOrUnreadable: entry.IsCorruptedOrUnreadable));
             }
 
+            _journals.ReplaceAll(rows);
             IncompleteJournalCount = scan.IncompleteCount;
-            SelectedJournal = Journals.FirstOrDefault();
+            SelectedJournal = _journals.FirstOrDefault();
             OnPropertyChanged(nameof(HasNoJournals));
             OnPropertyChanged(nameof(JournalsSummaryText));
         }
@@ -2057,7 +2337,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             IsBusy = true;
-            RecoveryLogEntries.Clear();
+            _recoveryLogEntries.ReplaceAll(Array.Empty<string>());
 
             try
             {
@@ -2067,12 +2347,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 LastRecoveryReport = result.Report;
                 RecoverySummaryText = result.SummaryText;
-                foreach (string line in result.LogEntries)
-                {
-                    RecoveryLogEntries.Add(line);
-                }
+                _recoveryLogEntries.ReplaceAll(result.LogEntries);
 
-                RefreshJournals();
+                await RefreshJournalsAsync(cancellationToken).ConfigureAwait(true);
                 StatusMessage = RecoverySummaryText;
                 return result.Report;
             }
@@ -2084,7 +2361,7 @@ namespace AssetStudio.Avalonia.ViewModels
             catch (Exception ex)
             {
                 RecoverySummaryText = $"Journal recovery failed: {ex.Message}";
-                RecoveryLogEntries.Add(RecoverySummaryText);
+                _recoveryLogEntries.ReplaceAll(new[] { RecoverySummaryText });
                 StatusMessage = RecoverySummaryText;
                 return null;
             }
@@ -2102,6 +2379,24 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             _disposed = true;
+            CancelPendingInspect();
+            CancelPendingObjectFilter();
+            CancelPendingJournalRefresh();
+            ManagedGraph?.Dispose();
+            ManagedGraph = null;
+            InvalidateCachedReader();
+            BrowseContainerCommand.Cancel();
+            ProbeContainerAsyncCommand.Cancel();
+            BrowseOutputCopyCommand.Cancel();
+            BrowseJournalDirectoryCommand.Cancel();
+            UndoStagedEditAsyncCommand.Cancel();
+            RedoStagedEditAsyncCommand.Cancel();
+            PreviewImpactCommand.Cancel();
+            ExecuteCommitCommand.Cancel();
+            RunEndToEndVerificationCommand.Cancel();
+            ExecuteNoOpRepackCommand.Cancel();
+            RefreshJournalsAsyncCommand.Cancel();
+            RecoverIncompleteJournalsCommand.Cancel();
             PickContainerFileAsync = null;
             PickOutputCopyFileAsync = null;
             PickJournalDirectoryAsync = null;
@@ -2221,7 +2516,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
                 else
                 {
-                    VerificationIssues.Clear();
                     HasVerificationReport = true;
                     VerificationPassed = false;
                     TotalObjectsVerified = 0;
@@ -2230,10 +2524,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     UntouchedPPtrsVerified = 0;
                     BundleNodesVerified = 0;
                     VerificationSummary = txResult.FailureReason ?? $"Transaction ended with status {txResult.Status}.";
-                    if (!string.IsNullOrWhiteSpace(txResult.FailureReason))
-                    {
-                        VerificationIssues.Add(txResult.FailureReason);
-                    }
+                    _verificationIssues.ReplaceAll(
+                        !string.IsNullOrWhiteSpace(txResult.FailureReason)
+                            ? new[] { txResult.FailureReason }
+                            : Array.Empty<string>());
                     OnPropertyChanged(nameof(HasVerificationIssues));
                 }
 
@@ -2241,6 +2535,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     LastWrittenOutputPath = sourcePath;
                     ClearStagedEditsInternal();
+                    InvalidateCachedReader();
                     ProbeContainer(preloadedManager: null, preserveVerificationState: true);
                     StatusMessage = string.Create(
                         CultureInfo.InvariantCulture,
@@ -2248,7 +2543,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return true;
                 }
 
-                RefreshJournals();
+                await RefreshJournalsAsync(cancellationToken).ConfigureAwait(true);
                 StatusMessage = $"Transaction {txResult.Status}: {txResult.FailureReason}";
                 return false;
             }
@@ -2323,7 +2618,7 @@ namespace AssetStudio.Avalonia.ViewModels
             if (!string.IsNullOrWhiteSpace(picked))
             {
                 JournalDirectoryPath = picked;
-                RefreshJournals();
+                await RefreshJournalsAsync().ConfigureAwait(true);
             }
         }
 
@@ -2402,12 +2697,77 @@ namespace AssetStudio.Avalonia.ViewModels
             var pending = LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)
                 ?.AfterState.TypedValue as ManagedReferenceEditSpec;
 
-            StructuredObjectDetailsResult details = _workbenchService.InspectObject(
+            StructuredObjectDetailsResult details = InspectObjectWithCache(
                 ContainerFilePath,
                 entry.SerializedFileName,
                 entry.PathId,
                 pending);
 
+            ApplyObjectDetails(details, pending, loadManagedFieldsAsync: false);
+        }
+
+        public async Task LoadSelectedObjectDetailsAsync(CancellationToken cancellationToken = default)
+        {
+            CancelPendingInspect();
+            ClearSelectedObjectEditorState();
+            ClearValidationIssues();
+
+            var entry = _selectedObject;
+            if (_disposed || entry == null)
+            {
+                return;
+            }
+
+            long generation = Interlocked.Increment(ref _inspectGeneration);
+            var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _inspectCts = linkedCts;
+            var ct = linkedCts.Token;
+            string containerPath = ContainerFilePath;
+            var pending = LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)
+                ?.AfterState.TypedValue as ManagedReferenceEditSpec;
+
+            try
+            {
+                StructuredObjectDetailsResult details = await Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return InspectObjectWithCache(containerPath, entry.SerializedFileName, entry.PathId, pending);
+                }, ct).ConfigureAwait(false);
+
+                if (_disposed || generation != Volatile.Read(ref _inspectGeneration))
+                {
+                    return;
+                }
+
+                await RunOnUiAsync(() =>
+                {
+                    if (_disposed
+                        || generation != Volatile.Read(ref _inspectGeneration)
+                        || !ReferenceEquals(_selectedObject, entry))
+                    {
+                        return;
+                    }
+
+                    ApplyObjectDetails(details, pending, loadManagedFieldsAsync: true);
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _inspectCts, null, linkedCts), linkedCts))
+                {
+                    linkedCts.Dispose();
+                }
+            }
+        }
+
+        private void ApplyObjectDetails(
+            StructuredObjectDetailsResult details,
+            ManagedReferenceEditSpec? pending,
+            bool loadManagedFieldsAsync)
+        {
             if (details.Transform.HasValue)
             {
                 _originalTransform = details.Transform.Value;
@@ -2441,15 +2801,19 @@ namespace AssetStudio.Avalonia.ViewModels
                 _originalMaterialDoubleSidedGI = mat.DoubleSidedGI;
                 MaterialDoubleSidedGI = mat.DoubleSidedGI;
 
+                var colorRows = new List<EditableMaterialColorRow>(mat.Colors.Count);
                 foreach (var kv in mat.Colors)
                 {
-                    MaterialColors.Add(new EditableMaterialColorRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
+                    colorRows.Add(new EditableMaterialColorRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
                 }
+                _materialColors.ReplaceAll(colorRows);
 
+                var floatRows = new List<EditableMaterialFloatRow>(mat.Floats.Count);
                 foreach (var kv in mat.Floats)
                 {
-                    MaterialFloats.Add(new EditableMaterialFloatRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
+                    floatRows.Add(new EditableMaterialFloatRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
                 }
+                _materialFloats.ReplaceAll(floatRows);
 
                 IsMaterialSelected = true;
                 OnPropertyChanged(nameof(HasMaterialColors));
@@ -2458,21 +2822,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (details.HasManagedGraph && details.BaseManagedLayout != null && details.PreviewManagedLayout != null)
             {
-                ManagedGraph = new ManagedReferenceGraphViewModel(details.PreviewManagedLayout, details.BaseManagedLayout, pending);
+                ManagedGraph?.Dispose();
+                var graph = new ManagedReferenceGraphViewModel(details.PreviewManagedLayout, details.BaseManagedLayout, pending);
+                ManagedGraph = graph;
                 OnPropertyChanged(nameof(ManagedGraph));
                 OnPropertyChanged(nameof(HasManagedGraph));
+                if (loadManagedFieldsAsync)
+                {
+                    _ = graph.BeginLoadSelectedFieldsAsync();
+                }
             }
 
+            var fieldRows = new List<EditableFieldRow>(details.Fields.Count);
             foreach (var field in details.Fields)
             {
-                EditableFields.Add(new EditableFieldRow(
+                fieldRows.Add(new EditableFieldRow(
                     field.FieldPath,
                     field.TypeName,
                     field.ValueText,
                     onChanged: OnFieldValueChanged));
             }
+            _editableFields.ReplaceAll(fieldRows);
 
-            SelectedField = EditableFields.FirstOrDefault();
+            SelectedField = _editableFields.FirstOrDefault();
 
             if (!string.IsNullOrWhiteSpace(details.ErrorMessage))
             {
@@ -2486,12 +2858,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearSelectedObjectEditorState()
         {
+            ManagedGraph?.Dispose();
             ManagedGraph = null;
             OnPropertyChanged(nameof(ManagedGraph));
             OnPropertyChanged(nameof(HasManagedGraph));
-            EditableFields.Clear();
-            MaterialColors.Clear();
-            MaterialFloats.Clear();
+            _editableFields.ReplaceAll(Array.Empty<EditableFieldRow>());
+            _materialColors.ReplaceAll(Array.Empty<EditableMaterialColorRow>());
+            _materialFloats.ReplaceAll(Array.Empty<EditableMaterialFloatRow>());
             SelectedField = null;
             IsTransformSelected = false;
             IsTextAssetSelected = false;
@@ -2529,20 +2902,665 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyObjectFilter()
         {
-            FilteredEditableObjects.Clear();
-            string filter = (_objectFilterText ?? string.Empty).Trim();
+            var matched = ComputeFilteredObjects(_editableObjects.ToArray(), _objectFilterText, CancellationToken.None);
+            _filteredEditableObjects.ReplaceAll(matched);
+        }
 
-            foreach (var item in EditableObjects)
+        private void ScheduleDebouncedObjectFilter(string filter)
+        {
+            CancelPendingObjectFilter();
+            if (_disposed)
             {
+                return;
+            }
+
+            long generation = Interlocked.Increment(ref _filterGeneration);
+            var cts = new CancellationTokenSource();
+            _filterCts = cts;
+            var snapshot = _editableObjects.ToArray();
+            _ = RunDebouncedObjectFilterAsync(snapshot, filter, generation, cts);
+        }
+
+        private async Task RunDebouncedObjectFilterAsync(
+            EditableObjectEntry[] snapshot,
+            string filter,
+            long generation,
+            CancellationTokenSource cts)
+        {
+            var ct = cts.Token;
+            try
+            {
+                await Task.Delay(FilterDebounceMilliseconds, ct).ConfigureAwait(false);
+                List<EditableObjectEntry> matched = snapshot.Length >= OffUiFilterThreshold
+                    ? await Task.Run(() => ComputeFilteredObjects(snapshot, filter, ct), ct).ConfigureAwait(false)
+                    : ComputeFilteredObjects(snapshot, filter, ct);
+
+                if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                {
+                    return;
+                }
+
+                await RunOnUiAsync(() =>
+                {
+                    if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                    {
+                        return;
+                    }
+
+                    _objectFilterText = filter;
+                    OnPropertyChanged(nameof(ObjectFilterText));
+                    _filteredEditableObjects.ReplaceAll(matched);
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _filterCts, null, cts), cts))
+                {
+                    cts.Dispose();
+                }
+            }
+        }
+
+        private static List<EditableObjectEntry> ComputeFilteredObjects(
+            IReadOnlyList<EditableObjectEntry> source,
+            string rawFilter,
+            CancellationToken cancellationToken)
+        {
+            string filter = (rawFilter ?? string.Empty).Trim();
+            var matched = new List<EditableObjectEntry>(filter.Length == 0 ? source.Count : Math.Min(source.Count, 64));
+            for (int i = 0; i < source.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var item = source[i];
                 if (filter.Length == 0
                     || item.DisplayLabel.Contains(filter, StringComparison.OrdinalIgnoreCase)
                     || item.SerializedFileName.Contains(filter, StringComparison.OrdinalIgnoreCase)
                     || item.PathIdText.Contains(filter, StringComparison.OrdinalIgnoreCase)
                     || item.ClassName.Contains(filter, StringComparison.OrdinalIgnoreCase))
                 {
-                    FilteredEditableObjects.Add(item);
+                    matched.Add(item);
                 }
             }
+
+            return matched;
+        }
+
+        private AssetsManager? EnsureCachedManagerLocked(string fullPath, bool forceReload)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+            {
+                InvalidateCachedReaderLocked();
+                return null;
+            }
+
+            var info = new FileInfo(fullPath);
+            if (!forceReload
+                && _cachedAssetsManager != null
+                && string.Equals(_cachedContainerPath, fullPath, StringComparison.OrdinalIgnoreCase)
+                && _cachedContainerLength == info.Length
+                && _cachedContainerLastWriteUtc == info.LastWriteTimeUtc)
+            {
+                return _cachedAssetsManager;
+            }
+
+            InvalidateCachedReaderLocked();
+
+            UnitySplitArchive? split = UnitySplitArchive.IsFragment(fullPath)
+                ? UnitySplitArchive.Open(fullPath)
+                : null;
+            var manager = new AssetsManager
+            {
+                AutoLoadExternalDependencies = false,
+                AutoLoadCatalogDependencies = false,
+                ReportInputFailures = true,
+                LazyLoading = false
+            };
+
+            try
+            {
+                string loadPath = split?.LogicalPath ?? fullPath;
+                if (SynchronizationContext.Current != null)
+                {
+                    Task.Run(() => manager.LoadFilesAsync(new[] { loadPath })).GetAwaiter().GetResult();
+                }
+                else
+                {
+                    manager.LoadFilesAsync(new[] { loadPath }).GetAwaiter().GetResult();
+                }
+
+                _cachedSplitArchive = split;
+                _cachedAssetsManager = manager;
+                _cachedContainerPath = fullPath;
+                _cachedContainerLength = info.Length;
+                _cachedContainerLastWriteUtc = info.LastWriteTimeUtc;
+                return manager;
+            }
+            catch
+            {
+                manager.Dispose();
+                split?.Dispose();
+                throw;
+            }
+        }
+
+        private void InvalidateCachedReader()
+        {
+            lock (_readerCacheLock)
+            {
+                InvalidateCachedReaderLocked();
+            }
+        }
+
+        private void InvalidateCachedReaderLocked()
+        {
+            _cachedAssetsManager?.Dispose();
+            _cachedAssetsManager = null;
+            _cachedSplitArchive?.Dispose();
+            _cachedSplitArchive = null;
+            _cachedContainerPath = string.Empty;
+            _cachedContainerLength = -1;
+            _cachedContainerLastWriteUtc = default;
+        }
+
+        private StructuredObjectDetailsResult InspectObjectWithCache(
+            string containerFilePath,
+            string serializedFileName,
+            long pathId,
+            ManagedReferenceEditSpec? pendingManagedGraphSpec)
+        {
+            if (string.IsNullOrWhiteSpace(containerFilePath) || !File.Exists(containerFilePath))
+            {
+                return new StructuredObjectDetailsResult(
+                    ErrorMessage: null,
+                    Transform: null,
+                    TextAssetContent: null,
+                    Material: null,
+                    Fields: Array.Empty<StructuredExtractedScalarField>(),
+                    BaseManagedLayout: null,
+                    PreviewManagedLayout: null,
+                    HasManagedGraph: false);
+            }
+
+            string fullPath = Path.GetFullPath(containerFilePath);
+            lock (_readerCacheLock)
+            {
+                AssetsManager? manager;
+                try
+                {
+                    manager = EnsureCachedManagerLocked(fullPath, forceReload: false);
+                }
+                catch (Exception ex)
+                {
+                    return new StructuredObjectDetailsResult(
+                        ErrorMessage: $"Failed to inspect selected object: {ex.Message}",
+                        Transform: null,
+                        TextAssetContent: null,
+                        Material: null,
+                        Fields: Array.Empty<StructuredExtractedScalarField>(),
+                        BaseManagedLayout: null,
+                        PreviewManagedLayout: null,
+                        HasManagedGraph: false);
+                }
+
+                if (manager == null)
+                {
+                    return _workbenchService.InspectObject(fullPath, serializedFileName, pathId, pendingManagedGraphSpec);
+                }
+
+                SerializedFile? sf = manager.assetsFileList.FirstOrDefault(f =>
+                    string.Equals(f.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase))
+                    ?? (manager.assetsFileList.Count == 1 ? manager.assetsFileList[0] : null);
+                return BuildObjectDetailsFromSerializedFile(sf, pathId, pendingManagedGraphSpec);
+            }
+        }
+
+        private static StructuredObjectDetailsResult BuildObjectDetailsFromSerializedFile(
+            SerializedFile? sf,
+            long pathId,
+            ManagedReferenceEditSpec? pendingManagedGraphSpec)
+        {
+            if (sf == null || !sf.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+            {
+                return new StructuredObjectDetailsResult(
+                    ErrorMessage: null,
+                    Transform: null,
+                    TextAssetContent: null,
+                    Material: null,
+                    Fields: Array.Empty<StructuredExtractedScalarField>(),
+                    BaseManagedLayout: null,
+                    PreviewManagedLayout: null,
+                    HasManagedGraph: false);
+            }
+
+            StructuredTransformSnapshot? transformSnapshot = null;
+            string? textAssetContent = null;
+            StructuredMaterialSnapshot? materialSnapshot = null;
+            UnityObject? resolvedObj = null;
+
+            if (sf.TryGetObject(pathId, out var obj) && obj != null)
+            {
+                resolvedObj = obj;
+                if (obj is Transform tr)
+                {
+                    transformSnapshot = new StructuredTransformSnapshot(
+                        tr.m_LocalPosition,
+                        tr.m_LocalRotation,
+                        tr.m_LocalScale);
+                }
+                else if (obj is TextAsset ta)
+                {
+                    textAssetContent = ta.m_Script != null ? Encoding.UTF8.GetString(ta.m_Script) : string.Empty;
+                }
+                else if (obj is Material mat)
+                {
+                    var colors = new List<KeyValuePair<string, Color>>();
+                    if (mat.m_SavedProperties?.m_Colors != null)
+                    {
+                        foreach (var kv in mat.m_SavedProperties.m_Colors)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key))
+                            {
+                                colors.Add(new KeyValuePair<string, Color>(kv.Key, kv.Value));
+                            }
+                        }
+                    }
+
+                    var floats = new List<KeyValuePair<string, float>>();
+                    if (mat.m_SavedProperties?.m_Floats != null)
+                    {
+                        foreach (var kv in mat.m_SavedProperties.m_Floats)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key))
+                            {
+                                floats.Add(new KeyValuePair<string, float>(kv.Key, kv.Value));
+                            }
+                        }
+                    }
+
+                    materialSnapshot = new StructuredMaterialSnapshot(
+                        mat.m_CustomRenderQueue,
+                        mat.m_EnableInstancingVariants,
+                        mat.m_DoubleSidedGI,
+                        colors,
+                        floats);
+                }
+            }
+
+            string? errorMessage = null;
+            var extracted = new List<StructuredExtractedScalarField>();
+            ManagedReferenceEditLayout? baseManagedLayout = null;
+            ManagedReferenceEditLayout? previewManagedLayout = null;
+            bool hasManagedGraph = false;
+
+            var typeTree = objInfo.serializedType?.m_Type;
+            if (typeTree is { m_Nodes.Count: > 0 })
+            {
+                try
+                {
+                    using var clonedReader = sf.reader.Clone();
+                    var objReader = new ObjectReader(clonedReader, sf, objInfo);
+                    objReader.Reset();
+                    var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
+                    ExtractEditableFields(typeTree, parsed, extracted);
+                    var managed = ManagedReferenceEditLayout.Resolve(sf, typeTree, parsed);
+                    if (managed != null)
+                    {
+                        if (resolvedObj is MonoBehaviour)
+                        {
+                            baseManagedLayout = managed;
+                            previewManagedLayout = pendingManagedGraphSpec == null
+                                ? managed
+                                : ManagedReferenceEditor.Preview(sf, typeTree, parsed, pendingManagedGraphSpec);
+                            hasManagedGraph = true;
+                        }
+
+                        foreach (var payload in managed.Entries)
+                        {
+                            var members = payload.Schema.m_Nodes;
+                            var ends = TypeTreeHelper.GetNextSiblingTable(members);
+                            for (int idx = 1; idx < members.Count; idx++)
+                            {
+                                if (members[idx].m_Type == "ManagedReferencesRegistry")
+                                {
+                                    idx = ends[idx] - 1;
+                                    continue;
+                                }
+
+                                ExtractFieldNode(members, ends, ref idx, payload.Path, payload.Data, extracted, 0);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errorMessage = $"Could not extract TypeTree fields: {ex.Message}";
+                }
+            }
+
+            return new StructuredObjectDetailsResult(
+                ErrorMessage: errorMessage,
+                Transform: transformSnapshot,
+                TextAssetContent: textAssetContent,
+                Material: materialSnapshot,
+                Fields: extracted,
+                BaseManagedLayout: baseManagedLayout,
+                PreviewManagedLayout: previewManagedLayout,
+                HasManagedGraph: hasManagedGraph);
+        }
+
+        private static void ExtractEditableFields(TypeTree typeTree, OrderedDictionary root, List<StructuredExtractedScalarField> output)
+        {
+            var nodes = typeTree.m_Nodes;
+            if (nodes.Count <= 1 || root == null)
+            {
+                return;
+            }
+
+            var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                ExtractFieldNode(nodes, nextSibling, ref i, string.Empty, root, output, depth: 0);
+            }
+        }
+
+        private static void ExtractFieldNode(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ref int i,
+            string parentPath,
+            OrderedDictionary container,
+            List<StructuredExtractedScalarField> output,
+            int depth)
+        {
+            if (depth > 64)
+            {
+                i = nextSibling[i] - 1;
+                return;
+            }
+
+            var node = nodes[i];
+            int nodeEnd = nextSibling[i];
+            string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
+
+            if (IsPPtrTypeName(node.m_Type))
+            {
+                if (container.Contains(node.m_Name))
+                {
+                    string valueText = FormatPPtrFieldValue(container[node.m_Name]);
+                    if (!string.IsNullOrWhiteSpace(valueText))
+                    {
+                        output.Add(new StructuredExtractedScalarField(currentPath, node.m_Type, valueText));
+                    }
+                }
+
+                i = nodeEnd - 1;
+                return;
+            }
+
+            if (IsScalarFieldTypeName(node.m_Type))
+            {
+                if (container.Contains(node.m_Name))
+                {
+                    output.Add(new StructuredExtractedScalarField(currentPath, node.m_Type, FormatScalarFieldValue(node.m_Type, container[node.m_Name])));
+                }
+
+                i = nodeEnd - 1;
+                return;
+            }
+
+            if (StructuredTypeContractBuilder.IsUnsupportedContainerType(node.m_Type)
+                || (StructuredTypeContractBuilder.IsManagedReferenceType(node.m_Type)
+                    && !ManagedReferenceEditLayout.IsLink(node.m_Type)))
+            {
+                i = nodeEnd - 1;
+                return;
+            }
+
+            if (container.Contains(node.m_Name)
+                && StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, i, currentPath, out var atomicContract, out _)
+                && atomicContract != null
+                && atomicContract.Kind is StructuredContractKind.FlatFloatComposite or StructuredContractKind.CompositeStruct or StructuredContractKind.TypedArray
+                && StructuredContractValueCodec.TryFormat(container[node.m_Name], atomicContract, out string atomicText))
+            {
+                output.Add(new StructuredExtractedScalarField(currentPath, node.m_Type, atomicText));
+            }
+
+            if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
+            {
+                int arrayEnd = nextSibling[i + 1];
+                int elemNodeIdx = i + 3;
+                if (elemNodeIdx < arrayEnd && container.Contains(node.m_Name) && container[node.m_Name] is IList list)
+                {
+                    for (int elem = 0; elem < list.Count; elem++)
+                    {
+                        string elemPath = string.Create(CultureInfo.InvariantCulture, $"{currentPath}[{elem}]");
+                        ExtractFieldArrayElement(nodes, nextSibling, elemNodeIdx, elemPath, list[elem], output, depth + 1);
+                    }
+                }
+
+                i = nodeEnd - 1;
+                return;
+            }
+
+            if (container.Contains(node.m_Name) && container[node.m_Name] is OrderedDictionary childDict)
+            {
+                for (int child = i + 1; child < nodeEnd; child++)
+                {
+                    ExtractFieldNode(nodes, nextSibling, ref child, currentPath, childDict, output, depth + 1);
+                }
+            }
+
+            i = nodeEnd - 1;
+        }
+
+        private static void ExtractFieldArrayElement(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int elemNodeIdx,
+            string elemPath,
+            object? elemValue,
+            List<StructuredExtractedScalarField> output,
+            int depth)
+        {
+            if (depth > 64)
+            {
+                return;
+            }
+
+            var elemNode = nodes[elemNodeIdx];
+            int elemEnd = nextSibling[elemNodeIdx];
+
+            if (IsPPtrTypeName(elemNode.m_Type))
+            {
+                string valueText = FormatPPtrFieldValue(elemValue);
+                if (!string.IsNullOrWhiteSpace(valueText))
+                {
+                    output.Add(new StructuredExtractedScalarField(elemPath, elemNode.m_Type, valueText));
+                }
+
+                return;
+            }
+
+            if (IsScalarFieldTypeName(elemNode.m_Type))
+            {
+                output.Add(new StructuredExtractedScalarField(elemPath, elemNode.m_Type, FormatScalarFieldValue(elemNode.m_Type, elemValue)));
+                return;
+            }
+
+            if (StructuredTypeContractBuilder.IsUnsupportedContainerType(elemNode.m_Type)
+                || (StructuredTypeContractBuilder.IsManagedReferenceType(elemNode.m_Type)
+                    && !ManagedReferenceEditLayout.IsLink(elemNode.m_Type)))
+            {
+                return;
+            }
+
+            if (StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, elemNodeIdx, elemPath, out var atomicContract, out _)
+                && atomicContract != null
+                && atomicContract.Kind is StructuredContractKind.FlatFloatComposite or StructuredContractKind.CompositeStruct or StructuredContractKind.TypedArray
+                && StructuredContractValueCodec.TryFormat(elemValue, atomicContract, out string atomicText))
+            {
+                output.Add(new StructuredExtractedScalarField(elemPath, elemNode.m_Type, atomicText));
+            }
+
+            if (elemNodeIdx + 1 < elemEnd && nodes[elemNodeIdx + 1].m_Type == "Array")
+            {
+                int nestedArrayEnd = nextSibling[elemNodeIdx + 1];
+                int nestedElemIdx = elemNodeIdx + 3;
+                if (nestedElemIdx < nestedArrayEnd && elemValue is IList nestedList)
+                {
+                    for (int idx = 0; idx < nestedList.Count; idx++)
+                    {
+                        string nestedPath = string.Create(CultureInfo.InvariantCulture, $"{elemPath}[{idx}]");
+                        ExtractFieldArrayElement(nodes, nextSibling, nestedElemIdx, nestedPath, nestedList[idx], output, depth + 1);
+                    }
+                }
+
+                return;
+            }
+
+            if (elemValue is KeyValuePair<object, object> kvp
+                && elemNode.m_Type == "pair"
+                && elemNodeIdx + 1 < elemEnd)
+            {
+                int firstIdx = elemNodeIdx + 1;
+                int secondIdx = firstIdx < elemEnd ? nextSibling[firstIdx] : elemEnd;
+                if (firstIdx < elemEnd && string.Equals(nodes[firstIdx].m_Name, "first", StringComparison.Ordinal))
+                {
+                    ExtractFieldArrayElement(nodes, nextSibling, firstIdx, $"{elemPath}.first", kvp.Key, output, depth + 1);
+                }
+
+                if (secondIdx < elemEnd && string.Equals(nodes[secondIdx].m_Name, "second", StringComparison.Ordinal))
+                {
+                    ExtractFieldArrayElement(nodes, nextSibling, secondIdx, $"{elemPath}.second", kvp.Value, output, depth + 1);
+                }
+
+                return;
+            }
+
+            if (elemValue is OrderedDictionary elemDict)
+            {
+                for (int child = elemNodeIdx + 1; child < elemEnd; child++)
+                {
+                    ExtractFieldNode(nodes, nextSibling, ref child, elemPath, elemDict, output, depth + 1);
+                }
+            }
+        }
+
+        private static bool IsPPtrTypeName(string? typeName) =>
+            !string.IsNullOrWhiteSpace(typeName)
+            && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
+            && typeName.EndsWith('>');
+
+        private static string FormatPPtrFieldValue(object? value)
+        {
+            if (value is not IDictionary dict
+                || dict.Count != 2
+                || !dict.Contains("m_FileID")
+                || !dict.Contains("m_PathID"))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                int fileId = Convert.ToInt32(dict["m_FileID"], CultureInfo.InvariantCulture);
+                long pathId = Convert.ToInt64(dict["m_PathID"], CultureInfo.InvariantCulture);
+                return string.Create(CultureInfo.InvariantCulture, $"fileID={fileId},pathID={pathId}");
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static bool IsScalarFieldTypeName(string typeName) => typeName is
+            "SInt8" or "UInt8" or "char" or
+            "short" or "SInt16" or "UInt16" or "unsigned short" or
+            "int" or "SInt32" or "UInt32" or "unsigned int" or "Type*" or
+            "long long" or "SInt64" or "UInt64" or "unsigned long long" or "FileSize" or
+            "float" or "double" or "bool" or "string";
+
+        private static string FormatScalarFieldValue(string fieldType, object? value)
+        {
+            if (value == null)
+            {
+                return fieldType == "bool" ? "false" : string.Empty;
+            }
+
+            return value switch
+            {
+                bool b => b ? "true" : "false",
+                string s => s,
+                char c => c.ToString(),
+                float f => f.ToString("G9", CultureInfo.InvariantCulture),
+                double d => d.ToString("G17", CultureInfo.InvariantCulture),
+                IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+                _ => value.ToString() ?? string.Empty
+            };
+        }
+
+        private void CancelPendingInspect()
+        {
+            Interlocked.Increment(ref _inspectGeneration);
+            CancelAndDisposeCts(ref _inspectCts);
+        }
+
+        private void CancelPendingObjectFilter()
+        {
+            Interlocked.Increment(ref _filterGeneration);
+            CancelAndDisposeCts(ref _filterCts);
+        }
+
+        private void CancelPendingJournalRefresh()
+        {
+            Interlocked.Increment(ref _journalGeneration);
+            CancelAndDisposeCts(ref _journalCts);
+        }
+
+        private static void CancelAndDisposeCts(ref CancellationTokenSource? slot)
+        {
+            var prev = Interlocked.Exchange(ref slot, null);
+            if (prev != null)
+            {
+                try
+                {
+                    prev.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    prev.Dispose();
+                }
+            }
+        }
+
+        private Task RunOnUiAsync(Action action)
+        {
+            if (_uiContext == null || SynchronizationContext.Current == _uiContext)
+            {
+                action();
+                return Task.CompletedTask;
+            }
+
+            var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _uiContext.Post(_ =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult(null);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
         }
 
         private void RemoveSelectedStagedEdit()
@@ -2595,6 +3613,28 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
+            FinalizeStagedQueueChanged();
+        }
+
+        private async Task NotifyStagedQueueChangedAsync(CancellationToken cancellationToken)
+        {
+            if (ManagedGraph != null && ManagedGraph.Pending !=
+                LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)?.AfterState.TypedValue as ManagedReferenceEditSpec)
+            {
+                long? selected = ManagedGraph.Selected?.Rid;
+                await LoadSelectedObjectDetailsAsync(cancellationToken).ConfigureAwait(true);
+                if (ManagedGraph != null)
+                {
+                    ManagedGraph.SelectedAsyncInput = ManagedGraph.Nodes.FirstOrDefault(n => n.Rid == selected)
+                        ?? ManagedGraph.Nodes.FirstOrDefault();
+                }
+            }
+
+            FinalizeStagedQueueChanged();
+        }
+
+        private void FinalizeStagedQueueChanged()
+        {
             if (_stagedEdits.Count == 0)
             {
                 ClearValidationIssues();
@@ -2623,8 +3663,8 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewPatchedByteLength = 0;
             PreviewByteSizeDelta = 0;
             PreviewAffectedObjectCount = 0;
-            PreviewSidecarFiles.Clear();
-            PreviewValidationIssues.Clear();
+            _previewSidecarFiles.ReplaceAll(Array.Empty<string>());
+            _previewValidationIssues.ReplaceAll(Array.Empty<string>());
             PreviewSummaryText = "Run Preview Impact to build staged container bytes and inspect byte-size delta and validation results without touching disk.";
         }
 
@@ -2640,7 +3680,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SupportLevelText = "ReadOnly";
             SupportedOutputCompressions = Array.Empty<UnityFsCompressionMode>();
             SupportedOutputCompressionsText = "—";
-            ClassCapabilities.Clear();
+            _classCapabilities.ReplaceAll(Array.Empty<CapabilityMatrixRowViewModel>());
             CapabilityMatrices = Array.Empty<ContainerEditCapabilityMatrix>();
             CapabilityMatrixSummaryText = message;
             OnPropertyChanged(nameof(HasClassCapabilities));
@@ -2669,8 +3709,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearValidationIssues()
         {
-            ValidationIssues.Clear();
-            ValidationIssueMessages.Clear();
+            _validationIssues.ReplaceAll(Array.Empty<AssetEditValidationIssue>());
+            _validationIssueMessages.ReplaceAll(Array.Empty<string>());
             EditorValidationSummary = string.Empty;
             OnPropertyChanged(nameof(HasValidationIssues));
         }
@@ -2684,14 +3724,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyValidationIssues(IReadOnlyList<AssetEditValidationIssue> issues, string summary)
         {
-            ValidationIssues.Clear();
-            ValidationIssueMessages.Clear();
-
-            foreach (var issue in issues)
+            _validationIssues.ReplaceAll(issues);
+            var messages = new List<string>(issues.Count);
+            for (int i = 0; i < issues.Count; i++)
             {
-                ValidationIssues.Add(issue);
-                ValidationIssueMessages.Add(StructuredEditWorkbenchService.FormatValidationIssue(issue));
+                messages.Add(StructuredEditWorkbenchService.FormatValidationIssue(issues[i]));
             }
+            _validationIssueMessages.ReplaceAll(messages);
 
             EditorValidationSummary = summary ?? string.Empty;
             OnPropertyChanged(nameof(HasValidationIssues));
@@ -2699,8 +3738,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SetVerificationFailure(string message)
         {
-            VerificationIssues.Clear();
-            VerificationIssues.Add(message);
+            _verificationIssues.ReplaceAll(new[] { message });
             HasVerificationReport = true;
             VerificationPassed = false;
             TotalObjectsVerified = 0;
@@ -2715,11 +3753,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyVerificationReport(EditRoundTripVerificationReport report)
         {
-            VerificationIssues.Clear();
+            var issues = new List<string>(report.Issues.Count);
             foreach (var issue in report.Issues)
             {
-                VerificationIssues.Add(StructuredEditWorkbenchService.FormatVerificationIssue(issue));
+                issues.Add(StructuredEditWorkbenchService.FormatVerificationIssue(issue));
             }
+            _verificationIssues.ReplaceAll(issues);
 
             HasVerificationReport = true;
             VerificationPassed = report.Passed;
@@ -2776,6 +3815,7 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             BrowseContainerCommand.NotifyCanExecuteChanged();
             ProbeContainerCommand.NotifyCanExecuteChanged();
+            ProbeContainerAsyncCommand.NotifyCanExecuteChanged();
             BrowseOutputCopyCommand.NotifyCanExecuteChanged();
             BrowseJournalDirectoryCommand.NotifyCanExecuteChanged();
             StageEditCommand.NotifyCanExecuteChanged();
@@ -2788,11 +3828,14 @@ namespace AssetStudio.Avalonia.ViewModels
             ClearStagedEditsCommand.NotifyCanExecuteChanged();
             UndoStagedEditCommand.NotifyCanExecuteChanged();
             RedoStagedEditCommand.NotifyCanExecuteChanged();
+            UndoStagedEditAsyncCommand.NotifyCanExecuteChanged();
+            RedoStagedEditAsyncCommand.NotifyCanExecuteChanged();
             PreviewImpactCommand.NotifyCanExecuteChanged();
             ExecuteCommitCommand.NotifyCanExecuteChanged();
             RunEndToEndVerificationCommand.NotifyCanExecuteChanged();
             ExecuteNoOpRepackCommand.NotifyCanExecuteChanged();
             RefreshJournalsCommand.NotifyCanExecuteChanged();
+            RefreshJournalsAsyncCommand.NotifyCanExecuteChanged();
             RecoverIncompleteJournalsCommand.NotifyCanExecuteChanged();
             OpenJournalFolderCommand.NotifyCanExecuteChanged();
 

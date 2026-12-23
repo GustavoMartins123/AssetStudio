@@ -203,7 +203,7 @@
             <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8">
                 <TextBox Grid.Column="0"
                          PlaceholderText="Search field path, name, type, value, or PPtr..."
-                         Text="{Binding SearchQuery, Mode=TwoWay}" />
+                         Text="{Binding SearchQueryInput, Mode=TwoWay}" />
                 <CheckBox Grid.Column="1"
                           Content="PPtrs Only"
                           IsChecked="{Binding OnlyPPtrs, Mode=TwoWay}"
@@ -241,12 +241,19 @@
                     CornerRadius="6"
                     Padding="4">
                 <Grid>
-                    <TreeView x:Name="InspectorTreeView"
-                              ItemsSource="{Binding VisibleRoots}"
-                              SelectedItem="{Binding SelectedNode, Mode=TwoWay}"
-                              Background="Transparent"
-                              BorderThickness="0">
-                        <TreeView.ContextMenu>
+                    <ListBox x:Name="InspectorTreeListBox"
+                             ItemsSource="{Binding VisibleFlatNodes}"
+                             SelectedItem="{Binding SelectedNode, Mode=TwoWay}"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             SelectionMode="Single"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                        <ListBox.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <VirtualizingStackPanel />
+                            </ItemsPanelTemplate>
+                        </ListBox.ItemsPanel>
+                        <ListBox.ContextMenu>
                             <ContextMenu>
                                 <MenuItem Header="Copy Field Path"
                                           Command="{Binding CopyFieldPathCommand}" />
@@ -258,61 +265,90 @@
                                 <MenuItem Header="Navigate to Target PPtr"
                                           Command="{Binding NavigateSelectedPPtrCommand}" />
                             </ContextMenu>
-                        </TreeView.ContextMenu>
-                        <TreeView.Styles>
-                            <Style Selector="TreeViewItem" x:DataType="vm:StructuredInspectorNodeViewModel">
-                                <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                        </ListBox.ContextMenu>
+                        <ListBox.Styles>
+                            <Style Selector="ListBoxItem">
+                                <Setter Property="Padding" Value="4,2" />
+                                <Setter Property="Margin" Value="0" />
+                                <Setter Property="MinHeight" Value="24" />
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                             </Style>
-                        </TreeView.Styles>
-                        <TreeView.ItemTemplate>
-                            <TreeDataTemplate ItemsSource="{Binding Children, Mode=OneTime}"
-                                              x:DataType="vm:StructuredInspectorNodeViewModel"
-                                              x:CompileBindings="True">
-                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                    <Border Classes="badge-chip"
-                                            IsVisible="{Binding IsComponentHeader, Mode=OneTime}">
-                                        <TextBlock Text="Component"
-                                                   FontSize="10"
-                                                   FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource AppLinkAccentBrush}"
-                                                   VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}"
-                                               FontFamily="{StaticResource AppMonoFontFamily}"
-                                               FontWeight="SemiBold"
-                                               FontSize="12"
-                                               VerticalAlignment="Center" />
-                                    <Border Classes="badge-chip"
-                                            IsVisible="{Binding HasTypeName, Mode=OneTime}">
-                                        <TextBlock Text="{Binding TypeName, Mode=OneTime}"
-                                                   FontSize="10"
-                                                   Opacity="0.82"
-                                                   VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock Text="{Binding TreeValuePreview, Mode=OneTime}"
-                                               FontFamily="{StaticResource AppMonoFontFamily}"
-                                               FontSize="12"
-                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
-                                               TextTrimming="CharacterEllipsis"
-                                               VerticalAlignment="Center"
-                                               IsVisible="{Binding HasValuePreview, Mode=OneTime}" />
-                                    <Button Classes="pptr-link"
-                                            Content="{Binding PPtrJumpButtonText, Mode=OneTime}"
-                                            ToolTip.Tip="{Binding PPtrJumpTooltip, Mode=OneTime}"
-                                            IsVisible="{Binding IsPPtrNavigable, Mode=OneTime}"
-                                            Command="{Binding $parent[local:StructuredInspectorWindow].ViewModel.NavigateNodePPtrCommand}"
-                                            CommandParameter="{Binding}" />
-                                    <TextBlock Text="{Binding PPtrTargetLabel, Mode=OneTime}"
-                                               FontFamily="{StaticResource AppMonoFontFamily}"
-                                               FontSize="11.5"
-                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
-                                               FontStyle="Italic"
-                                               VerticalAlignment="Center"
-                                               IsVisible="{Binding IsPPtrNonNavigable, Mode=OneTime}" />
-                                </StackPanel>
-                            </TreeDataTemplate>
-                        </TreeView.ItemTemplate>
-                    </TreeView>
+                        </ListBox.Styles>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:StructuredInspectorNodeViewModel"
+                                          x:CompileBindings="True">
+                                <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center">
+                                    <Border Grid.Column="0" Width="{Binding IndentWidth}" />
+                                    <Grid Grid.Column="1" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal"
+                                                    Spacing="6"
+                                                    VerticalAlignment="Center"
+                                                    IsVisible="{Binding IsRegularNode}">
+                                            <Grid Width="18" Height="18" VerticalAlignment="Center">
+                                                <ToggleButton IsChecked="{Binding IsExpanded, Mode=TwoWay}"
+                                                              IsVisible="{Binding HasChildren}"
+                                                              Content="{Binding ExpandChevronText}"
+                                                              Width="18"
+                                                              Height="18"
+                                                              Padding="0"
+                                                              FontSize="10"
+                                                              Background="Transparent"
+                                                              BorderThickness="0"
+                                                              HorizontalContentAlignment="Center"
+                                                              VerticalContentAlignment="Center" />
+                                            </Grid>
+                                            <Border Classes="badge-chip"
+                                                    IsVisible="{Binding IsComponentHeader}">
+                                                <TextBlock Text="Component"
+                                                           FontSize="10"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource AppLinkAccentBrush}"
+                                                           VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock Text="{Binding DisplayName}"
+                                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                                       FontWeight="SemiBold"
+                                                       FontSize="12"
+                                                       VerticalAlignment="Center" />
+                                            <Border Classes="badge-chip"
+                                                    IsVisible="{Binding HasTypeName}">
+                                                <TextBlock Text="{Binding TypeName}"
+                                                           FontSize="10"
+                                                           Opacity="0.82"
+                                                           VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock Text="{Binding TreeValuePreview}"
+                                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                                       FontSize="12"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center"
+                                                       IsVisible="{Binding HasValuePreview}" />
+                                            <Button Classes="pptr-link"
+                                                    Content="{Binding PPtrJumpButtonText}"
+                                                    ToolTip.Tip="{Binding PPtrJumpTooltip}"
+                                                    IsVisible="{Binding IsPPtrNavigable}"
+                                                    Command="{Binding $parent[local:StructuredInspectorWindow].ViewModel.NavigateNodePPtrCommand}"
+                                                    CommandParameter="{Binding}" />
+                                            <TextBlock Text="{Binding PPtrTargetLabel}"
+                                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                                       FontSize="11.5"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                       FontStyle="Italic"
+                                                       VerticalAlignment="Center"
+                                                       IsVisible="{Binding IsPPtrNonNavigable}" />
+                                        </StackPanel>
+                                        <Button Classes="pptr-link"
+                                                Margin="24,1,0,1"
+                                                Content="{Binding LoadMoreText}"
+                                                IsVisible="{Binding IsLoadMoreRow}"
+                                                Command="{Binding $parent[local:StructuredInspectorWindow].ViewModel.LoadMoreChildrenCommand}"
+                                                CommandParameter="{Binding}" />
+                                    </Grid>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
 
                     <TextBlock Text="No fields match the current filter."
                                IsVisible="{Binding HasNoVisibleNodes}"
@@ -533,8 +569,44 @@
                                 <TextBlock Text="{Binding SiblingComponentsHeader}"
                                            FontSize="11.5"
                                            FontWeight="SemiBold" />
-                                <ItemsControl ItemsSource="{Binding SiblingComponents}">
-                                    <ItemsControl.ItemTemplate>
+                                <ListBox ItemsSource="{Binding SiblingComponents}"
+                                         MaxHeight="200"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         SelectionMode="Single"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <VirtualizingStackPanel />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                            <Setter Property="Background" Value="Transparent" />
+                                            <Setter Property="BorderThickness" Value="0" />
+                                            <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                    <ListBox.ItemTemplate>
                                         <DataTemplate x:DataType="idx:AssetReferenceItem" x:CompileBindings="True">
                                             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="0,2">
                                                 <StackPanel Grid.Column="0">
@@ -566,8 +638,8 @@
                                                         CommandParameter="{Binding}" />
                                             </Grid>
                                         </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
                             </StackPanel>
                         </Border>
 
@@ -581,8 +653,44 @@
                                 <TextBlock Text="Linked Materials"
                                            FontSize="11.5"
                                            FontWeight="SemiBold" />
-                                <ItemsControl ItemsSource="{Binding LinkedMaterials}">
-                                    <ItemsControl.ItemTemplate>
+                                <ListBox ItemsSource="{Binding LinkedMaterials}"
+                                         MaxHeight="200"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         SelectionMode="Single"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <VirtualizingStackPanel />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                            <Setter Property="Background" Value="Transparent" />
+                                            <Setter Property="BorderThickness" Value="0" />
+                                            <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                    <ListBox.ItemTemplate>
                                         <DataTemplate x:DataType="idx:AssetReferenceItem" x:CompileBindings="True">
                                             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="0,2">
                                                 <TextBlock Grid.Column="0"
@@ -607,8 +715,8 @@
                                                         CommandParameter="{Binding}" />
                                             </Grid>
                                         </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
                             </StackPanel>
                         </Border>
 
@@ -622,8 +730,44 @@
                                 <TextBlock Text="{Binding OutgoingDependenciesHeader}"
                                            FontSize="11.5"
                                            FontWeight="SemiBold" />
-                                <ItemsControl ItemsSource="{Binding OutgoingDependencies}">
-                                    <ItemsControl.ItemTemplate>
+                                <ListBox ItemsSource="{Binding OutgoingDependencies}"
+                                         MaxHeight="200"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         SelectionMode="Single"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <VirtualizingStackPanel />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                            <Setter Property="Background" Value="Transparent" />
+                                            <Setter Property="BorderThickness" Value="0" />
+                                            <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                    <ListBox.ItemTemplate>
                                         <DataTemplate x:DataType="idx:AssetReferenceItem" x:CompileBindings="True">
                                             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="0,2">
                                                 <StackPanel Grid.Column="0">
@@ -655,8 +799,8 @@
                                                         CommandParameter="{Binding}" />
                                             </Grid>
                                         </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
                             </StackPanel>
                         </Border>
 
@@ -670,8 +814,44 @@
                                 <TextBlock Text="{Binding IncomingConsumersHeader}"
                                            FontSize="11.5"
                                            FontWeight="SemiBold" />
-                                <ItemsControl ItemsSource="{Binding IncomingConsumers}">
-                                    <ItemsControl.ItemTemplate>
+                                <ListBox ItemsSource="{Binding IncomingConsumers}"
+                                         MaxHeight="200"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         SelectionMode="Single"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <VirtualizingStackPanel />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                            <Setter Property="Background" Value="Transparent" />
+                                            <Setter Property="BorderThickness" Value="0" />
+                                            <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                    <ListBox.ItemTemplate>
                                         <DataTemplate x:DataType="idx:AssetReferenceItem" x:CompileBindings="True">
                                             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="0,2">
                                                 <StackPanel Grid.Column="0">
@@ -703,8 +883,8 @@
                                                         CommandParameter="{Binding}" />
                                             </Grid>
                                         </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
                             </StackPanel>
                         </Border>
                     </StackPanel>

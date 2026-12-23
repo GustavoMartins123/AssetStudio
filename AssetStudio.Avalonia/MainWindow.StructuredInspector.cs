@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
@@ -62,14 +63,59 @@ public partial class MainWindow
     private async Task ApplyStructuredEditsLivePreviewAsync(IReadOnlyList<AssetEditCommand> stagedCommands)
     {
         if (IsWindowClosingOrClosed) return;
-        var overrides = stagedCommands == null || stagedCommands.Count == 0 ? StructuredLivePreviewOverrides.Empty : await StructuredPreview.ComputeStructuredLivePreviewOverridesAsync(stagedCommands);
-        if (IsWindowClosingOrClosed) return;
-        await Dispatcher.UIThread.InvokeAsync(() =>
+
+        var cts = new CancellationTokenSource();
+        long version = Interlocked.Increment(ref _uiVirtualizationState.StructuredLivePreviewVersion);
+        var previous = Interlocked.Exchange(ref _uiVirtualizationState.StructuredLivePreviewCts, cts);
+        if (previous != null)
         {
-            if (overrides.MaterialOverrides.Count == 0) { PreviewSession.ShaderPreview.ClearLiveMaterialOverride(); GLPreviewControl?.ClearScene3DLiveMaterialOverrides(); }
-            else foreach (var liveMat in overrides.MaterialOverrides) { if (PreviewSession.ShaderPreview.IsActive) PreviewSession.ShaderPreview.ApplyLiveMaterialOverride(liveMat); GLPreviewControl?.ApplyScene3DLiveMaterialOverride(liveMat); }
-            if (overrides.TransformOverrides.Count == 0) GLPreviewControl?.ClearScene3DLiveTransformOverrides();
-            else foreach (var liveTr in overrides.TransformOverrides) GLPreviewControl?.ApplyScene3DLiveTransformOverride(liveTr);
-        });
+            try { previous.Cancel(); }
+            catch (ObjectDisposedException) { }
+            finally { previous.Dispose(); }
+        }
+
+        try
+        {
+            var ct = cts.Token;
+            StructuredLivePreviewOverrides overrides;
+            if (stagedCommands == null || stagedCommands.Count == 0)
+            {
+                overrides = StructuredLivePreviewOverrides.Empty;
+            }
+            else
+            {
+                var computeTask = StructuredPreview.ComputeStructuredLivePreviewOverridesAsync(stagedCommands);
+                _ = computeTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                overrides = await computeTask.WaitAsync(ct);
+            }
+
+            if (IsWindowClosingOrClosed || ct.IsCancellationRequested || version != Interlocked.Read(ref _uiVirtualizationState.StructuredLivePreviewVersion))
+            {
+                return;
+            }
+
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (IsWindowClosingOrClosed || ct.IsCancellationRequested || version != Interlocked.Read(ref _uiVirtualizationState.StructuredLivePreviewVersion))
+                {
+                    return;
+                }
+
+                if (overrides.MaterialOverrides.Count == 0) { PreviewSession.ShaderPreview.ClearLiveMaterialOverride(); GLPreviewControl?.ClearScene3DLiveMaterialOverrides(); }
+                else foreach (var liveMat in overrides.MaterialOverrides) { if (PreviewSession.ShaderPreview.IsActive) PreviewSession.ShaderPreview.ApplyLiveMaterialOverride(liveMat); GLPreviewControl?.ApplyScene3DLiveMaterialOverride(liveMat); }
+                if (overrides.TransformOverrides.Count == 0) GLPreviewControl?.ClearScene3DLiveTransformOverrides();
+                else foreach (var liveTr in overrides.TransformOverrides) GLPreviewControl?.ApplyScene3DLiveTransformOverride(liveTr);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _uiVirtualizationState.StructuredLivePreviewCts, null, cts), cts))
+            {
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
     }
 }

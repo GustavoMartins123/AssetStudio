@@ -8,9 +8,11 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Editing;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -341,12 +343,22 @@ namespace AssetStudio.Avalonia.ViewModels
         }
     }
 
-    public sealed class MonoBehaviourEditorViewModel : ViewModelBase
+    public sealed class MonoBehaviourEditorViewModel : ViewModelBase, IDisposable
     {
         public const int DefaultMaxExtractedFields = 5000;
+        private const int SearchDebounceMilliseconds = 120;
+        private const int OffUiFilterThreshold = 256;
+
+        private readonly BulkObservableCollection<MonoBehaviourFieldRowViewModel> _fields;
+        private readonly BulkObservableCollection<MonoBehaviourFieldRowViewModel> _filteredFields;
+        private readonly SynchronizationContext? _uiContext;
+        private CancellationTokenSource? _filterCts;
+        private long _filterGeneration;
+        private bool _disposed;
 
         private bool _isDockedMode;
         private string _searchText = string.Empty;
+        private string _searchTextInput = string.Empty;
         private bool _showModifiedOnly;
         private int _pendingChangeCount;
         private bool _hasValidationErrors;
@@ -386,13 +398,19 @@ namespace AssetStudio.Avalonia.ViewModels
             SkippedUnsupportedCount = extraction.SkippedUnsupportedCount;
             WasTruncated = extraction.WasTruncated;
 
-            Fields = new ObservableCollection<MonoBehaviourFieldRowViewModel>();
-            FilteredFields = new ObservableCollection<MonoBehaviourFieldRowViewModel>();
+            _uiContext = SynchronizationContext.Current;
+            _fields = new BulkObservableCollection<MonoBehaviourFieldRowViewModel>();
+            _filteredFields = new BulkObservableCollection<MonoBehaviourFieldRowViewModel>();
+            Fields = _fields;
+            FilteredFields = _filteredFields;
 
+            var initialRows = new List<MonoBehaviourFieldRowViewModel>(extraction.Fields.Count);
             foreach (var f in extraction.Fields)
             {
-                Fields.Add(new MonoBehaviourFieldRowViewModel(f, OnRowChanged));
+                initialRows.Add(new MonoBehaviourFieldRowViewModel(f, OnRowChanged));
             }
+
+            _fields.ReplaceAll(initialRows);
 
             ImportJsonCommand = new AsyncRelayCommand(ImportJsonInteractiveAsync);
             ExportJsonCommand = new AsyncRelayCommand(ExportJsonInteractiveAsync, () => CanSave);
@@ -489,11 +507,40 @@ namespace AssetStudio.Avalonia.ViewModels
             set
             {
                 string next = value ?? string.Empty;
-                if (SetProperty(ref _searchText, next))
+                CancelPendingFilter();
+                bool inputChanged = SetProperty(ref _searchTextInput, next, nameof(SearchTextInput));
+                if (SetProperty(ref _searchText, next) || inputChanged)
                 {
                     RebuildFilteredFields();
                 }
             }
+        }
+
+        public string SearchTextInput
+        {
+            get => _searchTextInput;
+            set
+            {
+                string next = value ?? string.Empty;
+                if (!SetProperty(ref _searchTextInput, next))
+                {
+                    return;
+                }
+
+                ScheduleDebouncedFilter(next);
+            }
+        }
+
+        public void FlushPendingFilter()
+        {
+            CancelPendingFilter();
+            if (!string.Equals(_searchText, _searchTextInput, StringComparison.Ordinal))
+            {
+                _searchText = _searchTextInput;
+                OnPropertyChanged(nameof(SearchText));
+            }
+
+            RebuildFilteredFields();
         }
 
         public bool ShowModifiedOnly
@@ -503,7 +550,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _showModifiedOnly, value))
                 {
-                    RebuildFilteredFields();
+                    FlushPendingFilter();
                 }
             }
         }
@@ -739,14 +786,89 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildFilteredFields()
         {
-            string q = _searchText.Trim();
-            FilteredFields.Clear();
-            foreach (var row in Fields)
+            var matched = ComputeFilteredFields(_fields.ToArray(), _searchText, _showModifiedOnly, CancellationToken.None);
+            _filteredFields.ReplaceAll(matched);
+            OnPropertyChanged(nameof(HasNoFilteredFields));
+        }
+
+        private void ScheduleDebouncedFilter(string query)
+        {
+            CancelPendingFilter();
+            if (_disposed)
             {
-                if (_showModifiedOnly && !row.IsModified)
+                return;
+            }
+
+            long generation = Interlocked.Increment(ref _filterGeneration);
+            var cts = new CancellationTokenSource();
+            _filterCts = cts;
+            bool showModifiedOnly = _showModifiedOnly;
+            var snapshot = _fields.ToArray();
+            _ = RunDebouncedFilterAsync(snapshot, query, showModifiedOnly, generation, cts);
+        }
+
+        private async Task RunDebouncedFilterAsync(
+            MonoBehaviourFieldRowViewModel[] snapshot,
+            string query,
+            bool showModifiedOnly,
+            long generation,
+            CancellationTokenSource cts)
+        {
+            var ct = cts.Token;
+            try
+            {
+                await Task.Delay(SearchDebounceMilliseconds, ct).ConfigureAwait(false);
+                List<MonoBehaviourFieldRowViewModel> matched = snapshot.Length >= OffUiFilterThreshold
+                    ? await Task.Run(() => ComputeFilteredFields(snapshot, query, showModifiedOnly, ct), ct).ConfigureAwait(false)
+                    : ComputeFilteredFields(snapshot, query, showModifiedOnly, ct);
+
+                if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                {
+                    return;
+                }
+
+                await RunOnUiAsync(() =>
+                {
+                    if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                    {
+                        return;
+                    }
+
+                    _searchText = query;
+                    OnPropertyChanged(nameof(SearchText));
+                    _filteredFields.ReplaceAll(matched);
+                    OnPropertyChanged(nameof(HasNoFilteredFields));
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _filterCts, null, cts), cts))
+                {
+                    cts.Dispose();
+                }
+            }
+        }
+
+        private static List<MonoBehaviourFieldRowViewModel> ComputeFilteredFields(
+            IReadOnlyList<MonoBehaviourFieldRowViewModel> source,
+            string searchText,
+            bool showModifiedOnly,
+            CancellationToken cancellationToken)
+        {
+            string q = searchText.Trim();
+            var matched = new List<MonoBehaviourFieldRowViewModel>(q.Length == 0 && !showModifiedOnly ? source.Count : Math.Min(source.Count, 64));
+            for (int i = 0; i < source.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var row = source[i];
+                if (showModifiedOnly && !row.IsModified)
                 {
                     continue;
                 }
+
                 if (q.Length > 0
                     && !row.FieldPath.Contains(q, StringComparison.OrdinalIgnoreCase)
                     && !row.FieldType.Contains(q, StringComparison.OrdinalIgnoreCase)
@@ -754,10 +876,68 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     continue;
                 }
-                FilteredFields.Add(row);
+
+                matched.Add(row);
             }
 
-            OnPropertyChanged(nameof(HasNoFilteredFields));
+            return matched;
+        }
+
+        private void CancelPendingFilter()
+        {
+            Interlocked.Increment(ref _filterGeneration);
+            var prev = Interlocked.Exchange(ref _filterCts, null);
+            if (prev != null)
+            {
+                try
+                {
+                    prev.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    prev.Dispose();
+                }
+            }
+        }
+
+        private Task RunOnUiAsync(Action action)
+        {
+            if (_uiContext == null || SynchronizationContext.Current == _uiContext)
+            {
+                action();
+                return Task.CompletedTask;
+            }
+
+            var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _uiContext.Post(_ =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult(null);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CancelPendingFilter();
+            ImportJsonCommand.Cancel();
+            ExportJsonCommand.Cancel();
         }
 
         private void RecalculateSummary()

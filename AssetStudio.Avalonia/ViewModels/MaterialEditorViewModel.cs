@@ -5,9 +5,11 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.Editing;
 using AssetStudio.Editing;
+using AssetStudio.Models;
 using UnityColor = AssetStudio.Color;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -938,9 +940,16 @@ namespace AssetStudio.Avalonia.ViewModels
         }
     }
 
-    public sealed class MaterialTextureRowViewModel : ViewModelBase
+    public sealed class MaterialTextureRowViewModel : ViewModelBase, IDisposable
     {
+        private const int PickerDebounceMilliseconds = 120;
+        private const int OffUiPickerFilterThreshold = 256;
+
         private readonly MaterialEditorDomainService _domainService;
+        private readonly SynchronizationContext? _uiContext;
+        private CancellationTokenSource? _pickerFilterCts;
+        private long _pickerFilterGeneration;
+        private bool _disposed;
         private readonly int _originalFileId;
         private readonly long _originalPathId;
         private readonly Vector2 _originalScale;
@@ -973,10 +982,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private bool _isTexturePickerOpen;
         private string _pickerSearchText = string.Empty;
+        private string _pickerSearchInput = string.Empty;
         private bool _isAdvancedPPtrExpanded;
         private bool _filteredPickerDirty = true;
-        private readonly ObservableCollection<MaterialTextureChoice> _filteredPickerTextures = new();
-        private readonly ObservableCollection<MaterialTextureChoice> _activePickerTextures = new();
+        private readonly BulkObservableCollection<MaterialTextureChoice> _filteredPickerTextures = new();
+        private readonly BulkObservableCollection<MaterialTextureChoice> _activePickerTextures = new();
 
         private bool _isRemoved;
         private string? _validationError;
@@ -1027,6 +1037,7 @@ namespace AssetStudio.Avalonia.ViewModels
             MaterialEditorDomainService? domainService)
         {
             _domainService = domainService ?? MaterialEditorDomainService.Default;
+            _uiContext = SynchronizationContext.Current;
             PropertyName = propertyName ?? throw new ArgumentNullException(nameof(propertyName));
             ShaderDescription = (shaderDescription ?? string.Empty).Trim();
             IsInternalShaderSlot = isInternalShaderSlot;
@@ -1230,7 +1241,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
                     else if (_activePickerTextures.Count > 0)
                     {
-                        _activePickerTextures.Clear();
+                        CancelPendingPickerFilter();
+                        _activePickerTextures.ReplaceAll(Array.Empty<MaterialTextureChoice>());
                         OnPropertyChanged(nameof(HasNoFilteredPickerTextures));
                     }
                 }
@@ -1243,13 +1255,45 @@ namespace AssetStudio.Avalonia.ViewModels
             set
             {
                 string next = value ?? string.Empty;
-                if (SetProperty(ref _pickerSearchText, next))
+                CancelPendingPickerFilter();
+                bool inputChanged = SetProperty(ref _pickerSearchInput, next, nameof(PickerSearchInput));
+                if (SetProperty(ref _pickerSearchText, next) || inputChanged)
                 {
                     if (_isTexturePickerOpen || !_filteredPickerDirty)
                     {
                         RebuildFilteredPickerTextures();
                     }
                 }
+            }
+        }
+
+        public string PickerSearchInput
+        {
+            get => _pickerSearchInput;
+            set
+            {
+                string next = value ?? string.Empty;
+                if (!SetProperty(ref _pickerSearchInput, next))
+                {
+                    return;
+                }
+
+                ScheduleDebouncedPickerFilter(next);
+            }
+        }
+
+        public void FlushPendingPickerFilter()
+        {
+            CancelPendingPickerFilter();
+            if (!string.Equals(_pickerSearchText, _pickerSearchInput, StringComparison.Ordinal))
+            {
+                _pickerSearchText = _pickerSearchInput;
+                OnPropertyChanged(nameof(PickerSearchText));
+            }
+
+            if (_isTexturePickerOpen || !_filteredPickerDirty)
+            {
+                RebuildFilteredPickerTextures();
             }
         }
 
@@ -1699,21 +1743,131 @@ namespace AssetStudio.Avalonia.ViewModels
         private void RebuildFilteredPickerTextures()
         {
             _filteredPickerDirty = false;
-            _filteredPickerTextures.Clear();
-            _activePickerTextures.Clear();
-
             var filtered = _domainService.FilterTexturePickerChoices(_availableTextures, _pickerSearchText);
-            for (int i = 0; i < filtered.Count; i++)
+            _filteredPickerTextures.ReplaceAll(filtered);
+            _activePickerTextures.ReplaceAll(_isTexturePickerOpen ? filtered : Array.Empty<MaterialTextureChoice>());
+            OnPropertyChanged(nameof(HasNoFilteredPickerTextures));
+        }
+
+        private void ScheduleDebouncedPickerFilter(string query)
+        {
+            CancelPendingPickerFilter();
+            if (_disposed)
             {
-                var choice = filtered[i];
-                _filteredPickerTextures.Add(choice);
-                if (_isTexturePickerOpen)
-                {
-                    _activePickerTextures.Add(choice);
-                }
+                return;
             }
 
-            OnPropertyChanged(nameof(HasNoFilteredPickerTextures));
+            long generation = Interlocked.Increment(ref _pickerFilterGeneration);
+            var cts = new CancellationTokenSource();
+            _pickerFilterCts = cts;
+            var snapshot = _availableTextures;
+            bool isOpen = _isTexturePickerOpen;
+            _ = RunDebouncedPickerFilterAsync(snapshot, query, isOpen, generation, cts);
+        }
+
+        private async Task RunDebouncedPickerFilterAsync(
+            IReadOnlyList<MaterialTextureChoice> snapshot,
+            string query,
+            bool isOpen,
+            long generation,
+            CancellationTokenSource cts)
+        {
+            var ct = cts.Token;
+            try
+            {
+                await Task.Delay(PickerDebounceMilliseconds, ct).ConfigureAwait(false);
+                IReadOnlyList<MaterialTextureChoice> filtered = snapshot.Count >= OffUiPickerFilterThreshold
+                    ? await Task.Run(() => _domainService.FilterTexturePickerChoices(snapshot, query), ct).ConfigureAwait(false)
+                    : _domainService.FilterTexturePickerChoices(snapshot, query);
+
+                if (_disposed || generation != Volatile.Read(ref _pickerFilterGeneration))
+                {
+                    return;
+                }
+
+                await RunOnUiAsync(() =>
+                {
+                    if (_disposed || generation != Volatile.Read(ref _pickerFilterGeneration))
+                    {
+                        return;
+                    }
+
+                    _pickerSearchText = query;
+                    OnPropertyChanged(nameof(PickerSearchText));
+                    if (_isTexturePickerOpen || isOpen || !_filteredPickerDirty)
+                    {
+                        _filteredPickerDirty = false;
+                        _filteredPickerTextures.ReplaceAll(filtered);
+                        _activePickerTextures.ReplaceAll(_isTexturePickerOpen ? filtered : Array.Empty<MaterialTextureChoice>());
+                        OnPropertyChanged(nameof(HasNoFilteredPickerTextures));
+                    }
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _pickerFilterCts, null, cts), cts))
+                {
+                    cts.Dispose();
+                }
+            }
+        }
+
+        private void CancelPendingPickerFilter()
+        {
+            Interlocked.Increment(ref _pickerFilterGeneration);
+            var prev = Interlocked.Exchange(ref _pickerFilterCts, null);
+            if (prev != null)
+            {
+                try
+                {
+                    prev.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    prev.Dispose();
+                }
+            }
+        }
+
+        private Task RunOnUiAsync(Action action)
+        {
+            if (_uiContext == null || SynchronizationContext.Current == _uiContext)
+            {
+                action();
+                return Task.CompletedTask;
+            }
+
+            var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _uiContext.Post(_ =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult(null);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CancelPendingPickerFilter();
         }
 
         private static void ReplacePickerEntry(
@@ -1871,11 +2025,26 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool HasStatusBadge => !string.IsNullOrEmpty(StatusBadgeText);
     }
 
-    public sealed class MaterialEditorViewModel : ViewModelBase
+    public sealed class MaterialEditorViewModel : ViewModelBase, IDisposable
     {
+        private const int SearchDebounceMilliseconds = 120;
+        private const int OffUiFilterThreshold = 256;
+
         private readonly MaterialEditorDomainService _domainService;
         private readonly MaterialEditorSnapshot _snapshot;
         private readonly List<MaterialTextureChoice> _availableTextures;
+        private readonly SynchronizationContext? _uiContext;
+        private readonly BulkObservableCollection<MaterialColorRowViewModel> _colors = new();
+        private readonly BulkObservableCollection<MaterialColorRowViewModel> _filteredColors = new();
+        private readonly BulkObservableCollection<MaterialScalarRowViewModel> _scalars = new();
+        private readonly BulkObservableCollection<MaterialScalarRowViewModel> _filteredScalars = new();
+        private readonly BulkObservableCollection<MaterialTextureRowViewModel> _textures = new();
+        private readonly BulkObservableCollection<MaterialTextureRowViewModel> _filteredTextures = new();
+        private readonly BulkObservableCollection<MaterialKeywordRowViewModel> _keywords = new();
+        private readonly BulkObservableCollection<MaterialKeywordRowViewModel> _filteredKeywords = new();
+        private CancellationTokenSource? _filterCts;
+        private long _filterGeneration;
+        private bool _disposed;
 
         private bool _isDockedMode;
         private bool _livePreviewEnabled = true;
@@ -1886,6 +2055,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private int _internalOrUnusedPropertyCount;
 
         private string _searchText = string.Empty;
+        private string _searchTextInput = string.Empty;
         private bool _showModifiedOnly;
         private string _newColorName = string.Empty;
         private string _newScalarName = string.Empty;
@@ -1946,19 +2116,20 @@ namespace AssetStudio.Avalonia.ViewModels
             MaterialEditorDomainService? domainService)
         {
             _domainService = domainService ?? MaterialEditorDomainService.Default;
+            _uiContext = SynchronizationContext.Current;
             _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
             _availableTextures = availableTextures != null
                 ? new List<MaterialTextureChoice>(availableTextures)
                 : new List<MaterialTextureChoice>();
 
-            Colors = new ObservableCollection<MaterialColorRowViewModel>();
-            FilteredColors = new ObservableCollection<MaterialColorRowViewModel>();
-            Scalars = new ObservableCollection<MaterialScalarRowViewModel>();
-            FilteredScalars = new ObservableCollection<MaterialScalarRowViewModel>();
-            Textures = new ObservableCollection<MaterialTextureRowViewModel>();
-            FilteredTextures = new ObservableCollection<MaterialTextureRowViewModel>();
-            Keywords = new ObservableCollection<MaterialKeywordRowViewModel>();
-            FilteredKeywords = new ObservableCollection<MaterialKeywordRowViewModel>();
+            Colors = _colors;
+            FilteredColors = _filteredColors;
+            Scalars = _scalars;
+            FilteredScalars = _filteredScalars;
+            Textures = _textures;
+            FilteredTextures = _filteredTextures;
+            Keywords = _keywords;
+            FilteredKeywords = _filteredKeywords;
 
             _currentCustomRenderQueue = _snapshot.CustomRenderQueue;
             _customRenderQueueText = _snapshot.CustomRenderQueue.ToString(CultureInfo.InvariantCulture);
@@ -2043,7 +2214,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _showInternalAndUnusedProperties, value))
                 {
-                    RebuildFilteredCollections();
+                    FlushPendingFilter();
                 }
             }
         }
@@ -2071,7 +2242,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _showEmptyTextureSlots, value))
                 {
-                    RebuildFilteredCollections();
+                    FlushPendingFilter();
                 }
             }
         }
@@ -2158,11 +2329,40 @@ namespace AssetStudio.Avalonia.ViewModels
             set
             {
                 string next = value ?? string.Empty;
-                if (SetProperty(ref _searchText, next))
+                CancelPendingFilter();
+                bool inputChanged = SetProperty(ref _searchTextInput, next, nameof(SearchTextInput));
+                if (SetProperty(ref _searchText, next) || inputChanged)
                 {
                     RebuildFilteredCollections();
                 }
             }
+        }
+
+        public string SearchTextInput
+        {
+            get => _searchTextInput;
+            set
+            {
+                string next = value ?? string.Empty;
+                if (!SetProperty(ref _searchTextInput, next))
+                {
+                    return;
+                }
+
+                ScheduleDebouncedFilter(next);
+            }
+        }
+
+        public void FlushPendingFilter()
+        {
+            CancelPendingFilter();
+            if (!string.Equals(_searchText, _searchTextInput, StringComparison.Ordinal))
+            {
+                _searchText = _searchTextInput;
+                OnPropertyChanged(nameof(SearchText));
+            }
+
+            RebuildFilteredCollections();
         }
 
         public bool ShowModifiedOnly
@@ -2172,7 +2372,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _showModifiedOnly, value))
                 {
-                    RebuildFilteredCollections();
+                    FlushPendingFilter();
                 }
             }
         }
@@ -2568,10 +2768,15 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 var catalog = _domainService.BuildSnapshotCatalog(_snapshot);
 
-                Colors.Clear();
+                for (int i = 0; i < _textures.Count; i++)
+                {
+                    _textures[i].Dispose();
+                }
+
+                var colorRows = new List<MaterialColorRowViewModel>(catalog.Colors.Count);
                 foreach (var entry in catalog.Colors)
                 {
-                    Colors.Add(new MaterialColorRowViewModel(
+                    colorRows.Add(new MaterialColorRowViewModel(
                         entry.PropertyName,
                         entry.InitialColor,
                         isAdded: false,
@@ -2581,11 +2786,12 @@ namespace AssetStudio.Avalonia.ViewModels
                         isStaleProperty: entry.Classification.IsStale,
                         domainService: _domainService));
                 }
+                _colors.ReplaceAll(colorRows);
 
-                Scalars.Clear();
+                var scalarRows = new List<MaterialScalarRowViewModel>(catalog.Scalars.Count);
                 foreach (var entry in catalog.Scalars)
                 {
-                    Scalars.Add(entry.IsInt
+                    scalarRows.Add(entry.IsInt
                         ? new MaterialScalarRowViewModel(
                             entry.PropertyName,
                             entry.InitialInt,
@@ -2605,11 +2811,12 @@ namespace AssetStudio.Avalonia.ViewModels
                             isStaleProperty: entry.Classification.IsStale,
                             domainService: _domainService));
                 }
+                _scalars.ReplaceAll(scalarRows);
 
-                Textures.Clear();
+                var textureRows = new List<MaterialTextureRowViewModel>(catalog.Textures.Count);
                 foreach (var entry in catalog.Textures)
                 {
-                    Textures.Add(new MaterialTextureRowViewModel(
+                    textureRows.Add(new MaterialTextureRowViewModel(
                         entry.PropertyName,
                         entry.FileId,
                         entry.PathId,
@@ -2623,14 +2830,16 @@ namespace AssetStudio.Avalonia.ViewModels
                         isStaleProperty: entry.Classification.IsStale,
                         domainService: _domainService));
                 }
+                _textures.ReplaceAll(textureRows);
 
                 _internalOrUnusedPropertyCount = catalog.InternalOrUnusedPropertyCount;
 
-                Keywords.Clear();
+                var keywordRows = new List<MaterialKeywordRowViewModel>(catalog.Keywords.Count);
                 foreach (var kw in catalog.Keywords)
                 {
-                    Keywords.Add(new MaterialKeywordRowViewModel(kw, isAdded: false, OnRowChanged));
+                    keywordRows.Add(new MaterialKeywordRowViewModel(kw, isAdded: false, OnRowChanged));
                 }
+                _keywords.ReplaceAll(keywordRows);
 
                 _currentCustomRenderQueue = _snapshot.CustomRenderQueue;
                 _customRenderQueueText = _snapshot.CustomRenderQueue.ToString(CultureInfo.InvariantCulture);
@@ -2842,26 +3051,31 @@ namespace AssetStudio.Avalonia.ViewModels
         private void RebuildFilteredCollections()
         {
             ReplaceCollection(
-                FilteredColors,
-                _domainService.FilterColors(Colors, _searchText, _showModifiedOnly, _showInternalAndUnusedProperties));
+                _filteredColors,
+                _domainService.FilterColors(_colors, _searchText, _showModifiedOnly, _showInternalAndUnusedProperties));
 
             ReplaceCollection(
-                FilteredScalars,
-                _domainService.FilterScalars(Scalars, _searchText, _showModifiedOnly, _showInternalAndUnusedProperties));
+                _filteredScalars,
+                _domainService.FilterScalars(_scalars, _searchText, _showModifiedOnly, _showInternalAndUnusedProperties));
 
             ReplaceCollection(
-                FilteredTextures,
+                _filteredTextures,
                 _domainService.FilterAndPrioritizeTextures(
-                    Textures,
+                    _textures,
                     _searchText,
                     _showModifiedOnly,
                     _showInternalAndUnusedProperties,
                     _showEmptyTextureSlots));
 
             ReplaceCollection(
-                FilteredKeywords,
-                _domainService.FilterKeywords(Keywords, _searchText, _showModifiedOnly));
+                _filteredKeywords,
+                _domainService.FilterKeywords(_keywords, _searchText, _showModifiedOnly));
 
+            NotifyFilteredCollectionsChanged();
+        }
+
+        private void NotifyFilteredCollectionsChanged()
+        {
             UpdateTextureSlotCounts();
 
             OnPropertyChanged(nameof(HasNoFilteredColors));
@@ -2874,13 +3088,171 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(RenderStateTabHeader));
         }
 
-        private static void ReplaceCollection<T>(ObservableCollection<T> target, IReadOnlyList<T> items)
+        private void ScheduleDebouncedFilter(string query)
         {
-            target.Clear();
-            for (int i = 0; i < items.Count; i++)
+            CancelPendingFilter();
+            if (_disposed)
             {
-                target.Add(items[i]);
+                return;
             }
+
+            long generation = Interlocked.Increment(ref _filterGeneration);
+            var cts = new CancellationTokenSource();
+            _filterCts = cts;
+            var colorsSnapshot = _colors.ToArray();
+            var scalarsSnapshot = _scalars.ToArray();
+            var texturesSnapshot = _textures.ToArray();
+            var keywordsSnapshot = _keywords.ToArray();
+            bool showModifiedOnly = _showModifiedOnly;
+            bool showInternal = _showInternalAndUnusedProperties;
+            bool showEmptySlots = _showEmptyTextureSlots;
+            int totalCount = colorsSnapshot.Length + scalarsSnapshot.Length + texturesSnapshot.Length + keywordsSnapshot.Length;
+
+            _ = RunDebouncedFilterAsync(
+                colorsSnapshot,
+                scalarsSnapshot,
+                texturesSnapshot,
+                keywordsSnapshot,
+                query,
+                showModifiedOnly,
+                showInternal,
+                showEmptySlots,
+                totalCount,
+                generation,
+                cts);
+        }
+
+        private async Task RunDebouncedFilterAsync(
+            MaterialColorRowViewModel[] colorsSnapshot,
+            MaterialScalarRowViewModel[] scalarsSnapshot,
+            MaterialTextureRowViewModel[] texturesSnapshot,
+            MaterialKeywordRowViewModel[] keywordsSnapshot,
+            string query,
+            bool showModifiedOnly,
+            bool showInternal,
+            bool showEmptySlots,
+            int totalCount,
+            long generation,
+            CancellationTokenSource cts)
+        {
+            var ct = cts.Token;
+            try
+            {
+                await Task.Delay(SearchDebounceMilliseconds, ct).ConfigureAwait(false);
+                (IReadOnlyList<MaterialColorRowViewModel> Colors,
+                 IReadOnlyList<MaterialScalarRowViewModel> Scalars,
+                 IReadOnlyList<MaterialTextureRowViewModel> Textures,
+                 IReadOnlyList<MaterialKeywordRowViewModel> Keywords) result = totalCount >= OffUiFilterThreshold
+                    ? await Task.Run(() => (
+                        _domainService.FilterColors(colorsSnapshot, query, showModifiedOnly, showInternal),
+                        _domainService.FilterScalars(scalarsSnapshot, query, showModifiedOnly, showInternal),
+                        _domainService.FilterAndPrioritizeTextures(texturesSnapshot, query, showModifiedOnly, showInternal, showEmptySlots),
+                        _domainService.FilterKeywords(keywordsSnapshot, query, showModifiedOnly)), ct).ConfigureAwait(false)
+                    : (
+                        _domainService.FilterColors(colorsSnapshot, query, showModifiedOnly, showInternal),
+                        _domainService.FilterScalars(scalarsSnapshot, query, showModifiedOnly, showInternal),
+                        _domainService.FilterAndPrioritizeTextures(texturesSnapshot, query, showModifiedOnly, showInternal, showEmptySlots),
+                        _domainService.FilterKeywords(keywordsSnapshot, query, showModifiedOnly));
+
+                if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                {
+                    return;
+                }
+
+                await RunOnUiAsync(() =>
+                {
+                    if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                    {
+                        return;
+                    }
+
+                    _searchText = query;
+                    OnPropertyChanged(nameof(SearchText));
+                    ReplaceCollection(_filteredColors, result.Colors);
+                    ReplaceCollection(_filteredScalars, result.Scalars);
+                    ReplaceCollection(_filteredTextures, result.Textures);
+                    ReplaceCollection(_filteredKeywords, result.Keywords);
+                    NotifyFilteredCollectionsChanged();
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _filterCts, null, cts), cts))
+                {
+                    cts.Dispose();
+                }
+            }
+        }
+
+        private void CancelPendingFilter()
+        {
+            Interlocked.Increment(ref _filterGeneration);
+            var prev = Interlocked.Exchange(ref _filterCts, null);
+            if (prev != null)
+            {
+                try
+                {
+                    prev.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    prev.Dispose();
+                }
+            }
+        }
+
+        private Task RunOnUiAsync(Action action)
+        {
+            if (_uiContext == null || SynchronizationContext.Current == _uiContext)
+            {
+                action();
+                return Task.CompletedTask;
+            }
+
+            var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _uiContext.Post(_ =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult(null);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CancelPendingFilter();
+            for (int i = 0; i < _textures.Count; i++)
+            {
+                _textures[i].Dispose();
+            }
+
+            ImportJsonCommand.Cancel();
+            ExportJsonCommand.Cancel();
+            ReplaceSlotImageCommand.Cancel();
+        }
+
+        private static void ReplaceCollection<T>(BulkObservableCollection<T> target, IReadOnlyList<T> items)
+        {
+            target.ReplaceAll(items);
         }
 
         private void RecalculateSummary()

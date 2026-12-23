@@ -36,7 +36,7 @@
                             Content="Probe Container"
                             Padding="12,5"
                             FontWeight="SemiBold"
-                            Command="{Binding ProbeContainerCommand}" />
+                            Command="{Binding ProbeContainerAsyncCommand}" />
                 </Grid>
 
                 <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,Auto,*" ColumnSpacing="14">
@@ -73,7 +73,7 @@
         </Border>
 
         <!-- Main 3-Tab Workbench -->
-        <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+        <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedTabIndexInput, Mode=TwoWay}">
             <!-- Tab 1: Stage Structured Edits -->
             <TabItem Header="1. Stage Structured Edits">
                 <Grid ColumnDefinitions="340,6,*" Margin="0,8,0,0">
@@ -89,7 +89,7 @@
                                     BorderThickness="0,0,0,1"
                                     Padding="8,6">
                                 <TextBox PlaceholderText="Filter objects by class, name, PathID..."
-                                         Text="{Binding ObjectFilterText, Mode=TwoWay}" />
+                                         Text="{Binding ObjectFilterTextInput, Mode=TwoWay}" />
                             </Border>
 
                             <Border Grid.Row="1"
@@ -105,7 +105,7 @@
 
                             <ListBox Grid.Row="2"
                                      ItemsSource="{Binding FilteredEditableObjects}"
-                                     SelectedItem="{Binding SelectedObject, Mode=TwoWay}"
+                                     SelectedItem="{Binding SelectedObjectAsyncInput, Mode=TwoWay}"
                                      Background="Transparent"
                                      BorderThickness="0">
                                 <ListBox.ItemTemplate>
@@ -277,40 +277,112 @@
                                                       FontSize="11" />
                                         </WrapPanel>
 
-                                        <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">
-                                            <StackPanel Spacing="4">
-                                                <ItemsControl ItemsSource="{Binding MaterialColors}" IsVisible="{Binding HasMaterialColors}">
-                                                    <ItemsControl.ItemTemplate>
-                                                        <DataTemplate x:DataType="vm:EditableMaterialColorRow" x:CompileBindings="True">
-                                                            <Grid ColumnDefinitions="130,Auto,*,Auto,*,Auto,*,Auto,*,56" ColumnSpacing="4" Margin="0,1">
-                                                                <TextBlock Grid.Column="0" Text="{Binding PropertyName}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                                <TextBlock Grid.Column="1" Text="R" FontSize="10" VerticalAlignment="Center" />
-                                                                <TextBox Grid.Column="2" Text="{Binding RText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
-                                                                <TextBlock Grid.Column="3" Text="G" FontSize="10" VerticalAlignment="Center" />
-                                                                <TextBox Grid.Column="4" Text="{Binding GText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
-                                                                <TextBlock Grid.Column="5" Text="B" FontSize="10" VerticalAlignment="Center" />
-                                                                <TextBox Grid.Column="6" Text="{Binding BText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
-                                                                <TextBlock Grid.Column="7" Text="A" FontSize="10" VerticalAlignment="Center" />
-                                                                <TextBox Grid.Column="8" Text="{Binding AText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
-                                                                <TextBlock Grid.Column="9" Text="{Binding ModifiedBadgeText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                                            </Grid>
-                                                        </DataTemplate>
-                                                    </ItemsControl.ItemTemplate>
-                                                </ItemsControl>
+                                        <StackPanel Spacing="4">
+                                            <ListBox ItemsSource="{Binding MaterialColors}"
+                                                     MaxHeight="110"
+                                                     IsVisible="{Binding HasMaterialColors}"
+                                                     Background="Transparent"
+                                                     BorderThickness="0"
+                                                     SelectionMode="Single"
+                                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                                <ListBox.ItemsPanel>
+                                                    <ItemsPanelTemplate>
+                                                        <VirtualizingStackPanel />
+                                                    </ItemsPanelTemplate>
+                                                </ListBox.ItemsPanel>
+                                                <ListBox.Styles>
+                                                    <Style Selector="ListBoxItem">
+                                                        <Setter Property="Padding" Value="0" />
+                                                        <Setter Property="Margin" Value="0" />
+                                                        <Setter Property="MinHeight" Value="0" />
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                        <Setter Property="BorderThickness" Value="0" />
+                                                        <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                </ListBox.Styles>
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:EditableMaterialColorRow" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="130,Auto,*,Auto,*,Auto,*,Auto,*,56" ColumnSpacing="4" Margin="0,1">
+                                                            <TextBlock Grid.Column="0" Text="{Binding PropertyName}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="1" Text="R" FontSize="10" VerticalAlignment="Center" />
+                                                            <TextBox Grid.Column="2" Text="{Binding RText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                            <TextBlock Grid.Column="3" Text="G" FontSize="10" VerticalAlignment="Center" />
+                                                            <TextBox Grid.Column="4" Text="{Binding GText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                            <TextBlock Grid.Column="5" Text="B" FontSize="10" VerticalAlignment="Center" />
+                                                            <TextBox Grid.Column="6" Text="{Binding BText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                            <TextBlock Grid.Column="7" Text="A" FontSize="10" VerticalAlignment="Center" />
+                                                            <TextBox Grid.Column="8" Text="{Binding AText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                            <TextBlock Grid.Column="9" Text="{Binding ModifiedBadgeText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
 
-                                                <ItemsControl ItemsSource="{Binding MaterialFloats}" IsVisible="{Binding HasMaterialFloats}">
-                                                    <ItemsControl.ItemTemplate>
-                                                        <DataTemplate x:DataType="vm:EditableMaterialFloatRow" x:CompileBindings="True">
-                                                            <Grid ColumnDefinitions="130,*,56" ColumnSpacing="6" Margin="0,1">
-                                                                <TextBlock Grid.Column="0" Text="{Binding PropertyName}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                                <TextBox Grid.Column="1" Text="{Binding ValueText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
-                                                                <TextBlock Grid.Column="2" Text="{Binding ModifiedBadgeText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                                            </Grid>
-                                                        </DataTemplate>
-                                                    </ItemsControl.ItemTemplate>
-                                                </ItemsControl>
-                                            </StackPanel>
-                                        </ScrollViewer>
+                                            <ListBox ItemsSource="{Binding MaterialFloats}"
+                                                     MaxHeight="110"
+                                                     IsVisible="{Binding HasMaterialFloats}"
+                                                     Background="Transparent"
+                                                     BorderThickness="0"
+                                                     SelectionMode="Single"
+                                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                                <ListBox.ItemsPanel>
+                                                    <ItemsPanelTemplate>
+                                                        <VirtualizingStackPanel />
+                                                    </ItemsPanelTemplate>
+                                                </ListBox.ItemsPanel>
+                                                <ListBox.Styles>
+                                                    <Style Selector="ListBoxItem">
+                                                        <Setter Property="Padding" Value="0" />
+                                                        <Setter Property="Margin" Value="0" />
+                                                        <Setter Property="MinHeight" Value="0" />
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                        <Setter Property="BorderThickness" Value="0" />
+                                                        <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                    <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                                        <Setter Property="Background" Value="Transparent" />
+                                                    </Style>
+                                                </ListBox.Styles>
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:EditableMaterialFloatRow" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="130,*,56" ColumnSpacing="6" Margin="0,1">
+                                                            <TextBlock Grid.Column="0" Text="{Binding PropertyName}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                            <TextBox Grid.Column="1" Text="{Binding ValueText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                            <TextBlock Grid.Column="2" Text="{Binding ModifiedBadgeText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                        </StackPanel>
                                     </StackPanel>
                                 </Border>
 
@@ -381,9 +453,14 @@
                                         <TextBlock Text="{Binding ManagedGraph.Summary}" FontSize="11" TextWrapping="Wrap" />
                                         <Grid Grid.Row="1" ColumnDefinitions="0.8*,1.5*" ColumnSpacing="8">
                                             <ListBox ItemsSource="{Binding ManagedGraph.Nodes}"
-                                                     SelectedItem="{Binding ManagedGraph.Selected, Mode=TwoWay}">
+                                                     SelectedItem="{Binding ManagedGraph.SelectedAsyncInput, Mode=TwoWay}">
+                                                <ListBox.ItemsPanel>
+                                                    <ItemsPanelTemplate>
+                                                        <VirtualizingStackPanel />
+                                                    </ItemsPanelTemplate>
+                                                </ListBox.ItemsPanel>
                                                 <ListBox.ItemTemplate>
-                                                    <DataTemplate x:DataType="vm:ManagedReferenceNodeEditor">
+                                                    <DataTemplate x:DataType="vm:ManagedReferenceNodeEditor" x:CompileBindings="True">
                                                         <TextBlock Text="{Binding Label}" FontSize="11.5" TextWrapping="Wrap" />
                                                     </DataTemplate>
                                                 </ListBox.ItemTemplate>
@@ -396,10 +473,18 @@
                                                               HorizontalAlignment="Stretch" FontSize="11"
                                                               ToolTip.Tip="Choose a registered type and copy its fields and links. The selected node keeps its ID." />
                                                 </StackPanel>
-                                                <ListBox Grid.Row="1" ItemsSource="{Binding ManagedGraph.Selected.Fields}"
-                                                         Background="Transparent" BorderThickness="0">
+                                                <ListBox Grid.Row="1"
+                                                         ItemsSource="{Binding ManagedGraph.Selected.AsyncFields}"
+                                                         Background="Transparent"
+                                                         BorderThickness="0"
+                                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                                    <ListBox.ItemsPanel>
+                                                        <ItemsPanelTemplate>
+                                                            <VirtualizingStackPanel />
+                                                        </ItemsPanelTemplate>
+                                                    </ListBox.ItemsPanel>
                                                     <ListBox.ItemTemplate>
-                                                        <DataTemplate x:DataType="vm:ManagedReferenceField">
+                                                        <DataTemplate x:DataType="vm:ManagedReferenceField" x:CompileBindings="True">
                                                             <Grid RowDefinitions="Auto,Auto" RowSpacing="2">
                                                                 <TextBlock Text="{Binding Path}" FontSize="11" TextWrapping="Wrap" />
                                                                 <TextBox Grid.Row="1" IsVisible="{Binding IsScalar}"
@@ -410,6 +495,20 @@
                                                                               HorizontalAlignment="Stretch" FontSize="11" />
                                                                     <Button Grid.Column="1" Content="Go to" Command="{Binding FollowCommand}" FontSize="11" />
                                                                 </Grid>
+                                                                <TextBlock Grid.Row="1"
+                                                                           IsVisible="{Binding IsSummary}"
+                                                                           Text="{Binding SummaryText}"
+                                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                           FontSize="10.5"
+                                                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                           TextWrapping="Wrap" />
+                                                                <Button Grid.Row="1"
+                                                                        IsVisible="{Binding IsLoadMore}"
+                                                                        Content="{Binding SummaryText}"
+                                                                        Command="{Binding LoadMoreCommand}"
+                                                                        HorizontalAlignment="Left"
+                                                                        Padding="8,2"
+                                                                        FontSize="11" />
                                                             </Grid>
                                                         </DataTemplate>
                                                     </ListBox.ItemTemplate>
@@ -501,16 +600,52 @@
                                                    FontWeight="SemiBold"
                                                    FontSize="11.5"
                                                    TextWrapping="Wrap" />
-                                        <ItemsControl ItemsSource="{Binding ValidationIssueMessages}">
-                                            <ItemsControl.ItemTemplate>
+                                        <ListBox ItemsSource="{Binding ValidationIssueMessages}"
+                                                 MaxHeight="110"
+                                                 Background="Transparent"
+                                                 BorderThickness="0"
+                                                 SelectionMode="Single"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                            <ListBox.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <VirtualizingStackPanel />
+                                                </ItemsPanelTemplate>
+                                            </ListBox.ItemsPanel>
+                                            <ListBox.Styles>
+                                                <Style Selector="ListBoxItem">
+                                                    <Setter Property="Padding" Value="0" />
+                                                    <Setter Property="Margin" Value="0" />
+                                                    <Setter Property="MinHeight" Value="0" />
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                    <Setter Property="BorderThickness" Value="0" />
+                                                    <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                            </ListBox.Styles>
+                                            <ListBox.ItemTemplate>
                                                 <DataTemplate x:DataType="x:String" x:CompileBindings="True">
                                                     <TextBlock Text="{Binding}"
                                                                FontSize="11"
                                                                TextWrapping="Wrap"
                                                                Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
                                                 </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
                                     </StackPanel>
                                 </Border>
                             </Grid>
@@ -541,13 +676,13 @@
                                                 ToolTip.Tip="Undo the last staged edit"
                                                 Padding="8,3"
                                                 FontSize="11"
-                                                Command="{Binding UndoStagedEditCommand}" />
+                                                Command="{Binding UndoStagedEditAsyncCommand}" />
                                         <Button Grid.Column="2"
                                                 Content="Redo"
                                                 ToolTip.Tip="Restore the last undone staged edit"
                                                 Padding="8,3"
                                                 FontSize="11"
-                                                Command="{Binding RedoStagedEditCommand}" />
+                                                Command="{Binding RedoStagedEditAsyncCommand}" />
                                         <Button Grid.Column="3"
                                                 Content="Remove Selected"
                                                 Padding="8,3"
@@ -779,13 +914,49 @@
                                     </TextBlock>
                                 </Grid>
 
-                                <ItemsControl ItemsSource="{Binding PreviewValidationIssues}">
-                                    <ItemsControl.ItemTemplate>
+                                <ListBox ItemsSource="{Binding PreviewValidationIssues}"
+                                         MaxHeight="120"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         SelectionMode="Single"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <VirtualizingStackPanel />
+                                        </ItemsPanelTemplate>
+                                    </ListBox.ItemsPanel>
+                                    <ListBox.Styles>
+                                        <Style Selector="ListBoxItem">
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                            <Setter Property="Background" Value="Transparent" />
+                                            <Setter Property="BorderThickness" Value="0" />
+                                            <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                        <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                            <Setter Property="Background" Value="Transparent" />
+                                        </Style>
+                                    </ListBox.Styles>
+                                    <ListBox.ItemTemplate>
                                         <DataTemplate x:DataType="x:String" x:CompileBindings="True">
                                             <TextBlock Text="{Binding}" FontSize="11" TextWrapping="Wrap" />
                                         </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
                             </StackPanel>
                         </Border>
 
@@ -914,16 +1085,52 @@
                                         Padding="8,6">
                                     <StackPanel Spacing="4">
                                         <TextBlock Text="Verification Issues" FontWeight="SemiBold" FontSize="11.5" />
-                                        <ItemsControl ItemsSource="{Binding VerificationIssues}">
-                                            <ItemsControl.ItemTemplate>
+                                        <ListBox ItemsSource="{Binding VerificationIssues}"
+                                                 MaxHeight="160"
+                                                 Background="Transparent"
+                                                 BorderThickness="0"
+                                                 SelectionMode="Single"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                            <ListBox.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <VirtualizingStackPanel />
+                                                </ItemsPanelTemplate>
+                                            </ListBox.ItemsPanel>
+                                            <ListBox.Styles>
+                                                <Style Selector="ListBoxItem">
+                                                    <Setter Property="Padding" Value="0" />
+                                                    <Setter Property="Margin" Value="0" />
+                                                    <Setter Property="MinHeight" Value="0" />
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                    <Setter Property="BorderThickness" Value="0" />
+                                                    <Setter Property="FocusAdorner" Value="{x:Null}" />
+                                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                                <Style Selector="ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                </Style>
+                                            </ListBox.Styles>
+                                            <ListBox.ItemTemplate>
                                                 <DataTemplate x:DataType="x:String" x:CompileBindings="True">
                                                     <TextBlock Text="{Binding}"
                                                                FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
                                                                FontSize="11"
                                                                TextWrapping="Wrap" />
                                                 </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
@@ -942,7 +1149,7 @@
                                  PlaceholderText="Directory storing write-ahead .txjournal.json files..."
                                  Text="{Binding JournalDirectoryPath, Mode=TwoWay}" />
                         <Button Grid.Column="2" Content="Browse..." Padding="10,5" Command="{Binding BrowseJournalDirectoryCommand}" />
-                        <Button Grid.Column="3" Content="Refresh Journals" Padding="10,5" Command="{Binding RefreshJournalsCommand}" />
+                        <Button Grid.Column="3" Content="Refresh Journals" Padding="10,5" Command="{Binding RefreshJournalsAsyncCommand}" />
                         <Button Grid.Column="4"
                                 Content="Recover / Rollback Incomplete"
                                 Padding="12,5"

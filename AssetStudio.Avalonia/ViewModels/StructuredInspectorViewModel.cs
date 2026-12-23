@@ -9,13 +9,22 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Editing;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
 public sealed class StructuredInspectorNodeViewModel : ViewModelBase
 {
+    public const int DefaultArrayPageSize = 256;
     private const int MaxTreeValuePreviewLength = 140;
 
+    private readonly IReadOnlyList<StructuredInspectorNodeViewModel>? _explicitChildren;
+    private readonly Action<StructuredInspectorNodeViewModel, bool>? _onExpandedChanged;
+    private readonly bool _autoExpandAll;
+    private readonly int _pageSize;
+    private List<StructuredInspectorNodeViewModel>? _materializedChildren;
+    private StructuredInspectorNodeViewModel? _loadMoreRow;
+    private int _loadedChildCount;
     private bool _isExpanded;
 
     public StructuredInspectorNodeViewModel(
@@ -24,13 +33,89 @@ public sealed class StructuredInspectorNodeViewModel : ViewModelBase
         bool isExpanded)
     {
         Model = model ?? throw new ArgumentNullException(nameof(model));
-        Children = children ?? Array.Empty<StructuredInspectorNodeViewModel>();
+        _explicitChildren = children ?? Array.Empty<StructuredInspectorNodeViewModel>();
+        _loadedChildCount = _explicitChildren.Count;
+        _pageSize = DefaultArrayPageSize;
         _isExpanded = isExpanded;
         TreeValuePreview = BuildTreeValuePreview(model);
     }
 
+    internal StructuredInspectorNodeViewModel(
+        StructuredInspectorNode model,
+        int depth,
+        bool isExpanded,
+        bool autoExpandAll,
+        Action<StructuredInspectorNodeViewModel, bool>? onExpandedChanged,
+        int pageSize = DefaultArrayPageSize)
+    {
+        Model = model ?? throw new ArgumentNullException(nameof(model));
+        Depth = depth;
+        _isExpanded = isExpanded;
+        _autoExpandAll = autoExpandAll;
+        _onExpandedChanged = onExpandedChanged;
+        _pageSize = pageSize > 0 ? pageSize : DefaultArrayPageSize;
+        TreeValuePreview = BuildTreeValuePreview(model);
+    }
+
+    private StructuredInspectorNodeViewModel(
+        StructuredInspectorNodeViewModel pagingParent,
+        int depth,
+        int remainingCount,
+        int nextBatchCount)
+    {
+        Model = new StructuredInspectorNode
+        {
+            DisplayName = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Load more ({nextBatchCount:N0} next, {remainingCount:N0} remaining)..."),
+            CanonicalFieldPath = pagingParent.CanonicalFieldPath,
+            IsTruncationNotice = true
+        };
+        PagingParent = pagingParent;
+        IsLoadMoreRow = true;
+        Depth = depth;
+        _pageSize = pagingParent._pageSize;
+        TreeValuePreview = string.Empty;
+        LoadMoreText = Model.DisplayName;
+    }
+
+    internal static StructuredInspectorNodeViewModel CreateLoadMoreRow(
+        StructuredInspectorNodeViewModel pagingParent,
+        int depth,
+        int remainingCount,
+        int nextBatchCount)
+        => new(pagingParent, depth, remainingCount, nextBatchCount);
+
     public StructuredInspectorNode Model { get; }
-    public IReadOnlyList<StructuredInspectorNodeViewModel> Children { get; }
+    public int Depth { get; }
+    public double IndentWidth => Depth * 16.0;
+    public bool IsLoadMoreRow { get; }
+    public bool IsRegularNode => !IsLoadMoreRow;
+    public StructuredInspectorNodeViewModel? PagingParent { get; }
+    public string LoadMoreText { get; } = string.Empty;
+    public bool IsChildrenMaterialized => _explicitChildren != null || _materializedChildren != null;
+    public int LoadedChildCount => _explicitChildren?.Count ?? _loadedChildCount;
+    public bool HasMoreChildrenToLoad => !IsLoadMoreRow && _explicitChildren == null && _loadedChildCount < Model.Children.Count;
+    internal StructuredInspectorNodeViewModel? LoadMoreRow => _loadMoreRow;
+
+    public IReadOnlyList<StructuredInspectorNodeViewModel> Children
+    {
+        get
+        {
+            if (_explicitChildren != null)
+            {
+                return _explicitChildren;
+            }
+
+            if (IsLoadMoreRow)
+            {
+                return Array.Empty<StructuredInspectorNodeViewModel>();
+            }
+
+            EnsureChildrenMaterialized();
+            return _materializedChildren ?? (IReadOnlyList<StructuredInspectorNodeViewModel>)Array.Empty<StructuredInspectorNodeViewModel>();
+        }
+    }
 
     public string DisplayName => Model.DisplayName;
     public string CanonicalFieldPath => Model.CanonicalFieldPath;
@@ -66,7 +151,9 @@ public sealed class StructuredInspectorNodeViewModel : ViewModelBase
 
     public bool HasTypeName => !string.IsNullOrWhiteSpace(TypeName);
     public bool HasValuePreview => !IsPPtr && !string.IsNullOrEmpty(TreeValuePreview);
-    public bool HasChildren => Children.Count > 0;
+    public bool HasChildren => !IsLoadMoreRow && (_explicitChildren != null ? _explicitChildren.Count > 0 : Model.Children.Count > 0);
+    public bool IsLeafNode => !IsLoadMoreRow && !HasChildren;
+    public string ExpandChevronText => _isExpanded ? "▾" : "▸";
 
     public string PPtrJumpButtonText => IsPPtrNavigable
         ? $"Jump → {PPtrTargetLabel}"
@@ -79,7 +166,112 @@ public sealed class StructuredInspectorNodeViewModel : ViewModelBase
     public bool IsExpanded
     {
         get => _isExpanded;
-        set => SetProperty(ref _isExpanded, value);
+        set
+        {
+            if (IsLoadMoreRow || !SetProperty(ref _isExpanded, value))
+            {
+                return;
+            }
+
+            OnPropertyChanged(nameof(ExpandChevronText));
+            _onExpandedChanged?.Invoke(this, value);
+        }
+    }
+
+    internal void EnsureChildrenMaterialized()
+    {
+        if (IsLoadMoreRow || _explicitChildren != null || _materializedChildren != null)
+        {
+            return;
+        }
+
+        var rawChildren = Model.Children;
+        if (rawChildren.Count == 0)
+        {
+            _materializedChildren = new List<StructuredInspectorNodeViewModel>(0);
+            _loadedChildCount = 0;
+            _loadMoreRow = null;
+            return;
+        }
+
+        int initialCount = rawChildren.Count > _pageSize ? _pageSize : rawChildren.Count;
+        _materializedChildren = new List<StructuredInspectorNodeViewModel>(initialCount);
+        AppendChildSlice(rawChildren, 0, initialCount, _autoExpandAll);
+        _loadedChildCount = initialCount;
+        UpdateLoadMoreRow();
+    }
+
+    internal (IReadOnlyList<StructuredInspectorNodeViewModel> Added, StructuredInspectorNodeViewModel? NextLoadMore) LoadNextPage()
+    {
+        if (!HasMoreChildrenToLoad)
+        {
+            return (Array.Empty<StructuredInspectorNodeViewModel>(), _loadMoreRow);
+        }
+
+        EnsureChildrenMaterialized();
+        var rawChildren = Model.Children;
+        int start = _loadedChildCount;
+        int count = Math.Min(_pageSize, rawChildren.Count - start);
+        if (count <= 0)
+        {
+            _loadMoreRow = null;
+            return (Array.Empty<StructuredInspectorNodeViewModel>(), null);
+        }
+
+        var added = new List<StructuredInspectorNodeViewModel>(count);
+        for (var i = 0; i < count; i++)
+        {
+            var childModel = rawChildren[start + i];
+            var childVm = new StructuredInspectorNodeViewModel(
+                childModel,
+                Depth + 1,
+                isExpanded: false,
+                _autoExpandAll,
+                _onExpandedChanged,
+                _pageSize);
+            _materializedChildren!.Add(childVm);
+            added.Add(childVm);
+        }
+
+        _loadedChildCount += count;
+        UpdateLoadMoreRow();
+        return (added, _loadMoreRow);
+    }
+
+    private void AppendChildSlice(
+        IReadOnlyList<StructuredInspectorNode> rawChildren,
+        int start,
+        int count,
+        bool autoExpandAll)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            var childModel = rawChildren[start + i];
+            bool childExpanded = childModel.Children.Count > 0
+                && (autoExpandAll && childModel.Children.Count <= _pageSize
+                    || childModel.IsComponentHeader);
+            _materializedChildren!.Add(new StructuredInspectorNodeViewModel(
+                childModel,
+                Depth + 1,
+                childExpanded,
+                autoExpandAll,
+                _onExpandedChanged,
+                _pageSize));
+        }
+    }
+
+    private void UpdateLoadMoreRow()
+    {
+        int remaining = Model.Children.Count - _loadedChildCount;
+        if (remaining > 0)
+        {
+            int nextBatch = Math.Min(_pageSize, remaining);
+            _loadMoreRow = CreateLoadMoreRow(this, Depth + 1, remaining, nextBatch);
+        }
+        else
+        {
+            _loadMoreRow = null;
+        }
     }
 
     private static string BuildTreeValuePreview(StructuredInspectorNode model)
@@ -127,11 +319,19 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
 {
     private const int InitialAutoExpandDepth = 1;
     private const int InitialAutoExpandMaxChildren = 32;
+    private const int FilterDebounceMilliseconds = 120;
+
+    private readonly BulkObservableCollection<StructuredInspectorNodeViewModel> _visibleFlatNodes = new();
+    private readonly SynchronizationContext? _uiContext;
+    private CancellationTokenSource? _filterCts;
+    private long _filterGeneration;
+    private bool _suppressExpandNotifications;
 
     private StructuredInspectorDocument _document = StructuredInspectorDocument.Empty;
     private IReadOnlyList<StructuredInspectorNodeViewModel> _visibleRoots = Array.Empty<StructuredInspectorNodeViewModel>();
     private StructuredInspectorNodeViewModel? _selectedNode;
     private string _searchQuery = string.Empty;
+    private string _searchQueryInput = string.Empty;
     private bool _onlyPPtrs;
     private bool _onlyEditableFields;
     private int _matchCount;
@@ -161,6 +361,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         Func<AssetReferenceItem, Task>? revealReferenceInMainWindowAsync = null,
         Func<IReadOnlyList<AssetEditCommand>, Task>? livePreviewChangedAsync = null)
     {
+        _uiContext = SynchronizationContext.Current;
         NavigateToPPtrAsync = navigateToPPtrAsync;
         CopyTextAsync = copyTextAsync;
         PickSaveFileAsync = pickSaveFileAsync;
@@ -177,15 +378,16 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
             () => OpenWorkbenchAsync != null && _document.HasSourceFilePath);
         ExpandAllCommand = new RelayCommand(() => SetAllExpanded(true), () => _visibleRoots.Count > 0);
         CollapseAllCommand = new RelayCommand(() => SetAllExpanded(false), () => _visibleRoots.Count > 0);
-        ClearFilterCommand = new RelayCommand(ClearFilter, () => !string.IsNullOrEmpty(_searchQuery) || _onlyPPtrs || _onlyEditableFields);
+        ClearFilterCommand = new RelayCommand(ClearFilter, () => !string.IsNullOrEmpty(_searchQuery) || !string.IsNullOrEmpty(_searchQueryInput) || _onlyPPtrs || _onlyEditableFields);
+        LoadMoreChildrenCommand = new RelayCommand<StructuredInspectorNodeViewModel>(LoadMoreChildren, node => node?.IsLoadMoreRow == true);
 
-        CopyFieldPathCommand = new AsyncRelayCommand(() => CopyNodePathAsync(_selectedNode), () => _selectedNode != null);
-        CopyFieldValueCommand = new AsyncRelayCommand(() => CopyNodeValueAsync(_selectedNode), () => _selectedNode != null);
-        CopyPathAndValueCommand = new AsyncRelayCommand(() => CopyNodePathAndValueAsync(_selectedNode), () => _selectedNode != null);
-        NavigateSelectedPPtrCommand = new AsyncRelayCommand(() => NavigateNodePPtrAsync(_selectedNode), () => _selectedNode?.IsPPtrNavigable == true);
+        CopyFieldPathCommand = new AsyncRelayCommand(() => CopyNodePathAsync(_selectedNode), () => _selectedNode is { IsLoadMoreRow: false });
+        CopyFieldValueCommand = new AsyncRelayCommand(() => CopyNodeValueAsync(_selectedNode), () => _selectedNode is { IsLoadMoreRow: false });
+        CopyPathAndValueCommand = new AsyncRelayCommand(() => CopyNodePathAndValueAsync(_selectedNode), () => _selectedNode is { IsLoadMoreRow: false });
+        NavigateSelectedPPtrCommand = new AsyncRelayCommand(() => NavigateNodePPtrAsync(_selectedNode), () => _selectedNode is { IsLoadMoreRow: false, IsPPtrNavigable: true });
         InspectSelectedPPtrInPlaceCommand = new AsyncRelayCommand(
             () => InspectReferenceInPlaceAsync(_selectedNode?.Model.ToReferenceItem()),
-            () => InspectReferenceAsync != null && _selectedNode?.IsPPtrNavigable == true);
+            () => InspectReferenceAsync != null && _selectedNode is { IsLoadMoreRow: false, IsPPtrNavigable: true });
 
         NavigateNodePPtrCommand = new AsyncRelayCommand<StructuredInspectorNodeViewModel>(NavigateNodePPtrAsync, node => node?.IsPPtrNavigable == true);
         CopyNodePathCommand = new AsyncRelayCommand<StructuredInspectorNodeViewModel>(CopyNodePathAsync, node => node != null);
@@ -243,6 +445,8 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public RelayCommand ExpandAllCommand { get; }
     public RelayCommand CollapseAllCommand { get; }
     public RelayCommand ClearFilterCommand { get; }
+    public RelayCommand<StructuredInspectorNodeViewModel> LoadMoreChildrenCommand { get; }
+    public BulkObservableCollection<StructuredInspectorNodeViewModel> VisibleFlatNodes => _visibleFlatNodes;
     public AsyncRelayCommand CopyFieldPathCommand { get; }
     public AsyncRelayCommand CopyFieldValueCommand { get; }
     public AsyncRelayCommand CopyPathAndValueCommand { get; }
@@ -355,7 +559,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            ApplyFilter();
+            FlushPendingFilter();
             ClearFilterCommand.NotifyCanExecuteChanged();
         }
     }
@@ -366,7 +570,9 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         set
         {
             var normalized = value ?? string.Empty;
-            if (!SetProperty(ref _searchQuery, normalized))
+            CancelPendingFilter();
+            var inputChanged = SetProperty(ref _searchQueryInput, normalized, nameof(SearchQueryInput));
+            if (!SetProperty(ref _searchQuery, normalized) && !inputChanged)
             {
                 return;
             }
@@ -374,6 +580,34 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
             ApplyFilter();
             ClearFilterCommand.NotifyCanExecuteChanged();
         }
+    }
+
+    public string SearchQueryInput
+    {
+        get => _searchQueryInput;
+        set
+        {
+            var normalized = value ?? string.Empty;
+            if (!SetProperty(ref _searchQueryInput, normalized))
+            {
+                return;
+            }
+
+            ClearFilterCommand.NotifyCanExecuteChanged();
+            ScheduleDebouncedFilter(normalized);
+        }
+    }
+
+    public void FlushPendingFilter()
+    {
+        CancelPendingFilter();
+        if (!string.Equals(_searchQuery, _searchQueryInput, StringComparison.Ordinal))
+        {
+            _searchQuery = _searchQueryInput;
+            OnPropertyChanged(nameof(SearchQuery));
+        }
+
+        ApplyFilter();
     }
 
     public bool OnlyPPtrs
@@ -386,7 +620,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            ApplyFilter();
+            FlushPendingFilter();
             ClearFilterCommand.NotifyCanExecuteChanged();
         }
     }
@@ -460,27 +694,27 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         }
     }
 
-    public bool HasSelectedNode => _selectedNode != null;
-    public bool HasNoSelectedNode => _selectedNode == null;
+    public bool HasSelectedNode => _selectedNode is { IsLoadMoreRow: false };
+    public bool HasNoSelectedNode => !HasSelectedNode;
 
-    public string SelectedFieldPath => _selectedNode != null
-        ? StructuredInspectorService.FormatCopyPropertyPath(_selectedNode.Model)
+    public string SelectedFieldPath => _selectedNode is { IsLoadMoreRow: false } node
+        ? StructuredInspectorService.FormatCopyPropertyPath(node.Model)
         : string.Empty;
 
-    public string SelectedTypeName => _selectedNode?.TypeName ?? string.Empty;
+    public string SelectedTypeName => _selectedNode is { IsLoadMoreRow: false } node ? node.TypeName : string.Empty;
 
-    public string SelectedValueText => _selectedNode != null
-        ? StructuredInspectorService.FormatCopyPropertyValue(_selectedNode.Model)
+    public string SelectedValueText => _selectedNode is { IsLoadMoreRow: false } node
+        ? StructuredInspectorService.FormatCopyPropertyValue(node.Model)
         : string.Empty;
 
-    public string SelectedRawValueText => _selectedNode?.ValueText ?? string.Empty;
-    public string SelectedPPtrTargetLabel => _selectedNode?.PPtrTargetLabel ?? string.Empty;
-    public string SelectedPPtrIdentity => _selectedNode?.PPtrIdentity ?? string.Empty;
+    public string SelectedRawValueText => _selectedNode is { IsLoadMoreRow: false } node ? node.ValueText : string.Empty;
+    public string SelectedPPtrTargetLabel => _selectedNode is { IsLoadMoreRow: false } node ? node.PPtrTargetLabel : string.Empty;
+    public string SelectedPPtrIdentity => _selectedNode is { IsLoadMoreRow: false } node ? node.PPtrIdentity : string.Empty;
     public bool HasSelectedPPtrIdentity => !string.IsNullOrWhiteSpace(SelectedPPtrIdentity);
-    public bool SelectedIsPPtr => _selectedNode?.IsPPtr == true;
-    public bool CanNavigateSelectedPPtr => _selectedNode?.IsPPtrNavigable == true;
-    public bool CanInspectSelectedPPtrInPlace => InspectReferenceAsync != null && _selectedNode?.IsPPtrNavigable == true;
-    public bool CanEditSelectedNode => _selectedNode?.IsEditableField == true && _document.HasSourceFilePath;
+    public bool SelectedIsPPtr => _selectedNode is { IsLoadMoreRow: false, IsPPtr: true };
+    public bool CanNavigateSelectedPPtr => _selectedNode is { IsLoadMoreRow: false, IsPPtrNavigable: true };
+    public bool CanInspectSelectedPPtrInPlace => InspectReferenceAsync != null && _selectedNode is { IsLoadMoreRow: false, IsPPtrNavigable: true };
+    public bool CanEditSelectedNode => _selectedNode is { IsLoadMoreRow: false, IsEditableField: true } && _document.HasSourceFilePath;
     public string SelectedEditContractBadge => _selectedNode?.EditContractBadgeText ?? string.Empty;
     public bool HasSelectedEditContractBadge => !string.IsNullOrWhiteSpace(SelectedEditContractBadge);
     public string SelectedReadOnlyReason => _selectedNode?.ReadOnlyReason ?? string.Empty;
@@ -608,33 +842,110 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
 
     public void SetAllExpanded(bool isExpanded)
     {
-        var stack = new Stack<StructuredInspectorNodeViewModel>(_visibleRoots.Count);
-        for (var i = _visibleRoots.Count - 1; i >= 0; i--)
+        if (_visibleRoots.Count == 0)
         {
-            stack.Push(_visibleRoots[i]);
+            return;
         }
 
-        while (stack.Count > 0)
+        _suppressExpandNotifications = true;
+        try
         {
-            var current = stack.Pop();
-            if (current.HasChildren)
+            var stack = new Stack<StructuredInspectorNodeViewModel>(_visibleRoots.Count);
+            for (var i = _visibleRoots.Count - 1; i >= 0; i--)
             {
-                current.IsExpanded = isExpanded;
-                for (var i = current.Children.Count - 1; i >= 0; i--)
+                stack.Push(_visibleRoots[i]);
+            }
+
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                if (!current.HasChildren)
                 {
-                    stack.Push(current.Children[i]);
+                    continue;
+                }
+
+                current.IsExpanded = isExpanded;
+                if (isExpanded)
+                {
+                    current.EnsureChildrenMaterialized();
+                    var children = current.Children;
+                    for (var i = children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(children[i]);
+                    }
+                }
+                else if (current.IsChildrenMaterialized)
+                {
+                    var children = current.Children;
+                    for (var i = children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(children[i]);
+                    }
                 }
             }
+
+            var flat = BuildFlattenedVisibleList(_visibleRoots);
+            _visibleFlatNodes.ReplaceAll(flat);
         }
+        finally
+        {
+            _suppressExpandNotifications = false;
+        }
+    }
+
+    public void LoadMoreChildren(StructuredInspectorNodeViewModel? loadMoreRow)
+    {
+        if (loadMoreRow is not { IsLoadMoreRow: true, PagingParent: { } parent })
+        {
+            return;
+        }
+
+        int rowIndex = _visibleFlatNodes.IndexOf(loadMoreRow);
+        if (rowIndex < 0)
+        {
+            return;
+        }
+
+        var (added, nextLoadMore) = parent.LoadNextPage();
+
+        _visibleFlatNodes.RemoveRange(rowIndex, 1);
+        int insertCount = added.Count + (nextLoadMore != null ? 1 : 0);
+        if (insertCount > 0)
+        {
+            var batch = new List<StructuredInspectorNodeViewModel>(insertCount);
+            for (var i = 0; i < added.Count; i++)
+            {
+                batch.Add(added[i]);
+            }
+
+            if (nextLoadMore != null)
+            {
+                batch.Add(nextLoadMore);
+            }
+
+            _visibleFlatNodes.InsertRange(rowIndex, batch);
+        }
+
+        StatusMessage = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Loaded {parent.LoadedChildCount:N0} of {parent.Model.Children.Count:N0} items under '{parent.DisplayName}'.");
     }
 
     public void ClearFilter()
     {
+        CancelPendingFilter();
         var changed = false;
         if (!string.IsNullOrEmpty(_searchQuery))
         {
             _searchQuery = string.Empty;
             OnPropertyChanged(nameof(SearchQuery));
+            changed = true;
+        }
+
+        if (!string.IsNullOrEmpty(_searchQueryInput))
+        {
+            _searchQueryInput = string.Empty;
+            OnPropertyChanged(nameof(SearchQueryInput));
             changed = true;
         }
 
@@ -938,6 +1249,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         }
 
         _disposed = true;
+        CancelPendingFilter();
         CopyIdentityCommand.Cancel();
         ExportJsonCommand.Cancel();
         ExportCsvCommand.Cancel();
@@ -963,7 +1275,8 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
 
     private void ApplyFilter()
     {
-        var previousSelectedPath = _selectedNode?.CanonicalFieldPath;
+        CancelPendingFilter();
+        var previousSelectedPath = _selectedNode is { IsLoadMoreRow: false } sel ? sel.CanonicalFieldPath : null;
         var isFiltered = !string.IsNullOrWhiteSpace(_searchQuery) || _onlyPPtrs || _onlyEditableFields;
 
         var filterResult = StructuredInspectorService.FilterTree(
@@ -973,23 +1286,106 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
             CancellationToken.None,
             onlyEditable: _onlyEditableFields);
 
-        var wrappedRoots = WrapNodes(filterResult.Roots, depth: 0, autoExpandAll: isFiltered);
-        MatchCount = filterResult.MatchCount;
-        VisibleNodeCount = filterResult.VisibleNodeCount;
-        VisibleRoots = wrappedRoots;
-
-        StructuredInspectorNodeViewModel? restored = null;
-        if (!string.IsNullOrEmpty(previousSelectedPath))
-        {
-            restored = FindNodeByPath(wrappedRoots, previousSelectedPath);
-        }
-
-        SelectedNode = restored ?? (wrappedRoots.Count > 0 ? wrappedRoots[0] : null);
+        ApplyFilterResult(filterResult, isFiltered, previousSelectedPath);
     }
 
-    private static IReadOnlyList<StructuredInspectorNodeViewModel> WrapNodes(
+    private void ScheduleDebouncedFilter(string query)
+    {
+        CancelPendingFilter();
+        if (_disposed)
+        {
+            return;
+        }
+
+        long generation = Interlocked.Increment(ref _filterGeneration);
+        var cts = new CancellationTokenSource();
+        _filterCts = cts;
+        var rootsSnapshot = _document.Roots;
+        bool onlyPPtrs = _onlyPPtrs;
+        bool onlyEditable = _onlyEditableFields;
+        var previousSelectedPath = _selectedNode is { IsLoadMoreRow: false } sel ? sel.CanonicalFieldPath : null;
+        _ = RunDebouncedFilterAsync(rootsSnapshot, query, onlyPPtrs, onlyEditable, previousSelectedPath, generation, cts);
+    }
+
+    private async Task RunDebouncedFilterAsync(
+        IReadOnlyList<StructuredInspectorNode> rootsSnapshot,
+        string query,
+        bool onlyPPtrs,
+        bool onlyEditable,
+        string? previousSelectedPath,
+        long generation,
+        CancellationTokenSource cts)
+    {
+        var ct = cts.Token;
+        try
+        {
+            await Task.Delay(FilterDebounceMilliseconds, ct).ConfigureAwait(false);
+            var isFiltered = !string.IsNullOrWhiteSpace(query) || onlyPPtrs || onlyEditable;
+            var filterResult = await Task.Run(
+                () => StructuredInspectorService.FilterTree(rootsSnapshot, query, onlyPPtrs, ct, onlyEditable: onlyEditable),
+                ct).ConfigureAwait(false);
+
+            if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+            {
+                return;
+            }
+
+            await RunOnUiAsync(() =>
+            {
+                if (_disposed || generation != Volatile.Read(ref _filterGeneration))
+                {
+                    return;
+                }
+
+                _searchQuery = query;
+                OnPropertyChanged(nameof(SearchQuery));
+                ApplyFilterResult(filterResult, isFiltered, previousSelectedPath);
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _filterCts, null, cts), cts))
+            {
+                cts.Dispose();
+            }
+        }
+    }
+
+    private void ApplyFilterResult(
+        StructuredInspectorFilterResult filterResult,
+        bool isFiltered,
+        string? previousSelectedPath)
+    {
+        _suppressExpandNotifications = true;
+        try
+        {
+            var wrappedRoots = WrapRootsLazy(filterResult.Roots, autoExpandAll: isFiltered);
+            var flat = BuildFlattenedVisibleList(wrappedRoots);
+
+            MatchCount = filterResult.MatchCount;
+            VisibleNodeCount = filterResult.VisibleNodeCount;
+            VisibleRoots = wrappedRoots;
+            _visibleFlatNodes.ReplaceAll(flat);
+
+            StructuredInspectorNodeViewModel? restored = null;
+            if (!string.IsNullOrEmpty(previousSelectedPath))
+            {
+                restored = FindNodeByPathInFlat(flat, previousSelectedPath);
+            }
+
+            SelectedNode = restored ?? (wrappedRoots.Count > 0 ? wrappedRoots[0] : null);
+        }
+        finally
+        {
+            _suppressExpandNotifications = false;
+        }
+    }
+
+    private IReadOnlyList<StructuredInspectorNodeViewModel> WrapRootsLazy(
         IReadOnlyList<StructuredInspectorNode> nodes,
-        int depth,
         bool autoExpandAll)
     {
         if (nodes.Count == 0)
@@ -1001,42 +1397,173 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         for (var i = 0; i < nodes.Count; i++)
         {
             var node = nodes[i];
-            var children = WrapNodes(node.Children, depth + 1, autoExpandAll);
-            var isExpanded = children.Count > 0
+            var isExpanded = node.Children.Count > 0
                 && (autoExpandAll
                     || node.IsComponentHeader
-                    || (depth < InitialAutoExpandDepth && children.Count <= InitialAutoExpandMaxChildren));
-            result[i] = new StructuredInspectorNodeViewModel(node, children, isExpanded);
+                    || (0 < InitialAutoExpandDepth && node.Children.Count <= InitialAutoExpandMaxChildren));
+            result[i] = new StructuredInspectorNodeViewModel(
+                node,
+                depth: 0,
+                isExpanded,
+                autoExpandAll,
+                OnNodeExpandedChanged);
         }
 
         return result;
     }
 
-    private static StructuredInspectorNodeViewModel? FindNodeByPath(
-        IReadOnlyList<StructuredInspectorNodeViewModel> roots,
-        string path)
+    private void OnNodeExpandedChanged(StructuredInspectorNodeViewModel node, bool isExpanded)
     {
-        var stack = new Stack<StructuredInspectorNodeViewModel>(roots.Count);
-        for (var i = roots.Count - 1; i >= 0; i--)
+        if (_suppressExpandNotifications || node.IsLoadMoreRow)
         {
-            stack.Push(roots[i]);
+            return;
+        }
+
+        int index = _visibleFlatNodes.IndexOf(node);
+        if (index < 0)
+        {
+            return;
+        }
+
+        if (isExpanded)
+        {
+            var descendants = new List<StructuredInspectorNodeViewModel>();
+            CollectVisibleDescendants(node, descendants);
+            if (descendants.Count > 0)
+            {
+                _visibleFlatNodes.InsertRange(index + 1, descendants);
+            }
+        }
+        else
+        {
+            int removeCount = 0;
+            int scan = index + 1;
+            while (scan < _visibleFlatNodes.Count && _visibleFlatNodes[scan].Depth > node.Depth)
+            {
+                removeCount++;
+                scan++;
+            }
+
+            if (removeCount > 0)
+            {
+                _visibleFlatNodes.RemoveRange(index + 1, removeCount);
+            }
+        }
+    }
+
+    private static List<StructuredInspectorNodeViewModel> BuildFlattenedVisibleList(
+        IReadOnlyList<StructuredInspectorNodeViewModel> roots)
+    {
+        var flat = new List<StructuredInspectorNodeViewModel>(roots.Count);
+        for (var i = 0; i < roots.Count; i++)
+        {
+            var root = roots[i];
+            flat.Add(root);
+            if (root.IsExpanded && root.HasChildren)
+            {
+                CollectVisibleDescendants(root, flat);
+            }
+        }
+
+        return flat;
+    }
+
+    private static void CollectVisibleDescendants(
+        StructuredInspectorNodeViewModel parent,
+        List<StructuredInspectorNodeViewModel> output)
+    {
+        var stack = new Stack<StructuredInspectorNodeViewModel>();
+        parent.EnsureChildrenMaterialized();
+        if (parent.LoadMoreRow != null)
+        {
+            stack.Push(parent.LoadMoreRow);
+        }
+
+        var directChildren = parent.Children;
+        for (var i = directChildren.Count - 1; i >= 0; i--)
+        {
+            stack.Push(directChildren[i]);
         }
 
         while (stack.Count > 0)
         {
             var current = stack.Pop();
-            if (string.Equals(current.CanonicalFieldPath, path, StringComparison.Ordinal))
+            output.Add(current);
+            if (!current.IsLoadMoreRow && current.IsExpanded && current.HasChildren)
+            {
+                current.EnsureChildrenMaterialized();
+                if (current.LoadMoreRow != null)
+                {
+                    stack.Push(current.LoadMoreRow);
+                }
+
+                var children = current.Children;
+                for (var i = children.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(children[i]);
+                }
+            }
+        }
+    }
+
+    private static StructuredInspectorNodeViewModel? FindNodeByPathInFlat(
+        IReadOnlyList<StructuredInspectorNodeViewModel> flat,
+        string path)
+    {
+        for (var i = 0; i < flat.Count; i++)
+        {
+            var current = flat[i];
+            if (!current.IsLoadMoreRow && string.Equals(current.CanonicalFieldPath, path, StringComparison.Ordinal))
             {
                 return current;
-            }
-
-            for (var i = current.Children.Count - 1; i >= 0; i--)
-            {
-                stack.Push(current.Children[i]);
             }
         }
 
         return null;
+    }
+
+    private void CancelPendingFilter()
+    {
+        Interlocked.Increment(ref _filterGeneration);
+        var prev = Interlocked.Exchange(ref _filterCts, null);
+        if (prev != null)
+        {
+            try
+            {
+                prev.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                prev.Dispose();
+            }
+        }
+    }
+
+    private Task RunOnUiAsync(Action action)
+    {
+        if (_uiContext == null || SynchronizationContext.Current == _uiContext)
+        {
+            action();
+            return Task.CompletedTask;
+        }
+
+        var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _uiContext.Post(_ =>
+        {
+            try
+            {
+                action();
+                tcs.TrySetResult(null);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }, null);
+        return tcs.Task;
     }
 
     private void NotifySelectedNodePropertiesChanged()

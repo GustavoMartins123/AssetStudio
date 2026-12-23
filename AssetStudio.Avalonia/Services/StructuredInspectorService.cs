@@ -615,7 +615,7 @@ public static class StructuredInspectorService
         var tokens = SplitSearchTokens(query);
         if (tokens.Length == 0 && !onlyPPtrs && !onlyEditable)
         {
-            var total = CountNodes(roots);
+            var total = CountNodes(roots, cancellationToken);
             return new StructuredInspectorFilterResult
             {
                 Roots = roots,
@@ -3556,7 +3556,7 @@ public static class StructuredInspectorService
                 return node.CloneWithChildren(Array.Empty<StructuredInspectorNode>());
             }
 
-            visibleCount += CountNodes(node);
+            visibleCount += CountNodes(node, cancellationToken);
             return node;
         }
 
@@ -3624,24 +3624,41 @@ public static class StructuredInspectorService
         return query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     }
 
-    private static int CountNodes(IReadOnlyList<StructuredInspectorNode> roots)
+    private static int CountNodes(IReadOnlyList<StructuredInspectorNode> roots, CancellationToken cancellationToken)
     {
         var total = 0;
+        var stack = new Stack<StructuredInspectorNode>(roots.Count);
         for (var i = 0; i < roots.Count; i++)
         {
-            total += CountNodes(roots[i]);
+            cancellationToken.ThrowIfCancellationRequested();
+            stack.Push(roots[i]);
+            while (stack.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var current = stack.Pop();
+                if (!current.IsTruncationNotice)
+                {
+                    total++;
+                }
+
+                for (var j = current.Children.Count - 1; j >= 0; j--)
+                {
+                    stack.Push(current.Children[j]);
+                }
+            }
         }
 
         return total;
     }
 
-    private static int CountNodes(StructuredInspectorNode node)
+    private static int CountNodes(StructuredInspectorNode node, CancellationToken cancellationToken)
     {
         var count = 0;
         var stack = new Stack<StructuredInspectorNode>();
         stack.Push(node);
         while (stack.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var current = stack.Pop();
             if (!current.IsTruncationNotice)
             {
