@@ -13,17 +13,15 @@ static const uint_fast32_t TRANSPARENT_MASK = 0xffffff00;
 
 static inline uint_fast32_t color(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 #ifdef __LITTLE_ENDIAN__
-    return b | g << 8 | r << 16 | a << 24;
+    return static_cast<uint32_t>(b)
+         | (static_cast<uint32_t>(g) << 8)
+         | (static_cast<uint32_t>(r) << 16)
+         | (static_cast<uint32_t>(a) << 24);
 #else
-    return a | r << 8 | g << 16 | b << 24;
-#endif
-}
-
-static inline uint_fast32_t alpha_mask(uint8_t a) {
-#ifdef __LITTLE_ENDIAN__
-    return TRANSPARENT_MASK | a << 24;
-#else
-    return TRANSPARENT_MASK | a;
+    return static_cast<uint32_t>(a)
+         | (static_cast<uint32_t>(r) << 8)
+         | (static_cast<uint32_t>(g) << 16)
+         | (static_cast<uint32_t>(b) << 24);
 #endif
 }
 
@@ -75,13 +73,27 @@ static inline void rgb565_bep(const uint16_t d, uint8_t *c) {
 #endif
 }
 
+static inline void copy_block_buffer_interior(const long w, const long bw, const long bh,
+                                              const uint32_t *buffer, uint32_t *dst) {
+    const size_t row_bytes = static_cast<size_t>(bw) * 4u;
+    for (long r = 0; r < bh; r++, dst += w, buffer += bw) {
+        memcpy(dst, buffer, row_bytes);
+    }
+}
+
 static inline void copy_block_buffer(const long bx, const long by, const long w, const long h, const long bw,
                                      const long bh, const uint32_t *buffer, uint32_t *image) {
-    long x = bw * bx;
-    long xl = (bw * (bx + 1) > w ? w - bw * bx : bw) * 4;
+    const long x = bw * bx;
+    const long y0 = bh * by;
+    if (x + bw <= w && y0 + bh <= h) {
+        uint32_t *dst = image + static_cast<size_t>(y0) * static_cast<size_t>(w) + static_cast<size_t>(x);
+        copy_block_buffer_interior(w, bw, bh, buffer, dst);
+        return;
+    }
+    const size_t xl = static_cast<size_t>(w - x < bw ? w - x : bw) * 4u;
     const uint32_t *buffer_end = buffer + bw * bh;
-    for (long y = by * bh; buffer < buffer_end && y < h; buffer += bw, y++)
-        memcpy(image + y * w + x, buffer, xl);
+    for (long y = y0; buffer < buffer_end && y < h; buffer += bw, y++)
+        memcpy(image + static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x), buffer, xl);
 }
 
 #endif /* end of include guard: COLOR_H */

@@ -13,6 +13,17 @@ namespace Texture2DDecoder
         private const ushort CrnHeaderSignature = ('H' << 8) | 'x';
         private const ushort CrnHeaderFlagSegmented = 1;
         private const int CrnLevelOffsetsStart = 70;
+        private static readonly ushort[] CrunchCrc16Table = BuildCrunchCrc16Table();
+
+        public enum TextureSimdLevel
+        {
+            Scalar = 0,
+            Sse2 = 1,
+            Sse41 = 2,
+            Avx2 = 3,
+            Avx512 = 4,
+            Neon = 5
+        }
 
         static TextureDecoder()
         {
@@ -20,6 +31,34 @@ namespace Texture2DDecoder
         }
 
         public static string? LoadedNativeLibraryPath => DllLoader.LoadedLibraryPath;
+
+        public static TextureSimdLevel GetActiveSimdLevel()
+        {
+            try
+            {
+                int level = GetActiveSimdLevelNative();
+                if (level >= (int)TextureSimdLevel.Scalar && level <= (int)TextureSimdLevel.Neon)
+                {
+                    return (TextureSimdLevel)level;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+
+            return TextureSimdLevel.Scalar;
+        }
+
+        public static void SetSimdLevelOverride(int level)
+        {
+            try
+            {
+                SetSimdLevelOverrideNative(level);
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+        }
 
         private static bool TryComputeRequiredOutputBytes(int width, int height, out long requiredImageSize)
         {
@@ -29,19 +68,13 @@ namespace Texture2DDecoder
                 return false;
             }
 
-            try
-            {
-                checked
-                {
-                    requiredImageSize = (long)width * height * 4L;
-                }
-            }
-            catch (OverflowException)
+            if ((long)width > (int.MaxValue / 4L) / height)
             {
                 return false;
             }
 
-            return requiredImageSize > 0 && requiredImageSize <= int.MaxValue;
+            requiredImageSize = (long)width * height * 4L;
+            return requiredImageSize > 0;
         }
 
         private static bool ValidateBuffers(
@@ -73,21 +106,16 @@ namespace Texture2DDecoder
                 return false;
             }
 
-            try
-            {
-                checked
-                {
-                    long blocksX = ((long)width + 3L) / 4L;
-                    long blocksY = ((long)height + 3L) / 4L;
-                    minDataSize = blocksX * blocksY * bytesPerBlock;
-                }
-            }
-            catch (OverflowException)
+            long blocksX = ((long)width + 3L) / 4L;
+            long blocksY = ((long)height + 3L) / 4L;
+            long maxBlocks = int.MaxValue / bytesPerBlock;
+            if (blocksX > maxBlocks / blocksY)
             {
                 return false;
             }
 
-            return minDataSize > 0 && minDataSize <= int.MaxValue;
+            minDataSize = blocksX * blocksY * bytesPerBlock;
+            return minDataSize > 0;
         }
 
         private static bool TryComputePvrtcDataSize(int width, int height, bool is2bpp, out long minDataSize)
@@ -98,28 +126,22 @@ namespace Texture2DDecoder
                 return false;
             }
 
-            try
-            {
-                checked
-                {
-                    long blocksX = is2bpp ? ((long)width + 7L) / 8L : ((long)width + 3L) / 4L;
-                    long blocksY = ((long)height + 3L) / 4L;
-                    if (blocksX <= 0 || blocksY <= 0
-                        || (blocksX & (blocksX - 1L)) != 0
-                        || (blocksY & (blocksY - 1L)) != 0)
-                    {
-                        return false;
-                    }
-
-                    minDataSize = blocksX * blocksY * 8L;
-                }
-            }
-            catch (OverflowException)
+            long blocksX = is2bpp ? ((long)width + 7L) / 8L : ((long)width + 3L) / 4L;
+            long blocksY = ((long)height + 3L) / 4L;
+            if (blocksX <= 0 || blocksY <= 0
+                || (blocksX & (blocksX - 1L)) != 0
+                || (blocksY & (blocksY - 1L)) != 0)
             {
                 return false;
             }
 
-            return minDataSize > 0 && minDataSize <= int.MaxValue;
+            if (blocksX > (int.MaxValue / 8L) / blocksY)
+            {
+                return false;
+            }
+
+            minDataSize = blocksX * blocksY * 8L;
+            return minDataSize > 0;
         }
 
         private static bool TryComputeAstcDataSize(int width, int height, int blockWidth, int blockHeight, out long minDataSize)
@@ -131,26 +153,20 @@ namespace Texture2DDecoder
                 return false;
             }
 
-            try
-            {
-                checked
-                {
-                    if ((long)blockWidth * blockHeight > 144L)
-                    {
-                        return false;
-                    }
-
-                    long blocksX = ((long)width + blockWidth - 1L) / blockWidth;
-                    long blocksY = ((long)height + blockHeight - 1L) / blockHeight;
-                    minDataSize = blocksX * blocksY * 16L;
-                }
-            }
-            catch (OverflowException)
+            if (blockWidth * blockHeight > 144)
             {
                 return false;
             }
 
-            return minDataSize > 0 && minDataSize <= int.MaxValue;
+            long blocksX = ((long)width + blockWidth - 1L) / blockWidth;
+            long blocksY = ((long)height + blockHeight - 1L) / blockHeight;
+            if (blocksX > (int.MaxValue / 16L) / blocksY)
+            {
+                return false;
+            }
+
+            minDataSize = blocksX * blocksY * 16L;
+            return minDataSize > 0;
         }
 
         private static bool ValidateBlock4x4(ReadOnlySpan<byte> data, int width, int height, Span<byte> image, int bytesPerBlock)
@@ -173,7 +189,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeDXT1(pData, width, height, pImage);
+                return DecodeDXT1(pData, width, height, pImage) != 0;
             }
         }
 
@@ -191,7 +207,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeDXT3(pData, width, height, pImage);
+                return DecodeDXT3(pData, width, height, pImage) != 0;
             }
         }
 
@@ -209,7 +225,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeDXT5(pData, width, height, pImage);
+                return DecodeDXT5(pData, width, height, pImage) != 0;
             }
         }
 
@@ -228,7 +244,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodePVRTC(pData, width, height, pImage, is2bpp);
+                return DecodePVRTC(pData, width, height, pImage, is2bpp ? 1 : 0) != 0;
             }
         }
 
@@ -246,7 +262,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeETC1(pData, width, height, pImage);
+                return DecodeETC1(pData, width, height, pImage) != 0;
             }
         }
 
@@ -264,7 +280,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeETC2(pData, width, height, pImage);
+                return DecodeETC2(pData, width, height, pImage) != 0;
             }
         }
 
@@ -282,7 +298,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeETC2A1(pData, width, height, pImage);
+                return DecodeETC2A1(pData, width, height, pImage) != 0;
             }
         }
 
@@ -300,7 +316,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeETC2A8(pData, width, height, pImage);
+                return DecodeETC2A8(pData, width, height, pImage) != 0;
             }
         }
 
@@ -318,7 +334,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeEACR(pData, width, height, pImage);
+                return DecodeEACR(pData, width, height, pImage) != 0;
             }
         }
 
@@ -336,7 +352,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeEACRSigned(pData, width, height, pImage);
+                return DecodeEACRSigned(pData, width, height, pImage) != 0;
             }
         }
 
@@ -354,7 +370,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeEACRG(pData, width, height, pImage);
+                return DecodeEACRG(pData, width, height, pImage) != 0;
             }
         }
 
@@ -372,7 +388,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeEACRGSigned(pData, width, height, pImage);
+                return DecodeEACRGSigned(pData, width, height, pImage) != 0;
             }
         }
 
@@ -390,7 +406,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeBC4(pData, width, height, pImage);
+                return DecodeBC4(pData, width, height, pImage) != 0;
             }
         }
 
@@ -408,7 +424,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeBC5(pData, width, height, pImage);
+                return DecodeBC5(pData, width, height, pImage) != 0;
             }
         }
 
@@ -426,7 +442,40 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeBC6(pData, width, height, pImage);
+                return DecodeBC6(pData, width, height, pImage) != 0;
+            }
+        }
+
+        public static bool DecodeBC6Float(ReadOnlySpan<byte> data, int width, int height, Span<float> rgbaFloatOutput, bool isSigned = false)
+        {
+            if (!TryComputeBlock4x4DataSize(width, height, 16, out long minDataSize)
+                || data.Length < minDataSize)
+            {
+                return false;
+            }
+
+            if ((long)width > (int.MaxValue / 4L) / height)
+            {
+                return false;
+            }
+
+            long requiredFloats = (long)width * height * 4L;
+            if (requiredFloats <= 0 || rgbaFloatOutput.Length < requiredFloats)
+            {
+                return false;
+            }
+
+            try
+            {
+                fixed (byte* pData = &MemoryMarshal.GetReference(data))
+                fixed (float* pOut = &MemoryMarshal.GetReference(rgbaFloatOutput))
+                {
+                    return DecodeBC6Float(pData, width, height, pOut, isSigned ? 1 : 0) != 0;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
             }
         }
 
@@ -444,7 +493,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeBC7(pData, width, height, pImage);
+                return DecodeBC7(pData, width, height, pImage) != 0;
             }
         }
 
@@ -462,7 +511,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeATCRGB4(pData, width, height, pImage);
+                return DecodeATCRGB4(pData, width, height, pImage) != 0;
             }
         }
 
@@ -480,7 +529,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeATCRGBA8(pData, width, height, pImage);
+                return DecodeATCRGBA8(pData, width, height, pImage) != 0;
             }
         }
 
@@ -499,7 +548,7 @@ namespace Texture2DDecoder
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             fixed (byte* pImage = &MemoryMarshal.GetReference(image))
             {
-                return DecodeASTC(pData, width, height, blockWidth, blockHeight, pImage);
+                return DecodeASTC(pData, width, height, blockWidth, blockHeight, pImage) != 0;
             }
         }
 
@@ -532,19 +581,29 @@ namespace Texture2DDecoder
             return ((uint)span[0] << 16) | ((uint)span[1] << 8) | span[2];
         }
 
+        private static ushort[] BuildCrunchCrc16Table()
+        {
+            var table = new ushort[256];
+            for (int i = 0; i < 256; i++)
+            {
+                ushort r = (ushort)((i >> 4) ^ i);
+                ushort v = r;
+                r = (ushort)(r << 5);
+                v ^= r;
+                r = (ushort)(r << 7);
+                v ^= r;
+                table[i] = v;
+            }
+            return table;
+        }
+
         private static ushort ComputeCrunchCrc16(ReadOnlySpan<byte> data)
         {
             ushort crc = 0xFFFF;
+            ushort[] table = CrunchCrc16Table;
             for (int i = 0; i < data.Length; i++)
             {
-                ushort q = (ushort)(data[i] ^ (crc >> 8));
-                crc = (ushort)(crc << 8);
-                ushort r = (ushort)((q >> 4) ^ q);
-                crc ^= r;
-                r = (ushort)(r << 5);
-                crc ^= r;
-                r = (ushort)(r << 7);
-                crc ^= r;
+                crc = (ushort)((crc << 8) ^ table[data[i] ^ (crc >> 8)]);
             }
             return (ushort)~crc;
         }
@@ -586,7 +645,11 @@ namespace Texture2DDecoder
         }
 
         private static bool TryValidateCrunchHeader(ReadOnlySpan<byte> data, uint mipLevel, bool isUnityCrunch)
+            => TryValidateCrunchHeader(data, mipLevel, isUnityCrunch, out _);
+
+        private static bool TryValidateCrunchHeader(ReadOnlySpan<byte> data, uint mipLevel, bool isUnityCrunch, out int requiredLevelBytes)
         {
+            requiredLevelBytes = 0;
             if (data.Length < CrnHeaderStructSize || mipLevel >= MaxCrunchMipLevels)
             {
                 return false;
@@ -782,7 +845,8 @@ namespace Texture2DDecoder
                 return false;
             }
 
-            return true;
+            requiredLevelBytes = (int)(rowPitch * blocksY);
+            return requiredLevelBytes > 0;
         }
 
         private static byte[]? UnpackCrunch(ReadOnlySpan<byte> data, uint? mipLevel)
@@ -881,6 +945,162 @@ namespace Texture2DDecoder
             finally
             {
                 DisposeBuffer(ref pBuffer);
+            }
+        }
+
+        public static bool TryGetCrunchLevelSize(ReadOnlySpan<byte> data, int mipLevel, out int requiredBytes)
+        {
+            requiredBytes = 0;
+            if (mipLevel < 0 || mipLevel >= (int)MaxCrunchMipLevels)
+            {
+                return false;
+            }
+
+            uint level = (uint)mipLevel;
+            if (!TryValidateCrunchHeader(data, level, isUnityCrunch: false, out int fallbackBytes))
+            {
+                return false;
+            }
+
+            try
+            {
+                fixed (byte* pData = &MemoryMarshal.GetReference(data))
+                {
+                    int size = GetCrunchLevelSize(pData, (uint)data.Length, level);
+                    if (size <= 0)
+                    {
+                        return false;
+                    }
+                    requiredBytes = size;
+                    return true;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                requiredBytes = fallbackBytes;
+                return fallbackBytes > 0;
+            }
+        }
+
+        public static bool TryUnpackCrunchLevelInto(ReadOnlySpan<byte> data, int mipLevel, Span<byte> destination, out int bytesWritten)
+        {
+            bytesWritten = 0;
+            if (mipLevel < 0 || mipLevel >= (int)MaxCrunchMipLevels || destination.IsEmpty)
+            {
+                return false;
+            }
+
+            uint level = (uint)mipLevel;
+            if (!TryValidateCrunchHeader(data, level, isUnityCrunch: false))
+            {
+                return false;
+            }
+
+            try
+            {
+                fixed (byte* pData = &MemoryMarshal.GetReference(data))
+                fixed (byte* pDest = &MemoryMarshal.GetReference(destination))
+                {
+                    if (UnpackCrunchLevelInto(pData, (uint)data.Length, level, pDest, (uint)destination.Length, out uint outSize) == 0)
+                    {
+                        return false;
+                    }
+                    if (outSize == 0 || outSize > (uint)destination.Length)
+                    {
+                        return false;
+                    }
+                    bytesWritten = (int)outSize;
+                    return true;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                byte[]? unpacked = UnpackCrunch(data, level);
+                if (unpacked == null || unpacked.Length == 0 || unpacked.Length > destination.Length)
+                {
+                    return false;
+                }
+                unpacked.CopyTo(destination);
+                bytesWritten = unpacked.Length;
+                return true;
+            }
+        }
+
+        public static bool TryGetUnityCrunchLevelSize(ReadOnlySpan<byte> data, int mipLevel, out int requiredBytes)
+        {
+            requiredBytes = 0;
+            if (mipLevel < 0 || mipLevel >= (int)MaxCrunchMipLevels)
+            {
+                return false;
+            }
+
+            uint level = (uint)mipLevel;
+            if (!TryValidateCrunchHeader(data, level, isUnityCrunch: true, out int fallbackBytes))
+            {
+                return false;
+            }
+
+            try
+            {
+                fixed (byte* pData = &MemoryMarshal.GetReference(data))
+                {
+                    int size = GetUnityCrunchLevelSize(pData, (uint)data.Length, level);
+                    if (size <= 0)
+                    {
+                        return false;
+                    }
+                    requiredBytes = size;
+                    return true;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                requiredBytes = fallbackBytes;
+                return fallbackBytes > 0;
+            }
+        }
+
+        public static bool TryUnpackUnityCrunchLevelInto(ReadOnlySpan<byte> data, int mipLevel, Span<byte> destination, out int bytesWritten)
+        {
+            bytesWritten = 0;
+            if (mipLevel < 0 || mipLevel >= (int)MaxCrunchMipLevels || destination.IsEmpty)
+            {
+                return false;
+            }
+
+            uint level = (uint)mipLevel;
+            if (!TryValidateCrunchHeader(data, level, isUnityCrunch: true))
+            {
+                return false;
+            }
+
+            try
+            {
+                fixed (byte* pData = &MemoryMarshal.GetReference(data))
+                fixed (byte* pDest = &MemoryMarshal.GetReference(destination))
+                {
+                    if (UnpackUnityCrunchLevelInto(pData, (uint)data.Length, level, pDest, (uint)destination.Length, out uint outSize) == 0)
+                    {
+                        return false;
+                    }
+                    if (outSize == 0 || outSize > (uint)destination.Length)
+                    {
+                        return false;
+                    }
+                    bytesWritten = (int)outSize;
+                    return true;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                byte[]? unpacked = UnpackUnityCrunch(data, level);
+                if (unpacked == null || unpacked.Length == 0 || unpacked.Length > destination.Length)
+                {
+                    return false;
+                }
+                unpacked.CopyTo(destination);
+                bytesWritten = unpacked.Length;
+                return true;
             }
         }
     }

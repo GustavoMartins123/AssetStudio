@@ -686,8 +686,8 @@ void decode_endpoints_hdr11(int *endpoints, int *v, int alpha1, int alpha2) {
 void decode_endpoints(const uint8_t *buf, BlockData *data) {
     static const int TritsTable[] = {0, 204, 93, 44, 22, 11, 5};
     static const int QuintsTable[] = {0, 113, 54, 26, 13, 6};
-    IntSeqData seq[32] = {};
-    int ev[32] = {};
+    IntSeqData seq[32];
+    int ev[32];
     decode_intseq(buf, data->part_num == 1 ? 17 : 29, CemTableA[data->cem_range], CemTableB[data->cem_range],
                   data->endpoint_value_num, 0, seq);
 
@@ -896,8 +896,8 @@ void decode_endpoints(const uint8_t *buf, BlockData *data) {
 }
 
 void decode_weights(const uint8_t *buf, BlockData *data) {
-    IntSeqData seq[160] = {};
-    int wv[160] = {};
+    IntSeqData seq[64];
+    int wv[64];
     decode_intseq(buf, 128, WeightPrecTableA[data->weight_range], WeightPrecTableB[data->weight_range],
                   data->weight_num, 1, seq);
 
@@ -1086,13 +1086,44 @@ void select_partition(const uint8_t *buf, BlockData *data) {
 }
 
 static inline bool cem_is_ldr(int cem) noexcept {
-    // CEMs {2, 3, 7, 11, 14, 15} use HDR RGB interpolation; all others are purely LDR.
     return cem != 2 && cem != 3 && cem != 7 && cem != 11 && cem != 14 && cem != 15;
+}
+
+static inline bool cem_is_hdr_c(int cem) noexcept {
+    return cem == 2 || cem == 3 || cem == 7 || cem == 11 || cem == 14 || cem == 15;
+}
+
+static inline bool cem_is_hdr_a(int cem) noexcept {
+    return cem == 2 || cem == 3 || cem == 7 || cem == 11 || cem == 15;
+}
+
+static inline uint_fast8_t select_color_inline(int v0, int v1, int weight, bool is_hdr) noexcept {
+    return is_hdr ? select_color_hdr(v0, v1, weight) : select_color(v0, v1, weight);
 }
 
 #if T2D_SIMD_X86
 
 T2D_TARGET_SSE41
+static inline void astc_build_ep_tables(const BlockData* data, int32_t baseB[4], int32_t diffB[4], int32_t baseG[4], int32_t diffG[4], int32_t baseR[4], int32_t diffR[4], int32_t baseA[4], int32_t diffA[4], bool& all_opaque) noexcept {
+    all_opaque = true;
+    for (int p = 0; p < data->part_num; p++) {
+        const int* ep = data->endpoints[p];
+        const int eR0 = (ep[0] << 8) | ep[0], eR1 = (ep[4] << 8) | ep[4];
+        const int eG0 = (ep[1] << 8) | ep[1], eG1 = (ep[5] << 8) | ep[5];
+        const int eB0 = (ep[2] << 8) | ep[2], eB1 = (ep[6] << 8) | ep[6];
+        const int eA0 = (ep[3] << 8) | ep[3], eA1 = (ep[7] << 8) | ep[7];
+        baseB[p] = eB0 * 64 + 32; diffB[p] = eB1 - eB0;
+        baseG[p] = eG0 * 64 + 32; diffG[p] = eG1 - eG0;
+        baseR[p] = eR0 * 64 + 32; diffR[p] = eR1 - eR0;
+        baseA[p] = eA0 * 64 + 32; diffA[p] = eA1 - eA0;
+        if (ep[3] != 255 || ep[7] != 255) all_opaque = false;
+    }
+    for (int p = data->part_num; p < 4; p++) {
+        baseB[p] = diffB[p] = baseG[p] = diffG[p] = baseR[p] = diffR[p] = baseA[p] = diffA[p] = 0;
+    }
+}
+
+T2D_NOINLINE T2D_TARGET_SSE41
 static int applicate_color_ldr_1part_1plane_sse41(const int ep[8], const int* w0, int start, int count, uint32_t* outbuf) noexcept {
     const int eB0 = (ep[2] << 8) | ep[2], eB1 = (ep[6] << 8) | ep[6];
     const int eG0 = (ep[1] << 8) | ep[1], eG1 = (ep[5] << 8) | ep[5];
@@ -1130,7 +1161,7 @@ static int applicate_color_ldr_1part_1plane_sse41(const int ep[8], const int* w0
     return i;
 }
 
-T2D_TARGET_AVX2
+T2D_NOINLINE T2D_TARGET_AVX2
 static int applicate_color_ldr_1part_1plane_avx2(const int ep[8], const int* w0, int count, uint32_t* outbuf) noexcept {
     const int eB0 = (ep[2] << 8) | ep[2], eB1 = (ep[6] << 8) | ep[6];
     const int eG0 = (ep[1] << 8) | ep[1], eG1 = (ep[5] << 8) | ep[5];
@@ -1168,18 +1199,186 @@ static int applicate_color_ldr_1part_1plane_avx2(const int ep[8], const int* w0,
     return i;
 }
 
+T2D_NOINLINE T2D_TARGET_SSE41
+static int applicate_color_ldr_general_sse41(const BlockData* data, const int* wR, const int* wG, const int* wB, const int* wA, int start, int count, uint32_t* outbuf) noexcept {
+    alignas(16) int32_t bB[4], dB[4], bG[4], dG[4], bR[4], dR[4], bA[4], dA[4];
+    bool all_opaque = true;
+    astc_build_ep_tables(data, bB, dB, bG, dG, bR, dR, bA, dA, all_opaque);
+    const __m128i vbB = _mm_load_si128(reinterpret_cast<const __m128i*>(bB));
+    const __m128i vdB = _mm_load_si128(reinterpret_cast<const __m128i*>(dB));
+    const __m128i vbG = _mm_load_si128(reinterpret_cast<const __m128i*>(bG));
+    const __m128i vdG = _mm_load_si128(reinterpret_cast<const __m128i*>(dG));
+    const __m128i vbR = _mm_load_si128(reinterpret_cast<const __m128i*>(bR));
+    const __m128i vdR = _mm_load_si128(reinterpret_cast<const __m128i*>(dR));
+    const __m128i vbA = _mm_load_si128(reinterpret_cast<const __m128i*>(bA));
+    const __m128i vdA = _mm_load_si128(reinterpret_cast<const __m128i*>(dA));
+    const __m128i c32768 = _mm_set1_epi32(32768);
+    const __m128i maskG = _mm_set1_epi32(0x0000FF00);
+    const __m128i maskR = _mm_set1_epi32(0x00FF0000);
+    const __m128i maskA = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m128i rep4 = _mm_set1_epi32(0x04040404);
+    const __m128i byte_offs = _mm_set1_epi32(0x03020100);
+    const bool multi = data->part_num > 1;
+
+    int i = start;
+    for (; i + 4 <= count; i += 4) {
+        __m128i baseB, diffB, baseG, diffG, baseR, diffR, baseA, diffA;
+        if (multi) {
+            const __m128i vp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data->partition + i));
+            const __m128i shuf = _mm_add_epi8(_mm_mullo_epi32(vp, rep4), byte_offs);
+            baseB = _mm_shuffle_epi8(vbB, shuf); diffB = _mm_shuffle_epi8(vdB, shuf);
+            baseG = _mm_shuffle_epi8(vbG, shuf); diffG = _mm_shuffle_epi8(vdG, shuf);
+            baseR = _mm_shuffle_epi8(vbR, shuf); diffR = _mm_shuffle_epi8(vdR, shuf);
+            baseA = _mm_shuffle_epi8(vbA, shuf); diffA = _mm_shuffle_epi8(vdA, shuf);
+        } else {
+            baseB = _mm_shuffle_epi32(vbB, 0); diffB = _mm_shuffle_epi32(vdB, 0);
+            baseG = _mm_shuffle_epi32(vbG, 0); diffG = _mm_shuffle_epi32(vdG, 0);
+            baseR = _mm_shuffle_epi32(vbR, 0); diffR = _mm_shuffle_epi32(vdR, 0);
+            baseA = _mm_shuffle_epi32(vbA, 0); diffA = _mm_shuffle_epi32(vdA, 0);
+        }
+        const __m128i vwB = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wB + i));
+        const __m128i vwG = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wG + i));
+        const __m128i vwR = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wR + i));
+        const __m128i cB = _mm_srli_epi32(_mm_add_epi32(baseB, _mm_mullo_epi32(diffB, vwB)), 6);
+        const __m128i cG = _mm_srli_epi32(_mm_add_epi32(baseG, _mm_mullo_epi32(diffG, vwG)), 6);
+        const __m128i cR = _mm_srli_epi32(_mm_add_epi32(baseR, _mm_mullo_epi32(diffR, vwR)), 6);
+        const __m128i b = _mm_srli_epi32(_mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(cB, 8), cB), c32768), 16);
+        const __m128i g = _mm_and_si128(_mm_srli_epi32(_mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(cG, 8), cG), c32768), 8), maskG);
+        const __m128i r = _mm_and_si128(_mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(cR, 8), cR), c32768), maskR);
+        __m128i a = maskA;
+        if (!all_opaque) {
+            const __m128i vwA = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wA + i));
+            const __m128i cA = _mm_srli_epi32(_mm_add_epi32(baseA, _mm_mullo_epi32(diffA, vwA)), 6);
+            a = _mm_and_si128(_mm_slli_epi32(_mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(cA, 8), cA), c32768), 8), maskA);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(outbuf + i), _mm_or_si128(_mm_or_si128(b, g), _mm_or_si128(r, a)));
+    }
+    return i;
+}
+
+T2D_NOINLINE T2D_TARGET_AVX2
+static int applicate_color_ldr_general_avx2(const BlockData* data, const int* wR, const int* wG, const int* wB, const int* wA, int count, uint32_t* outbuf) noexcept {
+    alignas(16) int32_t bB[4], dB[4], bG[4], dG[4], bR[4], dR[4], bA[4], dA[4];
+    bool all_opaque = true;
+    astc_build_ep_tables(data, bB, dB, bG, dG, bR, dR, bA, dA, all_opaque);
+    const __m256i vbB = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(bB)));
+    const __m256i vdB = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(dB)));
+    const __m256i vbG = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(bG)));
+    const __m256i vdG = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(dG)));
+    const __m256i vbR = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(bR)));
+    const __m256i vdR = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(dR)));
+    const __m256i vbA = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(bA)));
+    const __m256i vdA = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(dA)));
+    const __m256i c32768 = _mm256_set1_epi32(32768);
+    const __m256i maskG = _mm256_set1_epi32(0x0000FF00);
+    const __m256i maskR = _mm256_set1_epi32(0x00FF0000);
+    const __m256i maskA = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    const bool multi = data->part_num > 1;
+
+    int i = 0;
+    for (; i + 8 <= count; i += 8) {
+        __m256i baseB, diffB, baseG, diffG, baseR, diffR, baseA, diffA;
+        if (multi) {
+            const __m256i vp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data->partition + i));
+            baseB = _mm256_permutevar8x32_epi32(vbB, vp); diffB = _mm256_permutevar8x32_epi32(vdB, vp);
+            baseG = _mm256_permutevar8x32_epi32(vbG, vp); diffG = _mm256_permutevar8x32_epi32(vdG, vp);
+            baseR = _mm256_permutevar8x32_epi32(vbR, vp); diffR = _mm256_permutevar8x32_epi32(vdR, vp);
+            baseA = _mm256_permutevar8x32_epi32(vbA, vp); diffA = _mm256_permutevar8x32_epi32(vdA, vp);
+        } else {
+            baseB = _mm256_set1_epi32(bB[0]); diffB = _mm256_set1_epi32(dB[0]);
+            baseG = _mm256_set1_epi32(bG[0]); diffG = _mm256_set1_epi32(dG[0]);
+            baseR = _mm256_set1_epi32(bR[0]); diffR = _mm256_set1_epi32(dR[0]);
+            baseA = _mm256_set1_epi32(bA[0]); diffA = _mm256_set1_epi32(dA[0]);
+        }
+        const __m256i vwB = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wB + i));
+        const __m256i vwG = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wG + i));
+        const __m256i vwR = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wR + i));
+        const __m256i cB = _mm256_srli_epi32(_mm256_add_epi32(baseB, _mm256_mullo_epi32(diffB, vwB)), 6);
+        const __m256i cG = _mm256_srli_epi32(_mm256_add_epi32(baseG, _mm256_mullo_epi32(diffG, vwG)), 6);
+        const __m256i cR = _mm256_srli_epi32(_mm256_add_epi32(baseR, _mm256_mullo_epi32(diffR, vwR)), 6);
+        const __m256i b = _mm256_srli_epi32(_mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(cB, 8), cB), c32768), 16);
+        const __m256i g = _mm256_and_si256(_mm256_srli_epi32(_mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(cG, 8), cG), c32768), 8), maskG);
+        const __m256i r = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(cR, 8), cR), c32768), maskR);
+        __m256i a = maskA;
+        if (!all_opaque) {
+            const __m256i vwA = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wA + i));
+            const __m256i cA = _mm256_srli_epi32(_mm256_add_epi32(baseA, _mm256_mullo_epi32(diffA, vwA)), 6);
+            a = _mm256_and_si256(_mm256_slli_epi32(_mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(cA, 8), cA), c32768), 8), maskA);
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(outbuf + i), _mm256_or_si256(_mm256_or_si256(b, g), _mm256_or_si256(r, a)));
+    }
+    return i;
+}
+
+#elif T2D_SIMD_NEON
+
+T2D_NOINLINE
+static int applicate_color_ldr_general_neon(const BlockData* data, const int* wR, const int* wG, const int* wB, const int* wA, int count, uint32_t* outbuf) noexcept {
+    alignas(16) int32_t bB[4] = {}, dB[4] = {}, bG[4] = {}, dG[4] = {}, bR[4] = {}, dR[4] = {}, bA[4] = {}, dA[4] = {};
+    bool all_opaque = true;
+    for (int p = 0; p < data->part_num; p++) {
+        const int* ep = data->endpoints[p];
+        const int eR0 = (ep[0] << 8) | ep[0], eR1 = (ep[4] << 8) | ep[4];
+        const int eG0 = (ep[1] << 8) | ep[1], eG1 = (ep[5] << 8) | ep[5];
+        const int eB0 = (ep[2] << 8) | ep[2], eB1 = (ep[6] << 8) | ep[6];
+        const int eA0 = (ep[3] << 8) | ep[3], eA1 = (ep[7] << 8) | ep[7];
+        bB[p] = eB0 * 64 + 32; dB[p] = eB1 - eB0;
+        bG[p] = eG0 * 64 + 32; dG[p] = eG1 - eG0;
+        bR[p] = eR0 * 64 + 32; dR[p] = eR1 - eR0;
+        bA[p] = eA0 * 64 + 32; dA[p] = eA1 - eA0;
+        if (ep[3] != 255 || ep[7] != 255) all_opaque = false;
+    }
+    const uint8x16_t vbB = vld1q_u8(reinterpret_cast<const uint8_t*>(bB));
+    const uint8x16_t vdB = vld1q_u8(reinterpret_cast<const uint8_t*>(dB));
+    const uint8x16_t vbG = vld1q_u8(reinterpret_cast<const uint8_t*>(bG));
+    const uint8x16_t vdG = vld1q_u8(reinterpret_cast<const uint8_t*>(dG));
+    const uint8x16_t vbR = vld1q_u8(reinterpret_cast<const uint8_t*>(bR));
+    const uint8x16_t vdR = vld1q_u8(reinterpret_cast<const uint8_t*>(dR));
+    const uint8x16_t vbA = vld1q_u8(reinterpret_cast<const uint8_t*>(bA));
+    const uint8x16_t vdA = vld1q_u8(reinterpret_cast<const uint8_t*>(dA));
+    const int32x4_t c32768 = vdupq_n_s32(32768);
+    const uint32x4_t maskG = vdupq_n_u32(0x0000FF00u);
+    const uint32x4_t maskR = vdupq_n_u32(0x00FF0000u);
+    const uint32x4_t maskA = vdupq_n_u32(0xFF000000u);
+    const uint32x4_t rep4 = vdupq_n_u32(0x04040404u);
+    const uint32x4_t byte_offs = vdupq_n_u32(0x03020100u);
+    const bool multi = data->part_num > 1;
+
+    int i = 0;
+    for (; i + 4 <= count; i += 4) {
+        int32x4_t baseB, diffB, baseG, diffG, baseR, diffR, baseA, diffA;
+        if (multi) {
+            const uint32x4_t vp = vreinterpretq_u32_s32(vld1q_s32(data->partition + i));
+            const uint8x16_t shuf = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(vp, rep4)), vreinterpretq_u8_u32(byte_offs));
+            baseB = vreinterpretq_s32_u8(vqtbl1q_u8(vbB, shuf)); diffB = vreinterpretq_s32_u8(vqtbl1q_u8(vdB, shuf));
+            baseG = vreinterpretq_s32_u8(vqtbl1q_u8(vbG, shuf)); diffG = vreinterpretq_s32_u8(vqtbl1q_u8(vdG, shuf));
+            baseR = vreinterpretq_s32_u8(vqtbl1q_u8(vbR, shuf)); diffR = vreinterpretq_s32_u8(vqtbl1q_u8(vdR, shuf));
+            baseA = vreinterpretq_s32_u8(vqtbl1q_u8(vbA, shuf)); diffA = vreinterpretq_s32_u8(vqtbl1q_u8(vdA, shuf));
+        } else {
+            baseB = vdupq_n_s32(bB[0]); diffB = vdupq_n_s32(dB[0]);
+            baseG = vdupq_n_s32(bG[0]); diffG = vdupq_n_s32(dG[0]);
+            baseR = vdupq_n_s32(bR[0]); diffR = vdupq_n_s32(dR[0]);
+            baseA = vdupq_n_s32(bA[0]); diffA = vdupq_n_s32(dA[0]);
+        }
+        const int32x4_t cB = vshrq_n_s32(vmlaq_s32(baseB, diffB, vld1q_s32(wB + i)), 6);
+        const int32x4_t cG = vshrq_n_s32(vmlaq_s32(baseG, diffG, vld1q_s32(wG + i)), 6);
+        const int32x4_t cR = vshrq_n_s32(vmlaq_s32(baseR, diffR, vld1q_s32(wR + i)), 6);
+        const uint32x4_t b = vshrq_n_u32(vreinterpretq_u32_s32(vaddq_s32(vsubq_s32(vshlq_n_s32(cB, 8), cB), c32768)), 16);
+        const uint32x4_t g = vandq_u32(vshrq_n_u32(vreinterpretq_u32_s32(vaddq_s32(vsubq_s32(vshlq_n_s32(cG, 8), cG), c32768)), 8), maskG);
+        const uint32x4_t r = vandq_u32(vreinterpretq_u32_s32(vaddq_s32(vsubq_s32(vshlq_n_s32(cR, 8), cR), c32768)), maskR);
+        uint32x4_t a = maskA;
+        if (!all_opaque) {
+            const int32x4_t cA = vshrq_n_s32(vmlaq_s32(baseA, diffA, vld1q_s32(wA + i)), 6);
+            a = vandq_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(vsubq_s32(vshlq_n_s32(cA, 8), cA), c32768)), 8), maskA);
+        }
+        vst1q_u32(outbuf + i, vorrq_u32(vorrq_u32(b, g), vorrq_u32(r, a)));
+    }
+    return i;
+}
+
 #endif
 
-void applicate_color(const BlockData *data, uint32_t *outbuf) {
-    static const t_select_folor_func_ptr FuncTableC[] = {
-      select_color, select_color,     select_color_hdr, select_color_hdr, select_color, select_color,
-      select_color, select_color_hdr, select_color,     select_color,     select_color, select_color_hdr,
-      select_color, select_color,     select_color_hdr, select_color_hdr};
-    static const t_select_folor_func_ptr FuncTableA[] = {
-      select_color, select_color,     select_color_hdr, select_color_hdr, select_color, select_color,
-      select_color, select_color_hdr, select_color,     select_color,     select_color, select_color_hdr,
-      select_color, select_color,     select_color,     select_color_hdr};
-
+void applicate_color(const BlockData *data, uint32_t *outbuf, SimdLevel simd) {
     const int num_pixels = data->bw * data->bh;
     bool all_ldr = true;
     for (int p = 0; p < data->part_num; p++) {
@@ -1193,127 +1392,117 @@ void applicate_color(const BlockData *data, uint32_t *outbuf) {
         if (!data->dual_plane && data->part_num == 1) {
             int i = 0;
 #if T2D_SIMD_X86
-            const SimdLevel simd = t2d_get_simd_level();
             if (simd >= SimdLevel::AVX2) {
                 i = applicate_color_ldr_1part_1plane_avx2(data->endpoints[0], data->weights[0], num_pixels, outbuf);
             }
             if (simd >= SimdLevel::SSE41 && i + 4 <= num_pixels) {
                 i = applicate_color_ldr_1part_1plane_sse41(data->endpoints[0], data->weights[0], i, num_pixels, outbuf);
             }
+#elif T2D_SIMD_NEON
+            if (simd == SimdLevel::NEON) {
+                i = applicate_color_ldr_general_neon(data, data->weights[0], data->weights[0], data->weights[0], data->weights[0], num_pixels, outbuf);
+            }
+#else
+            (void)simd;
 #endif
             const int* ep = data->endpoints[0];
             for (; i < num_pixels; i++) {
                 const int w = data->weights[0][i];
-                uint_fast8_t r = select_color(ep[0], ep[4], w);
-                uint_fast8_t g = select_color(ep[1], ep[5], w);
-                uint_fast8_t b = select_color(ep[2], ep[6], w);
-                uint_fast8_t a = select_color(ep[3], ep[7], w);
-                outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
-            }
-            return;
-        }
-
-        if (!data->dual_plane) {
-            for (int i = 0; i < num_pixels; i++) {
-                const int p = data->partition[i];
-                const int* ep = data->endpoints[p];
-                const int w = data->weights[0][i];
-                uint_fast8_t r = select_color(ep[0], ep[4], w);
-                uint_fast8_t g = select_color(ep[1], ep[5], w);
-                uint_fast8_t b = select_color(ep[2], ep[6], w);
-                uint_fast8_t a = select_color(ep[3], ep[7], w);
-                outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
+                outbuf[i] = static_cast<uint32_t>(color(
+                    select_color(ep[0], ep[4], w),
+                    select_color(ep[1], ep[5], w),
+                    select_color(ep[2], ep[6], w),
+                    select_color(ep[3], ep[7], w)));
             }
             return;
         }
 
         int ps[4] = {0, 0, 0, 0};
-        ps[data->plane_selector & 3] = 1;
+        if (data->dual_plane) {
+            ps[data->plane_selector & 3] = 1;
+        }
         const int* wR = data->weights[ps[0]];
         const int* wG = data->weights[ps[1]];
         const int* wB = data->weights[ps[2]];
         const int* wA = data->weights[ps[3]];
+        int i = 0;
+#if T2D_SIMD_X86
+        if (simd >= SimdLevel::AVX2) {
+            i = applicate_color_ldr_general_avx2(data, wR, wG, wB, wA, num_pixels, outbuf);
+        }
+        if (simd >= SimdLevel::SSE41 && i + 4 <= num_pixels) {
+            i = applicate_color_ldr_general_sse41(data, wR, wG, wB, wA, i, num_pixels, outbuf);
+        }
+#elif T2D_SIMD_NEON
+        if (simd == SimdLevel::NEON) {
+            i = applicate_color_ldr_general_neon(data, wR, wG, wB, wA, num_pixels, outbuf);
+        }
+#endif
         if (data->part_num == 1) {
             const int* ep = data->endpoints[0];
-            for (int i = 0; i < num_pixels; i++) {
-                uint_fast8_t r = select_color(ep[0], ep[4], wR[i]);
-                uint_fast8_t g = select_color(ep[1], ep[5], wG[i]);
-                uint_fast8_t b = select_color(ep[2], ep[6], wB[i]);
-                uint_fast8_t a = select_color(ep[3], ep[7], wA[i]);
-                outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
+            for (; i < num_pixels; i++) {
+                outbuf[i] = static_cast<uint32_t>(color(
+                    select_color(ep[0], ep[4], wR[i]),
+                    select_color(ep[1], ep[5], wG[i]),
+                    select_color(ep[2], ep[6], wB[i]),
+                    select_color(ep[3], ep[7], wA[i])));
             }
         } else {
-            for (int i = 0; i < num_pixels; i++) {
+            for (; i < num_pixels; i++) {
                 const int p = data->partition[i];
                 const int* ep = data->endpoints[p];
-                uint_fast8_t r = select_color(ep[0], ep[4], wR[i]);
-                uint_fast8_t g = select_color(ep[1], ep[5], wG[i]);
-                uint_fast8_t b = select_color(ep[2], ep[6], wB[i]);
-                uint_fast8_t a = select_color(ep[3], ep[7], wA[i]);
-                outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
+                outbuf[i] = static_cast<uint32_t>(color(
+                    select_color(ep[0], ep[4], wR[i]),
+                    select_color(ep[1], ep[5], wG[i]),
+                    select_color(ep[2], ep[6], wB[i]),
+                    select_color(ep[3], ep[7], wA[i])));
             }
         }
         return;
     }
 
+    int ps[4] = {0, 0, 0, 0};
     if (data->dual_plane) {
-        int ps[] = {0, 0, 0, 0};
         ps[data->plane_selector & 3] = 1;
-        if (data->part_num > 1) {
-            for (int i = 0; i < num_pixels; i++) {
-                int p = data->partition[i];
-                uint_fast8_t r =
-                  FuncTableC[data->cem[p]](data->endpoints[p][0], data->endpoints[p][4], data->weights[ps[0]][i]);
-                uint_fast8_t g =
-                  FuncTableC[data->cem[p]](data->endpoints[p][1], data->endpoints[p][5], data->weights[ps[1]][i]);
-                uint_fast8_t b =
-                  FuncTableC[data->cem[p]](data->endpoints[p][2], data->endpoints[p][6], data->weights[ps[2]][i]);
-                uint_fast8_t a =
-                  FuncTableA[data->cem[p]](data->endpoints[p][3], data->endpoints[p][7], data->weights[ps[3]][i]);
-                outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
-            }
-        } else {
-            for (int i = 0; i < num_pixels; i++) {
-                uint_fast8_t r =
-                  FuncTableC[data->cem[0]](data->endpoints[0][0], data->endpoints[0][4], data->weights[ps[0]][i]);
-                uint_fast8_t g =
-                  FuncTableC[data->cem[0]](data->endpoints[0][1], data->endpoints[0][5], data->weights[ps[1]][i]);
-                uint_fast8_t b =
-                  FuncTableC[data->cem[0]](data->endpoints[0][2], data->endpoints[0][6], data->weights[ps[2]][i]);
-                uint_fast8_t a =
-                  FuncTableA[data->cem[0]](data->endpoints[0][3], data->endpoints[0][7], data->weights[ps[3]][i]);
-                outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
-            }
+    }
+    const int* wR = data->weights[ps[0]];
+    const int* wG = data->weights[ps[1]];
+    const int* wB = data->weights[ps[2]];
+    const int* wA = data->weights[ps[3]];
+
+    if (data->part_num > 1) {
+        bool hdr_c[4];
+        bool hdr_a[4];
+        for (int p = 0; p < data->part_num; p++) {
+            hdr_c[p] = cem_is_hdr_c(data->cem[p]);
+            hdr_a[p] = cem_is_hdr_a(data->cem[p]);
         }
-    } else if (data->part_num > 1) {
         for (int i = 0; i < num_pixels; i++) {
-            int p = data->partition[i];
-            uint_fast8_t r =
-              FuncTableC[data->cem[p]](data->endpoints[p][0], data->endpoints[p][4], data->weights[0][i]);
-            uint_fast8_t g =
-              FuncTableC[data->cem[p]](data->endpoints[p][1], data->endpoints[p][5], data->weights[0][i]);
-            uint_fast8_t b =
-              FuncTableC[data->cem[p]](data->endpoints[p][2], data->endpoints[p][6], data->weights[0][i]);
-            uint_fast8_t a =
-              FuncTableA[data->cem[p]](data->endpoints[p][3], data->endpoints[p][7], data->weights[0][i]);
-            outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
+            const int p = data->partition[i];
+            const int* ep = data->endpoints[p];
+            const bool hc = hdr_c[p];
+            const bool ha = hdr_a[p];
+            outbuf[i] = static_cast<uint32_t>(color(
+                select_color_inline(ep[0], ep[4], wR[i], hc),
+                select_color_inline(ep[1], ep[5], wG[i], hc),
+                select_color_inline(ep[2], ep[6], wB[i], hc),
+                select_color_inline(ep[3], ep[7], wA[i], ha)));
         }
     } else {
+        const int* ep = data->endpoints[0];
+        const bool hc = cem_is_hdr_c(data->cem[0]);
+        const bool ha = cem_is_hdr_a(data->cem[0]);
         for (int i = 0; i < num_pixels; i++) {
-            uint_fast8_t r =
-              FuncTableC[data->cem[0]](data->endpoints[0][0], data->endpoints[0][4], data->weights[0][i]);
-            uint_fast8_t g =
-              FuncTableC[data->cem[0]](data->endpoints[0][1], data->endpoints[0][5], data->weights[0][i]);
-            uint_fast8_t b =
-              FuncTableC[data->cem[0]](data->endpoints[0][2], data->endpoints[0][6], data->weights[0][i]);
-            uint_fast8_t a =
-              FuncTableA[data->cem[0]](data->endpoints[0][3], data->endpoints[0][7], data->weights[0][i]);
-            outbuf[i] = static_cast<uint32_t>(color(r, g, b, a));
+            outbuf[i] = static_cast<uint32_t>(color(
+                select_color_inline(ep[0], ep[4], wR[i], hc),
+                select_color_inline(ep[1], ep[5], wG[i], hc),
+                select_color_inline(ep[2], ep[6], wB[i], hc),
+                select_color_inline(ep[3], ep[7], wA[i], ha)));
         }
     }
 }
 
-void decode_block(const uint8_t *buf, const int bw, const int bh, uint32_t *outbuf) {
+void decode_block(const uint8_t *buf, const int bw, const int bh, uint32_t *outbuf, SimdLevel simd) {
     if (bw < 2 || bh < 2 || bw * bh > 144)
         return;
 
@@ -1330,7 +1519,7 @@ void decode_block(const uint8_t *buf, const int bw, const int bh, uint32_t *outb
         for (int i = 0; i < bw * bh; i++)
             outbuf[i] = c;
     } else {
-        BlockData block_data = {};
+        BlockData block_data;
         block_data.bw = bw;
         block_data.bh = bh;
         if (!decode_block_params(buf, &block_data)) {
@@ -1343,21 +1532,30 @@ void decode_block(const uint8_t *buf, const int bw, const int bh, uint32_t *outb
         decode_weights(buf, &block_data);
         if (block_data.part_num > 1)
             select_partition(buf, &block_data);
-        applicate_color(&block_data, outbuf);
+        applicate_color(&block_data, outbuf, simd);
     }
 }
 
 int decode_astc(const uint8_t *data, const long w, const long h, const int bw, const int bh, uint32_t *image) {
     if (data == nullptr || image == nullptr || w <= 0 || h <= 0 || bw < 2 || bh < 2 || bw > 12 || bh > 12 || bw * bh > 144)
         return 0;
+    const SimdLevel simd = t2d_get_simd_level();
     const long num_blocks_x = (w + bw - 1) / bw;
     const long num_blocks_y = (h + bh - 1) / bh;
-    uint32_t buffer[144];
+    const long full_blocks_x = w / bw;
+    const long full_blocks_y = h / bh;
+    alignas(32) uint32_t buffer[144];
     const uint8_t *d = data;
     for (long by = 0; by < num_blocks_y; by++) {
+        const bool full_row = by < full_blocks_y;
+        const long y0 = by * bh;
         for (long bx = 0; bx < num_blocks_x; bx++, d += 16) {
-            decode_block(d, bw, bh, buffer);
-            copy_block_buffer(bx, by, w, h, bw, bh, buffer, image);
+            decode_block(d, bw, bh, buffer, simd);
+            if (full_row && bx < full_blocks_x) {
+                copy_block_buffer_interior(w, bw, bh, buffer, image + static_cast<size_t>(y0) * static_cast<size_t>(w) + static_cast<size_t>(bx * bw));
+            } else {
+                copy_block_buffer(bx, by, w, h, bw, bh, buffer, image);
+            }
         }
     }
     return 1;

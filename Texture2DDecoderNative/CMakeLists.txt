@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.10)
 project(Texture2DDecoderNative CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(T2D_ENABLE_LTO "Enable link-time optimization" OFF)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
@@ -22,6 +28,20 @@ set(SOURCES
 
 # Create a shared library (.so on Linux, .dylib on macOS, .dll on Windows)
 add_library(Texture2DDecoderNative SHARED ${SOURCES})
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(Texture2DDecoderNative PRIVATE -fno-strict-aliasing)
+endif()
+
+if(T2D_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT T2D_IPO_SUPPORTED OUTPUT T2D_IPO_ERROR)
+    if(T2D_IPO_SUPPORTED)
+        set_property(TARGET Texture2DDecoderNative PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    else()
+        message(WARNING "LTO requested but not supported: ${T2D_IPO_ERROR}")
+    endif()
+endif()
 
 if(APPLE)
     set_target_properties(Texture2DDecoderNative PROPERTIES

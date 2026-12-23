@@ -1,6 +1,7 @@
 #include "dllexport.h"
 #include "bool32_t.h"
 
+#include "simd_dispatch.h"
 #include "bcn.h"
 #include "pvrtc.h"
 #include "etc.h"
@@ -8,6 +9,16 @@
 #include "astc.h"
 #include "crunch.h"
 #include "unitycrunch.h"
+
+T2D_API(int32_t) GetActiveSimdLevel()
+{
+	return static_cast<int32_t>(t2d_get_simd_level());
+}
+
+T2D_API(void) SetSimdLevelOverride(int32_t level)
+{
+	t2d_set_simd_level_override(level);
+}
 
 T2D_API(bool32_t) DecodeDXT1(const void* data, int32_t width, int32_t height, void* image)
 {
@@ -82,6 +93,11 @@ T2D_API(bool32_t) DecodeBC5(const void* data, int32_t width, int32_t height, voi
 T2D_API(bool32_t) DecodeBC6(const void* data, int32_t width, int32_t height, void* image)
 {
 	return decode_bc6(static_cast<const uint8_t*>(data), width, height, static_cast<uint32_t*>(image));
+}
+
+T2D_API(bool32_t) DecodeBC6Float(const void* data, int32_t width, int32_t height, void* rgbaFloatImage, int32_t isSigned)
+{
+	return decode_bc6_float(static_cast<const uint8_t*>(data), width, height, static_cast<float*>(rgbaFloatImage), isSigned != 0);
 }
 
 T2D_API(bool32_t) DecodeBC7(const void* data, int32_t width, int32_t height, void* image)
@@ -186,4 +202,24 @@ T2D_API(void) UnpackUnityCrunchLevel(const void* data, uint32_t dataSize, uint32
 T2D_API(void) UnpackUnityCrunch(const void* data, uint32_t dataSize, void** ppResult, uint32_t* pResultSize)
 {
 	UnpackUnityCrunchLevel(data, dataSize, 0, ppResult, pResultSize);
+}
+
+T2D_API(int32_t) GetCrunchLevelSize(const void* data, uint32_t dataSize, uint32_t mipLevel)
+{
+	return static_cast<int32_t>(crunch_get_level_size(static_cast<const uint8_t*>(data), dataSize, mipLevel));
+}
+
+T2D_API(bool32_t) UnpackCrunchLevelInto(const void* data, uint32_t dataSize, uint32_t mipLevel, void* dest, uint32_t destSize, uint32_t* outSize)
+{
+	return crunch_unpack_level_into(static_cast<const uint8_t*>(data), dataSize, mipLevel, dest, destSize, outSize) ? 1u : 0u;
+}
+
+T2D_API(int32_t) GetUnityCrunchLevelSize(const void* data, uint32_t dataSize, uint32_t mipLevel)
+{
+	return static_cast<int32_t>(unity_crunch_get_level_size(static_cast<const uint8_t*>(data), dataSize, mipLevel));
+}
+
+T2D_API(bool32_t) UnpackUnityCrunchLevelInto(const void* data, uint32_t dataSize, uint32_t mipLevel, void* dest, uint32_t destSize, uint32_t* outSize)
+{
+	return unity_crunch_unpack_level_into(static_cast<const uint8_t*>(data), dataSize, mipLevel, dest, destSize, outSize) ? 1u : 0u;
 }
