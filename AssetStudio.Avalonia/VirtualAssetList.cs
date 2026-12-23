@@ -87,7 +87,6 @@ public sealed class VirtualAssetList :
     private int _count;
 
     private int _generation;
-    private int _lastNotifiedCount;
     private int _updateDepth;
     private bool _pendingReset;
 
@@ -122,7 +121,6 @@ public sealed class VirtualAssetList :
         ArgumentNullException.ThrowIfNull(initialItems);
         _mode = BackingMode.List;
         _list = initialItems;
-        _lastNotifiedCount = initialItems.Count;
     }
 
     public event NotifyCollectionChangedEventHandler? CollectionChanged;
@@ -275,8 +273,9 @@ public sealed class VirtualAssetList :
     public void ReplaceWithArena(AssetIndexArena arena, int lruCapacity = 512)
     {
         ArgumentNullException.ThrowIfNull(arena);
+        var arenaCount = arena.Count;
         ReplaceWithProvider(
-            arena.Count,
+            arenaCount,
             index => new AssetItem(arena.MaterializeHandle(index), index),
             lruCapacity,
             item =>
@@ -288,7 +287,7 @@ public sealed class VirtualAssetList :
                 }
 
                 var arenaIdx = handle.ArenaIndex;
-                return (uint)arenaIdx < (uint)arena.Count ? arenaIdx : -1;
+                return (uint)arenaIdx < (uint)arenaCount ? arenaIdx : -1;
             });
     }
 
@@ -399,7 +398,6 @@ public sealed class VirtualAssetList :
             return;
         }
 
-        _lastNotifiedCount = _list.Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, item, index));
@@ -431,7 +429,6 @@ public sealed class VirtualAssetList :
             return;
         }
 
-        _lastNotifiedCount = _list.Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, item, index));
@@ -492,7 +489,6 @@ public sealed class VirtualAssetList :
             return;
         }
 
-        _lastNotifiedCount = _list.Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, removed, index));
@@ -967,7 +963,6 @@ public sealed class VirtualAssetList :
 
     private void EmitReset()
     {
-        _lastNotifiedCount = Count;
         PropertyChanged?.Invoke(this, CountChangedArgs);
         PropertyChanged?.Invoke(this, IndexerChangedArgs);
         CollectionChanged?.Invoke(this, ResetChangedArgs);

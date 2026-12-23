@@ -37,6 +37,10 @@ internal static class AssetListQuery
         Container,
         DisplayType,
         Name,
+        File,
+        Origin,
+        ReferenceCount,
+        ExportState,
     }
 
     internal static string GetCachedDisplayType(ClassIDType type, bool isFbx)
@@ -135,14 +139,20 @@ internal static class AssetListQuery
         private readonly string _text;
         private readonly byte[] _upperAsciiNeedle;
         private readonly bool _isAsciiNeedle;
+        private readonly bool _canMatchPureAscii;
+        private readonly bool _endsWithSeparator;
         private readonly TextFilter[]? _subTerms;
-        private readonly ConcurrentDictionary<ClassIDType, bool> _normalTypeMatchCache = new();
-        private readonly ConcurrentDictionary<ClassIDType, bool> _fbxTypeMatchCache = new();
+        private bool[]? _normalTypeSmallMatches;
+        private bool[]? _fbxTypeSmallMatches;
+        private HashSet<ClassIDType>? _normalSparseMatches;
+        private HashSet<ClassIDType>? _fbxSparseMatches;
+        private int _arenaTypeMasksReady;
 
         private TextFilter(string text, TextFilter[]? subTerms = null)
         {
             _text = text;
             _subTerms = subTerms;
+            _endsWithSeparator = text.Length > 0 && text[^1] is '/' or '\\';
             if (IsAllAscii(text.AsSpan()))
             {
                 var bytes = new byte[text.Length];
@@ -154,12 +164,121 @@ internal static class AssetListQuery
 
                 _upperAsciiNeedle = bytes;
                 _isAsciiNeedle = true;
+                _canMatchPureAscii = true;
             }
             else
             {
                 _upperAsciiNeedle = Array.Empty<byte>();
                 _isAsciiNeedle = false;
+                _canMatchPureAscii = AssetIndexArena.CanNeedleMatchPureAscii(text.AsSpan());
             }
+        }
+
+        internal bool CanMatchPureAscii => _canMatchPureAscii;
+        internal bool EndsWithSeparator => _endsWithSeparator;
+        internal string Text => _text;
+        internal bool IsAsciiNeedle => _isAsciiNeedle;
+        internal byte[] UpperAsciiNeedle => _upperAsciiNeedle;
+        internal TextFilter[]? SubTerms => _subTerms;
+
+        internal void EnsureArenaTypeMasks()
+        {
+            if (Volatile.Read(ref _arenaTypeMasksReady) != 0)
+            {
+                return;
+            }
+
+            if (_canMatchPureAscii)
+            {
+                var normalSmall = new bool[SmallTypeCacheSize];
+                var fbxSmall = new bool[SmallTypeCacheSize];
+                HashSet<ClassIDType>? normalSparse = null;
+                HashSet<ClassIDType>? fbxSparse = null;
+
+                foreach (ClassIDType value in Enum.GetValues<ClassIDType>())
+                {
+                    var id = (int)value;
+                    var normalHit = EvaluateNormalTypeMatch(value);
+                    var fbxHit = EvaluateFbxTypeMatch(value);
+                    if ((uint)id < SmallTypeCacheSize)
+                    {
+                        if (normalHit) normalSmall[id] = true;
+                        if (fbxHit) fbxSmall[id] = true;
+                    }
+                    else
+                    {
+                        if (normalHit) (normalSparse ??= new HashSet<ClassIDType>()).Add(value);
+                        if (fbxHit) (fbxSparse ??= new HashSet<ClassIDType>()).Add(value);
+                    }
+                }
+
+                _normalSparseMatches = normalSparse;
+                _fbxSparseMatches = fbxSparse;
+                _normalTypeSmallMatches = normalSmall;
+                _fbxTypeSmallMatches = fbxSmall;
+            }
+
+            if (_subTerms != null)
+            {
+                for (var i = 0; i < _subTerms.Length; i++)
+                {
+                    _subTerms[i].EnsureArenaTypeMasks();
+                }
+            }
+
+            Volatile.Write(ref _arenaTypeMasksReady, 1);
+        }
+
+        private bool MatchesNormalTypeArena(ClassIDType type)
+        {
+            if (!_canMatchPureAscii)
+            {
+                return false;
+            }
+
+            if (Volatile.Read(ref _arenaTypeMasksReady) == 0)
+            {
+                return EvaluateNormalTypeMatch(type);
+            }
+
+            var id = (int)type;
+            if ((uint)id < SmallTypeCacheSize)
+            {
+                return _normalTypeSmallMatches![id];
+            }
+
+            if (SparseDisplayTypes.ContainsKey(type))
+            {
+                return _normalSparseMatches != null && _normalSparseMatches.Contains(type);
+            }
+
+            return EvaluateNormalTypeMatch(type);
+        }
+
+        private bool MatchesFbxTypeArena(ClassIDType type)
+        {
+            if (!_canMatchPureAscii)
+            {
+                return false;
+            }
+
+            if (Volatile.Read(ref _arenaTypeMasksReady) == 0)
+            {
+                return EvaluateFbxTypeMatch(type);
+            }
+
+            var id = (int)type;
+            if ((uint)id < SmallTypeCacheSize)
+            {
+                return _fbxTypeSmallMatches![id];
+            }
+
+            if (SparseDisplayTypes.ContainsKey(type))
+            {
+                return _fbxSparseMatches != null && _fbxSparseMatches.Contains(type);
+            }
+
+            return EvaluateFbxTypeMatch(type);
         }
 
         private static bool IsAllAscii(ReadOnlySpan<char> value)
@@ -235,6 +354,11 @@ internal static class AssetListQuery
                 return true;
             }
 
+            if (!_canMatchPureAscii)
+            {
+                return false;
+            }
+
             Span<char> pathIdBuffer = stackalloc char[32];
             item.TryGetPathIDSearchSpan(pathIdBuffer, out var pathIdSpan);
             return !pathIdSpan.IsEmpty && pathIdSpan.Contains(_text.AsSpan(), StringComparison.OrdinalIgnoreCase);
@@ -256,7 +380,17 @@ internal static class AssetListQuery
 
         internal bool Matches(AssetIndexArena.ArenaReadView view, int arenaIndex, ClassIDType type)
         {
-            if (MatchesSingleNeedle(view, arenaIndex, type))
+            return Matches(view, arenaIndex, type, rootDirMask: null, subTermDirMasks: null);
+        }
+
+        internal bool Matches(
+            AssetIndexArena.ArenaReadView view,
+            int arenaIndex,
+            ClassIDType type,
+            bool[]? rootDirMask,
+            bool[]?[]? subTermDirMasks)
+        {
+            if (MatchesSingleNeedle(view, arenaIndex, type, rootDirMask))
             {
                 return true;
             }
@@ -268,7 +402,8 @@ internal static class AssetListQuery
 
             for (var i = 0; i < _subTerms.Length; i++)
             {
-                if (!_subTerms[i].MatchesSingleNeedle(view, arenaIndex, type))
+                var subMask = subTermDirMasks != null ? subTermDirMasks[i] : null;
+                if (!_subTerms[i].MatchesSingleNeedle(view, arenaIndex, type, subMask))
                 {
                     return false;
                 }
@@ -277,27 +412,56 @@ internal static class AssetListQuery
             return true;
         }
 
-        private bool MatchesSingleNeedle(AssetIndexArena.ArenaReadView view, int arenaIndex, ClassIDType type)
+        private bool MatchesSingleNeedle(
+            AssetIndexArena.ArenaReadView view,
+            int arenaIndex,
+            ClassIDType type,
+            bool[]? dirMask)
         {
-            if (_normalTypeMatchCache.GetOrAdd(type, static (t, self) => self.EvaluateNormalTypeMatch(t), this))
+            if (MatchesNormalTypeArena(type))
             {
                 return true;
             }
 
             ReadOnlySpan<byte> upperAsciiNeedle = _upperAsciiNeedle;
             ReadOnlySpan<char> charNeedle = _text.AsSpan();
-            if (view.NameContainsOrdinalIgnoreCase(arenaIndex, upperAsciiNeedle, charNeedle, _isAsciiNeedle))
+            if (view.NameContainsOrdinalIgnoreCase(arenaIndex, upperAsciiNeedle, charNeedle, _isAsciiNeedle, _canMatchPureAscii))
             {
                 return true;
             }
 
-            if (view.ContainerContainsOrdinalIgnoreCase(arenaIndex, upperAsciiNeedle, charNeedle, _isAsciiNeedle))
+            if (dirMask != null)
+            {
+                var dirId = view.GetContainerDirId(arenaIndex);
+                if ((uint)dirId < (uint)dirMask.Length)
+                {
+                    if (dirMask[dirId])
+                    {
+                        return true;
+                    }
+
+                    if (!_endsWithSeparator
+                        && view.ContainerContainsOrdinalIgnoreCase(arenaIndex, dirMask, upperAsciiNeedle, charNeedle, _isAsciiNeedle, _canMatchPureAscii))
+                    {
+                        return true;
+                    }
+                }
+                else if (view.ContainerContainsOrdinalIgnoreCase(arenaIndex, upperAsciiNeedle, charNeedle, _isAsciiNeedle, _canMatchPureAscii))
+                {
+                    return true;
+                }
+            }
+            else if (view.ContainerContainsOrdinalIgnoreCase(arenaIndex, upperAsciiNeedle, charNeedle, _isAsciiNeedle, _canMatchPureAscii))
             {
                 return true;
             }
 
-            if (view.ContainerContainsFbxSegment(arenaIndex)
-                && _fbxTypeMatchCache.GetOrAdd(type, static (t, self) => self.EvaluateFbxTypeMatch(t), this))
+            if (!_canMatchPureAscii)
+            {
+                return false;
+            }
+
+            if (view.ContainerContainsFbxSegment(arenaIndex) && MatchesFbxTypeArena(type))
             {
                 return true;
             }
@@ -333,6 +497,99 @@ internal static class AssetListQuery
         {
             return !string.IsNullOrEmpty(value) && value.AsSpan().Contains(_text.AsSpan(), StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    internal static bool CanNarrowFilterQuery(
+        AssetClassItem? previousClassFilter,
+        HashSet<ClassIDType>? previousSelectedTypes,
+        string? previousFilter,
+        AssetClassItem? nextClassFilter,
+        HashSet<ClassIDType>? nextSelectedTypes,
+        string? nextFilter)
+    {
+        if (previousClassFilter != null)
+        {
+            if (nextClassFilter == null
+                || nextClassFilter.ClassID != previousClassFilter.ClassID
+                || !string.Equals(nextClassFilter.UnityVersion ?? string.Empty, previousClassFilter.UnityVersion ?? string.Empty, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        else if (nextClassFilter != null)
+        {
+            if (previousSelectedTypes != null && !previousSelectedTypes.Contains((ClassIDType)nextClassFilter.ClassID))
+            {
+                return false;
+            }
+        }
+        else if (previousSelectedTypes != null)
+        {
+            if (nextSelectedTypes == null || !nextSelectedTypes.IsSubsetOf(previousSelectedTypes))
+            {
+                return false;
+            }
+        }
+
+        var prev = previousFilter ?? string.Empty;
+        var next = nextFilter ?? string.Empty;
+        if (prev.Length == 0)
+        {
+            return true;
+        }
+
+        if (next.Length == 0)
+        {
+            return false;
+        }
+
+        if (string.Equals(prev, next, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var prevTerms = GetEffectiveSearchTerms(prev);
+        var nextTerms = GetEffectiveSearchTerms(next);
+
+        if (prevTerms.Length == 1 && prevTerms[0].AsSpan().IndexOfAny(' ', '\t') >= 0 && nextTerms.Length > 1)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < prevTerms.Length; i++)
+        {
+            var prevTerm = prevTerms[i];
+            var covered = false;
+            for (var j = 0; j < nextTerms.Length; j++)
+            {
+                if (nextTerms[j].Contains(prevTerm, StringComparison.OrdinalIgnoreCase))
+                {
+                    covered = true;
+                    break;
+                }
+            }
+
+            if (!covered)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string[] GetEffectiveSearchTerms(string text)
+    {
+        if (text.AsSpan().IndexOfAny(' ', '\t') >= 0)
+        {
+            var parts = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length > 1)
+            {
+                return parts;
+            }
+        }
+
+        return new[] { text };
     }
 
     internal static bool MatchesClassFilter(AssetItem item, AssetClassItem classFilter)
@@ -408,6 +665,16 @@ internal static class AssetListQuery
 
     internal static int[] FilterArena(
         AssetIndexArena arena,
+        AssetClassItem? classFilter,
+        HashSet<ClassIDType>? selectedTypes,
+        string? filterText,
+        CancellationToken token)
+    {
+        return FilterArena(arena, sourceIndices: null, sourceCount: 0, classFilter, selectedTypes, filterText, token);
+    }
+
+    internal static int[] FilterArena(
+        AssetIndexArena arena,
         ReadOnlySpan<int> sourceIndices,
         AssetClassItem? classFilter,
         HashSet<ClassIDType>? selectedTypes,
@@ -434,21 +701,71 @@ internal static class AssetListQuery
             return Array.Empty<int>();
         }
 
-        var rented = ArrayPool<int>.Shared.Rent(count);
+        const int maxSpanSliceBuffer = 65_536;
+        if (count <= maxSpanSliceBuffer)
+        {
+            var rented = ArrayPool<int>.Shared.Rent(count);
+            try
+            {
+                sourceIndices.CopyTo(rented);
+                return FilterArenaCore(arena, rented, count, classFilter, selectedTypes, textFilter, token);
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(rented);
+            }
+        }
+
+        var sliceBuffer = ArrayPool<int>.Shared.Rent(maxSpanSliceBuffer);
         try
         {
-            sourceIndices.CopyTo(rented);
-            return FilterArenaCore(arena, rented, count, classFilter, selectedTypes, textFilter, token);
+            textFilter?.EnsureArenaTypeMasks();
+            var chunks = new List<int[]>();
+            var totalMatches = 0;
+
+            for (var offset = 0; offset < count; offset += maxSpanSliceBuffer)
+            {
+                token.ThrowIfCancellationRequested();
+                var len = Math.Min(maxSpanSliceBuffer, count - offset);
+                sourceIndices.Slice(offset, len).CopyTo(sliceBuffer);
+                var sliceMatches = FilterArenaCore(arena, sliceBuffer, len, classFilter, selectedTypes, textFilter, token);
+                if (sliceMatches.Length > 0)
+                {
+                    chunks.Add(sliceMatches);
+                    totalMatches += sliceMatches.Length;
+                }
+            }
+
+            if (totalMatches == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (chunks.Count == 1)
+            {
+                return chunks[0];
+            }
+
+            var combined = new int[totalMatches];
+            var write = 0;
+            for (var i = 0; i < chunks.Count; i++)
+            {
+                var part = chunks[i];
+                Array.Copy(part, 0, combined, write, part.Length);
+                write += part.Length;
+            }
+
+            return combined;
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(rented);
+            ArrayPool<int>.Shared.Return(sliceBuffer);
         }
     }
 
     internal static int[] FilterArena(
         AssetIndexArena arena,
-        int[] sourceIndices,
+        int[]? sourceIndices,
         int sourceCount,
         AssetClassItem? classFilter,
         HashSet<ClassIDType>? selectedTypes,
@@ -456,13 +773,93 @@ internal static class AssetListQuery
         CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(arena);
-        ArgumentNullException.ThrowIfNull(sourceIndices);
+        var textFilter = TextFilter.Create(filterText);
+
+        if (sourceIndices == null)
+        {
+            var arenaCount = arena.Count;
+            if (arenaCount <= 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (classFilter == null && selectedTypes != null && selectedTypes.Count == 0)
+            {
+                token.ThrowIfCancellationRequested();
+                return Array.Empty<int>();
+            }
+
+            if (classFilter != null)
+            {
+                var classBucket = arena.GetIndicesForClassSnapshot((ClassIDType)classFilter.ClassID);
+                if (classBucket.Length == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                return FilterArenaCore(arena, classBucket, classBucket.Length, classFilter, selectedTypes: null, textFilter, token);
+            }
+
+            if (selectedTypes != null && selectedTypes.Count == 1)
+            {
+                ClassIDType onlyType = default;
+                foreach (var t in selectedTypes)
+                {
+                    onlyType = t;
+                }
+
+                var classBucket = arena.GetIndicesForClassSnapshot(onlyType);
+                if (classBucket.Length == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                if (textFilter == null)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return classBucket;
+                }
+
+                return FilterArenaCore(arena, classBucket, classBucket.Length, classFilter: null, selectedTypes, textFilter, token);
+            }
+
+            if (selectedTypes != null && selectedTypes.Count > 1)
+            {
+                var combinedBucket = arena.GetIndicesForClassesSnapshot(selectedTypes);
+                if (combinedBucket.Length == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                if (textFilter == null)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return combinedBucket;
+                }
+
+                return FilterArenaCore(arena, combinedBucket, combinedBucket.Length, classFilter: null, selectedTypes, textFilter, token);
+            }
+
+            if (classFilter == null && selectedTypes == null && textFilter == null)
+            {
+                token.ThrowIfCancellationRequested();
+                var identity = new int[arenaCount];
+                for (var i = 0; i < arenaCount; i++)
+                {
+                    identity[i] = i;
+                }
+
+                return identity;
+            }
+
+            return FilterArenaCore(arena, sourceIndices: null, arenaCount, classFilter, selectedTypes, textFilter, token);
+        }
+
         if (sourceCount <= 0)
         {
             return Array.Empty<int>();
         }
 
-        var textFilter = TextFilter.Create(filterText);
         if (classFilter == null && selectedTypes == null && textFilter == null)
         {
             token.ThrowIfCancellationRequested();
@@ -482,60 +879,224 @@ internal static class AssetListQuery
 
     private static int[] FilterArenaCore(
         AssetIndexArena arena,
-        int[] sourceIndices,
+        int[]? sourceIndices,
         int sourceCount,
         AssetClassItem? classFilter,
         HashSet<ClassIDType>? selectedTypes,
         TextFilter? textFilter,
         CancellationToken token)
     {
-        const int lockChunkSize = 4096;
-        var matchBuffer = ArrayPool<int>.Shared.Rent(sourceCount);
-        try
+        if (sourceCount <= 0)
         {
-            var matchCount = 0;
-            for (var start = 0; start < sourceCount; start += lockChunkSize)
-            {
-                token.ThrowIfCancellationRequested();
-                var end = Math.Min(sourceCount, start + lockChunkSize);
-                matchCount = arena.ExecuteReadLocked(
-                    (SourceIndices: sourceIndices, Start: start, End: end, MatchBuffer: matchBuffer, MatchCount: matchCount, ClassFilter: classFilter, SelectedTypes: selectedTypes, TextFilter: textFilter),
-                    static (view, state) =>
-                    {
-                        var write = state.MatchCount;
-                        var src = state.SourceIndices;
-                        var dst = state.MatchBuffer;
-                        for (var i = state.Start; i < state.End; i++)
-                        {
-                            var idx = src[i];
-                            if (AcceptsArenaView(view, idx, state.ClassFilter, state.SelectedTypes, state.TextFilter))
-                            {
-                                dst[write++] = idx;
-                            }
-                        }
+            return Array.Empty<int>();
+        }
 
-                        return write;
-                    });
-            }
-
-            if (matchCount == 0)
+        bool[]? smallTypeMask = null;
+        var hasSparseSelectedTypes = false;
+        if (classFilter == null && selectedTypes != null)
+        {
+            if (selectedTypes.Count == 0)
             {
                 return Array.Empty<int>();
             }
 
-            var result = new int[matchCount];
-            Array.Copy(matchBuffer, result, matchCount);
-            return result;
+            smallTypeMask = new bool[SmallTypeCacheSize];
+            foreach (var type in selectedTypes)
+            {
+                var id = (int)type;
+                if ((uint)id < SmallTypeCacheSize)
+                {
+                    smallTypeMask[id] = true;
+                }
+                else
+                {
+                    hasSparseSelectedTypes = true;
+                }
+            }
         }
-        finally
-        {
-            ArrayPool<int>.Shared.Return(matchBuffer);
-        }
+
+        textFilter?.EnsureArenaTypeMasks();
+
+        var targetClassId = classFilter?.ClassID ?? 0;
+        var targetUnityVersion = classFilter?.UnityVersion ?? string.Empty;
+        var buildDirMasks = textFilter != null && sourceCount >= 256;
+
+        return arena.ExecuteReadLocked(
+            (SourceIndices: sourceIndices, SourceCount: sourceCount, HasClassFilter: classFilter != null, TargetClassId: targetClassId, TargetUnityVersion: targetUnityVersion, SelectedTypes: selectedTypes, SmallTypeMask: smallTypeMask, HasSparseSelectedTypes: hasSparseSelectedTypes, TextFilter: textFilter, BuildDirMasks: buildDirMasks, Token: token),
+            static (view, state) =>
+            {
+                bool[]? originUnityMatch = null;
+                var hasPerIndexOverrides = false;
+                if (state.HasClassFilter)
+                {
+                    var originVersions = view.GetOriginSourceFileUnityVersionsSnapshot();
+                    originUnityMatch = new bool[originVersions.Length];
+                    for (var oid = 0; oid < originVersions.Length; oid++)
+                    {
+                        originUnityMatch[oid] = string.Equals(originVersions[oid], state.TargetUnityVersion, StringComparison.Ordinal);
+                    }
+
+                    hasPerIndexOverrides = view.HasPerIndexSourceFileOverrides;
+                }
+
+                bool[]? rootDirMask = null;
+                bool[]?[]? subTermDirMasks = null;
+                if (state.BuildDirMasks && state.TextFilter != null)
+                {
+                    rootDirMask = view.BuildContainerDirMatchMask(
+                        state.TextFilter.UpperAsciiNeedle,
+                        state.TextFilter.Text.AsSpan(),
+                        state.TextFilter.IsAsciiNeedle,
+                        state.TextFilter.CanMatchPureAscii,
+                        out _);
+                    var subTerms = state.TextFilter.SubTerms;
+                    if (subTerms != null)
+                    {
+                        subTermDirMasks = new bool[]?[subTerms.Length];
+                        for (var t = 0; t < subTerms.Length; t++)
+                        {
+                            var sub = subTerms[t];
+                            subTermDirMasks[t] = view.BuildContainerDirMatchMask(
+                                sub.UpperAsciiNeedle,
+                                sub.Text.AsSpan(),
+                                sub.IsAsciiNeedle,
+                                sub.CanMatchPureAscii,
+                                out _);
+                        }
+                    }
+                }
+
+                var count = state.SourceCount;
+                var src = state.SourceIndices;
+
+                bool MatchesRow(int idx)
+                {
+                    var type = view.GetType(idx);
+                    if (state.HasClassFilter)
+                    {
+                        if ((int)type != state.TargetClassId)
+                        {
+                            return false;
+                        }
+
+                        if (hasPerIndexOverrides && view.TryGetPerIndexSourceFileOverride(idx, out var overrideFile))
+                        {
+                            if (!string.Equals(overrideFile?.unityVersion ?? string.Empty, state.TargetUnityVersion, StringComparison.Ordinal))
+                            {
+                                return false;
+                            }
+                        }
+                        else
+                        {
+                            var oid = view.GetOriginId(idx);
+                            if ((uint)oid >= (uint)originUnityMatch!.Length || !originUnityMatch[oid])
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    else if (state.SmallTypeMask != null)
+                    {
+                        var id = (int)type;
+                        var allowed = (uint)id < SmallTypeCacheSize
+                            ? state.SmallTypeMask[id]
+                            : (state.HasSparseSelectedTypes && state.SelectedTypes!.Contains(type));
+                        if (!allowed)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return state.TextFilter == null
+                        || state.TextFilter.Matches(view, idx, type, rootDirMask, subTermDirMasks);
+                }
+
+                if (count < ParallelFilterThreshold)
+                {
+                    List<int>? matches = null;
+                    for (var i = 0; i < count; i++)
+                    {
+                        if ((i & 4095) == 0)
+                        {
+                            state.Token.ThrowIfCancellationRequested();
+                        }
+
+                        var idx = src != null ? src[i] : i;
+                        if (MatchesRow(idx))
+                        {
+                            (matches ??= new List<int>()).Add(idx);
+                        }
+                    }
+
+                    return matches == null || matches.Count == 0 ? Array.Empty<int>() : matches.ToArray();
+                }
+
+                var workerCount = Math.Max(1, Environment.ProcessorCount);
+                var chunkSize = Math.Max(FilterChunkSize, (count + (workerCount * 4) - 1) / (workerCount * 4));
+                var chunkCount = (count + chunkSize - 1) / chunkSize;
+                var chunkResults = new List<int>?[chunkCount];
+                var options = new ParallelOptions
+                {
+                    CancellationToken = state.Token,
+                    MaxDegreeOfParallelism = workerCount,
+                };
+
+                Parallel.For(0, chunkCount, options, chunk =>
+                {
+                    var start = chunk * chunkSize;
+                    var end = Math.Min(count, start + chunkSize);
+                    List<int>? local = null;
+                    for (var i = start; i < end; i++)
+                    {
+                        if (((i - start) & 4095) == 0)
+                        {
+                            state.Token.ThrowIfCancellationRequested();
+                        }
+
+                        var idx = src != null ? src[i] : i;
+                        if (MatchesRow(idx))
+                        {
+                            (local ??= new List<int>()).Add(idx);
+                        }
+                    }
+
+                    chunkResults[chunk] = local;
+                });
+
+                var total = 0;
+                for (var c = 0; c < chunkCount; c++)
+                {
+                    var local = chunkResults[c];
+                    if (local != null)
+                    {
+                        total += local.Count;
+                    }
+                }
+
+                if (total == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                var result = new int[total];
+                var write = 0;
+                for (var c = 0; c < chunkCount; c++)
+                {
+                    var local = chunkResults[c];
+                    if (local != null && local.Count > 0)
+                    {
+                        local.CopyTo(result, write);
+                        write += local.Count;
+                    }
+                }
+
+                return result;
+            });
     }
 
     internal static void SortArenaInPlace(AssetIndexArena arena, int[] indices, string? sortMember, bool descending)
     {
-        SortArenaInPlace(arena, indices, indices?.Length ?? 0, sortMember, descending);
+        SortArenaInPlace(arena, indices, indices?.Length ?? 0, sortMember, descending, referenceCountProvider: null, exportStateProvider: null);
     }
 
     internal static void SortArenaInPlace(
@@ -545,6 +1106,18 @@ internal static class AssetListQuery
         string? sortMember,
         bool descending)
     {
+        SortArenaInPlace(arena, indices, count, sortMember, descending, referenceCountProvider: null, exportStateProvider: null);
+    }
+
+    internal static void SortArenaInPlace(
+        AssetIndexArena arena,
+        int[] indices,
+        int count,
+        string? sortMember,
+        bool descending,
+        Func<int, int>? referenceCountProvider,
+        Func<int, int>? exportStateProvider)
+    {
         ArgumentNullException.ThrowIfNull(arena);
         ArgumentNullException.ThrowIfNull(indices);
         if (count <= 1 || string.IsNullOrEmpty(sortMember))
@@ -553,132 +1126,494 @@ internal static class AssetListQuery
         }
 
         var key = ResolveSortKey(sortMember);
-        arena.ExecuteReadLocked(
-            (Indices: indices, Count: count, Key: key, Descending: descending),
-            static (view, state) => SortArenaInPlaceCore(view, state.Indices, state.Count, state.Key, state.Descending));
+        SortArenaInPlaceCore(arena, indices, count, key, descending, referenceCountProvider, exportStateProvider);
     }
 
     private static void SortArenaInPlaceCore(
-        AssetIndexArena.ArenaReadView view,
+        AssetIndexArena arena,
         int[] indices,
         int count,
         SortKey key,
-        bool descending)
+        bool descending,
+        Func<int, int>? referenceCountProvider = null,
+        Func<int, int>? exportStateProvider = null)
     {
         var slots = ArrayPool<int>.Shared.Rent(count);
         var scratchSlots = ArrayPool<int>.Shared.Rent(count);
         var reordered = ArrayPool<int>.Shared.Rent(count);
         var pathIds = ArrayPool<long>.Shared.Rent(count);
         long[]? numericKeys = null;
-        int[]? nameIds = null;
+        int[]? intKeys = null;
+        int[]? bucketIds = null;
         int[]? containerDirIds = null;
         int[]? containerLeafIds = null;
-        string[]? displayKeys = null;
+        ulong[]? radixKeys64 = null;
+        uint[]? radixKeys32 = null;
 
         try
         {
             for (var i = 0; i < count; i++)
             {
                 slots[i] = i;
-                pathIds[i] = view.GetPathId(indices[i]);
             }
 
-            Comparison<int> comparison;
             switch (key)
             {
                 case SortKey.PathID:
-                    comparison = (l, r) =>
+                    arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds),
+                        static (view, state) =>
+                        {
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                state.PathIds[i] = view.GetPathId(state.Indices[i]);
+                            }
+                        });
+
+                    if (count < 256)
                     {
-                        var cmp = pathIds[l].CompareTo(pathIds[r]);
-                        if (descending) cmp = -cmp;
-                        if (cmp != 0) return cmp;
-                        return CompareArenaTieBreak(view, indices[l], indices[r], pathIds[l], pathIds[r]);
-                    };
+                        new Span<int>(slots, 0, count).Sort((l, r) =>
+                        {
+                            var cmp = pathIds[l].CompareTo(pathIds[r]);
+                            if (descending) cmp = -cmp;
+                            return cmp != 0 ? cmp : CompareArenaOrdinal(indices[l], indices[r]);
+                        });
+                    }
+                    else
+                    {
+                        radixKeys64 = ArrayPool<ulong>.Shared.Rent(count);
+                        for (var i = 0; i < count; i++)
+                        {
+                            var k = unchecked((ulong)pathIds[i]) ^ (1UL << 63);
+                            radixKeys64[i] = descending ? ~k : k;
+                        }
+
+                        RadixSortSlotsByUInt64(slots, scratchSlots, radixKeys64, count);
+                        SortEqualKeyTieRunsUInt64(slots, count, radixKeys64, indices, pathIds, comparePathIdFirst: false);
+                    }
                     break;
 
                 case SortKey.FullSize:
                     numericKeys = ArrayPool<long>.Shared.Rent(count);
-                    for (var i = 0; i < count; i++)
-                    {
-                        numericKeys[i] = view.GetByteSize(indices[i]);
-                    }
-                    var sizesRef = numericKeys;
-                    comparison = (l, r) =>
-                    {
-                        var cmp = sizesRef[l].CompareTo(sizesRef[r]);
-                        if (descending) cmp = -cmp;
-                        if (cmp != 0) return cmp;
-                        return CompareArenaTieBreak(view, indices[l], indices[r], pathIds[l], pathIds[r]);
-                    };
-                    break;
+                    arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds, Sizes: numericKeys),
+                        static (view, state) =>
+                        {
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                var idx = state.Indices[i];
+                                state.PathIds[i] = view.GetPathId(idx);
+                                state.Sizes[i] = view.GetByteSize(idx);
+                            }
+                        });
 
-                case SortKey.Name:
-                    nameIds = ArrayPool<int>.Shared.Rent(count);
-                    for (var i = 0; i < count; i++)
+                    if (count < 256)
                     {
-                        nameIds[i] = view.GetNameId(indices[i]);
+                        var sizesRef = numericKeys;
+                        new Span<int>(slots, 0, count).Sort((l, r) =>
+                        {
+                            var cmp = sizesRef[l].CompareTo(sizesRef[r]);
+                            if (descending) cmp = -cmp;
+                            return cmp != 0 ? cmp : ComparePathIdThenOrdinal(indices, pathIds, l, r);
+                        });
                     }
-                    var namesRef = nameIds;
-                    comparison = (l, r) =>
+                    else
                     {
-                        var cmp = view.CompareNameIdsOrdinalIgnoreCase(namesRef[l], namesRef[r]);
-                        if (descending) cmp = -cmp;
-                        if (cmp != 0) return cmp;
-                        return CompareArenaTieBreakWithNameIds(view, indices[l], indices[r], pathIds[l], pathIds[r], namesRef[l], namesRef[r]);
-                    };
-                    break;
+                        radixKeys64 = ArrayPool<ulong>.Shared.Rent(count);
+                        for (var i = 0; i < count; i++)
+                        {
+                            var k = unchecked((ulong)numericKeys[i]) ^ (1UL << 63);
+                            radixKeys64[i] = descending ? ~k : k;
+                        }
 
-                case SortKey.Container:
-                    containerDirIds = ArrayPool<int>.Shared.Rent(count);
-                    containerLeafIds = ArrayPool<int>.Shared.Rent(count);
-                    for (var i = 0; i < count; i++)
-                    {
-                        var idx = indices[i];
-                        containerDirIds[i] = view.GetContainerDirId(idx);
-                        containerLeafIds[i] = view.GetContainerLeafId(idx);
+                        RadixSortSlotsByUInt64(slots, scratchSlots, radixKeys64, count);
+                        SortEqualKeyTieRunsUInt64(slots, count, radixKeys64, indices, pathIds, comparePathIdFirst: true);
                     }
-                    var dirsRef = containerDirIds;
-                    var leavesRef = containerLeafIds;
-                    comparison = (l, r) =>
-                    {
-                        var cmp = view.CompareContainerIdsOrdinalIgnoreCase(dirsRef[l], leavesRef[l], dirsRef[r], leavesRef[r]);
-                        if (descending) cmp = -cmp;
-                        if (cmp != 0) return cmp;
-                        return CompareArenaTieBreak(view, indices[l], indices[r], pathIds[l], pathIds[r]);
-                    };
                     break;
 
                 case SortKey.DisplayType:
-                    displayKeys = ArrayPool<string>.Shared.Rent(count);
+                {
+                    bucketIds = ArrayPool<int>.Shared.Rent(count);
+                    var displayLabels = arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds, Buckets: bucketIds),
+                        static (view, state) =>
+                        {
+                            var smallMap = new int[SmallTypeCacheSize * 2];
+                            Array.Fill(smallMap, -1);
+                            Dictionary<(int TypeId, bool IsFbx), int>? sparseMap = null;
+                            var labels = new List<string>(32);
+
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                var idx = state.Indices[i];
+                                state.PathIds[i] = view.GetPathId(idx);
+                                var type = view.GetType(idx);
+                                var isFbx = view.ContainerContainsFbxSegment(idx);
+                                var typeId = (int)type;
+
+                                int bucket;
+                                if ((uint)typeId < SmallTypeCacheSize)
+                                {
+                                    var mapIdx = (typeId << 1) | (isFbx ? 1 : 0);
+                                    bucket = smallMap[mapIdx];
+                                    if (bucket < 0)
+                                    {
+                                        bucket = labels.Count;
+                                        smallMap[mapIdx] = bucket;
+                                        labels.Add(GetCachedDisplayType(type, isFbx));
+                                    }
+                                }
+                                else
+                                {
+                                    sparseMap ??= new Dictionary<(int, bool), int>();
+                                    var keyTuple = (typeId, isFbx);
+                                    if (!sparseMap.TryGetValue(keyTuple, out bucket))
+                                    {
+                                        bucket = labels.Count;
+                                        sparseMap[keyTuple] = bucket;
+                                        labels.Add(GetCachedDisplayType(type, isFbx));
+                                    }
+                                }
+
+                                state.Buckets[i] = bucket;
+                            }
+
+                            return labels;
+                        });
+
+                    CountingSortByRankedLabels(slots, scratchSlots, bucketIds, count, displayLabels, descending, indices, pathIds);
+                    break;
+                }
+
+                case SortKey.File:
+                case SortKey.Origin:
+                {
+                    bucketIds = ArrayPool<int>.Shared.Rent(count);
+                    var isOriginPath = key == SortKey.Origin;
+                    var originLabels = arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds, Buckets: bucketIds, IsOriginPath: isOriginPath),
+                        static (view, state) =>
+                        {
+                            var originCount = view.OriginCount;
+                            var labels = new List<string>(originCount + 1);
+                            for (var oid = 0; oid <= originCount; oid++)
+                            {
+                                var origin = view.GetOriginById(oid);
+                                labels.Add(state.IsOriginPath ? origin.OriginalPath : origin.SerializedFileName);
+                            }
+
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                var idx = state.Indices[i];
+                                state.PathIds[i] = view.GetPathId(idx);
+                                state.Buckets[i] = view.GetOriginId(idx);
+                            }
+
+                            return labels;
+                        });
+
+                    CountingSortByRankedLabels(slots, scratchSlots, bucketIds, count, originLabels, descending, indices, pathIds);
+                    break;
+                }
+
+                case SortKey.ReferenceCount:
+                case SortKey.ExportState:
+                {
+                    arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds),
+                        static (view, state) =>
+                        {
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                state.PathIds[i] = view.GetPathId(state.Indices[i]);
+                            }
+                        });
+
+                    var provider = key == SortKey.ReferenceCount ? referenceCountProvider : exportStateProvider;
+                    if (provider == null)
+                    {
+                        SortRangeByPathIdThenOrdinal(slots, 0, count, indices, pathIds);
+                        break;
+                    }
+
+                    intKeys = ArrayPool<int>.Shared.Rent(count);
                     for (var i = 0; i < count; i++)
                     {
-                        var idx = indices[i];
-                        var type = view.GetType(idx);
-                        var isFbx = view.ContainerContainsFbxSegment(idx);
-                        displayKeys[i] = GetCachedDisplayType(type, isFbx);
+                        intKeys[i] = provider(indices[i]);
                     }
-                    var displayRef = displayKeys;
-                    comparison = (l, r) =>
+
+                    if (count < 256)
                     {
-                        var cmp = CompareNullableText(displayRef[l], displayRef[r]);
-                        if (descending) cmp = -cmp;
-                        if (cmp != 0) return cmp;
-                        return CompareArenaTieBreak(view, indices[l], indices[r], pathIds[l], pathIds[r]);
-                    };
+                        var valsRef = intKeys;
+                        new Span<int>(slots, 0, count).Sort((l, r) =>
+                        {
+                            var cmp = valsRef[l].CompareTo(valsRef[r]);
+                            if (descending) cmp = -cmp;
+                            return cmp != 0 ? cmp : ComparePathIdThenOrdinal(indices, pathIds, l, r);
+                        });
+                    }
+                    else
+                    {
+                        radixKeys32 = ArrayPool<uint>.Shared.Rent(count);
+                        for (var i = 0; i < count; i++)
+                        {
+                            var k = unchecked((uint)intKeys[i]) ^ 0x8000_0000u;
+                            radixKeys32[i] = descending ? ~k : k;
+                        }
+
+                        RadixSortSlotsByUInt32(slots, scratchSlots, radixKeys32, count);
+                        SortEqualKeyTieRunsUInt32(slots, count, radixKeys32, indices, pathIds);
+                    }
                     break;
+                }
+
+                case SortKey.Name:
+                {
+                    intKeys = ArrayPool<int>.Shared.Rent(count);
+                    var nameRanks = arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds, NameIds: intKeys),
+                        static (view, state) =>
+                        {
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                var idx = state.Indices[i];
+                                state.PathIds[i] = view.GetPathId(idx);
+                                state.NameIds[i] = view.GetNameId(idx);
+                            }
+
+                            return view.GetNameLexRanksSnapshot();
+                        });
+
+                    if (count < 256)
+                    {
+                        var idsRef = intKeys;
+                        new Span<int>(slots, 0, count).Sort((l, r) =>
+                        {
+                            var cmp = nameRanks[idsRef[l]].CompareTo(nameRanks[idsRef[r]]);
+                            if (descending) cmp = -cmp;
+                            return cmp != 0 ? cmp : ComparePathIdThenOrdinal(indices, pathIds, l, r);
+                        });
+                    }
+                    else
+                    {
+                        radixKeys32 = ArrayPool<uint>.Shared.Rent(count);
+                        for (var i = 0; i < count; i++)
+                        {
+                            var k = unchecked((uint)nameRanks[intKeys[i]]);
+                            radixKeys32[i] = descending ? ~k : k;
+                        }
+
+                        RadixSortSlotsByUInt32(slots, scratchSlots, radixKeys32, count);
+                        SortEqualKeyTieRunsUInt32(slots, count, radixKeys32, indices, pathIds);
+                    }
+                    break;
+                }
+
+                case SortKey.Container:
+                {
+                    containerDirIds = ArrayPool<int>.Shared.Rent(count);
+                    containerLeafIds = ArrayPool<int>.Shared.Rent(count);
+                    radixKeys32 = ArrayPool<uint>.Shared.Rent(count);
+                    var containerSnapshot = arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds, DirIds: containerDirIds, LeafIds: containerLeafIds, ContainerRanks: radixKeys32, Descending: descending),
+                        static (view, state) =>
+                        {
+                            var anyRootOnlyLeaf = false;
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                var idx = state.Indices[i];
+                                state.PathIds[i] = view.GetPathId(idx);
+                                var dirId = view.GetContainerDirId(idx);
+                                var leafId = view.GetContainerLeafId(idx);
+                                state.DirIds[i] = dirId;
+                                state.LeafIds[i] = leafId;
+                                if (dirId == 0 && leafId > 0)
+                                {
+                                    anyRootOnlyLeaf = true;
+                                }
+                            }
+
+                            var (dirRanks, prefixRangeEnds, leafRanks) = view.GetContainerLexRanksSnapshot();
+                            var anyOverlap = false;
+                            for (var d = 1; d < dirRanks.Length; d++)
+                            {
+                                if (prefixRangeEnds[d] > dirRanks[d])
+                                {
+                                    anyOverlap = true;
+                                    break;
+                                }
+                            }
+
+                            var hasDenseRanks = false;
+                            if (anyOverlap || anyRootOnlyLeaf)
+                            {
+                                var uniqueMap = new Dictionary<(int DirId, int LeafId), int>(256);
+                                var uniquePairs = new List<(int DirId, int LeafId)>(256);
+                                int lastDir = -1, lastLeaf = -1, lastId = -1;
+
+                                for (var i = 0; i < state.Count; i++)
+                                {
+                                    var d = state.DirIds[i];
+                                    var l = state.LeafIds[i];
+                                    if (d == lastDir && l == lastLeaf)
+                                    {
+                                        state.ContainerRanks[i] = unchecked((uint)lastId);
+                                        continue;
+                                    }
+
+                                    var pair = (d, l);
+                                    if (!uniqueMap.TryGetValue(pair, out var id))
+                                    {
+                                        id = uniquePairs.Count;
+                                        uniqueMap[pair] = id;
+                                        uniquePairs.Add(pair);
+                                    }
+
+                                    lastDir = d;
+                                    lastLeaf = l;
+                                    lastId = id;
+                                    state.ContainerRanks[i] = unchecked((uint)id);
+                                }
+
+                                int CompareUniquePair(int a, int b)
+                                {
+                                    var pa = uniquePairs[a];
+                                    var pb = uniquePairs[b];
+                                    if (pa.DirId == pb.DirId && pa.LeafId == pb.LeafId)
+                                    {
+                                        return 0;
+                                    }
+                                    if (pa.DirId == 0 && pa.LeafId == 0)
+                                    {
+                                        return 1;
+                                    }
+                                    if (pb.DirId == 0 && pb.LeafId == 0)
+                                    {
+                                        return -1;
+                                    }
+                                    if (pa.DirId > 0 && pb.DirId > 0)
+                                    {
+                                        var lr = dirRanks[pa.DirId];
+                                        var rr = dirRanks[pb.DirId];
+                                        if (lr == rr)
+                                        {
+                                            return leafRanks[pa.LeafId].CompareTo(leafRanks[pb.LeafId]);
+                                        }
+                                        if (lr < rr && rr > prefixRangeEnds[pa.DirId])
+                                        {
+                                            return -1;
+                                        }
+                                        if (lr > rr && lr > prefixRangeEnds[pb.DirId])
+                                        {
+                                            return 1;
+                                        }
+                                    }
+
+                                    return view.CompareContainerIdsOrdinalIgnoreCase(pa.DirId, pa.LeafId, pb.DirId, pb.LeafId);
+                                }
+
+                                var order = new int[uniquePairs.Count];
+                                for (var u = 0; u < order.Length; u++)
+                                {
+                                    order[u] = u;
+                                }
+
+                                Array.Sort(order, CompareUniquePair);
+
+                                var denseRankById = new int[order.Length];
+                                var currentRank = 0;
+                                for (var u = 0; u < order.Length; u++)
+                                {
+                                    if (u > 0 && CompareUniquePair(order[u - 1], order[u]) != 0)
+                                    {
+                                        currentRank++;
+                                    }
+
+                                    denseRankById[order[u]] = currentRank;
+                                }
+
+                                for (var i = 0; i < state.Count; i++)
+                                {
+                                    var rank = unchecked((uint)denseRankById[(int)state.ContainerRanks[i]]);
+                                    state.ContainerRanks[i] = state.Descending ? ~rank : rank;
+                                }
+
+                                hasDenseRanks = true;
+                            }
+
+                            return (DirRanks: dirRanks, LeafRanks: leafRanks, HasDenseRanks: hasDenseRanks);
+                        });
+
+                    if (containerSnapshot.HasDenseRanks)
+                    {
+                        if (count < 256)
+                        {
+                            var ranksRef = radixKeys32;
+                            new Span<int>(slots, 0, count).Sort((l, r) =>
+                            {
+                                var cmp = ranksRef[l].CompareTo(ranksRef[r]);
+                                return cmp != 0 ? cmp : ComparePathIdThenOrdinal(indices, pathIds, l, r);
+                            });
+                        }
+                        else
+                        {
+                            RadixSortSlotsByUInt32(slots, scratchSlots, radixKeys32, count);
+                            SortEqualKeyTieRunsUInt32(slots, count, radixKeys32, indices, pathIds);
+                        }
+                    }
+                    else
+                    {
+                        var dirRanks = containerSnapshot.DirRanks;
+                        var leafRanks = containerSnapshot.LeafRanks;
+                        if (count < 256)
+                        {
+                            var dirsRef = containerDirIds;
+                            var leavesRef = containerLeafIds;
+                            new Span<int>(slots, 0, count).Sort((l, r) =>
+                            {
+                                var ld = dirsRef[l];
+                                var ll = leavesRef[l];
+                                var rd = dirsRef[r];
+                                var rl = leavesRef[r];
+                                var lKey = ld == 0 && ll == 0 ? ulong.MaxValue : (((ulong)unchecked((uint)dirRanks[ld]) << 32) | unchecked((uint)(leafRanks[ll] + 1)));
+                                var rKey = rd == 0 && rl == 0 ? ulong.MaxValue : (((ulong)unchecked((uint)dirRanks[rd]) << 32) | unchecked((uint)(leafRanks[rl] + 1)));
+                                var cmp = lKey.CompareTo(rKey);
+                                if (descending) cmp = -cmp;
+                                return cmp != 0 ? cmp : ComparePathIdThenOrdinal(indices, pathIds, l, r);
+                            });
+                        }
+                        else
+                        {
+                            radixKeys64 = ArrayPool<ulong>.Shared.Rent(count);
+                            for (var i = 0; i < count; i++)
+                            {
+                                var d = containerDirIds[i];
+                                var l = containerLeafIds[i];
+                                var k = d == 0 && l == 0
+                                    ? ulong.MaxValue
+                                    : (((ulong)unchecked((uint)dirRanks[d]) << 32) | unchecked((uint)(leafRanks[l] + 1)));
+                                radixKeys64[i] = descending ? ~k : k;
+                            }
+
+                            RadixSortSlotsByUInt64(slots, scratchSlots, radixKeys64, count);
+                            SortEqualKeyTieRunsUInt64(slots, count, radixKeys64, indices, pathIds, comparePathIdFirst: true);
+                        }
+                    }
+                    break;
+                }
 
                 default:
-                    comparison = (l, r) => CompareArenaTieBreak(view, indices[l], indices[r], pathIds[l], pathIds[r]);
+                    arena.ExecuteReadLocked(
+                        (Indices: indices, Count: count, PathIds: pathIds),
+                        static (view, state) =>
+                        {
+                            for (var i = 0; i < state.Count; i++)
+                            {
+                                state.PathIds[i] = view.GetPathId(state.Indices[i]);
+                            }
+                        });
+                    SortRangeByPathIdThenOrdinal(slots, 0, count, indices, pathIds);
                     break;
-            }
-
-            if (count < ParallelSortThreshold)
-            {
-                new Span<int>(slots, 0, count).Sort(comparison);
-            }
-            else
-            {
-                ParallelSortIntCore(slots, scratchSlots, count, comparison);
             }
 
             for (var i = 0; i < count; i++)
@@ -694,27 +1629,363 @@ internal static class AssetListQuery
             ArrayPool<int>.Shared.Return(scratchSlots);
             ArrayPool<int>.Shared.Return(reordered);
             ArrayPool<long>.Shared.Return(pathIds);
-            if (numericKeys != null)
+            if (numericKeys != null) ArrayPool<long>.Shared.Return(numericKeys);
+            if (intKeys != null) ArrayPool<int>.Shared.Return(intKeys);
+            if (bucketIds != null) ArrayPool<int>.Shared.Return(bucketIds);
+            if (containerDirIds != null) ArrayPool<int>.Shared.Return(containerDirIds);
+            if (containerLeafIds != null) ArrayPool<int>.Shared.Return(containerLeafIds);
+            if (radixKeys64 != null) ArrayPool<ulong>.Shared.Return(radixKeys64);
+            if (radixKeys32 != null) ArrayPool<uint>.Shared.Return(radixKeys32);
+        }
+    }
+
+    private static void CountingSortByRankedLabels(
+        int[] slots,
+        int[] scratchSlots,
+        int[] bucketIds,
+        int count,
+        List<string> labels,
+        bool descending,
+        int[] indices,
+        long[] pathIds)
+    {
+        var labelCount = labels.Count;
+        if (labelCount == 0)
+        {
+            return;
+        }
+
+        var order = new int[labelCount];
+        for (var i = 0; i < labelCount; i++)
+        {
+            order[i] = i;
+        }
+
+        Array.Sort(order, (a, b) =>
+        {
+            var cmp = CompareNullableText(labels[a], labels[b]);
+            if (descending) cmp = -cmp;
+            return cmp;
+        });
+
+        var rankByBucket = new int[labelCount];
+        var denseRank = 0;
+        for (var i = 0; i < labelCount; i++)
+        {
+            if (i > 0)
             {
-                ArrayPool<long>.Shared.Return(numericKeys);
+                var cmp = CompareNullableText(labels[order[i - 1]], labels[order[i]]);
+                if (cmp != 0)
+                {
+                    denseRank++;
+                }
             }
-            if (nameIds != null)
+
+            rankByBucket[order[i]] = denseRank;
+        }
+
+        var rankCount = denseRank + 1;
+        if (rankCount == 1)
+        {
+            SortRangeByPathIdThenOrdinal(slots, 0, count, indices, pathIds);
+            return;
+        }
+
+        var counts = new int[rankCount];
+        for (var i = 0; i < count; i++)
+        {
+            counts[rankByBucket[bucketIds[i]]]++;
+        }
+
+        var offsets = new int[rankCount];
+        var starts = new int[rankCount];
+        var sum = 0;
+        for (var r = 0; r < rankCount; r++)
+        {
+            starts[r] = sum;
+            offsets[r] = sum;
+            sum += counts[r];
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            var r = rankByBucket[bucketIds[i]];
+            scratchSlots[offsets[r]++] = i;
+        }
+
+        Array.Copy(scratchSlots, 0, slots, 0, count);
+
+        if (rankCount > 1 && count >= ParallelSortThreshold)
+        {
+            Parallel.For(0, rankCount, r =>
             {
-                ArrayPool<int>.Shared.Return(nameIds);
-            }
-            if (containerDirIds != null)
+                if (counts[r] > 1)
+                {
+                    SortRangeByPathIdThenOrdinal(slots, starts[r], counts[r], indices, pathIds);
+                }
+            });
+        }
+        else
+        {
+            for (var r = 0; r < rankCount; r++)
             {
-                ArrayPool<int>.Shared.Return(containerDirIds);
-            }
-            if (containerLeafIds != null)
-            {
-                ArrayPool<int>.Shared.Return(containerLeafIds);
-            }
-            if (displayKeys != null)
-            {
-                ArrayPool<string>.Shared.Return(displayKeys, clearArray: true);
+                if (counts[r] > 1)
+                {
+                    SortRangeByPathIdThenOrdinal(slots, starts[r], counts[r], indices, pathIds);
+                }
             }
         }
+    }
+
+    private static void RadixSortSlotsByUInt64(int[] slots, int[] scratch, ulong[] keys, int count)
+    {
+        Span<int> hist = stackalloc int[8 * 256];
+        hist.Clear();
+
+        for (var i = 0; i < count; i++)
+        {
+            var k = keys[i];
+            hist[(int)(k & 0xFF)]++;
+            hist[256 + (int)((k >> 8) & 0xFF)]++;
+            hist[512 + (int)((k >> 16) & 0xFF)]++;
+            hist[768 + (int)((k >> 24) & 0xFF)]++;
+            hist[1024 + (int)((k >> 32) & 0xFF)]++;
+            hist[1280 + (int)((k >> 40) & 0xFF)]++;
+            hist[1536 + (int)((k >> 48) & 0xFF)]++;
+            hist[1792 + (int)((k >> 56) & 0xFF)]++;
+        }
+
+        var src = slots;
+        var dst = scratch;
+        Span<int> offsets = stackalloc int[256];
+
+        for (var pass = 0; pass < 8; pass++)
+        {
+            var shift = pass * 8;
+            var firstBucket = (int)((keys[src[0]] >> shift) & 0xFF);
+            var h = hist.Slice(pass * 256, 256);
+            if (h[firstBucket] == count)
+            {
+                continue;
+            }
+
+            var sum = 0;
+            for (var b = 0; b < 256; b++)
+            {
+                offsets[b] = sum;
+                sum += h[b];
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                var s = src[i];
+                var bucket = (int)((keys[s] >> shift) & 0xFF);
+                dst[offsets[bucket]++] = s;
+            }
+
+            (src, dst) = (dst, src);
+        }
+
+        if (!ReferenceEquals(src, slots))
+        {
+            Array.Copy(src, 0, slots, 0, count);
+        }
+    }
+
+    private static void RadixSortSlotsByUInt32(int[] slots, int[] scratch, uint[] keys, int count)
+    {
+        Span<int> hist = stackalloc int[4 * 256];
+        hist.Clear();
+
+        for (var i = 0; i < count; i++)
+        {
+            var k = keys[i];
+            hist[(int)(k & 0xFF)]++;
+            hist[256 + (int)((k >> 8) & 0xFF)]++;
+            hist[512 + (int)((k >> 16) & 0xFF)]++;
+            hist[768 + (int)((k >> 24) & 0xFF)]++;
+        }
+
+        var src = slots;
+        var dst = scratch;
+        Span<int> offsets = stackalloc int[256];
+
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var shift = pass * 8;
+            var firstBucket = (int)((keys[src[0]] >> shift) & 0xFF);
+            var h = hist.Slice(pass * 256, 256);
+            if (h[firstBucket] == count)
+            {
+                continue;
+            }
+
+            var sum = 0;
+            for (var b = 0; b < 256; b++)
+            {
+                offsets[b] = sum;
+                sum += h[b];
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                var s = src[i];
+                var bucket = (int)((keys[s] >> shift) & 0xFF);
+                dst[offsets[bucket]++] = s;
+            }
+
+            (src, dst) = (dst, src);
+        }
+
+        if (!ReferenceEquals(src, slots))
+        {
+            Array.Copy(src, 0, slots, 0, count);
+        }
+    }
+
+    private static void SortEqualKeyTieRunsUInt64(
+        int[] slots,
+        int count,
+        ulong[] keys,
+        int[] indices,
+        long[] pathIds,
+        bool comparePathIdFirst)
+    {
+        var start = 0;
+        while (start < count)
+        {
+            var key = keys[slots[start]];
+            var end = start + 1;
+            while (end < count && keys[slots[end]] == key)
+            {
+                end++;
+            }
+
+            var len = end - start;
+            if (len > 1)
+            {
+                if (comparePathIdFirst)
+                {
+                    SortRangeByPathIdThenOrdinal(slots, start, len, indices, pathIds);
+                }
+                else
+                {
+                    SortRangeByOrdinal(slots, start, len, indices);
+                }
+            }
+
+            start = end;
+        }
+    }
+
+    private static void SortEqualKeyTieRunsUInt32(
+        int[] slots,
+        int count,
+        uint[] keys,
+        int[] indices,
+        long[] pathIds)
+    {
+        var start = 0;
+        while (start < count)
+        {
+            var key = keys[slots[start]];
+            var end = start + 1;
+            while (end < count && keys[slots[end]] == key)
+            {
+                end++;
+            }
+
+            var len = end - start;
+            if (len > 1)
+            {
+                SortRangeByPathIdThenOrdinal(slots, start, len, indices, pathIds);
+            }
+
+            start = end;
+        }
+    }
+
+    private static void SortRangeByPathIdThenOrdinal(int[] slots, int start, int length, int[] indices, long[] pathIds)
+    {
+        if (length <= 1)
+        {
+            return;
+        }
+
+        if (length < 256)
+        {
+            new Span<int>(slots, start, length).Sort((l, r) => ComparePathIdThenOrdinal(indices, pathIds, l, r));
+            return;
+        }
+
+        var localSlots = ArrayPool<int>.Shared.Rent(length);
+        var localScratch = ArrayPool<int>.Shared.Rent(length);
+        var localKeys = ArrayPool<ulong>.Shared.Rent(length);
+        try
+        {
+            for (var i = 0; i < length; i++)
+            {
+                localSlots[i] = i;
+                localKeys[i] = unchecked((ulong)pathIds[slots[start + i]]) ^ (1UL << 63);
+            }
+
+            RadixSortSlotsByUInt64(localSlots, localScratch, localKeys, length);
+
+            var temp = ArrayPool<int>.Shared.Rent(length);
+            try
+            {
+                for (var i = 0; i < length; i++)
+                {
+                    temp[i] = slots[start + localSlots[i]];
+                }
+
+                Array.Copy(temp, 0, slots, start, length);
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(temp);
+            }
+
+            var runStart = 0;
+            while (runStart < length)
+            {
+                var p = pathIds[slots[start + runStart]];
+                var runEnd = runStart + 1;
+                while (runEnd < length && pathIds[slots[start + runEnd]] == p)
+                {
+                    runEnd++;
+                }
+
+                if (runEnd - runStart > 1)
+                {
+                    SortRangeByOrdinal(slots, start + runStart, runEnd - runStart, indices);
+                }
+
+                runStart = runEnd;
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(localSlots);
+            ArrayPool<int>.Shared.Return(localScratch);
+            ArrayPool<ulong>.Shared.Return(localKeys);
+        }
+    }
+
+    private static void SortRangeByOrdinal(int[] slots, int start, int length, int[] indices)
+    {
+        if (length <= 1)
+        {
+            return;
+        }
+
+        new Span<int>(slots, start, length).Sort((l, r) => CompareArenaOrdinal(indices[l], indices[r]));
+    }
+
+    private static int ComparePathIdThenOrdinal(int[] indices, long[] pathIds, int l, int r)
+    {
+        var cmp = pathIds[l].CompareTo(pathIds[r]);
+        return cmp != 0 ? cmp : CompareArenaOrdinal(indices[l], indices[r]);
     }
 
     internal static void MergeSortedBatch(
@@ -787,6 +2058,20 @@ internal static class AssetListQuery
         string? sortMember,
         bool descending)
     {
+        return MergeSortedArenaBatch(arena, sortedExisting, existingCount, incomingUnsorted, incomingCount, sortMember, descending, referenceCountProvider: null, exportStateProvider: null);
+    }
+
+    internal static int[] MergeSortedArenaBatch(
+        AssetIndexArena arena,
+        int[] sortedExisting,
+        int existingCount,
+        int[] incomingUnsorted,
+        int incomingCount,
+        string? sortMember,
+        bool descending,
+        Func<int, int>? referenceCountProvider,
+        Func<int, int>? exportStateProvider)
+    {
         ArgumentNullException.ThrowIfNull(arena);
         ArgumentNullException.ThrowIfNull(sortedExisting);
         ArgumentNullException.ThrowIfNull(incomingUnsorted);
@@ -816,39 +2101,42 @@ internal static class AssetListQuery
         }
 
         var key = ResolveSortKey(sortMember);
-        var incomingCopy = ArrayPool<int>.Shared.Rent(incomingCount);
+        if (existingCount == 0)
+        {
+            if (incomingCount == 1)
+            {
+                return new[] { incomingUnsorted[0] };
+            }
+
+            var exact = new int[incomingCount];
+            Array.Copy(incomingUnsorted, exact, incomingCount);
+            SortArenaInPlaceCore(arena, exact, incomingCount, key, descending, referenceCountProvider, exportStateProvider);
+            return exact;
+        }
+
+        int[]? rentedIncoming = null;
+        var incomingData = incomingUnsorted;
         try
         {
-            Array.Copy(incomingUnsorted, incomingCopy, incomingCount);
-            if (existingCount == 0)
+            if (incomingCount > 1)
             {
-                if (incomingCount > 1)
-                {
-                    arena.ExecuteReadLocked(
-                        (IncomingCopy: incomingCopy, IncomingCount: incomingCount, Key: key, Descending: descending),
-                        static (view, state) => SortArenaInPlaceCore(view, state.IncomingCopy, state.IncomingCount, state.Key, state.Descending));
-                }
-
-                var exact = new int[incomingCount];
-                Array.Copy(incomingCopy, exact, incomingCount);
-                return exact;
+                rentedIncoming = ArrayPool<int>.Shared.Rent(incomingCount);
+                Array.Copy(incomingUnsorted, rentedIncoming, incomingCount);
+                SortArenaInPlaceCore(arena, rentedIncoming, incomingCount, key, descending, referenceCountProvider, exportStateProvider);
+                incomingData = rentedIncoming;
             }
 
             var merged = new int[totalCount];
             arena.ExecuteReadLocked(
-                (SortedExisting: sortedExisting, ExistingCount: existingCount, IncomingCopy: incomingCopy, IncomingCount: incomingCount, Merged: merged, Key: key, Descending: descending),
+                (SortedExisting: sortedExisting, ExistingCount: existingCount, IncomingCopy: incomingData, IncomingCount: incomingCount, Merged: merged, Key: key, Descending: descending, RefProvider: referenceCountProvider, StateProvider: exportStateProvider),
                 static (view, state) =>
                 {
-                    if (state.IncomingCount > 1)
-                    {
-                        SortArenaInPlaceCore(view, state.IncomingCopy, state.IncomingCount, state.Key, state.Descending);
-                    }
-
                     var incomingPathIds = ArrayPool<long>.Shared.Rent(state.IncomingCount);
                     long[]? incomingNums = null;
                     int[]? incomingNameIds = null;
                     int[]? incomingDirIds = null;
                     int[]? incomingLeafIds = null;
+                    int[]? incomingMetricInts = null;
                     string[]? incomingTexts = null;
 
                     try
@@ -894,6 +2182,25 @@ internal static class AssetListQuery
                                 incomingTexts[j] = GetCachedDisplayType(view.GetType(incIdx), view.ContainerContainsFbxSegment(incIdx));
                             }
                         }
+                        else if (state.Key is SortKey.File or SortKey.Origin)
+                        {
+                            var isOriginPath = state.Key == SortKey.Origin;
+                            incomingTexts = ArrayPool<string>.Shared.Rent(state.IncomingCount);
+                            for (var j = 0; j < state.IncomingCount; j++)
+                            {
+                                var origin = view.GetOrigin(state.IncomingCopy[j]);
+                                incomingTexts[j] = isOriginPath ? origin.OriginalPath : origin.SerializedFileName;
+                            }
+                        }
+                        else if (state.Key is SortKey.ReferenceCount or SortKey.ExportState)
+                        {
+                            var provider = state.Key == SortKey.ReferenceCount ? state.RefProvider : state.StateProvider;
+                            incomingMetricInts = ArrayPool<int>.Shared.Rent(state.IncomingCount);
+                            for (var j = 0; j < state.IncomingCount; j++)
+                            {
+                                incomingMetricInts[j] = provider != null ? provider(state.IncomingCopy[j]) : 0;
+                            }
+                        }
 
                         if (CompareExistingToIncoming(
                             view,
@@ -904,9 +2211,12 @@ internal static class AssetListQuery
                             incomingNameIds != null ? incomingNameIds[0] : 0,
                             incomingDirIds != null ? incomingDirIds[0] : 0,
                             incomingLeafIds != null ? incomingLeafIds[0] : 0,
+                            incomingMetricInts != null ? incomingMetricInts[0] : 0,
                             incomingTexts != null ? incomingTexts[0] : null,
                             state.Key,
-                            state.Descending) <= 0)
+                            state.Descending,
+                            state.RefProvider,
+                            state.StateProvider) <= 0)
                         {
                             Array.Copy(state.SortedExisting, 0, state.Merged, 0, state.ExistingCount);
                             Array.Copy(state.IncomingCopy, 0, state.Merged, state.ExistingCount, state.IncomingCount);
@@ -922,6 +2232,7 @@ internal static class AssetListQuery
                             var incNameId = incomingNameIds != null ? incomingNameIds[ij] : 0;
                             var incDirId = incomingDirIds != null ? incomingDirIds[ij] : 0;
                             var incLeafId = incomingLeafIds != null ? incomingLeafIds[ij] : 0;
+                            var incMetric = incomingMetricInts != null ? incomingMetricInts[ij] : 0;
                             var incText = incomingTexts != null ? incomingTexts[ij] : null;
 
                             if (ei >= state.ExistingCount)
@@ -932,14 +2243,14 @@ internal static class AssetListQuery
                                 break;
                             }
 
-                            if (CompareExistingToIncoming(view, state.SortedExisting[ei], incIdx, incPathId, incNum, incNameId, incDirId, incLeafId, incText, state.Key, state.Descending) <= 0)
+                            if (CompareExistingToIncoming(view, state.SortedExisting[ei], incIdx, incPathId, incNum, incNameId, incDirId, incLeafId, incMetric, incText, state.Key, state.Descending, state.RefProvider, state.StateProvider) <= 0)
                             {
                                 var maxOffset = state.ExistingCount - ei;
                                 var prevOffset = 0;
                                 var offset = 1;
                                 while (offset < maxOffset)
                                 {
-                                    if (CompareExistingToIncoming(view, state.SortedExisting[ei + offset], incIdx, incPathId, incNum, incNameId, incDirId, incLeafId, incText, state.Key, state.Descending) > 0)
+                                    if (CompareExistingToIncoming(view, state.SortedExisting[ei + offset], incIdx, incPathId, incNum, incNameId, incDirId, incLeafId, incMetric, incText, state.Key, state.Descending, state.RefProvider, state.StateProvider) > 0)
                                     {
                                         break;
                                     }
@@ -953,7 +2264,7 @@ internal static class AssetListQuery
                                 while (lo < hi)
                                 {
                                     var mid = lo + ((hi - lo) >> 1);
-                                    if (CompareExistingToIncoming(view, state.SortedExisting[mid], incIdx, incPathId, incNum, incNameId, incDirId, incLeafId, incText, state.Key, state.Descending) > 0)
+                                    if (CompareExistingToIncoming(view, state.SortedExisting[mid], incIdx, incPathId, incNum, incNameId, incDirId, incLeafId, incMetric, incText, state.Key, state.Descending, state.RefProvider, state.StateProvider) > 0)
                                     {
                                         hi = mid;
                                     }
@@ -987,6 +2298,7 @@ internal static class AssetListQuery
                         if (incomingNameIds != null) ArrayPool<int>.Shared.Return(incomingNameIds);
                         if (incomingDirIds != null) ArrayPool<int>.Shared.Return(incomingDirIds);
                         if (incomingLeafIds != null) ArrayPool<int>.Shared.Return(incomingLeafIds);
+                        if (incomingMetricInts != null) ArrayPool<int>.Shared.Return(incomingMetricInts);
                         if (incomingTexts != null) ArrayPool<string>.Shared.Return(incomingTexts, clearArray: true);
                     }
                 });
@@ -995,7 +2307,10 @@ internal static class AssetListQuery
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(incomingCopy);
+            if (rentedIncoming != null)
+            {
+                ArrayPool<int>.Shared.Return(rentedIncoming);
+            }
         }
     }
 
@@ -1008,9 +2323,12 @@ internal static class AssetListQuery
         int incomingNameId,
         int incomingDirId,
         int incomingLeafId,
+        int incomingMetric,
         string? incomingText,
         SortKey key,
-        bool descending)
+        bool descending,
+        Func<int, int>? referenceCountProvider,
+        Func<int, int>? exportStateProvider)
     {
         long existingPathId;
         int cmp;
@@ -1052,6 +2370,34 @@ internal static class AssetListQuery
             case SortKey.DisplayType:
                 var existingDisplay = GetCachedDisplayType(view.GetType(existingIdx), view.ContainerContainsFbxSegment(existingIdx));
                 cmp = CompareNullableText(existingDisplay, incomingText);
+                if (descending) cmp = -cmp;
+                if (cmp != 0) return cmp;
+                existingPathId = view.GetPathId(existingIdx);
+                return CompareArenaTieBreak(view, existingIdx, incomingIdx, existingPathId, incomingPathId);
+
+            case SortKey.File:
+                cmp = CompareNullableText(view.GetOrigin(existingIdx).SerializedFileName, incomingText);
+                if (descending) cmp = -cmp;
+                if (cmp != 0) return cmp;
+                existingPathId = view.GetPathId(existingIdx);
+                return CompareArenaTieBreak(view, existingIdx, incomingIdx, existingPathId, incomingPathId);
+
+            case SortKey.Origin:
+                cmp = CompareNullableText(view.GetOrigin(existingIdx).OriginalPath, incomingText);
+                if (descending) cmp = -cmp;
+                if (cmp != 0) return cmp;
+                existingPathId = view.GetPathId(existingIdx);
+                return CompareArenaTieBreak(view, existingIdx, incomingIdx, existingPathId, incomingPathId);
+
+            case SortKey.ReferenceCount:
+                cmp = (referenceCountProvider != null ? referenceCountProvider(existingIdx) : 0).CompareTo(incomingMetric);
+                if (descending) cmp = -cmp;
+                if (cmp != 0) return cmp;
+                existingPathId = view.GetPathId(existingIdx);
+                return CompareArenaTieBreak(view, existingIdx, incomingIdx, existingPathId, incomingPathId);
+
+            case SortKey.ExportState:
+                cmp = (exportStateProvider != null ? exportStateProvider(existingIdx) : 0).CompareTo(incomingMetric);
                 if (descending) cmp = -cmp;
                 if (cmp != 0) return cmp;
                 existingPathId = view.GetPathId(existingIdx);
@@ -1522,6 +2868,10 @@ internal static class AssetListQuery
             "Container" => SortKey.Container,
             "DisplayType" or "Type" => SortKey.DisplayType,
             "Name" => SortKey.Name,
+            "File" or "SourceFile" or "SerializedFileName" => SortKey.File,
+            "Origin" or "OriginalPath" => SortKey.Origin,
+            "ReferenceCount" or "References" => SortKey.ReferenceCount,
+            "ExportState" or "Status" => SortKey.ExportState,
             _ => SortKey.None,
         };
     }
@@ -1548,6 +2898,12 @@ internal static class AssetListQuery
             SortKey.Container => CompareNullableText(left.Container, right.Container),
             SortKey.DisplayType => CompareNullableText(left.DisplayType, right.DisplayType),
             SortKey.Name => CompareNullableText(left.Name, right.Name),
+            SortKey.File => CompareNullableText(
+                left.SourceFile?.fileName ?? left.Handle?.SerializedFileName,
+                right.SourceFile?.fileName ?? right.Handle?.SerializedFileName),
+            SortKey.Origin => CompareNullableText(
+                left.SourceFile?.originalPath ?? left.Handle?.OriginalPath,
+                right.SourceFile?.originalPath ?? right.Handle?.OriginalPath),
             _ => 0,
         };
 
@@ -1573,7 +2929,25 @@ internal static class AssetListQuery
             return result;
         }
 
-        return CompareNullableText(left.Name, right.Name);
+        result = CompareNullableText(left.Name, right.Name);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = ((int)left.Type).CompareTo((int)right.Type);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        result = CompareNullableText(left.Container, right.Container);
+        if (result != 0)
+        {
+            return result;
+        }
+
+        return left.FullSize.CompareTo(right.FullSize);
     }
 
     internal static int CompareNullableText(string? left, string? right)

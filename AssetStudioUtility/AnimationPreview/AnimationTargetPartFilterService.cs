@@ -1,6 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace AssetStudio.AnimationPreview
@@ -93,7 +95,16 @@ namespace AssetStudio.AnimationPreview
 
     public sealed class AnimationTargetPartFilterService
     {
-        private const int MaxHierarchyDepth = 256;
+        private sealed class RootIdentityComparer : IEqualityComparer<(SerializedFile? File, long PathId)>
+        {
+            public static readonly RootIdentityComparer Instance = new();
+
+            public bool Equals((SerializedFile? File, long PathId) x, (SerializedFile? File, long PathId) y) =>
+                x.PathId == y.PathId && ReferenceEquals(x.File, y.File);
+
+            public int GetHashCode((SerializedFile? File, long PathId) obj) =>
+                HashCode.Combine(RuntimeHelpers.GetHashCode(obj.File), obj.PathId);
+        }
 
         public static uint ComputeUnityPathHash(string? path)
         {
@@ -102,10 +113,24 @@ namespace AssetStudio.AnimationPreview
                 return 0u;
             }
 
-            var crc = new SevenZip.CRC();
-            var bytes = Encoding.UTF8.GetBytes(path);
-            crc.Update(bytes, 0, (uint)bytes.Length);
-            return crc.GetDigest();
+            int maxByteCount = Encoding.UTF8.GetMaxByteCount(path.Length);
+            if (maxByteCount <= 512)
+            {
+                Span<byte> buffer = stackalloc byte[512];
+                int written = Encoding.UTF8.GetBytes(path.AsSpan(), buffer);
+                return SevenZip.CRC.CalculateDigest(buffer.Slice(0, written));
+            }
+
+            byte[] rented = ArrayPool<byte>.Shared.Rent(maxByteCount);
+            try
+            {
+                int written = Encoding.UTF8.GetBytes(path.AsSpan(), rented);
+                return SevenZip.CRC.CalculateDigest(rented.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
 
         public AnimationClipTrackSignature ExtractClipTracks(AnimationClip? clip, Avatar? avatar = null)
@@ -142,6 +167,8 @@ namespace AssetStudio.AnimationPreview
             var bindings = clip.m_ClipBindingConstant?.genericBindings;
             if (bindings != null)
             {
+                Dictionary<uint, string>? tosMap = null;
+                var tos = avatar?.m_TOS;
                 for (int i = 0; i < bindings.Length; i++)
                 {
                     var binding = bindings[i];
@@ -157,10 +184,10 @@ namespace AssetStudio.AnimationPreview
                         hasRootPathTrack = true;
                         paths.Add(string.Empty);
                     }
-                    else if (avatar?.m_TOS != null)
+                    else if (tos != null && tos.Length > 0)
                     {
-                        var resolved = FindTosPath(avatar.m_TOS, pathHash);
-                        if (!string.IsNullOrEmpty(resolved))
+                        tosMap ??= BuildTosLookup(tos);
+                        if (tosMap.TryGetValue(pathHash, out var resolved) && !string.IsNullOrEmpty(resolved))
                         {
                             paths.Add(NormalizePath(resolved));
                         }
@@ -275,7 +302,7 @@ namespace AssetStudio.AnimationPreview
             var current = transform;
             var depth = 0;
 
-            while (current != null && depth < MaxHierarchyDepth)
+            while (current != null)
             {
                 if (depth > 16)
                 {
@@ -350,32 +377,69 @@ namespace AssetStudio.AnimationPreview
             AnimationTargetPartFilterOptions? options = null,
             Avatar? avatar = null)
         {
+            return ResolveRootPartsCore(
+                rootGameObject,
+                clip,
+                options,
+                avatar,
+                checkDirectClipLink: false,
+                out _);
+        }
+
+        private AnimationTargetPartResolution ResolveRootPartsCore(
+            GameObject rootGameObject,
+            AnimationClip? clip,
+            AnimationTargetPartFilterOptions? options,
+            Avatar? avatar,
+            bool checkDirectClipLink,
+            out bool hasDirectClipLink)
+        {
             if (rootGameObject == null)
             {
                 throw new ArgumentNullException(nameof(rootGameObject));
             }
 
+            hasDirectClipLink = false;
             var effectiveOptions = options ?? AnimationTargetPartFilterOptions.Default;
             var rootTransform = GetGameObjectTransform(rootGameObject);
-            var resolvedAvatar = avatar ?? TryFindAvatarInSubtree(rootGameObject, rootTransform);
+            var resolvedAvatar = avatar;
+            if (resolvedAvatar == null
+                && rootGameObject.m_Animator?.m_Avatar != null
+                && rootGameObject.m_Animator.m_Avatar.TryGet(out var directAvatar))
+            {
+                resolvedAvatar = directAvatar;
+            }
+
             var trackSignature = ExtractClipTracks(clip, resolvedAvatar);
+            var trackActive = trackSignature.HasTracks;
+            var shouldScanDirectLink = checkDirectClipLink && clip != null;
 
             var selectedRenderers = new List<Renderer>();
-            var trackMatchedRenderers = new List<Renderer>();
+            var trackMatchedRenderers = effectiveOptions.RequireTrackMatchWhenAvailable && trackActive
+                ? new List<Renderer>()
+                : null;
             var seenRenderers = new HashSet<Renderer>(ReferenceEqualityComparer.Instance);
             var matchedTrackHashes = new HashSet<uint>();
             var visitedTransforms = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+            List<SkinnedMeshRenderer>? deferredSkinned = null;
+            var needAvatarSearch = resolvedAvatar == null && trackActive;
 
             var activePartCount = 0;
             var inactiveSkippedCount = 0;
             var disabledSkippedCount = 0;
             var totalHierarchyParts = 0;
+            var directLinkFound = false;
+            var avatarDiscoveredLate = false;
 
             if (rootTransform == null)
             {
+                if (shouldScanDirectLink)
+                {
+                    directLinkFound = CheckGameObjectDirectClipLink(rootGameObject, clip!);
+                }
+
                 EvaluateNode(
                     rootGameObject,
-                    null,
                     string.Empty,
                     rootGameObject.m_IsActive,
                     ancestorTrackMatched: false);
@@ -403,11 +467,27 @@ namespace AssetStudio.AnimationPreview
                         currentGo = rootGameObject;
                     }
 
+                    if (currentGo != null)
+                    {
+                        if (needAvatarSearch
+                            && currentGo.m_Animator?.m_Avatar != null
+                            && currentGo.m_Animator.m_Avatar.TryGet(out var childAvatar))
+                        {
+                            resolvedAvatar = childAvatar;
+                            needAvatarSearch = false;
+                            avatarDiscoveredLate = true;
+                        }
+
+                        if (shouldScanDirectLink && !directLinkFound)
+                        {
+                            directLinkFound = CheckGameObjectDirectClipLink(currentGo, clip!);
+                        }
+                    }
+
                     var selfActive = currentGo?.m_IsActive ?? true;
                     var effectiveActive = parentActive && selfActive;
                     var nodeTrackMatched = EvaluateNode(
                         currentGo,
-                        currentTransform,
                         relativePath,
                         effectiveActive,
                         ancestorTrackMatched);
@@ -423,17 +503,21 @@ namespace AssetStudio.AnimationPreview
                                 continue;
                             }
 
-                            var childName = string.Empty;
-                            if (childTransform.m_GameObject != null && childTransform.m_GameObject.TryGet(out var childGo))
+                            var childPath = string.Empty;
+                            if (trackActive)
                             {
-                                childName = childGo.m_Name ?? string.Empty;
-                            }
+                                var childName = string.Empty;
+                                if (childTransform.m_GameObject != null && childTransform.m_GameObject.TryGet(out var childGo))
+                                {
+                                    childName = childGo.m_Name ?? string.Empty;
+                                }
 
-                            var childPath = string.IsNullOrEmpty(relativePath)
-                                ? childName
-                                : string.IsNullOrEmpty(childName)
-                                    ? relativePath
-                                    : string.Concat(relativePath, "/", childName);
+                                childPath = string.IsNullOrEmpty(relativePath)
+                                    ? childName
+                                    : string.IsNullOrEmpty(childName)
+                                        ? relativePath
+                                        : string.Concat(relativePath, "/", childName);
+                            }
 
                             stack.Push((childTransform, childPath, effectiveActive, ancestorTrackMatched || nodeTrackMatched));
                         }
@@ -441,7 +525,32 @@ namespace AssetStudio.AnimationPreview
                 }
             }
 
-            if (trackSignature.HasTracks && resolvedAvatar?.m_TOS != null)
+            if (trackActive && avatarDiscoveredLate && resolvedAvatar?.m_TOS != null && resolvedAvatar.m_TOS.Length > 0)
+            {
+                var resolutionWithAvatar = ResolveRootPartsCore(
+                    rootGameObject,
+                    clip,
+                    effectiveOptions,
+                    resolvedAvatar,
+                    checkDirectClipLink: shouldScanDirectLink && !directLinkFound,
+                    out var secondPassDirectLink);
+                hasDirectClipLink = directLinkFound || secondPassDirectLink;
+                return resolutionWithAvatar;
+            }
+
+            if (deferredSkinned != null && trackActive)
+            {
+                for (int i = 0; i < deferredSkinned.Count; i++)
+                {
+                    var smr = deferredSkinned[i];
+                    if (DoesSkinnedRendererMatchClip(smr, rootTransform, trackSignature))
+                    {
+                        trackMatchedRenderers!.Add(smr);
+                    }
+                }
+            }
+
+            if (trackActive && resolvedAvatar?.m_TOS != null)
             {
                 for (int i = 0; i < resolvedAvatar.m_TOS.Length; i++)
                 {
@@ -454,12 +563,12 @@ namespace AssetStudio.AnimationPreview
             }
 
             IReadOnlyList<Renderer> finalRenderers = selectedRenderers;
-            if (effectiveOptions.RequireTrackMatchWhenAvailable
-                && trackSignature.HasTracks
-                && trackMatchedRenderers.Count > 0)
+            if (trackMatchedRenderers != null && trackMatchedRenderers.Count > 0)
             {
                 finalRenderers = trackMatchedRenderers;
             }
+
+            hasDirectClipLink = directLinkFound;
 
             return new AnimationTargetPartResolution
             {
@@ -477,13 +586,12 @@ namespace AssetStudio.AnimationPreview
 
             bool EvaluateNode(
                 GameObject? go,
-                Transform? transform,
                 string relativePath,
                 bool effectiveActive,
                 bool ancestorTrackMatched)
             {
                 var nodeMatched = false;
-                if (trackSignature.HasTracks)
+                if (trackActive)
                 {
                     var pathHash = ComputeUnityPathHash(relativePath);
                     if (trackSignature.PathHashes.Contains(pathHash)
@@ -509,7 +617,7 @@ namespace AssetStudio.AnimationPreview
                 }
 
                 CollectRenderersForGameObject(go, seenRenderers, out var nodeRenderers);
-                if (nodeRenderers.Count == 0)
+                if (nodeRenderers == null || nodeRenderers.Count == 0)
                 {
                     return nodeMatched;
                 }
@@ -538,17 +646,16 @@ namespace AssetStudio.AnimationPreview
 
                     selectedRenderers.Add(renderer);
 
-                    if (effectiveOptions.RequireTrackMatchWhenAvailable && trackSignature.HasTracks)
+                    if (trackMatchedRenderers != null)
                     {
-                        var rendererMatched = nodeMatched || ancestorTrackMatched;
-                        if (!rendererMatched && renderer is SkinnedMeshRenderer smr)
-                        {
-                            rendererMatched = DoesSkinnedRendererMatchClip(smr, rootTransform, trackSignature);
-                        }
-
-                        if (rendererMatched)
+                        if (nodeMatched || ancestorTrackMatched)
                         {
                             trackMatchedRenderers.Add(renderer);
+                        }
+                        else if (renderer is SkinnedMeshRenderer smr)
+                        {
+                            deferredSkinned ??= new List<SkinnedMeshRenderer>();
+                            deferredSkinned.Add(smr);
                         }
                     }
                 }
@@ -679,18 +786,23 @@ namespace AssetStudio.AnimationPreview
             var effectiveOptions = options ?? AnimationTargetPartFilterOptions.Default;
             var results = new List<AnimationTargetCandidateSummary>(
                 candidateRoots.Count + (broadGroupCandidates?.Count ?? 0));
-            var seenRootPathIds = new HashSet<long>();
+            var seenRoots = new HashSet<(SerializedFile? File, long PathId)>(RootIdentityComparer.Instance);
 
             for (int i = 0; i < candidateRoots.Count; i++)
             {
                 var root = candidateRoots[i];
-                if (root == null || !seenRootPathIds.Add(root.m_PathID))
+                if (root == null || !seenRoots.Add((root.assetsFile, root.m_PathID)))
                 {
                     continue;
                 }
 
-                var resolution = ResolveRootParts(root, clip, effectiveOptions);
-                var hasDirectLink = clip != null && HasDirectControllerOrAnimationLink(root, clip);
+                var resolution = ResolveRootPartsCore(
+                    root,
+                    clip,
+                    effectiveOptions,
+                    avatar: null,
+                    checkDirectClipLink: clip != null,
+                    out var hasDirectLink);
                 var score = ComputeCandidateScore(
                     hasDirectLink,
                     resolution.TrackMatchedPathCount,
@@ -877,53 +989,71 @@ namespace AssetStudio.AnimationPreview
                 return false;
             }
 
-            return RuntimeControllerReferencesClip(runtimeController, clip, depth: 0);
+            return RuntimeControllerReferencesClip(runtimeController, clip);
         }
 
-        private static bool RuntimeControllerReferencesClip(RuntimeAnimatorController controller, AnimationClip clip, int depth)
+        private static bool RuntimeControllerReferencesClip(RuntimeAnimatorController controller, AnimationClip clip)
         {
-            if (depth > 8)
-            {
-                return false;
-            }
+            HashSet<RuntimeAnimatorController>? visited = null;
+            RuntimeAnimatorController? current = controller;
+            int hops = 0;
 
-            if (controller is AnimatorController animatorController && animatorController.m_AnimationClips != null)
+            while (current != null)
             {
-                for (int i = 0; i < animatorController.m_AnimationClips.Length; i++)
+                if (hops > 8)
                 {
-                    var clipPtr = animatorController.m_AnimationClips[i];
-                    if (clipPtr != null && IsSameClip(clipPtr, clip))
+                    visited ??= new HashSet<RuntimeAnimatorController>(ReferenceEqualityComparer.Instance);
+                    if (!visited.Add(current))
                     {
-                        return true;
+                        return false;
                     }
                 }
-            }
-            else if (controller is AnimatorOverrideController overrideController)
-            {
-                if (overrideController.m_Clips != null)
-                {
-                    for (int i = 0; i < overrideController.m_Clips.Length; i++)
-                    {
-                        var pair = overrideController.m_Clips[i];
-                        if (pair == null)
-                        {
-                            continue;
-                        }
 
-                        if ((pair.m_OverrideClip != null && IsSameClip(pair.m_OverrideClip, clip))
-                            || (pair.m_OriginalClip != null && IsSameClip(pair.m_OriginalClip, clip)))
+                if (current is AnimatorController animatorController && animatorController.m_AnimationClips != null)
+                {
+                    for (int i = 0; i < animatorController.m_AnimationClips.Length; i++)
+                    {
+                        var clipPtr = animatorController.m_AnimationClips[i];
+                        if (clipPtr != null && IsSameClip(clipPtr, clip))
                         {
                             return true;
                         }
                     }
+
+                    return false;
                 }
 
-                if (overrideController.m_Controller != null
-                    && overrideController.m_Controller.TryGet(out var baseController)
-                    && !ReferenceEquals(baseController, overrideController))
+                if (current is AnimatorOverrideController overrideController)
                 {
-                    return RuntimeControllerReferencesClip(baseController, clip, depth + 1);
+                    if (overrideController.m_Clips != null)
+                    {
+                        for (int i = 0; i < overrideController.m_Clips.Length; i++)
+                        {
+                            var pair = overrideController.m_Clips[i];
+                            if (pair == null)
+                            {
+                                continue;
+                            }
+
+                            if ((pair.m_OverrideClip != null && IsSameClip(pair.m_OverrideClip, clip))
+                                || (pair.m_OriginalClip != null && IsSameClip(pair.m_OriginalClip, clip)))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+
+                    if (overrideController.m_Controller != null
+                        && overrideController.m_Controller.TryGet(out var baseController)
+                        && !ReferenceEquals(baseController, overrideController))
+                    {
+                        current = baseController;
+                        hops++;
+                        continue;
+                    }
                 }
+
+                return false;
             }
 
             return false;
@@ -966,7 +1096,9 @@ namespace AssetStudio.AnimationPreview
 
             return clipPtr.m_PathID != 0
                 && clipPtr.m_PathID == targetClip.m_PathID
-                && clipPtr.m_FileID == 0;
+                && clipPtr.m_FileID == 0
+                && clipPtr.TryGetAssetsFile(out var ptrFile)
+                && ReferenceEquals(ptrFile, targetClip.assetsFile);
         }
 
         private static double ComputeCandidateScore(
@@ -1130,17 +1262,19 @@ namespace AssetStudio.AnimationPreview
         private static void CollectRenderersForGameObject(
             GameObject go,
             HashSet<Renderer> seenRenderers,
-            out List<Renderer> nodeRenderers)
+            out List<Renderer>? nodeRenderers)
         {
-            nodeRenderers = new List<Renderer>(2);
+            nodeRenderers = null;
 
             if (go.m_SkinnedMeshRenderer != null && seenRenderers.Add(go.m_SkinnedMeshRenderer))
             {
+                nodeRenderers ??= new List<Renderer>(2);
                 nodeRenderers.Add(go.m_SkinnedMeshRenderer);
             }
 
             if (go.m_MeshRenderer != null && seenRenderers.Add(go.m_MeshRenderer))
             {
+                nodeRenderers ??= new List<Renderer>(2);
                 nodeRenderers.Add(go.m_MeshRenderer);
             }
 
@@ -1155,6 +1289,7 @@ namespace AssetStudio.AnimationPreview
                         && component is Renderer renderer
                         && seenRenderers.Add(renderer))
                     {
+                        nodeRenderers ??= new List<Renderer>(2);
                         nodeRenderers.Add(renderer);
                     }
                 }
@@ -1204,7 +1339,7 @@ namespace AssetStudio.AnimationPreview
             var depth = 0;
             var reachedRoot = rootTransform == null;
 
-            while (current != null && depth < MaxHierarchyDepth)
+            while (current != null)
             {
                 if (rootTransform != null && ReferenceEquals(current, rootTransform))
                 {
@@ -1258,11 +1393,21 @@ namespace AssetStudio.AnimationPreview
             }
 
             var segments = new List<string>(8);
+            HashSet<Transform>? visited = null;
             var current = transform;
             var depth = 0;
 
-            while (current != null && depth < MaxHierarchyDepth)
+            while (current != null)
             {
+                if (depth > 16)
+                {
+                    visited ??= new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+                    if (!visited.Add(current))
+                    {
+                        break;
+                    }
+                }
+
                 if (current.m_Father == null || !current.m_Father.TryGet(out var parent) || ReferenceEquals(parent, current))
                 {
                     break;
@@ -1294,13 +1439,22 @@ namespace AssetStudio.AnimationPreview
                 return go;
             }
 
+            HashSet<Transform>? visited = null;
             var current = transform;
             var depth = 0;
             while (current.m_Father != null
                 && current.m_Father.TryGet(out var parent)
-                && !ReferenceEquals(parent, current)
-                && depth < MaxHierarchyDepth)
+                && !ReferenceEquals(parent, current))
             {
+                if (depth > 16)
+                {
+                    visited ??= new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+                    if (!visited.Add(parent))
+                    {
+                        break;
+                    }
+                }
+
                 current = parent;
                 depth++;
             }
@@ -1310,65 +1464,15 @@ namespace AssetStudio.AnimationPreview
                 : go;
         }
 
-        private static Avatar? TryFindAvatarInSubtree(GameObject rootGameObject, Transform? rootTransform)
+        private static Dictionary<uint, string> BuildTosLookup(KeyValuePair<uint, string>[] tos)
         {
-            if (rootGameObject.m_Animator?.m_Avatar != null && rootGameObject.m_Animator.m_Avatar.TryGet(out var directAvatar))
-            {
-                return directAvatar;
-            }
-
-            if (rootTransform == null)
-            {
-                return null;
-            }
-
-            var visited = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
-            var stack = new Stack<Transform>();
-            stack.Push(rootTransform);
-
-            while (stack.Count > 0)
-            {
-                var current = stack.Pop();
-                if (!visited.Add(current))
-                {
-                    continue;
-                }
-
-                if (current.m_GameObject != null
-                    && current.m_GameObject.TryGet(out var go)
-                    && go.m_Animator?.m_Avatar != null
-                    && go.m_Animator.m_Avatar.TryGet(out var foundAvatar))
-                {
-                    return foundAvatar;
-                }
-
-                var children = current.m_Children;
-                if (children != null)
-                {
-                    for (int i = 0; i < children.Length; i++)
-                    {
-                        if (children[i] != null && children[i].TryGet(out var child))
-                        {
-                            stack.Push(child);
-                        }
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private static string? FindTosPath(KeyValuePair<uint, string>[] tos, uint hash)
-        {
+            var map = new Dictionary<uint, string>(tos.Length);
             for (int i = 0; i < tos.Length; i++)
             {
-                if (tos[i].Key == hash)
-                {
-                    return tos[i].Value;
-                }
+                map.TryAdd(tos[i].Key, tos[i].Value);
             }
 
-            return null;
+            return map;
         }
 
         private static string NormalizePath(string path)
