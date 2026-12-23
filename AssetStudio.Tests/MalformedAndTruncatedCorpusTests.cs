@@ -1286,7 +1286,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void UnityArchive_TruncatedHeaderAndEntryTable_HandledCleanly()
         {
-            // 1) Cut right after "UnityArchive\0" (13 bytes — missing version uint32)
+            // Cut right after "UnityArchive\0" (13 bytes, missing version/headerOffset)
             var cutMidHeader = Encoding.ASCII.GetBytes("UnityArchive\0");
             using (var ms = new MemoryStream(cutMidHeader))
             using (var reader = new FileReader("trunc_hdr.unity3d", ms))
@@ -1296,24 +1296,102 @@ namespace AssetStudio.Tests
             }
             AssertAssetsManagerSkipsMalformedFileCleanly("trunc_hdr.unity3d", cutMidHeader);
 
-            // 2) Full header prefix followed by truncated entry table bytes -> NotSupportedException
+            // Truncated v6 header followed by short trailing bytes throws EndOfStreamException
             using var tableMs = new MemoryStream();
             tableMs.Write(Encoding.ASCII.GetBytes("UnityArchive\0"));
             WriteUInt32BE(tableMs, 6u);
             tableMs.Write(Encoding.ASCII.GetBytes("5.x.x\0"));
             tableMs.Write(Encoding.ASCII.GetBytes("2019.4.40f1\0"));
-            WriteInt32BE(tableMs, 100); // truncated entry table declaring 100 entries with only 4 trailing bytes
+            WriteInt32BE(tableMs, 100);
             tableMs.Write(new byte[] { 0x01, 0x02, 0x03, 0x04 });
-            var truncEntryTable = tableMs.ToArray();
+            var truncV6Header = tableMs.ToArray();
 
-            using (var ms = new MemoryStream(truncEntryTable))
-            using (var reader = new FileReader("trunc_table.unity3d", ms))
+            using (var ms = new MemoryStream(truncV6Header))
+            using (var reader = new FileReader("trunc_v6.unity3d", ms))
             {
                 Assert.Equal(FileType.BundleFile, reader.FileType);
-                var ex = Assert.Throws<NotSupportedException>(() => new BundleFile(reader));
-                Assert.Contains("UnityArchive", ex.Message, StringComparison.Ordinal);
+                Assert.Throws<EndOfStreamException>(() => new BundleFile(reader));
             }
-            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_table.unity3d", truncEntryTable);
+            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v6.unity3d", truncV6Header);
+
+            // Truncated v5 headerOffset (only 4 high zero bytes present)
+            using var v5TruncOffsetMs = new MemoryStream();
+            v5TruncOffsetMs.Write(Encoding.ASCII.GetBytes("UnityArchive\0"));
+            WriteUInt32BE(v5TruncOffsetMs, 0u);
+            var v5TruncOffset = v5TruncOffsetMs.ToArray();
+            using (var ms = new MemoryStream(v5TruncOffset))
+            using (var reader = new FileReader("trunc_v5_offset.unity3d", ms))
+            {
+                Assert.Equal(FileType.BundleFile, reader.FileType);
+                Assert.Throws<EndOfStreamException>(() => new BundleFile(reader));
+            }
+            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v5_offset.unity3d", v5TruncOffset);
+
+            // Truncated v5 header GUID
+            using var v5TruncGuidMs = new MemoryStream();
+            v5TruncGuidMs.Write(Encoding.ASCII.GetBytes("UnityArchive\0"));
+            WriteInt64BE(v5TruncGuidMs, 21L);
+            WriteUInt32BE(v5TruncGuidMs, 5u);
+            v5TruncGuidMs.Write(Encoding.ASCII.GetBytes("5.x.x\0"));
+            v5TruncGuidMs.Write(Encoding.ASCII.GetBytes("2019.4.40f1\0"));
+            v5TruncGuidMs.Write(new byte[8]);
+            var v5TruncGuid = v5TruncGuidMs.ToArray();
+            using (var ms = new MemoryStream(v5TruncGuid))
+            using (var reader = new FileReader("trunc_v5_guid.unity3d", ms))
+            {
+                Assert.Equal(FileType.BundleFile, reader.FileType);
+                Assert.Throws<EndOfStreamException>(() => new BundleFile(reader));
+            }
+            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v5_guid.unity3d", v5TruncGuid);
+
+            // Truncated v5 node table declaring 100 nodes in a small buffer
+            using var v5TruncNodesMs = new MemoryStream();
+            v5TruncNodesMs.Write(Encoding.ASCII.GetBytes("UnityArchive\0"));
+            WriteInt64BE(v5TruncNodesMs, 21L);
+            WriteUInt32BE(v5TruncNodesMs, 5u);
+            v5TruncNodesMs.Write(Encoding.ASCII.GetBytes("5.x.x\0"));
+            v5TruncNodesMs.Write(Encoding.ASCII.GetBytes("2019.4.40f1\0"));
+            v5TruncNodesMs.Write(new byte[16]); // guid
+            WriteUInt32BE(v5TruncNodesMs, 0u);   // reserved1
+            WriteUInt32BE(v5TruncNodesMs, 0u);   // reserved2
+            uint storageOffset = (uint)(v5TruncNodesMs.Position + 4 - 21L);
+            WriteUInt32BE(v5TruncNodesMs, storageOffset);
+            WriteUInt32BE(v5TruncNodesMs, 100u); // dataOffset
+            WriteUInt32BE(v5TruncNodesMs, 100u); // numNodes
+            v5TruncNodesMs.Write(new byte[16]);
+            var v5TruncNodes = v5TruncNodesMs.ToArray();
+            using (var ms = new MemoryStream(v5TruncNodes))
+            using (var reader = new FileReader("trunc_v5_nodes.unity3d", ms))
+            {
+                Assert.Equal(FileType.BundleFile, reader.FileType);
+                Assert.Throws<InvalidDataException>(() => new BundleFile(reader));
+            }
+            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v5_nodes.unity3d", v5TruncNodes);
+
+            // Truncated v5 block table declaring 100 blocks in a small buffer
+            using var v5TruncBlocksMs = new MemoryStream();
+            v5TruncBlocksMs.Write(Encoding.ASCII.GetBytes("UnityArchive\0"));
+            WriteInt64BE(v5TruncBlocksMs, 21L);
+            WriteUInt32BE(v5TruncBlocksMs, 5u);
+            v5TruncBlocksMs.Write(Encoding.ASCII.GetBytes("5.x.x\0"));
+            v5TruncBlocksMs.Write(Encoding.ASCII.GetBytes("2019.4.40f1\0"));
+            v5TruncBlocksMs.Write(new byte[16]); // guid
+            WriteUInt32BE(v5TruncBlocksMs, 0u);   // reserved1
+            WriteUInt32BE(v5TruncBlocksMs, 0u);   // reserved2
+            uint blocksStorageOffset = (uint)(v5TruncBlocksMs.Position + 4 - 21L);
+            WriteUInt32BE(v5TruncBlocksMs, blocksStorageOffset);
+            WriteUInt32BE(v5TruncBlocksMs, 100u); // dataOffset
+            WriteUInt32BE(v5TruncBlocksMs, 0u);   // numNodes
+            WriteUInt32BE(v5TruncBlocksMs, 100u); // numBlocks
+            v5TruncBlocksMs.Write(new byte[16]);
+            var v5TruncBlocks = v5TruncBlocksMs.ToArray();
+            using (var ms = new MemoryStream(v5TruncBlocks))
+            using (var reader = new FileReader("trunc_v5_blocks.unity3d", ms))
+            {
+                Assert.Equal(FileType.BundleFile, reader.FileType);
+                Assert.Throws<InvalidDataException>(() => new BundleFile(reader));
+            }
+            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v5_blocks.unity3d", v5TruncBlocks);
         }
 
         // =========================================================================

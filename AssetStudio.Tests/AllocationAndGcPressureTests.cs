@@ -1382,6 +1382,96 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void OodleBlockCompressionProvider_InvokeNativeDecompress_SelectsFuzzSafeZeroOnlyForLznaWithZeroAllocation()
+        {
+            int observedFuzzSafe = -1;
+            FakeOodleDecompressDelegate fakeNative = (
+                compBuf, compBufSize, rawBuf, rawLen,
+                fuzzSafe, checkCrc, verbosity,
+                decBufBase, decBufSize,
+                fpCallback, callbackUserData,
+                decoderMemory, decoderMemorySize,
+                threadMode) =>
+            {
+                observedFuzzSafe = fuzzSafe;
+                return rawLen;
+            };
+
+            IntPtr fnPtr = Marshal.GetFunctionPointerForDelegate(fakeNative);
+            try
+            {
+                byte[] dst = new byte[16];
+                byte[] lznaHeader = [0x8C, 0x05, 0x11, 0x22];
+                byte[] lznaRawHeader = [0xCC, 0x05, 0x11, 0x22];
+                byte[] lznaHeaderChecksumOnly = [0x8C, 0x85, 0x11, 0x22];
+                byte[] lznaChecksumHeader = [0xCC, 0x85, 0x11, 0x22];
+                byte[] nonOodleLznaAlgo = [0x00, 0x05, 0x11, 0x22];
+                byte[] continuationLznaAlgo = [0x0C, 0x05, 0x11, 0x22];
+                byte[] krakenHeader = [0x8C, 0x06, 0x11, 0x22];
+                byte[] krakenChecksumHeader = [0xCC, 0x86, 0x11, 0x22];
+                byte[] mermaidHeader = [0x8C, 0x0A, 0x11, 0x22];
+                byte[] bitKnitHeader = [0x8C, 0x0B, 0x11, 0x22];
+                byte[] leviathanHeader = [0x8C, 0x0C, 0x11, 0x22];
+                byte[] reservedBitsHeader = [0x8C, 0x15, 0x11, 0x22];
+                byte[] shortHeader = [0x8C];
+
+                Assert.True(OodleBlockCompressionProvider.IsOodleFrame(lznaHeader));
+                Assert.True(OodleBlockCompressionProvider.IsOodleFrame(lznaRawHeader));
+                Assert.True(OodleBlockCompressionProvider.IsOodleFrame(lznaHeaderChecksumOnly));
+                Assert.True(OodleBlockCompressionProvider.IsOodleFrame(lznaChecksumHeader));
+                Assert.False(OodleBlockCompressionProvider.IsOodleFrame(nonOodleLznaAlgo));
+                Assert.False(OodleBlockCompressionProvider.IsOodleFrame(continuationLznaAlgo));
+                Assert.False(OodleBlockCompressionProvider.IsOodleFrame(reservedBitsHeader));
+
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, lznaHeader, dst));
+                Assert.Equal(0, observedFuzzSafe);
+                long allocBeforeLzna = GC.GetAllocatedBytesForCurrentThread();
+                int lznaWritten = OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, lznaHeader, dst);
+                long allocAfterLzna = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(16, lznaWritten);
+                Assert.Equal(0L, allocAfterLzna - allocBeforeLzna);
+                Assert.Equal(0, observedFuzzSafe);
+
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, lznaRawHeader, dst));
+                Assert.Equal(0, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, lznaHeaderChecksumOnly, dst));
+                Assert.Equal(0, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, lznaChecksumHeader, dst));
+                Assert.Equal(0, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, nonOodleLznaAlgo, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, continuationLznaAlgo, dst));
+                Assert.Equal(1, observedFuzzSafe);
+
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, krakenHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                long allocBeforeKraken = GC.GetAllocatedBytesForCurrentThread();
+                int krakenWritten = OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, krakenHeader, dst);
+                long allocAfterKraken = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(16, krakenWritten);
+                Assert.Equal(0L, allocAfterKraken - allocBeforeKraken);
+                Assert.Equal(1, observedFuzzSafe);
+
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, krakenChecksumHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, mermaidHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, bitKnitHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, leviathanHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, reservedBitsHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+                Assert.Equal(16, OodleBlockCompressionProvider.InvokeNativeDecompress(fnPtr, shortHeader, dst));
+                Assert.Equal(1, observedFuzzSafe);
+            }
+            finally
+            {
+                GC.KeepAlive(fakeNative);
+            }
+        }
+
+        [Fact]
         public void SceneExportPlan_TryRelieveMemoryPressureIfNeeded_DoesNotTriggerGen2Collection()
         {
             _ = SceneExportPlan.TryRelieveMemoryPressureIfNeeded();

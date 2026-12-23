@@ -1141,7 +1141,7 @@ namespace AssetStudio.Tests
         {
             using var ms = new MemoryStream();
             WriteNullTerminatedAscii(ms, "UnityArchive");
-            WriteUInt32BE(ms, 6u);
+            WriteUInt32BE(ms, 99u);
             WriteNullTerminatedAscii(ms, "5.x.x");
             WriteNullTerminatedAscii(ms, unityRevision);
             ms.Write(new byte[32]);
