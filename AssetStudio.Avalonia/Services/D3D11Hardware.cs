@@ -14,16 +14,32 @@ internal sealed unsafe class D3D11Hardware : IDisposable
     private const int DxgiErrorNotFound = unchecked((int)0x887A0002);
 
     private const uint CreateDeviceSingleThreaded = 0x1u, CreateDeviceBgraSupport = 0x20u;
+    private const uint DxgiAdapterFlagSoftware = 2u;
+    private const uint FeatureD3D11Options = 5u;
+    private const uint FeatureArchitectureInfo = 6u;
+    private const uint FeatureD3D11Options2 = 14u;
+    private const uint FeatureD3D11Options3 = 15u;
+    private const uint DxgiMemorySegmentGroupLocal = 0u;
+    private const uint DxgiMemorySegmentGroupNonLocal = 1u;
 
     private static readonly Guid IidDxgiFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
     private static readonly Guid IidDxgiDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
     private static readonly Guid IidDxgiDevice3 = new("6007896c-3244-4afd-bf18-a6d3beda5023");
+    private static readonly Guid IidDxgiAdapter1 = new("29038f61-3839-4626-91fd-086879011a05");
+    private static readonly Guid IidDxgiAdapter3 = new("645967a4-1392-4310-a798-8053ce3e93fd");
 
-    // Slots are from the Windows SDK definitions of ID3D11Device, ID3D11DeviceContext, and ID3D11DeviceContext1.
+    // Slots are from the Windows SDK definitions of ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1,
+    // IDXGIDevice, IDXGIDevice3, IDXGIAdapter1, and IDXGIAdapter3.
     private readonly nint _device;
     private readonly nint _context;
     private readonly nint _context1;
+    private readonly nint _adapter3;
     private readonly bool _supportsMapNoOverwriteSrv;
+    private readonly string _adapterName;
+    private readonly long _dedicatedVideoMemoryBytes;
+    private readonly long _sharedSystemMemoryBytes;
+    private readonly GpuMemoryArchitecture _architecture;
+    private readonly bool _tileBasedDeferredRenderer;
     private bool _disposed;
 
     internal nint Device => _device;
@@ -31,6 +47,11 @@ internal sealed unsafe class D3D11Hardware : IDisposable
     internal nint Context1 => _context1;
     internal bool SupportsMapNoOverwriteSrv => _supportsMapNoOverwriteSrv;
     internal long AdapterLuid { get; }
+    internal string AdapterName => _adapterName;
+    internal long DedicatedVideoMemoryBytes => _dedicatedVideoMemoryBytes;
+    internal long SharedSystemMemoryBytes => _sharedSystemMemoryBytes;
+    internal GpuMemoryArchitecture Architecture => _architecture;
+    internal bool IsTileBasedDeferredRenderer => _tileBasedDeferredRenderer;
     internal PreviewDeviceCapabilities Capabilities { get; }
     internal bool LastDisposeTrimmedDxgi { get; private set; }
 
@@ -91,7 +112,35 @@ internal sealed unsafe class D3D11Hardware : IDisposable
             }
             _supportsMapNoOverwriteSrv = _context1 != 0 && supportsMapNoOverwriteSrv;
 
-            AdapterLuid = QueryDeviceAdapterLuid(_device);
+            QueryD3D11Options2(out bool unifiedMemoryArchitecture);
+            _tileBasedDeferredRenderer = QueryArchitectureInfo();
+
+            QueryAdapterDetails(
+                _device,
+                out _adapter3,
+                out bool hasAdapterDesc,
+                out long adapterLuid,
+                out string adapterName,
+                out uint vendorId,
+                out uint deviceId,
+                out uint adapterFlags,
+                out long dedicatedVideoMemoryBytes,
+                out long sharedSystemMemoryBytes);
+            AdapterLuid = adapterLuid;
+            _adapterName = adapterName;
+            _dedicatedVideoMemoryBytes = dedicatedVideoMemoryBytes;
+            _sharedSystemMemoryBytes = sharedSystemMemoryBytes;
+
+            bool isSoftware = hasAdapterDesc && ((adapterFlags & DxgiAdapterFlagSoftware) != 0
+                || (vendorId == 0x1414u && deviceId == 0x008Cu));
+            _architecture = !hasAdapterDesc
+                ? GpuMemoryArchitecture.Unknown
+                : isSoftware
+                    ? GpuMemoryArchitecture.Software
+                    : (unifiedMemoryArchitecture || dedicatedVideoMemoryBytes == 0L
+                        ? GpuMemoryArchitecture.UnifiedMemory
+                        : GpuMemoryArchitecture.Discrete);
+
             Capabilities = new PreviewDeviceCapabilities(
                 SupportsCompute: true,
                 SupportsAppendBuffer: true,
@@ -101,7 +150,7 @@ internal sealed unsafe class D3D11Hardware : IDisposable
                 SupportsRgtc: true,
                 SupportsBptc: true,
                 MaxMsaaSamples: 4,
-                IsSoftwareRenderer: false,
+                IsSoftwareRenderer: isSoftware,
                 SupportsNativeSpirV: false,
                 SupportsNativeDxil: false,
                 SupportsSeparateSamplers: true,
@@ -116,6 +165,7 @@ internal sealed unsafe class D3D11Hardware : IDisposable
         }
         catch
         {
+            Release(_adapter3);
             Release(_context1);
             Release(_context);
             Release(_device);
@@ -138,10 +188,9 @@ internal sealed unsafe class D3D11Hardware : IDisposable
 
     private void QueryD3D11Options(out bool cbOffsetting, out bool mapNoOverwriteCb, out bool mapNoOverwriteSrv)
     {
-        const uint featureD3D11Options = 5u;
         D3D11OptionsData options = default;
         var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
-        if (check(_device, featureD3D11Options, &options, (uint)sizeof(D3D11OptionsData)) >= 0)
+        if (check(_device, FeatureD3D11Options, &options, (uint)sizeof(D3D11OptionsData)) >= 0)
         {
             cbOffsetting = options.ConstantBufferOffsetting != 0;
             mapNoOverwriteCb = options.MapNoOverwriteOnDynamicConstantBuffer != 0;
@@ -151,6 +200,26 @@ internal sealed unsafe class D3D11Hardware : IDisposable
         cbOffsetting = false;
         mapNoOverwriteCb = false;
         mapNoOverwriteSrv = false;
+    }
+
+    private void QueryD3D11Options2(out bool unifiedMemoryArchitecture)
+    {
+        D3D11Options2Data options2 = default;
+        var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
+        if (check(_device, FeatureD3D11Options2, &options2, (uint)sizeof(D3D11Options2Data)) >= 0)
+        {
+            unifiedMemoryArchitecture = options2.UnifiedMemoryArchitecture != 0;
+            return;
+        }
+        unifiedMemoryArchitecture = false;
+    }
+
+    private bool QueryArchitectureInfo()
+    {
+        D3D11ArchitectureInfoData info = default;
+        var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
+        return check(_device, FeatureArchitectureInfo, &info, (uint)sizeof(D3D11ArchitectureInfoData)) >= 0
+            && info.TileBasedDeferredRenderer != 0;
     }
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
@@ -207,50 +276,194 @@ internal sealed unsafe class D3D11Hardware : IDisposable
         }
     }
 
-    private static long QueryDeviceAdapterLuid(nint device)
+    private static void QueryAdapterDetails(
+        nint device,
+        out nint adapter3,
+        out bool hasAdapterDesc,
+        out long adapterLuid,
+        out string adapterName,
+        out uint vendorId,
+        out uint deviceId,
+        out uint adapterFlags,
+        out long dedicatedVideoMemoryBytes,
+        out long sharedSystemMemoryBytes)
     {
+        adapter3 = 0;
+        hasAdapterDesc = false;
+        adapterLuid = 0L;
+        adapterName = string.Empty;
+        vendorId = 0u;
+        deviceId = 0u;
+        adapterFlags = 0u;
+        dedicatedVideoMemoryBytes = 0L;
+        sharedSystemMemoryBytes = 0L;
+
         Guid dxgiDeviceIid = IidDxgiDevice;
         nint dxgiDevice = 0;
         if (((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(device, 0))(device, &dxgiDeviceIid, &dxgiDevice) < 0 || dxgiDevice == 0)
         {
             Release(dxgiDevice);
-            return 0;
+            return;
         }
 
         nint adapter = 0;
+        nint adapter1 = 0;
+        nint queriedAdapter3 = 0;
         try
         {
             if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)Slot(dxgiDevice, 7))(dxgiDevice, &adapter) < 0 || adapter == 0)
             {
-                return 0;
+                return;
             }
-            DxgiAdapterDesc desc = default;
-            if (((delegate* unmanaged[Stdcall]<nint, DxgiAdapterDesc*, int>)Slot(adapter, 8))(adapter, &desc) < 0)
+
+            Guid iid3 = IidDxgiAdapter3;
+            int hr3 = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(adapter, 0))(adapter, &iid3, &queriedAdapter3);
+            if (hr3 >= 0 && queriedAdapter3 != 0)
             {
-                return 0;
+                DxgiAdapterDesc1 desc1 = default;
+                if (((delegate* unmanaged[Stdcall]<nint, DxgiAdapterDesc1*, int>)Slot(queriedAdapter3, 10))(queriedAdapter3, &desc1) >= 0)
+                {
+                    hasAdapterDesc = true;
+                    adapterName = ReadDescription(desc1.Description);
+                    vendorId = desc1.VendorId;
+                    deviceId = desc1.DeviceId;
+                    adapterFlags = desc1.Flags;
+                    dedicatedVideoMemoryBytes = ClampToLong(desc1.DedicatedVideoMemory);
+                    sharedSystemMemoryBytes = ClampToLong(desc1.SharedSystemMemory);
+                    adapterLuid = ((long)desc1.AdapterLuidHigh << 32) | desc1.AdapterLuidLow;
+                }
+                adapter3 = queriedAdapter3;
+                queriedAdapter3 = 0;
+                return;
             }
-            return ((long)desc.AdapterLuidHigh << 32) | desc.AdapterLuidLow;
+
+            Guid iid1 = IidDxgiAdapter1;
+            int hr1 = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(adapter, 0))(adapter, &iid1, &adapter1);
+            if (hr1 >= 0 && adapter1 != 0)
+            {
+                DxgiAdapterDesc1 desc1 = default;
+                if (((delegate* unmanaged[Stdcall]<nint, DxgiAdapterDesc1*, int>)Slot(adapter1, 10))(adapter1, &desc1) >= 0)
+                {
+                    hasAdapterDesc = true;
+                    adapterName = ReadDescription(desc1.Description);
+                    vendorId = desc1.VendorId;
+                    deviceId = desc1.DeviceId;
+                    adapterFlags = desc1.Flags;
+                    dedicatedVideoMemoryBytes = ClampToLong(desc1.DedicatedVideoMemory);
+                    sharedSystemMemoryBytes = ClampToLong(desc1.SharedSystemMemory);
+                    adapterLuid = ((long)desc1.AdapterLuidHigh << 32) | desc1.AdapterLuidLow;
+                }
+                return;
+            }
+
+            DxgiAdapterDesc desc = default;
+            if (((delegate* unmanaged[Stdcall]<nint, DxgiAdapterDesc*, int>)Slot(adapter, 8))(adapter, &desc) >= 0)
+            {
+                hasAdapterDesc = true;
+                adapterName = ReadDescription(desc.Description);
+                vendorId = desc.VendorId;
+                deviceId = desc.DeviceId;
+                dedicatedVideoMemoryBytes = ClampToLong(desc.DedicatedVideoMemory);
+                sharedSystemMemoryBytes = ClampToLong(desc.SharedSystemMemory);
+                adapterLuid = ((long)desc.AdapterLuidHigh << 32) | desc.AdapterLuidLow;
+            }
         }
         finally
         {
+            Release(queriedAdapter3);
+            Release(adapter1);
             Release(adapter);
             Release(dxgiDevice);
         }
     }
 
-    private bool SupportsVertexRenderTargetArrayIndex()
+    private static string ReadDescription(ushort* description)
     {
-        const uint options3 = 15; // D3D11_FEATURE_D3D11_OPTIONS3
-        uint supported = 0;
-        var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
-        return check(_device, options3, &supported, sizeof(uint)) >= 0 && supported != 0;
+        if (description == null)
+        {
+            return string.Empty;
+        }
+        int length = 0;
+        while (length < 128 && description[length] != 0)
+        {
+            length++;
+        }
+        return length > 0 ? new string((char*)description, 0, length) : string.Empty;
     }
 
-    private void TrimDxgiDevice()
+    private static long ClampToLong(ulong value) =>
+        value > (ulong)long.MaxValue ? long.MaxValue : (long)value;
+
+    internal GpuMemoryBudgetInfo QueryMemoryBudget()
+    {
+        if (_disposed)
+        {
+            return GpuMemoryBudgetInfo.Unavailable("Direct3D 11", GpuBackendKind.Direct3D11);
+        }
+
+        if (_adapter3 != 0)
+        {
+            var queryVideoMemoryInfo = (delegate* unmanaged[Stdcall]<nint, uint, uint, DxgiQueryVideoMemoryInfo*, int>)Slot(_adapter3, 14);
+            DxgiQueryVideoMemoryInfo localInfo = default;
+            DxgiQueryVideoMemoryInfo nonLocalInfo = default;
+            bool localOk = queryVideoMemoryInfo(_adapter3, 0u, DxgiMemorySegmentGroupLocal, &localInfo) >= 0;
+            bool nonLocalOk = queryVideoMemoryInfo(_adapter3, 0u, DxgiMemorySegmentGroupNonLocal, &nonLocalInfo) >= 0;
+            if (localOk)
+            {
+                long localBudget = ClampToLong(localInfo.Budget);
+                long localUsage = ClampToLong(localInfo.CurrentUsage);
+                long nonLocalBudget = nonLocalOk ? ClampToLong(nonLocalInfo.Budget) : 0L;
+                long nonLocalUsage = nonLocalOk ? ClampToLong(nonLocalInfo.CurrentUsage) : 0L;
+                long overlap = _architecture == GpuMemoryArchitecture.UnifiedMemory ? localUsage : 0L;
+                return new GpuMemoryBudgetInfo(
+                    BackendKind: GpuBackendKind.Direct3D11,
+                    BackendName: "Direct3D 11",
+                    AdapterName: _adapterName,
+                    AdapterLuid: AdapterLuid,
+                    Architecture: _architecture,
+                    BudgetQuerySupported: true,
+                    BudgetSource: "IDXGIAdapter3.QueryVideoMemoryInfo",
+                    LocalBudgetBytes: localBudget,
+                    LocalUsageBytes: localUsage,
+                    DedicatedVideoMemoryBytes: _dedicatedVideoMemoryBytes,
+                    NonLocalBudgetBytes: nonLocalBudget,
+                    NonLocalUsageBytes: nonLocalUsage,
+                    SharedSystemMemoryBytes: _sharedSystemMemoryBytes,
+                    SystemRamOverlapBytes: overlap,
+                    CapturedUtc: DateTimeOffset.UtcNow);
+            }
+        }
+
+        return new GpuMemoryBudgetInfo(
+            BackendKind: GpuBackendKind.Direct3D11,
+            BackendName: "Direct3D 11",
+            AdapterName: _adapterName,
+            AdapterLuid: AdapterLuid,
+            Architecture: _architecture,
+            BudgetQuerySupported: false,
+            BudgetSource: "DXGI_ADAPTER_DESC1",
+            LocalBudgetBytes: 0L,
+            LocalUsageBytes: 0L,
+            DedicatedVideoMemoryBytes: _dedicatedVideoMemoryBytes,
+            NonLocalBudgetBytes: 0L,
+            NonLocalUsageBytes: 0L,
+            SharedSystemMemoryBytes: _sharedSystemMemoryBytes,
+            SystemRamOverlapBytes: 0L,
+            CapturedUtc: DateTimeOffset.UtcNow);
+    }
+
+    private bool SupportsVertexRenderTargetArrayIndex()
+    {
+        uint supported = 0;
+        var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
+        return check(_device, FeatureD3D11Options3, &supported, sizeof(uint)) >= 0 && supported != 0;
+    }
+
+    internal bool TrimDxgiDevice()
     {
         if (_device == 0)
         {
-            return;
+            return false;
         }
         Guid iid = IidDxgiDevice3;
         nint dxgiDevice3 = 0;
@@ -260,13 +473,15 @@ internal sealed unsafe class D3D11Hardware : IDisposable
             try
             {
                 ((delegate* unmanaged[Stdcall]<nint, void>)Slot(dxgiDevice3, 17))(dxgiDevice3);
-                LastDisposeTrimmedDxgi = true;
+                return true;
             }
             finally
             {
                 Release(dxgiDevice3);
             }
         }
+        Release(dxgiDevice3);
+        return false;
     }
 
     internal void ClearState()
@@ -284,7 +499,8 @@ internal sealed unsafe class D3D11Hardware : IDisposable
         ((delegate* unmanaged[Stdcall]<nint, void>)Slot(_context, 111))(_context);
         Release(_context1);
         Release(_context);
-        TrimDxgiDevice();
+        LastDisposeTrimmedDxgi = TrimDxgiDevice();
+        Release(_adapter3);
         Release(_device);
     }
 
@@ -305,6 +521,34 @@ internal sealed unsafe class D3D11Hardware : IDisposable
         public int Sad4ShaderInstructions;
         public int ExtendedDoublesShaderInstructions;
         public int ExtendedResourceSharing;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11Options2Data
+    {
+        public int PSSpecifiedStencilRefSupported;
+        public int TypedUavLoadAdditionalFormats;
+        public int RovsSupported;
+        public int ConservativeRasterizationTier;
+        public int TiledResourcesTier;
+        public int MapOnDefaultTextures;
+        public int StandardSwizzle;
+        public int UnifiedMemoryArchitecture;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11ArchitectureInfoData
+    {
+        public int TileBasedDeferredRenderer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DxgiQueryVideoMemoryInfo
+    {
+        public ulong Budget;
+        public ulong CurrentUsage;
+        public ulong AvailableForReservation;
+        public ulong CurrentReservation;
     }
 
     [StructLayout(LayoutKind.Sequential)]

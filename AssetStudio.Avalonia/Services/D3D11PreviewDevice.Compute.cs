@@ -66,6 +66,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         EnsureComputeSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, void>)Slot(_context, 41))(_context, groupsX, groupsY, groupsZ);
+        _hasUnflushedCommands = true;
     }
 
     private void SetComputeOutputRaw(nint view, nint resource, int mipLevel, int slot)

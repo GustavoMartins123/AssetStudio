@@ -34,6 +34,12 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     private readonly bool _supportsMapNoOverwriteSrv;
     private readonly D3D11Hardware _hardware;
     private readonly D3D11ResourceLifetime _lifetime = new();
+    private Func<long, long>? _oomEvictionCallback;
+    private bool _inOomRecovery;
+    private ulong _currentFenceEpoch = 1UL;
+    private ulong _completedFenceEpoch;
+    private bool _hasUnflushedCommands;
+    private long _maintenanceEpoch;
     private bool _disposed;
 
     public D3D11PreviewDevice() : this(preferredAdapterLuid: null, singleThreaded: false)
@@ -66,10 +72,183 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     internal long ReportedMemoryPressureBytes => _lifetime.ReportedBytes;
     internal bool LastDisposeTrimmedDxgi => _hardware.LastDisposeTrimmedDxgi;
 
-    internal PreviewMemoryMetrics CaptureMemoryMetrics()
+    public GpuMemoryBudgetInfo QueryMemoryBudget() => _hardware.QueryMemoryBudget();
+
+    public GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _lifetime.Breakdown;
+    }
+
+    public PreviewMemoryMetrics CaptureMemoryMetrics()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         return _lifetime.Metrics;
+    }
+
+    public GpuFragmentationMetrics QueryFragmentationMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        GetBufferPoolStats(out long bufPooled, out long bufLargest, out int bufCount);
+        GetTexturePoolStats(out long texPooled, out long texLargest, out int texCount);
+        long active = _lifetime.TrackedBytes;
+        long deferred = _lifetime.DeferredRetirementBytes;
+        long pooled = GpuMemoryMath.SaturatingAdd(bufPooled, texPooled);
+        long largest = Math.Max(bufLargest, texLargest);
+        int freeSpanCount = GpuMemoryMath.SaturatingAddInt(bufCount, texCount);
+        long dedicated = GpuMemoryMath.SaturatingAdd(active, deferred);
+        long allocated = GpuMemoryMath.SaturatingAdd(dedicated, pooled);
+        return new GpuFragmentationMetrics(
+            AllocatedDeviceBytes: allocated,
+            SuballocatedUsedBytes: active,
+            FreeBytes: pooled,
+            LargestFreeSpanBytes: Math.Min(largest, pooled),
+            FreeSpanCount: freeSpanCount,
+            SlabCount: 0,
+            DedicatedAllocationCount: _lifetime.LiveTrackedResourceCount,
+            DedicatedBytes: dedicated);
+    }
+
+    public GpuMemoryTrimResult TrimUnusedMemory(GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Idle)
+    {
+        if (_disposed)
+        {
+            return default;
+        }
+        _maintenanceEpoch++;
+        long reclaimedBytes = 0L;
+        int releasedResources = 0;
+        int drainedRetired = 0;
+        bool trimmedDriver = false;
+
+        var initialPoll = PollDeferredDestructionsCore(allowEmit: true);
+        drainedRetired += initialPoll.Count;
+        reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, initialPoll.Bytes);
+
+        switch (level)
+        {
+            case GpuMemoryTrimLevel.Idle:
+            {
+                var bufTrim = TrimBufferPool(maxIdleEpochs: 60L, releaseImmediately: false);
+                var texTrim = TrimTexturePool(maxIdleEpochs: 60L, releaseImmediately: false);
+                var indirectTrim = ShrinkIndirectUploadBuffer(allowReleaseWhenUnused: true, forceShrink: false, releaseImmediately: false);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, bufTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, texTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, indirectTrim.ReclaimedBytes);
+                releasedResources += bufTrim.ReleasedCount + texTrim.ReleasedCount + indirectTrim.ReleasedCount;
+                break;
+            }
+            case GpuMemoryTrimLevel.Moderate:
+            {
+                var bufTrim = TrimBufferPool(maxIdleEpochs: 15L, releaseImmediately: false);
+                var texTrim = TrimTexturePool(maxIdleEpochs: 15L, releaseImmediately: false);
+                var stagingTrim = TrimOversizedStagingTextures();
+                var indirectTrim = ShrinkIndirectUploadBuffer(allowReleaseWhenUnused: true, forceShrink: true, releaseImmediately: false);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, bufTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, texTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, stagingTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, indirectTrim.ReclaimedBytes);
+                releasedResources += bufTrim.ReleasedCount + texTrim.ReleasedCount + stagingTrim.ReleasedCount + indirectTrim.ReleasedCount;
+                break;
+            }
+            case GpuMemoryTrimLevel.Aggressive:
+            {
+                var bufTrim = TrimBufferPool(maxIdleEpochs: 0L, releaseImmediately: false);
+                var texTrim = TrimTexturePool(maxIdleEpochs: 0L, releaseImmediately: false);
+                var readbackTrim = ReleaseReadbackCore(releaseImmediately: false);
+                var indirectTrim = ShrinkIndirectUploadBuffer(allowReleaseWhenUnused: true, forceShrink: true, releaseImmediately: false);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, bufTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, texTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, readbackTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, indirectTrim.ReclaimedBytes);
+                releasedResources += bufTrim.ReleasedCount + texTrim.ReleasedCount + readbackTrim.ReleasedCount + indirectTrim.ReleasedCount;
+                var finalPoll = PollDeferredDestructionsCore(allowEmit: true);
+                drainedRetired += finalPoll.Count;
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, finalPoll.Bytes);
+                trimmedDriver = _hardware.TrimDxgiDevice();
+                break;
+            }
+            case GpuMemoryTrimLevel.EmergencyOom:
+            {
+                var bufTrim = TrimBufferPool(maxIdleEpochs: 0L, releaseImmediately: true);
+                var texTrim = TrimTexturePool(maxIdleEpochs: 0L, releaseImmediately: true);
+                var readbackTrim = ReleaseReadbackCore(releaseImmediately: true);
+                var indirectTrim = ShrinkIndirectUploadBuffer(allowReleaseWhenUnused: true, forceShrink: true, releaseImmediately: true);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, bufTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, texTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, readbackTrim.ReclaimedBytes);
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, indirectTrim.ReclaimedBytes);
+                releasedResources += bufTrim.ReleasedCount + texTrim.ReleasedCount + readbackTrim.ReleasedCount + indirectTrim.ReleasedCount;
+                var drainedAll = _lifetime.DrainAllDeferred(releaseQueries: true);
+                drainedRetired += drainedAll.Count;
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, drainedAll.Bytes);
+                trimmedDriver = _hardware.TrimDxgiDevice();
+                break;
+            }
+        }
+
+        return new GpuMemoryTrimResult(
+            ReclaimedBytes: reclaimedBytes,
+            ReleasedResources: releasedResources,
+            ReclaimedSlabs: 0,
+            DrainedRetiredResources: drainedRetired,
+            TrimmedDriverMemory: trimmedDriver);
+    }
+
+    public void TagBufferCategory(GpuBufferHandle buffer, GpuMemoryCategory category) =>
+        TagBufferCategoryCore(buffer, category);
+
+    public void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category) =>
+        TagTextureCategoryCore(texture, category);
+
+    public void RegisterOomEvictionCallback(Func<long, long>? callback) =>
+        _oomEvictionCallback = callback;
+
+    public void PollDeferredDestructions()
+    {
+        if (!_disposed)
+        {
+            _ = PollDeferredDestructionsCore(allowEmit: true);
+        }
+    }
+
+    private bool ReleaseOrDefer(nint resource, long byteWeight = 0L)
+    {
+        if (resource == 0)
+        {
+            return false;
+        }
+        if (!_disposed && _hasUnflushedCommands)
+        {
+            _lifetime.DeferRelease(resource, _currentFenceEpoch, byteWeight);
+            return false;
+        }
+        _lifetime.ReleaseTracked(resource);
+        return true;
+    }
+
+    private bool TryRecoverFromOom(long requestedBytes)
+    {
+        if (_disposed || _inOomRecovery)
+        {
+            return false;
+        }
+        _inOomRecovery = true;
+        try
+        {
+            _ = TrimUnusedMemory(GpuMemoryTrimLevel.EmergencyOom);
+            var callback = _oomEvictionCallback;
+            if (callback != null)
+            {
+                _ = callback(Math.Max(0L, requestedBytes));
+                _ = TrimUnusedMemory(GpuMemoryTrimLevel.EmergencyOom);
+            }
+            return true;
+        }
+        finally
+        {
+            _inOomRecovery = false;
+        }
     }
 
     internal static bool IsSupportedOnCurrentHost()
@@ -119,12 +298,12 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private nint Keep(int hr, nint resource, string operation)
+    private nint Keep(int hr, nint resource, string operation, long requestedBytes = 0L, bool recoveryAttempted = false)
     {
         if (hr < 0)
         {
             Release(resource);
-            Check(hr, operation);
+            Check(hr, operation, requestedBytes, recoveryAttempted);
         }
         if (resource == 0)
         {
@@ -134,7 +313,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         return resource;
     }
 
-    private void Check(int result, string operation) => D3D11Native.Check(result, operation, _device);
+    private void Check(int result, string operation, long requestedBytes = 0L, bool recoveryAttempted = false) =>
+        D3D11Native.Check(result, operation, _device, requestedBytes, recoveryAttempted);
 
     public void Dispose()
     {
@@ -156,6 +336,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         finally
         {
             _disposed = true;
+            _oomEvictionCallback = null;
         }
         try
         {
@@ -165,19 +346,26 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             _computeBuffers.Clear();
             _appendBuffers.Clear();
             _indirectBuffers.Clear();
+            _bufferPool.Clear();
             _textures.Clear();
+            _renderTargetPool.Clear();
             _samplers.Clear();
             _graphicsPipelines.Clear();
             _computePipelines.Clear();
             _stagingTextures.Clear();
+            _activeReadbackPinnedStaging = 0;
+            _activeReadbackPinnedSecond = 0;
             _shaderCache.Clear();
             _shaderSrvSignatures.Clear();
             _formatSampleCmpSupport.Clear();
             _inputLayoutCache.Clear();
             _indirectUploadBuffer = 0;
-            _indirectUploadCapacity = 0;
-            _indirectUploadOffset = 0;
+            _indirectUploadCapacity = 0L;
+            _indirectUploadOffset = 0L;
+            _indirectUploadPeakUsedBytes = 0L;
+            _indirectUploadUndersizedTicks = 0;
             _liveIndirectBufferCount = 0;
+            _hasUnflushedCommands = false;
             ResetShadowState();
         }
         catch (Exception ex)

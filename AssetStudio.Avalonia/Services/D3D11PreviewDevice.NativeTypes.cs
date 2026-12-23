@@ -141,4 +141,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
         public int Format, ViewDimension;
         public uint MipSlice, FirstArraySlice, ArraySize;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct QueryDesc
+    {
+        public uint Query, MiscFlags;
+    }
 }

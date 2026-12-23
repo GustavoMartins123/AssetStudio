@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -9,7 +10,12 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D11PreviewDevice
 {
-    private readonly Dictionary<(int Width, int Height, int Format), (nint Texture, long Bytes)> _stagingTextures = new();
+    private const int StagingShrinkHysteresisUses = 30;
+    private const int StagingModerateTrimHysteresisUses = 15;
+
+    private readonly List<StagingEntry> _stagingTextures = new();
+    private nint _activeReadbackPinnedStaging;
+    private nint _activeReadbackPinnedSecond;
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
         ReadPixelsCore(source, width, height, format, default, 0, allocate: true)!;
@@ -53,6 +59,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             : format == PreviewTextureFormat.Depth32Float
                 ? DxgiR32Float
                 : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
+        // D3D11 forbids partial-box copies on depth-stencil resources, so keep exact sizing for them.
+        bool allowBoxReuse = format != PreviewTextureFormat.Depth32Float
+            && !PreviewTextureFormatInfo.IsDepthFormat(format)
+            && !unpackDepth32Stencil8
+            && (src.Desc.Usage & PreviewTextureUsage.DepthStencil) == 0;
         bool fullRgba = format == PreviewTextureFormat.Rgba8Unorm && src.DxgiFormat == DxgiRgba8
             && src.Desc is { Dimension: ShaderPreviewTextureDimension.Texture2D, MipLevels: 1,
                 ArraySize: 1, SampleCount: 1, SharedKeyedMutex: false }
@@ -60,48 +71,68 @@ internal sealed unsafe partial class D3D11PreviewDevice
         // Distinct heights keep both regions in separate entries of the staging texture cache.
         bool split = !allocate && fullRgba && totalBytes >= 1024 * 1024 && height >= 3;
         int firstRows = split ? (height - 1) / 2 : height;
-        nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat, format, pinnedStaging: 0);
-        nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat, format, pinnedStaging: staging) : 0;
-        var profiler = ActiveProfiler is { IsFinalCopy: true } current ? current : null;
-        profiler?.BeginTransfer(totalBytes);
-        if (split)
-        {
-            var copy = (delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46);
-            D3D11Box box = new() { Right = (uint)width, Bottom = (uint)firstRows, Back = 1 };
-            copy(_context, staging, 0, 0, 0, 0, src.Image, 0, &box);
-            box.Top = box.Bottom;
-            box.Bottom = (uint)height;
-            copy(_context, second, 0, 0, 0, 0, src.Image, 0, &box);
-        }
-        else if (mipLevel == 0 && src.Desc.MipLevels == 1 && src.Desc.ArraySize <= 1)
-        {
-            ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, staging, src.Image);
-        }
-        else
-        {
-            ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, void*, void>)Slot(_context, 46))(
-                _context, staging, 0u, 0u, 0u, 0u, src.Image, checked((uint)mipLevel), null);
-        }
-
-        profiler?.EndTransfer();
-        // Issue a single flush only when allocating a large managed buffer so the GPU copy overlaps CPU allocation;
-        // Map(READ) on staging flushes implicitly when needed, avoiding redundant double-Flush stalls.
-        if (allocate && fullRgba)
-        {
-            Flush();
-        }
+        nint prevPinnedFirst = _activeReadbackPinnedStaging;
+        nint prevPinnedSecond = _activeReadbackPinnedSecond;
         byte[]? result = null;
-        if (allocate)
+        try
         {
-            result = GC.AllocateUninitializedArray<byte>(totalBytes);
-            destination = result;
+            nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat, format, pinnedStaging: 0, allowBoxReuse, out bool requiresBoxCopy);
+            _activeReadbackPinnedStaging = staging;
+            nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat, format, pinnedStaging: staging, allowBoxReuse, out _) : 0;
+            _activeReadbackPinnedSecond = second;
+            var profiler = ActiveProfiler is { IsFinalCopy: true } current ? current : null;
+            profiler?.BeginTransfer(totalBytes);
+            if (split)
+            {
+                var copy = (delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46);
+                D3D11Box box = new() { Right = (uint)width, Bottom = (uint)firstRows, Back = 1 };
+                copy(_context, staging, 0, 0, 0, 0, src.Image, 0, &box);
+                box.Top = box.Bottom;
+                box.Bottom = (uint)height;
+                copy(_context, second, 0, 0, 0, 0, src.Image, 0, &box);
+            }
+            else if (requiresBoxCopy || (allowBoxReuse && (width != src.Desc.Width || height != src.Desc.Height)))
+            {
+                D3D11Box box = new() { Left = 0u, Top = 0u, Front = 0u, Right = checked((uint)width), Bottom = checked((uint)firstRows), Back = 1u };
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46))(
+                    _context, staging, 0u, 0u, 0u, 0u, src.Image, checked((uint)mipLevel), &box);
+            }
+            else if (mipLevel == 0 && src.Desc.MipLevels == 1 && src.Desc.ArraySize <= 1
+                && width == src.Desc.Width && height == src.Desc.Height)
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, staging, src.Image);
+            }
+            else
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, void*, void>)Slot(_context, 46))(
+                    _context, staging, 0u, 0u, 0u, 0u, src.Image, checked((uint)mipLevel), null);
+            }
+            _hasUnflushedCommands = true;
+
+            profiler?.EndTransfer();
+            // Issue a single flush only when allocating a large managed buffer so the GPU copy overlaps CPU allocation;
+            // Map(READ) on staging flushes implicitly when needed, avoiding redundant double-Flush stalls.
+            if (allocate && fullRgba)
+            {
+                Flush();
+            }
+            if (allocate)
+            {
+                result = GC.AllocateUninitializedArray<byte>(totalBytes);
+                destination = result;
+            }
+            CopyMappedRows(staging, rowBytes, firstRows, destination, unpackDepth32Stencil8, profiler);
+            if (split)
+            {
+                CopyMappedRows(second, rowBytes, height - firstRows, destination[(firstRows * rowBytes)..], false, profiler);
+            }
+            return result;
         }
-        CopyMappedRows(staging, rowBytes, firstRows, destination, unpackDepth32Stencil8, profiler);
-        if (split)
+        finally
         {
-            CopyMappedRows(second, rowBytes, height - firstRows, destination[(firstRows * rowBytes)..], false, profiler);
+            _activeReadbackPinnedStaging = prevPinnedFirst;
+            _activeReadbackPinnedSecond = prevPinnedSecond;
         }
-        return result;
     }
 
     private void CopyMappedRows(nint staging, int rowBytes, int height, Span<byte> destination,
@@ -162,65 +193,191 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
     }
 
-    internal void ReleaseReadback()
+    internal void ReleaseReadback() => _ = ReleaseReadbackCore(releaseImmediately: false);
+
+    private (long ReclaimedBytes, int ReleasedCount) ReleaseReadbackCore(bool releaseImmediately)
     {
-        foreach (var entry in _stagingTextures.Values)
-            _lifetime.ReleaseTracked(entry.Texture);
-        _stagingTextures.Clear();
-        _lifetime.ClearStaging();
+        if (_stagingTextures.Count == 0)
+        {
+            return (0L, 0);
+        }
+        long reclaimedBytes = 0L;
+        int releasedCount = 0;
+        for (int i = _stagingTextures.Count - 1; i >= 0; i--)
+        {
+            var entry = _stagingTextures[i];
+            if (entry.Texture == _activeReadbackPinnedStaging || entry.Texture == _activeReadbackPinnedSecond)
+            {
+                continue;
+            }
+            _lifetime.UntrackCategory(GpuMemoryCategory.StagingBuffers, entry.Bytes);
+            bool releasedNow;
+            if (releaseImmediately || _disposed)
+            {
+                _lifetime.ReleaseTracked(entry.Texture);
+                releasedNow = true;
+            }
+            else
+            {
+                releasedNow = ReleaseOrDefer(entry.Texture, entry.Bytes);
+            }
+            if (releasedNow)
+            {
+                reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, entry.Bytes);
+            }
+            _stagingTextures.RemoveAt(i);
+            releasedCount++;
+        }
+        return (reclaimedBytes, releasedCount);
     }
 
-    private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat, PreviewTextureFormat format, nint pinnedStaging)
+    private (long ReclaimedBytes, int ReleasedCount) TrimOversizedStagingTextures()
     {
-        var key = (width, height, dxgiFormat);
-        if (!_stagingTextures.TryGetValue(key, out var entry))
+        if (_stagingTextures.Count == 0)
         {
-            List<(int Width, int Height, int Format)>? evictKeys = null;
-            foreach (var kv in _stagingTextures)
+            return (0L, 0);
+        }
+        long reclaimedBytes = 0L;
+        int releasedCount = 0;
+        for (int i = _stagingTextures.Count - 1; i >= 0; i--)
+        {
+            var entry = _stagingTextures[i];
+            if (entry.Texture == _activeReadbackPinnedStaging || entry.Texture == _activeReadbackPinnedSecond)
             {
-                if (kv.Key.Format == dxgiFormat && kv.Value.Texture != pinnedStaging)
-                {
-                    (evictKeys ??= []).Add(kv.Key);
-                }
+                continue;
             }
-            if (evictKeys != null)
+            if (entry.ConsecutiveSmallerUses >= StagingModerateTrimHysteresisUses
+                && entry.PeakSmallerWidth > 0
+                && entry.PeakSmallerHeight > 0
+                && (entry.PeakSmallerWidth < entry.Width || entry.PeakSmallerHeight < entry.Height))
             {
-                for (int i = 0; i < evictKeys.Count; i++)
+                _lifetime.UntrackCategory(GpuMemoryCategory.StagingBuffers, entry.Bytes);
+                if (ReleaseOrDefer(entry.Texture, entry.Bytes))
                 {
-                    if (_stagingTextures.Remove(evictKeys[i], out var stale))
-                    {
-                        _lifetime.ReleaseTracked(stale.Texture);
-                    }
+                    reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, entry.Bytes);
                 }
-                _lifetime.ClearStaging();
-                long remainingBytes = 0;
-                foreach (var remaining in _stagingTextures.Values)
+                _stagingTextures.RemoveAt(i);
+                releasedCount++;
+            }
+        }
+        return (reclaimedBytes, releasedCount);
+    }
+
+    private nint GetOrCreateStagingTexture(
+        int width,
+        int height,
+        int dxgiFormat,
+        PreviewTextureFormat format,
+        nint pinnedStaging,
+        bool allowBoxReuse,
+        out bool requiresBoxCopy)
+    {
+        requiresBoxCopy = false;
+        for (int i = 0; i < _stagingTextures.Count; i++)
+        {
+            var exact = _stagingTextures[i];
+            if (exact.DxgiFormat == dxgiFormat
+                && exact.Width == width
+                && exact.Height == height
+                && exact.Texture != pinnedStaging)
+            {
+                exact.ConsecutiveSmallerUses = 0;
+                exact.PeakSmallerWidth = 0;
+                exact.PeakSmallerHeight = 0;
+                return exact.Texture;
+            }
+        }
+
+        if (allowBoxReuse)
+        {
+            long requestedArea = (long)width * height;
+            int bestIndex = -1;
+            long bestArea = long.MaxValue;
+            for (int i = 0; i < _stagingTextures.Count; i++)
+            {
+                var candidate = _stagingTextures[i];
+                if (candidate.DxgiFormat != dxgiFormat
+                    || candidate.Texture == pinnedStaging
+                    || candidate.Width < width
+                    || candidate.Height < height)
                 {
-                    remainingBytes += remaining.Bytes;
+                    continue;
                 }
-                if (remainingBytes > 0)
+                long candidateArea = (long)candidate.Width * candidate.Height;
+                if (candidateArea <= (long)(requestedArea * 9L / 4L) && candidateArea < bestArea)
                 {
-                    _lifetime.TrackStaging(remainingBytes);
+                    bestArea = candidateArea;
+                    bestIndex = i;
                 }
             }
 
-            nint staging = CreateTexture2DRaw(new TextureDesc
+            if (bestIndex >= 0)
             {
-                Width = checked((uint)width),
-                Height = checked((uint)height),
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = dxgiFormat,
-                SampleCount = 1,
-                Usage = 3, // staging
-                CpuAccess = 0x20000 // read
-            });
-            long bytes = PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
-                width, height, format, PreviewTextureUsage.CopyDestination, IncludeStencil: dxgiFormat == DxgiR32G8X24Typeless));
-            _stagingTextures.Add(key, (staging, bytes));
-            _lifetime.TrackStaging(bytes);
-            return staging;
+                var reused = _stagingTextures[bestIndex];
+                reused.ConsecutiveSmallerUses++;
+                reused.PeakSmallerWidth = Math.Max(reused.PeakSmallerWidth, width);
+                reused.PeakSmallerHeight = Math.Max(reused.PeakSmallerHeight, height);
+                long peakArea = (long)reused.PeakSmallerWidth * reused.PeakSmallerHeight;
+                if (reused.ConsecutiveSmallerUses >= StagingShrinkHysteresisUses
+                    && bestArea > peakArea * 5L / 4L)
+                {
+                    int targetWidth = reused.PeakSmallerWidth;
+                    int targetHeight = reused.PeakSmallerHeight;
+                    _lifetime.UntrackCategory(GpuMemoryCategory.StagingBuffers, reused.Bytes);
+                    ReleaseOrDefer(reused.Texture, reused.Bytes);
+                    _stagingTextures.RemoveAt(bestIndex);
+                    nint shrunk = AllocateStagingTexture(targetWidth, targetHeight, dxgiFormat, format);
+                    requiresBoxCopy = targetWidth > width || targetHeight > height;
+                    return shrunk;
+                }
+                requiresBoxCopy = reused.Width > width || reused.Height > height;
+                return reused.Texture;
+            }
         }
-        return entry.Texture;
+
+        for (int i = _stagingTextures.Count - 1; i >= 0; i--)
+        {
+            var stale = _stagingTextures[i];
+            if (stale.DxgiFormat == dxgiFormat && stale.Texture != pinnedStaging)
+            {
+                _lifetime.UntrackCategory(GpuMemoryCategory.StagingBuffers, stale.Bytes);
+                ReleaseOrDefer(stale.Texture, stale.Bytes);
+                _stagingTextures.RemoveAt(i);
+            }
+        }
+
+        return AllocateStagingTexture(width, height, dxgiFormat, format);
+    }
+
+    private nint AllocateStagingTexture(int width, int height, int dxgiFormat, PreviewTextureFormat format)
+    {
+        nint staging = CreateTexture2DRaw(new TextureDesc
+        {
+            Width = checked((uint)width),
+            Height = checked((uint)height),
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = dxgiFormat,
+            SampleCount = 1,
+            Usage = 3, // staging
+            CpuAccess = 0x20000 // read
+        });
+        long bytes = PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+            width, height, format, PreviewTextureUsage.CopyDestination, IncludeStencil: dxgiFormat == DxgiR32G8X24Typeless));
+        _stagingTextures.Add(new StagingEntry(staging, width, height, dxgiFormat, bytes));
+        _lifetime.TrackCategory(GpuMemoryCategory.StagingBuffers, bytes);
+        return staging;
+    }
+
+    private sealed class StagingEntry(nint texture, int width, int height, int dxgiFormat, long bytes)
+    {
+        public nint Texture { get; } = texture;
+        public int Width { get; } = width;
+        public int Height { get; } = height;
+        public int DxgiFormat { get; } = dxgiFormat;
+        public long Bytes { get; } = bytes;
+        public int ConsecutiveSmallerUses { get; set; }
+        public int PeakSmallerWidth { get; set; }
+        public int PeakSmallerHeight { get; set; }
     }
 }

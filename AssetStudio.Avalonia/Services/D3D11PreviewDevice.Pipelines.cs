@@ -48,12 +48,26 @@ internal sealed unsafe partial class D3D11PreviewDevice
         samplerDesc.BorderColor[2] = 0f;
         samplerDesc.BorderColor[3] = 0f;
         nint sampler = CreateSamplerState(samplerDesc);
+        long samplerBytes = sizeof(SamplerDesc);
+        int id = 0;
+        bool tracked = false;
         try
         {
-            return new GpuSamplerHandle(_samplers.Add(sampler));
+            _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, samplerBytes);
+            tracked = true;
+            id = _samplers.Add(sampler);
+            return new GpuSamplerHandle(id);
         }
         catch
         {
+            if (id != 0)
+            {
+                _samplers.Remove(id, out _);
+            }
+            if (tracked)
+            {
+                _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, samplerBytes);
+            }
             _lifetime.ReleaseTracked(sampler);
             throw;
         }
@@ -97,7 +111,15 @@ internal sealed unsafe partial class D3D11PreviewDevice
             hull = desc.Hull != null ? GetOrCreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
             domain = desc.Domain != null ? GetOrCreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
             blend = desc.DepthOnly ? 0 : CreateBlend(desc.State, desc.ColorTargetBlends);
+            if (blend != 0)
+            {
+                _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, sizeof(BlendDesc));
+            }
             depth = CreateDepth(desc.State);
+            if (depth != 0)
+            {
+                _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, sizeof(DepthDesc));
+            }
             rasterizer = CreateRasterizerState(new RasterizerDesc
             {
                 FillMode = 3,
@@ -108,6 +130,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 SlopeScaledDepthBias = desc.State.OffsetFactor,
                 MultisampleEnable = desc.Multisampled ? 1 : 0
             });
+            if (rasterizer != 0)
+            {
+                _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, sizeof(RasterizerDesc));
+            }
 
             int id = _graphicsPipelines.Add(new GraphicsPipelineResource(layout, vertex, pixel, geometry, hull, domain, blend, depth, rasterizer));
             return new GpuGraphicsPipelineHandle(id);
@@ -373,7 +399,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         var key = new ShaderCacheKey(kind, bytecode.Length, hashA, hashB);
         if (_shaderCache.TryAcquire(key, out var shader))
             return shader;
-        shader = RegisterCachedObject(_shaderCache, key, CreateShader(bytecode, kind));
+        shader = RegisterCachedObject(_shaderCache, key, CreateShader(bytecode, kind), bytecode.Length, trackPipelineCacheBytes: true);
         if (shader != 0 && !_shaderSrvSignatures.ContainsKey(shader))
         {
             var sig = BuildShaderSrvSignature(bytecode);
@@ -389,10 +415,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private void ReleaseCachedShader(nint shader)
     {
-        if (_shaderCache.Release(shader))
+        if (_shaderCache.Release(shader, out long releasedBytes))
         {
             _shaderSrvSignatures.Remove(shader);
-            _lifetime.ReleaseTracked(shader);
+            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, releasedBytes);
+            ReleaseOrDefer(shader, releasedBytes);
         }
     }
 
@@ -405,25 +432,43 @@ internal sealed unsafe partial class D3D11PreviewDevice
         var key = new InputLayoutCacheKey(vertexBytecode.Length, vsA, vsB, attributes.Count, attrA, attrB);
         if (_inputLayoutCache.TryAcquire(key, out var layout))
             return layout;
-        return RegisterCachedObject(_inputLayoutCache, key, CreateInputLayout(vertexBytecode, attributes));
+        long layoutBytes = attributes.Count * 32L + 64L;
+        return RegisterCachedObject(_inputLayoutCache, key, CreateInputLayout(vertexBytecode, attributes), layoutBytes, trackPipelineCacheBytes: true);
     }
 
     private bool IsLastCachedInputLayoutReference(nint layout) => _inputLayoutCache.IsLastReference(layout);
 
     private void ReleaseCachedInputLayout(nint layout)
     {
-        if (_inputLayoutCache.Release(layout))
-            _lifetime.ReleaseTracked(layout);
+        if (_inputLayoutCache.Release(layout, out long releasedBytes))
+        {
+            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, releasedBytes);
+            ReleaseOrDefer(layout, releasedBytes);
+        }
     }
 
-    private nint RegisterCachedObject<TKey>(D3D11ObjectCache<TKey> cache, TKey key, nint pointer) where TKey : notnull
+    private nint RegisterCachedObject<TKey>(
+        D3D11ObjectCache<TKey> cache,
+        TKey key,
+        nint pointer,
+        long byteSize,
+        bool trackPipelineCacheBytes) where TKey : notnull
     {
         if (pointer == 0)
             return 0;
         try
         {
-            if (!cache.Register(key, pointer))
+            if (cache.Register(key, pointer, byteSize))
+            {
+                if (trackPipelineCacheBytes && byteSize > 0L)
+                {
+                    _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, byteSize);
+                }
+            }
+            else
+            {
                 _lifetime.ReleaseTracked(pointer);
+            }
             return pointer;
         }
         catch
@@ -482,7 +527,9 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     Bind(0, slot, GetSamplerMethodSlot((ShaderPreviewProgramKind)stage));
                 }
             }
-            _lifetime.ReleaseTracked(sampler);
+            long samplerBytes = sizeof(SamplerDesc);
+            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, samplerBytes);
+            ReleaseOrDefer(sampler, samplerBytes);
         }
     }
 
@@ -560,9 +607,24 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private void ReleasePipelineReferences(in GraphicsPipelineResource pipeline)
     {
-        _lifetime.ReleaseTracked(pipeline.Rasterizer);
-        _lifetime.ReleaseTracked(pipeline.Depth);
-        _lifetime.ReleaseTracked(pipeline.Blend);
+        if (pipeline.Rasterizer != 0)
+        {
+            long bytes = sizeof(RasterizerDesc);
+            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, bytes);
+            ReleaseOrDefer(pipeline.Rasterizer, bytes);
+        }
+        if (pipeline.Depth != 0)
+        {
+            long bytes = sizeof(DepthDesc);
+            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, bytes);
+            ReleaseOrDefer(pipeline.Depth, bytes);
+        }
+        if (pipeline.Blend != 0)
+        {
+            long bytes = sizeof(BlendDesc);
+            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, bytes);
+            ReleaseOrDefer(pipeline.Blend, bytes);
+        }
         ReleaseCachedShader(pipeline.Domain);
         ReleaseCachedShader(pipeline.Hull);
         ReleaseCachedShader(pipeline.Geometry);

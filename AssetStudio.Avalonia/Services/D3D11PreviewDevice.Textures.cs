@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -10,6 +11,28 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed unsafe partial class D3D11PreviewDevice
 {
     private readonly D3D11SlotTable<TextureResource> _textures = new(64);
+    private readonly Dictionary<TexturePoolKey, Stack<PooledTextureEntry>> _renderTargetPool = new();
+
+    private static GpuMemoryCategory ClassifyTextureDesc(PreviewTextureDesc desc, PreviewTextureFormat effectiveFormat)
+    {
+        if (desc.SharedKeyedMutex)
+        {
+            return GpuMemoryCategory.SharedResources;
+        }
+        if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0 || PreviewTextureFormatInfo.IsDepthFormat(effectiveFormat))
+        {
+            return GpuMemoryCategory.DepthBuffers;
+        }
+        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0)
+        {
+            return GpuMemoryCategory.RenderTargets;
+        }
+        if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0)
+        {
+            return GpuMemoryCategory.ComputeResources;
+        }
+        return GpuMemoryCategory.Textures;
+    }
 
     internal static int ToDxgiFormat(PreviewTextureFormat format) => format switch
     {
@@ -102,6 +125,34 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 $"TextureCubeArray requires ArraySize >= 6 and divisible by 6 (got {desc.ArraySize}).");
         }
         bool isCubeResource = cube || cubeArray;
+        var defaultCategory = ClassifyTextureDesc(effectiveDesc, effectiveFormat);
+        bool isComputeTexture = defaultCategory == GpuMemoryCategory.ComputeResources;
+        TexturePoolKey? poolKey =
+            (effectiveDesc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil)) != 0
+            && !effectiveDesc.SharedKeyedMutex
+            && initialData.IsEmpty
+            && subresources.IsEmpty
+            && !generateMips
+                ? new TexturePoolKey(effectiveDesc, dxgiFormat)
+                : null;
+        if (poolKey.HasValue && TryPopPooledTexture(poolKey.Value, out var pooled))
+        {
+            pooled.Category = defaultCategory;
+            int reusedId;
+            try
+            {
+                reusedId = _textures.Add(pooled);
+            }
+            catch
+            {
+                _lifetime.UntrackPooledIdle(pooled.EstimatedBytes);
+                _ = ReleaseTextureResourceCom(pooled, releaseImmediately: false);
+                throw;
+            }
+            _lifetime.UntrackPooledIdle(pooled.EstimatedBytes);
+            _lifetime.TrackCategory(defaultCategory, pooled.EstimatedBytes, isComputeTexture);
+            return new GpuTextureHandle(reusedId);
+        }
 
         nint image;
         bool hasKeyedMutex = false;
@@ -224,7 +275,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
 
             estimatedBytes = PreviewMemoryMetrics.EstimateTextureBytes(effectiveDesc);
-            id = _textures.Add(new TextureResource(image, shaderView, renderView, depthView, unorderedView, effectiveDesc, dxgiFormat, sharedHandle, keyedMutex, estimatedBytes, srvKind, supportsSampleCmp));
+            id = _textures.Add(new TextureResource(image, shaderView, renderView, depthView, unorderedView, effectiveDesc, dxgiFormat, sharedHandle, keyedMutex, estimatedBytes, srvKind, supportsSampleCmp, defaultCategory, poolKey));
         }
         catch
         {
@@ -236,7 +287,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _lifetime.ReleaseTracked(image);
             throw;
         }
-        _lifetime.TrackTexture(estimatedBytes);
+        _lifetime.TrackCategory(defaultCategory, estimatedBytes, isComputeTexture);
         return new GpuTextureHandle(id);
     }
 
@@ -440,25 +491,128 @@ internal sealed unsafe partial class D3D11PreviewDevice
         return false;
     }
 
-    private void UpdateResource(nint resource, void* data, uint rowPitch, uint subresource = 0) =>
+    private void UpdateResource(nint resource, void* data, uint rowPitch, uint subresource = 0)
+    {
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void*, void*, uint, uint, void>)Slot(_context, 48))(
             _context, resource, subresource, null, data, rowPitch, 0);
+        _hasUnflushedCommands = true;
+    }
 
-    private void GenerateMipsRaw(nint shaderView) =>
+    private void GenerateMipsRaw(nint shaderView)
+    {
         ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 54))(_context, shaderView);
+        _hasUnflushedCommands = true;
+    }
+
+    private static long EstimateDxgiFormatBytesPerBlock(int dxgiFormat) => dxgiFormat switch
+    {
+        DxgiRgba32Float => 16L,
+        DxgiRgba16Float or DxgiR32G8X24Typeless or DxgiD32FloatS8X24Uint or DxgiR32FloatX8X24Typeless => 8L,
+        DxgiR8Unorm or DxgiA8Unorm => 1L,
+        DxgiRg8Unorm or DxgiR16Float or DxgiR16Unorm or DxgiR16Uint or DxgiB5G6R5Unorm or DxgiB4G4R4A4Unorm => 2L,
+        DxgiBc1Unorm or DxgiBc1UnormSrgb or DxgiBc4Unorm => 8L,
+        DxgiBc2Unorm or DxgiBc2UnormSrgb or DxgiBc3Unorm or DxgiBc3UnormSrgb
+            or DxgiBc5Unorm or DxgiBc6hUf16 or DxgiBc7Unorm or DxgiBc7UnormSrgb => 16L,
+        _ => 4L
+    };
+
+    private static bool IsBlockCompressedDxgiFormat(int dxgiFormat) => dxgiFormat is
+        DxgiBc1Unorm or DxgiBc1UnormSrgb or DxgiBc2Unorm or DxgiBc2UnormSrgb
+        or DxgiBc3Unorm or DxgiBc3UnormSrgb or DxgiBc4Unorm or DxgiBc5Unorm
+        or DxgiBc6hUf16 or DxgiBc7Unorm or DxgiBc7UnormSrgb;
+
+    private static long EstimateRawTexture2DBytes(in TextureDesc desc)
+    {
+        long w = Math.Max(1L, desc.Width);
+        long h = Math.Max(1L, desc.Height);
+        long bpb = EstimateDxgiFormatBytesPerBlock(desc.Format);
+        bool bc = IsBlockCompressedDxgiFormat(desc.Format);
+        uint mips = Math.Max(1u, desc.MipLevels);
+        long perSlice = 0L;
+        for (uint mip = 0; mip < mips; mip++)
+        {
+            long bw = bc ? Math.Max(1L, (w + 3L) / 4L) : w;
+            long bh = bc ? Math.Max(1L, (h + 3L) / 4L) : h;
+            perSlice = GpuMemoryMath.SaturatingAdd(perSlice, bw * bh * bpb);
+            w = Math.Max(1L, w >> 1);
+            h = Math.Max(1L, h >> 1);
+        }
+        return perSlice * Math.Max(1L, desc.ArraySize) * Math.Max(1L, desc.SampleCount);
+    }
+
+    private static long EstimateRawTexture3DBytes(in Texture3DDesc desc)
+    {
+        long w = Math.Max(1L, desc.Width);
+        long h = Math.Max(1L, desc.Height);
+        long d = Math.Max(1L, desc.Depth);
+        long bpb = EstimateDxgiFormatBytesPerBlock(desc.Format);
+        bool bc = IsBlockCompressedDxgiFormat(desc.Format);
+        uint mips = Math.Max(1u, desc.MipLevels);
+        long total = 0L;
+        for (uint mip = 0; mip < mips; mip++)
+        {
+            long bw = bc ? Math.Max(1L, (w + 3L) / 4L) : w;
+            long bh = bc ? Math.Max(1L, (h + 3L) / 4L) : h;
+            total = GpuMemoryMath.SaturatingAdd(total, bw * bh * d * bpb);
+            w = Math.Max(1L, w >> 1);
+            h = Math.Max(1L, h >> 1);
+            d = Math.Max(1L, d >> 1);
+        }
+        return total;
+    }
 
     private nint CreateTexture2DRaw(TextureDesc desc, SubresourceData* initialData = null)
     {
-        nint texture = 0;
+        long requestedBytes = EstimateRawTexture2DBytes(in desc);
         var create = (delegate* unmanaged[Stdcall]<nint, TextureDesc*, SubresourceData*, nint*, int>)Slot(_device, 5);
-        return Keep(create(_device, &desc, initialData, &texture), texture, "create a texture");
+        nint texture = 0;
+        int hr = create(_device, &desc, initialData, &texture);
+        if (hr >= 0 && texture != 0)
+        {
+            _lifetime.TrackResource(texture);
+            return texture;
+        }
+        Release(texture);
+        if (IsOutOfMemory(hr) && TryRecoverFromOom(requestedBytes))
+        {
+            texture = 0;
+            hr = create(_device, &desc, initialData, &texture);
+            if (hr >= 0 && texture != 0)
+            {
+                _lifetime.TrackResource(texture);
+                return texture;
+            }
+            Release(texture);
+            return Keep(hr, 0, "create a texture", requestedBytes, recoveryAttempted: true);
+        }
+        return Keep(hr, 0, "create a texture", requestedBytes, recoveryAttempted: false);
     }
 
     private nint CreateTexture3DRaw(Texture3DDesc desc, SubresourceData* initialData)
     {
-        nint texture = 0;
+        long requestedBytes = EstimateRawTexture3DBytes(in desc);
         var create = (delegate* unmanaged[Stdcall]<nint, Texture3DDesc*, SubresourceData*, nint*, int>)Slot(_device, 6);
-        return Keep(create(_device, &desc, initialData, &texture), texture, "create a 3D texture");
+        nint texture = 0;
+        int hr = create(_device, &desc, initialData, &texture);
+        if (hr >= 0 && texture != 0)
+        {
+            _lifetime.TrackResource(texture);
+            return texture;
+        }
+        Release(texture);
+        if (IsOutOfMemory(hr) && TryRecoverFromOom(requestedBytes))
+        {
+            texture = 0;
+            hr = create(_device, &desc, initialData, &texture);
+            if (hr >= 0 && texture != 0)
+            {
+                _lifetime.TrackResource(texture);
+                return texture;
+            }
+            Release(texture);
+            return Keep(hr, 0, "create a 3D texture", requestedBytes, recoveryAttempted: true);
+        }
+        return Keep(hr, 0, "create a 3D texture", requestedBytes, recoveryAttempted: false);
     }
 
     private TextureResource GetTexture(GpuTextureHandle handle) =>
@@ -538,10 +692,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     if (mipSrv != 0)
                     {
                         UnbindBoundSrvByView(mipSrv);
-                        _lifetime.ReleaseTracked(mipSrv);
                     }
                 }
-                resource.PerMipShaderViews.Clear();
             }
             if (resource.PerMipUnorderedViews != null)
             {
@@ -550,27 +702,204 @@ internal sealed unsafe partial class D3D11PreviewDevice
                     if (mipUav != 0)
                     {
                         UnbindBoundCsUavByView(mipUav);
-                        _lifetime.ReleaseTracked(mipUav);
                     }
                 }
-                resource.PerMipUnorderedViews.Clear();
             }
-            if (resource.SubresourceRenderViews != null)
+            _lifetime.UntrackCategory(
+                resource.Category,
+                resource.EstimatedBytes,
+                isComputeTexture: resource.Category == GpuMemoryCategory.ComputeResources);
+            if (!_disposed && resource.PoolKey.HasValue)
             {
-                foreach (nint subRtv in resource.SubresourceRenderViews.Values)
-                {
-                    _lifetime.ReleaseTracked(subRtv);
-                }
-                resource.SubresourceRenderViews.Clear();
+                ReturnTextureToPool(resource);
+                return;
             }
-            _lifetime.ReleaseTracked(resource.KeyedMutex);
-            _lifetime.ReleaseTracked(resource.UnorderedView);
-            _lifetime.ReleaseTracked(resource.DepthView);
-            _lifetime.ReleaseTracked(resource.RenderView);
-            _lifetime.ReleaseTracked(resource.ShaderView);
-            _lifetime.ReleaseTracked(resource.Image);
-            _lifetime.UntrackTexture(resource.EstimatedBytes);
+            ReleaseTextureResourceCom(resource, releaseImmediately: false);
         }
+    }
+
+    private bool ReleaseTextureResourceCom(TextureResource resource, bool releaseImmediately)
+    {
+        bool ReleaseOne(nint ptr, long byteWeight = 0L)
+        {
+            if (ptr == 0)
+            {
+                return false;
+            }
+            if (releaseImmediately || _disposed)
+            {
+                _lifetime.ReleaseTracked(ptr);
+                return true;
+            }
+            return ReleaseOrDefer(ptr, byteWeight);
+        }
+
+        if (resource.PerMipShaderViews != null)
+        {
+            foreach (nint mipSrv in resource.PerMipShaderViews.Values)
+            {
+                _ = ReleaseOne(mipSrv);
+            }
+            resource.PerMipShaderViews.Clear();
+        }
+        if (resource.PerMipUnorderedViews != null)
+        {
+            foreach (nint mipUav in resource.PerMipUnorderedViews.Values)
+            {
+                _ = ReleaseOne(mipUav);
+            }
+            resource.PerMipUnorderedViews.Clear();
+        }
+        if (resource.SubresourceRenderViews != null)
+        {
+            foreach (nint subRtv in resource.SubresourceRenderViews.Values)
+            {
+                _ = ReleaseOne(subRtv);
+            }
+            resource.SubresourceRenderViews.Clear();
+        }
+        _ = ReleaseOne(resource.KeyedMutex);
+        _ = ReleaseOne(resource.UnorderedView);
+        _ = ReleaseOne(resource.DepthView);
+        _ = ReleaseOne(resource.RenderView);
+        _ = ReleaseOne(resource.ShaderView);
+        return ReleaseOne(resource.Image, resource.EstimatedBytes);
+    }
+
+    private bool TryPopPooledTexture(TexturePoolKey key, out TextureResource resource)
+    {
+        if (_renderTargetPool.TryGetValue(key, out var stack) && stack.Count > 0)
+        {
+            resource = stack.Pop().Resource;
+            if (stack.Count == 0)
+            {
+                _renderTargetPool.Remove(key);
+            }
+            return true;
+        }
+        resource = null!;
+        return false;
+    }
+
+    private void ReturnTextureToPool(TextureResource resource)
+    {
+        var key = resource.PoolKey!.Value;
+        if (!_renderTargetPool.TryGetValue(key, out var stack))
+        {
+            stack = new Stack<PooledTextureEntry>(2);
+            _renderTargetPool.Add(key, stack);
+        }
+        stack.Push(new PooledTextureEntry(resource, _maintenanceEpoch));
+        _lifetime.TrackPooledIdle(resource.EstimatedBytes);
+    }
+
+    private (long ReclaimedBytes, int ReleasedCount) TrimTexturePool(long maxIdleEpochs, bool releaseImmediately)
+    {
+        if (_renderTargetPool.Count == 0)
+        {
+            return (0L, 0);
+        }
+        long reclaimedBytes = 0L;
+        int releasedCount = 0;
+        List<TexturePoolKey>? emptyKeys = null;
+        List<PooledTextureEntry>? survivors = null;
+
+        foreach (var (key, stack) in _renderTargetPool)
+        {
+            if (maxIdleEpochs <= 0L)
+            {
+                while (stack.Count > 0)
+                {
+                    var entry = stack.Pop();
+                    _lifetime.UntrackPooledIdle(entry.Resource.EstimatedBytes);
+                    if (ReleaseTextureResourceCom(entry.Resource, releaseImmediately))
+                    {
+                        reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, entry.Resource.EstimatedBytes);
+                    }
+                    releasedCount++;
+                }
+                (emptyKeys ??= []).Add(key);
+                continue;
+            }
+
+            survivors?.Clear();
+            while (stack.Count > 0)
+            {
+                var entry = stack.Pop();
+                if (_maintenanceEpoch - entry.IdleSinceEpoch >= maxIdleEpochs)
+                {
+                    _lifetime.UntrackPooledIdle(entry.Resource.EstimatedBytes);
+                    if (ReleaseTextureResourceCom(entry.Resource, releaseImmediately))
+                    {
+                        reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, entry.Resource.EstimatedBytes);
+                    }
+                    releasedCount++;
+                }
+                else
+                {
+                    (survivors ??= []).Add(entry);
+                }
+            }
+            if (survivors != null && survivors.Count > 0)
+            {
+                for (int i = survivors.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(survivors[i]);
+                }
+            }
+            else
+            {
+                (emptyKeys ??= []).Add(key);
+            }
+        }
+
+        if (emptyKeys != null)
+        {
+            for (int i = 0; i < emptyKeys.Count; i++)
+            {
+                _renderTargetPool.Remove(emptyKeys[i]);
+            }
+        }
+        return (reclaimedBytes, releasedCount);
+    }
+
+    private void GetTexturePoolStats(out long pooledBytes, out long largestEntryBytes, out int entryCount)
+    {
+        pooledBytes = 0L;
+        largestEntryBytes = 0L;
+        entryCount = 0;
+        foreach (var stack in _renderTargetPool.Values)
+        {
+            foreach (var entry in stack)
+            {
+                long bytes = entry.Resource.EstimatedBytes;
+                pooledBytes = GpuMemoryMath.SaturatingAdd(pooledBytes, bytes);
+                if (bytes > largestEntryBytes)
+                {
+                    largestEntryBytes = bytes;
+                }
+                entryCount++;
+            }
+        }
+    }
+
+    private void TagTextureCategoryCore(GpuTextureHandle handle, GpuMemoryCategory category)
+    {
+        if (!GpuMemoryCategoryInfo.IsValid(category))
+        {
+            throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown GPU memory category.");
+        }
+        if (!handle.IsValid || !_textures.TryGet(handle.Id, out var resource) || resource.Category == category)
+        {
+            return;
+        }
+        _lifetime.ReclassifyCategory(
+            resource.Category,
+            category,
+            resource.EstimatedBytes,
+            oldIsComputeTexture: resource.Category == GpuMemoryCategory.ComputeResources,
+            newIsComputeTexture: category == GpuMemoryCategory.ComputeResources);
+        resource.Category = category;
     }
 
     private void UnbindBoundSrvByView(nint view)
@@ -628,9 +957,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
     }
 
+    private readonly record struct TexturePoolKey(PreviewTextureDesc Desc, int DxgiFormat);
+    private readonly record struct PooledTextureEntry(TextureResource Resource, long IdleSinceEpoch);
+
     private sealed class TextureResource(nint image, nint shaderView, nint renderView, nint depthView,
         nint unorderedView, PreviewTextureDesc desc, int dxgiFormat, nint sharedHandle, nint keyedMutex, long estimatedBytes,
-        D3D11SrvKind srvKind, bool supportsSampleCmp)
+        D3D11SrvKind srvKind, bool supportsSampleCmp, GpuMemoryCategory category, TexturePoolKey? poolKey)
     {
         public nint Image { get; } = image;
         public nint ShaderView { get; } = shaderView;
@@ -644,6 +976,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         public long EstimatedBytes { get; } = estimatedBytes;
         public D3D11SrvKind SrvKind { get; } = srvKind;
         public bool SupportsSampleCmp { get; } = supportsSampleCmp;
+        public GpuMemoryCategory Category { get; set; } = category;
+        public TexturePoolKey? PoolKey { get; } = poolKey;
         public Dictionary<(int ArraySlice, int MipSlice), nint>? SubresourceRenderViews { get; set; }
         public Dictionary<int, nint>? PerMipShaderViews { get; set; }
         public Dictionary<int, nint>? PerMipUnorderedViews { get; set; }

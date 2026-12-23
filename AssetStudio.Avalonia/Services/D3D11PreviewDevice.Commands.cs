@@ -38,8 +38,75 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (!_disposed && _context != 0)
         {
+            _maintenanceEpoch++;
+            EmitDeferredFenceIfNeeded();
             ((delegate* unmanaged[Stdcall]<nint, void>)Slot(_context, 111))(_context);
+            _hasUnflushedCommands = false;
+            _ = PollDeferredDestructionsCore(allowEmit: false);
         }
+    }
+
+    private void EmitDeferredFenceIfNeeded()
+    {
+        if (!_lifetime.HasPendingDeferredForEpoch(_currentFenceEpoch))
+        {
+            return;
+        }
+        if (!_lifetime.TryRentIdleEventQuery(out nint query) && !TryCreateEventQuery(out query))
+        {
+            _ = _lifetime.DrainAllDeferred(releaseQueries: false);
+            return;
+        }
+        ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 28))(_context, query);
+        _lifetime.RegisterFenceQuery(query, _currentFenceEpoch);
+        _currentFenceEpoch++;
+    }
+
+    private bool TryCreateEventQuery(out nint query)
+    {
+        var desc = new QueryDesc { Query = 0u /* D3D11_QUERY_EVENT */, MiscFlags = 0u };
+        nint created = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<nint, QueryDesc*, nint*, int>)Slot(_device, 24))(_device, &desc, &created);
+        if (hr >= 0 && created != 0)
+        {
+            query = created;
+            return true;
+        }
+        Release(created);
+        query = 0;
+        return false;
+    }
+
+    private (int Count, long Bytes) PollDeferredDestructionsCore(bool allowEmit)
+    {
+        if (_disposed || _context == 0)
+        {
+            return (0, 0L);
+        }
+        if (allowEmit && _lifetime.HasPendingDeferredForEpoch(_currentFenceEpoch))
+        {
+            EmitDeferredFenceIfNeeded();
+        }
+        while (_lifetime.TryPeekFenceQuery(out nint query, out ulong epoch))
+        {
+            int hr = ((delegate* unmanaged[Stdcall]<nint, nint, void*, uint, uint, int>)Slot(_context, 29))(
+                _context, query, null, 0u, 1u /* D3D11_ASYNC_GETDATA_DONOTFLUSH */);
+            if (hr == 0)
+            {
+                _lifetime.CompleteFrontFenceQuery(returnToIdlePool: true);
+                if (epoch > _completedFenceEpoch)
+                {
+                    _completedFenceEpoch = epoch;
+                }
+                continue;
+            }
+            if (hr == 1)
+            {
+                break;
+            }
+            return _lifetime.DrainAllDeferred(releaseQueries: true);
+        }
+        return _lifetime.DrainDeferredUpTo(_completedFenceEpoch);
     }
 
     public void SetRenderPass(PreviewRenderPassDesc pass)
@@ -338,6 +405,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         EnsureGraphicsSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, int, void>)Slot(_context, 12))(_context, (uint)indexCount, (uint)startIndex, 0);
+        _hasUnflushedCommands = true;
     }
 
     public void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
@@ -350,26 +418,29 @@ internal sealed unsafe partial class D3D11PreviewDevice
         _shadowStats.DrawIndexedInstancedCalls++;
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, int, uint, void>)Slot(_context, 20))(
             _context, checked((uint)indexCount), checked((uint)instanceCount), checked((uint)startIndex), baseVertex, checked((uint)startInstance));
+        _hasUnflushedCommands = true;
     }
 
     public void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset)
     {
         var resource = GetIndirectBuffer(argsBuffer);
-        if (byteOffset < 0 || (byteOffset & 3) != 0 || byteOffset + 20 > resource.ByteWidth)
+        if (byteOffset < 0 || (byteOffset & 3) != 0 || byteOffset + 20L > resource.ByteWidth)
         {
             throw new ArgumentOutOfRangeException(nameof(byteOffset), byteOffset,
-                $"Indirect draw offset must be 4-byte aligned within [0, {resource.ByteWidth - 20}].");
+                $"Indirect draw offset must be 4-byte aligned within [0, {resource.ByteWidth - 20L}].");
         }
         EnsureGraphicsSrvsCompatible();
         _shadowStats.DrawIndexedInstancedIndirectCalls++;
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 39))(
             _context, resource.Buffer, checked((uint)byteOffset));
+        _hasUnflushedCommands = true;
     }
 
     public void DrawVertices(int count)
     {
         EnsureGraphicsSrvsCompatible();
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, void>)Slot(_context, 13))(_context, (uint)count, 0);
+        _hasUnflushedCommands = true;
     }
 
     public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer)
@@ -379,6 +450,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, void>)Slot(_context, 49))(_context, append.DrawArguments, 0, append.AppendView);
         SetTopology(PreviewPrimitiveTopology.PointList);
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 40))(_context, append.DrawArguments, 0);
+        _hasUnflushedCommands = true;
     }
 
     public void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample)
@@ -394,6 +466,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, dst.Image, src.Image);
         }
+        _hasUnflushedCommands = true;
     }
 
     public void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice,
@@ -405,6 +478,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         uint destinationIndex = checked((uint)(destinationMip + destinationSlice * dst.Desc.MipLevels));
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, void*, void>)Slot(_context, 46))(
             _context, dst.Image, destinationIndex, 0, 0, 0, src.Image, sourceIndex, null);
+        _hasUnflushedCommands = true;
     }
 
     public void CopyBufferRegion(GpuComputeBufferHandle srcBuffer, int srcByteOffset, GpuBufferHandle dstBuffer, int dstByteOffset, int byteCount)
@@ -419,19 +493,20 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         var src = GetComputeBuffer(srcBuffer);
         var dst = GetBuffer(dstBuffer);
-        if (srcByteOffset < 0 || srcByteOffset + byteCount > src.ByteWidth)
+        if (srcByteOffset < 0 || (long)srcByteOffset + byteCount > src.ByteWidth)
         {
             throw new ArgumentOutOfRangeException(nameof(srcByteOffset),
-                $"Source copy range [{srcByteOffset}, {srcByteOffset + byteCount}) exceeds compute buffer size ({src.ByteWidth}).");
+                $"Source copy range [{srcByteOffset}, {(long)srcByteOffset + byteCount}) exceeds compute buffer size ({src.ByteWidth}).");
         }
-        if (dstByteOffset < 0 || dstByteOffset + byteCount > dst.ByteWidth)
+        if (dstByteOffset < 0 || (long)dstByteOffset + byteCount > dst.ByteWidth)
         {
             throw new ArgumentOutOfRangeException(nameof(dstByteOffset),
-                $"Destination copy range [{dstByteOffset}, {dstByteOffset + byteCount}) exceeds buffer size ({dst.ByteWidth}).");
+                $"Destination copy range [{dstByteOffset}, {(long)dstByteOffset + byteCount}) exceeds buffer size ({dst.ByteWidth}).");
         }
         if (srcByteOffset == 0 && dstByteOffset == 0 && byteCount == src.ByteWidth && byteCount == dst.ByteWidth)
         {
             ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, dst.Buffer, src.Buffer);
+            _hasUnflushedCommands = true;
             return;
         }
         var box = new D3D11Box
@@ -445,22 +520,28 @@ internal sealed unsafe partial class D3D11PreviewDevice
         };
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46))(
             _context, dst.Buffer, 0u, checked((uint)dstByteOffset), 0u, 0u, src.Buffer, 0u, &box);
+        _hasUnflushedCommands = true;
     }
 
-    private void ClearDepthRaw(nint depth, float value, bool clearStencil = false) =>
+    private void ClearDepthRaw(nint depth, float value, bool clearStencil = false)
+    {
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, float, byte, void>)Slot(_context, 53))(
             _context, depth, clearStencil ? 3u : 1u, value, 0);
+        _hasUnflushedCommands = true;
+    }
 
     private void ClearComputeOutputRaw(nint view)
     {
         uint* zeros = stackalloc uint[] { 0, 0, 0, 0 };
         ((delegate* unmanaged[Stdcall]<nint, nint, uint*, void>)Slot(_context, 51))(_context, view, zeros);
+        _hasUnflushedCommands = true;
     }
 
     private void ClearColorRaw(nint surface, NumericsVector4 color)
     {
         float* clear = stackalloc float[] { color.X, color.Y, color.Z, color.W };
         ((delegate* unmanaged[Stdcall]<nint, nint, float*, void>)Slot(_context, 50))(_context, surface, clear);
+        _hasUnflushedCommands = true;
     }
 
     private void ClearBackgroundTiles(nint surface, int size)
@@ -499,6 +580,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             float* color = stackalloc float[] { 0.32f, 0.35f, 0.40f, 1f };
             ((delegate* unmanaged[Stdcall]<nint, nint, float*, ClearRect*, uint, void>)Slot(context1, 132))(
                 context1, surface, color, rects, (uint)count);
+            _hasUnflushedCommands = true;
         }
         finally
         {
@@ -522,6 +604,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         }))(_context, shader, null, 0);
         _shadowStats.SetShaderCalls++;
+        _hasUnflushedCommands = true;
         int stageIndex = (int)kind;
         if ((uint)stageIndex < StageCount)
         {

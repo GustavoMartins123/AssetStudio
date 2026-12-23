@@ -1,4 +1,6 @@
+#nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using static AssetStudio.Avalonia.Services.D3D11Native;
@@ -7,15 +9,29 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D11PreviewDevice
 {
+    private const long MinIndirectUploadCapacityBytes = 64L * 1024L;
+
     private readonly D3D11SlotTable<BufferResource> _buffers = new(64);
     private readonly D3D11SlotTable<ComputeBufferResource> _computeBuffers = new(8);
     private readonly D3D11SlotTable<AppendBufferResource> _appendBuffers = new(4);
     private readonly D3D11SlotTable<IndirectBufferResource> _indirectBuffers = new(8);
+    private readonly Dictionary<BufferPoolKey, Stack<PooledBufferEntry>> _bufferPool = new();
 
     private nint _indirectUploadBuffer;
-    private int _indirectUploadCapacity;
-    private int _indirectUploadOffset;
+    private long _indirectUploadCapacity;
+    private long _indirectUploadOffset;
+    private long _indirectUploadPeakUsedBytes;
+    private int _indirectUploadUndersizedTicks;
     private int _liveIndirectBufferCount;
+
+    private static GpuMemoryCategory ClassifyBufferKind(PreviewBufferKind kind) => kind switch
+    {
+        PreviewBufferKind.Vertex => GpuMemoryCategory.VertexBuffers,
+        PreviewBufferKind.Index or PreviewBufferKind.Index16 => GpuMemoryCategory.IndexBuffers,
+        PreviewBufferKind.Constant => GpuMemoryCategory.ConstantBuffers,
+        PreviewBufferKind.StructuredShaderResource => GpuMemoryCategory.StorageBuffers,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
 
     public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
@@ -35,14 +51,44 @@ internal sealed unsafe partial class D3D11PreviewDevice
             throw new InvalidDataException("Structured buffer requires a positive stride dividing the initial data length.");
         }
         bool dynamicBuffer = mutable && kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource;
+        uint usage = dynamicBuffer ? 2u : (mutable ? 0u : 1u);
+        uint cpuAccess = dynamicBuffer ? 0x10000u : 0u;
+        uint stride = structured ? (uint)structureStride : 0u;
+        uint miscFlags = structured ? 0x40u : 0u;
+        uint byteWidth = checked((uint)initialData.Length);
+        var category = ClassifyBufferKind(kind);
+
+        BufferPoolKey? poolKey = (usage is 0u or 2u) && !initialData.IsEmpty
+            ? new BufferPoolKey(byteWidth, usage, bindFlags, cpuAccess, miscFlags, stride, structured)
+            : null;
+        if (poolKey.HasValue && TryPopPooledBuffer(poolKey.Value, out var pooled))
+        {
+            int reusedId;
+            try
+            {
+                UploadPooledBufferInitialData(pooled.Buffer, pooled.ByteWidth, dynamicBuffer, kind, initialData);
+                reusedId = _buffers.Add(new BufferResource(pooled.Buffer, pooled.ShaderView, pooled.ByteWidth, dynamicBuffer, kind, category, poolKey));
+            }
+            catch
+            {
+                _lifetime.UntrackPooledIdle(pooled.ByteWidth);
+                ReleaseOrDefer(pooled.ShaderView);
+                ReleaseOrDefer(pooled.Buffer, pooled.ByteWidth);
+                throw;
+            }
+            _lifetime.UntrackPooledIdle(pooled.ByteWidth);
+            _lifetime.TrackCategory(category, pooled.ByteWidth);
+            return new GpuBufferHandle(reusedId);
+        }
+
         var desc = new BufferDesc
         {
-            ByteWidth = checked((uint)initialData.Length),
-            Usage = dynamicBuffer ? 2u : (mutable ? 0u : 1u),
+            ByteWidth = byteWidth,
+            Usage = usage,
             BindFlags = bindFlags,
-            CpuAccess = dynamicBuffer ? 0x10000u : 0u,
-            StructureStride = structured ? (uint)structureStride : 0u,
-            MiscFlags = structured ? 0x40u : 0u
+            CpuAccess = cpuAccess,
+            StructureStride = stride,
+            MiscFlags = miscFlags
         };
         nint buffer;
         fixed (byte* data = initialData)
@@ -55,7 +101,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         try
         {
             shaderView = structured ? CreateStructuredView(buffer, (uint)(initialData.Length / structureStride)) : 0;
-            id = _buffers.Add(new BufferResource(buffer, shaderView, initialData.Length, dynamicBuffer, kind));
+            id = _buffers.Add(new BufferResource(buffer, shaderView, initialData.Length, dynamicBuffer, kind, category, poolKey));
         }
         catch
         {
@@ -63,7 +109,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _lifetime.ReleaseTracked(buffer);
             throw;
         }
-        _lifetime.TrackGpuMemory(initialData.Length);
+        _lifetime.TrackCategory(category, initialData.Length);
         return new GpuBufferHandle(id);
     }
 
@@ -78,12 +124,33 @@ internal sealed unsafe partial class D3D11PreviewDevice
             throw new ArgumentOutOfRangeException(nameof(byteSize), "Constant buffer byte size must be positive.");
         }
         int aligned = checked((byteSize + 255) & ~255);
+        uint usage = dynamicWrite ? 2u : 0u;
+        uint cpuAccess = dynamicWrite ? 0x10000u : 0u;
+        var poolKey = new BufferPoolKey(checked((uint)aligned), usage, BindConstantBuffer, cpuAccess, 0u, 0u, HasShaderView: false);
+        if (TryPopPooledBuffer(poolKey, out var pooled))
+        {
+            int reusedId;
+            try
+            {
+                reusedId = _buffers.Add(new BufferResource(pooled.Buffer, 0, pooled.ByteWidth, dynamicWrite, PreviewBufferKind.Constant, GpuMemoryCategory.ConstantBuffers, poolKey));
+            }
+            catch
+            {
+                _lifetime.UntrackPooledIdle(pooled.ByteWidth);
+                ReleaseOrDefer(pooled.Buffer, pooled.ByteWidth);
+                throw;
+            }
+            _lifetime.UntrackPooledIdle(pooled.ByteWidth);
+            _lifetime.TrackCategory(GpuMemoryCategory.ConstantBuffers, pooled.ByteWidth);
+            return new GpuBufferHandle(reusedId);
+        }
+
         var desc = new BufferDesc
         {
             ByteWidth = checked((uint)aligned),
-            Usage = dynamicWrite ? 2u : 0u,
+            Usage = usage,
             BindFlags = BindConstantBuffer,
-            CpuAccess = dynamicWrite ? 0x10000u : 0u,
+            CpuAccess = cpuAccess,
             StructureStride = 0u,
             MiscFlags = 0u
         };
@@ -91,15 +158,196 @@ internal sealed unsafe partial class D3D11PreviewDevice
         int id;
         try
         {
-            id = _buffers.Add(new BufferResource(buffer, 0, aligned, dynamicWrite, PreviewBufferKind.Constant));
+            id = _buffers.Add(new BufferResource(buffer, 0, aligned, dynamicWrite, PreviewBufferKind.Constant, GpuMemoryCategory.ConstantBuffers, poolKey));
         }
         catch
         {
             _lifetime.ReleaseTracked(buffer);
             throw;
         }
-        _lifetime.TrackGpuMemory(aligned);
+        _lifetime.TrackCategory(GpuMemoryCategory.ConstantBuffers, aligned);
         return new GpuBufferHandle(id);
+    }
+
+    private void UploadPooledBufferInitialData(nint buffer, int byteWidth, bool dynamicBuffer, PreviewBufferKind kind, ReadOnlySpan<byte> initialData)
+    {
+        if (dynamicBuffer)
+        {
+            MappedResource mapped = default;
+            int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
+                _context, buffer, 0, 4u /* D3D11_MAP_WRITE_DISCARD */, 0, &mapped);
+            Check(hr, "map a pooled dynamic buffer");
+            try
+            {
+                if (mapped.Data == null)
+                {
+                    throw new InvalidOperationException("Direct3D 11 returned a null pointer while mapping a pooled dynamic buffer.");
+                }
+                if (!initialData.IsEmpty)
+                {
+                    fixed (byte* bytes = initialData)
+                    {
+                        Buffer.MemoryCopy(bytes, mapped.Data, byteWidth, initialData.Length);
+                    }
+                }
+                if (kind == PreviewBufferKind.Constant && initialData.Length < byteWidth)
+                {
+                    Unsafe.InitBlockUnaligned((byte*)mapped.Data + initialData.Length, 0, (uint)(byteWidth - initialData.Length));
+                }
+            }
+            finally
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, buffer, 0);
+            }
+            return;
+        }
+
+        fixed (byte* bytes = initialData)
+        {
+            UpdateResource(buffer, bytes, 0u);
+        }
+    }
+
+    private bool TryPopPooledBuffer(BufferPoolKey key, out PooledBufferEntry entry)
+    {
+        if (_bufferPool.TryGetValue(key, out var stack) && stack.Count > 0)
+        {
+            entry = stack.Pop();
+            if (stack.Count == 0)
+            {
+                _bufferPool.Remove(key);
+            }
+            return true;
+        }
+        entry = default;
+        return false;
+    }
+
+    private void ReturnBufferToPool(BufferResource resource)
+    {
+        var key = resource.PoolKey!.Value;
+        if (!_bufferPool.TryGetValue(key, out var stack))
+        {
+            stack = new Stack<PooledBufferEntry>(2);
+            _bufferPool.Add(key, stack);
+        }
+        stack.Push(new PooledBufferEntry(resource.Buffer, resource.ShaderView, resource.ByteWidth, _maintenanceEpoch));
+        _lifetime.TrackPooledIdle(resource.ByteWidth);
+    }
+
+    private (long ReclaimedBytes, int ReleasedCount) TrimBufferPool(long maxIdleEpochs, bool releaseImmediately)
+    {
+        if (_bufferPool.Count == 0)
+        {
+            return (0L, 0);
+        }
+        long reclaimedBytes = 0L;
+        int releasedCount = 0;
+        List<BufferPoolKey>? emptyKeys = null;
+        List<PooledBufferEntry>? survivors = null;
+
+        foreach (var (key, stack) in _bufferPool)
+        {
+            if (maxIdleEpochs <= 0L)
+            {
+                while (stack.Count > 0)
+                {
+                    var entry = stack.Pop();
+                    _lifetime.UntrackPooledIdle(entry.ByteWidth);
+                    if (ReleasePooledBufferEntry(entry, releaseImmediately))
+                    {
+                        reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, entry.ByteWidth);
+                    }
+                    releasedCount++;
+                }
+                (emptyKeys ??= []).Add(key);
+                continue;
+            }
+
+            survivors?.Clear();
+            while (stack.Count > 0)
+            {
+                var entry = stack.Pop();
+                if (_maintenanceEpoch - entry.IdleSinceEpoch >= maxIdleEpochs)
+                {
+                    _lifetime.UntrackPooledIdle(entry.ByteWidth);
+                    if (ReleasePooledBufferEntry(entry, releaseImmediately))
+                    {
+                        reclaimedBytes = GpuMemoryMath.SaturatingAdd(reclaimedBytes, entry.ByteWidth);
+                    }
+                    releasedCount++;
+                }
+                else
+                {
+                    (survivors ??= []).Add(entry);
+                }
+            }
+            if (survivors != null && survivors.Count > 0)
+            {
+                for (int i = survivors.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(survivors[i]);
+                }
+            }
+            else
+            {
+                (emptyKeys ??= []).Add(key);
+            }
+        }
+
+        if (emptyKeys != null)
+        {
+            for (int i = 0; i < emptyKeys.Count; i++)
+            {
+                _bufferPool.Remove(emptyKeys[i]);
+            }
+        }
+        return (reclaimedBytes, releasedCount);
+    }
+
+    private bool ReleasePooledBufferEntry(PooledBufferEntry entry, bool releaseImmediately)
+    {
+        if (releaseImmediately || _disposed)
+        {
+            _lifetime.ReleaseTracked(entry.ShaderView);
+            _lifetime.ReleaseTracked(entry.Buffer);
+            return true;
+        }
+        _ = ReleaseOrDefer(entry.ShaderView);
+        return ReleaseOrDefer(entry.Buffer, entry.ByteWidth);
+    }
+
+    private void GetBufferPoolStats(out long pooledBytes, out long largestEntryBytes, out int entryCount)
+    {
+        pooledBytes = 0L;
+        largestEntryBytes = 0L;
+        entryCount = 0;
+        foreach (var stack in _bufferPool.Values)
+        {
+            foreach (var entry in stack)
+            {
+                pooledBytes = GpuMemoryMath.SaturatingAdd(pooledBytes, entry.ByteWidth);
+                if (entry.ByteWidth > largestEntryBytes)
+                {
+                    largestEntryBytes = entry.ByteWidth;
+                }
+                entryCount++;
+            }
+        }
+    }
+
+    private void TagBufferCategoryCore(GpuBufferHandle handle, GpuMemoryCategory category)
+    {
+        if (!GpuMemoryCategoryInfo.IsValid(category))
+        {
+            throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown GPU memory category.");
+        }
+        if (!handle.IsValid || !_buffers.TryGet(handle.Id, out var resource) || resource.Category == category)
+        {
+            return;
+        }
+        _lifetime.ReclassifyCategory(resource.Category, category, resource.ByteWidth, oldIsComputeTexture: false, newIsComputeTexture: false);
+        resource.Category = category;
     }
 
     internal bool IsBufferDynamic(GpuBufferHandle handle) =>
@@ -213,6 +461,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 };
                 ((delegate* unmanaged[Stdcall]<nint, nint, uint, D3D11Box*, void*, uint, uint, void>)Slot(_context, 48))(
                     _context, resource.Buffer, 0u, &box, bytes, 0u, 0u);
+                _hasUnflushedCommands = true;
             }
         }
     }
@@ -230,7 +479,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             buffer = CreateWritableBuffer(count, stride);
             srv = CreateStructuredView(buffer, count);
             uav = CreateUnorderedBufferView(buffer, count, flags: 0);
-            id = _computeBuffers.Add(new ComputeBufferResource(buffer, srv, uav, checked((int)byteWidth)));
+            id = _computeBuffers.Add(new ComputeBufferResource(buffer, srv, uav, byteWidth));
         }
         catch
         {
@@ -239,7 +488,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _lifetime.ReleaseTracked(buffer);
             throw;
         }
-        _lifetime.TrackGpuMemory(byteWidth);
+        _lifetime.TrackCategory(GpuMemoryCategory.ComputeResources, byteWidth, isComputeTexture: false);
         return new GpuComputeBufferHandle(id);
     }
 
@@ -255,10 +504,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 UnbindBoundCsUavByView(resource.UnorderedView);
             }
-            _lifetime.ReleaseTracked(resource.UnorderedView);
-            _lifetime.ReleaseTracked(resource.ShaderView);
-            _lifetime.ReleaseTracked(resource.Buffer);
-            _lifetime.UntrackGpuMemory(resource.ByteWidth);
+            _lifetime.UntrackCategory(GpuMemoryCategory.ComputeResources, resource.ByteWidth, isComputeTexture: false);
+            ReleaseOrDefer(resource.UnorderedView);
+            ReleaseOrDefer(resource.ShaderView);
+            ReleaseOrDefer(resource.Buffer, resource.ByteWidth);
         }
     }
 
@@ -288,7 +537,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             _lifetime.ReleaseTracked(points);
             throw;
         }
-        _lifetime.TrackGpuMemory(byteWidth);
+        _lifetime.TrackCategory(GpuMemoryCategory.ComputeResources, byteWidth, isComputeTexture: false);
         return new GpuAppendBufferHandle(id);
     }
 
@@ -320,13 +569,11 @@ internal sealed unsafe partial class D3D11PreviewDevice
             UnbindBoundCsUavByView(resource.AppendView);
         }
 
-        // D3D11 keeps the underlying memory alive for commands already queued.
-        // Releasing the application references requires neither a fence nor a flush.
-        _lifetime.ReleaseTracked(resource.AppendView);
-        _lifetime.ReleaseTracked(resource.ShaderView);
-        _lifetime.ReleaseTracked(resource.DrawArguments);
-        _lifetime.ReleaseTracked(resource.Buffer);
-        _lifetime.UntrackGpuMemory(resource.ByteWidth);
+        _lifetime.UntrackCategory(GpuMemoryCategory.ComputeResources, resource.ByteWidth, isComputeTexture: false);
+        ReleaseOrDefer(resource.AppendView);
+        ReleaseOrDefer(resource.ShaderView);
+        ReleaseOrDefer(resource.DrawArguments);
+        ReleaseOrDefer(resource.Buffer, resource.ByteWidth);
     }
 
     public GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount)
@@ -337,14 +584,14 @@ internal sealed unsafe partial class D3D11PreviewDevice
             throw new ArgumentOutOfRangeException(nameof(drawCount), "Indirect draw count must be positive.");
         }
         uint uintCount = checked((uint)drawCount * 5u);
-        uint byteWidth = checked(uintCount * 4u);
+        long byteWidth = checked((long)uintCount * 4L);
         nint buffer = 0, srv = 0, uav = 0;
         int id;
         try
         {
             buffer = CreateRawBuffer(new BufferDesc
             {
-                ByteWidth = byteWidth,
+                ByteWidth = checked((uint)byteWidth),
                 Usage = 0u, // D3D11_USAGE_DEFAULT
                 BindFlags = BindShaderResource | BindUnorderedAccess,
                 CpuAccess = 0u,
@@ -355,7 +602,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             srv = CreateView(7, buffer, "create an indirect arguments shader resource view", &srvDesc);
             var uavDesc = new BufferUavDesc { Format = DxgiR32Uint, Dimension = 1, First = 0, Count = uintCount, Flags = 0 };
             uav = CreateView(8, buffer, "create an indirect arguments unordered access view", &uavDesc);
-            id = _indirectBuffers.Add(new IndirectBufferResource(buffer, srv, uav, checked((int)byteWidth)));
+            id = _indirectBuffers.Add(new IndirectBufferResource(buffer, srv, uav, byteWidth));
         }
         catch
         {
@@ -365,12 +612,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
             throw;
         }
         _liveIndirectBufferCount++;
-        _lifetime.TrackGpuMemory(byteWidth);
+        _lifetime.TrackCategory(GpuMemoryCategory.ComputeResources, byteWidth, isComputeTexture: false);
         return new GpuIndirectBufferHandle(id);
     }
 
     public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data) =>
-        UpdateIndirectArgumentsBufferCore(argsBuffer, dstByteOffset: 0, data);
+        UpdateIndirectArgumentsBufferCore(argsBuffer, dstByteOffset: 0L, data);
 
     internal void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset, ReadOnlySpan<uint> data)
     {
@@ -378,27 +625,40 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(commandOffset), "Indirect command offset must be non-negative.");
         }
-        UpdateIndirectArgumentsBufferCore(argsBuffer, checked(commandOffset * 5 * sizeof(uint)), data);
+        UpdateIndirectArgumentsBufferCore(argsBuffer, checked((long)commandOffset * 5L * sizeof(uint)), data);
     }
 
-    private void UpdateIndirectArgumentsBufferCore(GpuIndirectBufferHandle argsBuffer, int dstByteOffset, ReadOnlySpan<uint> data)
+    private void UpdateIndirectArgumentsBufferCore(GpuIndirectBufferHandle argsBuffer, long dstByteOffset, ReadOnlySpan<uint> data)
     {
-        int byteCount = checked(data.Length * sizeof(uint));
-        ActiveProfiler?.RecordUpload(byteCount);
+        long byteCount = checked((long)data.Length * sizeof(uint));
+        ActiveProfiler?.RecordUpload((int)Math.Min(byteCount, int.MaxValue));
         if (data.IsEmpty)
         {
             return;
         }
         var resource = GetIndirectBuffer(argsBuffer);
-        if (dstByteOffset < 0 || dstByteOffset + byteCount > resource.ByteWidth)
+        if (dstByteOffset < 0L || dstByteOffset + byteCount > resource.ByteWidth)
         {
             throw new ArgumentException($"Indirect argument update ([{dstByteOffset}, {dstByteOffset + byteCount})) exceeds buffer size ({resource.ByteWidth} bytes).", nameof(data));
         }
 
         EnsureIndirectUploadBuffer(byteCount);
-        int alignedOffset = (_indirectUploadOffset + 15) & ~15;
-        bool noOverwrite = alignedOffset > 0 && alignedOffset + byteCount <= _indirectUploadCapacity;
-        int srcOffset = noOverwrite ? alignedOffset : 0;
+        if (byteCount <= _indirectUploadCapacity / 4L)
+        {
+            _indirectUploadPeakUsedBytes = _indirectUploadUndersizedTicks == 0
+                ? byteCount
+                : Math.Max(_indirectUploadPeakUsedBytes, byteCount);
+            _indirectUploadUndersizedTicks++;
+        }
+        else
+        {
+            _indirectUploadPeakUsedBytes = byteCount;
+            _indirectUploadUndersizedTicks = 0;
+        }
+
+        long alignedOffset = (_indirectUploadOffset + 15L) & ~15L;
+        bool noOverwrite = alignedOffset > 0L && byteCount <= _indirectUploadCapacity - alignedOffset;
+        long srcOffset = noOverwrite ? alignedOffset : 0L;
         uint mapType = noOverwrite ? 5u /* D3D11_MAP_WRITE_NO_OVERWRITE */ : 4u /* D3D11_MAP_WRITE_DISCARD */;
 
         MappedResource mapped = default;
@@ -433,42 +693,85 @@ internal sealed unsafe partial class D3D11PreviewDevice
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46))(
             _context, resource.Buffer, 0u, checked((uint)dstByteOffset), 0u, 0u, _indirectUploadBuffer, 0u, &srcBox);
         _indirectUploadOffset = srcOffset + byteCount;
+        _hasUnflushedCommands = true;
         _shadowStats.IndirectStagingCopies++;
     }
 
-    private void EnsureIndirectUploadBuffer(int minByteCount)
+    private void EnsureIndirectUploadBuffer(long minByteCount)
     {
         if (_indirectUploadBuffer != 0 && minByteCount <= _indirectUploadCapacity)
         {
             return;
         }
-        long desired = Math.Max(64L * 1024L, Math.Max((long)minByteCount * 4L, (long)_indirectUploadCapacity * 2L));
-        int newCapacity = checked((int)((desired + 4095L) & ~4095L));
-        ReleaseIndirectUploadBuffer();
+        long target = GpuBufferGrowthPolicy.ComputeBucketedCapacity(
+            Math.Max(MinIndirectUploadCapacityBytes, minByteCount),
+            _indirectUploadCapacity,
+            minAlignment: 4096L);
+        uint nativeCapacity = checked((uint)target);
+        ReleaseIndirectUploadBuffer(releaseImmediately: false);
         _indirectUploadBuffer = CreateRawBuffer(new BufferDesc
         {
-            ByteWidth = checked((uint)newCapacity),
+            ByteWidth = nativeCapacity,
             Usage = 2u, // D3D11_USAGE_DYNAMIC (supports MAP_WRITE_NO_OVERWRITE + CopySubresourceRegion source)
             BindFlags = BindVertexBuffer,
             CpuAccess = 0x10000u, // D3D11_CPU_ACCESS_WRITE
             MiscFlags = 0u,
             StructureStride = 0u
         });
-        _indirectUploadCapacity = newCapacity;
-        _indirectUploadOffset = 0;
-        _lifetime.TrackGpuMemory(newCapacity);
+        _indirectUploadCapacity = target;
+        _indirectUploadOffset = 0L;
+        _indirectUploadUndersizedTicks = 0;
+        _lifetime.TrackCategory(GpuMemoryCategory.StagingBuffers, target);
     }
 
-    private void ReleaseIndirectUploadBuffer()
+    private (long ReclaimedBytes, int ReleasedCount) ReleaseIndirectUploadBuffer(bool releaseImmediately)
     {
-        if (_indirectUploadBuffer != 0)
+        if (_indirectUploadBuffer == 0)
         {
-            _lifetime.ReleaseTracked(_indirectUploadBuffer);
-            _lifetime.UntrackGpuMemory(_indirectUploadCapacity);
-            _indirectUploadBuffer = 0;
-            _indirectUploadCapacity = 0;
-            _indirectUploadOffset = 0;
+            return (0L, 0);
         }
+        nint buffer = _indirectUploadBuffer;
+        long capacity = _indirectUploadCapacity;
+        _indirectUploadBuffer = 0;
+        _indirectUploadCapacity = 0L;
+        _indirectUploadOffset = 0L;
+        _indirectUploadPeakUsedBytes = 0L;
+        _indirectUploadUndersizedTicks = 0;
+        _lifetime.UntrackCategory(GpuMemoryCategory.StagingBuffers, capacity);
+        bool releasedNow;
+        if (releaseImmediately || _disposed)
+        {
+            _lifetime.ReleaseTracked(buffer);
+            releasedNow = true;
+        }
+        else
+        {
+            releasedNow = ReleaseOrDefer(buffer, capacity);
+        }
+        return (releasedNow ? capacity : 0L, 1);
+    }
+
+    private (long ReclaimedBytes, int ReleasedCount) ShrinkIndirectUploadBuffer(
+        bool allowReleaseWhenUnused,
+        bool forceShrink,
+        bool releaseImmediately)
+    {
+        if (_indirectUploadBuffer == 0)
+        {
+            return (0L, 0);
+        }
+        if (allowReleaseWhenUnused && _liveIndirectBufferCount <= 0)
+        {
+            return ReleaseIndirectUploadBuffer(releaseImmediately);
+        }
+        if (_indirectUploadCapacity <= MinIndirectUploadCapacityBytes)
+        {
+            return (0L, 0);
+        }
+        bool shouldReleaseOversized =
+            (forceShrink && _indirectUploadPeakUsedBytes <= _indirectUploadCapacity / 4L)
+            || GpuBufferGrowthPolicy.ShouldShrinkOversized(_indirectUploadCapacity, _indirectUploadPeakUsedBytes, _indirectUploadUndersizedTicks, hysteresisFrames: 30);
+        return shouldReleaseOversized ? ReleaseIndirectUploadBuffer(releaseImmediately) : (0L, 0);
     }
 
     public void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle)
@@ -483,14 +786,14 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 UnbindBoundCsUavByView(resource.UnorderedView);
             }
-            _lifetime.ReleaseTracked(resource.UnorderedView);
-            _lifetime.ReleaseTracked(resource.ShaderView);
-            _lifetime.ReleaseTracked(resource.Buffer);
-            _lifetime.UntrackGpuMemory(resource.ByteWidth);
+            _lifetime.UntrackCategory(GpuMemoryCategory.ComputeResources, resource.ByteWidth, isComputeTexture: false);
+            ReleaseOrDefer(resource.UnorderedView);
+            ReleaseOrDefer(resource.ShaderView);
+            ReleaseOrDefer(resource.Buffer, resource.ByteWidth);
             if (--_liveIndirectBufferCount <= 0)
             {
                 _liveIndirectBufferCount = 0;
-                ReleaseIndirectUploadBuffer();
+                _ = ReleaseIndirectUploadBuffer(releaseImmediately: false);
             }
         }
     }
@@ -503,9 +806,29 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private nint CreateRawBuffer(BufferDesc desc, SubresourceData* initialData = null)
     {
-        nint buffer = 0;
+        long requestedBytes = desc.ByteWidth;
         var create = (delegate* unmanaged[Stdcall]<nint, BufferDesc*, SubresourceData*, nint*, int>)Slot(_device, 3);
-        return Keep(create(_device, &desc, initialData, &buffer), buffer, "create a buffer");
+        nint buffer = 0;
+        int hr = create(_device, &desc, initialData, &buffer);
+        if (hr >= 0 && buffer != 0)
+        {
+            _lifetime.TrackResource(buffer);
+            return buffer;
+        }
+        Release(buffer);
+        if (IsOutOfMemory(hr) && TryRecoverFromOom(requestedBytes))
+        {
+            buffer = 0;
+            hr = create(_device, &desc, initialData, &buffer);
+            if (hr >= 0 && buffer != 0)
+            {
+                _lifetime.TrackResource(buffer);
+                return buffer;
+            }
+            Release(buffer);
+            return Keep(hr, 0, "create a buffer", requestedBytes, recoveryAttempted: true);
+        }
+        return Keep(hr, 0, "create a buffer", requestedBytes, recoveryAttempted: false);
     }
 
     private nint CreateWritableBuffer(uint count, uint stride) => CreateRawBuffer(new BufferDesc
@@ -581,14 +904,47 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 UnbindBoundSrvByView(resource.ShaderView);
             }
-            _lifetime.ReleaseTracked(resource.ShaderView);
-            _lifetime.ReleaseTracked(resource.Buffer);
-            _lifetime.UntrackGpuMemory(resource.ByteWidth);
+            _lifetime.UntrackCategory(resource.Category, resource.ByteWidth, isComputeTexture: false);
+            if (!_disposed && resource.PoolKey.HasValue)
+            {
+                ReturnBufferToPool(resource);
+                return;
+            }
+            ReleaseOrDefer(resource.ShaderView);
+            ReleaseOrDefer(resource.Buffer, resource.ByteWidth);
         }
     }
 
-    private readonly record struct BufferResource(nint Buffer, nint ShaderView, int ByteWidth, bool IsDynamic, PreviewBufferKind Kind);
-    private readonly record struct ComputeBufferResource(nint Buffer, nint ShaderView, nint UnorderedView, int ByteWidth);
+    private readonly record struct BufferPoolKey(
+        uint ByteWidth,
+        uint Usage,
+        uint BindFlags,
+        uint CpuAccess,
+        uint MiscFlags,
+        uint StructureStride,
+        bool HasShaderView);
+
+    private readonly record struct PooledBufferEntry(nint Buffer, nint ShaderView, int ByteWidth, long IdleSinceEpoch);
+
+    private sealed class BufferResource(
+        nint buffer,
+        nint shaderView,
+        int byteWidth,
+        bool isDynamic,
+        PreviewBufferKind kind,
+        GpuMemoryCategory category,
+        BufferPoolKey? poolKey)
+    {
+        public nint Buffer { get; } = buffer;
+        public nint ShaderView { get; } = shaderView;
+        public int ByteWidth { get; } = byteWidth;
+        public bool IsDynamic { get; } = isDynamic;
+        public PreviewBufferKind Kind { get; } = kind;
+        public GpuMemoryCategory Category { get; set; } = category;
+        public BufferPoolKey? PoolKey { get; } = poolKey;
+    }
+
+    private readonly record struct ComputeBufferResource(nint Buffer, nint ShaderView, nint UnorderedView, long ByteWidth);
     private readonly record struct AppendBufferResource(nint Buffer, nint ShaderView, nint AppendView, nint DrawArguments, long ByteWidth);
-    private readonly record struct IndirectBufferResource(nint Buffer, nint ShaderView, nint UnorderedView, int ByteWidth);
+    private readonly record struct IndirectBufferResource(nint Buffer, nint ShaderView, nint UnorderedView, long ByteWidth);
 }
