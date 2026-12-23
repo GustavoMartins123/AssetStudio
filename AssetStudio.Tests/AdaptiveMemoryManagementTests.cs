@@ -216,22 +216,25 @@ public class AdaptiveMemoryManagementTests
             Assert.Equal(1L, releasedSnapshot.CategoryUsage[category].TotalLeases);
         }
 
-        using (var decompCanonical = tracker.Acquire(1024, MemoryBudgetCategory.Decompression))
-        using (var decompAlias = tracker.Acquire(2048, MemoryBudgetCategory.DecompressedData))
-        using (var bufferCanonical = tracker.Acquire(512, MemoryBudgetCategory.ReadBufferPool))
-        using (var bufferAlias = tracker.Acquire(1536, MemoryBudgetCategory.TemporaryBuffers))
-        using (var exportCanonical = tracker.Acquire(3072, MemoryBudgetCategory.Export))
-        using (var exportAlias = tracker.Acquire(4096, MemoryBudgetCategory.Exports))
-        using (var indicesCanonical = tracker.Acquire(256, MemoryBudgetCategory.Indices))
-        using (var indicesAlias = tracker.Acquire(768, MemoryBudgetCategory.Indexes))
-        using (var meshesCanonical = tracker.Acquire(512, MemoryBudgetCategory.Meshes))
-        using (var meshesAlias = tracker.Acquire(1024, MemoryBudgetCategory.Geometry))
-        using (var scenesCanonical = tracker.Acquire(128, MemoryBudgetCategory.Scenes))
-        using (var scenesAlias = tracker.Acquire(384, MemoryBudgetCategory.Scene3D))
-        using (var gpuCanonical = tracker.Acquire(640, MemoryBudgetCategory.GpuResources))
-        using (var gpuAlias = tracker.Acquire(1408, MemoryBudgetCategory.GraphicsResources))
+        using var aliasTracker = new MemoryBudgetTracker(
+            legacyDefault.With(maxMemoryConcurrentLeases: Math.Max(16, legacyDefault.MaxMemoryConcurrentLeases)));
+
+        using (var decompCanonical = aliasTracker.Acquire(1024, MemoryBudgetCategory.Decompression))
+        using (var decompAlias = aliasTracker.Acquire(2048, MemoryBudgetCategory.DecompressedData))
+        using (var bufferCanonical = aliasTracker.Acquire(512, MemoryBudgetCategory.ReadBufferPool))
+        using (var bufferAlias = aliasTracker.Acquire(1536, MemoryBudgetCategory.TemporaryBuffers))
+        using (var exportCanonical = aliasTracker.Acquire(3072, MemoryBudgetCategory.Export))
+        using (var exportAlias = aliasTracker.Acquire(4096, MemoryBudgetCategory.Exports))
+        using (var indicesCanonical = aliasTracker.Acquire(256, MemoryBudgetCategory.Indices))
+        using (var indicesAlias = aliasTracker.Acquire(768, MemoryBudgetCategory.Indexes))
+        using (var meshesCanonical = aliasTracker.Acquire(512, MemoryBudgetCategory.Meshes))
+        using (var meshesAlias = aliasTracker.Acquire(1024, MemoryBudgetCategory.Geometry))
+        using (var scenesCanonical = aliasTracker.Acquire(128, MemoryBudgetCategory.Scenes))
+        using (var scenesAlias = aliasTracker.Acquire(384, MemoryBudgetCategory.Scene3D))
+        using (var gpuCanonical = aliasTracker.Acquire(640, MemoryBudgetCategory.GpuResources))
+        using (var gpuAlias = aliasTracker.Acquire(1408, MemoryBudgetCategory.GraphicsResources))
         {
-            var aliasSnapshot = tracker.GetSnapshot();
+            var aliasSnapshot = aliasTracker.GetSnapshot();
             Assert.Equal(17_408L, aliasSnapshot.CurrentReservedBytes);
             Assert.Equal(14, aliasSnapshot.ActiveLeases);
             Assert.Equal(3072L, aliasSnapshot.CategoryUsage[MemoryBudgetCategory.Decompression].CurrentReservedBytes);
@@ -253,7 +256,7 @@ public class AdaptiveMemoryManagementTests
             Assert.Equal(aliasSnapshot.CurrentReservedBytes, summedCategoryBytes);
         }
 
-        var finalSnapshot = tracker.GetSnapshot();
+        var finalSnapshot = aliasTracker.GetSnapshot();
         Assert.Equal(0L, finalSnapshot.CurrentReservedBytes);
         Assert.Equal(0, finalSnapshot.ActiveLeases);
     }
