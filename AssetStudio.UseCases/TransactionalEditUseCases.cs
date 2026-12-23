@@ -627,7 +627,7 @@ public static class TransactionalEditUseCases
         var preValidationResults = new List<AssetEditValidationResult>(operations.Count);
         var blockingReasons = new List<string>();
 
-        using (var manager = CreateIsolatedAssetsManager(reportInputFailures: true))
+        using (var manager = CreateIsolatedAssetsManager(reportInputFailures: true, lazyLoading: false))
         {
             manager.LoadFiles(splitArchive?.LogicalPath ?? fullPath);
             if (manager.assetsFileList.Count == 0)
@@ -1305,12 +1305,12 @@ public static class TransactionalEditUseCases
         }
     }
 
-    private static AssetsManager CreateIsolatedAssetsManager(bool reportInputFailures) => new()
+    private static AssetsManager CreateIsolatedAssetsManager(bool reportInputFailures, bool lazyLoading = true) => new()
     {
         AutoLoadExternalDependencies = false,
         AutoLoadCatalogDependencies = false,
         ReportInputFailures = reportInputFailures,
-        LazyLoading = false
+        LazyLoading = lazyLoading
     };
 
     private static SerializedFile ResolveSerializedFile(

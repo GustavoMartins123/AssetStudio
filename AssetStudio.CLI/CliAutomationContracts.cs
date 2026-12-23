@@ -515,7 +515,8 @@ namespace AssetStudio.CLI
             out CliExitCode failureExitCode,
             out List<CliManifestInputFile> failedManifestInputs,
             out List<CliDiagnosticEntry> failedDiagnostics,
-            bool followFileDependencies = false)
+            bool followFileDependencies = false,
+            bool lazyLoading = true)
         {
             batch = null;
             failureExitCode = CliExitCode.Success;
@@ -527,7 +528,7 @@ namespace AssetStudio.CLI
                 useDecompressionCache,
                 cacheAnchor,
                 stderr,
-                lazyLoading: false);
+                lazyLoading: lazyLoading);
 
             var existingInputs = new List<string>();
             int succeededCount = 0;

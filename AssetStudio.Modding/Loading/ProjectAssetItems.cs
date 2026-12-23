@@ -69,7 +69,9 @@ namespace AssetStudio.Modding
                         continue;
                     }
 
-                    var handle = projectIndex.GetHandle(new AssetHandleKey(origin.KeyOriginId, info.m_PathID));
+                    var handle = projectIndex.Arena.TryGetHandleByKey(new AssetHandleKey(origin.KeyOriginId, info.m_PathID), out var found)
+                        ? found
+                        : null;
                     if (handle != null)
                     {
                         yield return (handle, index);
@@ -82,10 +84,40 @@ namespace AssetStudio.Modding
         {
             var item = new AssetItem(handle, ordinal);
             var type = item.Type;
-            if (type is ClassIDType.Animator or ClassIDType.VideoPlayer
-                || (type == ClassIDType.MonoBehaviour && IsIndexedNameMissing(item))
-                || (includeFullSize && type is (ClassIDType.Texture2D or ClassIDType.Texture2DArray
-                    or ClassIDType.AudioClip or ClassIDType.VideoClip)))
+            if (includeFullSize && type is ClassIDType.AudioClip or ClassIDType.VideoClip)
+            {
+                var file = handle.SourceFile
+                    ?? throw new InvalidDataException($"Missing serialized file for asset {handle.UniqueID}.");
+                if (file.ObjectInfoDic.TryGetValue(handle.PathID, out var info)
+                    && TryReadStreamedAudioOrVideoMetadata(file, info, type, out var streamedName, out var fullSize))
+                {
+                    item.Name = streamedName;
+                    item.FullSize = fullSize;
+                }
+                else
+                {
+                    var asset = ReadPresentationObject(file, handle.PathID);
+                    PopulateAssetPresentation(item, asset, file, readUnloadedReferences: true);
+                }
+            }
+            else if (includeFullSize && type is ClassIDType.Texture2D or ClassIDType.Texture2DArray)
+            {
+                var file = handle.SourceFile
+                    ?? throw new InvalidDataException($"Missing serialized file for asset {handle.UniqueID}.");
+                bool canHaveStreamData = file.version.Length >= 2 && (file.version[0] > 5 || (file.version[0] == 5 && file.version[1] >= 3));
+                if (canHaveStreamData)
+                {
+                    var asset = ReadPresentationObject(file, handle.PathID);
+                    PopulateAssetPresentation(item, asset, file, readUnloadedReferences: true);
+                }
+                else if (IsIndexedNameMissing(item) && file.ObjectInfoDic.TryGetValue(handle.PathID, out var info))
+                {
+                    using var reader = file.reader.Clone();
+                    item.Name = AssetHandle.TryReadObjectName(new ObjectReader(reader, file, info)) ?? string.Empty;
+                }
+            }
+            else if (type is ClassIDType.Animator or ClassIDType.VideoPlayer
+                || (type == ClassIDType.MonoBehaviour && IsIndexedNameMissing(item)))
             {
                 var file = handle.SourceFile
                     ?? throw new InvalidDataException($"Missing serialized file for asset {handle.UniqueID}.");
@@ -117,6 +149,236 @@ namespace AssetStudio.Modding
 
             ApplyDefaultAssetName(item);
             return item;
+        }
+
+        private static bool TryReadStreamedAudioOrVideoMetadata(
+            SerializedFile file,
+            ObjectInfo info,
+            ClassIDType type,
+            out string name,
+            out long fullSize)
+        {
+            name = string.Empty;
+            fullSize = info.byteSize;
+            if (file.reader == null || file.version == null || file.version.Length < 1)
+            {
+                return false;
+            }
+
+            if (type == ClassIDType.AudioClip && file.version[0] < 5)
+            {
+                return false;
+            }
+
+            try
+            {
+                using var cloned = file.reader.Clone();
+                var reader = new ObjectReader(cloned, file, info);
+                reader.Reset();
+                if (reader.byteStart < 0 || reader.byteStart > long.MaxValue - reader.byteSize)
+                {
+                    return false;
+                }
+
+                long objectEnd = Math.Min(reader.byteStart + reader.byteSize, reader.BaseStream.Length);
+                if (reader.Position < 0 || reader.Position > objectEnd)
+                {
+                    return false;
+                }
+
+                int pptrSize = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+                if (reader.platform == BuildTarget.NoTarget)
+                {
+                    int editorHeaderBytes = 4 + pptrSize * 2;
+                    if (editorHeaderBytes > objectEnd - reader.Position) return false;
+                    reader.Position += editorHeaderBytes;
+                }
+
+                if (!TryReadBoundedAlignedString(reader, objectEnd, out name))
+                {
+                    return false;
+                }
+
+                if (type == ClassIDType.AudioClip)
+                {
+                    if (32 > objectEnd - reader.Position) return false;
+                    reader.Position += 32;
+                    if (!TryReadBoundedAlignedString(reader, objectEnd, out string source))
+                    {
+                        return false;
+                    }
+
+                    if (16 > objectEnd - reader.Position) return false;
+                    reader.Position += 8;
+                    long streamSize = reader.ReadInt64();
+                    if (!string.IsNullOrEmpty(source) && streamSize >= 0)
+                    {
+                        fullSize = (long)info.byteSize + streamSize;
+                    }
+                    return true;
+                }
+
+                if (type == ClassIDType.VideoClip)
+                {
+                    if (!TryReadBoundedAlignedString(reader, objectEnd, out string originalPath))
+                    {
+                        return false;
+                    }
+
+                    int fixedBytes = (file.version.Length >= 2 && (file.version[0] > 2017 || (file.version[0] == 2017 && file.version[1] >= 2)))
+                        ? 44
+                        : 36;
+                    if (fixedBytes > objectEnd - reader.Position) return false;
+                    reader.Position += fixedBytes;
+
+                    if (4 > objectEnd - reader.Position) return false;
+                    int channelCount = reader.ReadInt32();
+                    if (channelCount < 0) return false;
+                    long channelBytes = (long)channelCount * 2;
+                    if (channelBytes > objectEnd - reader.Position) return false;
+                    reader.Position += channelBytes;
+                    if (!TryAlignStreamBounded(reader, objectEnd)) return false;
+
+                    if (4 > objectEnd - reader.Position) return false;
+                    int rateCount = reader.ReadInt32();
+                    if (rateCount < 0) return false;
+                    long rateBytes = (long)rateCount * 4;
+                    if (rateBytes > objectEnd - reader.Position) return false;
+                    reader.Position += rateBytes;
+
+                    if (4 > objectEnd - reader.Position) return false;
+                    int langCount = reader.ReadInt32();
+                    if (langCount < 0 || (long)langCount * 4 > objectEnd - reader.Position) return false;
+                    for (int i = 0; i < langCount; i++)
+                    {
+                        if (!TrySkipBoundedAlignedString(reader, objectEnd))
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (file.version[0] >= 2020)
+                    {
+                        if (4 > objectEnd - reader.Position) return false;
+                        int shaderCount = reader.ReadInt32();
+                        if (shaderCount < 0) return false;
+                        long shaderBytes = (long)shaderCount * pptrSize;
+                        if (shaderBytes > objectEnd - reader.Position) return false;
+                        reader.Position += shaderBytes;
+                    }
+
+                    if (!TrySkipBoundedAlignedString(reader, objectEnd))
+                    {
+                        return false;
+                    }
+
+                    if (16 > objectEnd - reader.Position) return false;
+                    reader.Position += 8;
+                    long extSize = reader.ReadInt64();
+                    if (!string.IsNullOrEmpty(originalPath) && extSize >= 0)
+                    {
+                        fullSize = (long)info.byteSize + extSize;
+                    }
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
+        private static bool TryReadBoundedAlignedString(ObjectReader reader, long objectEnd, out string value)
+        {
+            value = string.Empty;
+            if (4 > objectEnd - reader.Position)
+            {
+                return false;
+            }
+
+            int len = reader.ReadInt32();
+            if (len < 0)
+            {
+                return false;
+            }
+
+            long aligned = (len + 3L) & ~3L;
+            if (aligned > objectEnd - reader.Position)
+            {
+                return false;
+            }
+
+            if (len == 0)
+            {
+                return true;
+            }
+
+            byte[]? rented = null;
+            Span<byte> buf = len <= 256
+                ? stackalloc byte[256]
+                : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(len));
+            try
+            {
+                Span<byte> slice = buf.Slice(0, len);
+                reader.BaseStream.ReadExactly(slice);
+                value = System.Text.Encoding.UTF8.GetString(slice);
+                if (aligned > len)
+                {
+                    reader.Position += aligned - len;
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (rented != null)
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+        }
+
+        private static bool TrySkipBoundedAlignedString(ObjectReader reader, long objectEnd)
+        {
+            if (4 > objectEnd - reader.Position)
+            {
+                return false;
+            }
+
+            int len = reader.ReadInt32();
+            if (len < 0)
+            {
+                return false;
+            }
+
+            long aligned = (len + 3L) & ~3L;
+            if (aligned > objectEnd - reader.Position)
+            {
+                return false;
+            }
+
+            reader.Position += aligned;
+            return true;
+        }
+
+        private static bool TryAlignStreamBounded(ObjectReader reader, long objectEnd)
+        {
+            long pos = reader.Position;
+            long mod = pos & 3L;
+            if (mod == 0)
+            {
+                return true;
+            }
+
+            long pad = 4L - mod;
+            if (pad > objectEnd - pos)
+            {
+                return false;
+            }
+
+            reader.Position = pos + pad;
+            return true;
         }
 
         private static IOrderedEnumerable<SerializedFile> OrderSerializedFiles(IEnumerable<SerializedFile> files) =>

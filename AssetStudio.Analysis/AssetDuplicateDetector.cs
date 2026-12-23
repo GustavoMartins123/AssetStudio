@@ -101,6 +101,65 @@ namespace AssetStudio.Analysis
             Converters = { new JsonStringEnumConverter() }
         };
 
+        internal readonly struct HashDigest256 : IEquatable<HashDigest256>
+        {
+            public readonly ulong A;
+            public readonly ulong B;
+            public readonly ulong C;
+            public readonly ulong D;
+
+            public HashDigest256(ulong a, ulong b, ulong c, ulong d)
+            {
+                A = a;
+                B = b;
+                C = c;
+                D = d;
+            }
+
+            public static HashDigest256 FromBytes(ReadOnlySpan<byte> bytes) =>
+                new(
+                    BinaryPrimitives.ReadUInt64LittleEndian(bytes),
+                    BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(8)),
+                    BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(16)),
+                    BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(24)));
+
+            public static bool TryParseHex(ReadOnlySpan<char> hex, out HashDigest256 digest)
+            {
+                if (hex.Length != 64)
+                {
+                    digest = default;
+                    return false;
+                }
+
+                Span<byte> bytes = stackalloc byte[32];
+                if (Convert.FromHexString(hex, bytes, out _, out int written) != OperationStatus.Done || written != 32)
+                {
+                    digest = default;
+                    return false;
+                }
+
+                digest = FromBytes(bytes);
+                return true;
+            }
+
+            public string ToHexStringLower()
+            {
+                Span<byte> bytes = stackalloc byte[32];
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes, A);
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(8), B);
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(16), C);
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(24), D);
+                return Convert.ToHexStringLower(bytes);
+            }
+
+            public bool Equals(HashDigest256 other) =>
+                A == other.A && B == other.B && C == other.C && D == other.D;
+
+            public override bool Equals(object? obj) => obj is HashDigest256 other && Equals(other);
+
+            public override int GetHashCode() => HashCode.Combine(A, B, C, D);
+        }
+
         private sealed record CandidateRecord(
             string RelativeFilePath,
             string SerializedFileName,
@@ -110,9 +169,20 @@ namespace AssetStudio.Analysis
             string ContainerPath,
             long SerializedByteSize,
             long ExternalStreamedByteSize,
-            string? ContentHash,
-            string StructuralSignature,
-            string StructuralSummary);
+            HashDigest256 ContentDigest,
+            bool HasContentHash,
+            string? ContentHashOverride,
+            HashDigest256 StructuralDigest,
+            bool HasStructuralSignature,
+            string? StructuralSignatureOverride,
+            string StructuralSummary)
+        {
+            public string? ResolveContentHashHex() =>
+                HasContentHash ? (ContentHashOverride ?? ContentDigest.ToHexStringLower()) : null;
+
+            public string ResolveStructuralSignatureHex() =>
+                HasStructuralSignature ? (StructuralSignatureOverride ?? StructuralDigest.ToHexStringLower()) : string.Empty;
+        }
 
         public static DuplicateDetectionReport DetectFromSnapshot(
             PortableBuildSnapshot snapshot,
@@ -153,6 +223,38 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
+                bool hasContent = false;
+                HashDigest256 contentDigest = default;
+                string? contentOverride = null;
+                if (!string.IsNullOrEmpty(asset.ContentHash))
+                {
+                    hasContent = true;
+                    if (HashDigest256.TryParseHex(asset.ContentHash.AsSpan(), out var parsedContent))
+                    {
+                        contentDigest = parsedContent;
+                    }
+                    else
+                    {
+                        contentOverride = asset.ContentHash;
+                    }
+                }
+
+                bool hasStruct = false;
+                HashDigest256 structDigest = default;
+                string? structOverride = null;
+                if (!string.IsNullOrEmpty(asset.StructuralFingerprint))
+                {
+                    hasStruct = true;
+                    if (HashDigest256.TryParseHex(asset.StructuralFingerprint.AsSpan(), out var parsedStruct))
+                    {
+                        structDigest = parsedStruct;
+                    }
+                    else
+                    {
+                        structOverride = asset.StructuralFingerprint;
+                    }
+                }
+
                 records.Add(new CandidateRecord(
                     RelativeFilePath: asset.RelativeFilePath,
                     SerializedFileName: asset.SerializedFileName,
@@ -162,8 +264,12 @@ namespace AssetStudio.Analysis
                     ContainerPath: asset.ContainerPath,
                     SerializedByteSize: asset.ByteSize,
                     ExternalStreamedByteSize: extSize,
-                    ContentHash: asset.ContentHash,
-                    StructuralSignature: asset.StructuralFingerprint ?? string.Empty,
+                    ContentDigest: contentDigest,
+                    HasContentHash: hasContent,
+                    ContentHashOverride: contentOverride,
+                    StructuralDigest: structDigest,
+                    HasStructuralSignature: hasStruct,
+                    StructuralSignatureOverride: structOverride,
                     StructuralSummary: $"{asset.Type} ({totalSize.ToString("N0", CultureInfo.InvariantCulture)} B)"));
             }
 
@@ -201,11 +307,113 @@ namespace AssetStudio.Analysis
             relevantFiles.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.RelativePath, b.RelativePath));
 
             var records = new List<CandidateRecord>();
+            var sizeCounts = new Dictionary<(ClassIDType Type, long ByteSize), int>();
+            var candidateFileIndices = new HashSet<int>();
+            var fileCandidateKeys = new List<(int FileIndex, ClassIDType Type, long ByteSize)>();
+            int totalInspected = 0;
+
+            for (int f = 0; f < relevantFiles.Count; f++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (fullPath, relPath) = relevantFiles[f];
+                using var manager = new AssetsManager
+                {
+                    LazyLoading = true,
+                    AutoLoadCatalogDependencies = false,
+                    AutoLoadExternalDependencies = false
+                };
+
+                try
+                {
+                    manager.LoadFiles(new[] { fullPath }, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: fullPath);
+                    Logger.Warning(
+                        $"[{classified.Code}] Skipped unreadable file '{fullPath}' during duplicate detection: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    continue;
+                }
+
+                bool fileAddedAny = false;
+                for (int s = 0; s < manager.assetsFileList.Count; s++)
+                {
+                    var sf = manager.assetsFileList[s];
+                    if (sf?.m_Objects == null)
+                    {
+                        continue;
+                    }
+
+                    for (int i = 0; i < sf.m_Objects.Count; i++)
+                    {
+                        if ((i & 0xFFF) == 0)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                        }
+
+                        var info = sf.m_Objects[i];
+                        var classType = ClassIDTypeHelper.FromClassId(info.classID);
+                        if (options.TypeFilter != null && !options.TypeFilter.Contains(classType))
+                        {
+                            continue;
+                        }
+
+                        if (!options.DetectStructuralDuplicates
+                            && options.MinByteSize > 0
+                            && info.byteSize < options.MinByteSize
+                            && !PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(classType, sf))
+                        {
+                            continue;
+                        }
+
+                        totalInspected++;
+                        var sizeKey = (classType, (long)info.byteSize);
+                        sizeCounts.TryGetValue(sizeKey, out int prevCount);
+                        sizeCounts[sizeKey] = prevCount + 1;
+                        if (options.DetectStructuralDuplicates)
+                        {
+                            fileAddedAny = true;
+                        }
+                        else if (options.DetectExactDuplicates)
+                        {
+                            fileCandidateKeys.Add((f, classType, info.byteSize));
+                        }
+                    }
+                }
+
+                if (fileAddedAny)
+                {
+                    candidateFileIndices.Add(f);
+                }
+                _ = relPath;
+            }
+
+            if (!options.DetectStructuralDuplicates && options.DetectExactDuplicates)
+            {
+                for (int i = 0; i < fileCandidateKeys.Count; i++)
+                {
+                    var entry = fileCandidateKeys[i];
+                    if (sizeCounts.TryGetValue((entry.Type, entry.ByteSize), out int count) && count >= 2)
+                    {
+                        candidateFileIndices.Add(entry.FileIndex);
+                    }
+                }
+            }
+
             byte[] pooledBuffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
             try
             {
                 for (int f = 0; f < relevantFiles.Count; f++)
                 {
+                    if (!candidateFileIndices.Contains(f))
+                    {
+                        continue;
+                    }
+
                     ct.ThrowIfCancellationRequested();
                     var (fullPath, relPath) = relevantFiles[f];
                     using var manager = new AssetsManager
@@ -236,6 +444,7 @@ namespace AssetStudio.Analysis
                         relPathOverride: relPath,
                         baseDirectory: rootFull,
                         options,
+                        sizeCounts,
                         pooledBuffer,
                         records,
                         ct);
@@ -247,7 +456,7 @@ namespace AssetStudio.Analysis
             }
 
             string label = Path.GetFileName(rootFull);
-            return BuildReport(records, string.IsNullOrEmpty(label) ? "root" : label, options, ct);
+            return BuildReport(records, string.IsNullOrEmpty(label) ? "root" : label, options, ct, totalAssetsInspectedOverride: totalInspected);
         }
 
         public static DuplicateDetectionReport DetectFromSerializedFiles(
@@ -261,6 +470,40 @@ namespace AssetStudio.Analysis
             ct.ThrowIfCancellationRequested();
             options ??= new DuplicateDetectionOptions();
 
+            var sizeCounts = new Dictionary<(ClassIDType Type, long ByteSize), int>();
+            int totalInspected = 0;
+            for (int f = 0; f < files.Count; f++)
+            {
+                var sf = files[f];
+                if (sf?.m_Objects == null)
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < sf.m_Objects.Count; i++)
+                {
+                    var info = sf.m_Objects[i];
+                    var classType = ClassIDTypeHelper.FromClassId(info.classID);
+                    if (options.TypeFilter != null && !options.TypeFilter.Contains(classType))
+                    {
+                        continue;
+                    }
+
+                    if (!options.DetectStructuralDuplicates
+                        && options.MinByteSize > 0
+                        && info.byteSize < options.MinByteSize
+                        && !PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(classType, sf))
+                    {
+                        continue;
+                    }
+
+                    totalInspected++;
+                    var key = (classType, (long)info.byteSize);
+                    sizeCounts.TryGetValue(key, out int prev);
+                    sizeCounts[key] = prev + 1;
+                }
+            }
+
             var records = new List<CandidateRecord>();
             byte[] pooledBuffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
             try
@@ -270,6 +513,7 @@ namespace AssetStudio.Analysis
                     relPathOverride: null,
                     baseDirectory: baseDirectory,
                     options,
+                    sizeCounts,
                     pooledBuffer,
                     records,
                     ct);
@@ -279,7 +523,7 @@ namespace AssetStudio.Analysis
                 ArrayPool<byte>.Shared.Return(pooledBuffer);
             }
 
-            return BuildReport(records, string.IsNullOrWhiteSpace(sourceLabel) ? "serialized-files" : sourceLabel, options, ct);
+            return BuildReport(records, string.IsNullOrWhiteSpace(sourceLabel) ? "serialized-files" : sourceLabel, options, ct, totalAssetsInspectedOverride: totalInspected);
         }
 
         public static string? ComputeStreamingAssetSha256(
@@ -296,7 +540,9 @@ namespace AssetStudio.Analysis
             try
             {
                 using var localReader = file.reader.Clone();
-                return ComputeStreamingAssetSha256Core(localReader, file, info, parsedObj, buffer, out externalStreamedBytes, ct);
+                return TryComputeStreamingAssetSha256Digest(localReader, file, info, parsedObj, buffer, out var digest, out externalStreamedBytes, ct)
+                    ? digest.ToHexStringLower()
+                    : null;
             }
             finally
             {
@@ -309,6 +555,7 @@ namespace AssetStudio.Analysis
             string? relPathOverride,
             string? baseDirectory,
             DuplicateDetectionOptions options,
+            Dictionary<(ClassIDType Type, long ByteSize), int> sizeCounts,
             byte[] pooledBuffer,
             List<CandidateRecord> records,
             CancellationToken ct)
@@ -322,7 +569,7 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
-                var containerMap = BuildContainerPathMap(sf, ct);
+                Dictionary<long, string>? containerMap = null;
                 string relPath = relPathOverride ?? ResolveRelativeFilePath(sf, baseDirectory);
                 string sfName = SanitizeFileName(sf.fileName);
 
@@ -341,14 +588,19 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    Object? parsedObj = null;
-                    bool shouldParse = options.DetectStructuralDuplicates
-                        || PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(classType, sf)
-                        || classType is ClassIDType.NamedObject or ClassIDType.Texture2D or ClassIDType.Mesh
-                            or ClassIDType.AnimationClip or ClassIDType.Material or ClassIDType.Shader
-                            or ClassIDType.TextAsset or ClassIDType.AudioClip or ClassIDType.VideoClip
-                            or ClassIDType.Sprite or ClassIDType.GameObject or ClassIDType.MonoBehaviour;
+                    bool isSizeDuplicateCandidate = sizeCounts.TryGetValue((classType, info.byteSize), out int sizeCount) && sizeCount >= 2;
+                    if (!options.DetectStructuralDuplicates && (!options.DetectExactDuplicates || !isSizeDuplicateCandidate))
+                    {
+                        continue;
+                    }
 
+                    bool mayHaveStreamed = PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(classType, sf);
+                    bool shouldHash = options.DetectExactDuplicates && isSizeDuplicateCandidate;
+                    bool shouldParse = options.DetectStructuralDuplicates
+                        || (shouldHash && mayHaveStreamed)
+                        || (!shouldHash && options.MinByteSize > 0 && mayHaveStreamed);
+
+                    Object? parsedObj = null;
                     if (sf.TryGetObject(info.m_PathID, out var existing) && existing != null)
                     {
                         parsedObj = existing;
@@ -367,20 +619,22 @@ namespace AssetStudio.Analysis
                         }
                     }
 
-                    string? contentHash = null;
+                    bool hasContentHash = false;
+                    HashDigest256 contentDigest = default;
                     long extBytes = 0;
-                    if (options.DetectExactDuplicates)
+                    if (shouldHash)
                     {
-                        contentHash = ComputeStreamingAssetSha256Core(
+                        hasContentHash = TryComputeStreamingAssetSha256Digest(
                             localReader,
                             sf,
                             info,
                             parsedObj,
                             pooledBuffer,
+                            out contentDigest,
                             out extBytes,
                             ct);
                     }
-                    else if (PortableBuildSnapshotBuilder.TryGetExternalStreamedResourceInfo(
+                    else if (parsedObj != null && PortableBuildSnapshotBuilder.TryGetExternalStreamedResourceInfo(
                         sf, parsedObj, out _, out _, out _, out long streamSize))
                     {
                         extBytes = streamSize;
@@ -392,14 +646,17 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    string name = ResolveObjectName(parsedObj, localReader, sf, info);
+                    containerMap ??= BuildContainerPathMap(sf, ct);
+                    string name = ResolveObjectName(parsedObj, localReader, sf, info, classType);
                     containerMap.TryGetValue(info.m_PathID, out string? containerPath);
 
-                    string structuralSig = string.Empty;
+                    bool hasStructuralSig = false;
+                    HashDigest256 structuralDigest = default;
                     string structuralSummary = string.Empty;
                     if (options.DetectStructuralDuplicates)
                     {
-                        ComputeStructuralSignature(classType, info, parsedObj, out structuralSig, out structuralSummary);
+                        hasStructuralSig = true;
+                        ComputeStructuralSignatureDigest(classType, info, parsedObj, out structuralDigest, out structuralSummary);
                     }
 
                     records.Add(new CandidateRecord(
@@ -411,27 +668,33 @@ namespace AssetStudio.Analysis
                         ContainerPath: containerPath ?? string.Empty,
                         SerializedByteSize: info.byteSize,
                         ExternalStreamedByteSize: extBytes,
-                        ContentHash: contentHash,
-                        StructuralSignature: structuralSig,
+                        ContentDigest: contentDigest,
+                        HasContentHash: hasContentHash,
+                        ContentHashOverride: null,
+                        StructuralDigest: structuralDigest,
+                        HasStructuralSignature: hasStructuralSig,
+                        StructuralSignatureOverride: null,
                         StructuralSummary: structuralSummary));
                 }
             }
         }
 
-        private static string? ComputeStreamingAssetSha256Core(
+        private static bool TryComputeStreamingAssetSha256Digest(
             FileReader localReader,
             SerializedFile sf,
             ObjectInfo info,
             Object? parsedObj,
             byte[] buffer,
+            out HashDigest256 digest,
             out long externalStreamedBytes,
             CancellationToken ct)
         {
+            digest = default;
             externalStreamedBytes = 0;
             var classType = ClassIDTypeHelper.FromClassId(info.classID);
             if (info.byteSize > 0 && parsedObj == null && PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(classType, sf))
             {
-                return null;
+                return false;
             }
 
             try
@@ -439,7 +702,7 @@ namespace AssetStudio.Analysis
                 long size = info.byteSize;
                 if (info.byteStart < 0 || size < 0 || info.byteStart + size > localReader.BaseStream.Length)
                 {
-                    return null;
+                    return false;
                 }
 
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -467,7 +730,7 @@ namespace AssetStudio.Analysis
                 {
                     if (resourceReader == null)
                     {
-                        return null;
+                        return false;
                     }
 
                     externalStreamedBytes = extSize;
@@ -484,7 +747,10 @@ namespace AssetStudio.Analysis
                     }
                 }
 
-                return Convert.ToHexStringLower(hash.GetHashAndReset());
+                Span<byte> digestBytes = stackalloc byte[32];
+                hash.GetHashAndReset(digestBytes);
+                digest = HashDigest256.FromBytes(digestBytes);
+                return true;
             }
             catch (OperationCanceledException)
             {
@@ -492,15 +758,15 @@ namespace AssetStudio.Analysis
             }
             catch
             {
-                return null;
+                return false;
             }
         }
 
-        private static void ComputeStructuralSignature(
+        private static void ComputeStructuralSignatureDigest(
             ClassIDType classType,
             ObjectInfo info,
             Object? parsedObj,
-            out string signatureHash,
+            out HashDigest256 signatureDigest,
             out string summary)
         {
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -646,19 +912,22 @@ namespace AssetStudio.Analysis
                     break;
             }
 
-            signatureHash = Convert.ToHexStringLower(hash.GetHashAndReset());
+            Span<byte> digestBytes = stackalloc byte[32];
+            hash.GetHashAndReset(digestBytes);
+            signatureDigest = HashDigest256.FromBytes(digestBytes);
         }
 
         private static DuplicateDetectionReport BuildReport(
             List<CandidateRecord> records,
             string sourceLabel,
             DuplicateDetectionOptions options,
-            CancellationToken ct)
+            CancellationToken ct,
+            int? totalAssetsInspectedOverride = null)
         {
             int hashedCount = 0;
             for (int i = 0; i < records.Count; i++)
             {
-                if (!string.IsNullOrEmpty(records[i].ContentHash))
+                if (records[i].HasContentHash)
                 {
                     hashedCount++;
                 }
@@ -670,17 +939,32 @@ namespace AssetStudio.Analysis
 
             if (options.DetectExactDuplicates)
             {
-                var byExact = new Dictionary<(ClassIDType Type, string ContentHash), List<CandidateRecord>>();
+                var byExact = new Dictionary<(ClassIDType Type, HashDigest256 Digest), List<CandidateRecord>>();
+                Dictionary<(ClassIDType Type, string Hash), List<CandidateRecord>>? byExactOverride = null;
                 for (int i = 0; i < records.Count; i++)
                 {
                     if ((i & 0xFFF) == 0) ct.ThrowIfCancellationRequested();
                     var rec = records[i];
-                    if (string.IsNullOrEmpty(rec.ContentHash))
+                    if (!rec.HasContentHash)
                     {
                         continue;
                     }
 
-                    var key = (rec.AssetType, rec.ContentHash);
+                    if (rec.ContentHashOverride != null)
+                    {
+                        byExactOverride ??= new Dictionary<(ClassIDType, string), List<CandidateRecord>>();
+                        var ovKey = (rec.AssetType, rec.ContentHashOverride);
+                        if (!byExactOverride.TryGetValue(ovKey, out var ovList))
+                        {
+                            ovList = new List<CandidateRecord>(2);
+                            byExactOverride[ovKey] = ovList;
+                        }
+
+                        ovList.Add(rec);
+                        continue;
+                    }
+
+                    var key = (rec.AssetType, rec.ContentDigest);
                     if (!byExact.TryGetValue(key, out var list))
                     {
                         list = new List<CandidateRecord>(2);
@@ -698,10 +982,27 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    var group = BuildDuplicateGroup(DuplicateDetectionKind.ExactContentHash, key.Type, key.ContentHash, list);
+                    var group = BuildDuplicateGroup(DuplicateDetectionKind.ExactContentHash, key.Type, key.Digest.ToHexStringLower(), list);
                     exactGroups.Add(group);
                     exactWastedBytes += group.WastedBytes;
                     exactDupAssetCount += group.DuplicateCount;
+                }
+
+                if (byExactOverride != null)
+                {
+                    foreach (var (key, list) in byExactOverride)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (list.Count < 2)
+                        {
+                            continue;
+                        }
+
+                        var group = BuildDuplicateGroup(DuplicateDetectionKind.ExactContentHash, key.Type, key.Hash, list);
+                        exactGroups.Add(group);
+                        exactWastedBytes += group.WastedBytes;
+                        exactDupAssetCount += group.DuplicateCount;
+                    }
                 }
 
                 exactGroups.Sort(CompareDuplicateGroups);
@@ -713,17 +1014,32 @@ namespace AssetStudio.Analysis
 
             if (options.DetectStructuralDuplicates)
             {
-                var byStruct = new Dictionary<(ClassIDType Type, string Signature), List<CandidateRecord>>();
+                var byStruct = new Dictionary<(ClassIDType Type, HashDigest256 Digest), List<CandidateRecord>>();
+                Dictionary<(ClassIDType Type, string Signature), List<CandidateRecord>>? byStructOverride = null;
                 for (int i = 0; i < records.Count; i++)
                 {
                     if ((i & 0xFFF) == 0) ct.ThrowIfCancellationRequested();
                     var rec = records[i];
-                    if (string.IsNullOrEmpty(rec.StructuralSignature))
+                    if (!rec.HasStructuralSignature)
                     {
                         continue;
                     }
 
-                    var key = (rec.AssetType, rec.StructuralSignature);
+                    if (rec.StructuralSignatureOverride != null)
+                    {
+                        byStructOverride ??= new Dictionary<(ClassIDType, string), List<CandidateRecord>>();
+                        var ovKey = (rec.AssetType, rec.StructuralSignatureOverride);
+                        if (!byStructOverride.TryGetValue(ovKey, out var ovList))
+                        {
+                            ovList = new List<CandidateRecord>(2);
+                            byStructOverride[ovKey] = ovList;
+                        }
+
+                        ovList.Add(rec);
+                        continue;
+                    }
+
+                    var key = (rec.AssetType, rec.StructuralDigest);
                     if (!byStruct.TryGetValue(key, out var list))
                     {
                         list = new List<CandidateRecord>(2);
@@ -741,7 +1057,7 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    var group = BuildDuplicateGroup(DuplicateDetectionKind.StructuralSignature, key.Type, key.Signature, list);
+                    var group = BuildDuplicateGroup(DuplicateDetectionKind.StructuralSignature, key.Type, key.Digest.ToHexStringLower(), list);
                     if (options.ExcludeExactMatchesFromStructuralGroups && !group.HasDifferentContentHashes)
                     {
                         continue;
@@ -752,6 +1068,28 @@ namespace AssetStudio.Analysis
                     structuralDupAssetCount += group.DuplicateCount;
                 }
 
+                if (byStructOverride != null)
+                {
+                    foreach (var (key, list) in byStructOverride)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (list.Count < 2)
+                        {
+                            continue;
+                        }
+
+                        var group = BuildDuplicateGroup(DuplicateDetectionKind.StructuralSignature, key.Type, key.Signature, list);
+                        if (options.ExcludeExactMatchesFromStructuralGroups && !group.HasDifferentContentHashes)
+                        {
+                            continue;
+                        }
+
+                        structuralGroups.Add(group);
+                        structuralRedundantBytes += group.WastedBytes;
+                        structuralDupAssetCount += group.DuplicateCount;
+                    }
+                }
+
                 structuralGroups.Sort(CompareDuplicateGroups);
             }
 
@@ -760,7 +1098,7 @@ namespace AssetStudio.Analysis
                 SchemaVersion = DuplicateDetectionReport.CurrentSchemaVersion,
                 SourceLabel = AssetSemanticDiffService.SanitizeReportLabel(sourceLabel),
                 GeneratedUtc = options.GeneratedUtcOverride ?? DateTimeOffset.UtcNow,
-                TotalAssetsInspected = records.Count,
+                TotalAssetsInspected = totalAssetsInspectedOverride ?? records.Count,
                 AssetsWithContentHash = hashedCount,
                 ExactDuplicateGroupCount = exactGroups.Count,
                 ExactDuplicateAssetCount = exactDupAssetCount,
@@ -796,12 +1134,15 @@ namespace AssetStudio.Analysis
             string typeName = AssetItem.GetCachedTypeString(assetType);
             var members = new List<DuplicateAssetMember>(rawMembers.Count);
             var containers = new HashSet<string>(StringComparer.Ordinal);
-            var distinctContentHashes = new HashSet<string>(StringComparer.Ordinal);
+            var distinctContentDigests = new HashSet<HashDigest256>();
+            HashSet<string>? distinctContentOverrides = null;
             long totalBytes = 0;
 
             for (int i = 0; i < rawMembers.Count; i++)
             {
                 var r = rawMembers[i];
+                string? contentHash = r.ResolveContentHashHex();
+                string structuralSig = r.ResolveStructuralSignatureHex();
                 var member = new DuplicateAssetMember
                 {
                     RelativeFilePath = r.RelativeFilePath,
@@ -813,8 +1154,8 @@ namespace AssetStudio.Analysis
                     ContainerPath = r.ContainerPath,
                     SerializedByteSize = r.SerializedByteSize,
                     ExternalStreamedByteSize = r.ExternalStreamedByteSize,
-                    ContentHash = r.ContentHash,
-                    StructuralSignature = r.StructuralSignature,
+                    ContentHash = contentHash,
+                    StructuralSignature = structuralSig,
                     IsCanonicalRepresentative = i == 0
                 };
                 members.Add(member);
@@ -828,15 +1169,36 @@ namespace AssetStudio.Analysis
                     containers.Add(containerKey);
                 }
 
-                if (!string.IsNullOrEmpty(r.ContentHash))
+                if (r.HasContentHash)
                 {
-                    distinctContentHashes.Add(r.ContentHash);
+                    if (r.ContentHashOverride != null)
+                    {
+                        (distinctContentOverrides ??= new HashSet<string>(StringComparer.Ordinal)).Add(r.ContentHashOverride);
+                    }
+                    else
+                    {
+                        distinctContentDigests.Add(r.ContentDigest);
+                    }
                 }
             }
 
             var canonical = members[0];
             long wastedBytes = Math.Max(0L, totalBytes - canonical.TotalByteSize);
             var sortedContainers = containers.OrderBy(static c => c, StringComparer.Ordinal).ToList();
+            int distinctHashCount = distinctContentDigests.Count + (distinctContentOverrides?.Count ?? 0);
+            bool hasDifferentContentHashes = distinctHashCount > 1;
+            if (!hasDifferentContentHashes && kind == DuplicateDetectionKind.StructuralSignature && rawMembers.Count > 1)
+            {
+                long firstSize = rawMembers[0].SerializedByteSize;
+                for (int i = 1; i < rawMembers.Count; i++)
+                {
+                    if (rawMembers[i].SerializedByteSize != firstSize)
+                    {
+                        hasDifferentContentHashes = true;
+                        break;
+                    }
+                }
+            }
 
             return new DuplicateAssetGroup
             {
@@ -851,7 +1213,7 @@ namespace AssetStudio.Analysis
                 WastedBytes = wastedBytes,
                 DistinctContainerCount = sortedContainers.Count,
                 Containers = sortedContainers,
-                HasDifferentContentHashes = distinctContentHashes.Count > 1
+                HasDifferentContentHashes = hasDifferentContentHashes
             };
         }
 
@@ -1041,7 +1403,7 @@ namespace AssetStudio.Analysis
             return SanitizeFileName(!string.IsNullOrWhiteSpace(sf.fileName) ? sf.fileName : source);
         }
 
-        private static string ResolveObjectName(Object? parsedObj, FileReader localReader, SerializedFile sf, ObjectInfo info)
+        private static string ResolveObjectName(Object? parsedObj, FileReader localReader, SerializedFile sf, ObjectInfo info, ClassIDType classType)
         {
             if (parsedObj is Shader shader)
             {
@@ -1063,6 +1425,11 @@ namespace AssetStudio.Analysis
             try
             {
                 var objReader = new ObjectReader(localReader, sf, info);
+                if (classType == ClassIDType.Shader)
+                {
+                    return Shader.ReadDisplayName(objReader) ?? string.Empty;
+                }
+
                 return AssetHandle.TryReadObjectName(objReader) ?? string.Empty;
             }
             catch

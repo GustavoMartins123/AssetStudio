@@ -634,93 +634,121 @@ namespace AssetStudio.Indexing
                 return 0;
             }
 
-            var stringCache = ArrayPool<DecodedStringSlot>.Shared.Rent(16384);
+            var arena = targetIndex.Arena;
+            arena.ReserveSourceRows(recordCount);
+            var nameIdCache = ArrayPool<CachedPoolIdSlot>.Shared.Rent(16384);
+            var containerIdCache = ArrayPool<CachedContainerIdSlot>.Shared.Rent(16384);
+            var arenaOrigins = new SourceOriginRecord?[sourceCount];
+            var emptyArenaOrigin = (SourceOriginRecord?)null;
             try
             {
-                Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
+                var chunkSize = MmapProjectIndexSidecar.RecordStreamBatchCount;
+                var missingPathsFlag = false;
+                var state = new DirectPopulateState(
+                    (nint)recordPtr,
+                    (nint)poolPtr,
+                    poolLen,
+                    origins,
+                    originPrefixUtf8,
+                    sourceHasMissingOriginalPath,
+                    arenaOrigins,
+                    nameIdCache,
+                    containerIdCache);
 
-                var lastSourceIndex = int.MinValue;
-                var lastHasOrigin = false;
-                var lastOrigin = AssetHandleOrigin.Empty;
-                var lastPrefixBytes = Array.Empty<byte>();
-                var lastOriginMissingPath = true;
-
-                for (var i = 0; i < recordCount; i++)
+                for (var start = 0; start < recordCount; start += chunkSize)
                 {
-                    ref readonly var rec = ref recordPtr[(long)i];
-                    ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, poolLen);
+                    var end = Math.Min(recordCount, start + chunkSize);
+                    state.Start = start;
+                    state.End = end;
+                    state.EmptyOrigin = emptyArenaOrigin;
+                    state.HasMissingPaths = missingPathsFlag;
 
-                    var name = DecodePooledString16384(poolPtr, poolLen, stringCache, rec.NameOffset, rec.NameLength);
-                    var container = DecodePooledString16384(poolPtr, poolLen, stringCache, rec.ContainerOffset, rec.ContainerLength);
-
-                    var srcIndex = rec.SourceFileIndex;
-                    if (srcIndex != lastSourceIndex)
+                    arena.ExecuteWriteLocked(state, static (writer, s) =>
                     {
-                        lastSourceIndex = srcIndex;
-                        lastHasOrigin = (uint)srcIndex < (uint)origins.Length;
-                        if (lastHasOrigin)
+                        var recPtr = (CompactAssetRecord*)s.RecordPtr;
+                        var pPtr = (byte*)s.PoolPtr;
+                        var pLen = s.PoolLen;
+                        var originsArr = s.Origins;
+                        var prefixArr = s.OriginPrefixUtf8;
+                        var missingArr = s.SourceMissingPath;
+                        var arenaOrigArr = s.ArenaOrigins;
+                        var nCache = s.NameCache;
+                        var cCache = s.ContainerCache;
+                        Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
+
+                        var lastSourceIndex = int.MinValue;
+                        var lastHasOrigin = false;
+                        var lastArenaOrigin = SourceOriginRecord.Empty;
+                        var lastPrefixBytes = Array.Empty<byte>();
+                        var lastOriginMissingPath = true;
+
+                        for (var i = s.Start; i < s.End; i++)
                         {
-                            lastOrigin = origins[srcIndex];
-                            lastPrefixBytes = originPrefixUtf8[srcIndex];
-                            lastOriginMissingPath = sourceHasMissingOriginalPath[srcIndex];
+                            ref readonly var rec = ref recPtr[(long)i];
+                            ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, pLen);
+
+                            var srcIndex = rec.SourceFileIndex;
+                            if (srcIndex != lastSourceIndex)
+                            {
+                                lastSourceIndex = srcIndex;
+                                lastHasOrigin = (uint)srcIndex < (uint)originsArr.Length;
+                                if (lastHasOrigin)
+                                {
+                                    lastArenaOrigin = arenaOrigArr[srcIndex] ??= writer.GetOrAddOrigin(originsArr[srcIndex]);
+                                    lastPrefixBytes = prefixArr[srcIndex];
+                                    lastOriginMissingPath = missingArr[srcIndex];
+                                }
+                                else
+                                {
+                                    lastArenaOrigin = s.EmptyOrigin ??= writer.GetOrAddOrigin(AssetHandleOrigin.Empty);
+                                    lastPrefixBytes = Array.Empty<byte>();
+                                    lastOriginMissingPath = true;
+                                }
+                            }
+
+                            if (lastOriginMissingPath)
+                            {
+                                s.HasMissingPaths = true;
+                            }
+
+                            var nameId = InternPooledUtf816384(writer, pPtr, pLen, nCache, rec.NameOffset, rec.NameLength);
+                            InternPooledContainerUtf816384(writer, pPtr, pLen, cCache, rec.ContainerOffset, rec.ContainerLength, out var dirId, out var leafId);
+
+                            var uidBytes = rec.UniqueIdLength > 0
+                                ? new ReadOnlySpan<byte>(pPtr + rec.UniqueIdOffset, rec.UniqueIdLength)
+                                : ReadOnlySpan<byte>.Empty;
+
+                            string? customUniqueId = null;
+                            if (!lastHasOrigin || !IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
+                            {
+                                customUniqueId = uidBytes.Length > 0 ? Encoding.UTF8.GetString(uidBytes) : string.Empty;
+                            }
+
+                            writer.AddCanonicalRecordPreInterned(
+                                lastArenaOrigin,
+                                rec.PathID,
+                                (ClassIDType)rec.ClassID,
+                                rec.ByteStart,
+                                rec.ByteSize,
+                                nameId,
+                                dirId,
+                                leafId,
+                                customUniqueId: customUniqueId);
                         }
-                        else
-                        {
-                            lastOrigin = AssetHandleOrigin.Empty;
-                            lastPrefixBytes = Array.Empty<byte>();
-                            lastOriginMissingPath = true;
-                        }
-                    }
+                    });
 
-                    if (lastOriginMissingPath)
-                    {
-                        hasMissingOriginalPaths = true;
-                    }
-
-                    var uidBytes = rec.UniqueIdLength > 0
-                        ? new ReadOnlySpan<byte>(poolPtr + rec.UniqueIdOffset, rec.UniqueIdLength)
-                        : ReadOnlySpan<byte>.Empty;
-
-                    if (lastHasOrigin && IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
-                    {
-                        targetIndex.AddRecord(
-                            serializedFileName: lastOrigin.SerializedFileName,
-                            originalPath: lastOrigin.OriginalPath,
-                            pathId: rec.PathID,
-                            name: name,
-                            type: (ClassIDType)rec.ClassID,
-                            container: container,
-                            byteStart: rec.ByteStart,
-                            byteSize: rec.ByteSize,
-                            sourceHash: lastOrigin.SourceHash,
-                            unityVersion: lastOrigin.UnityVersion);
-                    }
-                    else
-                    {
-                        var uniqueId = uidBytes.Length > 0
-                            ? Encoding.UTF8.GetString(uidBytes)
-                            : string.Empty;
-
-                        targetIndex.AddRecord(
-                            serializedFileName: lastOrigin.SerializedFileName,
-                            originalPath: lastOrigin.OriginalPath,
-                            pathId: rec.PathID,
-                            name: name,
-                            type: (ClassIDType)rec.ClassID,
-                            container: container,
-                            byteStart: rec.ByteStart,
-                            byteSize: rec.ByteSize,
-                            sourceHash: lastOrigin.SourceHash,
-                            unityVersion: lastOrigin.UnityVersion,
-                            customUniqueId: uniqueId);
-                    }
+                    emptyArenaOrigin = state.EmptyOrigin;
+                    missingPathsFlag = state.HasMissingPaths;
                 }
 
+                hasMissingOriginalPaths = missingPathsFlag;
+                arena.CompleteIndexing();
                 return recordCount;
             }
             finally
             {
-                ArrayPool<DecodedStringSlot>.Shared.Return(stringCache, clearArray: true);
+                ArrayPool<CachedPoolIdSlot>.Shared.Return(nameIdCache, clearArray: true);
+                ArrayPool<CachedContainerIdSlot>.Shared.Return(containerIdCache, clearArray: true);
             }
         }
 
@@ -784,92 +812,109 @@ namespace AssetStudio.Indexing
                 return 0;
             }
 
-            var stringCache = ArrayPool<DecodedStringSlot>.Shared.Rent(16384);
+            var arena = targetIndex.Arena;
+            var nameIdCache = ArrayPool<CachedPoolIdSlot>.Shared.Rent(16384);
+            var containerIdCache = ArrayPool<CachedContainerIdSlot>.Shared.Rent(16384);
+            var arenaOrigins = new SourceOriginRecord?[sourceCount];
             try
             {
-                Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
+                var chunkSize = MmapProjectIndexSidecar.RecordStreamBatchCount;
+                var state = new FilteredPopulateState(
+                    (nint)recordPtr,
+                    (nint)poolPtr,
+                    poolLen,
+                    origins,
+                    originPrefixUtf8,
+                    sourceAllowed,
+                    arenaOrigins,
+                    nameIdCache,
+                    containerIdCache);
 
-                var lastSourceIndex = int.MinValue;
-                var lastAllowed = false;
-                var lastOrigin = AssetHandleOrigin.Empty;
-                var lastPrefixBytes = Array.Empty<byte>();
-                var addedCount = 0;
-
-                for (var i = 0; i < recordCount; i++)
+                for (var start = 0; start < recordCount; start += chunkSize)
                 {
-                    ref readonly var rec = ref recordPtr[(long)i];
-                    var srcIndex = rec.SourceFileIndex;
-                    if (srcIndex != lastSourceIndex)
+                    state.Start = start;
+                    state.End = Math.Min(recordCount, start + chunkSize);
+
+                    arena.ExecuteWriteLocked(state, static (writer, s) =>
                     {
-                        lastSourceIndex = srcIndex;
-                        lastAllowed = (uint)srcIndex < (uint)sourceAllowed.Length && sourceAllowed[srcIndex];
-                        if (lastAllowed)
+                        var recPtr = (CompactAssetRecord*)s.RecordPtr;
+                        var pPtr = (byte*)s.PoolPtr;
+                        var pLen = s.PoolLen;
+                        var originsArr = s.Origins;
+                        var prefixArr = s.OriginPrefixUtf8;
+                        var allowedArr = s.SourceAllowed;
+                        var arenaOrigArr = s.ArenaOrigins;
+                        var nCache = s.NameCache;
+                        var cCache = s.ContainerCache;
+                        Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
+
+                        var lastSourceIndex = int.MinValue;
+                        var lastAllowed = false;
+                        var lastArenaOrigin = SourceOriginRecord.Empty;
+                        var lastPrefixBytes = Array.Empty<byte>();
+
+                        for (var i = s.Start; i < s.End; i++)
                         {
-                            lastOrigin = origins[srcIndex];
-                            lastPrefixBytes = originPrefixUtf8[srcIndex];
+                            ref readonly var rec = ref recPtr[(long)i];
+                            var srcIndex = rec.SourceFileIndex;
+                            if (srcIndex != lastSourceIndex)
+                            {
+                                lastSourceIndex = srcIndex;
+                                lastAllowed = (uint)srcIndex < (uint)allowedArr.Length && allowedArr[srcIndex];
+                                if (lastAllowed)
+                                {
+                                    lastArenaOrigin = arenaOrigArr[srcIndex] ??= writer.GetOrAddOrigin(originsArr[srcIndex]);
+                                    lastPrefixBytes = prefixArr[srcIndex];
+                                }
+                                else
+                                {
+                                    lastArenaOrigin = SourceOriginRecord.Empty;
+                                    lastPrefixBytes = Array.Empty<byte>();
+                                }
+                            }
+
+                            if (!lastAllowed)
+                            {
+                                continue;
+                            }
+
+                            ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, pLen);
+
+                            var nameId = InternPooledUtf816384(writer, pPtr, pLen, nCache, rec.NameOffset, rec.NameLength);
+                            InternPooledContainerUtf816384(writer, pPtr, pLen, cCache, rec.ContainerOffset, rec.ContainerLength, out var dirId, out var leafId);
+
+                            var uidBytes = rec.UniqueIdLength > 0
+                                ? new ReadOnlySpan<byte>(pPtr + rec.UniqueIdOffset, rec.UniqueIdLength)
+                                : ReadOnlySpan<byte>.Empty;
+
+                            string? customUniqueId = null;
+                            if (!IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
+                            {
+                                customUniqueId = uidBytes.Length > 0 ? Encoding.UTF8.GetString(uidBytes) : string.Empty;
+                            }
+
+                            writer.AddCanonicalRecordPreInterned(
+                                lastArenaOrigin,
+                                rec.PathID,
+                                (ClassIDType)rec.ClassID,
+                                rec.ByteStart,
+                                rec.ByteSize,
+                                nameId,
+                                dirId,
+                                leafId,
+                                customUniqueId: customUniqueId);
+                            s.AddedCount++;
                         }
-                        else
-                        {
-                            lastOrigin = AssetHandleOrigin.Empty;
-                            lastPrefixBytes = Array.Empty<byte>();
-                        }
-                    }
-
-                    if (!lastAllowed)
-                    {
-                        continue;
-                    }
-
-                    ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, poolLen);
-
-                    var name = DecodePooledString16384(poolPtr, poolLen, stringCache, rec.NameOffset, rec.NameLength);
-                    var container = DecodePooledString16384(poolPtr, poolLen, stringCache, rec.ContainerOffset, rec.ContainerLength);
-                    var uidBytes = rec.UniqueIdLength > 0
-                        ? new ReadOnlySpan<byte>(poolPtr + rec.UniqueIdOffset, rec.UniqueIdLength)
-                        : ReadOnlySpan<byte>.Empty;
-
-                    if (IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
-                    {
-                        targetIndex.AddRecord(
-                            serializedFileName: lastOrigin.SerializedFileName,
-                            originalPath: lastOrigin.OriginalPath,
-                            pathId: rec.PathID,
-                            name: name,
-                            type: (ClassIDType)rec.ClassID,
-                            container: container,
-                            byteStart: rec.ByteStart,
-                            byteSize: rec.ByteSize,
-                            sourceHash: lastOrigin.SourceHash,
-                            unityVersion: lastOrigin.UnityVersion);
-                    }
-                    else
-                    {
-                        var uniqueId = uidBytes.Length > 0
-                            ? Encoding.UTF8.GetString(uidBytes)
-                            : string.Empty;
-
-                        targetIndex.AddRecord(
-                            serializedFileName: lastOrigin.SerializedFileName,
-                            originalPath: lastOrigin.OriginalPath,
-                            pathId: rec.PathID,
-                            name: name,
-                            type: (ClassIDType)rec.ClassID,
-                            container: container,
-                            byteStart: rec.ByteStart,
-                            byteSize: rec.ByteSize,
-                            sourceHash: lastOrigin.SourceHash,
-                            unityVersion: lastOrigin.UnityVersion,
-                            customUniqueId: uniqueId);
-                    }
-
-                    addedCount++;
+                    });
                 }
 
-                return addedCount;
+                arena.CompleteIndexing();
+                return state.AddedCount;
             }
             finally
             {
-                ArrayPool<DecodedStringSlot>.Shared.Return(stringCache, clearArray: true);
+                ArrayPool<CachedPoolIdSlot>.Shared.Return(nameIdCache, clearArray: true);
+                ArrayPool<CachedContainerIdSlot>.Shared.Return(containerIdCache, clearArray: true);
             }
         }
 
@@ -1273,6 +1318,262 @@ namespace AssetStudio.Indexing
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int InternPooledUtf816384(
+            in AssetIndexArena.ArenaWriteView writer,
+            byte* poolPtr,
+            long poolLen,
+            CachedPoolIdSlot[] cache,
+            int offset,
+            int length)
+        {
+            if (length == 0)
+            {
+                return 0;
+            }
+
+            ValidateSlice(offset, length, poolLen);
+            var slotIndex = (int)(((uint)offset * 2654435761u) >> 18);
+            ref var slot = ref cache[slotIndex];
+            if (slot.Offset == offset && slot.Length == length && slot.Valid)
+            {
+                return slot.StringId;
+            }
+
+            var id = writer.InternUtf8(new ReadOnlySpan<byte>(poolPtr + offset, length));
+            slot.Offset = offset;
+            slot.Length = length;
+            slot.StringId = id;
+            slot.Valid = true;
+            return id;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void InternPooledContainerUtf816384(
+            in AssetIndexArena.ArenaWriteView writer,
+            byte* poolPtr,
+            long poolLen,
+            CachedContainerIdSlot[] cache,
+            int offset,
+            int length,
+            out int dirId,
+            out int leafId)
+        {
+            if (length == 0)
+            {
+                dirId = 0;
+                leafId = 0;
+                return;
+            }
+
+            ValidateSlice(offset, length, poolLen);
+            var slotIndex = (int)(((uint)offset * 2654435761u) >> 18);
+            ref var slot = ref cache[slotIndex];
+            if (slot.Offset == offset && slot.Length == length && slot.Valid)
+            {
+                dirId = slot.DirId;
+                leafId = slot.LeafId;
+                return;
+            }
+
+            writer.SplitAndInternContainerUtf8(new ReadOnlySpan<byte>(poolPtr + offset, length), out dirId, out leafId);
+            slot.Offset = offset;
+            slot.Length = length;
+            slot.DirId = dirId;
+            slot.LeafId = leafId;
+            slot.Valid = true;
+        }
+
+        private int InternPooledUtf8WindowedLocked(
+            in AssetIndexArena.ArenaWriteView writer,
+            CachedPoolIdSlot[] cache,
+            int offset,
+            int length)
+        {
+            if (length == 0)
+            {
+                return 0;
+            }
+
+            ValidateSlice(offset, length, Header.StringPoolLength);
+            var slotIndex = (int)(((uint)offset * 2654435761u) >> 18);
+            ref var slot = ref cache[slotIndex];
+            if (slot.Offset == offset && slot.Length == length && slot.Valid)
+            {
+                return slot.StringId;
+            }
+
+            var id = writer.InternUtf8(GetWindowedStringSpanLocked(offset, length));
+            slot.Offset = offset;
+            slot.Length = length;
+            slot.StringId = id;
+            slot.Valid = true;
+            return id;
+        }
+
+        private void InternPooledContainerUtf8WindowedLocked(
+            in AssetIndexArena.ArenaWriteView writer,
+            CachedContainerIdSlot[] cache,
+            int offset,
+            int length,
+            out int dirId,
+            out int leafId)
+        {
+            if (length == 0)
+            {
+                dirId = 0;
+                leafId = 0;
+                return;
+            }
+
+            ValidateSlice(offset, length, Header.StringPoolLength);
+            var slotIndex = (int)(((uint)offset * 2654435761u) >> 18);
+            ref var slot = ref cache[slotIndex];
+            if (slot.Offset == offset && slot.Length == length && slot.Valid)
+            {
+                dirId = slot.DirId;
+                leafId = slot.LeafId;
+                return;
+            }
+
+            writer.SplitAndInternContainerUtf8(GetWindowedStringSpanLocked(offset, length), out dirId, out leafId);
+            slot.Offset = offset;
+            slot.Length = length;
+            slot.DirId = dirId;
+            slot.LeafId = leafId;
+            slot.Valid = true;
+        }
+
+        private sealed class DirectPopulateState
+        {
+            public readonly nint RecordPtr;
+            public readonly nint PoolPtr;
+            public readonly long PoolLen;
+            public readonly AssetHandleOrigin[] Origins;
+            public readonly byte[][] OriginPrefixUtf8;
+            public readonly bool[] SourceMissingPath;
+            public readonly SourceOriginRecord?[] ArenaOrigins;
+            public readonly CachedPoolIdSlot[] NameCache;
+            public readonly CachedContainerIdSlot[] ContainerCache;
+            public SourceOriginRecord? EmptyOrigin;
+            public bool HasMissingPaths;
+            public int Start;
+            public int End;
+
+            public DirectPopulateState(
+                nint recordPtr,
+                nint poolPtr,
+                long poolLen,
+                AssetHandleOrigin[] origins,
+                byte[][] originPrefixUtf8,
+                bool[] sourceMissingPath,
+                SourceOriginRecord?[] arenaOrigins,
+                CachedPoolIdSlot[] nameCache,
+                CachedContainerIdSlot[] containerCache)
+            {
+                RecordPtr = recordPtr;
+                PoolPtr = poolPtr;
+                PoolLen = poolLen;
+                Origins = origins;
+                OriginPrefixUtf8 = originPrefixUtf8;
+                SourceMissingPath = sourceMissingPath;
+                ArenaOrigins = arenaOrigins;
+                NameCache = nameCache;
+                ContainerCache = containerCache;
+            }
+        }
+
+        private sealed class FilteredPopulateState
+        {
+            public readonly nint RecordPtr;
+            public readonly nint PoolPtr;
+            public readonly long PoolLen;
+            public readonly AssetHandleOrigin[] Origins;
+            public readonly byte[][] OriginPrefixUtf8;
+            public readonly bool[] SourceAllowed;
+            public readonly SourceOriginRecord?[] ArenaOrigins;
+            public readonly CachedPoolIdSlot[] NameCache;
+            public readonly CachedContainerIdSlot[] ContainerCache;
+            public int Start;
+            public int End;
+            public int AddedCount;
+
+            public FilteredPopulateState(
+                nint recordPtr,
+                nint poolPtr,
+                long poolLen,
+                AssetHandleOrigin[] origins,
+                byte[][] originPrefixUtf8,
+                bool[] sourceAllowed,
+                SourceOriginRecord?[] arenaOrigins,
+                CachedPoolIdSlot[] nameCache,
+                CachedContainerIdSlot[] containerCache)
+            {
+                RecordPtr = recordPtr;
+                PoolPtr = poolPtr;
+                PoolLen = poolLen;
+                Origins = origins;
+                OriginPrefixUtf8 = originPrefixUtf8;
+                SourceAllowed = sourceAllowed;
+                ArenaOrigins = arenaOrigins;
+                NameCache = nameCache;
+                ContainerCache = containerCache;
+            }
+        }
+
+        private sealed class WindowedPopulateState
+        {
+            public readonly CompactAssetRecord[] Records;
+            public readonly AssetHandleOrigin[] Origins;
+            public readonly byte[][] OriginPrefixUtf8;
+            public readonly bool[]? SourceMissingPath;
+            public readonly bool[]? SourceAllowed;
+            public readonly SourceOriginRecord?[] ArenaOrigins;
+            public readonly CachedPoolIdSlot[] NameCache;
+            public readonly CachedContainerIdSlot[] ContainerCache;
+            public SourceOriginRecord? EmptyOrigin;
+            public bool HasMissingPaths;
+            public int ReadCount;
+            public int AddedCount;
+
+            public WindowedPopulateState(
+                CompactAssetRecord[] records,
+                AssetHandleOrigin[] origins,
+                byte[][] originPrefixUtf8,
+                bool[]? sourceMissingPath,
+                bool[]? sourceAllowed,
+                SourceOriginRecord?[] arenaOrigins,
+                CachedPoolIdSlot[] nameCache,
+                CachedContainerIdSlot[] containerCache)
+            {
+                Records = records;
+                Origins = origins;
+                OriginPrefixUtf8 = originPrefixUtf8;
+                SourceMissingPath = sourceMissingPath;
+                SourceAllowed = sourceAllowed;
+                ArenaOrigins = arenaOrigins;
+                NameCache = nameCache;
+                ContainerCache = containerCache;
+            }
+        }
+
+        private struct CachedPoolIdSlot
+        {
+            public int Offset;
+            public int Length;
+            public int StringId;
+            public bool Valid;
+        }
+
+        private struct CachedContainerIdSlot
+        {
+            public int Offset;
+            public int Length;
+            public int DirId;
+            public int LeafId;
+            public bool Valid;
+        }
+
         private int PopulateArenaWindowed(
             in ViewLease lease,
             ProjectIndex targetIndex,
@@ -1295,20 +1596,24 @@ namespace AssetStudio.Indexing
                 return 0;
             }
 
+            var arena = targetIndex.Arena;
+            arena.ReserveSourceRows(recordCount);
             var batchLen = Math.Min(recordCount, MmapProjectIndexSidecar.RecordStreamBatchCount);
-            var recordBuf = ArrayPool<byte>.Shared.Rent(batchLen * MmapProjectIndexSidecar.AssetRecordSize);
-            var stringCache = ArrayPool<DecodedStringSlot>.Shared.Rent(16384);
+            var recordArray = ArrayPool<CompactAssetRecord>.Shared.Rent(batchLen);
+            var nameIdCache = ArrayPool<CachedPoolIdSlot>.Shared.Rent(16384);
+            var containerIdCache = ArrayPool<CachedContainerIdSlot>.Shared.Rent(16384);
+            var arenaOrigins = new SourceOriginRecord?[origins.Length];
             try
             {
-                var recordSpan = MemoryMarshal.Cast<byte, CompactAssetRecord>(
-                    recordBuf.AsSpan(0, batchLen * MmapProjectIndexSidecar.AssetRecordSize));
-                Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
-
-                var lastSourceIndex = int.MinValue;
-                var lastHasOrigin = false;
-                var lastOrigin = AssetHandleOrigin.Empty;
-                var lastPrefixBytes = Array.Empty<byte>();
-                var lastOriginMissingPath = true;
+                var state = new WindowedPopulateState(
+                    recordArray,
+                    origins,
+                    originPrefixUtf8,
+                    sourceHasMissingOriginalPath,
+                    sourceAllowed: null,
+                    arenaOrigins,
+                    nameIdCache,
+                    containerIdCache);
 
                 var recOffset = 0;
                 while (recOffset < recordCount)
@@ -1319,104 +1624,102 @@ namespace AssetStudio.Indexing
                         recordCount,
                         MmapProjectIndexSidecar.AssetRecordSize,
                         recOffset,
-                        recordSpan);
+                        recordArray.AsSpan(0, batchLen));
                     if (read <= 0)
                     {
                         break;
                     }
 
-                    for (var i = 0; i < read; i++)
+                    state.ReadCount = read;
+                    arena.ExecuteWriteLocked((Snapshot: this, State: state), static (writer, ctx) =>
                     {
-                        ref readonly var rec = ref recordSpan[i];
-                        ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, Header.StringPoolLength);
+                        var snap = ctx.Snapshot;
+                        var s = ctx.State;
+                        var records = s.Records;
+                        var originsArr = s.Origins;
+                        var prefixArr = s.OriginPrefixUtf8;
+                        var missingArr = s.SourceMissingPath!;
+                        var arenaOrigArr = s.ArenaOrigins;
+                        var nCache = s.NameCache;
+                        var cCache = s.ContainerCache;
+                        var poolLen = snap.Header.StringPoolLength;
+                        Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
 
-                        var srcIndex = rec.SourceFileIndex;
-                        if (srcIndex != lastSourceIndex)
+                        var lastSourceIndex = int.MinValue;
+                        var lastHasOrigin = false;
+                        var lastArenaOrigin = SourceOriginRecord.Empty;
+                        var lastPrefixBytes = Array.Empty<byte>();
+                        var lastOriginMissingPath = true;
+
+                        lock (snap._windowLock)
                         {
-                            lastSourceIndex = srcIndex;
-                            lastHasOrigin = (uint)srcIndex < (uint)origins.Length;
-                            if (lastHasOrigin)
+                            for (var i = 0; i < s.ReadCount; i++)
                             {
-                                lastOrigin = origins[srcIndex];
-                                lastPrefixBytes = originPrefixUtf8[srcIndex];
-                                lastOriginMissingPath = sourceHasMissingOriginalPath[srcIndex];
-                            }
-                            else
-                            {
-                                lastOrigin = AssetHandleOrigin.Empty;
-                                lastPrefixBytes = Array.Empty<byte>();
-                                lastOriginMissingPath = true;
-                            }
-                        }
+                                ref readonly var rec = ref records[i];
+                                ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, poolLen);
 
-                        if (lastOriginMissingPath)
-                        {
-                            hasMissingOriginalPaths = true;
-                        }
+                                var srcIndex = rec.SourceFileIndex;
+                                if (srcIndex != lastSourceIndex)
+                                {
+                                    lastSourceIndex = srcIndex;
+                                    lastHasOrigin = (uint)srcIndex < (uint)originsArr.Length;
+                                    if (lastHasOrigin)
+                                    {
+                                        lastArenaOrigin = arenaOrigArr[srcIndex] ??= writer.GetOrAddOrigin(originsArr[srcIndex]);
+                                        lastPrefixBytes = prefixArr[srcIndex];
+                                        lastOriginMissingPath = missingArr[srcIndex];
+                                    }
+                                    else
+                                    {
+                                        lastArenaOrigin = s.EmptyOrigin ??= writer.GetOrAddOrigin(AssetHandleOrigin.Empty);
+                                        lastPrefixBytes = Array.Empty<byte>();
+                                        lastOriginMissingPath = true;
+                                    }
+                                }
 
-                        string name;
-                        string container;
-                        bool isCanonical;
-                        string customUniqueId = string.Empty;
-                        lock (_windowLock)
-                        {
-                            name = DecodePooledStringWindowedLocked(stringCache, 18, rec.NameOffset, rec.NameLength);
-                            container = DecodePooledStringWindowedLocked(stringCache, 18, rec.ContainerOffset, rec.ContainerLength);
-                            var uidBytes = rec.UniqueIdLength > 0
-                                ? GetWindowedStringSpanLocked(rec.UniqueIdOffset, rec.UniqueIdLength)
-                                : ReadOnlySpan<byte>.Empty;
+                                if (lastOriginMissingPath)
+                                {
+                                    s.HasMissingPaths = true;
+                                }
 
-                            if (lastHasOrigin && IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
-                            {
-                                isCanonical = true;
+                                var nameId = snap.InternPooledUtf8WindowedLocked(writer, nCache, rec.NameOffset, rec.NameLength);
+                                snap.InternPooledContainerUtf8WindowedLocked(writer, cCache, rec.ContainerOffset, rec.ContainerLength, out var dirId, out var leafId);
+                                var uidBytes = rec.UniqueIdLength > 0
+                                    ? snap.GetWindowedStringSpanLocked(rec.UniqueIdOffset, rec.UniqueIdLength)
+                                    : ReadOnlySpan<byte>.Empty;
+
+                                string? customUniqueId = null;
+                                if (!lastHasOrigin || !IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
+                                {
+                                    customUniqueId = uidBytes.Length > 0 ? Encoding.UTF8.GetString(uidBytes) : string.Empty;
+                                }
+
+                                writer.AddCanonicalRecordPreInterned(
+                                    lastArenaOrigin,
+                                    rec.PathID,
+                                    (ClassIDType)rec.ClassID,
+                                    rec.ByteStart,
+                                    rec.ByteSize,
+                                    nameId,
+                                    dirId,
+                                    leafId,
+                                    customUniqueId: customUniqueId);
                             }
-                            else
-                            {
-                                isCanonical = false;
-                                customUniqueId = uidBytes.Length > 0 ? Encoding.UTF8.GetString(uidBytes) : string.Empty;
-                            }
                         }
-
-                        if (isCanonical)
-                        {
-                            targetIndex.AddRecord(
-                                serializedFileName: lastOrigin.SerializedFileName,
-                                originalPath: lastOrigin.OriginalPath,
-                                pathId: rec.PathID,
-                                name: name,
-                                type: (ClassIDType)rec.ClassID,
-                                container: container,
-                                byteStart: rec.ByteStart,
-                                byteSize: rec.ByteSize,
-                                sourceHash: lastOrigin.SourceHash,
-                                unityVersion: lastOrigin.UnityVersion);
-                        }
-                        else
-                        {
-                            targetIndex.AddRecord(
-                                serializedFileName: lastOrigin.SerializedFileName,
-                                originalPath: lastOrigin.OriginalPath,
-                                pathId: rec.PathID,
-                                name: name,
-                                type: (ClassIDType)rec.ClassID,
-                                container: container,
-                                byteStart: rec.ByteStart,
-                                byteSize: rec.ByteSize,
-                                sourceHash: lastOrigin.SourceHash,
-                                unityVersion: lastOrigin.UnityVersion,
-                                customUniqueId: customUniqueId);
-                        }
-                    }
+                    });
 
                     recOffset += read;
                 }
 
+                hasMissingOriginalPaths = state.HasMissingPaths;
+                arena.CompleteIndexing();
                 return recordCount;
             }
             finally
             {
-                ArrayPool<DecodedStringSlot>.Shared.Return(stringCache, clearArray: true);
-                ArrayPool<byte>.Shared.Return(recordBuf);
+                ArrayPool<CachedPoolIdSlot>.Shared.Return(nameIdCache, clearArray: true);
+                ArrayPool<CachedContainerIdSlot>.Shared.Return(containerIdCache, clearArray: true);
+                ArrayPool<CompactAssetRecord>.Shared.Return(recordArray);
             }
         }
 
@@ -1442,20 +1745,23 @@ namespace AssetStudio.Indexing
                 return 0;
             }
 
+            var arena = targetIndex.Arena;
             var batchLen = Math.Min(recordCount, MmapProjectIndexSidecar.RecordStreamBatchCount);
-            var recordBuf = ArrayPool<byte>.Shared.Rent(batchLen * MmapProjectIndexSidecar.AssetRecordSize);
-            var stringCache = ArrayPool<DecodedStringSlot>.Shared.Rent(16384);
+            var recordArray = ArrayPool<CompactAssetRecord>.Shared.Rent(batchLen);
+            var nameIdCache = ArrayPool<CachedPoolIdSlot>.Shared.Rent(16384);
+            var containerIdCache = ArrayPool<CachedContainerIdSlot>.Shared.Rent(16384);
+            var arenaOrigins = new SourceOriginRecord?[origins.Length];
             try
             {
-                var recordSpan = MemoryMarshal.Cast<byte, CompactAssetRecord>(
-                    recordBuf.AsSpan(0, batchLen * MmapProjectIndexSidecar.AssetRecordSize));
-                Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
-
-                var lastSourceIndex = int.MinValue;
-                var lastAllowed = false;
-                var lastOrigin = AssetHandleOrigin.Empty;
-                var lastPrefixBytes = Array.Empty<byte>();
-                var addedCount = 0;
+                var state = new WindowedPopulateState(
+                    recordArray,
+                    origins,
+                    originPrefixUtf8,
+                    sourceMissingPath: null,
+                    sourceAllowed,
+                    arenaOrigins,
+                    nameIdCache,
+                    containerIdCache);
 
                 var recOffset = 0;
                 while (recOffset < recordCount)
@@ -1466,104 +1772,99 @@ namespace AssetStudio.Indexing
                         recordCount,
                         MmapProjectIndexSidecar.AssetRecordSize,
                         recOffset,
-                        recordSpan);
+                        recordArray.AsSpan(0, batchLen));
                     if (read <= 0)
                     {
                         break;
                     }
 
-                    for (var i = 0; i < read; i++)
+                    state.ReadCount = read;
+                    arena.ExecuteWriteLocked((Snapshot: this, State: state), static (writer, ctx) =>
                     {
-                        ref readonly var rec = ref recordSpan[i];
-                        var srcIndex = rec.SourceFileIndex;
-                        if (srcIndex != lastSourceIndex)
+                        var snap = ctx.Snapshot;
+                        var s = ctx.State;
+                        var records = s.Records;
+                        var originsArr = s.Origins;
+                        var prefixArr = s.OriginPrefixUtf8;
+                        var allowedArr = s.SourceAllowed!;
+                        var arenaOrigArr = s.ArenaOrigins;
+                        var nCache = s.NameCache;
+                        var cCache = s.ContainerCache;
+                        var poolLen = snap.Header.StringPoolLength;
+                        Span<byte> pathIdUtf8Scratch = stackalloc byte[32];
+
+                        var lastSourceIndex = int.MinValue;
+                        var lastAllowed = false;
+                        var lastArenaOrigin = SourceOriginRecord.Empty;
+                        var lastPrefixBytes = Array.Empty<byte>();
+
+                        lock (snap._windowLock)
                         {
-                            lastSourceIndex = srcIndex;
-                            lastAllowed = (uint)srcIndex < (uint)sourceAllowed.Length && sourceAllowed[srcIndex];
-                            if (lastAllowed)
+                            for (var i = 0; i < s.ReadCount; i++)
                             {
-                                lastOrigin = origins[srcIndex];
-                                lastPrefixBytes = originPrefixUtf8[srcIndex];
+                                ref readonly var rec = ref records[i];
+                                var srcIndex = rec.SourceFileIndex;
+                                if (srcIndex != lastSourceIndex)
+                                {
+                                    lastSourceIndex = srcIndex;
+                                    lastAllowed = (uint)srcIndex < (uint)allowedArr.Length && allowedArr[srcIndex];
+                                    if (lastAllowed)
+                                    {
+                                        lastArenaOrigin = arenaOrigArr[srcIndex] ??= writer.GetOrAddOrigin(originsArr[srcIndex]);
+                                        lastPrefixBytes = prefixArr[srcIndex];
+                                    }
+                                    else
+                                    {
+                                        lastArenaOrigin = SourceOriginRecord.Empty;
+                                        lastPrefixBytes = Array.Empty<byte>();
+                                    }
+                                }
+
+                                if (!lastAllowed)
+                                {
+                                    continue;
+                                }
+
+                                ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, poolLen);
+
+                                var nameId = snap.InternPooledUtf8WindowedLocked(writer, nCache, rec.NameOffset, rec.NameLength);
+                                snap.InternPooledContainerUtf8WindowedLocked(writer, cCache, rec.ContainerOffset, rec.ContainerLength, out var dirId, out var leafId);
+                                var uidBytes = rec.UniqueIdLength > 0
+                                    ? snap.GetWindowedStringSpanLocked(rec.UniqueIdOffset, rec.UniqueIdLength)
+                                    : ReadOnlySpan<byte>.Empty;
+
+                                string? customUniqueId = null;
+                                if (!IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
+                                {
+                                    customUniqueId = uidBytes.Length > 0 ? Encoding.UTF8.GetString(uidBytes) : string.Empty;
+                                }
+
+                                writer.AddCanonicalRecordPreInterned(
+                                    lastArenaOrigin,
+                                    rec.PathID,
+                                    (ClassIDType)rec.ClassID,
+                                    rec.ByteStart,
+                                    rec.ByteSize,
+                                    nameId,
+                                    dirId,
+                                    leafId,
+                                    customUniqueId: customUniqueId);
+                                s.AddedCount++;
                             }
-                            else
-                            {
-                                lastOrigin = AssetHandleOrigin.Empty;
-                                lastPrefixBytes = Array.Empty<byte>();
-                            }
                         }
-
-                        if (!lastAllowed)
-                        {
-                            continue;
-                        }
-
-                        ValidateSlice(rec.UniqueIdOffset, rec.UniqueIdLength, Header.StringPoolLength);
-
-                        string name;
-                        string container;
-                        bool isCanonical;
-                        string customUniqueId = string.Empty;
-                        lock (_windowLock)
-                        {
-                            name = DecodePooledStringWindowedLocked(stringCache, 18, rec.NameOffset, rec.NameLength);
-                            container = DecodePooledStringWindowedLocked(stringCache, 18, rec.ContainerOffset, rec.ContainerLength);
-                            var uidBytes = rec.UniqueIdLength > 0
-                                ? GetWindowedStringSpanLocked(rec.UniqueIdOffset, rec.UniqueIdLength)
-                                : ReadOnlySpan<byte>.Empty;
-
-                            if (IsCanonicalUniqueIdUtf8(uidBytes, lastPrefixBytes, rec.PathID, pathIdUtf8Scratch))
-                            {
-                                isCanonical = true;
-                            }
-                            else
-                            {
-                                isCanonical = false;
-                                customUniqueId = uidBytes.Length > 0 ? Encoding.UTF8.GetString(uidBytes) : string.Empty;
-                            }
-                        }
-
-                        if (isCanonical)
-                        {
-                            targetIndex.AddRecord(
-                                serializedFileName: lastOrigin.SerializedFileName,
-                                originalPath: lastOrigin.OriginalPath,
-                                pathId: rec.PathID,
-                                name: name,
-                                type: (ClassIDType)rec.ClassID,
-                                container: container,
-                                byteStart: rec.ByteStart,
-                                byteSize: rec.ByteSize,
-                                sourceHash: lastOrigin.SourceHash,
-                                unityVersion: lastOrigin.UnityVersion);
-                        }
-                        else
-                        {
-                            targetIndex.AddRecord(
-                                serializedFileName: lastOrigin.SerializedFileName,
-                                originalPath: lastOrigin.OriginalPath,
-                                pathId: rec.PathID,
-                                name: name,
-                                type: (ClassIDType)rec.ClassID,
-                                container: container,
-                                byteStart: rec.ByteStart,
-                                byteSize: rec.ByteSize,
-                                sourceHash: lastOrigin.SourceHash,
-                                unityVersion: lastOrigin.UnityVersion,
-                                customUniqueId: customUniqueId);
-                        }
-
-                        addedCount++;
-                    }
+                    });
 
                     recOffset += read;
                 }
 
-                return addedCount;
+                arena.CompleteIndexing();
+                return state.AddedCount;
             }
             finally
             {
-                ArrayPool<DecodedStringSlot>.Shared.Return(stringCache, clearArray: true);
-                ArrayPool<byte>.Shared.Return(recordBuf);
+                ArrayPool<CachedPoolIdSlot>.Shared.Return(nameIdCache, clearArray: true);
+                ArrayPool<CachedContainerIdSlot>.Shared.Return(containerIdCache, clearArray: true);
+                ArrayPool<CompactAssetRecord>.Shared.Return(recordArray);
             }
         }
 
@@ -1943,6 +2244,473 @@ namespace AssetStudio.Indexing
 
             public int GetHashCode((string SerializedFileName, string OriginalPath) obj) =>
                 HashCode.Combine(_comparer.GetHashCode(obj.SerializedFileName), _comparer.GetHashCode(obj.OriginalPath));
+        }
+
+        internal static bool TryStageSidecar(
+            string idxPath,
+            string signatureHash,
+            int schemaVersion,
+            AssetIndexArena arena,
+            bool caseSensitivePaths,
+            out string stagedTempPath,
+            Action<string>? beforeValidateHook = null,
+            int[]? preOrderedArenaIndices = null)
+        {
+            ArgumentNullException.ThrowIfNull(arena);
+            stagedTempPath = string.Empty;
+            if (string.IsNullOrWhiteSpace(idxPath))
+            {
+                return false;
+            }
+
+            var tempPath = CreateUniqueTempSidecarPath(idxPath);
+            var staged = false;
+            byte[]? sourceBuf = null;
+            byte[]? recordBuf = null;
+            byte[]? sigPoolBuf = null;
+            try
+            {
+                var dir = Path.GetDirectoryName(idxPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                var orderedIndices = preOrderedArenaIndices ?? BuildOrderedUniqueArenaIndices(arena);
+                var pairComparer = caseSensitivePaths ? SourcePairComparer.Ordinal : SourcePairComparer.OrdinalIgnoreCase;
+                var sourceIndexByKey = new Dictionary<(string SerializedFileName, string OriginalPath), int>(pairComparer);
+                var sourceEntries = new List<(string SerializedFileName, string OriginalPath)>();
+                int[] sourceIndexByOriginId = Array.Empty<int>();
+
+                arena.ExecuteReadLocked(
+                    (orderedIndices, sourceIndexByKey, sourceEntries),
+                    (view, s) =>
+                    {
+                        var map = new int[view.OriginCount + 1];
+                        Array.Fill(map, -1);
+                        var idxs = s.orderedIndices;
+                        for (var i = 0; i < idxs.Length; i++)
+                        {
+                            var originId = view.GetOriginId(idxs[i]);
+                            if ((uint)originId < (uint)map.Length && map[originId] >= 0)
+                            {
+                                continue;
+                            }
+
+                            var origin = view.GetOriginById(originId);
+                            var key = (origin.SerializedFileName ?? string.Empty, origin.OriginalPath ?? string.Empty);
+                            if (!s.sourceIndexByKey.TryGetValue(key, out var srcIdx))
+                            {
+                                srcIdx = s.sourceEntries.Count;
+                                s.sourceIndexByKey[key] = srcIdx;
+                                s.sourceEntries.Add(key);
+                            }
+
+                            if ((uint)originId < (uint)map.Length)
+                            {
+                                map[originId] = srcIdx;
+                            }
+                        }
+
+                        sourceIndexByOriginId = map;
+                    });
+
+                long sourceFilesOffset = HeaderSize;
+                long sourceFilesLength = (long)sourceEntries.Count * SourceRecordSize;
+                long recordsOffset = sourceFilesOffset + sourceFilesLength;
+                long recordsLength = (long)orderedIndices.Length * AssetRecordSize;
+                long stringPoolOffset = recordsOffset + recordsLength;
+
+                int sigOffset;
+                int sigLength;
+                ulong signatureHash64;
+                long stringPoolLength;
+                long totalFileBytes;
+                MmapIndexHeader finalHeader;
+
+                var normalizedSig = signatureHash ?? string.Empty;
+                var maxSigBytes = Encoding.UTF8.GetMaxByteCount(normalizedSig.Length);
+                if (maxSigBytes <= 128)
+                {
+                    Span<byte> sigStack = stackalloc byte[128];
+                    var written = Encoding.UTF8.GetBytes(normalizedSig.AsSpan(), sigStack);
+                    signatureHash64 = ComputeXxHash64(sigStack.Slice(0, written));
+                }
+                else
+                {
+                    sigPoolBuf = ArrayPool<byte>.Shared.Rent(maxSigBytes);
+                    var written = Encoding.UTF8.GetBytes(normalizedSig.AsSpan(), sigPoolBuf);
+                    signatureHash64 = ComputeXxHash64(sigPoolBuf.AsSpan(0, written));
+                }
+
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, bufferSize: 0, FileOptions.SequentialScan))
+                {
+                    var fileHandle = fs.SafeFileHandle;
+                    const int sourceBatchCapacity = 1024;
+                    const int recordBatchCapacity = 4096;
+
+                    var sourceBatchLen = Math.Min(sourceEntries.Count, sourceBatchCapacity);
+                    var recordBatchLen = Math.Min(orderedIndices.Length, recordBatchCapacity);
+                    if (sourceBatchLen > 0)
+                    {
+                        sourceBuf = ArrayPool<byte>.Shared.Rent(sourceBatchLen * SourceRecordSize);
+                    }
+
+                    if (recordBatchLen > 0)
+                    {
+                        recordBuf = ArrayPool<byte>.Shared.Rent(recordBatchLen * AssetRecordSize);
+                    }
+
+                    var sourceFlushedCount = 0;
+                    var sourceBatchCount = 0;
+                    var recordFlushedCount = 0;
+                    var recordBatchCount = 0;
+                    var anyTableFlushed = false;
+
+                    using (var stringPool = new StreamingStringPoolWriter(fileHandle, stringPoolOffset))
+                    {
+                        if (!stringPool.TryAddDeduplicated(normalizedSig, out sigOffset, out sigLength))
+                        {
+                            return false;
+                        }
+
+                        if (sourceEntries.Count > 0 && sourceBuf != null)
+                        {
+                            for (var i = 0; i < sourceEntries.Count; i++)
+                            {
+                                var (sfn, orig) = sourceEntries[i];
+                                if (!stringPool.TryAddDeduplicated(sfn, out var sfnOff, out var sfnLen)
+                                    || !stringPool.TryAddDeduplicated(orig, out var origOff, out var origLen))
+                                {
+                                    return false;
+                                }
+
+                                var sourceBatch = MemoryMarshal.Cast<byte, CompactSourceFileRecord>(sourceBuf.AsSpan(0, sourceBatchLen * SourceRecordSize));
+                                sourceBatch[sourceBatchCount++] = new CompactSourceFileRecord(sfnOff, sfnLen, origOff, origLen);
+                                if (sourceBatchCount == sourceBatchLen && i + 1 < sourceEntries.Count)
+                                {
+                                    RandomAccess.Write(
+                                        fileHandle,
+                                        sourceBuf.AsSpan(0, sourceBatchCount * SourceRecordSize),
+                                        sourceFilesOffset + (long)sourceFlushedCount * SourceRecordSize);
+                                    sourceFlushedCount += sourceBatchCount;
+                                    sourceBatchCount = 0;
+                                    anyTableFlushed = true;
+                                }
+                            }
+                        }
+
+                        if (orderedIndices.Length > 0 && recordBuf != null)
+                        {
+                            var activeRecordBuf = recordBuf;
+                            var nameMap = new Dictionary<int, (int Offset, int Length)>();
+                            var containerMap = new Dictionary<(int DirId, int LeafId), (int Offset, int Length)>();
+                            var failed = false;
+
+                            for (var start = 0; start < orderedIndices.Length && !failed; start += recordBatchCapacity)
+                            {
+                                var end = Math.Min(orderedIndices.Length, start + recordBatchCapacity);
+                                arena.ExecuteReadLocked(
+                                    (orderedIndices, start, end, sourceIndexByOriginId, stringPool, nameMap, containerMap, activeRecordBuf, recordBatchLen, fileHandle, recordsOffset),
+                                    (view, s) =>
+                                    {
+                                        Span<byte> uidStack = stackalloc byte[256];
+                                        var recordBatch = MemoryMarshal.Cast<byte, CompactAssetRecord>(s.activeRecordBuf.AsSpan(0, s.recordBatchLen * AssetRecordSize));
+                                        for (var i = s.start; i < s.end; i++)
+                                        {
+                                            var idx = s.orderedIndices[i];
+                                            var rec = view.GetCompactRecord(idx);
+                                            var srcIdx = (uint)rec.OriginId < (uint)s.sourceIndexByOriginId.Length
+                                                ? s.sourceIndexByOriginId[rec.OriginId]
+                                                : 0;
+
+                                            int uidOff;
+                                            int uidLen;
+                                            if (view.TryFormatUniqueIdUtf8(idx, uidStack, out var uidWritten))
+                                            {
+                                                if (!s.stringPool.TryAddDirectUtf8(uidStack.Slice(0, uidWritten), out uidOff, out uidLen))
+                                                {
+                                                    failed = true;
+                                                    return;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                var uidStr = view.GetUniqueId(idx);
+                                                if (!s.stringPool.TryAddDirect(uidStr, out uidOff, out uidLen))
+                                                {
+                                                    failed = true;
+                                                    return;
+                                                }
+                                            }
+
+                                            int nameOff;
+                                            int nameLen;
+                                            if (rec.NameId == 0)
+                                            {
+                                                nameOff = 0;
+                                                nameLen = 0;
+                                            }
+                                            else if (s.nameMap.TryGetValue(rec.NameId, out var cachedName))
+                                            {
+                                                nameOff = cachedName.Offset;
+                                                nameLen = cachedName.Length;
+                                            }
+                                            else
+                                            {
+                                                if (!s.stringPool.TryAddDirectUtf8(view.GetUtf8ById(rec.NameId), out nameOff, out nameLen))
+                                                {
+                                                    failed = true;
+                                                    return;
+                                                }
+
+                                                s.nameMap[rec.NameId] = (nameOff, nameLen);
+                                            }
+
+                                            int contOff;
+                                            int contLen;
+                                            if (rec.ContainerDirId == 0 && rec.ContainerLeafId == 0)
+                                            {
+                                                contOff = 0;
+                                                contLen = 0;
+                                            }
+                                            else if (s.containerMap.TryGetValue((rec.ContainerDirId, rec.ContainerLeafId), out var cachedCont))
+                                            {
+                                                contOff = cachedCont.Offset;
+                                                contLen = cachedCont.Length;
+                                            }
+                                            else
+                                            {
+                                                if (!s.stringPool.TryAddTwoPartDirectUtf8(
+                                                    view.GetUtf8ById(rec.ContainerDirId),
+                                                    view.GetUtf8ById(rec.ContainerLeafId),
+                                                    out contOff,
+                                                    out contLen))
+                                                {
+                                                    failed = true;
+                                                    return;
+                                                }
+
+                                                s.containerMap[(rec.ContainerDirId, rec.ContainerLeafId)] = (contOff, contLen);
+                                            }
+
+                                            recordBatch[recordBatchCount++] = new CompactAssetRecord(
+                                                pathId: rec.PathId,
+                                                byteStart: rec.ByteStart,
+                                                byteSize: rec.ByteSize,
+                                                sourceFileIndex: srcIdx,
+                                                classId: (int)rec.ClassId,
+                                                uniqueIdOffset: uidOff,
+                                                uniqueIdLength: uidLen,
+                                                nameOffset: nameOff,
+                                                nameLength: nameLen,
+                                                containerOffset: contOff,
+                                                containerLength: contLen);
+
+                                            if (recordBatchCount == s.recordBatchLen && i + 1 < s.orderedIndices.Length)
+                                            {
+                                                RandomAccess.Write(
+                                                    s.fileHandle,
+                                                    s.activeRecordBuf.AsSpan(0, recordBatchCount * AssetRecordSize),
+                                                    s.recordsOffset + (long)recordFlushedCount * AssetRecordSize);
+                                                recordFlushedCount += recordBatchCount;
+                                                recordBatchCount = 0;
+                                                anyTableFlushed = true;
+                                            }
+                                        }
+                                    });
+                            }
+
+                            if (failed)
+                            {
+                                return false;
+                            }
+                        }
+
+                        stringPoolLength = stringPool.Length;
+                        totalFileBytes = stringPoolOffset + stringPoolLength;
+
+                        Span<byte> headerBytes = stackalloc byte[HeaderSize];
+                        var provisionalHeader = new MmapIndexHeader(
+                            magic: MagicValue,
+                            formatVersion: CurrentFormatVersion,
+                            schemaVersion: schemaVersion,
+                            payloadChecksum: 0UL,
+                            recordCount: orderedIndices.Length,
+                            sourceFileCount: sourceEntries.Count,
+                            sourceFilesOffset: sourceFilesOffset,
+                            sourceFilesLength: sourceFilesLength,
+                            recordsOffset: recordsOffset,
+                            recordsLength: recordsLength,
+                            stringPoolOffset: stringPoolOffset,
+                            stringPoolLength: stringPoolLength,
+                            signatureOffset: sigOffset,
+                            signatureLength: sigLength,
+                            signatureHash64: signatureHash64,
+                            totalFileBytes: totalFileBytes);
+
+                        MemoryMarshal.Write(headerBytes, in provisionalHeader);
+                        var seed = ComputeXxHash64(headerBytes.Slice(0, 16), 0x9E3779B97F4A7C15UL);
+                        var streamHasher = new IncrementalXxHash64(seed);
+                        if (HeaderSize > 24)
+                        {
+                            streamHasher.Append(headerBytes.Slice(24, HeaderSize - 24));
+                        }
+
+                        ulong checksum;
+                        if (!anyTableFlushed && !stringPool.HasFlushed)
+                        {
+                            if (sourceBatchCount > 0 && sourceBuf != null)
+                            {
+                                var sourceSpan = sourceBuf.AsSpan(0, sourceBatchCount * SourceRecordSize);
+                                streamHasher.Append(sourceSpan);
+                                RandomAccess.Write(fileHandle, sourceSpan, sourceFilesOffset);
+                            }
+
+                            if (recordBatchCount > 0 && recordBuf != null)
+                            {
+                                var recordSpan = recordBuf.AsSpan(0, recordBatchCount * AssetRecordSize);
+                                streamHasher.Append(recordSpan);
+                                RandomAccess.Write(fileHandle, recordSpan, recordsOffset);
+                            }
+
+                            var poolSpan = stringPool.BufferedSpan;
+                            if (!poolSpan.IsEmpty)
+                            {
+                                streamHasher.Append(poolSpan);
+                            }
+
+                            stringPool.Flush();
+                            checksum = streamHasher.FinalizeHash();
+                        }
+                        else
+                        {
+                            if (sourceBatchCount > 0 && sourceBuf != null)
+                            {
+                                RandomAccess.Write(
+                                    fileHandle,
+                                    sourceBuf.AsSpan(0, sourceBatchCount * SourceRecordSize),
+                                    sourceFilesOffset + (long)sourceFlushedCount * SourceRecordSize);
+                            }
+
+                            if (recordBatchCount > 0 && recordBuf != null)
+                            {
+                                RandomAccess.Write(
+                                    fileHandle,
+                                    recordBuf.AsSpan(0, recordBatchCount * AssetRecordSize),
+                                    recordsOffset + (long)recordFlushedCount * AssetRecordSize);
+                            }
+
+                            stringPool.Flush();
+                            if (RandomAccess.GetLength(fileHandle) != totalFileBytes)
+                            {
+                                return false;
+                            }
+
+                            var hashChunk = ArrayPool<byte>.Shared.Rent(SequentialChecksumChunkBytes);
+                            try
+                            {
+                                long readOffset = HeaderSize;
+                                long remaining = totalFileBytes - HeaderSize;
+                                while (remaining > 0)
+                                {
+                                    int toRead = (int)Math.Min(hashChunk.Length, remaining);
+                                    int read = RandomAccess.Read(fileHandle, hashChunk.AsSpan(0, toRead), readOffset);
+                                    if (read <= 0)
+                                    {
+                                        return false;
+                                    }
+
+                                    streamHasher.Append(hashChunk.AsSpan(0, read));
+                                    readOffset += read;
+                                    remaining -= read;
+                                }
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(hashChunk);
+                            }
+
+                            checksum = streamHasher.FinalizeHash();
+                        }
+
+                        finalHeader = new MmapIndexHeader(
+                            magic: MagicValue,
+                            formatVersion: CurrentFormatVersion,
+                            schemaVersion: schemaVersion,
+                            payloadChecksum: checksum,
+                            recordCount: orderedIndices.Length,
+                            sourceFileCount: sourceEntries.Count,
+                            sourceFilesOffset: sourceFilesOffset,
+                            sourceFilesLength: sourceFilesLength,
+                            recordsOffset: recordsOffset,
+                            recordsLength: recordsLength,
+                            stringPoolOffset: stringPoolOffset,
+                            stringPoolLength: stringPoolLength,
+                            signatureOffset: sigOffset,
+                            signatureLength: sigLength,
+                            signatureHash64: signatureHash64,
+                            totalFileBytes: totalFileBytes);
+
+                        MemoryMarshal.Write(headerBytes, in finalHeader);
+                        RandomAccess.Write(fileHandle, headerBytes, 0);
+                        if (RandomAccess.GetLength(fileHandle) != totalFileBytes)
+                        {
+                            return false;
+                        }
+                    }
+
+                    fs.Flush(flushToDisk: true);
+                }
+
+                if (beforeValidateHook != null)
+                {
+                    beforeValidateHook(tempPath);
+                    if (!ValidateFileImage(tempPath, normalizedSig, schemaVersion, out _))
+                    {
+                        Logger.Warning($"Staged mmap .idx sidecar failed pre-publish validation: '{tempPath}'");
+                        TryDeleteFileQuietly(tempPath);
+                        return false;
+                    }
+                }
+                else if (!ValidateHeaderLayout(in finalHeader, totalFileBytes, normalizedSig, schemaVersion))
+                {
+                    Logger.Warning($"Staged mmap .idx sidecar failed in-process header validation: '{tempPath}'");
+                    TryDeleteFileQuietly(tempPath);
+                    return false;
+                }
+
+                stagedTempPath = tempPath;
+                staged = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to stage mmap .idx sidecar '{idxPath}': {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                if (sourceBuf != null)
+                {
+                    ArrayPool<byte>.Shared.Return(sourceBuf);
+                }
+
+                if (recordBuf != null)
+                {
+                    ArrayPool<byte>.Shared.Return(recordBuf);
+                }
+
+                if (sigPoolBuf != null)
+                {
+                    ArrayPool<byte>.Shared.Return(sigPoolBuf);
+                }
+
+                if (!staged)
+                {
+                    TryDeleteFileQuietly(tempPath);
+                }
+            }
         }
 
         internal static bool TryStageSidecar(
@@ -3236,6 +4004,215 @@ namespace AssetStudio.Indexing
             return XxHash64.Compute(data, seed);
         }
 
+        internal static int[] BuildOrderedUniqueArenaIndices(AssetIndexArena arena)
+        {
+            ArgumentNullException.ThrowIfNull(arena);
+            int[] result = Array.Empty<int>();
+            arena.ExecuteReadLocked(0, (view, _) =>
+            {
+                int count = view.Count;
+                if (count == 0)
+                {
+                    result = Array.Empty<int>();
+                    return;
+                }
+
+                var indices = new int[count];
+                for (int i = 0; i < count; i++)
+                {
+                    indices[i] = i;
+                }
+
+                if (count > 1)
+                {
+                    int depthLimit = 2 * BitOperations.Log2((uint)count);
+                    IntroSortArenaIndices(in view, indices, 0, count - 1, depthLimit);
+
+                    int write = 0;
+                    for (int read = 1; read < count; read++)
+                    {
+                        if (CompareArenaUniqueId(in view, indices[write], indices[read]) == 0)
+                        {
+                            indices[write] = indices[read];
+                        }
+                        else
+                        {
+                            indices[++write] = indices[read];
+                        }
+                    }
+
+                    int uniqueCount = write + 1;
+                    if (uniqueCount < count)
+                    {
+                        Array.Resize(ref indices, uniqueCount);
+                    }
+                }
+
+                result = indices;
+            });
+
+            return result;
+        }
+
+        private static void IntroSortArenaIndices(
+            in AssetIndexArena.ArenaReadView view,
+            int[] indices,
+            int lo,
+            int hi,
+            int depthLimit)
+        {
+            while (hi - lo > 16)
+            {
+                if (depthLimit == 0)
+                {
+                    HeapSortArenaIndices(in view, indices, lo, hi);
+                    return;
+                }
+
+                depthLimit--;
+                int mid = lo + ((hi - lo) >> 1);
+                if (CompareArenaEntry(in view, indices[mid], indices[lo]) < 0) (indices[lo], indices[mid]) = (indices[mid], indices[lo]);
+                if (CompareArenaEntry(in view, indices[hi], indices[lo]) < 0) (indices[lo], indices[hi]) = (indices[hi], indices[lo]);
+                if (CompareArenaEntry(in view, indices[hi], indices[mid]) < 0) (indices[mid], indices[hi]) = (indices[hi], indices[mid]);
+
+                int pivot = indices[mid];
+                int i = lo;
+                int j = hi;
+                while (true)
+                {
+                    while (CompareArenaEntry(in view, indices[i], pivot) < 0) i++;
+                    while (CompareArenaEntry(in view, indices[j], pivot) > 0) j--;
+                    if (i >= j) break;
+                    (indices[i], indices[j]) = (indices[j], indices[i]);
+                    i++;
+                    j--;
+                }
+
+                if (j - lo < hi - j)
+                {
+                    IntroSortArenaIndices(in view, indices, lo, j, depthLimit);
+                    lo = j + 1;
+                }
+                else
+                {
+                    IntroSortArenaIndices(in view, indices, j + 1, hi, depthLimit);
+                    hi = j;
+                }
+            }
+
+            for (int i = lo + 1; i <= hi; i++)
+            {
+                int key = indices[i];
+                int j = i - 1;
+                while (j >= lo && CompareArenaEntry(in view, indices[j], key) > 0)
+                {
+                    indices[j + 1] = indices[j];
+                    j--;
+                }
+
+                indices[j + 1] = key;
+            }
+        }
+
+        private static void HeapSortArenaIndices(
+            in AssetIndexArena.ArenaReadView view,
+            int[] indices,
+            int lo,
+            int hi)
+        {
+            int n = hi - lo + 1;
+            for (int i = n / 2 - 1; i >= 0; i--)
+            {
+                SiftDownArena(in view, indices, lo, i, n);
+            }
+
+            for (int i = n - 1; i > 0; i--)
+            {
+                (indices[lo], indices[lo + i]) = (indices[lo + i], indices[lo]);
+                SiftDownArena(in view, indices, lo, 0, i);
+            }
+        }
+
+        private static void SiftDownArena(
+            in AssetIndexArena.ArenaReadView view,
+            int[] indices,
+            int lo,
+            int root,
+            int count)
+        {
+            while (true)
+            {
+                int child = root * 2 + 1;
+                if (child >= count) break;
+                if (child + 1 < count && CompareArenaEntry(in view, indices[lo + child], indices[lo + child + 1]) < 0)
+                {
+                    child++;
+                }
+
+                if (CompareArenaEntry(in view, indices[lo + root], indices[lo + child]) >= 0) break;
+                (indices[lo + root], indices[lo + child]) = (indices[lo + child], indices[lo + root]);
+                root = child;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int CompareArenaEntry(in AssetIndexArena.ArenaReadView view, int leftIndex, int rightIndex)
+        {
+            int cmp = CompareArenaUniqueId(in view, leftIndex, rightIndex);
+            return cmp != 0 ? cmp : leftIndex.CompareTo(rightIndex);
+        }
+
+        private static int CompareArenaUniqueId(in AssetIndexArena.ArenaReadView view, int leftIndex, int rightIndex)
+        {
+            if (leftIndex == rightIndex)
+            {
+                return 0;
+            }
+
+            Span<byte> leftBuf = stackalloc byte[256];
+            Span<byte> rightBuf = stackalloc byte[256];
+            if (view.TryFormatUniqueIdUtf8(leftIndex, leftBuf, out int leftWritten)
+                && view.TryFormatUniqueIdUtf8(rightIndex, rightBuf, out int rightWritten))
+            {
+                ReadOnlySpan<byte> leftUtf8 = leftBuf.Slice(0, leftWritten);
+                ReadOnlySpan<byte> rightUtf8 = rightBuf.Slice(0, rightWritten);
+                if (leftUtf8.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0
+                    && rightUtf8.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
+                {
+                    return leftUtf8.SequenceCompareTo(rightUtf8);
+                }
+
+                return CompareUtf8AsOrdinalUtf16(leftUtf8, rightUtf8);
+            }
+
+            return string.CompareOrdinal(view.GetUniqueId(leftIndex), view.GetUniqueId(rightIndex));
+        }
+
+        private static int CompareUtf8AsOrdinalUtf16(ReadOnlySpan<byte> leftUtf8, ReadOnlySpan<byte> rightUtf8)
+        {
+            char[]? rentedLeft = null;
+            char[]? rentedRight = null;
+            Span<char> leftStack = stackalloc char[256];
+            Span<char> rightStack = stackalloc char[256];
+            try
+            {
+                Span<char> leftChars = leftUtf8.Length <= leftStack.Length
+                    ? leftStack
+                    : (rentedLeft = ArrayPool<char>.Shared.Rent(leftUtf8.Length));
+                Span<char> rightChars = rightUtf8.Length <= rightStack.Length
+                    ? rightStack
+                    : (rentedRight = ArrayPool<char>.Shared.Rent(rightUtf8.Length));
+                int leftLen = Encoding.UTF8.GetChars(leftUtf8, leftChars);
+                int rightLen = Encoding.UTF8.GetChars(rightUtf8, rightChars);
+                return leftChars.Slice(0, leftLen).SequenceCompareTo(rightChars.Slice(0, rightLen));
+            }
+            finally
+            {
+                if (rentedLeft != null) ArrayPool<char>.Shared.Return(rentedLeft);
+                if (rentedRight != null) ArrayPool<char>.Shared.Return(rentedRight);
+            }
+        }
+
         internal static List<AssetHandle> NormalizeAndDeduplicateHandles(IReadOnlyCollection<AssetHandle> handles)
         {
             if (handles == null || handles.Count == 0)
@@ -3333,6 +4310,124 @@ namespace AssetStudio.Indexing
 
                 _internMap[value] = (offset, length);
                 return true;
+            }
+
+            public bool TryAddDirectUtf8(ReadOnlySpan<byte> utf8, out int offset, out int length)
+            {
+                if (utf8.IsEmpty)
+                {
+                    offset = 0;
+                    length = 0;
+                    return true;
+                }
+
+                int byteLen = utf8.Length;
+                if (_length > int.MaxValue - byteLen)
+                {
+                    offset = 0;
+                    length = 0;
+                    return false;
+                }
+
+                if (byteLen <= _writeBuffer.Length - _bufferPos)
+                {
+                    utf8.CopyTo(_writeBuffer.AsSpan(_bufferPos));
+                    offset = (int)_length;
+                    length = byteLen;
+                    _bufferPos += byteLen;
+                    _length += byteLen;
+                    return true;
+                }
+
+                if (byteLen <= _writeBuffer.Length)
+                {
+                    FlushBuffer();
+                    utf8.CopyTo(_writeBuffer);
+                    offset = (int)_length;
+                    length = byteLen;
+                    _bufferPos = byteLen;
+                    _length += byteLen;
+                    return true;
+                }
+
+                FlushBuffer();
+                RandomAccess.Write(_fileHandle, utf8, _baseOffset + _flushedLength);
+                _flushedLength += byteLen;
+                _hasFlushed = true;
+                offset = (int)_length;
+                length = byteLen;
+                _length += byteLen;
+                return true;
+            }
+
+            public bool TryAddTwoPartDirectUtf8(ReadOnlySpan<byte> part1, ReadOnlySpan<byte> part2, out int offset, out int length)
+            {
+                if (part1.IsEmpty)
+                {
+                    return TryAddDirectUtf8(part2, out offset, out length);
+                }
+
+                if (part2.IsEmpty)
+                {
+                    return TryAddDirectUtf8(part1, out offset, out length);
+                }
+
+                if (part1.Length > int.MaxValue - part2.Length)
+                {
+                    offset = 0;
+                    length = 0;
+                    return false;
+                }
+
+                int totalLen = part1.Length + part2.Length;
+                if (_length > int.MaxValue - totalLen)
+                {
+                    offset = 0;
+                    length = 0;
+                    return false;
+                }
+
+                if (totalLen <= _writeBuffer.Length - _bufferPos)
+                {
+                    part1.CopyTo(_writeBuffer.AsSpan(_bufferPos));
+                    part2.CopyTo(_writeBuffer.AsSpan(_bufferPos + part1.Length));
+                    offset = (int)_length;
+                    length = totalLen;
+                    _bufferPos += totalLen;
+                    _length += totalLen;
+                    return true;
+                }
+
+                if (totalLen <= _writeBuffer.Length)
+                {
+                    FlushBuffer();
+                    part1.CopyTo(_writeBuffer);
+                    part2.CopyTo(_writeBuffer.AsSpan(part1.Length));
+                    offset = (int)_length;
+                    length = totalLen;
+                    _bufferPos = totalLen;
+                    _length += totalLen;
+                    return true;
+                }
+
+                FlushBuffer();
+                var largeBuffer = ArrayPool<byte>.Shared.Rent(totalLen);
+                try
+                {
+                    part1.CopyTo(largeBuffer);
+                    part2.CopyTo(largeBuffer.AsSpan(part1.Length));
+                    RandomAccess.Write(_fileHandle, largeBuffer.AsSpan(0, totalLen), _baseOffset + _flushedLength);
+                    _flushedLength += totalLen;
+                    _hasFlushed = true;
+                    offset = (int)_length;
+                    length = totalLen;
+                    _length += totalLen;
+                    return true;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(largeBuffer);
+                }
             }
 
             public bool TryAddDirect(string value, out int offset, out int length)

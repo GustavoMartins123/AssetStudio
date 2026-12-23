@@ -49,7 +49,13 @@ public static class TypeTreeSchemaUseCases
 
     public static TypeTree? ResolveObjectTypeTree(string filePath, string schemaPath, string? serializedEntryName, long pathId)
     {
-        using var probeManager = new AssetsManager();
+        using var probeManager = new AssetsManager
+        {
+            AutoLoadExternalDependencies = false,
+            AutoLoadCatalogDependencies = false,
+            ReportInputFailures = false,
+            LazyLoading = true
+        };
         probeManager.LoadExternalTypeTreeSchema(Path.GetFullPath(schemaPath));
         probeManager.LoadFiles(filePath);
         return FindObjectTypeTree(probeManager, serializedEntryName, pathId);

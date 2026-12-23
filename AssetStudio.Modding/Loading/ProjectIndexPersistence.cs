@@ -28,10 +28,11 @@ namespace AssetStudio.Modding
             {
                 var signature = sqliteCache.GetFolderSignature(scanResult);
                 var unityVersion = assetsManager.SpecifyUnityVersion;
-                var rawHandles = handlesOverride ?? assetsManager.ProjectIndex.GetHandles();
-                // Materialize once so ProjectIndex.GetHandles() does not allocate millions of handles twice
-                // across SaveIndexCache and DiscoverAndPersistScenesAndExternals.
-                var materializedHandles = rawHandles as IReadOnlyList<AssetHandle> ?? rawHandles.ToList();
+                IReadOnlyList<AssetHandle>? materializedHandles = null;
+                if (handlesOverride != null)
+                {
+                    materializedHandles = handlesOverride as IReadOnlyList<AssetHandle> ?? handlesOverride.ToList();
+                }
                 PublishDatabaseWriteProgress(
                     sqliteCache,
                     folderPath,
@@ -58,16 +59,25 @@ namespace AssetStudio.Modding
                         showProgressPanel);
                 }
 
-                // Fold the terminal "completed" state into the same ACID SQLite commit transaction.
-                var saved = sqliteCache.SaveIndexCache(
-                    folderPath,
-                    signature,
-                    scanResult,
-                    unityVersion,
-                    materializedHandles,
-                    preserveSemanticRelations,
-                    ReportSaveProgress,
-                    markIndexingCompleted: true);
+                var saved = materializedHandles != null
+                    ? sqliteCache.SaveIndexCache(
+                        folderPath,
+                        signature,
+                        scanResult,
+                        unityVersion,
+                        materializedHandles,
+                        preserveSemanticRelations,
+                        ReportSaveProgress,
+                        markIndexingCompleted: true)
+                    : sqliteCache.SaveIndexCache(
+                        folderPath,
+                        signature,
+                        scanResult,
+                        unityVersion,
+                        assetsManager.ProjectIndex.Arena,
+                        preserveSemanticRelations,
+                        ReportSaveProgress,
+                        markIndexingCompleted: true);
 
                 if (saved)
                 {
@@ -135,18 +145,12 @@ namespace AssetStudio.Modding
             {
                 var signature = sqliteCache.GetFolderSignature(scanResult);
                 var unityVersion = assetsManager.SpecifyUnityVersion;
-                var rawHandles = assetsManager.ProjectIndex.GetHandles();
-                var allMergedHandles = rawHandles as IReadOnlyList<AssetHandle> ?? rawHandles.ToList();
 
-                IReadOnlyCollection<AssetHandle> updatedHandles;
-                if (reindexedFilePaths == null || reindexedFilePaths.Count == 0)
-                {
-                    updatedHandles = Array.Empty<AssetHandle>();
-                }
-                else
+                HashSet<string>? reindexedSet = null;
+                if (reindexedFilePaths != null && reindexedFilePaths.Count > 0)
                 {
                     var pathComparer = sqliteCache.CaseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
-                    var reindexedSet = new HashSet<string>(pathComparer);
+                    reindexedSet = new HashSet<string>(pathComparer);
                     foreach (var p in reindexedFilePaths)
                     {
                         if (!string.IsNullOrWhiteSpace(p))
@@ -158,23 +162,9 @@ namespace AssetStudio.Modding
                             }
                             catch
                             {
-                                // Keep raw path when Path.GetFullPath cannot normalize synthetic test paths.
                             }
                         }
                     }
-
-                    var filtered = new List<AssetHandle>();
-                    for (var i = 0; i < allMergedHandles.Count; i++)
-                    {
-                        var h = allMergedHandles[i];
-                        var orig = h?.OriginalPath;
-                        if (!string.IsNullOrEmpty(orig) && reindexedSet.Contains(orig))
-                        {
-                            filtered.Add(h!);
-                        }
-                    }
-
-                    updatedHandles = filtered;
                 }
 
                 PublishDatabaseWriteProgress(
@@ -183,7 +173,7 @@ namespace AssetStudio.Modding
                     scanResult,
                     "saving_index",
                     0,
-                    Math.Max(1, updatedHandles.Count + deltaPlan.DirtySourceFileIds.Count + 2),
+                    Math.Max(1, deltaPlan.DirtySourceFileIds.Count + 2),
                     "Saving incremental index delta",
                     persist: false,
                     showProgressPanel);
@@ -209,14 +199,14 @@ namespace AssetStudio.Modding
                     scanResult,
                     unityVersion,
                     deltaPlan,
-                    updatedHandles,
-                    allMergedHandles,
+                    reindexedSet,
+                    assetsManager.ProjectIndex.Arena,
                     markIndexingCompleted: true,
                     progress: ReportSaveProgress);
 
                 if (saved)
                 {
-                    if (updatedHandles.Count > 0)
+                    if (reindexedSet != null && reindexedSet.Count > 0)
                     {
                         try
                         {
@@ -225,7 +215,7 @@ namespace AssetStudio.Modding
                                 assetsManager,
                                 folderPath,
                                 signature,
-                                allMergedHandles);
+                                handles: null);
                         }
                         catch (Exception ex)
                         {

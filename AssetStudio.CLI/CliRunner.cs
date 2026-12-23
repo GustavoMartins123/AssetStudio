@@ -1452,33 +1452,108 @@ namespace AssetStudio.CLI
         {
             var searchText = filter?.Trim();
             var textFilter = AssetListQuery.TextFilter.Create(searchText);
-            var singleType = types?.Count == 1 ? (ClassIDType?)types.Single() : null;
-            foreach (var (handle, ordinal) in ProjectLoadingService.EnumerateAssetHandles(assetsManager, singleType, pathId, cancellationToken))
+            var arena = assetsManager.ProjectIndex.Arena;
+            var ordinal = 0;
+
+            var orderedFiles = assetsManager.SnapshotAssetsFiles()
+                .OrderBy(static file => file.originalPath ?? file.fullName, StringComparer.Ordinal)
+                .ThenBy(static file => file.fullName, StringComparer.Ordinal)
+                .ThenBy(static file => file.fileName, StringComparer.Ordinal);
+
+            foreach (var file in orderedFiles)
             {
-                if ((types != null && !types.Contains(handle.Type))
-                    || (!displayAll && !ProjectLoadingService.IsLazyExportableType(handle.Type))
-                    || (fileFilter != null && !MatchesFileFilter(handle.SerializedFileName, handle.OriginalPath, fileFilter)))
+                cancellationToken.ThrowIfCancellationRequested();
+                if (fileFilter != null && !MatchesFileFilter(file.fileName ?? string.Empty, file.originalPath, fileFilter))
                 {
+                    ordinal += file.m_Objects.Count;
                     continue;
                 }
 
-                AssetItem item;
-                try
-                {
-                    item = ProjectLoadingService.CreateAssetItem(handle, ordinal, includeFullSize);
-                }
-                catch (Exception ex) when (onPresentationError != null && ex is not OperationCanceledException)
-                {
-                    onPresentationError(handle, ex);
-                    continue;
-                }
+                var origin = AssetHandleOrigin.Intern(file);
+                var sfName = file.fileName ?? string.Empty;
+                var sfNameMatchesSearch = textFilter != null
+                    && !string.IsNullOrEmpty(searchText)
+                    && sfName.Contains(searchText, StringComparison.OrdinalIgnoreCase);
 
-                if (textFilter == null || textFilter.Matches(item)
-                    || handle.SerializedFileName.Contains(searchText!, StringComparison.OrdinalIgnoreCase))
+                foreach (var info in file.m_Objects)
                 {
-                    yield return item;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var index = ordinal++;
+                    if (pathId.HasValue && info.m_PathID != pathId.Value)
+                    {
+                        continue;
+                    }
+
+                    var assetType = ClassIDTypeHelper.FromClassId(info.classID);
+                    if ((types != null && !types.Contains(assetType))
+                        || (!displayAll && !ProjectLoadingService.IsLazyExportableType(assetType)))
+                    {
+                        continue;
+                    }
+
+                    var key = new AssetHandleKey(origin.KeyOriginId, info.m_PathID);
+                    if (!arena.TryGetIndex(key, out int arenaIndex))
+                    {
+                        continue;
+                    }
+
+                    if (textFilter != null && !sfNameMatchesSearch && CanPreFilterNameFromArena(assetType))
+                    {
+                        bool preMatched = arena.ExecuteReadLocked(
+                            (ArenaIndex: arenaIndex, Type: assetType, PathId: info.m_PathID, Filter: textFilter),
+                            static (view, state) =>
+                            {
+                                var nameUtf8 = view.GetNameUtf8(state.ArenaIndex);
+                                if (IsUnnamedPlaceholderUtf8(nameUtf8, state.Type, state.PathId))
+                                {
+                                    return true;
+                                }
+
+                                return state.Filter.Matches(view, state.ArenaIndex, state.Type);
+                            });
+                        if (!preMatched)
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (!arena.TryGetHandleByKey(key, out var handle) || handle == null)
+                    {
+                        continue;
+                    }
+
+                    AssetItem item;
+                    try
+                    {
+                        item = ProjectLoadingService.CreateAssetItem(handle, index, includeFullSize);
+                    }
+                    catch (Exception ex) when (onPresentationError != null && ex is not OperationCanceledException)
+                    {
+                        onPresentationError(handle, ex);
+                        continue;
+                    }
+
+                    if (textFilter == null || textFilter.Matches(item) || sfNameMatchesSearch)
+                    {
+                        yield return item;
+                    }
                 }
             }
+        }
+
+        private static bool CanPreFilterNameFromArena(ClassIDType type) =>
+            type is not ClassIDType.Animator and not ClassIDType.VideoPlayer and not ClassIDType.Shader;
+
+        private static bool IsUnnamedPlaceholderUtf8(ReadOnlySpan<byte> nameUtf8, ClassIDType type, long pathId)
+        {
+            if (nameUtf8.IsEmpty)
+            {
+                return true;
+            }
+
+            Span<byte> buf = stackalloc byte[128];
+            return System.Text.Unicode.Utf8.TryWrite(buf, CultureInfo.InvariantCulture, $"Unnamed_{AssetItem.GetCachedTypeString(type)}_{pathId}", out int length)
+                && nameUtf8.SequenceEqual(buf[..length]);
         }
 
         private static bool MatchesFileFilter(string serializedFileName, string? originalPath, string fileFilter) =>

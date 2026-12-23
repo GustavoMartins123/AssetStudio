@@ -302,7 +302,8 @@ namespace AssetStudio.CLI
                     out var loadExit,
                     out var failedInputs,
                     out var failedDiagnostics,
-                    followFileDependencies: inputs.Count == 1))
+                    followFileDependencies: inputs.Count == 1,
+                    lazyLoading: false))
                 {
                     sw.Stop();
                     WriteFailureManifest(manifestPath, "deps", startedUtc, sw.ElapsedMilliseconds, loadExit, optionsMap, failedInputs, failedDiagnostics, stderr);
@@ -745,7 +746,8 @@ namespace AssetStudio.CLI
                     out var batch,
                     out var loadExit,
                     out var failedInputs,
-                    out var failedDiagnostics))
+                    out var failedDiagnostics,
+                    lazyLoading: false))
                 {
                     sw.Stop();
                     WriteFailureManifest(manifestPath, "impact", startedUtc, sw.ElapsedMilliseconds, loadExit, optionsMap, failedInputs, failedDiagnostics, stderr);

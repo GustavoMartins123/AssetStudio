@@ -1263,7 +1263,7 @@ namespace AssetStudio.Analysis
                     {
                         parsedObj = existingObj;
                     }
-                    else
+                    else if (RequiresFullObjectForSnapshot(type, sf))
                     {
                         try
                         {
@@ -1276,7 +1276,7 @@ namespace AssetStudio.Analysis
                         }
                     }
 
-                    var name = ResolveObjectName(parsedObj, objectReader);
+                    var name = ResolveObjectName(parsedObj, type, objectReader);
                     containerMap.TryGetValue(info.m_PathID, out var containerPath);
                     containerPath ??= string.Empty;
 
@@ -1435,7 +1435,15 @@ namespace AssetStudio.Analysis
             return ContainsForbiddenAbsoluteOrTraversalMarkers(normalized) ? string.Empty : normalized;
         }
 
-        private static string ResolveObjectName(Object? obj, ObjectReader reader)
+        private static bool RequiresFullObjectForSnapshot(ClassIDType type, SerializedFile sf) =>
+            MayHaveExternalStreamedResource(type, sf)
+            || type is ClassIDType.TextAsset
+                or ClassIDType.Material
+                or ClassIDType.Sprite
+                or ClassIDType.AnimationClip
+                or ClassIDType.GameObject;
+
+        private static string ResolveObjectName(Object? obj, ClassIDType type, ObjectReader reader)
         {
             if (obj is Shader shader)
             {
@@ -1462,13 +1470,20 @@ namespace AssetStudio.Analysis
                 return mb.m_Name ?? string.Empty;
             }
 
-            if (obj is ResourceManager)
+            if (obj is ResourceManager || type == ClassIDType.ResourceManager)
             {
                 return "ResourceManager";
             }
 
             try
             {
+                if (type == ClassIDType.Shader)
+                {
+                    reader.Reset();
+                    return Shader.ReadDisplayName(reader) ?? string.Empty;
+                }
+
+                reader.Reset();
                 return AssetHandle.TryReadObjectName(reader) ?? string.Empty;
             }
             catch
@@ -1483,6 +1498,13 @@ namespace AssetStudio.Analysis
             AppendField(hash, "struct-v1");
             AppendField(hash, ((int)type).ToString(CultureInfo.InvariantCulture));
             AppendField(hash, type.ToString());
+
+            if (type == ClassIDType.MonoBehaviour)
+            {
+                AppendField(hash, "MonoBehaviour");
+                AppendSerializedTypeSchema(hash, info.serializedType, includeByteSizeFallback: true, info.byteSize);
+                return Convert.ToHexStringLower(hash.GetHashAndReset());
+            }
 
             switch (obj)
             {

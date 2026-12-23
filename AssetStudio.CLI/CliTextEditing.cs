@@ -206,7 +206,7 @@ internal static class CliTextEditing
             AutoLoadExternalDependencies = false,
             AutoLoadCatalogDependencies = false,
             ReportInputFailures = false,
-            LazyLoading = false
+            LazyLoading = true
         };
         manager.LoadFiles(new string?[] { split?.LogicalPath ?? fullInput }, token);
 
@@ -223,27 +223,52 @@ internal static class CliTextEditing
         if (needsNameLookup)
         {
             string needle = requestedName!.Trim();
-            var exactMatches = new List<(SerializedFile File, TextAsset Asset)>();
-            var stemMatches = new List<(SerializedFile File, TextAsset Asset)>();
+            var exactMatches = new List<(SerializedFile File, long PathId, string Name)>();
+            var stemMatches = new List<(SerializedFile File, long PathId, string Name)>();
 
             foreach (SerializedFile sf in files)
             {
                 token.ThrowIfCancellationRequested();
-                foreach (TextAsset textAsset in sf.Objects.OfType<TextAsset>())
+                using var localReader = sf.reader?.Clone();
+                for (int i = 0; i < sf.m_Objects.Count; i++)
                 {
-                    string assetName = textAsset.m_Name ?? string.Empty;
+                    if ((i & 0x3FF) == 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                    }
+
+                    ObjectInfo info = sf.m_Objects[i];
+                    if (ClassIDTypeHelper.FromClassId(info.classID) != ClassIDType.TextAsset)
+                    {
+                        continue;
+                    }
+
+                    string assetName;
+                    if (sf.TryGetObject(info.m_PathID, out var loadedObj) && loadedObj is TextAsset loadedText)
+                    {
+                        assetName = loadedText.m_Name ?? string.Empty;
+                    }
+                    else if (localReader != null)
+                    {
+                        assetName = AssetHandle.TryReadObjectName(new ObjectReader(localReader, sf, info)) ?? string.Empty;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
                     if (string.Equals(assetName, needle, StringComparison.OrdinalIgnoreCase))
                     {
-                        exactMatches.Add((sf, textAsset));
+                        exactMatches.Add((sf, info.m_PathID, assetName));
                     }
                     else if (string.Equals(Path.GetFileNameWithoutExtension(assetName), needle, StringComparison.OrdinalIgnoreCase))
                     {
-                        stemMatches.Add((sf, textAsset));
+                        stemMatches.Add((sf, info.m_PathID, assetName));
                     }
                 }
             }
 
-            List<(SerializedFile File, TextAsset Asset)> matches = exactMatches.Count > 0 ? exactMatches : stemMatches;
+            List<(SerializedFile File, long PathId, string Name)> matches = exactMatches.Count > 0 ? exactMatches : stemMatches;
             if (matches.Count == 0)
             {
                 throw new InvalidDataException($"No TextAsset named '{needle}' was found in '{Path.GetFileName(fullInput)}'.");
@@ -251,7 +276,7 @@ internal static class CliTextEditing
 
             if (matches.Count > 1)
             {
-                string candidates = string.Join(", ", matches.Select(static m => $"{m.File.fileName}#{m.Asset.m_PathID}"));
+                string candidates = string.Join(", ", matches.Select(static m => $"{m.File.fileName}#{m.PathId}"));
                 throw new InvalidDataException(
                     $"Multiple TextAssets match name '{needle}' ({candidates}); specify --entry and/or --path-id to disambiguate.");
             }
@@ -260,7 +285,7 @@ internal static class CliTextEditing
             string? resolvedEntry = !string.IsNullOrWhiteSpace(requestedEntry)
                 ? requestedEntry
                 : (isBundle ? ResolveBundleDirectoryEntryPath(split?.LogicalPath ?? fullInput, match.File.fileName) : null);
-            return (match.Asset.m_PathID, resolvedEntry, match.Asset.m_Name);
+            return (match.PathId, resolvedEntry, match.Name);
         }
 
         // Bundle input with PathID and omitted --entry: resolve unique containing SerializedFile entry.
