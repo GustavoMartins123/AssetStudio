@@ -1614,6 +1614,11 @@ namespace AssetStudio.Indexing
                             dbRemovedArtifacts += delCmd.ExecuteNonQuery();
                         }
 
+                        if (externalToRemove.Count > 0)
+                        {
+                            externalToRemove = FilterUnreferencedExternalPaths(conn, tx, externalToRemove);
+                        }
+
                         tx.Commit();
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1937,6 +1942,11 @@ namespace AssetStudio.Indexing
                                 }
                             }
 
+                            if (externalToRemove.Count > 0)
+                            {
+                                externalToRemove = FilterUnreferencedExternalPaths(conn, tx, externalToRemove);
+                            }
+
                             tx.Commit();
                         }
                         catch
@@ -2014,6 +2024,79 @@ namespace AssetStudio.Indexing
         // =========================================================================
         // Internal Helpers
         // =========================================================================
+
+        private static List<string> FilterUnreferencedExternalPaths(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            List<string> candidatePaths)
+        {
+            var uniquePaths = new HashSet<string>(
+                candidatePaths.Where(static p => !string.IsNullOrWhiteSpace(p)),
+                OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+            var unreferenced = new List<string>(uniquePaths.Count);
+            if (uniquePaths.Count == 0)
+            {
+                return unreferenced;
+            }
+
+            bool hasPreviewTable = TableExists(conn, tx, "PreviewCacheEntries");
+            bool hasArtifactTable = TableExists(conn, tx, "CacheArtifactEntries");
+            string collationClause = OperatingSystem.IsLinux() ? string.Empty : " COLLATE NOCASE";
+
+            SqliteCommand? previewRefCmd = null;
+            SqliteParameter? previewPathParam = null;
+            SqliteCommand? artifactRefCmd = null;
+            SqliteParameter? artifactPathParam = null;
+
+            try
+            {
+                if (hasPreviewTable)
+                {
+                    previewRefCmd = conn.CreateCommand();
+                    previewRefCmd.Transaction = tx;
+                    previewRefCmd.CommandText = $"SELECT COUNT(*) FROM PreviewCacheEntries WHERE PayloadPath = @path{collationClause};";
+                    previewPathParam = previewRefCmd.Parameters.Add("@path", SqliteType.Text);
+                    previewRefCmd.Prepare();
+                }
+
+                if (hasArtifactTable)
+                {
+                    artifactRefCmd = conn.CreateCommand();
+                    artifactRefCmd.Transaction = tx;
+                    artifactRefCmd.CommandText = $"SELECT COUNT(*) FROM CacheArtifactEntries WHERE PayloadPath = @path{collationClause};";
+                    artifactPathParam = artifactRefCmd.Parameters.Add("@path", SqliteType.Text);
+                    artifactRefCmd.Prepare();
+                }
+
+                foreach (var path in uniquePaths)
+                {
+                    long refCount = 0;
+                    if (previewRefCmd != null && previewPathParam != null)
+                    {
+                        previewPathParam.Value = path;
+                        refCount += Convert.ToInt64(previewRefCmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
+                    }
+
+                    if (refCount == 0 && artifactRefCmd != null && artifactPathParam != null)
+                    {
+                        artifactPathParam.Value = path;
+                        refCount += Convert.ToInt64(artifactRefCmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
+                    }
+
+                    if (refCount == 0)
+                    {
+                        unreferenced.Add(path);
+                    }
+                }
+            }
+            finally
+            {
+                previewRefCmd?.Dispose();
+                artifactRefCmd?.Dispose();
+            }
+
+            return unreferenced;
+        }
 
         private static bool AreFileContentsEquivalent(TrackedProjectFileState previous, TrackedProjectFileState current)
         {

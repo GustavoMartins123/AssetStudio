@@ -268,7 +268,7 @@ namespace AssetStudio.Modding
                 return;
             }
 
-            var dedupeKey = string.Concat(projectKey, "\u001f", assetId, "\u001f", cacheKind, "\u001f", algorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", parameters);
+            var dedupeKey = string.Concat(projectKey, "\u001f", signature, "\u001f", assetId, "\u001f", cacheKind, "\u001f", algorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", parameters);
             PendingTextureEncode? replaced = null;
             bool startWorker = false;
 
@@ -591,7 +591,28 @@ namespace AssetStudio.Modding
             string textureAssetId,
             int maxDimension,
             int algorithmVersion,
-            bool forceNormalMapUnpack = false)
+            bool forceNormalMapUnpack = false) =>
+            TryLoadCachedTexturePreviewThumbnailByAssetId(
+                sqliteCache,
+                folderPath,
+                currentScanResult,
+                textureAssetId,
+                maxDimension,
+                algorithmVersion,
+                forceNormalMapUnpack,
+                expectedParameters: null,
+                expectedSignature: null);
+
+        internal static TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(
+            SQLiteProjectIndexCache sqliteCache,
+            string folderPath,
+            ProjectScanResult? currentScanResult,
+            string textureAssetId,
+            int maxDimension,
+            int algorithmVersion,
+            bool forceNormalMapUnpack,
+            string? expectedParameters,
+            string? expectedSignature = null)
         {
             if (sqliteCache == null
                 || string.IsNullOrWhiteSpace(textureAssetId)
@@ -605,17 +626,43 @@ namespace AssetStudio.Modding
             try
             {
                 var signature = sqliteCache.GetFolderSignature(currentScanResult);
+                if (!string.IsNullOrWhiteSpace(expectedSignature)
+                    && !string.Equals(signature, expectedSignature, StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
                 var cacheKind = forceNormalMapUnpack ? "texture-normal-thumbnail-png" : "texture-thumbnail-png";
-                var parametersPrefix = "max=" + maxDimension.ToString(CultureInfo.InvariantCulture) + "|";
-                if (sqliteCache.TryLoadLatestPreviewCacheBytesByAssetId(
-                    folderPath,
-                    signature,
-                    textureAssetId,
-                    cacheKind,
-                    algorithmVersion,
-                    parametersPrefix,
-                    out var bytes,
-                    out var entry)
+                byte[]? bytes;
+                PreviewCacheEntry? entry;
+                bool loaded;
+                if (!string.IsNullOrWhiteSpace(expectedParameters))
+                {
+                    loaded = sqliteCache.TryLoadPreviewCacheBytes(
+                        folderPath,
+                        signature,
+                        textureAssetId,
+                        cacheKind,
+                        algorithmVersion,
+                        expectedParameters,
+                        out bytes,
+                        out entry);
+                }
+                else
+                {
+                    var parametersPrefix = "max=" + maxDimension.ToString(CultureInfo.InvariantCulture) + "|";
+                    loaded = sqliteCache.TryLoadLatestPreviewCacheBytesByAssetId(
+                        folderPath,
+                        signature,
+                        textureAssetId,
+                        cacheKind,
+                        algorithmVersion,
+                        parametersPrefix,
+                        out bytes,
+                        out entry);
+                }
+
+                if (loaded
                     && bytes != null
                     && entry != null
                     && (entry.IsInlineBlob

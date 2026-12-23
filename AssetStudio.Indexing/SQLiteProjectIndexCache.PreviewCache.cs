@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -64,6 +65,16 @@ namespace AssetStudio.Indexing
         public const int PreviewPayloadCompressionLz4Pickler = 1;
         private const double PreviewCacheEvictionHighWaterRatio = 0.85;
         private static long s_lastPreviewCacheTimestampTicks;
+
+        private sealed class PreviewCacheBudgetState
+        {
+            public bool Seeded;
+            public int EntryCount;
+            public long TotalBytes;
+        }
+
+        private readonly ConcurrentDictionary<string, PreviewCacheBudgetState> _previewCacheBudgetStates =
+            new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
         public long PreviewCacheMaxTotalBytes { get; set; } = DefaultPreviewCacheMaxTotalBytes;
         public int PreviewCacheMaxEntryCount { get; set; } = DefaultPreviewCacheMaxEntryCount;
@@ -1597,6 +1608,35 @@ namespace AssetStudio.Indexing
                             }
                         }
 
+                        bool existed = false;
+                        long? savedEntryId = null;
+                        long previousEntryBytes = 0;
+                        using (var preCmd = conn.CreateCommand())
+                        {
+                            preCmd.Transaction = transaction;
+                            preCmd.CommandText = @"
+                                SELECT Id, CASE WHEN ByteSize > 0 THEN ByteSize ELSE COALESCE(LENGTH(PayloadBlob), 0) END
+                                FROM PreviewCacheEntries
+                                WHERE ProjectId = @projectId
+                                  AND AssetUniqueID = @assetUniqueId
+                                  AND PreviewKind = @previewKind
+                                  AND AlgorithmVersion = @algorithmVersion
+                                  AND Parameters = @parameters
+                                LIMIT 1";
+                            preCmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                            preCmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
+                            preCmd.Parameters.AddWithValue("@previewKind", previewKind);
+                            preCmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
+                            preCmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
+                            using var preReader = preCmd.ExecuteReader();
+                            if (preReader.Read())
+                            {
+                                existed = true;
+                                savedEntryId = preReader.GetInt64(0);
+                                previousEntryBytes = preReader.IsDBNull(1) ? 0L : Math.Max(0L, preReader.GetInt64(1));
+                            }
+                        }
+
                         using (var cmd = conn.CreateCommand())
                         {
                             cmd.Transaction = transaction;
@@ -1642,44 +1682,60 @@ namespace AssetStudio.Indexing
                             ApplyPendingPreviewTouchesInTransaction(conn, transaction, pendingTouches);
                         }
 
-                        long? savedEntryId = null;
-                        using (var idCmd = conn.CreateCommand())
-                        {
-                            idCmd.Transaction = transaction;
-                            idCmd.CommandText = @"
-                                SELECT Id
-                                FROM PreviewCacheEntries
-                                WHERE ProjectId = @projectId
-                                  AND AssetUniqueID = @assetUniqueId
-                                  AND PreviewKind = @previewKind
-                                  AND AlgorithmVersion = @algorithmVersion
-                                  AND Parameters = @parameters
-                                LIMIT 1";
-                            idCmd.Parameters.AddWithValue("@projectId", projectId.Value);
-                            idCmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
-                            idCmd.Parameters.AddWithValue("@previewKind", previewKind);
-                            idCmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
-                            idCmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
-                            var rawId = idCmd.ExecuteScalar();
-                            if (rawId != null && rawId != DBNull.Value)
-                            {
-                                savedEntryId = Convert.ToInt64(rawId);
-                            }
-                        }
+                        var normalizedDbKey = NormalizeDbPath(dbPath);
+                        var budgetState = _previewCacheBudgetStates.GetOrAdd(normalizedDbKey, static _ => new PreviewCacheBudgetState());
+                        var effectiveNewBytes = byteSize > 0 ? byteSize : (payloadBlob?.LongLength ?? 0L);
+                        var nextEntryCount = budgetState.EntryCount + (existed ? 0 : 1);
+                        var nextTotalBytes = Math.Max(0L, budgetState.TotalBytes - previousEntryBytes + effectiveNewBytes);
+                        var updatedSeeded = budgetState.Seeded;
 
-                        filesToDelete = EvictPreviewCacheEntriesInTransaction(
-                            conn,
-                            transaction,
-                            PreviewCacheMaxTotalBytes,
-                            PreviewCacheMaxEntryCount,
-                            protectedEntryId: savedEntryId,
-                            out _,
-                            out _,
-                            out _,
-                            out _);
+                        if (!budgetState.Seeded
+                            || nextTotalBytes > PreviewCacheMaxTotalBytes
+                            || nextEntryCount > PreviewCacheMaxEntryCount)
+                        {
+                            if (!savedEntryId.HasValue)
+                            {
+                                using var idCmd = conn.CreateCommand();
+                                idCmd.Transaction = transaction;
+                                idCmd.CommandText = @"
+                                    SELECT Id
+                                    FROM PreviewCacheEntries
+                                    WHERE ProjectId = @projectId
+                                      AND AssetUniqueID = @assetUniqueId
+                                      AND PreviewKind = @previewKind
+                                      AND AlgorithmVersion = @algorithmVersion
+                                      AND Parameters = @parameters
+                                    LIMIT 1";
+                                idCmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                                idCmd.Parameters.AddWithValue("@assetUniqueId", assetUniqueId);
+                                idCmd.Parameters.AddWithValue("@previewKind", previewKind);
+                                idCmd.Parameters.AddWithValue("@algorithmVersion", algorithmVersion);
+                                idCmd.Parameters.AddWithValue("@parameters", parameters ?? string.Empty);
+                                var rawId = idCmd.ExecuteScalar();
+                                if (rawId != null && rawId != DBNull.Value)
+                                {
+                                    savedEntryId = Convert.ToInt64(rawId);
+                                }
+                            }
+
+                            filesToDelete = EvictPreviewCacheEntriesInTransaction(
+                                conn,
+                                transaction,
+                                PreviewCacheMaxTotalBytes,
+                                PreviewCacheMaxEntryCount,
+                                protectedEntryId: savedEntryId,
+                                out _,
+                                out _,
+                                out nextEntryCount,
+                                out nextTotalBytes);
+                            updatedSeeded = true;
+                        }
 
                         transaction.Commit();
                         transactionCommitted = true;
+                        budgetState.Seeded = updatedSeeded;
+                        budgetState.EntryCount = nextEntryCount;
+                        budgetState.TotalBytes = nextTotalBytes;
                         pendingTouches = null;
                         if (ensuredBlobColumns)
                         {
@@ -1750,6 +1806,7 @@ namespace AssetStudio.Indexing
             var safeHash = string.IsNullOrWhiteSpace(payloadHash) ? "empty" : payloadHash.ToLowerInvariant();
             var prefix = safeHash.Length >= 2 ? safeHash.Substring(0, 2) : "00";
             var ext = string.Equals(previewKind, "texture-thumbnail-png", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(previewKind, "texture-normal-thumbnail-png", StringComparison.OrdinalIgnoreCase)
                 ? ".texturepreview.png"
                 : string.Equals(previewKind, "mesh-geometry", StringComparison.OrdinalIgnoreCase)
                     ? ".meshpreview"
@@ -1919,6 +1976,10 @@ namespace AssetStudio.Indexing
                             out remainingEntries,
                             out remainingBytes);
                         transaction.Commit();
+                        var budgetState = _previewCacheBudgetStates.GetOrAdd(NormalizeDbPath(dbPath), static _ => new PreviewCacheBudgetState());
+                        budgetState.Seeded = true;
+                        budgetState.EntryCount = remainingEntries;
+                        budgetState.TotalBytes = remainingBytes;
                         pendingTouches = null;
                         if (ensuredBlobColumns)
                         {

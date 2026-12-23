@@ -344,6 +344,7 @@ namespace AssetStudio
                 MemoryBudgetCategory.Decompression => _maxDecompressionMemoryBytes,
                 MemoryBudgetCategory.Preview => _maxPreviewMemoryBytes,
                 MemoryBudgetCategory.Export => _maxExportMemoryBytes,
+                MemoryBudgetCategory.Thumbnails => Math.Max(1L, (long)Math.Floor(EffectiveMaxTotalMemoryBytes * MemoryBudgetCategories.GetDefaultAdaptiveFraction(MemoryBudgetCategory.Thumbnails))),
                 _ => EffectiveMaxTotalMemoryBytes
             };
         }
@@ -1835,7 +1836,7 @@ namespace AssetStudio
                 return Policy.GetCategoryBudgetBytes(category);
             }
 
-            if (Policy.Mode == MemoryBudgetMode.AutomaticAdaptive)
+            if (Policy.Mode == MemoryBudgetMode.AutomaticAdaptive || category == MemoryBudgetCategory.Thumbnails)
             {
                 double fraction = MemoryBudgetCategories.GetDefaultAdaptiveFraction(category);
                 return Math.Max(1L, (long)Math.Floor(effectiveTotalLimit * fraction));
