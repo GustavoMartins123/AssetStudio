@@ -189,8 +189,9 @@ namespace AssetStudio
         private readonly Dictionary<(string SerializedFileName, string OriginalPath, string SourceHash, string UnityVersion, string UniqueIdFileName), int> _originIdByTuple;
         private SourceOriginRecord _lastOrigin = SourceOriginRecord.Empty;
 
-        // Packed UTF-8 string pool (stores directory prefixes, container leaves, and asset names without keeping System.String objects alive)
+        // Packed UTF-8 string pool for asset names and container leaves, plus segment-shared path DAG for container directories
         private readonly Utf8StringPool _stringPool;
+        private readonly CompactPathSegmentTable _containerPathTable;
 
         // Compact 12-byte key -> arenaIndex lookup
         private readonly Dictionary<AssetHandleKey, int> _indexByKey;
@@ -232,6 +233,7 @@ namespace AssetStudio
 
             int initialByteCap = (int)Math.Min(4L * 1024 * 1024, Math.Max(1024L, (long)cap * 24L));
             _stringPool = new Utf8StringPool(initialStringCapacity: Math.Max(64, cap), initialByteCapacity: initialByteCap);
+            _containerPathTable = new CompactPathSegmentTable();
             _indexByKey = new Dictionary<AssetHandleKey, int>(cap);
             _indicesByOriginId = new List<List<int>>(32) { new List<int>(0) };
             _originIdsByFileName = new Dictionary<string, List<int>>(32, StringComparer.OrdinalIgnoreCase);
@@ -301,7 +303,29 @@ namespace AssetStudio
             {
                 lock (_syncRoot)
                 {
-                    return _stringPool.Count;
+                    return _stringPool.Count + _containerPathTable.UniqueSegmentCount;
+                }
+            }
+        }
+
+        public int UniqueContainerSegmentCount
+        {
+            get
+            {
+                lock (_syncRoot)
+                {
+                    return _containerPathTable.UniqueSegmentCount;
+                }
+            }
+        }
+
+        public int UniqueContainerDirectoryCount
+        {
+            get
+            {
+                lock (_syncRoot)
+                {
+                    return _containerPathTable.UniquePathCount;
                 }
             }
         }
@@ -734,7 +758,9 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
-                return _stringPool.GetConcatenatedString(_containerDirIds[index], _containerLeafIds[index]);
+                return _containerPathTable.GetConcatenatedString(
+                    _containerDirIds[index],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[index]));
             }
         }
 
@@ -861,6 +887,7 @@ namespace AssetStudio
             private readonly List<SourceOriginRecord> _origins;
             private readonly Dictionary<int, string>? _customUniqueIdsByIndex;
             private readonly Utf8StringPool _stringPool;
+            private readonly CompactPathSegmentTable _containerPathTable;
             private readonly int _count;
 
             internal ArenaReadView(AssetIndexArena arena)
@@ -878,6 +905,7 @@ namespace AssetStudio
                 _origins = arena._origins;
                 _customUniqueIdsByIndex = arena._customUniqueIdsByIndex;
                 _stringPool = arena._stringPool;
+                _containerPathTable = arena._containerPathTable;
                 _count = arena._count;
             }
 
@@ -924,8 +952,14 @@ namespace AssetStudio
             public ReadOnlySpan<byte> GetContainerDirUtf8(int index)
             {
                 ValidateIndex(index);
-                return _stringPool.GetValidUtf8Span(_containerDirIds[index]);
+                return _containerPathTable.ToUtf8Array(_containerDirIds[index]);
             }
+
+            public int GetContainerDirUtf8Length(int containerDirId) =>
+                _containerPathTable.GetUtf8Length(containerDirId);
+
+            public int CopyContainerDirUtf8(int containerDirId, Span<byte> destination) =>
+                _containerPathTable.WritePathUtf8(containerDirId, destination);
 
             public ReadOnlySpan<byte> GetContainerLeafUtf8(int index)
             {
@@ -1113,7 +1147,9 @@ namespace AssetStudio
             public string GetContainer(int index)
             {
                 ValidateIndex(index);
-                return _stringPool.GetConcatenatedString(_containerDirIds[index], _containerLeafIds[index]);
+                return _containerPathTable.GetConcatenatedString(
+                    _containerDirIds[index],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[index]));
             }
 
             public bool NameContainsOrdinalIgnoreCase(
@@ -1133,18 +1169,24 @@ namespace AssetStudio
                 bool isAsciiNeedle)
             {
                 ValidateIndex(index);
-                return _stringPool.ContainsTwoPartOrdinalIgnoreCase(
+                return _containerPathTable.ContainsTwoPartOrdinalIgnoreCase(
                     _containerDirIds[index],
-                    _containerLeafIds[index],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[index]),
                     upperAsciiNeedle,
                     charNeedle,
-                    isAsciiNeedle);
+                    isAsciiNeedle,
+                    leafGuaranteedNoSeparators: true);
             }
 
             public bool ContainerContainsFbxSegment(int index)
             {
                 ValidateIndex(index);
-                return _stringPool.ContainerContainsFbxSegment(_containerDirIds[index], _containerLeafIds[index]);
+                if (_containerPathTable.HasFbxSegment(_containerDirIds[index]))
+                {
+                    return true;
+                }
+
+                return _stringPool.ContainerContainsFbxSegment(0, _containerLeafIds[index]);
             }
 
             public int CompareNameOrdinalIgnoreCase(int leftIndex, int rightIndex)
@@ -1158,18 +1200,22 @@ namespace AssetStudio
             {
                 ValidateIndex(leftIndex);
                 ValidateIndex(rightIndex);
-                return _stringPool.CompareTwoPartOrdinalIgnoreCase(
+                return _containerPathTable.CompareTwoPartOrdinalIgnoreCase(
                     _containerDirIds[leftIndex],
-                    _containerLeafIds[leftIndex],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[leftIndex]),
                     _containerDirIds[rightIndex],
-                    _containerLeafIds[rightIndex]);
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[rightIndex]));
             }
 
             public int CompareNameIdsOrdinalIgnoreCase(int leftNameId, int rightNameId) =>
                 _stringPool.CompareOrdinalIgnoreCase(leftNameId, rightNameId);
 
             public int CompareContainerIdsOrdinalIgnoreCase(int leftDirId, int leftLeafId, int rightDirId, int rightLeafId) =>
-                _stringPool.CompareTwoPartOrdinalIgnoreCase(leftDirId, leftLeafId, rightDirId, rightLeafId);
+                _containerPathTable.CompareTwoPartOrdinalIgnoreCase(
+                    leftDirId,
+                    _stringPool.GetValidUtf8Span(leftLeafId),
+                    rightDirId,
+                    _stringPool.GetValidUtf8Span(rightLeafId));
 
             private void ValidateIndex(int index)
             {
@@ -1418,6 +1464,7 @@ namespace AssetStudio
             }
 
             _stringPool.TrimExcess();
+            _containerPathTable.TrimExcess();
         }
 
         /// <summary>
@@ -1673,6 +1720,7 @@ namespace AssetStudio
                 _lastOrigin = SourceOriginRecord.Empty;
 
                 _stringPool.Clear();
+                _containerPathTable.Clear();
                 _indexByKey.Clear();
                 _indexByKey.TrimExcess();
 
@@ -1712,6 +1760,7 @@ namespace AssetStudio
                 bytes += _containerPriorities?.Length ?? 0;
 
                 bytes += _stringPool.EstimateMemoryBytes();
+                bytes += _containerPathTable.EstimateMemoryBytes();
                 bytes += EstimateDictionaryBytes(_indexByKey.Count, entryBytes: 24);
                 bytes += (long)_pendingQueue.Length * sizeof(int);
 
@@ -2153,7 +2202,9 @@ namespace AssetStudio
 
                 var priority = _containerPriorities != null ? _containerPriorities[index] : (byte)0;
                 if (!container.IsPreferredTo(priority, priority == container.Priority
-                    ? _stringPool.GetConcatenatedString(_containerDirIds[index], _containerLeafIds[index])
+                    ? _containerPathTable.GetConcatenatedString(
+                        _containerDirIds[index],
+                        _stringPool.GetValidUtf8Span(_containerLeafIds[index]))
                     : null))
                 {
                     return true;
@@ -2668,7 +2719,9 @@ namespace AssetStudio
                             int leafId = _containerLeafIds[idx];
                             if (leafId > 0 && _stringPool.EndsWithAsciiIgnoreCase(leafId, ".unity"u8))
                             {
-                                string container = _stringPool.GetConcatenatedString(_containerDirIds[idx], leafId);
+                                string container = _containerPathTable.GetConcatenatedString(
+                                    _containerDirIds[idx],
+                                    _stringPool.GetValidUtf8Span(leafId));
                                 (unityContainers ??= new List<(string, string, string)>())
                                     .Add((container, sfName, origPath));
                             }
@@ -3381,7 +3434,7 @@ namespace AssetStudio
                 return;
             }
 
-            dirId = _stringPool.GetOrAdd(container.Slice(0, lastSlash + 1));
+            dirId = _containerPathTable.GetOrAddPath(container.Slice(0, lastSlash + 1));
             leafId = _stringPool.GetOrAdd(container.Slice(lastSlash + 1));
         }
 
@@ -3402,7 +3455,7 @@ namespace AssetStudio
                 return;
             }
 
-            dirId = _stringPool.GetOrAddUtf8(utf8Container.Slice(0, lastSlash + 1));
+            dirId = _containerPathTable.GetOrAddPathUtf8(utf8Container.Slice(0, lastSlash + 1));
             leafId = _stringPool.GetOrAddUtf8(utf8Container.Slice(lastSlash + 1));
         }
 
@@ -4337,6 +4390,23 @@ namespace AssetStudio
 
             public void TrimExcess()
             {
+                if (_activeSlabIndex >= 0 && _activeSlabIndex < _slabs.Count)
+                {
+                    byte[] active = _slabs[_activeSlabIndex];
+                    int slack = active.Length - _activeSlabOffset;
+                    if (slack >= 65_536 && _activeSlabOffset > 0)
+                    {
+                        int trimmedLen = Math.Max(MinSlabSize, _activeSlabOffset);
+                        if (trimmedLen < active.Length)
+                        {
+                            byte[] shrunk = new byte[trimmedLen];
+                            Buffer.BlockCopy(active, 0, shrunk, 0, _activeSlabOffset);
+                            _slabs[_activeSlabIndex] = shrunk;
+                            _totalSlabAllocatedBytes -= (active.Length - trimmedLen);
+                        }
+                    }
+                }
+
                 _slabs.TrimExcess();
                 if (_offsets.Length > _count && (_offsets.Length - _count) > Math.Max(1024, _count / 4))
                 {

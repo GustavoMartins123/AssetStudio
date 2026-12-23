@@ -2415,6 +2415,7 @@ namespace AssetStudio.Indexing
                                     (view, s) =>
                                     {
                                         Span<byte> uidStack = stackalloc byte[256];
+                                        Span<byte> dirStack = stackalloc byte[512];
                                         var recordBatch = MemoryMarshal.Cast<byte, CompactAssetRecord>(s.activeRecordBuf.AsSpan(0, s.recordBatchLen * AssetRecordSize));
                                         for (var i = s.start; i < s.end; i++)
                                         {
@@ -2481,14 +2482,32 @@ namespace AssetStudio.Indexing
                                             }
                                             else
                                             {
-                                                if (!s.stringPool.TryAddTwoPartDirectUtf8(
-                                                    view.GetUtf8ById(rec.ContainerDirId),
-                                                    view.GetUtf8ById(rec.ContainerLeafId),
-                                                    out contOff,
-                                                    out contLen))
+                                                int dirUtf8Len = view.GetContainerDirUtf8Length(rec.ContainerDirId);
+                                                byte[]? rentedDir = null;
+                                                Span<byte> dirBuf = dirUtf8Len <= dirStack.Length
+                                                    ? dirStack
+                                                    : (rentedDir = ArrayPool<byte>.Shared.Rent(dirUtf8Len));
+                                                try
                                                 {
-                                                    failed = true;
-                                                    return;
+                                                    int writtenDir = dirUtf8Len > 0
+                                                        ? view.CopyContainerDirUtf8(rec.ContainerDirId, dirBuf.Slice(0, dirUtf8Len))
+                                                        : 0;
+                                                    if (!s.stringPool.TryAddTwoPartDirectUtf8(
+                                                        dirBuf.Slice(0, writtenDir),
+                                                        view.GetUtf8ById(rec.ContainerLeafId),
+                                                        out contOff,
+                                                        out contLen))
+                                                    {
+                                                        failed = true;
+                                                        return;
+                                                    }
+                                                }
+                                                finally
+                                                {
+                                                    if (rentedDir != null)
+                                                    {
+                                                        ArrayPool<byte>.Shared.Return(rentedDir);
+                                                    }
                                                 }
 
                                                 s.containerMap[(rec.ContainerDirId, rec.ContainerLeafId)] = (contOff, contLen);
