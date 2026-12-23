@@ -108,7 +108,7 @@ namespace AssetStudio
             this.baseStream = baseStream;
             this.streamLock = syncRoot ?? baseStream;
             this.leaveStreamOpen = leaveOpen;
-            this.bypassReadAheadBuffer = baseStream is UnityFsBlockStream or RegisteredCodecBlockStream;
+            this.bypassReadAheadBuffer = baseStream is IRandomAccessBlockReader;
         }
 
         public override bool CanRead => Volatile.Read(ref disposed) == 0;
@@ -267,6 +267,12 @@ namespace AssetStudio
             var stream = baseStream;
             if (stream != null)
             {
+                if (stream is IRandomAccessBlockReader blockReader)
+                {
+                    Interlocked.Increment(ref underlyingReadCount);
+                    return blockReader.ReadAt(checked(Offset + subStreamOffset), slice);
+                }
+
                 lock (streamLock!)
                 {
                     Interlocked.Increment(ref underlyingReadCount);
@@ -336,6 +342,11 @@ namespace AssetStudio
             var stream = baseStream;
             if (stream != null)
             {
+                if (stream is IRandomAccessBlockReader blockReader)
+                {
+                    return blockReader.ReadAt(checked(Offset + subStreamOffset), slice);
+                }
+
                 lock (streamLock!)
                 {
                     long target = Offset + subStreamOffset;
@@ -398,17 +409,17 @@ namespace AssetStudio
                 return false;
             }
 
-            if (stream is UnityFsBlockStream or RegisteredCodecBlockStream)
-            {
-                return true;
-            }
-
             if (stream is SubStream nestedSub)
             {
                 return nestedSub.CanCloneIndependently();
             }
 
-            return stream is IIndependentPositionStream;
+            if (stream is IIndependentPositionStream)
+            {
+                return true;
+            }
+
+            return stream is IRandomAccessBlockReader && leaveStreamOpen;
         }
 
         Stream IIndependentPositionStream.CloneWithIndependentPosition()
@@ -429,11 +440,6 @@ namespace AssetStudio
             var stream = baseStream;
             if (stream != null)
             {
-                if (stream is UnityFsBlockStream or RegisteredCodecBlockStream)
-                {
-                    return new SubStream(stream, Offset, length, streamLock, leaveOpen: true);
-                }
-
                 if (stream is SubStream nestedSub)
                 {
                     if (!nestedSub.CanCloneIndependently())
@@ -447,6 +453,16 @@ namespace AssetStudio
                 if (stream is IIndependentPositionStream cloneable)
                 {
                     return new SubStream(cloneable.CloneWithIndependentPosition(), Offset, length, syncRoot: null, leaveOpen: false);
+                }
+
+                if (stream is IRandomAccessBlockReader)
+                {
+                    if (!leaveStreamOpen)
+                    {
+                        throw new NotSupportedException($"Cannot independently clone SubStream owning {stream.GetType().Name}.");
+                    }
+
+                    return new SubStream(stream, Offset, length, syncRoot: null, leaveOpen: true);
                 }
 
                 throw new NotSupportedException($"Cannot independently clone SubStream backed by {stream.GetType().Name}.");
