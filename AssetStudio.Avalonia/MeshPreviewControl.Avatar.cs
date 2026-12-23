@@ -22,6 +22,16 @@ namespace AssetStudio.Avalonia
         private const int ParallelCompositeMinParts = 4;
         private const int ParallelCompositeMinVertices = 16_384;
 
+        private Matrix4[]? _boneSkinMatricesScratch;
+        private Matrix3[]? _boneNormalMatricesScratch;
+        private Matrix4[]?[]? _compositePartSkinMatricesScratch;
+        private Matrix3[]?[]? _compositePartNormalMatricesScratch;
+        private Vector3[]? _compositePartMinsScratch;
+        private Vector3[]? _compositePartMaxsScratch;
+        private readonly Vector3[]?[] _skeletonVerticesBuffers = new Vector3[]?[3];
+        private int _skeletonPendingSlot = -1;
+        private int _skeletonUploadingSlot = -1;
+
         internal sealed class AvatarPreviewPartSpec
         {
             public required Mesh Mesh { get; init; }
@@ -620,7 +630,9 @@ namespace AssetStudio.Avalonia
             bool expandBounds,
             float frameTime = 0f,
             Vector3[]? morphPosScratch = null,
-            Vector3[]? morphNormScratch = null)
+            Vector3[]? morphNormScratch = null,
+            Matrix4[]? skinMatricesScratch = null,
+            Matrix3[]? normalMatricesScratch = null)
         {
             var refSourceIndices = part.ReferenceMesh.SourceVertexIndices;
             var sourceVerts = part.SourceVertices;
@@ -657,8 +669,16 @@ namespace AssetStudio.Avalonia
                 && skinWeights.Length >= sourceVerts.Length)
             {
                 var boneCount = bindPoses.Length;
-                var skinningMatrices = new Matrix4[boneCount];
-                var normalMatrices = destNormals != null ? new Matrix3[boneCount] : null;
+                var skinningMatrices = skinMatricesScratch != null && skinMatricesScratch.Length >= boneCount
+                    ? skinMatricesScratch
+                    : new Matrix4[boneCount];
+                Matrix3[]? normalMatrices = null;
+                if (destNormals != null)
+                {
+                    normalMatrices = normalMatricesScratch != null && normalMatricesScratch.Length >= boneCount
+                        ? normalMatricesScratch
+                        : new Matrix3[boneCount];
+                }
                 var boneMap = part.BoneToSkeletonNodeMap;
 
                 for (var b = 0; b < boneCount; b++)
@@ -710,7 +730,7 @@ namespace AssetStudio.Avalonia
                         }
 
                         var bIdx = boneIndices![j];
-                        if (bIdx >= 0 && bIdx < skinningMatrices.Length)
+                        if (bIdx >= 0 && bIdx < boneCount)
                         {
                             skinnedPos += Vector3.TransformPosition(srcPos, skinningMatrices[bIdx]) * w;
                             if (normalMatrices != null)
@@ -847,6 +867,43 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        private static void AllocateCompositeSkinScratch(
+            IReadOnlyList<PreparedAvatarPartRuntime> parts,
+            bool needNormals,
+            out Matrix4[]?[]? skinMatricesScratch,
+            out Matrix3[]?[]? normalMatricesScratch)
+        {
+            skinMatricesScratch = null;
+            normalMatricesScratch = null;
+            for (var p = 0; p < parts.Count; p++)
+            {
+                var part = parts[p];
+                if (!part.IsSkinned || part.Mesh.m_BindPose is not { Length: > 0 } bindPoses)
+                {
+                    continue;
+                }
+
+                skinMatricesScratch ??= new Matrix4[]?[parts.Count];
+                skinMatricesScratch[p] = new Matrix4[bindPoses.Length];
+                if (needNormals)
+                {
+                    normalMatricesScratch ??= new Matrix3[]?[parts.Count];
+                    normalMatricesScratch[p] = new Matrix3[bindPoses.Length];
+                }
+            }
+        }
+
+        private static int[] CreateSequentialIndices(int count)
+        {
+            var indices = new int[count];
+            for (int i = 0; i < count; i++)
+            {
+                indices[i] = i;
+            }
+
+            return indices;
+        }
+
         internal static void SkinCompositeFrame(
             IReadOnlyList<PreparedAvatarPartRuntime> parts,
             Matrix4[]? frameSkeletonWorldMatrices,
@@ -857,7 +914,11 @@ namespace AssetStudio.Avalonia
             Vector3[]?[]? partMorphNormScratch,
             ref Vector3 min,
             ref Vector3 max,
-            bool expandBounds)
+            bool expandBounds,
+            Matrix4[]?[]? partSkinMatricesScratch = null,
+            Matrix3[]?[]? partNormalMatricesScratch = null,
+            Vector3[]? partMinsScratch = null,
+            Vector3[]? partMaxsScratch = null)
         {
             if (parts == null || parts.Count == 0 || destVertices.Length == 0)
             {
@@ -881,7 +942,9 @@ namespace AssetStudio.Avalonia
                         expandBounds: expandBounds,
                         frameTime: frameTime,
                         morphPosScratch: partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null,
-                        morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null);
+                        morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null,
+                        skinMatricesScratch: partSkinMatricesScratch != null && p < partSkinMatricesScratch.Length ? partSkinMatricesScratch[p] : null,
+                        normalMatricesScratch: partNormalMatricesScratch != null && p < partNormalMatricesScratch.Length ? partNormalMatricesScratch[p] : null);
                 }
 
                 return;
@@ -903,14 +966,20 @@ namespace AssetStudio.Avalonia
                         expandBounds: false,
                         frameTime: frameTime,
                         morphPosScratch: partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null,
-                        morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null);
+                        morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null,
+                        skinMatricesScratch: partSkinMatricesScratch != null && p < partSkinMatricesScratch.Length ? partSkinMatricesScratch[p] : null,
+                        normalMatricesScratch: partNormalMatricesScratch != null && p < partNormalMatricesScratch.Length ? partNormalMatricesScratch[p] : null);
                 });
 
                 return;
             }
 
-            var partMins = new Vector3[parts.Count];
-            var partMaxs = new Vector3[parts.Count];
+            var partMins = partMinsScratch != null && partMinsScratch.Length >= parts.Count
+                ? partMinsScratch
+                : new Vector3[parts.Count];
+            var partMaxs = partMaxsScratch != null && partMaxsScratch.Length >= parts.Count
+                ? partMaxsScratch
+                : new Vector3[parts.Count];
             Parallel.For(0, parts.Count, p =>
             {
                 var pMin = new Vector3(float.MaxValue);
@@ -925,7 +994,9 @@ namespace AssetStudio.Avalonia
                     expandBounds: true,
                     frameTime: frameTime,
                     morphPosScratch: partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null,
-                    morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null);
+                    morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null,
+                    skinMatricesScratch: partSkinMatricesScratch != null && p < partSkinMatricesScratch.Length ? partSkinMatricesScratch[p] : null,
+                    normalMatricesScratch: partNormalMatricesScratch != null && p < partNormalMatricesScratch.Length ? partNormalMatricesScratch[p] : null);
                 partMins[p] = pMin;
                 partMaxs[p] = pMax;
             });
@@ -947,7 +1018,8 @@ namespace AssetStudio.Avalonia
             Vector3[]? destination = null,
             float frameTime = 0f,
             Vector3[]?[]? partMorphPosScratch = null,
-            Vector3[]?[]? partMorphNormScratch = null)
+            Vector3[]?[]? partMorphNormScratch = null,
+            Matrix3[]?[]? partNormalMatricesScratch = null)
         {
             if (parts == null || parts.Count == 0 || totalVertexCount <= 0)
             {
@@ -988,7 +1060,10 @@ namespace AssetStudio.Avalonia
                     && skinWeights.Length >= part.SourceVertices.Length)
                 {
                     var boneCount = bindPoses.Length;
-                    var normalMatrices = new Matrix3[boneCount];
+                    var normalScratch = partNormalMatricesScratch != null && p < partNormalMatricesScratch.Length ? partNormalMatricesScratch[p] : null;
+                    var normalMatrices = normalScratch != null && normalScratch.Length >= boneCount
+                        ? normalScratch
+                        : new Matrix3[boneCount];
                     var boneMap = part.BoneToSkeletonNodeMap;
                     for (var b = 0; b < boneCount; b++)
                     {
@@ -1026,7 +1101,7 @@ namespace AssetStudio.Avalonia
                             }
 
                             var bIdx = boneIndices![j];
-                            if (bIdx >= 0 && bIdx < normalMatrices.Length)
+                            if (bIdx >= 0 && bIdx < boneCount)
                             {
                                 skinnedNorm += Vector3.TransformRow(srcNorm, normalMatrices[bIdx]) * w;
                             }
@@ -1153,7 +1228,7 @@ namespace AssetStudio.Avalonia
             var combinedReference = new PreviewMeshGeometry(
                 combinedVerts,
                 combinedIndices,
-                Enumerable.Range(0, totalVertexCount).ToArray(),
+                CreateSequentialIndices(totalVertexCount),
                 combinedSubMeshCounts);
 
             return new PreparedAvatarPreviewGLData
@@ -1229,6 +1304,9 @@ namespace AssetStudio.Avalonia
                     localAnimatedVerts = new Vector3[frameCount][];
                     localAnimatedNormals = precomputeNormals ? new Vector3[frameCount][] : null;
                     AllocateCompositeMorphScratch(parts, needNormals: precomputeNormals, out var partMorphPosScratch, out var partMorphNormScratch);
+                    AllocateCompositeSkinScratch(parts, needNormals: precomputeNormals, out var partSkinMatricesScratch, out var partNormalMatricesScratch);
+                    var partMinsScratch = new Vector3[parts.Count];
+                    var partMaxsScratch = new Vector3[parts.Count];
 
                     for (var f = 0; f < frameCount; f++)
                     {
@@ -1244,7 +1322,11 @@ namespace AssetStudio.Avalonia
                             partMorphNormScratch,
                             ref animMin,
                             ref animMax,
-                            expandBounds: true);
+                            expandBounds: true,
+                            partSkinMatricesScratch: partSkinMatricesScratch,
+                            partNormalMatricesScratch: partNormalMatricesScratch,
+                            partMinsScratch: partMinsScratch,
+                            partMaxsScratch: partMaxsScratch);
 
                         localAnimatedVerts[f] = frameVerts;
                         if (localAnimatedNormals != null && frameNormals != null)
@@ -1262,7 +1344,8 @@ namespace AssetStudio.Avalonia
                             skeletonWorldMatrices[0],
                             frameTime: 0f,
                             partMorphPosScratch: partMorphPosScratch,
-                            partMorphNormScratch: partMorphNormScratch);
+                            partMorphNormScratch: partMorphNormScratch,
+                            partNormalMatricesScratch: partNormalMatricesScratch);
                 }
                 else
                 {
@@ -1272,6 +1355,9 @@ namespace AssetStudio.Avalonia
                     initialVerts = new Vector3[totalVertexCount];
                     initialNormals = new Vector3[totalVertexCount];
                     AllocateCompositeMorphScratch(parts, needNormals: true, out var partMorphPosScratch, out var partMorphNormScratch);
+                    AllocateCompositeSkinScratch(parts, needNormals: true, out var partSkinMatricesScratch, out var partNormalMatricesScratch);
+                    var partMinsScratch = new Vector3[parts.Count];
+                    var partMaxsScratch = new Vector3[parts.Count];
 
                     SkinCompositeFrame(
                         parts,
@@ -1283,7 +1369,11 @@ namespace AssetStudio.Avalonia
                         partMorphNormScratch,
                         ref animMin,
                         ref animMax,
-                        expandBounds: true);
+                        expandBounds: true,
+                        partSkinMatricesScratch: partSkinMatricesScratch,
+                        partNormalMatricesScratch: partNormalMatricesScratch,
+                        partMinsScratch: partMinsScratch,
+                        partMaxsScratch: partMaxsScratch);
 
                     if (frameCount > 1)
                     {
@@ -1307,7 +1397,11 @@ namespace AssetStudio.Avalonia
                                 partMorphNormScratch: null,
                                 ref animMin,
                                 ref animMax,
-                                expandBounds: true);
+                                expandBounds: true,
+                                partSkinMatricesScratch: partSkinMatricesScratch,
+                                partNormalMatricesScratch: null,
+                                partMinsScratch: partMinsScratch,
+                                partMaxsScratch: partMaxsScratch);
                         }
                     }
                 }
@@ -1346,7 +1440,7 @@ namespace AssetStudio.Avalonia
             var modelMatrix = CreatePreviewModelMatrix(animMin, animMax);
             var autoViewMatrix = CreateAvatarInitialViewMatrix(firstFrameBones, boneNames);
             var combinedReference = hasParts
-                ? new PreviewMeshGeometry(initialVerts, combinedIndices, Enumerable.Range(0, totalVertexCount).ToArray(), combinedSubMeshCounts)
+                ? new PreviewMeshGeometry(initialVerts, combinedIndices, CreateSequentialIndices(totalVertexCount), combinedSubMeshCounts)
                 : new PreviewMeshGeometry(Array.Empty<Vector3>(), Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>());
 
             return new PreparedAvatarPreviewGLData
@@ -1434,6 +1528,7 @@ namespace AssetStudio.Avalonia
                 lock (skeletonLock)
                 {
                     pendingSkeletonVertices = prepared.SkeletonVertices;
+                    _skeletonPendingSlot = -1;
                 }
 
                 vao = 0;
@@ -1454,6 +1549,7 @@ namespace AssetStudio.Avalonia
                 lock (skeletonLock)
                 {
                     pendingSkeletonVertices = prepared.SkeletonVertices;
+                    _skeletonPendingSlot = -1;
                 }
 
                 vao = 0;
@@ -1846,6 +1942,69 @@ namespace AssetStudio.Avalonia
             dynamicCompositeMorphNormScratch = null;
             dynamicSingleMorphPosScratch = null;
             dynamicSingleMorphNormScratch = null;
+            _boneSkinMatricesScratch = null;
+            _boneNormalMatricesScratch = null;
+            _compositePartSkinMatricesScratch = null;
+            _compositePartNormalMatricesScratch = null;
+            _compositePartMinsScratch = null;
+            _compositePartMaxsScratch = null;
+            lock (skeletonLock)
+            {
+                _skeletonPendingSlot = -1;
+                _skeletonVerticesBuffers[0] = null;
+                _skeletonVerticesBuffers[1] = null;
+                _skeletonVerticesBuffers[2] = null;
+            }
+        }
+
+        private void EnsureDynamicCompositeSkinScratch(IReadOnlyList<PreparedAvatarPartRuntime> parts, bool needNormals)
+        {
+            if (_compositePartSkinMatricesScratch == null || _compositePartSkinMatricesScratch.Length != parts.Count)
+            {
+                _compositePartSkinMatricesScratch = new Matrix4[]?[parts.Count];
+            }
+            if (needNormals && (_compositePartNormalMatricesScratch == null || _compositePartNormalMatricesScratch.Length != parts.Count))
+            {
+                _compositePartNormalMatricesScratch = new Matrix3[]?[parts.Count];
+            }
+            if (_compositePartMinsScratch == null || _compositePartMinsScratch.Length < parts.Count)
+            {
+                _compositePartMinsScratch = new Vector3[parts.Count];
+            }
+            if (_compositePartMaxsScratch == null || _compositePartMaxsScratch.Length < parts.Count)
+            {
+                _compositePartMaxsScratch = new Vector3[parts.Count];
+            }
+
+            for (var p = 0; p < parts.Count; p++)
+            {
+                var part = parts[p];
+                if (!part.IsSkinned || part.Mesh.m_BindPose is not { Length: > 0 } bindPoses)
+                {
+                    continue;
+                }
+
+                if (_compositePartSkinMatricesScratch[p] == null || _compositePartSkinMatricesScratch[p]!.Length < bindPoses.Length)
+                {
+                    _compositePartSkinMatricesScratch[p] = new Matrix4[bindPoses.Length];
+                }
+                if (needNormals && (_compositePartNormalMatricesScratch![p] == null || _compositePartNormalMatricesScratch[p]!.Length < bindPoses.Length))
+                {
+                    _compositePartNormalMatricesScratch[p] = new Matrix3[bindPoses.Length];
+                }
+            }
+        }
+
+        private void EnsureDynamicSingleBoneScratch(int boneCount, bool needNormals)
+        {
+            if (_boneSkinMatricesScratch == null || _boneSkinMatricesScratch.Length < boneCount)
+            {
+                _boneSkinMatricesScratch = new Matrix4[boneCount];
+            }
+            if (needNormals && (_boneNormalMatricesScratch == null || _boneNormalMatricesScratch.Length < boneCount))
+            {
+                _boneNormalMatricesScratch = new Matrix3[boneCount];
+            }
         }
 
         private Vector3[] AcquireDynamicSkinVerticesBuffer(int bufferIndex, int vertexCount)
@@ -2003,6 +2162,7 @@ namespace AssetStudio.Avalonia
             lock (skeletonLock)
             {
                 pendingSkeletonVertices = null;
+                _skeletonPendingSlot = -1;
             }
         }
 
@@ -2031,6 +2191,7 @@ namespace AssetStudio.Avalonia
             lock (skeletonLock)
             {
                 pendingSkeletonVertices = null;
+                _skeletonPendingSlot = -1;
             }
 
             lock (meshLock)
@@ -2076,23 +2237,69 @@ namespace AssetStudio.Avalonia
 
         private static Matrix3 ComputeNormalMatrix(in Matrix4 skinningMatrix)
         {
-            var upper = new Matrix3(
-                skinningMatrix.M11, skinningMatrix.M12, skinningMatrix.M13,
-                skinningMatrix.M21, skinningMatrix.M22, skinningMatrix.M23,
-                skinningMatrix.M31, skinningMatrix.M32, skinningMatrix.M33);
-            try
+            float m11 = skinningMatrix.M11, m12 = skinningMatrix.M12, m13 = skinningMatrix.M13;
+            float m21 = skinningMatrix.M21, m22 = skinningMatrix.M22, m23 = skinningMatrix.M23;
+            float m31 = skinningMatrix.M31, m32 = skinningMatrix.M32, m33 = skinningMatrix.M33;
+
+            float len0Sq = m11 * m11 + m12 * m12 + m13 * m13;
+            float len1Sq = m21 * m21 + m22 * m22 + m23 * m23;
+            float len2Sq = m31 * m31 + m32 * m32 + m33 * m33;
+            float dot01 = m11 * m21 + m12 * m22 + m13 * m23;
+            float dot02 = m11 * m31 + m12 * m32 + m13 * m33;
+            float dot12 = m21 * m31 + m22 * m32 + m23 * m33;
+            float eps = 1e-5f * len0Sq;
+
+            if (len0Sq > 1e-12f
+                && float.IsFinite(len0Sq)
+                && float.IsFinite(len1Sq)
+                && float.IsFinite(len2Sq)
+                && float.IsFinite(dot01)
+                && float.IsFinite(dot02)
+                && float.IsFinite(dot12)
+                && MathF.Abs(len0Sq - len1Sq) <= eps
+                && MathF.Abs(len0Sq - len2Sq) <= eps
+                && MathF.Abs(dot01) <= eps
+                && MathF.Abs(dot02) <= eps
+                && MathF.Abs(dot12) <= eps)
             {
-                var det = upper.Determinant;
-                if (float.IsFinite(det) && Math.Abs(det) > 1e-8f)
+                if (MathF.Abs(len0Sq - 1f) <= 1e-5f)
                 {
-                    return Matrix3.Transpose(upper.Inverted());
+                    return new Matrix3(
+                        m11, m12, m13,
+                        m21, m22, m23,
+                        m31, m32, m33);
                 }
-            }
-            catch
-            {
+
+                float invLenSq = 1f / len0Sq;
+                return new Matrix3(
+                    m11 * invLenSq, m12 * invLenSq, m13 * invLenSq,
+                    m21 * invLenSq, m22 * invLenSq, m23 * invLenSq,
+                    m31 * invLenSq, m32 * invLenSq, m33 * invLenSq);
             }
 
-            return upper;
+            float c00 = m22 * m33 - m23 * m32;
+            float c01 = m23 * m31 - m21 * m33;
+            float c02 = m21 * m32 - m22 * m31;
+            float det = m11 * c00 + m12 * c01 + m13 * c02;
+            if (float.IsFinite(det) && MathF.Abs(det) > 1e-8f)
+            {
+                float invDet = 1f / det;
+                float c10 = m13 * m32 - m12 * m33;
+                float c11 = m11 * m33 - m13 * m31;
+                float c12 = m12 * m31 - m11 * m32;
+                float c20 = m12 * m23 - m13 * m22;
+                float c21 = m13 * m21 - m11 * m23;
+                float c22 = m11 * m22 - m12 * m21;
+                return new Matrix3(
+                    c00 * invDet, c01 * invDet, c02 * invDet,
+                    c10 * invDet, c11 * invDet, c12 * invDet,
+                    c20 * invDet, c21 * invDet, c22 * invDet);
+            }
+
+            return new Matrix3(
+                m11, m12, m13,
+                m21, m22, m23,
+                m31, m32, m33);
         }
 
         internal static Vector3[]? SkinFrameNormals(
@@ -2104,7 +2311,8 @@ namespace AssetStudio.Avalonia
             Services.Scene3DBlendShapes? blendShapes = null,
             float frameTime = 0f,
             Vector3[]? morphPosScratch = null,
-            Vector3[]? morphNormScratch = null)
+            Vector3[]? morphNormScratch = null,
+            Matrix3[]? normalMatricesScratch = null)
         {
             if (sourceVertexIndices.Length == 0
                 || mesh.m_Skin == null
@@ -2130,8 +2338,11 @@ namespace AssetStudio.Avalonia
                 activeSourceNormals = morphedNorm;
             }
 
-            var normalMatrices = new Matrix3[frameMatrices.Length];
-            for (int b = 0; b < frameMatrices.Length; b++)
+            var boneCount = frameMatrices.Length;
+            var normalMatrices = normalMatricesScratch != null && normalMatricesScratch.Length >= boneCount
+                ? normalMatricesScratch
+                : new Matrix3[boneCount];
+            for (int b = 0; b < boneCount; b++)
             {
                 if (b < mesh.m_BindPose.Length)
                 {
@@ -2170,7 +2381,7 @@ namespace AssetStudio.Avalonia
                     }
 
                     int bIdx = boneIndices![j];
-                    if (bIdx >= 0 && bIdx < normalMatrices.Length)
+                    if (bIdx >= 0 && bIdx < boneCount)
                     {
                         skinnedNormal += Vector3.TransformRow(sourceNormal, normalMatrices[bIdx]) * w;
                     }
@@ -2222,7 +2433,9 @@ namespace AssetStudio.Avalonia
             Vector3[]? morphNormScratch,
             ref Vector3 min,
             ref Vector3 max,
-            bool expandBounds)
+            bool expandBounds,
+            Matrix4[]? skinMatricesScratch = null,
+            Matrix3[]? normalMatricesScratch = null)
         {
             bool hasBlendShapes = blendShapes != null && (blendShapes.HasAnimatedWeights || blendShapes.HasBaseWeights);
             bool canSkin = mesh.m_Skin != null
@@ -2289,10 +2502,19 @@ namespace AssetStudio.Avalonia
                 return true;
             }
 
-            var skinningMatrices = new Matrix4[frameMatrices.Length];
-            var normalMatrices = computeNormals ? new Matrix3[frameMatrices.Length] : null;
+            var boneCount = frameMatrices.Length;
+            var skinningMatrices = skinMatricesScratch != null && skinMatricesScratch.Length >= boneCount
+                ? skinMatricesScratch
+                : new Matrix4[boneCount];
+            Matrix3[]? normalMatrices = null;
+            if (computeNormals)
+            {
+                normalMatrices = normalMatricesScratch != null && normalMatricesScratch.Length >= boneCount
+                    ? normalMatricesScratch
+                    : new Matrix3[boneCount];
+            }
 
-            for (int b = 0; b < frameMatrices.Length; b++)
+            for (int b = 0; b < boneCount; b++)
             {
                 if (b < mesh.m_BindPose!.Length)
                 {
@@ -2338,7 +2560,7 @@ namespace AssetStudio.Avalonia
                     }
 
                     int bIdx = boneIndices![j];
-                    if (bIdx >= 0 && bIdx < skinningMatrices.Length)
+                    if (bIdx >= 0 && bIdx < boneCount)
                     {
                         var posB = Vector3.TransformPosition(sourceVertex, skinningMatrices[bIdx]);
                         skinnedPos += posB * w;
@@ -2419,6 +2641,16 @@ namespace AssetStudio.Avalonia
 
             Vector3[]? morphPosScratch = hasBlendShapes ? new Vector3[sourceVertexData.Length] : null;
             Vector3[]? morphNormScratch = hasBlendShapes && canComputeNormals ? new Vector3[sourceNormalData!.Length] : null;
+            int maxBoneCount = 0;
+            for (int f = 0; f < frameCount; f++)
+            {
+                if (boneMatrices[f].Length > maxBoneCount)
+                {
+                    maxBoneCount = boneMatrices[f].Length;
+                }
+            }
+            Matrix4[]? skinMatricesScratch = maxBoneCount > 0 ? new Matrix4[maxBoneCount] : null;
+            Matrix3[]? normalMatricesScratch = maxBoneCount > 0 && canComputeNormals ? new Matrix3[maxBoneCount] : null;
 
             if (precomputeVertices)
             {
@@ -2444,7 +2676,9 @@ namespace AssetStudio.Avalonia
                         precomputeNormals ? morphNormScratch : null,
                         ref min,
                         ref max,
-                        expandBounds);
+                        expandBounds,
+                        skinMatricesScratch: skinMatricesScratch,
+                        normalMatricesScratch: precomputeNormals ? normalMatricesScratch : null);
 
                     localAnimatedMeshVerts[f] = frameVerts;
                     if (localAnimatedMeshNormals != null && frameNormals != null)
@@ -2482,7 +2716,9 @@ namespace AssetStudio.Avalonia
                 canComputeNormals ? morphNormScratch : null,
                 ref min,
                 ref max,
-                expandBounds);
+                expandBounds,
+                skinMatricesScratch: skinMatricesScratch,
+                normalMatricesScratch: normalMatricesScratch);
 
             if (!skinnedInitial)
             {
@@ -2520,7 +2756,9 @@ namespace AssetStudio.Avalonia
                         morphNormScratch: null,
                         ref min,
                         ref max,
-                        expandBounds: true);
+                        expandBounds: true,
+                        skinMatricesScratch: skinMatricesScratch,
+                        normalMatricesScratch: null);
                 }
             }
 
@@ -2700,6 +2938,7 @@ namespace AssetStudio.Avalonia
                     }
 
                     keepExistingTextures = true;
+                    normalRebindForcedKeepTextures = false;
                     avatarReferenceSourceVertexIndices = referenceMesh.SourceVertexIndices;
                     vertexData = activeVertices;
                     indiceData = referenceMesh.Indices;
@@ -2792,6 +3031,7 @@ namespace AssetStudio.Avalonia
                         rebuiltAnimatedVertices = new Vector3[boneMatrices.Length][];
                         rebuiltAnimatedNormals = precomputeNormals ? new Vector3[boneMatrices.Length][] : null;
                         AllocateCompositeMorphScratch(rebuiltParts, needNormals: precomputeNormals, out var partMorphPosScratch, out var partMorphNormScratch);
+                        AllocateCompositeSkinScratch(rebuiltParts, needNormals: precomputeNormals, out var partSkinMatricesScratch, out var partNormalMatricesScratch);
 
                         for (var f = 0; f < boneMatrices.Length; f++)
                         {
@@ -2807,7 +3047,9 @@ namespace AssetStudio.Avalonia
                                 partMorphNormScratch,
                                 ref ignoredMin,
                                 ref ignoredMax,
-                                expandBounds: false);
+                                expandBounds: false,
+                                partSkinMatricesScratch: partSkinMatricesScratch,
+                                partNormalMatricesScratch: partNormalMatricesScratch);
 
                             rebuiltAnimatedVertices[f] = frameVerts;
                             if (rebuiltAnimatedNormals != null && frameNormals != null)
@@ -2822,6 +3064,7 @@ namespace AssetStudio.Avalonia
                         staticVerts = new Vector3[totalVertexCount];
                         staticNormals = new Vector3[totalVertexCount];
                         AllocateCompositeMorphScratch(rebuiltParts, needNormals: true, out var partMorphPosScratch, out var partMorphNormScratch);
+                        AllocateCompositeSkinScratch(rebuiltParts, needNormals: true, out var partSkinMatricesScratch, out var partNormalMatricesScratch);
                         SkinCompositeFrame(
                             rebuiltParts,
                             boneMatrices[clampedSnapshot],
@@ -2832,7 +3075,9 @@ namespace AssetStudio.Avalonia
                             partMorphNormScratch,
                             ref ignoredMin,
                             ref ignoredMax,
-                            expandBounds: false);
+                            expandBounds: false,
+                            partSkinMatricesScratch: partSkinMatricesScratch,
+                            partNormalMatricesScratch: partNormalMatricesScratch);
                     }
                 }
                 else
@@ -2907,6 +3152,7 @@ namespace AssetStudio.Avalonia
                     }
 
                     keepExistingTextures = true;
+                    normalRebindForcedKeepTextures = false;
                     avatarCompositeParts = rebuiltParts;
                     vertexData = activeVertices;
                     indiceData = combinedIndices;
@@ -2980,7 +3226,7 @@ namespace AssetStudio.Avalonia
 
             animCurrentFrame = clampedFrame;
             var bonePositions = animationFrames[animCurrentFrame];
-            var skeletonVerts = BuildSkeletonVertices(bonePositions, animParentIndices, out int boneLines, out int jointPoints);
+            var skeletonVerts = BuildSkeletonVertices(bonePositions, animParentIndices, out int boneLines, out int jointPoints, out int skeletonSlot);
 
             boneLinesVertexCount = boneLines;
             jointPointsVertexCount = jointPoints;
@@ -2988,6 +3234,7 @@ namespace AssetStudio.Avalonia
             lock (skeletonLock)
             {
                 pendingSkeletonVertices = skeletonVerts;
+                _skeletonPendingSlot = skeletonSlot;
             }
 
             var safeFps = animFps > 0f && float.IsFinite(animFps) ? animFps : 30f;
@@ -3013,6 +3260,7 @@ namespace AssetStudio.Avalonia
                         dynamicSkinBufferIndex ^= 1;
                         var normalsBuf = AcquireDynamicSkinNormalsBuffer(bufIdx, frameVerts.Length);
                         EnsureDynamicCompositeMorphScratch(avatarCompositeParts, needNormals: true);
+                        EnsureDynamicCompositeSkinScratch(avatarCompositeParts, needNormals: true);
                         skinnedNormals = SkinCompositeFrameNormals(
                             avatarCompositeParts,
                             frameVerts.Length,
@@ -3020,7 +3268,8 @@ namespace AssetStudio.Avalonia
                             normalsBuf,
                             frameTime: frameTime,
                             partMorphPosScratch: dynamicCompositeMorphPosScratch,
-                            partMorphNormScratch: dynamicCompositeMorphNormScratch);
+                            partMorphNormScratch: dynamicCompositeMorphNormScratch,
+                            partNormalMatricesScratch: _compositePartNormalMatricesScratch);
                     }
                     else if (avatarReferenceMeshSource != null
                         && avatarReferenceSourceNormals != null
@@ -3038,16 +3287,19 @@ namespace AssetStudio.Avalonia
                             avatarReferenceSourceNormals.Length,
                             hasBlendShapes,
                             needNormals: true);
+                        var frameMats = avatarReferenceBoneMatrices[animCurrentFrame];
+                        EnsureDynamicSingleBoneScratch(frameMats.Length, needNormals: true);
                         skinnedNormals = SkinFrameNormals(
                             avatarReferenceMeshSource,
                             avatarReferenceSourceNormals,
                             avatarReferenceSourceVertexIndices,
-                            avatarReferenceBoneMatrices[animCurrentFrame],
+                            frameMats,
                             normalsBuf,
                             blendShapes: avatarReferenceBlendShapes,
                             frameTime: frameTime,
                             morphPosScratch: dynamicSingleMorphPosScratch,
-                            morphNormScratch: dynamicSingleMorphNormScratch);
+                            morphNormScratch: dynamicSingleMorphNormScratch,
+                            normalMatricesScratch: _boneNormalMatricesScratch);
                     }
                 }
 
@@ -3072,6 +3324,7 @@ namespace AssetStudio.Avalonia
                     bool needSkinnedNormals = normalMode != 1;
                     var skinnedNormals = needSkinnedNormals ? AcquireDynamicSkinNormalsBuffer(bufIdx, totalVertexCount) : null;
                     EnsureDynamicCompositeMorphScratch(avatarCompositeParts, needNormals: needSkinnedNormals);
+                    EnsureDynamicCompositeSkinScratch(avatarCompositeParts, needNormals: needSkinnedNormals);
 
                     var unusedMin = Vector3.Zero;
                     var unusedMax = Vector3.Zero;
@@ -3085,7 +3338,11 @@ namespace AssetStudio.Avalonia
                         needSkinnedNormals ? dynamicCompositeMorphNormScratch : null,
                         ref unusedMin,
                         ref unusedMax,
-                        expandBounds: false);
+                        expandBounds: false,
+                        partSkinMatricesScratch: _compositePartSkinMatricesScratch,
+                        partNormalMatricesScratch: needSkinnedNormals ? _compositePartNormalMatricesScratch : null,
+                        partMinsScratch: _compositePartMinsScratch,
+                        partMaxsScratch: _compositePartMaxsScratch);
 
                     PublishAnimatedFrameGeometry(frameVerts, skinnedNormals);
                 }
@@ -3117,6 +3374,8 @@ namespace AssetStudio.Avalonia
                     avatarReferenceSourceNormals?.Length ?? 0,
                     hasBlendShapes,
                     needNormals: canComputeNormals);
+                var frameMats = avatarReferenceBoneMatrices[animCurrentFrame];
+                EnsureDynamicSingleBoneScratch(frameMats.Length, needNormals: canComputeNormals);
 
                 var unusedMin = Vector3.Zero;
                 var unusedMax = Vector3.Zero;
@@ -3125,7 +3384,7 @@ namespace AssetStudio.Avalonia
                     avatarReferenceSourceVertices,
                     canComputeNormals ? avatarReferenceSourceNormals : null,
                     avatarReferenceSourceVertexIndices,
-                    avatarReferenceBoneMatrices[animCurrentFrame],
+                    frameMats,
                     avatarReferenceParentIndices,
                     avatarReferenceBlendShapes,
                     frameTime,
@@ -3135,7 +3394,9 @@ namespace AssetStudio.Avalonia
                     canComputeNormals ? dynamicSingleMorphNormScratch : null,
                     ref unusedMin,
                     ref unusedMax,
-                    expandBounds: false))
+                    expandBounds: false,
+                    skinMatricesScratch: _boneSkinMatricesScratch,
+                    normalMatricesScratch: canComputeNormals ? _boneNormalMatricesScratch : null))
                 {
                     dynamicSkinBufferIndex ^= 1;
                     PublishAnimatedFrameGeometry(frameVerts, skinnedNormals);
@@ -3164,17 +3425,18 @@ namespace AssetStudio.Avalonia
 
             if (bones != null && parents != null)
             {
-                var skeletonVerts = BuildSkeletonVertices(bones, parents, out int boneLines, out int jointPoints);
+                var skeletonVerts = BuildSkeletonVertices(bones, parents, out int boneLines, out int jointPoints, out int skeletonSlot);
                 boneLinesVertexCount = boneLines;
                 jointPointsVertexCount = jointPoints;
                 lock (skeletonLock)
                 {
                     pendingSkeletonVertices = skeletonVerts;
+                    _skeletonPendingSlot = skeletonSlot;
                 }
             }
         }
 
-        private static void AddOctahedronBone(List<Vector3> verts, Vector3 b, Vector3 a, float scale)
+        private static void WriteOctahedronBone(Vector3[] verts, ref int writeIdx, Vector3 b, Vector3 a, float scale)
         {
             Vector3 v = a - b;
             float len = v.Length;
@@ -3200,23 +3462,25 @@ namespace AssetStudio.Avalonia
             Vector3 p3 = c - u1 * thickness;
             Vector3 p4 = c - u2 * thickness;
 
-            verts.Add(b); verts.Add(p1);
-            verts.Add(b); verts.Add(p2);
-            verts.Add(b); verts.Add(p3);
-            verts.Add(b); verts.Add(p4);
+            int o = writeIdx;
+            verts[o] = b; verts[o + 1] = p1;
+            verts[o + 2] = b; verts[o + 3] = p2;
+            verts[o + 4] = b; verts[o + 5] = p3;
+            verts[o + 6] = b; verts[o + 7] = p4;
 
-            verts.Add(p1); verts.Add(p2);
-            verts.Add(p2); verts.Add(p3);
-            verts.Add(p3); verts.Add(p4);
-            verts.Add(p4); verts.Add(p1);
+            verts[o + 8] = p1; verts[o + 9] = p2;
+            verts[o + 10] = p2; verts[o + 11] = p3;
+            verts[o + 12] = p3; verts[o + 13] = p4;
+            verts[o + 14] = p4; verts[o + 15] = p1;
 
-            verts.Add(p1); verts.Add(a);
-            verts.Add(p2); verts.Add(a);
-            verts.Add(p3); verts.Add(a);
-            verts.Add(p4); verts.Add(a);
+            verts[o + 16] = p1; verts[o + 17] = a;
+            verts[o + 18] = p2; verts[o + 19] = a;
+            verts[o + 20] = p3; verts[o + 21] = a;
+            verts[o + 22] = p4; verts[o + 23] = a;
+            writeIdx = o + 24;
         }
 
-        private static void AddOctahedronJoint(List<Vector3> verts, Vector3 p, float scale)
+        private static void WriteOctahedronJoint(Vector3[] verts, ref int writeIdx, Vector3 p, float scale)
         {
             float r = 0.005f * scale;
             if (r < 1e-5f)
@@ -3224,59 +3488,109 @@ namespace AssetStudio.Avalonia
                 r = 1e-5f;
             }
 
-            Vector3 px1 = p + Vector3.UnitX * r;
-            Vector3 px2 = p - Vector3.UnitX * r;
-            Vector3 py1 = p + Vector3.UnitY * r;
-            Vector3 py2 = p - Vector3.UnitY * r;
-            Vector3 pz1 = p + Vector3.UnitZ * r;
-            Vector3 pz2 = p - Vector3.UnitZ * r;
+            Vector3 px1 = new Vector3(p.X + r, p.Y, p.Z);
+            Vector3 px2 = new Vector3(p.X - r, p.Y, p.Z);
+            Vector3 py1 = new Vector3(p.X, p.Y + r, p.Z);
+            Vector3 py2 = new Vector3(p.X, p.Y - r, p.Z);
+            Vector3 pz1 = new Vector3(p.X, p.Y, p.Z + r);
+            Vector3 pz2 = new Vector3(p.X, p.Y, p.Z - r);
 
-            verts.Add(px1); verts.Add(py1);
-            verts.Add(py1); verts.Add(px2);
-            verts.Add(px2); verts.Add(py2);
-            verts.Add(py2); verts.Add(px1);
+            int o = writeIdx;
+            verts[o] = px1; verts[o + 1] = py1;
+            verts[o + 2] = py1; verts[o + 3] = px2;
+            verts[o + 4] = px2; verts[o + 5] = py2;
+            verts[o + 6] = py2; verts[o + 7] = px1;
 
-            verts.Add(px1); verts.Add(pz1);
-            verts.Add(py1); verts.Add(pz1);
-            verts.Add(px2); verts.Add(pz1);
-            verts.Add(py2); verts.Add(pz1);
+            verts[o + 8] = px1; verts[o + 9] = pz1;
+            verts[o + 10] = py1; verts[o + 11] = pz1;
+            verts[o + 12] = px2; verts[o + 13] = pz1;
+            verts[o + 14] = py2; verts[o + 15] = pz1;
 
-            verts.Add(px1); verts.Add(pz2);
-            verts.Add(py1); verts.Add(pz2);
-            verts.Add(px2); verts.Add(pz2);
-            verts.Add(py2); verts.Add(pz2);
+            verts[o + 16] = px1; verts[o + 17] = pz2;
+            verts[o + 18] = py1; verts[o + 19] = pz2;
+            verts[o + 20] = px2; verts[o + 21] = pz2;
+            verts[o + 22] = py2; verts[o + 23] = pz2;
+            writeIdx = o + 24;
         }
 
-        private Vector3[] BuildSkeletonVertices(Vector3[] bonePositions, int[] parentIndices, out int boneLinesCount, out int jointPointsCount)
+        private Vector3[] BuildSkeletonVertices(Vector3[] bonePositions, int[] parentIndices, out int boneLinesCount, out int jointPointsCount, out int chosenSlot)
         {
-            return BuildSkeletonVerticesStatic(bonePositions, parentIndices, boneScale, out boneLinesCount, out jointPointsCount);
+            int slot = 0;
+            Vector3[]? scratch;
+            lock (skeletonLock)
+            {
+                for (int s = 0; s < _skeletonVerticesBuffers.Length; s++)
+                {
+                    if (s != _skeletonUploadingSlot && s != _skeletonPendingSlot)
+                    {
+                        slot = s;
+                        break;
+                    }
+                }
+                scratch = _skeletonVerticesBuffers[slot];
+            }
+
+            var result = BuildSkeletonVerticesStatic(bonePositions, parentIndices, boneScale, ref scratch, out boneLinesCount, out jointPointsCount);
+            lock (skeletonLock)
+            {
+                _skeletonVerticesBuffers[slot] = scratch;
+            }
+            chosenSlot = slot;
+            return result;
         }
 
         private static Vector3[] BuildSkeletonVerticesStatic(Vector3[] bonePositions, int[] parentIndices, float scale, out int boneLinesCount, out int jointPointsCount)
         {
-            var skeletonVerts = new List<Vector3>(bonePositions.Length * 48);
-            boneLinesCount = 0;
-            jointPointsCount = 0;
+            Vector3[]? destination = null;
+            return BuildSkeletonVerticesStatic(bonePositions, parentIndices, scale, ref destination, out boneLinesCount, out jointPointsCount);
+        }
 
+        private static Vector3[] BuildSkeletonVerticesStatic(Vector3[] bonePositions, int[] parentIndices, float scale, ref Vector3[]? buffer, out int boneLinesCount, out int jointPointsCount)
+        {
+            int maxBoneLines = 0;
             for (int i = 0; i < bonePositions.Length; i++)
             {
                 int pIdx = parentIndices[i];
                 if (pIdx >= 0 && pIdx < bonePositions.Length)
                 {
-                    var a = bonePositions[i];
-                    var b = bonePositions[pIdx];
-                    AddOctahedronBone(skeletonVerts, b, a, scale);
-                    boneLinesCount += 24;
+                    if ((bonePositions[i] - bonePositions[pIdx]).Length >= 1e-5f)
+                    {
+                        maxBoneLines += 24;
+                    }
                 }
             }
 
-            for (int i = 0; i < bonePositions.Length; i++)
+            jointPointsCount = bonePositions.Length * 24;
+            int totalVertices = maxBoneLines + jointPointsCount;
+            if (totalVertices == 0)
             {
-                AddOctahedronJoint(skeletonVerts, bonePositions[i], scale);
-                jointPointsCount += 24;
+                boneLinesCount = 0;
+                return Array.Empty<Vector3>();
             }
 
-            return skeletonVerts.ToArray();
+            if (buffer == null || buffer.Length != totalVertices)
+            {
+                buffer = new Vector3[totalVertices];
+            }
+
+            var skeletonVerts = buffer;
+            int writeIdx = 0;
+            for (int i = 0; i < bonePositions.Length; i++)
+            {
+                int pIdx = parentIndices[i];
+                if (pIdx >= 0 && pIdx < bonePositions.Length)
+                {
+                    WriteOctahedronBone(skeletonVerts, ref writeIdx, bonePositions[pIdx], bonePositions[i], scale);
+                }
+            }
+
+            boneLinesCount = writeIdx;
+            for (int i = 0; i < bonePositions.Length; i++)
+            {
+                WriteOctahedronJoint(skeletonVerts, ref writeIdx, bonePositions[i], scale);
+            }
+
+            return skeletonVerts;
         }
 
         private static string NormalizeBoneName(string name)

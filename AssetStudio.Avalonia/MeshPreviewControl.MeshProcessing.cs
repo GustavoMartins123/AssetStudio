@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace AssetStudio.Avalonia
 {
@@ -62,24 +65,40 @@ namespace AssetStudio.Avalonia
         {
             var componentCount = vertices.Length == vertexCount * 4 ? 4 : 3;
             var result = new Vector3[vertexCount];
-            min = new Vector3(vertices[0], vertices[1], vertices[2]);
-            max = min;
-            for (var v = 0; v < vertexCount; v++)
+            if (componentCount == 3 && vertices.Length >= vertexCount * 3)
             {
-                var vertex = new Vector3(
-                    vertices[v * componentCount],
-                    vertices[v * componentCount + 1],
-                    vertices[v * componentCount + 2]);
-                result[v] = vertex;
-                ExpandBounds(vertex, ref min, ref max);
+                MemoryMarshal.Cast<float, Vector3>(vertices.AsSpan(0, vertexCount * 3)).CopyTo(result);
+            }
+            else
+            {
+                for (var v = 0; v < vertexCount; v++)
+                {
+                    var offset = v * componentCount;
+                    result[v] = new Vector3(
+                        vertices[offset],
+                        vertices[offset + 1],
+                        vertices[offset + 2]);
+                }
             }
 
+            GetMeshPreviewGeometryBounds(result, out min, out max);
             return result;
         }
 
         private static int[] ExtractMeshIndices(IReadOnlyList<uint> indices)
         {
             var result = new int[indices.Count];
+            if (indices is List<uint> list)
+            {
+                var span = CollectionsMarshal.AsSpan(list);
+                MemoryMarshal.Cast<uint, int>(span).CopyTo(result);
+                return result;
+            }
+            if (indices is uint[] arr)
+            {
+                MemoryMarshal.Cast<uint, int>(arr.AsSpan()).CopyTo(result);
+                return result;
+            }
             for (var i = 0; i < indices.Count; i++)
             {
                 result[i] = (int)indices[i];
@@ -97,12 +116,19 @@ namespace AssetStudio.Avalonia
 
             var componentCount = normals.Length == vertexCount * 4 ? 4 : 3;
             var result = new Vector3[vertexCount];
+            if (componentCount == 3 && normals.Length >= vertexCount * 3)
+            {
+                MemoryMarshal.Cast<float, Vector3>(normals.AsSpan(0, vertexCount * 3)).CopyTo(result);
+                return result;
+            }
+
             for (var n = 0; n < vertexCount; n++)
             {
+                var offset = n * componentCount;
                 result[n] = new Vector3(
-                    normals[n * componentCount],
-                    normals[n * componentCount + 1],
-                    normals[n * componentCount + 2]);
+                    normals[offset],
+                    normals[offset + 1],
+                    normals[offset + 2]);
             }
 
             return result;
@@ -331,6 +357,7 @@ namespace AssetStudio.Avalonia
             return total == indexCount ? counts : null;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void ExpandBounds(Vector3 point, ref Vector3 min, ref Vector3 max)
         {
             if (!IsFinitePoint(point))
@@ -342,6 +369,7 @@ namespace AssetStudio.Avalonia
             max = Vector3.ComponentMax(max, point);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool IsFinitePoint(Vector3 point)
         {
             return float.IsFinite(point.X) && float.IsFinite(point.Y) && float.IsFinite(point.Z);
@@ -349,26 +377,178 @@ namespace AssetStudio.Avalonia
 
         private static void GetMeshPreviewGeometryBounds(Vector3[] vertices, out Vector3 min, out Vector3 max)
         {
+            GetMeshPreviewGeometryBounds(vertices, out min, out max, forceScalar: false);
+        }
+
+        internal static void GetMeshPreviewGeometryBounds(Vector3[] vertices, out Vector3 min, out Vector3 max, bool forceScalar)
+        {
             min = Vector3.Zero;
             max = Vector3.Zero;
-            var hasPoint = false;
-            foreach (var vertex in vertices)
+            int count = vertices.Length;
+            if (count == 0)
             {
+                return;
+            }
+
+            int i = 0;
+            bool hasPoint = false;
+            var accMin = new Vector3(float.PositiveInfinity);
+            var accMax = new Vector3(float.NegativeInfinity);
+
+            if (!forceScalar && Vector256.IsHardwareAccelerated && count >= 8)
+            {
+                var posInf = Vector256.Create(float.PositiveInfinity);
+                var negInf = Vector256.Create(float.NegativeInfinity);
+                var vMinX = posInf;
+                var vMinY = posInf;
+                var vMinZ = posInf;
+                var vMaxX = negInf;
+                var vMaxY = negInf;
+                var vMaxZ = negInf;
+
+                Span<float> sx = stackalloc float[8];
+                Span<float> sy = stackalloc float[8];
+                Span<float> sz = stackalloc float[8];
+                ref Vector3 vRef = ref MemoryMarshal.GetArrayDataReference(vertices);
+
+                for (; i + 7 < count; i += 8)
+                {
+                    for (int k = 0; k < 8; k++)
+                    {
+                        var p = Unsafe.Add(ref vRef, i + k);
+                        sx[k] = p.X;
+                        sy[k] = p.Y;
+                        sz[k] = p.Z;
+                    }
+
+                    var vx = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(sx));
+                    var vy = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(sy));
+                    var vz = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(sz));
+                    var finite = Vector256.LessThan(Vector256.Abs(vx), posInf)
+                        & Vector256.LessThan(Vector256.Abs(vy), posInf)
+                        & Vector256.LessThan(Vector256.Abs(vz), posInf);
+                    uint mask = Vector256.ExtractMostSignificantBits(finite);
+                    if (mask == 0xFFu)
+                    {
+                        vMinX = Vector256.Min(vMinX, vx);
+                        vMinY = Vector256.Min(vMinY, vy);
+                        vMinZ = Vector256.Min(vMinZ, vz);
+                        vMaxX = Vector256.Max(vMaxX, vx);
+                        vMaxY = Vector256.Max(vMaxY, vy);
+                        vMaxZ = Vector256.Max(vMaxZ, vz);
+                        hasPoint = true;
+                    }
+                    else if (mask != 0u)
+                    {
+                        for (int k = 0; k < 8; k++)
+                        {
+                            if ((mask & (1u << k)) != 0u)
+                            {
+                                var p = Unsafe.Add(ref vRef, i + k);
+                                accMin = Vector3.ComponentMin(accMin, p);
+                                accMax = Vector3.ComponentMax(accMax, p);
+                                hasPoint = true;
+                            }
+                        }
+                    }
+                }
+
+                for (int k = 0; k < 8; k++)
+                {
+                    float mx = vMinX.GetElement(k);
+                    if (mx < float.PositiveInfinity)
+                    {
+                        accMin = Vector3.ComponentMin(accMin, new Vector3(mx, vMinY.GetElement(k), vMinZ.GetElement(k)));
+                        accMax = Vector3.ComponentMax(accMax, new Vector3(vMaxX.GetElement(k), vMaxY.GetElement(k), vMaxZ.GetElement(k)));
+                    }
+                }
+            }
+            else if (!forceScalar && Vector128.IsHardwareAccelerated && count >= 4)
+            {
+                var posInf = Vector128.Create(float.PositiveInfinity);
+                var negInf = Vector128.Create(float.NegativeInfinity);
+                var vMinX = posInf;
+                var vMinY = posInf;
+                var vMinZ = posInf;
+                var vMaxX = negInf;
+                var vMaxY = negInf;
+                var vMaxZ = negInf;
+
+                Span<float> sx = stackalloc float[4];
+                Span<float> sy = stackalloc float[4];
+                Span<float> sz = stackalloc float[4];
+                ref Vector3 vRef = ref MemoryMarshal.GetArrayDataReference(vertices);
+
+                for (; i + 3 < count; i += 4)
+                {
+                    for (int k = 0; k < 4; k++)
+                    {
+                        var p = Unsafe.Add(ref vRef, i + k);
+                        sx[k] = p.X;
+                        sy[k] = p.Y;
+                        sz[k] = p.Z;
+                    }
+
+                    var vx = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(sx));
+                    var vy = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(sy));
+                    var vz = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(sz));
+                    var finite = Vector128.LessThan(Vector128.Abs(vx), posInf)
+                        & Vector128.LessThan(Vector128.Abs(vy), posInf)
+                        & Vector128.LessThan(Vector128.Abs(vz), posInf);
+                    uint mask = Vector128.ExtractMostSignificantBits(finite);
+                    if (mask == 0xFu)
+                    {
+                        vMinX = Vector128.Min(vMinX, vx);
+                        vMinY = Vector128.Min(vMinY, vy);
+                        vMinZ = Vector128.Min(vMinZ, vz);
+                        vMaxX = Vector128.Max(vMaxX, vx);
+                        vMaxY = Vector128.Max(vMaxY, vy);
+                        vMaxZ = Vector128.Max(vMaxZ, vz);
+                        hasPoint = true;
+                    }
+                    else if (mask != 0u)
+                    {
+                        for (int k = 0; k < 4; k++)
+                        {
+                            if ((mask & (1u << k)) != 0u)
+                            {
+                                var p = Unsafe.Add(ref vRef, i + k);
+                                accMin = Vector3.ComponentMin(accMin, p);
+                                accMax = Vector3.ComponentMax(accMax, p);
+                                hasPoint = true;
+                            }
+                        }
+                    }
+                }
+
+                for (int k = 0; k < 4; k++)
+                {
+                    float mx = vMinX.GetElement(k);
+                    if (mx < float.PositiveInfinity)
+                    {
+                        accMin = Vector3.ComponentMin(accMin, new Vector3(mx, vMinY.GetElement(k), vMinZ.GetElement(k)));
+                        accMax = Vector3.ComponentMax(accMax, new Vector3(vMaxX.GetElement(k), vMaxY.GetElement(k), vMaxZ.GetElement(k)));
+                    }
+                }
+            }
+
+            for (; i < count; i++)
+            {
+                var vertex = vertices[i];
                 if (!IsFinitePoint(vertex))
                 {
                     continue;
                 }
 
-                if (!hasPoint)
-                {
-                    min = vertex;
-                    max = vertex;
-                    hasPoint = true;
-                }
-                else
-                {
-                    ExpandBounds(vertex, ref min, ref max);
-                }
+                accMin = Vector3.ComponentMin(accMin, vertex);
+                accMax = Vector3.ComponentMax(accMax, vertex);
+                hasPoint = true;
+            }
+
+            if (hasPoint)
+            {
+                min = accMin;
+                max = accMax;
             }
         }
 

@@ -4,6 +4,9 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -246,7 +249,19 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
     private Mat4[] _currentBonePoses;
     private Mat4[] _previousBonePoses;
     private bool _hasPreviousPose;
+    private bool _hasLastEvaluatedInputs;
+    private bool _lastFrameWasStationary;
+    private int _lastActiveBones;
+    private bool _lastHadMorphedPos;
+    private bool _lastHadMorphedNorm;
+    private bool _lastHadMorphedTang;
+    private float[] _lastMorphedPos = Array.Empty<float>();
+    private float[] _lastMorphedNorm = Array.Empty<float>();
+    private float[] _lastMorphedTang = Array.Empty<float>();
     private bool _disposed;
+
+    private const int ParallelSkinningThreshold = 65_536;
+    private const int ParallelSkinningChunkSize = 1024;
 
     private IShaderPreviewDevice? _device;
     private GpuBufferHandle _restVertexBuffer;
@@ -383,6 +398,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
     public void ResetHistory()
     {
         _hasPreviousPose = false;
+        _lastFrameWasStationary = true;
         _currentBonePoses.AsSpan().CopyTo(_previousBonePoses);
         for (int v = 0; v < _deformedVertices.Length; v++)
         {
@@ -397,7 +413,7 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         }
     }
 
-    public void EvaluateAndUpload(
+    public unsafe void EvaluateAndUpload(
         ReadOnlySpan<Mat4> boneMatrices,
         ReadOnlySpan<float> morphedPositions,
         ReadOnlySpan<float> morphedNormals,
@@ -405,11 +421,67 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         Span<float> outPositions,
         Span<float> outNormals,
         Span<float> outTangents,
-        bool resetHistory = false)
+        bool resetHistory = false,
+        bool forceScalar = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         int activeBones = boneMatrices.Length;
+        int vertexCount = _weightTable.VertexCount;
+        bool hasMorphedPos = morphedPositions.Length >= vertexCount * 3;
+        bool hasMorphedNorm = morphedNormals.Length >= vertexCount * 3;
+        bool hasMorphedTang = morphedTangents.Length >= vertexCount * 4;
+        bool writePos = outPositions.Length >= vertexCount * 3;
+        bool writeNorm = outNormals.Length >= vertexCount * 3;
+        bool writeTang = outTangents.Length >= vertexCount * 4;
+
+        bool canCheckUnchanged = !resetHistory
+            && _hasPreviousPose
+            && _hasLastEvaluatedInputs
+            && activeBones > 0
+            && activeBones == _lastActiveBones
+            && hasMorphedPos == _lastHadMorphedPos
+            && hasMorphedNorm == _lastHadMorphedNorm
+            && hasMorphedTang == _lastHadMorphedTang;
+
+        if (canCheckUnchanged)
+        {
+            bool bonesUnchanged = MemoryMarshal.AsBytes(boneMatrices)
+                .SequenceEqual(MemoryMarshal.AsBytes(_currentBonePoses.AsSpan(0, activeBones)));
+            bool morphsUnchanged = bonesUnchanged
+                && (!hasMorphedPos || _lastMorphedPos.AsSpan(0, vertexCount * 3).SequenceEqual(morphedPositions.Slice(0, vertexCount * 3)))
+                && (!hasMorphedNorm || _lastMorphedNorm.AsSpan(0, vertexCount * 3).SequenceEqual(morphedNormals.Slice(0, vertexCount * 3)))
+                && (!hasMorphedTang || _lastMorphedTang.AsSpan(0, vertexCount * 4).SequenceEqual(morphedTangents.Slice(0, vertexCount * 4)));
+
+            if (morphsUnchanged)
+            {
+                if (!_lastFrameWasStationary)
+                {
+                    _currentBonePoses.AsSpan().CopyTo(_previousBonePoses);
+                    for (int v = 0; v < vertexCount; v++)
+                    {
+                        var pos = _deformedVertices[v].Position;
+                        _previousPositions[v] = pos;
+                        _deformedVertices[v].PreviousPosition = pos;
+                    }
+
+                    if (_device != null && _deformedVertexBuffer.IsValid)
+                    {
+                        _device.UpdateBuffer<Mat4>(_previousBonePoseBuffer, _previousBonePoses);
+                        _device.UpdateBuffer<Scene3DGpuDeformedVertex>(_deformedVertexBuffer, _deformedVertices);
+                    }
+
+                    _lastFrameWasStationary = true;
+                }
+
+                if (writePos || writeNorm || writeTang)
+                {
+                    CopyDeformedOutputs(vertexCount, outPositions, outNormals, outTangents, writePos, writeNorm, writeTang);
+                }
+                return;
+            }
+        }
+
         if (activeBones > _currentBonePoses.Length)
         {
             var prev = new Mat4[activeBones];
@@ -428,7 +500,8 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
             }
         }
 
-        if (!resetHistory && _hasPreviousPose)
+        bool hadPreviousPose = _hasPreviousPose;
+        if (!resetHistory && hadPreviousPose)
         {
             _currentBonePoses.AsSpan().CopyTo(_previousBonePoses);
         }
@@ -438,34 +511,193 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
             boneMatrices.CopyTo(_currentBonePoses);
         }
 
-        if (resetHistory || !_hasPreviousPose)
+        if (resetHistory || !hadPreviousPose)
         {
             _currentBonePoses.AsSpan().CopyTo(_previousBonePoses);
         }
 
-        int vertexCount = _weightTable.VertexCount;
+        if (hasMorphedPos)
+        {
+            int len = vertexCount * 3;
+            if (_lastMorphedPos.Length < len) _lastMorphedPos = new float[len];
+            morphedPositions.Slice(0, len).CopyTo(_lastMorphedPos);
+        }
+        if (hasMorphedNorm)
+        {
+            int len = vertexCount * 3;
+            if (_lastMorphedNorm.Length < len) _lastMorphedNorm = new float[len];
+            morphedNormals.Slice(0, len).CopyTo(_lastMorphedNorm);
+        }
+        if (hasMorphedTang)
+        {
+            int len = vertexCount * 4;
+            if (_lastMorphedTang.Length < len) _lastMorphedTang = new float[len];
+            morphedTangents.Slice(0, len).CopyTo(_lastMorphedTang);
+        }
+
+        bool useHistory = !resetHistory && hadPreviousPose;
+
+        fixed (float* pMorphPos = morphedPositions)
+        fixed (float* pMorphNorm = morphedNormals)
+        fixed (float* pMorphTang = morphedTangents)
+        fixed (float* pOutPos = outPositions)
+        fixed (float* pOutNorm = outNormals)
+        fixed (float* pOutTang = outTangents)
+        {
+            if (vertexCount >= ParallelSkinningThreshold)
+            {
+                EvaluateParallelChunks(
+                    vertexCount,
+                    activeBones,
+                    useHistory,
+                    forceScalar,
+                    hasMorphedPos ? pMorphPos : null,
+                    hasMorphedNorm ? pMorphNorm : null,
+                    hasMorphedTang ? pMorphTang : null,
+                    writePos ? pOutPos : null,
+                    writeNorm ? pOutNorm : null,
+                    writeTang ? pOutTang : null);
+            }
+            else
+            {
+                SkinVertexRange(
+                    0,
+                    vertexCount,
+                    activeBones,
+                    useHistory,
+                    forceScalar,
+                    hasMorphedPos ? pMorphPos : null,
+                    hasMorphedNorm ? pMorphNorm : null,
+                    hasMorphedTang ? pMorphTang : null,
+                    writePos ? pOutPos : null,
+                    writeNorm ? pOutNorm : null,
+                    writeTang ? pOutTang : null);
+            }
+        }
+
+        _hasPreviousPose = true;
+        _hasLastEvaluatedInputs = true;
+        _lastActiveBones = activeBones;
+        _lastHadMorphedPos = hasMorphedPos;
+        _lastHadMorphedNorm = hasMorphedNorm;
+        _lastHadMorphedTang = hasMorphedTang;
+        _lastFrameWasStationary = !useHistory;
+
+        if (_device != null && _deformedVertexBuffer.IsValid)
+        {
+            _device.UpdateBuffer<Mat4>(_currentBonePoseBuffer, _currentBonePoses);
+            _device.UpdateBuffer<Mat4>(_previousBonePoseBuffer, _previousBonePoses);
+            _device.UpdateBuffer<Scene3DGpuDeformedVertex>(_deformedVertexBuffer, _deformedVertices);
+        }
+    }
+
+    private unsafe void EvaluateParallelChunks(
+        int vertexCount,
+        int activeBones,
+        bool useHistory,
+        bool forceScalar,
+        float* morphedPositions,
+        float* morphedNormals,
+        float* morphedTangents,
+        float* outPositions,
+        float* outNormals,
+        float* outTangents)
+    {
+        nint morphPosPtr = (nint)morphedPositions;
+        nint morphNormPtr = (nint)morphedNormals;
+        nint morphTangPtr = (nint)morphedTangents;
+        nint outPosPtr = (nint)outPositions;
+        nint outNormPtr = (nint)outNormals;
+        nint outTangPtr = (nint)outTangents;
+        int chunkCount = (vertexCount + ParallelSkinningChunkSize - 1) / ParallelSkinningChunkSize;
+
+        Parallel.For(0, chunkCount, chunk =>
+        {
+            int startV = chunk * ParallelSkinningChunkSize;
+            int endV = Math.Min(startV + ParallelSkinningChunkSize, vertexCount);
+            SkinVertexRange(
+                startV,
+                endV,
+                activeBones,
+                useHistory,
+                forceScalar,
+                (float*)morphPosPtr,
+                (float*)morphNormPtr,
+                (float*)morphTangPtr,
+                (float*)outPosPtr,
+                (float*)outNormPtr,
+                (float*)outTangPtr);
+        });
+    }
+
+    private void CopyDeformedOutputs(
+        int vertexCount,
+        Span<float> outPositions,
+        Span<float> outNormals,
+        Span<float> outTangents,
+        bool writePos,
+        bool writeNorm,
+        bool writeTang)
+    {
+        for (int v = 0; v < vertexCount; v++)
+        {
+            ref readonly var d = ref _deformedVertices[v];
+            if (writePos)
+            {
+                int pOff = v * 3;
+                outPositions[pOff] = d.Position.X;
+                outPositions[pOff + 1] = d.Position.Y;
+                outPositions[pOff + 2] = d.Position.Z;
+            }
+            if (writeNorm)
+            {
+                int pOff = v * 3;
+                outNormals[pOff] = d.Normal.X;
+                outNormals[pOff + 1] = d.Normal.Y;
+                outNormals[pOff + 2] = d.Normal.Z;
+            }
+            if (writeTang)
+            {
+                int tOff = v * 4;
+                outTangents[tOff] = d.Tangent.X;
+                outTangents[tOff + 1] = d.Tangent.Y;
+                outTangents[tOff + 2] = d.Tangent.Z;
+                outTangents[tOff + 3] = d.Tangent.W;
+            }
+        }
+    }
+
+    private unsafe void SkinVertexRange(
+        int startV,
+        int endV,
+        int activeBones,
+        bool useHistory,
+        bool forceScalar,
+        float* morphedPositions,
+        float* morphedNormals,
+        float* morphedTangents,
+        float* outPositions,
+        float* outNormals,
+        float* outTangents)
+    {
         var spans = _weightTable.Spans;
         var influences = _weightTable.Influences;
-        bool hasMorphedPos = morphedPositions.Length >= vertexCount * 3;
-        bool hasMorphedNorm = morphedNormals.Length >= vertexCount * 3;
-        bool hasMorphedTang = morphedTangents.Length >= vertexCount * 4;
-        bool writePos = outPositions.Length >= vertexCount * 3;
-        bool writeNorm = outNormals.Length >= vertexCount * 3;
-        bool writeTang = outTangents.Length >= vertexCount * 4;
+        bool useSimd = !forceScalar && Vector128.IsHardwareAccelerated;
+        bool useFma = useSimd && Fma.IsSupported;
 
-        for (int v = 0; v < vertexCount; v++)
+        for (int v = startV; v < endV; v++)
         {
             int pOff = v * 3;
             int tOff = v * 4;
             ref readonly var rest = ref _restVertices[v];
 
-            Vec3 srcPos = hasMorphedPos
+            Vec3 srcPos = morphedPositions != null
                 ? new Vec3(morphedPositions[pOff], morphedPositions[pOff + 1], morphedPositions[pOff + 2])
                 : rest.Position;
-            Vec3 srcNorm = hasMorphedNorm
+            Vec3 srcNorm = morphedNormals != null
                 ? new Vec3(morphedNormals[pOff], morphedNormals[pOff + 1], morphedNormals[pOff + 2])
                 : rest.Normal;
-            Vec4 srcTang = hasMorphedTang
+            Vec4 srcTang = morphedTangents != null
                 ? new Vec4(morphedTangents[tOff], morphedTangents[tOff + 1], morphedTangents[tOff + 2], morphedTangents[tOff + 3])
                 : rest.Tangent;
 
@@ -477,65 +709,192 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
             var span = spans[v];
             if (span.Count > 0 && activeBones > 0)
             {
-                Vec3 accPos = Vec3.Zero;
-                Vec3 accNorm = Vec3.Zero;
-                Vec3 accTang = Vec3.Zero;
-                float weightSum = 0f;
                 int start = (int)span.Offset;
-                int end = start + (int)span.Count;
-                for (int i = start; i < end; i++)
+                int count = (int)span.Count;
+                if (useSimd)
                 {
-                    ref readonly var inf = ref influences[i];
-                    if (inf.BoneIndex >= (uint)activeBones)
+                    Vector128<float> b0 = Vector128<float>.Zero;
+                    Vector128<float> b1 = Vector128<float>.Zero;
+                    Vector128<float> b2 = Vector128<float>.Zero;
+                    Vector128<float> b3 = Vector128<float>.Zero;
+                    float weightSum = 0f;
+
+                    if (count <= 4)
                     {
-                        continue;
+                        for (int k = 0; k < count; k++)
+                        {
+                            ref readonly var inf = ref influences[start + k];
+                            if (inf.BoneIndex >= (uint)activeBones) continue;
+                            ref float matPtr = ref Unsafe.As<Mat4, float>(ref _currentBonePoses[(int)inf.BoneIndex]);
+                            var vw = Vector128.Create(inf.Weight);
+                            var r0 = Vector128.LoadUnsafe(ref matPtr, 0);
+                            var r1 = Vector128.LoadUnsafe(ref matPtr, 4);
+                            var r2 = Vector128.LoadUnsafe(ref matPtr, 8);
+                            var r3 = Vector128.LoadUnsafe(ref matPtr, 12);
+                            if (useFma)
+                            {
+                                b0 = Fma.MultiplyAdd(r0, vw, b0);
+                                b1 = Fma.MultiplyAdd(r1, vw, b1);
+                                b2 = Fma.MultiplyAdd(r2, vw, b2);
+                                b3 = Fma.MultiplyAdd(r3, vw, b3);
+                            }
+                            else
+                            {
+                                b0 += r0 * vw;
+                                b1 += r1 * vw;
+                                b2 += r2 * vw;
+                                b3 += r3 * vw;
+                            }
+                            weightSum += inf.Weight;
+                        }
+                    }
+                    else
+                    {
+                        int end = start + count;
+                        for (int i = start; i < end; i++)
+                        {
+                            ref readonly var inf = ref influences[i];
+                            if (inf.BoneIndex >= (uint)activeBones) continue;
+                            ref float matPtr = ref Unsafe.As<Mat4, float>(ref _currentBonePoses[(int)inf.BoneIndex]);
+                            var vw = Vector128.Create(inf.Weight);
+                            var r0 = Vector128.LoadUnsafe(ref matPtr, 0);
+                            var r1 = Vector128.LoadUnsafe(ref matPtr, 4);
+                            var r2 = Vector128.LoadUnsafe(ref matPtr, 8);
+                            var r3 = Vector128.LoadUnsafe(ref matPtr, 12);
+                            if (useFma)
+                            {
+                                b0 = Fma.MultiplyAdd(r0, vw, b0);
+                                b1 = Fma.MultiplyAdd(r1, vw, b1);
+                                b2 = Fma.MultiplyAdd(r2, vw, b2);
+                                b3 = Fma.MultiplyAdd(r3, vw, b3);
+                            }
+                            else
+                            {
+                                b0 += r0 * vw;
+                                b1 += r1 * vw;
+                                b2 += r2 * vw;
+                                b3 += r3 * vw;
+                            }
+                            weightSum += inf.Weight;
+                        }
                     }
 
-                    ref readonly var boneMat = ref _currentBonePoses[(int)inf.BoneIndex];
-                    float w = inf.Weight;
-                    accPos += Vec3.Transform(srcPos, boneMat) * w;
-                    accNorm += Vec3.TransformNormal(srcNorm, boneMat) * w;
-                    accTang += Vec3.TransformNormal(tangXyz, boneMat) * w;
-                    weightSum += w;
-                }
+                    if (weightSum > 1e-6f)
+                    {
+                        var vInvW = Vector128.Create(1f / weightSum);
+                        Vector128<float> vPos = useFma
+                            ? Fma.MultiplyAdd(b0, Vector128.Create(srcPos.X),
+                                Fma.MultiplyAdd(b1, Vector128.Create(srcPos.Y),
+                                    Fma.MultiplyAdd(b2, Vector128.Create(srcPos.Z), b3)))
+                            : b0 * srcPos.X + b1 * srcPos.Y + b2 * srcPos.Z + b3;
+                        vPos *= vInvW;
 
-                if (weightSum > 1e-6f)
+                        Vector128<float> vNorm = useFma
+                            ? Fma.MultiplyAdd(b0, Vector128.Create(srcNorm.X),
+                                Fma.MultiplyAdd(b1, Vector128.Create(srcNorm.Y), b2 * srcNorm.Z))
+                            : b0 * srcNorm.X + b1 * srcNorm.Y + b2 * srcNorm.Z;
+
+                        Vector128<float> vTang = useFma
+                            ? Fma.MultiplyAdd(b0, Vector128.Create(tangXyz.X),
+                                Fma.MultiplyAdd(b1, Vector128.Create(tangXyz.Y), b2 * tangXyz.Z))
+                            : b0 * tangXyz.X + b1 * tangXyz.Y + b2 * tangXyz.Z;
+
+                        pos = new Vec3(vPos.GetElement(0), vPos.GetElement(1), vPos.GetElement(2));
+                        norm = new Vec3(vNorm.GetElement(0), vNorm.GetElement(1), vNorm.GetElement(2));
+                        tangXyz = new Vec3(vTang.GetElement(0), vTang.GetElement(1), vTang.GetElement(2));
+                    }
+                }
+                else
                 {
-                    float invW = 1f / weightSum;
-                    pos = accPos * invW;
-                    norm = accNorm;
-                    tangXyz = accTang;
+                    Vec3 accPos = Vec3.Zero;
+                    Vec3 accNorm = Vec3.Zero;
+                    Vec3 accTang = Vec3.Zero;
+                    float weightSum = 0f;
+                    int end = start + count;
+                    for (int i = start; i < end; i++)
+                    {
+                        ref readonly var inf = ref influences[i];
+                        if (inf.BoneIndex >= (uint)activeBones)
+                        {
+                            continue;
+                        }
+
+                        ref readonly var boneMat = ref _currentBonePoses[(int)inf.BoneIndex];
+                        float w = inf.Weight;
+                        accPos += Vec3.Transform(srcPos, boneMat) * w;
+                        accNorm += Vec3.TransformNormal(srcNorm, boneMat) * w;
+                        accTang += Vec3.TransformNormal(tangXyz, boneMat) * w;
+                        weightSum += w;
+                    }
+
+                    if (weightSum > 1e-6f)
+                    {
+                        float invW = 1f / weightSum;
+                        pos = accPos * invW;
+                        norm = accNorm;
+                        tangXyz = accTang;
+                    }
                 }
             }
 
-            Vec3 unitNorm = norm;
-            float nLenSq = norm.LengthSquared();
-            if (float.IsFinite(nLenSq) && nLenSq > 1e-12f)
+            Vec3 unitNorm;
+            Vec3 finalTangXyz;
+            if (useSimd)
             {
-                unitNorm = norm * (1f / MathF.Sqrt(nLenSq));
+                var vN = Vector128.Create(norm.X, norm.Y, norm.Z, 0f);
+                var nSqVec = vN * vN;
+                float nLenSq = nSqVec.GetElement(0) + nSqVec.GetElement(1) + nSqVec.GetElement(2);
+                Vector128<float> vUnitN = float.IsFinite(nLenSq) && nLenSq > 1e-12f
+                    ? vN * Vector128.Create(1f / MathF.Sqrt(nLenSq))
+                    : Vector128.Create(0f, 1f, 0f, 0f);
+                unitNorm = new Vec3(vUnitN.GetElement(0), vUnitN.GetElement(1), vUnitN.GetElement(2));
+
+                var vT = Vector128.Create(tangXyz.X, tangXyz.Y, tangXyz.Z, 0f);
+                var ntProd = vUnitN * vT;
+                float dot = ntProd.GetElement(0) + ntProd.GetElement(1) + ntProd.GetElement(2);
+                vT = useFma ? Fma.MultiplyAddNegated(vUnitN, Vector128.Create(dot), vT) : vT - vUnitN * dot;
+                var tSqVec = vT * vT;
+                float tLenSq = tSqVec.GetElement(0) + tSqVec.GetElement(1) + tSqVec.GetElement(2);
+                if (float.IsFinite(tLenSq) && tLenSq > 1e-10f)
+                {
+                    vT *= Vector128.Create(1f / MathF.Sqrt(tLenSq));
+                    finalTangXyz = new Vec3(vT.GetElement(0), vT.GetElement(1), vT.GetElement(2));
+                }
+                else
+                {
+                    Scene3DBlendShapes.BuildFallbackOrthogonalTangent(unitNorm.X, unitNorm.Y, unitNorm.Z, out float tx, out float ty, out float tz);
+                    finalTangXyz = new Vec3(tx, ty, tz);
+                }
             }
             else
             {
-                unitNorm = Vec3.UnitY;
+                float nLenSq = norm.LengthSquared();
+                if (float.IsFinite(nLenSq) && nLenSq > 1e-12f)
+                {
+                    unitNorm = norm * (1f / MathF.Sqrt(nLenSq));
+                }
+                else
+                {
+                    unitNorm = Vec3.UnitY;
+                }
+
+                tangXyz -= unitNorm * Vec3.Dot(unitNorm, tangXyz);
+                float tLenSq = tangXyz.LengthSquared();
+                if (float.IsFinite(tLenSq) && tLenSq > 1e-10f)
+                {
+                    finalTangXyz = tangXyz * (1f / MathF.Sqrt(tLenSq));
+                }
+                else
+                {
+                    Scene3DBlendShapes.BuildFallbackOrthogonalTangent(unitNorm.X, unitNorm.Y, unitNorm.Z, out float tx, out float ty, out float tz);
+                    finalTangXyz = new Vec3(tx, ty, tz);
+                }
             }
+
             Vec3 outputNorm = activeBones > 0 ? unitNorm : norm;
-
-            // Gram-Schmidt re-orthogonalization against deformed unit normal preserving tangent.W handedness.
-            tangXyz -= unitNorm * Vec3.Dot(unitNorm, tangXyz);
-            float tLenSq = tangXyz.LengthSquared();
-            if (float.IsFinite(tLenSq) && tLenSq > 1e-10f)
-            {
-                tangXyz *= 1f / MathF.Sqrt(tLenSq);
-            }
-            else
-            {
-                Scene3DBlendShapes.BuildFallbackOrthogonalTangent(unitNorm.X, unitNorm.Y, unitNorm.Z, out float tx, out float ty, out float tz);
-                tangXyz = new Vec3(tx, ty, tz);
-            }
-
-            Vec3 prevPos = (!resetHistory && _hasPreviousPose) ? _previousPositions[v] : pos;
+            Vec3 prevPos = useHistory ? _previousPositions[v] : pos;
             _previousPositions[v] = pos;
-            var finalTang = new Vec4(tangXyz, handedness);
+            var finalTang = new Vec4(finalTangXyz, handedness);
             _deformedVertices[v] = new Scene3DGpuDeformedVertex
             {
                 Position = pos,
@@ -544,34 +903,25 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
                 PreviousPosition = prevPos
             };
 
-            if (writePos)
+            if (outPositions != null)
             {
                 outPositions[pOff] = pos.X;
                 outPositions[pOff + 1] = pos.Y;
                 outPositions[pOff + 2] = pos.Z;
             }
-            if (writeNorm)
+            if (outNormals != null)
             {
                 outNormals[pOff] = outputNorm.X;
                 outNormals[pOff + 1] = outputNorm.Y;
                 outNormals[pOff + 2] = outputNorm.Z;
             }
-            if (writeTang)
+            if (outTangents != null)
             {
                 outTangents[tOff] = finalTang.X;
                 outTangents[tOff + 1] = finalTang.Y;
                 outTangents[tOff + 2] = finalTang.Z;
                 outTangents[tOff + 3] = finalTang.W;
             }
-        }
-
-        _hasPreviousPose = true;
-
-        if (_device != null && _deformedVertexBuffer.IsValid)
-        {
-            _device.UpdateBuffer<Mat4>(_currentBonePoseBuffer, _currentBonePoses);
-            _device.UpdateBuffer<Mat4>(_previousBonePoseBuffer, _previousBonePoses);
-            _device.UpdateBuffer<Scene3DGpuDeformedVertex>(_deformedVertexBuffer, _deformedVertices);
         }
     }
 

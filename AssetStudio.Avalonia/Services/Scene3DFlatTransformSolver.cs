@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -39,6 +40,12 @@ internal sealed class Scene3DFlatTransformSolver
     private int _count;
     private readonly Dictionary<Transform, int> _indexByTransform;
     private int[] _chainStack;
+    private int[] _childOffsets = Array.Empty<int>();
+    private int[] _childIndices = Array.Empty<int>();
+    private int _adjacencyBuiltForCount = -1;
+    private bool _adjacencyDirty = true;
+    private long _dirtyInvalidationCount;
+    private int _lastInvalidatedSubtreeSize;
 
     public Scene3DFlatTransformSolver(int initialCapacity = 256)
     {
@@ -49,6 +56,8 @@ internal sealed class Scene3DFlatTransformSolver
     }
 
     public int TrackedNodeCount => _count;
+    public long DirtyInvalidationCount => _dirtyInvalidationCount;
+    public int LastInvalidatedSubtreeSize => _lastInvalidatedSubtreeSize;
 
     /// <summary>
     /// Computes the exact Unity left-handed local TRS matrix <c>S * R * T</c> in a single pass
@@ -335,6 +344,209 @@ internal sealed class Scene3DFlatTransformSolver
         }
     }
 
+    public int UpdateLocalTransform(
+        Transform tr,
+        AssetStudio.Vector3 localPosition,
+        AssetStudio.Quaternion localRotation,
+        AssetStudio.Vector3 localScale)
+    {
+        bool changed = tr.m_LocalPosition.X != localPosition.X
+            || tr.m_LocalPosition.Y != localPosition.Y
+            || tr.m_LocalPosition.Z != localPosition.Z
+            || tr.m_LocalRotation.X != localRotation.X
+            || tr.m_LocalRotation.Y != localRotation.Y
+            || tr.m_LocalRotation.Z != localRotation.Z
+            || tr.m_LocalRotation.W != localRotation.W
+            || tr.m_LocalScale.X != localScale.X
+            || tr.m_LocalScale.Y != localScale.Y
+            || tr.m_LocalScale.Z != localScale.Z;
+
+        tr.m_LocalPosition = localPosition;
+        tr.m_LocalRotation = localRotation;
+        tr.m_LocalScale = localScale;
+        return changed ? MarkTransformDirty(tr) : 0;
+    }
+
+    public int MarkTransformDirty(Transform tr)
+    {
+        if (tr == null || !_indexByTransform.TryGetValue(tr, out int nodeIndex))
+        {
+            return 0;
+        }
+
+        return MarkTransformDirty(nodeIndex);
+    }
+
+    public int MarkTransformDirty(int nodeIndex)
+    {
+        if ((uint)nodeIndex >= (uint)_count)
+        {
+            return 0;
+        }
+
+        EnsureChildAdjacency();
+        return InvalidateSubtree(nodeIndex, FlagWorldResolved);
+    }
+
+    public int MarkActiveDirty(Transform tr)
+    {
+        if (tr == null || !_indexByTransform.TryGetValue(tr, out int nodeIndex))
+        {
+            return 0;
+        }
+
+        return MarkActiveDirty(nodeIndex);
+    }
+
+    public int MarkActiveDirty(int nodeIndex)
+    {
+        if ((uint)nodeIndex >= (uint)_count)
+        {
+            return 0;
+        }
+
+        EnsureChildAdjacency();
+        return InvalidateSubtree(nodeIndex, FlagActiveResolved | FlagEffectiveActive);
+    }
+
+    private void EnsureChildAdjacency()
+    {
+        if (!_adjacencyDirty && _adjacencyBuiltForCount == _count)
+        {
+            return;
+        }
+
+        if (_count == 0)
+        {
+            _adjacencyBuiltForCount = 0;
+            _adjacencyDirty = false;
+            return;
+        }
+
+        // Resolve parent links for every tracked node; resolving ancestors may append to _count.
+        for (int i = 0; i < _count; i++)
+        {
+            EnsureParentResolved(i);
+        }
+
+        int nodeCount = _count;
+        if (_childOffsets.Length < nodeCount + 1)
+        {
+            _childOffsets = new int[nodeCount + 1];
+        }
+        else
+        {
+            Array.Clear(_childOffsets, 0, nodeCount + 1);
+        }
+
+        int totalEdges = 0;
+        for (int i = 0; i < nodeCount; i++)
+        {
+            int parentIdx = _nodes[i].ParentIndex;
+            if ((uint)parentIdx < (uint)nodeCount)
+            {
+                _childOffsets[parentIdx + 1]++;
+                totalEdges++;
+            }
+        }
+
+        for (int i = 0; i < nodeCount; i++)
+        {
+            _childOffsets[i + 1] += _childOffsets[i];
+        }
+
+        if (_childIndices.Length < totalEdges)
+        {
+            _childIndices = new int[Math.Max(totalEdges, _nodes.Length)];
+        }
+
+        int[] writeCursor = ArrayPool<int>.Shared.Rent(nodeCount);
+        try
+        {
+            Array.Copy(_childOffsets, 0, writeCursor, 0, nodeCount);
+            for (int i = 0; i < nodeCount; i++)
+            {
+                int parentIdx = _nodes[i].ParentIndex;
+                if ((uint)parentIdx < (uint)nodeCount)
+                {
+                    _childIndices[writeCursor[parentIdx]++] = i;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(writeCursor);
+        }
+
+        _adjacencyBuiltForCount = nodeCount;
+        _adjacencyDirty = false;
+    }
+
+    private int InvalidateSubtree(int rootIndex, byte clearMask)
+    {
+        Span<int> inlineQueue = stackalloc int[128];
+        int[]? rentedQueue = null;
+        Span<int> queue = inlineQueue;
+        int head = 0;
+        int tail = 0;
+
+        try
+        {
+            queue[tail++] = rootIndex;
+            _nodes[rootIndex].Flags |= FlagVisiting;
+
+            byte keepMask = unchecked((byte)~clearMask);
+            while (head < tail)
+            {
+                int cur = queue[head++];
+                _nodes[cur].Flags &= keepMask;
+
+                int childStart = _childOffsets[cur];
+                int childEnd = _childOffsets[cur + 1];
+                for (int e = childStart; e < childEnd; e++)
+                {
+                    int child = _childIndices[e];
+                    if ((_nodes[child].Flags & FlagVisiting) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (tail == queue.Length)
+                    {
+                        int newCap = queue.Length * 2;
+                        int[] grown = ArrayPool<int>.Shared.Rent(newCap);
+                        queue.Slice(0, tail).CopyTo(grown);
+                        if (rentedQueue != null)
+                        {
+                            ArrayPool<int>.Shared.Return(rentedQueue);
+                        }
+                        rentedQueue = grown;
+                        queue = rentedQueue;
+                    }
+
+                    _nodes[child].Flags |= FlagVisiting;
+                    queue[tail++] = child;
+                }
+            }
+
+            _dirtyInvalidationCount++;
+            _lastInvalidatedSubtreeSize = tail;
+            return tail;
+        }
+        finally
+        {
+            for (int i = 0; i < tail; i++)
+            {
+                _nodes[queue[i]].Flags &= unchecked((byte)~FlagVisiting);
+            }
+
+            if (rentedQueue != null)
+            {
+                ArrayPool<int>.Shared.Return(rentedQueue);
+            }
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int GetOrAddNode(Transform tr)
     {
@@ -357,6 +569,7 @@ internal sealed class Scene3DFlatTransformSolver
             Flags = 0
         };
         slot = idx;
+        _adjacencyDirty = true;
         return idx;
     }
 
@@ -380,6 +593,7 @@ internal sealed class Scene3DFlatTransformSolver
         }
 
         _nodes[idx].ParentIndex = parentIdx;
+        _adjacencyDirty = true;
         return parentIdx;
     }
 

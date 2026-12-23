@@ -352,6 +352,7 @@ namespace AssetStudio.Avalonia
             }
 
             keepExistingTextures = true;
+            normalRebindForcedKeepTextures = false;
             previewMaterialMode = true;
 
             lock (textureLock)
@@ -386,6 +387,7 @@ namespace AssetStudio.Avalonia
             if (skinnedSubMeshSurfaces != null)
             {
                 keepExistingTextures = true;
+                normalRebindForcedKeepTextures = false;
                 previewMaterialMode = true;
             }
 
@@ -1016,29 +1018,109 @@ namespace AssetStudio.Avalonia
             return texId;
         }
 
+        private int _trackedVaoSkeleton;
+        private int _trackedVboSkeleton;
+        private int _vboSkeletonCapacityBytes;
+        private int _trackedVaoPosition;
+        private int _trackedVboPosition;
+        private int _vboPositionCapacityBytes;
+        private int _trackedVaoNormal;
+        private int _trackedVboNormal;
+        private int _vboNormalCapacityBytes;
+
+        private void ResetDynamicVboCapacityTracking()
+        {
+            _trackedVaoPosition = 0;
+            _trackedVboPosition = 0;
+            _vboPositionCapacityBytes = 0;
+            _trackedVaoNormal = 0;
+            _trackedVboNormal = 0;
+            _vboNormalCapacityBytes = 0;
+            ResetDynamicSkeletonVboCapacityTracking();
+        }
+
+        private void ResetDynamicSkeletonVboCapacityTracking()
+        {
+            _trackedVaoSkeleton = 0;
+            _trackedVboSkeleton = 0;
+            _vboSkeletonCapacityBytes = 0;
+        }
+
+        private static void UploadDynamicArrayBuffer(
+            int vaoHandle,
+            int vboHandle,
+            Vector3[] data,
+            ref int trackedVao,
+            ref int trackedVbo,
+            ref int capacityBytes)
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, vboHandle);
+            if (trackedVao != vaoHandle || trackedVbo != vboHandle)
+            {
+                GL.GetBufferParameter(BufferTarget.ArrayBuffer, BufferParameterName.BufferSize, out int existingSize);
+                trackedVao = vaoHandle;
+                trackedVbo = vboHandle;
+                capacityBytes = Math.Max(0, existingSize);
+            }
+
+            int requiredBytes = checked(data.Length * 12);
+            if (capacityBytes >= requiredBytes)
+            {
+                GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)requiredBytes, data);
+            }
+            else
+            {
+                GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)requiredBytes, data, BufferUsageHint.DynamicDraw);
+                capacityBytes = requiredBytes;
+            }
+            GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+        }
+
         private void UploadPendingDynamicGeometry()
         {
             Vector3[]? localSkeletonVerts = null;
+            int uploadingSkeletonSlot = -1;
             lock (skeletonLock)
             {
                 if (pendingSkeletonVertices != null)
                 {
                     localSkeletonVerts = pendingSkeletonVertices;
                     pendingSkeletonVertices = null;
+                    uploadingSkeletonSlot = _skeletonPendingSlot;
+                    _skeletonPendingSlot = -1;
+                    _skeletonUploadingSlot = uploadingSkeletonSlot;
                 }
             }
 
             if (localSkeletonVerts != null)
             {
-                if (vaoSkeleton != 0 && vboSkeleton != 0 && localSkeletonVerts.Length > 0)
+                try
                 {
-                    GL.BindBuffer(BufferTarget.ArrayBuffer, vboSkeleton);
-                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(localSkeletonVerts.Length * 12), localSkeletonVerts, BufferUsageHint.DynamicDraw);
-                    GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+                    if (vaoSkeleton != 0 && vboSkeleton != 0 && localSkeletonVerts.Length > 0)
+                    {
+                        UploadDynamicArrayBuffer(
+                            vaoSkeleton,
+                            vboSkeleton,
+                            localSkeletonVerts,
+                            ref _trackedVaoSkeleton,
+                            ref _trackedVboSkeleton,
+                            ref _vboSkeletonCapacityBytes);
+                    }
+                    else
+                    {
+                        CreateSkeletonVAO(localSkeletonVerts);
+                        ResetDynamicSkeletonVboCapacityTracking();
+                    }
                 }
-                else
+                finally
                 {
-                    CreateSkeletonVAO(localSkeletonVerts);
+                    lock (skeletonLock)
+                    {
+                        if (_skeletonUploadingSlot == uploadingSkeletonSlot)
+                        {
+                            _skeletonUploadingSlot = -1;
+                        }
+                    }
                 }
             }
 
@@ -1060,16 +1142,24 @@ namespace AssetStudio.Avalonia
 
             if (localMeshVerts != null && vboPosition != 0)
             {
-                GL.BindBuffer(BufferTarget.ArrayBuffer, vboPosition);
-                GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(localMeshVerts.Length * 12), localMeshVerts, BufferUsageHint.DynamicDraw);
-                GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+                UploadDynamicArrayBuffer(
+                    vao,
+                    vboPosition,
+                    localMeshVerts,
+                    ref _trackedVaoPosition,
+                    ref _trackedVboPosition,
+                    ref _vboPositionCapacityBytes);
             }
 
             if (localMeshNormals != null && vboNormal != 0)
             {
-                GL.BindBuffer(BufferTarget.ArrayBuffer, vboNormal);
-                GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(localMeshNormals.Length * 12), localMeshNormals, BufferUsageHint.DynamicDraw);
-                GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+                UploadDynamicArrayBuffer(
+                    vao,
+                    vboNormal,
+                    localMeshNormals,
+                    ref _trackedVaoNormal,
+                    ref _trackedVboNormal,
+                    ref _vboNormalCapacityBytes);
             }
         }
 

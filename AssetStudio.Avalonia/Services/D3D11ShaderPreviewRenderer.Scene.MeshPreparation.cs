@@ -57,12 +57,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
     internal static uint[] ConvertSceneIndices(int[] indicesRightHanded)
     {
-        var indices = new uint[indicesRightHanded.Length / 3 * 3];
-        for (int i = 0; i < indices.Length; i++)
+        int len = indicesRightHanded.Length / 3 * 3;
+        if (len == 0)
         {
-            indices[i] = (uint)indicesRightHanded[i];
+            return Array.Empty<uint>();
         }
 
+        var indices = new uint[len];
+        MemoryMarshal.Cast<int, uint>(indicesRightHanded.AsSpan(0, len)).CopyTo(indices);
         return indices;
     }
 

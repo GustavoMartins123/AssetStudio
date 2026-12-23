@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -62,7 +63,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsVector3 LocalMax,
             int StartIndex = 0,
             bool IsIndex16 = false,
-            SharedGpuMeshBuffers? SharedBuffers = null)
+            SharedGpuMeshBuffers? SharedBuffers = null,
+            int VertexCount = 0,
+            bool IsMutableVertexStreams = false,
+            ulong IndexHash = 0,
+            ulong Stream2Hash = 0)
         {
             public ulong ShadowRevision { get; init; }
             public int IndexByteOffset => StartIndex * (IsIndex16 ? sizeof(ushort) : sizeof(uint));
@@ -241,13 +246,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int ResolveDrawStartIndex(in SceneMesh mesh) =>
             _deviceSupportsIndexBufferOffset ? 0 : mesh.StartIndex;
 
-        internal static bool CanPackIndices16(ReadOnlySpan<uint> indices, int vertexCount)
+        internal static bool CanPackIndices16(ReadOnlySpan<uint> indices, int vertexCount, bool forceScalar = false)
         {
             if (vertexCount <= 0 || vertexCount > 65535)
             {
                 return false;
             }
-            for (int i = 0; i < indices.Length; i++)
+
+            int i = 0;
+            int len = indices.Length;
+            if (!forceScalar && Vector256.IsHardwareAccelerated && len >= 8)
+            {
+                var limit = Vector256.Create(65535u);
+                ref uint dataRef = ref MemoryMarshal.GetReference(indices);
+                int simdLimit = len - 8;
+                while (i <= simdLimit)
+                {
+                    var v = Vector256.LoadUnsafe(ref dataRef, (nuint)i);
+                    if (Vector256.ExtractMostSignificantBits(Vector256.GreaterThanOrEqual(v, limit)) != 0u)
+                    {
+                        return false;
+                    }
+                    i += 8;
+                }
+            }
+            if (!forceScalar && Vector128.IsHardwareAccelerated && i <= len - 4)
+            {
+                var limit = Vector128.Create(65535u);
+                ref uint dataRef = ref MemoryMarshal.GetReference(indices);
+                int simdLimit = len - 4;
+                while (i <= simdLimit)
+                {
+                    var v = Vector128.LoadUnsafe(ref dataRef, (nuint)i);
+                    if (Vector128.ExtractMostSignificantBits(Vector128.GreaterThanOrEqual(v, limit)) != 0u)
+                    {
+                        return false;
+                    }
+                    i += 4;
+                }
+            }
+
+            for (; i < len; i++)
             {
                 if (indices[i] >= 65535u)
                 {
@@ -261,12 +300,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (UsesIndex16Buffers && CanPackIndices16(indices, vertexCount))
             {
-                // Keep pooled scratch strictly below the 85 KB LOH threshold so large shared IBs never pin TLS pool buckets.
-                const int MaxPooledIndex16Length = 32768;
-                ushort[]? rented = indices.Length <= MaxPooledIndex16Length
-                    ? ArrayPool<ushort>.Shared.Rent(indices.Length)
-                    : null;
-                var packed = rented ?? new ushort[indices.Length];
+                ushort[] packed = ArrayPool<ushort>.Shared.Rent(indices.Length);
                 try
                 {
                     for (int i = 0; i < indices.Length; i++)
@@ -278,10 +312,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 finally
                 {
-                    if (rented != null)
-                    {
-                        ArrayPool<ushort>.Shared.Return(rented);
-                    }
+                    ArrayPool<ushort>.Shared.Return(packed);
                 }
             }
 
@@ -539,7 +570,75 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             InvalidateGpuOcclusionHistory();
         }
 
-        public void AddPrepackedMesh(
+        private static void ResolvePrepackedBounds(
+            ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+            ref NumericsVector3 localMin,
+            ref NumericsVector3 localMax)
+        {
+            if (float.IsFinite(localMin.X) && float.IsFinite(localMin.Y) && float.IsFinite(localMin.Z)
+                && float.IsFinite(localMax.X) && float.IsFinite(localMax.Y) && float.IsFinite(localMax.Z))
+            {
+                return;
+            }
+
+            localMin = new NumericsVector3(float.PositiveInfinity);
+            localMax = new NumericsVector3(float.NegativeInfinity);
+            for (int i = 0; i < stream0.Length; i++)
+            {
+                var p = stream0[i].Position;
+                if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                {
+                    localMin = NumericsVector3.Min(localMin, p);
+                    localMax = NumericsVector3.Max(localMax, p);
+                }
+            }
+            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+            {
+                localMin = new NumericsVector3(-0.5f);
+                localMax = new NumericsVector3(0.5f);
+            }
+        }
+
+        private static bool DetectUv0Zw(ShaderPreviewRenderer.ExtendedVertex[]? stream2)
+        {
+            if (stream2 == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < stream2.Length; i++)
+            {
+                var uv = stream2[i].Uv0Ext;
+                if (uv.Z != 0f || uv.W != 0f)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static ulong ComputeSpanContentHash(ReadOnlySpan<byte> data)
+        {
+            const ulong OffsetBasis = 14695981039346656037UL;
+            const ulong Prime = 1099511628211UL;
+            ulong hash = OffsetBasis ^ (ulong)data.Length;
+            ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(data);
+            for (int i = 0; i < words.Length; i++)
+            {
+                hash ^= words[i];
+                hash *= Prime;
+            }
+            int tailStart = words.Length * sizeof(ulong);
+            for (int i = tailStart; i < data.Length; i++)
+            {
+                hash ^= data[i];
+                hash *= Prime;
+            }
+            return hash;
+        }
+
+        public bool UpdateDynamicPrepackedMesh(
             int key,
             ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
             ShaderPreviewRenderer.ShadingVertex[] stream1,
@@ -565,26 +664,95 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 throw new ArgumentException("Stream 2 vertex count must match stream 0 vertex count.", nameof(stream2));
             }
 
-            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMin.Y) || !float.IsFinite(localMin.Z)
-                || !float.IsFinite(localMax.X) || !float.IsFinite(localMax.Y) || !float.IsFinite(localMax.Z))
+            ResolvePrepackedBounds(stream0, ref localMin, ref localMax);
+            bool isExtended = stream2 != null;
+            bool hasUv0Zw = isExtended && DetectUv0Zw(stream2);
+            bool wantIndex16 = UsesIndex16Buffers && CanPackIndices16(indices, stream0.Length);
+            ulong indexHash = ComputeSpanContentHash(MemoryMarshal.AsBytes(indices.AsSpan()));
+            ulong stream2Hash = isExtended
+                ? ComputeSpanContentHash(MemoryMarshal.AsBytes(stream2!.AsSpan()))
+                : 0UL;
+
+            if (TryGetMesh(key, out var existing)
+                && existing.SharedBuffers == null
+                && existing.IsMutableVertexStreams
+                && existing.Indices.IsValid
+                && existing.VertexCount == stream0.Length
+                && existing.Count == indices.Length
+                && existing.IsIndex16 == wantIndex16
+                && existing.IndexHash == indexHash)
             {
-                localMin = new NumericsVector3(float.PositiveInfinity);
-                localMax = new NumericsVector3(float.NegativeInfinity);
-                for (int i = 0; i < stream0.Length; i++)
+                if (UsesSplitVertexStreams
+                    && existing.Stream0.IsValid
+                    && existing.Stream1.IsValid
+                    && existing.IsExtended == isExtended
+                    && existing.HasUv0Zw == hasUv0Zw
+                    && existing.Stream2Hash == stream2Hash
+                    && (!isExtended || existing.Stream2.IsValid))
                 {
-                    var p = stream0[i].Position;
-                    if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                    using (_device.EnterContextScope())
                     {
-                        localMin = NumericsVector3.Min(localMin, p);
-                        localMax = NumericsVector3.Max(localMax, p);
+                        _device.UpdateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(existing.Stream0, stream0);
+                        _device.UpdateBuffer<ShaderPreviewRenderer.ShadingVertex>(existing.Stream1, stream1);
+                        var updated = existing with { LocalMin = localMin, LocalMax = localMax };
+                        SetMeshEntry(key, in updated);
                     }
+                    InvalidateGpuOcclusionHistory();
+                    return true;
                 }
-                if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+
+                if (!UsesSplitVertexStreams && existing.MonolithicVertices.IsValid)
                 {
-                    localMin = new NumericsVector3(-0.5f);
-                    localMax = new NumericsVector3(0.5f);
+                    var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
+                    using (_device.EnterContextScope())
+                    {
+                        _device.UpdateBuffer<ShaderPreviewRenderer.Vertex>(existing.MonolithicVertices, vertices);
+                        var updated = existing with { LocalMin = localMin, LocalMax = localMax };
+                        SetMeshEntry(key, in updated);
+                    }
+                    InvalidateGpuOcclusionHistory();
+                    return true;
                 }
             }
+
+            AddPrepackedMesh(key, stream0, stream1, stream2, indices, localMin, localMax, dynamicVertexStreams: true);
+            return false;
+        }
+
+        public void AddPrepackedMesh(
+            int key,
+            ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+            ShaderPreviewRenderer.ShadingVertex[] stream1,
+            ShaderPreviewRenderer.ExtendedVertex[]? stream2,
+            uint[] indices,
+            NumericsVector3 localMin,
+            NumericsVector3 localMax,
+            bool dynamicVertexStreams = false)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ArgumentNullException.ThrowIfNull(stream0);
+            ArgumentNullException.ThrowIfNull(stream1);
+            ArgumentNullException.ThrowIfNull(indices);
+            if (stream0.Length == 0 || indices.Length < 3)
+            {
+                throw new InvalidDataException("The scene mesh has no triangles.");
+            }
+            if (stream1.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 1 vertex count must match stream 0 vertex count.", nameof(stream1));
+            }
+            if (stream2 != null && stream2.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 2 vertex count must match stream 0 vertex count.", nameof(stream2));
+            }
+
+            ResolvePrepackedBounds(stream0, ref localMin, ref localMax);
+            ulong indexHash = dynamicVertexStreams
+                ? ComputeSpanContentHash(MemoryMarshal.AsBytes(indices.AsSpan()))
+                : 0UL;
+            ulong stream2Hash = dynamicVertexStreams && stream2 != null
+                ? ComputeSpanContentHash(MemoryMarshal.AsBytes(stream2.AsSpan()))
+                : 0UL;
 
             using (_device.EnterContextScope())
             {
@@ -592,29 +760,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (UsesSplitVertexStreams)
                 {
                     bool isExtended = stream2 != null;
-                    bool hasUv0Zw = false;
-                    if (isExtended)
-                    {
-                        for (int i = 0; i < stream2!.Length; i++)
-                        {
-                            var uv = stream2[i].Uv0Ext;
-                            if (uv.Z != 0f || uv.W != 0f)
-                            {
-                                hasUv0Zw = true;
-                                break;
-                            }
-                        }
-                    }
+                    bool hasUv0Zw = isExtended && DetectUv0Zw(stream2);
                     GpuBufferHandle vb0 = default, vb1 = default, vb2 = default, ib = default;
                     try
                     {
-                        vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
-                        vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                        vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex, mutable: dynamicVertexStreams);
+                        vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex, mutable: dynamicVertexStreams);
                         vb2 = isExtended
                             ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2!, PreviewBufferKind.Vertex)
                             : default;
                         ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
-                        mesh = new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, localMin, localMax, StartIndex: 0, IsIndex16: isIndex16);
+                        mesh = new SceneMesh(
+                            vb0,
+                            vb1,
+                            vb2,
+                            default,
+                            isExtended,
+                            hasUv0Zw,
+                            ib,
+                            indices.Length,
+                            localMin,
+                            localMax,
+                            StartIndex: 0,
+                            IsIndex16: isIndex16,
+                            VertexCount: stream0.Length,
+                            IsMutableVertexStreams: dynamicVertexStreams,
+                            IndexHash: indexHash,
+                            Stream2Hash: stream2Hash);
                     }
                     catch
                     {
@@ -628,7 +800,42 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
-                    mesh = CreateSceneMesh(vertices, indices, localMin, localMax);
+                    if (dynamicVertexStreams)
+                    {
+                        GpuBufferHandle monoVb = default, monoIb = default;
+                        try
+                        {
+                            monoIb = CreateIndexBuffer(indices, vertices.Length, out bool monoIsIndex16);
+                            monoVb = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex, mutable: true);
+                            mesh = new SceneMesh(
+                                Stream0: default,
+                                Stream1: default,
+                                Stream2: default,
+                                MonolithicVertices: monoVb,
+                                IsExtended: false,
+                                HasUv0Zw: false,
+                                Indices: monoIb,
+                                Count: indices.Length,
+                                LocalMin: localMin,
+                                LocalMax: localMax,
+                                StartIndex: 0,
+                                IsIndex16: monoIsIndex16,
+                                VertexCount: stream0.Length,
+                                IsMutableVertexStreams: true,
+                                IndexHash: indexHash,
+                                Stream2Hash: stream2Hash);
+                        }
+                        catch
+                        {
+                            ReleaseBuffer(monoVb);
+                            ReleaseBuffer(monoIb);
+                            throw;
+                        }
+                    }
+                    else
+                    {
+                        mesh = CreateSceneMesh(vertices, indices, localMin, localMax);
+                    }
                 }
 
                 bool replacing = TryGetMesh(key, out var previous);

@@ -1,6 +1,9 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.Services;
@@ -31,10 +34,59 @@ internal sealed class MeshPreviewBlendShapeSession
         public required float[] RestPositions { get; init; }
         public required float[]? RestNormals { get; init; }
         public required float[] Weights { get; init; }
+        public required float[] LastAppliedWeights { get; init; }
         public required float[] DefaultWeights { get; init; }
         public required List<SliceTarget> Slices { get; init; }
+        public float[]? WorkPositions { get; set; }
+        public float[]? WorkNormals { get; set; }
+        public bool HasAppliedWeights { get; set; }
         public bool IsDirty { get; set; } = true;
         public Dictionary<int, Scene3DAnimatedMeshFrame>? CachedFrames { get; set; }
+
+        public float[] AcquireWorkPositions()
+        {
+            var buf = WorkPositions;
+            if (buf == null || buf.Length != RestPositions.Length)
+            {
+                buf = new float[RestPositions.Length];
+                WorkPositions = buf;
+            }
+            return buf;
+        }
+
+        public float[]? AcquireWorkNormals()
+        {
+            if (RestNormals == null)
+            {
+                return null;
+            }
+
+            var buf = WorkNormals;
+            if (buf == null || buf.Length != RestNormals.Length)
+            {
+                buf = new float[RestNormals.Length];
+                WorkNormals = buf;
+            }
+            return buf;
+        }
+
+        public bool WeightsMatchLastApplied()
+        {
+            if (!HasAppliedWeights)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < Weights.Length; i++)
+            {
+                if (MathF.Abs(Weights[i] - LastAppliedWeights[i]) > 1e-4f)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
     }
 
     private readonly record struct SliceTarget(int ItemIndex, int FirstSubMesh, int SubMeshCount, int[] Indices);
@@ -197,6 +249,7 @@ internal sealed class MeshPreviewBlendShapeSession
 
             var defaultWeights = new float[blendShapes.ChannelCount];
             var weights = new float[blendShapes.ChannelCount];
+            var lastAppliedWeights = new float[blendShapes.ChannelCount];
             for (int c = 0; c < blendShapes.Channels.Count; c++)
             {
                 defaultWeights[c] = blendShapes.Channels[c].BaseWeight;
@@ -215,6 +268,7 @@ internal sealed class MeshPreviewBlendShapeSession
                 RestPositions = restPositions,
                 RestNormals = restNormals,
                 Weights = weights,
+                LastAppliedWeights = lastAppliedWeights,
                 DefaultWeights = defaultWeights,
                 Slices = slices
             });
@@ -317,14 +371,31 @@ internal sealed class MeshPreviewBlendShapeSession
         for (int p = 0; p < _parts.Count; p++)
         {
             var part = _parts[p];
-            if (part.IsDirty || part.CachedFrames == null)
+            if (part.CachedFrames == null || (part.IsDirty && !part.WeightsMatchLastApplied()))
             {
-                var positions = (float[])part.RestPositions.Clone();
-                var normals = (float[]?)part.RestNormals?.Clone();
-                part.BlendShapes.ApplyWeights(part.Weights, positions, normals);
-                if (normals != null)
+                var workPositions = part.AcquireWorkPositions();
+                var workNormals = part.AcquireWorkNormals();
+
+                part.RestPositions.AsSpan().CopyTo(workPositions);
+                if (workNormals != null && part.RestNormals != null)
                 {
-                    NormalizeNormals(normals);
+                    part.RestNormals.AsSpan().CopyTo(workNormals);
+                }
+
+                part.BlendShapes.ApplyWeights(part.Weights, workPositions, workNormals);
+                if (workNormals != null)
+                {
+                    NormalizeNormals(workNormals);
+                }
+
+                // Publish immutable snapshots so concurrent background upload reads can never tear.
+                var publishedPositions = new float[workPositions.Length];
+                workPositions.AsSpan().CopyTo(publishedPositions);
+                float[]? publishedNormals = null;
+                if (workNormals != null)
+                {
+                    publishedNormals = new float[workNormals.Length];
+                    workNormals.AsSpan().CopyTo(publishedNormals);
                 }
 
                 var partFrames = new Dictionary<int, Scene3DAnimatedMeshFrame>(part.Slices.Count);
@@ -335,8 +406,8 @@ internal sealed class MeshPreviewBlendShapeSession
                         part.Mesh,
                         slice.FirstSubMesh,
                         slice.SubMeshCount,
-                        positions,
-                        normals,
+                        publishedPositions,
+                        publishedNormals,
                         deformedFrame: true);
                     if (payload.InterleavedPosNormUv.Length > 0)
                     {
@@ -346,12 +417,18 @@ internal sealed class MeshPreviewBlendShapeSession
                             part.Mesh,
                             slice.FirstSubMesh,
                             slice.SubMeshCount,
-                            positions,
-                            normals);
+                            publishedPositions,
+                            publishedNormals);
                     }
                 }
 
                 part.CachedFrames = partFrames;
+                part.Weights.AsSpan().CopyTo(part.LastAppliedWeights);
+                part.HasAppliedWeights = true;
+                part.IsDirty = false;
+            }
+            else if (part.IsDirty)
+            {
                 part.IsDirty = false;
             }
 
@@ -453,9 +530,126 @@ internal sealed class MeshPreviewBlendShapeSession
         return true;
     }
 
-    private static void NormalizeNormals(float[] normals)
+    internal static void NormalizeNormals(float[] normals, bool forceScalar = false)
     {
-        for (int i = 0; i + 2 < normals.Length; i += 3)
+        int i = 0;
+        int len = normals.Length;
+        if (!forceScalar && Vector256.IsHardwareAccelerated && len >= 24)
+        {
+            var minLenSq = Vector256.Create(1e-12f);
+            var one = Vector256.Create(1f);
+            Span<float> sx = stackalloc float[8];
+            Span<float> sy = stackalloc float[8];
+            Span<float> sz = stackalloc float[8];
+            Span<float> sInv = stackalloc float[8];
+
+            for (; i + 23 < len; i += 24)
+            {
+                for (int k = 0; k < 8; k++)
+                {
+                    int o = i + k * 3;
+                    sx[k] = normals[o];
+                    sy[k] = normals[o + 1];
+                    sz[k] = normals[o + 2];
+                }
+
+                var vx = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(sx));
+                var vy = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(sy));
+                var vz = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(sz));
+                var lenSq = vx * vx + vy * vy + vz * vz;
+                var posInf = Vector256.Create(float.PositiveInfinity);
+                var valid = Vector256.GreaterThan(lenSq, minLenSq) & Vector256.LessThan(Vector256.Abs(lenSq), posInf);
+                if (Vector256.ExtractMostSignificantBits(valid) == 0xFFu)
+                {
+                    var inv = one / Vector256.Sqrt(lenSq);
+                    (vx * inv).StoreUnsafe(ref MemoryMarshal.GetReference(sx));
+                    (vy * inv).StoreUnsafe(ref MemoryMarshal.GetReference(sy));
+                    (vz * inv).StoreUnsafe(ref MemoryMarshal.GetReference(sz));
+                    for (int k = 0; k < 8; k++)
+                    {
+                        int o = i + k * 3;
+                        normals[o] = sx[k];
+                        normals[o + 1] = sy[k];
+                        normals[o + 2] = sz[k];
+                    }
+                }
+                else
+                {
+                    var inv = Vector256.ConditionalSelect(valid, one / Vector256.Sqrt(Vector256.ConditionalSelect(valid, lenSq, one)), one);
+                    inv.StoreUnsafe(ref MemoryMarshal.GetReference(sInv));
+                    for (int k = 0; k < 8; k++)
+                    {
+                        float f = sInv[k];
+                        if (f != 1f)
+                        {
+                            int o = i + k * 3;
+                            normals[o] *= f;
+                            normals[o + 1] *= f;
+                            normals[o + 2] *= f;
+                        }
+                    }
+                }
+            }
+        }
+        else if (!forceScalar && Vector128.IsHardwareAccelerated && len >= 12)
+        {
+            var minLenSq = Vector128.Create(1e-12f);
+            var one = Vector128.Create(1f);
+            Span<float> sx = stackalloc float[4];
+            Span<float> sy = stackalloc float[4];
+            Span<float> sz = stackalloc float[4];
+            Span<float> sInv = stackalloc float[4];
+
+            for (; i + 11 < len; i += 12)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    int o = i + k * 3;
+                    sx[k] = normals[o];
+                    sy[k] = normals[o + 1];
+                    sz[k] = normals[o + 2];
+                }
+
+                var vx = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(sx));
+                var vy = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(sy));
+                var vz = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(sz));
+                var lenSq = vx * vx + vy * vy + vz * vz;
+                var posInf = Vector128.Create(float.PositiveInfinity);
+                var valid = Vector128.GreaterThan(lenSq, minLenSq) & Vector128.LessThan(Vector128.Abs(lenSq), posInf);
+                if (Vector128.ExtractMostSignificantBits(valid) == 0xFu)
+                {
+                    var inv = one / Vector128.Sqrt(lenSq);
+                    (vx * inv).StoreUnsafe(ref MemoryMarshal.GetReference(sx));
+                    (vy * inv).StoreUnsafe(ref MemoryMarshal.GetReference(sy));
+                    (vz * inv).StoreUnsafe(ref MemoryMarshal.GetReference(sz));
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int o = i + k * 3;
+                        normals[o] = sx[k];
+                        normals[o + 1] = sy[k];
+                        normals[o + 2] = sz[k];
+                    }
+                }
+                else
+                {
+                    var inv = Vector128.ConditionalSelect(valid, one / Vector128.Sqrt(Vector128.ConditionalSelect(valid, lenSq, one)), one);
+                    inv.StoreUnsafe(ref MemoryMarshal.GetReference(sInv));
+                    for (int k = 0; k < 4; k++)
+                    {
+                        float f = sInv[k];
+                        if (f != 1f)
+                        {
+                            int o = i + k * 3;
+                            normals[o] *= f;
+                            normals[o + 1] *= f;
+                            normals[o + 2] *= f;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (; i + 2 < len; i += 3)
         {
             float nx = normals[i];
             float ny = normals[i + 1];

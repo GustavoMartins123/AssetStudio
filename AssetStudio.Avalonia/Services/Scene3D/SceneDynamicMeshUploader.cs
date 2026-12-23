@@ -44,7 +44,7 @@ internal sealed class SceneDynamicMeshUploader(
             !_retired && session.AcceptsWave(Generation, Snapshot, Token);
     }
 
-    private readonly record struct Completion(Upload Owner, long Revision, bool Applied);
+    private readonly record struct Completion(Upload Owner, long Revision, bool Applied, bool InPlaceUpdated);
     private readonly Queue<Upload> _pending = new();
     private readonly ConcurrentQueue<Completion> _completed = new();
     private readonly int _concurrency = Scene3DShaderWavePlanner.ResolvePrepConcurrency(false, Environment.ProcessorCount);
@@ -167,19 +167,37 @@ internal sealed class SceneDynamicMeshUploader(
         Scene3DAnimatedMeshFrame? frame, Scene3DMeshGeometryPayload? payload)
     {
         bool applied = false;
+        bool inPlaceUpdated = false;
         try
         {
             var built = await Task.Run(() => frame != null
                 ? SceneMeshPacking.BuildPrepackedFromAnimatedFrame(frame)
                 : SceneMeshPacking.BuildPrepackedFromPayload(payload!), owner.Token).ConfigureAwait(false);
 
-            applied = await owner.Worker.EnqueueUploadAsync(renderer =>
+            (applied, inPlaceUpdated) = await owner.Worker.EnqueueUploadAsync(renderer =>
             {
                 // Edits are superseded strictly. Animation is a stream: let an in-flight
                 // frame finish while newer frames coalesce, then upload the latest one.
-                if (!owner.IsActive(state) || !IsTokenCurrent(owner.ExecutionToken) || (frame == null && revision != owner.Revision)) return false;
+                if (!owner.IsActive(state) || !IsTokenCurrent(owner.ExecutionToken) || (frame == null && revision != owner.Revision))
+                {
+                    return (false, false);
+                }
+
+                if (frame != null && built.PrepackedSplit is { } prepacked)
+                {
+                    bool updated = renderer.UpdateDynamicPrepackedMesh(
+                        owner.Key,
+                        prepacked.Stream0,
+                        prepacked.Stream1,
+                        prepacked.Stream2,
+                        prepacked.Indices,
+                        prepacked.LocalMin,
+                        prepacked.LocalMax);
+                    return (true, updated);
+                }
+
                 SceneMeshPacking.UploadPreparedMesh(renderer, owner.Key, built);
-                return true;
+                return (true, false);
             }, owner.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
@@ -191,7 +209,7 @@ internal sealed class SceneDynamicMeshUploader(
         }
         finally
         {
-            _completed.Enqueue(new(owner, revision, applied));
+            _completed.Enqueue(new(owner, revision, applied, inPlaceUpdated));
             if (Interlocked.Exchange(ref _posted, 1) == 0)
                 host.PostToUi(CompleteOnUi, Scene3DUiDispatchPriority.Render);
         }
@@ -201,6 +219,8 @@ internal sealed class SceneDynamicMeshUploader(
     {
         Interlocked.Exchange(ref _posted, 0);
         bool anyApplied = false;
+        bool anyAssetsChanged = false;
+        bool anyInPlaceUpdated = false;
         while (_completed.TryDequeue(out var completion))
         {
             _running--;
@@ -210,8 +230,17 @@ internal sealed class SceneDynamicMeshUploader(
             if (completion.Applied && (!advanced || owner.Frame != null))
             {
                 var ready = owner.Frame != null ? state.UploadedAnimatedMeshKeys : state.UploadedSessionMeshKeys;
-                state.DrawStateDirty |= ready.Add(owner.Index);
+                bool added = ready.Add(owner.Index);
+                state.DrawStateDirty |= added;
                 anyApplied = true;
+                if (owner.Frame != null && !added && completion.InPlaceUpdated)
+                {
+                    anyInPlaceUpdated = true;
+                }
+                else
+                {
+                    anyAssetsChanged = true;
+                }
             }
 
             if (advanced) _pending.Enqueue(owner);
@@ -220,7 +249,8 @@ internal sealed class SceneDynamicMeshUploader(
         if (host.IsClosingOrClosed) return;
         StartPending();
         if (!anyApplied) return;
-        state.AssetsChanged = true;
+        if (anyAssetsChanged) state.AssetsChanged = true;
+        else if (anyInPlaceUpdated) state.NeedsFrameRefresh = true;
         tick();
     }
 }
