@@ -25,6 +25,9 @@ namespace AssetStudio
         private Dictionary<long, int>? _objectListIndexByPathId;
         public CompactObjectInfoDictionary ObjectInfoDic;
         private readonly object objectCollectionLock = new object();
+        private long materializedClearEpoch;
+
+        internal long MaterializedClearEpoch => System.Threading.Interlocked.Read(ref materializedClearEpoch);
 
         public SerializedFileHeader header;
         private byte m_FileEndianess;
@@ -418,7 +421,8 @@ namespace AssetStudio
                     m_External.guid = new Guid(guidBytes);
                     m_External.type = reader.ReadInt32();
                 }
-                m_External.pathName = reader.ReadStringToNull();
+                var rawPathName = reader.ReadStringToNull();
+                m_External.pathName = assetsManager?.TypeTreePool.InternString(rawPathName) ?? rawPathName;
                 var rawExternalName = Path.GetFileName(m_External.pathName.Replace('\\', '/'));
                 m_External.fileName = assetsManager?.TypeTreePool.InternString(rawExternalName) ?? rawExternalName;
                 m_Externals.Add(m_External);
@@ -834,6 +838,10 @@ namespace AssetStudio
                 else
                 {
                     ReadTypeTree(type.m_Type);
+                    if (assetsManager != null && type.m_Type.m_Nodes.Count > 0)
+                    {
+                        type.m_Type.m_Nodes = assetsManager.GetOrInternCanonicalTypeTreeNodes(type.m_Type.m_Nodes);
+                    }
                 }
                 type.HasEmbeddedTypeTree = type.m_Type?.m_Nodes.Count > 0;
                 if (header.m_Version >= SerializedFileFormatVersion.StoresTypeDependencies)
@@ -876,8 +884,11 @@ namespace AssetStudio
             var typeTreeNode = new TypeTreeNode();
             m_Type.m_Nodes.Add(typeTreeNode);
             typeTreeNode.m_Level = level;
-            typeTreeNode.m_Type = reader.ReadStringToNull();
-            typeTreeNode.m_Name = reader.ReadStringToNull();
+            var stringPool = assetsManager?.TypeTreePool;
+            var rawType = reader.ReadStringToNull();
+            var rawName = reader.ReadStringToNull();
+            typeTreeNode.m_Type = stringPool != null ? stringPool.InternString(rawType) : rawType;
+            typeTreeNode.m_Name = stringPool != null ? stringPool.InternString(rawName) : rawName;
             typeTreeNode.m_ByteSize = reader.ReadInt32();
             if (header.m_Version == SerializedFileFormatVersion.Unknown_2)
             {
@@ -921,7 +932,7 @@ namespace AssetStudio
             if (header.m_Version is SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees)
                 ReadSharedTreeBlock(blockSize, m_Type);
             else
-                ReadTypeTreeData(reader, blockSize, m_Type, fileName);
+                ReadTypeTreeData(reader, blockSize, m_Type, fileName, assetsManager?.TypeTreePool);
             return true;
         }
 
@@ -930,9 +941,12 @@ namespace AssetStudio
         /// Used for TypeTrees inside format 23 files and for the entries of an extracted TypeTree data archive.
         /// </summary>
         internal static void ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName)
-            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _);
+            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _, canonicalPool: null);
 
-        private static Guid[] ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, bool shared, out uint dataVersion)
+        internal static void ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, TypeTreeCanonicalPool? canonicalPool)
+            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _, canonicalPool);
+
+        private static Guid[] ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, bool shared, out uint dataVersion, TypeTreeCanonicalPool? canonicalPool = null)
         {
             long blockStart = reader.Position;
             long remaining = reader.BaseStream.Length - blockStart;
@@ -961,7 +975,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: {numberOfNodes} nodes and {stringBufferSize} string bytes do not fill {blockSize} bytes.");
             }
-            ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, hasRefTypeHash: true, sourceName, retainStringBuffer: shared, canonicalPool: null);
+            ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, hasRefTypeHash: true, sourceName, retainStringBuffer: shared, canonicalPool: canonicalPool);
             Guid[] hashes = Array.Empty<Guid>();
             if (shared)
             {
@@ -1201,6 +1215,40 @@ namespace AssetStudio
             }
         }
 
+        internal bool TryAddObjectIfEpochMatches(Object obj, long expectedEpoch, out Object? existing)
+        {
+            if (objectCollectionLock == null)
+            {
+                return TryAddObjectIfEpochMatchesCore(obj, expectedEpoch, out existing);
+            }
+
+            lock (objectCollectionLock)
+            {
+                return TryAddObjectIfEpochMatchesCore(obj, expectedEpoch, out existing);
+            }
+        }
+
+        private bool TryAddObjectIfEpochMatchesCore(Object obj, long expectedEpoch, out Object? existing)
+        {
+            if (System.Threading.Interlocked.Read(ref materializedClearEpoch) != expectedEpoch)
+            {
+                existing = null;
+                return false;
+            }
+
+            if (ObjectsDic.TryGetValue(obj.m_PathID, out existing) && existing != null)
+            {
+                return true;
+            }
+
+            int index = Objects.Count;
+            Objects.Add(obj);
+            ObjectsDic.Add(obj.m_PathID, obj);
+            (_objectListIndexByPathId ??= new Dictionary<long, int>())[obj.m_PathID] = index;
+            existing = obj;
+            return true;
+        }
+
         public bool TryGetObject(long pathID, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out Object obj)
         {
             lock (objectCollectionLock)
@@ -1238,6 +1286,35 @@ namespace AssetStudio
 
             classId = 0;
             return false;
+        }
+
+        internal SerializedType? ResolveSerializedTypeForObject(int typeId, int classId, long pathId)
+        {
+            if (header != null && header.m_Version >= SerializedFileFormatVersion.RefactoredClassId)
+            {
+                if (m_Types != null && (uint)typeId < (uint)m_Types.Count)
+                {
+                    return m_Types[typeId];
+                }
+            }
+            else if (m_Types != null)
+            {
+                for (int i = 0; i < m_Types.Count; i++)
+                {
+                    var candidate = m_Types[i];
+                    if (candidate != null && candidate.classID == typeId)
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            if (ObjectInfoDic != null && ObjectInfoDic.TryGetValue(pathId, out var info) && info != null)
+            {
+                return info.serializedType;
+            }
+
+            return null;
         }
 
         public void RemoveObject(Object obj)
@@ -1329,19 +1406,26 @@ namespace AssetStudio
         /// </summary>
         public int ClearMaterializedObjects()
         {
+            int cleared;
             if (objectCollectionLock == null)
             {
-                return ClearMaterializedObjectsCore();
+                cleared = ClearMaterializedObjectsCore();
+            }
+            else
+            {
+                lock (objectCollectionLock)
+                {
+                    cleared = ClearMaterializedObjectsCore();
+                }
             }
 
-            lock (objectCollectionLock)
-            {
-                return ClearMaterializedObjectsCore();
-            }
+            assetsManager?.OnSerializedFileMaterializedObjectsCleared(this);
+            return cleared;
         }
 
         private int ClearMaterializedObjectsCore()
         {
+            System.Threading.Interlocked.Increment(ref materializedClearEpoch);
             int objectsCount = Objects?.Count ?? 0;
             int objectsDicCount = ObjectsDic?.Count ?? 0;
             int cleared = Math.Max(objectsCount, objectsDicCount);

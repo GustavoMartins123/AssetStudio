@@ -169,8 +169,9 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
                 if (presentClassIds == null)
                 {
                     presentClassIds = new HashSet<int>();
+                    var scratch = new ObjectInfo();
                     for (int o = 0; o < file.m_Objects.Count; o++)
-                        presentClassIds.Add(file.m_Objects[o].classID);
+                        presentClassIds.Add(file.m_Objects.ReadForIndex(o, scratch).classID);
                 }
                 if (presentClassIds.Contains(type.classID))
                     result.Add(type);

@@ -15,7 +15,7 @@ namespace AssetStudio
             // The extended SerializedFile header occupies 48 bytes.
             if (size > 48L + header.m_MetadataSize - reader.Position)
                 throw new InvalidDataException($"Shared TypeTree block exceeds the metadata in {fileName}.");
-            var hashes = ReadTypeTreeData(reader, size, tree, fileName, shared: true, out uint dataVersion);
+            var hashes = ReadTypeTreeData(reader, size, tree, fileName, shared: true, out uint dataVersion, canonicalPool: assetsManager?.TypeTreePool);
             // Reading recognizes both encodings. Writes require the native encoding for each format.
             uint nativeVersion = header.m_Version == SerializedFileFormatVersion.SharedTypeTreesFormat26 ? 33u : 35u;
             HasMismatchedSharedTreeVersion |= dataVersion != nativeVersion;
@@ -54,7 +54,9 @@ namespace AssetStudio
                     Dictionary<TypeTree, uint> stringOffsets = [with(capacity: 1)];
                     HashSet<TypeTree> activeTrees = [with(capacity: 1)];
                     AppendNodes(tree, 0, 0, 0);
-                    tree.m_Nodes = nodes;
+                    tree.m_Nodes = assetsManager != null && nodes.Count > 0
+                        ? assetsManager.GetOrInternCanonicalTypeTreeNodes(nodes)
+                        : nodes;
                     // All node strings are already resolved on m_Type / m_Name; drop dead raw buffer to keep RAM minimal.
                     tree.m_StringBuffer = Array.Empty<byte>();
 

@@ -31,6 +31,7 @@ namespace AssetStudio
         public string UnityVersion { get; }
         public string UniqueIdFileName { get; }
         public string UniqueIdPrefix { get; }
+        internal byte[] UniqueIdPrefixUtf8 { get; }
 
         public SourceOriginRecord(
             int originId,
@@ -50,6 +51,44 @@ namespace AssetStudio
             UnityVersion = unityVersion ?? string.Empty;
             UniqueIdFileName = string.IsNullOrWhiteSpace(uniqueIdFileName) ? "unknown" : uniqueIdFileName;
             UniqueIdPrefix = uniqueIdPrefix ?? $"{UniqueIdFileName}#{SourceHash}";
+            UniqueIdPrefixUtf8 = string.IsNullOrEmpty(UniqueIdPrefix)
+                ? Array.Empty<byte>()
+                : Encoding.UTF8.GetBytes(UniqueIdPrefix);
+        }
+    }
+
+    public readonly struct CompactArenaRecord
+    {
+        public int Index { get; }
+        public int OriginId { get; }
+        public long PathId { get; }
+        public long ByteStart { get; }
+        public long ByteSize { get; }
+        public ClassIDType ClassId { get; }
+        public int NameId { get; }
+        public int ContainerDirId { get; }
+        public int ContainerLeafId { get; }
+
+        public CompactArenaRecord(
+            int index,
+            int originId,
+            long pathId,
+            long byteStart,
+            long byteSize,
+            ClassIDType classId,
+            int nameId,
+            int containerDirId,
+            int containerLeafId)
+        {
+            Index = index;
+            OriginId = originId;
+            PathId = pathId;
+            ByteStart = byteStart;
+            ByteSize = byteSize;
+            ClassId = classId;
+            NameId = nameId;
+            ContainerDirId = containerDirId;
+            ContainerLeafId = containerLeafId;
         }
     }
 
@@ -140,7 +179,7 @@ namespace AssetStudio
         private int[] _nameIds;
         private int[] _containerDirIds;
         private int[] _containerLeafIds;
-        private byte[] _containerPriorities;
+        private byte[]? _containerPriorities;
         private int _count;
         private int _generation;
 
@@ -185,13 +224,14 @@ namespace AssetStudio
             _nameIds = new int[cap];
             _containerDirIds = new int[cap];
             _containerLeafIds = new int[cap];
-            _containerPriorities = new byte[cap];
+            _containerPriorities = null;
 
             _origins = new List<SourceOriginRecord>(32) { SourceOriginRecord.Empty };
             _keyOriginIdByPrefix = new Dictionary<string, int>(32, StringComparer.Ordinal);
             _originIdByTuple = new Dictionary<(string, string, string, string, string), int>(32);
 
-            _stringPool = new Utf8StringPool(initialStringCapacity: Math.Max(64, cap), initialByteCapacity: Math.Max(1024, cap * 24));
+            int initialByteCap = (int)Math.Min(4L * 1024 * 1024, Math.Max(1024L, (long)cap * 24L));
+            _stringPool = new Utf8StringPool(initialStringCapacity: Math.Max(64, cap), initialByteCapacity: initialByteCap);
             _indexByKey = new Dictionary<AssetHandleKey, int>(cap);
             _indicesByOriginId = new List<List<int>>(32) { new List<int>(0) };
             _originIdsByFileName = new Dictionary<string, List<int>>(32, StringComparer.OrdinalIgnoreCase);
@@ -429,6 +469,129 @@ namespace AssetStudio
                     sourceFile,
                     realObject,
                     tag,
+                    customUniqueId: null);
+            }
+        }
+
+        public int CountByClass(ClassIDType classId)
+        {
+            int target = (int)classId;
+            lock (_syncRoot)
+            {
+                int total = 0;
+                int count = _count;
+                int[] classIds = _classIds;
+                for (int i = 0; i < count; i++)
+                {
+                    if (classIds[i] == target)
+                    {
+                        total++;
+                    }
+                }
+
+                return total;
+            }
+        }
+
+        public Dictionary<ClassIDType, int> CountAllClasses()
+        {
+            lock (_syncRoot)
+            {
+                var counts = new Dictionary<ClassIDType, int>();
+                int count = _count;
+                int[] classIds = _classIds;
+                for (int i = 0; i < count; i++)
+                {
+                    var type = (ClassIDType)classIds[i];
+                    CollectionsMarshal.GetValueRefOrAddDefault(counts, type, out _)++;
+                }
+
+                return counts;
+            }
+        }
+
+        public bool TryGetHandleByKey(AssetHandleKey key, out AssetHandle? handle)
+        {
+            lock (_syncRoot)
+            {
+                if (_indexByKey.TryGetValue(key, out int index))
+                {
+                    handle = new AssetHandle(this, index, _generation);
+                    return true;
+                }
+
+                handle = null;
+                return false;
+            }
+        }
+
+        public int AddCanonicalRecordUtf8(
+            string? serializedFileName,
+            string? originalPath,
+            long pathId,
+            ReadOnlySpan<byte> utf8Name,
+            ClassIDType type,
+            ReadOnlySpan<byte> utf8Container = default,
+            long byteStart = 0,
+            long byteSize = 0,
+            string? sourceHash = null,
+            string? unityVersion = null,
+            SerializedFile? sourceFile = null,
+            string? customUniqueId = null)
+        {
+            string normFile = serializedFileName ?? string.Empty;
+            string normPath = originalPath ?? string.Empty;
+            string normVersion = unityVersion ?? string.Empty;
+
+            lock (_syncRoot)
+            {
+                if (!string.IsNullOrEmpty(customUniqueId))
+                {
+                    return UpsertCustomOrParsedUniqueIdUtf8Unlocked(
+                        customUniqueId,
+                        normFile,
+                        normPath,
+                        normVersion,
+                        pathId,
+                        byteStart,
+                        byteSize,
+                        type,
+                        utf8Name,
+                        utf8Container,
+                        sourceFile,
+                        realObject: null,
+                        tag: null);
+                }
+
+                string effectiveHash = string.IsNullOrEmpty(sourceHash)
+                    ? AssetHandle.BuildSourceHash(normFile, normPath)
+                    : sourceHash;
+                string uniqueIdFileName = string.IsNullOrWhiteSpace(normFile) ? "unknown" : normFile;
+
+                SourceOriginRecord origin = GetOrAddOriginUnlocked(
+                    normFile,
+                    normPath,
+                    effectiveHash,
+                    normVersion,
+                    uniqueIdFileName,
+                    uniqueIdPrefix: null);
+
+                int nameId = utf8Name.IsEmpty ? 0 : _stringPool.GetOrAddUtf8(utf8Name);
+                SplitAndInternContainerUtf8Unlocked(utf8Container, out int dirId, out int leafId);
+                var key = new AssetHandleKey(origin.KeyOriginId, pathId);
+                return UpsertRecordPreInternedUnlocked(
+                    key,
+                    origin,
+                    pathId,
+                    byteStart,
+                    byteSize,
+                    type,
+                    nameId,
+                    dirId,
+                    leafId,
+                    sourceFile,
+                    realObject: null,
+                    tag: null,
                     customUniqueId: null);
             }
         }
@@ -695,6 +858,8 @@ namespace AssetStudio
             private readonly int[] _containerLeafIds;
             private readonly Dictionary<int, SerializedFile>? _sourceFileByOriginId;
             private readonly Dictionary<int, SerializedFile?>? _sourceFilesByIndex;
+            private readonly List<SourceOriginRecord> _origins;
+            private readonly Dictionary<int, string>? _customUniqueIdsByIndex;
             private readonly Utf8StringPool _stringPool;
             private readonly int _count;
 
@@ -710,11 +875,170 @@ namespace AssetStudio
                 _containerLeafIds = arena._containerLeafIds;
                 _sourceFileByOriginId = arena._sourceFileByOriginId;
                 _sourceFilesByIndex = arena._sourceFilesByIndex;
+                _origins = arena._origins;
+                _customUniqueIdsByIndex = arena._customUniqueIdsByIndex;
                 _stringPool = arena._stringPool;
                 _count = arena._count;
             }
 
             public int Count => _count;
+            public int OriginCount => _origins.Count - 1;
+
+            public SourceOriginRecord GetOriginById(int originId)
+            {
+                if ((uint)originId >= (uint)_origins.Count)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(originId), originId, $"OriginId must be in [0, {_origins.Count}).");
+                }
+
+                return _origins[originId];
+            }
+
+            public CompactArenaRecord GetCompactRecord(int index)
+            {
+                ValidateIndex(index);
+                return new CompactArenaRecord(
+                    index,
+                    _originIds[index],
+                    _pathIds[index],
+                    _byteStarts[index],
+                    _byteSizes[index],
+                    (ClassIDType)_classIds[index],
+                    _nameIds[index],
+                    _containerDirIds[index],
+                    _containerLeafIds[index]);
+            }
+
+            public SourceOriginRecord GetOrigin(int index)
+            {
+                ValidateIndex(index);
+                return _origins[_originIds[index]];
+            }
+
+            public ReadOnlySpan<byte> GetNameUtf8(int index)
+            {
+                ValidateIndex(index);
+                return _stringPool.GetValidUtf8Span(_nameIds[index]);
+            }
+
+            public ReadOnlySpan<byte> GetContainerDirUtf8(int index)
+            {
+                ValidateIndex(index);
+                return _stringPool.GetValidUtf8Span(_containerDirIds[index]);
+            }
+
+            public ReadOnlySpan<byte> GetContainerLeafUtf8(int index)
+            {
+                ValidateIndex(index);
+                return _stringPool.GetValidUtf8Span(_containerLeafIds[index]);
+            }
+
+            public ReadOnlySpan<byte> GetUtf8ById(int stringId) => _stringPool.GetValidUtf8Span(stringId);
+
+            public bool HasCustomUniqueId(int index)
+            {
+                ValidateIndex(index);
+                return _customUniqueIdsByIndex != null && _customUniqueIdsByIndex.ContainsKey(index);
+            }
+
+            public bool TryGetCustomUniqueId(int index, out string? customUniqueId)
+            {
+                ValidateIndex(index);
+                if (_customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out customUniqueId))
+                {
+                    return true;
+                }
+
+                customUniqueId = null;
+                return false;
+            }
+
+            public string GetUniqueId(int index)
+            {
+                ValidateIndex(index);
+                if (_customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? customUid))
+                {
+                    return customUid;
+                }
+
+                SourceOriginRecord origin = _origins[_originIds[index]];
+                return string.Concat(origin.UniqueIdPrefix, "#", _pathIds[index].ToString(CultureInfo.InvariantCulture));
+            }
+
+            public bool TryFormatUniqueIdUtf8(int index, Span<byte> destination, out int written)
+            {
+                ValidateIndex(index);
+                if (_customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? customUid))
+                {
+                    return Encoding.UTF8.TryGetBytes(customUid.AsSpan(), destination, out written);
+                }
+
+                byte[] prefixUtf8 = _origins[_originIds[index]].UniqueIdPrefixUtf8;
+                if (destination.Length < prefixUtf8.Length + 2)
+                {
+                    written = 0;
+                    return false;
+                }
+
+                prefixUtf8.CopyTo(destination);
+                destination[prefixUtf8.Length] = (byte)'#';
+                int numberOffset = prefixUtf8.Length + 1;
+                if (!_pathIds[index].TryFormat(destination.Slice(numberOffset), out int numWritten, default, CultureInfo.InvariantCulture))
+                {
+                    written = 0;
+                    return false;
+                }
+
+                written = numberOffset + numWritten;
+                return true;
+            }
+
+            public bool UniqueIdContainsOrdinalIgnoreCase(int index, ReadOnlySpan<byte> needleUtf8)
+            {
+                ValidateIndex(index);
+                if (needleUtf8.IsEmpty)
+                {
+                    return false;
+                }
+
+                int maxLen;
+                if (_customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? customUid))
+                {
+                    maxLen = Encoding.UTF8.GetMaxByteCount(customUid.Length);
+                }
+                else
+                {
+                    maxLen = _origins[_originIds[index]].UniqueIdPrefixUtf8.Length + 1 + 21;
+                }
+
+                byte[]? rented = null;
+                Span<byte> buf = maxLen <= 256
+                    ? stackalloc byte[256]
+                    : (rented = ArrayPool<byte>.Shared.Rent(maxLen));
+                try
+                {
+                    if (!TryFormatUniqueIdUtf8(index, buf, out int written))
+                    {
+                        return false;
+                    }
+
+                    ReadOnlySpan<byte> uidUtf8 = buf.Slice(0, written);
+                    if (Utf8StringPool.IsAscii(needleUtf8) && Utf8StringPool.IsAscii(uidUtf8))
+                    {
+                        return uidUtf8.Length >= needleUtf8.Length
+                            && Utf8StringPool.ContainsAsciiIgnoreCaseMixedNeedle(uidUtf8, needleUtf8);
+                    }
+
+                    return Utf8StringPool.ContainsUtf8Fallback(uidUtf8, needleUtf8);
+                }
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+            }
 
             public ClassIDType GetType(int index)
             {
@@ -854,6 +1178,246 @@ namespace AssetStudio
                     throw new ArgumentOutOfRangeException(nameof(index), index, $"Index must be in [0, {_count}).");
                 }
             }
+        }
+
+        public readonly struct ArenaWriteView
+        {
+            private readonly AssetIndexArena _arena;
+
+            internal ArenaWriteView(AssetIndexArena arena)
+            {
+                _arena = arena;
+            }
+
+            public void ReserveCapacity(int requiredTotalRows)
+            {
+                _arena.ReserveSourceRowsUnlocked(requiredTotalRows);
+            }
+
+            public SourceOriginRecord GetOrAddOrigin(
+                string? serializedFileName,
+                string? originalPath,
+                string? sourceHash,
+                string? unityVersion,
+                string? uniqueIdFileName = null,
+                string? uniqueIdPrefix = null)
+            {
+                string normFile = serializedFileName ?? string.Empty;
+                string normPath = originalPath ?? string.Empty;
+                string effectiveHash = string.IsNullOrEmpty(sourceHash)
+                    ? AssetHandle.BuildSourceHash(normFile, normPath)
+                    : sourceHash;
+                string uidFile = string.IsNullOrWhiteSpace(uniqueIdFileName)
+                    ? (string.IsNullOrWhiteSpace(normFile) ? "unknown" : normFile)
+                    : uniqueIdFileName;
+                return _arena.GetOrAddOriginUnlocked(normFile, normPath, effectiveHash, unityVersion ?? string.Empty, uidFile, uniqueIdPrefix);
+            }
+
+            public SourceOriginRecord GetOrAddOrigin(AssetHandleOrigin handleOrigin)
+            {
+                return _arena.GetOrAddOriginUnlocked(
+                    handleOrigin.SerializedFileName,
+                    handleOrigin.OriginalPath,
+                    handleOrigin.SourceHash,
+                    handleOrigin.UnityVersion,
+                    handleOrigin.UniqueIdFileName,
+                    handleOrigin.UniqueIdPrefix);
+            }
+
+            public int InternUtf8(ReadOnlySpan<byte> utf8Bytes)
+            {
+                return utf8Bytes.IsEmpty ? 0 : _arena._stringPool.GetOrAddUtf8(utf8Bytes);
+            }
+
+            public void SplitAndInternContainerUtf8(ReadOnlySpan<byte> utf8Container, out int dirId, out int leafId)
+            {
+                _arena.SplitAndInternContainerUtf8Unlocked(utf8Container, out dirId, out leafId);
+            }
+
+            public int AddCanonicalRecordUtf8(
+                SourceOriginRecord origin,
+                long pathId,
+                ClassIDType type,
+                long byteStart,
+                long byteSize,
+                ReadOnlySpan<byte> utf8Name,
+                ReadOnlySpan<byte> utf8Container = default,
+                SerializedFile? sourceFile = null,
+                string? customUniqueId = null,
+                bool preserveIndexedRow = false)
+            {
+                if (!string.IsNullOrEmpty(customUniqueId))
+                {
+                    return _arena.UpsertCustomOrParsedUniqueIdUtf8Unlocked(
+                        customUniqueId,
+                        origin.SerializedFileName,
+                        origin.OriginalPath,
+                        origin.UnityVersion,
+                        pathId,
+                        byteStart,
+                        byteSize,
+                        type,
+                        utf8Name,
+                        utf8Container,
+                        sourceFile,
+                        realObject: null,
+                        tag: null);
+                }
+
+                int nameId = utf8Name.IsEmpty ? 0 : _arena._stringPool.GetOrAddUtf8(utf8Name);
+                _arena.SplitAndInternContainerUtf8Unlocked(utf8Container, out int dirId, out int leafId);
+                var key = new AssetHandleKey(origin.KeyOriginId, pathId);
+                return _arena.UpsertRecordPreInternedUnlocked(
+                    key,
+                    origin,
+                    pathId,
+                    byteStart,
+                    byteSize,
+                    type,
+                    nameId,
+                    dirId,
+                    leafId,
+                    sourceFile,
+                    realObject: null,
+                    tag: null,
+                    customUniqueId: null,
+                    preserveIndexedRow);
+            }
+
+            public int AddCanonicalRecordPreInterned(
+                SourceOriginRecord origin,
+                long pathId,
+                ClassIDType type,
+                long byteStart,
+                long byteSize,
+                int nameId,
+                int containerDirId,
+                int containerLeafId,
+                SerializedFile? sourceFile = null,
+                string? customUniqueId = null,
+                bool preserveIndexedRow = false)
+            {
+                if (!string.IsNullOrEmpty(customUniqueId))
+                {
+                    return _arena.UpsertCustomOrParsedUniqueIdPreInternedUnlocked(
+                        customUniqueId,
+                        origin.SerializedFileName,
+                        origin.OriginalPath,
+                        origin.UnityVersion,
+                        pathId,
+                        byteStart,
+                        byteSize,
+                        type,
+                        nameId,
+                        containerDirId,
+                        containerLeafId,
+                        sourceFile,
+                        realObject: null,
+                        tag: null);
+                }
+
+                var key = new AssetHandleKey(origin.KeyOriginId, pathId);
+                return _arena.UpsertRecordPreInternedUnlocked(
+                    key,
+                    origin,
+                    pathId,
+                    byteStart,
+                    byteSize,
+                    type,
+                    nameId,
+                    containerDirId,
+                    containerLeafId,
+                    sourceFile,
+                    realObject: null,
+                    tag: null,
+                    customUniqueId: null,
+                    preserveIndexedRow);
+            }
+        }
+
+        public void ExecuteWriteLocked<TState>(TState state, Action<ArenaWriteView, TState> action)
+        {
+            ArgumentNullException.ThrowIfNull(action);
+            lock (_syncRoot)
+            {
+                action(new ArenaWriteView(this), state);
+            }
+        }
+
+        /// <summary>
+        /// Finalizes indexing by trimming excess backing capacity and releasing container priority storage.
+        /// </summary>
+        public void CompleteIndexing()
+        {
+            lock (_syncRoot)
+            {
+                TrimExcessUnlocked(releaseContainerPriorities: true);
+            }
+        }
+
+        /// <summary>
+        /// Trims excess backing capacity while preserving container priority storage for subsequent updates.
+        /// </summary>
+        public void TrimExcess()
+        {
+            lock (_syncRoot)
+            {
+                TrimExcessUnlocked(releaseContainerPriorities: false);
+            }
+        }
+
+        private void TrimExcessUnlocked(bool releaseContainerPriorities)
+        {
+            if (releaseContainerPriorities)
+            {
+                _containerPriorities = null;
+            }
+
+            int targetCap = _count == 0 ? DefaultInitialCapacity : _count;
+            if (_originIds.Length > targetCap)
+            {
+                Array.Resize(ref _originIds, targetCap);
+                Array.Resize(ref _pathIds, targetCap);
+                Array.Resize(ref _byteStarts, targetCap);
+                Array.Resize(ref _byteSizes, targetCap);
+                Array.Resize(ref _classIds, targetCap);
+                Array.Resize(ref _nameIds, targetCap);
+                Array.Resize(ref _containerDirIds, targetCap);
+                Array.Resize(ref _containerLeafIds, targetCap);
+                if (_containerPriorities != null)
+                {
+                    Array.Resize(ref _containerPriorities, targetCap);
+                }
+            }
+
+            _origins.TrimExcess();
+            _indexByKey.TrimExcess();
+            _indicesByOriginId.TrimExcess();
+            for (int i = 0; i < _indicesByOriginId.Count; i++)
+            {
+                List<int> list = _indicesByOriginId[i];
+                if (list.Capacity > list.Count && list.Capacity > 4)
+                {
+                    list.TrimExcess();
+                }
+            }
+
+            foreach (var list in _originIdsByFileName.Values)
+            {
+                if (list.Capacity > list.Count && list.Capacity > 2)
+                {
+                    list.TrimExcess();
+                }
+            }
+
+            if (_pendingCount == 0 && _pendingQueue.Length > DefaultInitialCapacity)
+            {
+                _pendingQueue = new int[DefaultInitialCapacity];
+                _pendingHead = 0;
+                _pendingTail = 0;
+            }
+
+            _stringPool.TrimExcess();
         }
 
         /// <summary>
@@ -1097,7 +1661,7 @@ namespace AssetStudio
                 _nameIds = new int[DefaultInitialCapacity];
                 _containerDirIds = new int[DefaultInitialCapacity];
                 _containerLeafIds = new int[DefaultInitialCapacity];
-                _containerPriorities = new byte[DefaultInitialCapacity];
+                _containerPriorities = null;
 
                 _origins.Clear();
                 _origins.TrimExcess();
@@ -1145,25 +1709,88 @@ namespace AssetStudio
                 bytes += (long)_nameIds.Length * sizeof(int);
                 bytes += (long)_containerDirIds.Length * sizeof(int);
                 bytes += (long)_containerLeafIds.Length * sizeof(int);
-                bytes += _containerPriorities.Length;
+                bytes += _containerPriorities?.Length ?? 0;
 
                 bytes += _stringPool.EstimateMemoryBytes();
-                bytes += (long)_indexByKey.Count * 24;
+                bytes += EstimateDictionaryBytes(_indexByKey.Count, entryBytes: 24);
                 bytes += (long)_pendingQueue.Length * sizeof(int);
 
-                for (int i = 0; i < _indicesByOriginId.Count; i++)
-                {
-                    bytes += (long)_indicesByOriginId[i].Capacity * sizeof(int);
-                }
-
+                bytes += (long)_origins.Capacity * IntPtr.Size;
                 for (int i = 1; i < _origins.Count; i++)
                 {
                     SourceOriginRecord o = _origins[i];
-                    bytes += 64 + (o.SerializedFileName.Length + o.OriginalPath.Length + o.SourceHash.Length + o.UniqueIdPrefix.Length) * sizeof(char);
+                    bytes += 96
+                        + (o.SerializedFileName.Length + o.OriginalPath.Length + o.SourceHash.Length + o.UnityVersion.Length + o.UniqueIdFileName.Length + o.UniqueIdPrefix.Length) * (long)sizeof(char)
+                        + o.UniqueIdPrefixUtf8.Length;
+                }
+
+                bytes += EstimateDictionaryBytes(_keyOriginIdByPrefix.Count, entryBytes: 20);
+                foreach (var key in _keyOriginIdByPrefix.Keys)
+                {
+                    bytes += 24 + (long)key.Length * sizeof(char);
+                }
+
+                bytes += EstimateDictionaryBytes(_originIdByTuple.Count, entryBytes: 48);
+
+                bytes += (long)_indicesByOriginId.Capacity * IntPtr.Size;
+                for (int i = 0; i < _indicesByOriginId.Count; i++)
+                {
+                    bytes += 32 + (long)_indicesByOriginId[i].Capacity * sizeof(int);
+                }
+
+                bytes += EstimateDictionaryBytes(_originIdsByFileName.Count, entryBytes: 20);
+                foreach (var kvp in _originIdsByFileName)
+                {
+                    bytes += 24 + (long)kvp.Key.Length * sizeof(char);
+                    bytes += 32 + (long)kvp.Value.Capacity * sizeof(int);
+                }
+
+                if (_sourceFileByOriginId != null)
+                {
+                    bytes += EstimateDictionaryBytes(_sourceFileByOriginId.Count, entryBytes: 20);
+                }
+
+                if (_sourceFilesByIndex != null)
+                {
+                    bytes += EstimateDictionaryBytes(_sourceFilesByIndex.Count, entryBytes: 20);
+                }
+
+                if (_realObjectsByIndex != null)
+                {
+                    bytes += EstimateDictionaryBytes(_realObjectsByIndex.Count, entryBytes: 20);
+                }
+
+                if (_tagsByIndex != null)
+                {
+                    bytes += EstimateDictionaryBytes(_tagsByIndex.Count, entryBytes: 20);
+                }
+
+                if (_customUniqueIdsByIndex != null)
+                {
+                    bytes += EstimateDictionaryBytes(_customUniqueIdsByIndex.Count, entryBytes: 20);
+                    foreach (var uid in _customUniqueIdsByIndex.Values)
+                    {
+                        bytes += 24 + (long)uid.Length * sizeof(char);
+                    }
+                }
+
+                if (_indexByCustomUniqueId != null)
+                {
+                    bytes += EstimateDictionaryBytes(_indexByCustomUniqueId.Count, entryBytes: 20);
                 }
 
                 return bytes;
             }
+        }
+
+        private static long EstimateDictionaryBytes(int count, int entryBytes)
+        {
+            if (count <= 0)
+            {
+                return 0;
+            }
+
+            return 64 + (long)count * (entryBytes + sizeof(int));
         }
 
         // Internal write-through mutators called by Arena-bound AssetHandle instances
@@ -1185,7 +1812,10 @@ namespace AssetStudio
                 SplitAndInternContainerUnlocked((value ?? string.Empty).AsSpan(), out int dirId, out int leafId);
                 _containerDirIds[index] = dirId;
                 _containerLeafIds[index] = leafId;
-                _containerPriorities[index] = 0;
+                if (_containerPriorities != null)
+                {
+                    _containerPriorities[index] = 0;
+                }
             }
         }
 
@@ -1450,16 +2080,20 @@ namespace AssetStudio
                 publish();
         }
 
-        internal void ReserveSourceRows(int count)
+        public void ReserveSourceRows(int count)
         {
             lock (_syncRoot)
             {
-                // A source may overlap a cached prefix. Reserve for its rows alone, not count + _count.
-                if (count > _originIds.Length)
-                {
-                    EnsureRowCapacityUnlocked(count);
-                    _indexByKey.EnsureCapacity(count);
-                }
+                ReserveSourceRowsUnlocked(count);
+            }
+        }
+
+        private void ReserveSourceRowsUnlocked(int count)
+        {
+            if (count > _originIds.Length)
+            {
+                EnsureRowCapacityUnlocked(count);
+                _indexByKey.EnsureCapacity(count);
             }
         }
 
@@ -1517,7 +2151,7 @@ namespace AssetStudio
                     return false;
                 }
 
-                var priority = _containerPriorities[index];
+                var priority = _containerPriorities != null ? _containerPriorities[index] : (byte)0;
                 if (!container.IsPreferredTo(priority, priority == container.Priority
                     ? _stringPool.GetConcatenatedString(_containerDirIds[index], _containerLeafIds[index])
                     : null))
@@ -1528,7 +2162,14 @@ namespace AssetStudio
                 SplitAndInternContainerUnlocked(container.Path.AsSpan(), out int dirId, out int leafId);
                 _containerDirIds[index] = dirId;
                 _containerLeafIds[index] = leafId;
-                _containerPriorities[index] = container.Priority;
+                if (container.Priority != 0)
+                {
+                    (_containerPriorities ??= new byte[_originIds.Length])[index] = container.Priority;
+                }
+                else if (_containerPriorities != null)
+                {
+                    _containerPriorities[index] = 0;
+                }
 
                 if ((ClassIDType)_classIds[index] == ClassIDType.Material)
                 {
@@ -2072,6 +2713,40 @@ namespace AssetStudio
 
         // Private helpers (caller holds _syncRoot)
 
+        private int UpsertCustomOrParsedUniqueIdUtf8Unlocked(
+            string rawUniqueId,
+            string serializedFileName,
+            string originalPath,
+            string unityVersion,
+            long pathId,
+            long byteStart,
+            long byteSize,
+            ClassIDType type,
+            ReadOnlySpan<byte> utf8Name,
+            ReadOnlySpan<byte> utf8Container,
+            SerializedFile? sourceFile,
+            Object? realObject,
+            object? tag)
+        {
+            int nameId = utf8Name.IsEmpty ? 0 : _stringPool.GetOrAddUtf8(utf8Name);
+            SplitAndInternContainerUtf8Unlocked(utf8Container, out int dirId, out int leafId);
+            return UpsertCustomOrParsedUniqueIdPreInternedUnlocked(
+                rawUniqueId,
+                serializedFileName,
+                originalPath,
+                unityVersion,
+                pathId,
+                byteStart,
+                byteSize,
+                type,
+                nameId,
+                dirId,
+                leafId,
+                sourceFile,
+                realObject,
+                tag);
+        }
+
         private int UpsertCustomOrParsedUniqueIdUnlocked(
             string rawUniqueId,
             string serializedFileName,
@@ -2083,6 +2758,41 @@ namespace AssetStudio
             ClassIDType type,
             ReadOnlySpan<char> name,
             ReadOnlySpan<char> container,
+            SerializedFile? sourceFile,
+            Object? realObject,
+            object? tag)
+        {
+            int nameId = _stringPool.GetOrAdd(name);
+            SplitAndInternContainerUnlocked(container, out int dirId, out int leafId);
+            return UpsertCustomOrParsedUniqueIdPreInternedUnlocked(
+                rawUniqueId,
+                serializedFileName,
+                originalPath,
+                unityVersion,
+                pathId,
+                byteStart,
+                byteSize,
+                type,
+                nameId,
+                dirId,
+                leafId,
+                sourceFile,
+                realObject,
+                tag);
+        }
+
+        private int UpsertCustomOrParsedUniqueIdPreInternedUnlocked(
+            string rawUniqueId,
+            string serializedFileName,
+            string originalPath,
+            string unityVersion,
+            long pathId,
+            long byteStart,
+            long byteSize,
+            ClassIDType type,
+            int nameId,
+            int dirId,
+            int leafId,
             SerializedFile? sourceFile,
             Object? realObject,
             object? tag)
@@ -2110,15 +2820,16 @@ namespace AssetStudio
 
                 var key = new AssetHandleKey(origin.KeyOriginId, parsedPathId);
                 string? customUid = parsedPathId != pathId ? rawUniqueId : null;
-                return UpsertRecordUnlocked(
+                return UpsertRecordPreInternedUnlocked(
                     key,
                     origin,
                     pathId,
                     byteStart,
                     byteSize,
                     type,
-                    _stringPool.GetOrAdd(name),
-                    container,
+                    nameId,
+                    dirId,
+                    leafId,
                     sourceFile,
                     realObject,
                     tag,
@@ -2136,15 +2847,16 @@ namespace AssetStudio
                     uniqueIdPrefix: rawUniqueId);
 
                 var key = new AssetHandleKey(origin.KeyOriginId, pathId);
-                return UpsertRecordUnlocked(
+                return UpsertRecordPreInternedUnlocked(
                     key,
                     origin,
                     pathId,
                     byteStart,
                     byteSize,
                     type,
-                    _stringPool.GetOrAdd(name),
-                    container,
+                    nameId,
+                    dirId,
+                    leafId,
                     sourceFile,
                     realObject,
                     tag,
@@ -2168,6 +2880,39 @@ namespace AssetStudio
             bool preserveIndexedRow = false)
         {
             SplitAndInternContainerUnlocked(container, out int dirId, out int leafId);
+            return UpsertRecordPreInternedUnlocked(
+                key,
+                origin,
+                pathId,
+                byteStart,
+                byteSize,
+                type,
+                nameId,
+                dirId,
+                leafId,
+                sourceFile,
+                realObject,
+                tag,
+                customUniqueId,
+                preserveIndexedRow);
+        }
+
+        private int UpsertRecordPreInternedUnlocked(
+            AssetHandleKey key,
+            SourceOriginRecord origin,
+            long pathId,
+            long byteStart,
+            long byteSize,
+            ClassIDType type,
+            int nameId,
+            int dirId,
+            int leafId,
+            SerializedFile? sourceFile,
+            Object? realObject,
+            object? tag,
+            string? customUniqueId,
+            bool preserveIndexedRow = false)
+        {
 
             int index;
             bool isExisting = false;
@@ -2222,7 +2967,10 @@ namespace AssetStudio
             _nameIds[index] = nameId;
             _containerDirIds[index] = dirId;
             _containerLeafIds[index] = leafId;
-            _containerPriorities[index] = 0;
+            if (_containerPriorities != null)
+            {
+                _containerPriorities[index] = 0;
+            }
 
             if (!string.IsNullOrEmpty(customUniqueId))
             {
@@ -2543,7 +3291,7 @@ namespace AssetStudio
 
             _origins.Add(record);
             _originIdByTuple[tupleKey] = newOriginId;
-            _indicesByOriginId.Add(new List<int>(64));
+            _indicesByOriginId.Add(new List<int>(4));
 
             if (!string.IsNullOrEmpty(normFile))
             {
@@ -2637,6 +3385,27 @@ namespace AssetStudio
             leafId = _stringPool.GetOrAdd(container.Slice(lastSlash + 1));
         }
 
+        private void SplitAndInternContainerUtf8Unlocked(ReadOnlySpan<byte> utf8Container, out int dirId, out int leafId)
+        {
+            if (utf8Container.IsEmpty)
+            {
+                dirId = 0;
+                leafId = 0;
+                return;
+            }
+
+            int lastSlash = utf8Container.LastIndexOfAny((byte)'/', (byte)'\\');
+            if (lastSlash < 0)
+            {
+                dirId = 0;
+                leafId = _stringPool.GetOrAddUtf8(utf8Container);
+                return;
+            }
+
+            dirId = _stringPool.GetOrAddUtf8(utf8Container.Slice(0, lastSlash + 1));
+            leafId = _stringPool.GetOrAddUtf8(utf8Container.Slice(lastSlash + 1));
+        }
+
         private void EnsureRowCapacityUnlocked(int required)
         {
             if (required <= _originIds.Length)
@@ -2644,10 +3413,10 @@ namespace AssetStudio
                 return;
             }
 
-            int newCap = _originIds.Length;
+            int newCap = Math.Max(16, _originIds.Length);
             while (newCap < required)
             {
-                newCap = newCap > int.MaxValue / 2 ? required : newCap * 2;
+                newCap = newCap > Array.MaxLength / 2 ? required : newCap * 2;
             }
 
             Array.Resize(ref _originIds, newCap);
@@ -2658,7 +3427,10 @@ namespace AssetStudio
             Array.Resize(ref _nameIds, newCap);
             Array.Resize(ref _containerDirIds, newCap);
             Array.Resize(ref _containerLeafIds, newCap);
-            Array.Resize(ref _containerPriorities, newCap);
+            if (_containerPriorities != null)
+            {
+                Array.Resize(ref _containerPriorities, newCap);
+            }
         }
 
         private void EnqueuePendingUnlocked(int index)
@@ -2710,9 +3482,18 @@ namespace AssetStudio
         /// </summary>
         private sealed class Utf8StringPool
         {
-            private byte[] _bytes;
-            private int _byteCount;
+            private const int MinSlabSize = 4096;
+            private const int MaxSlabSize = 4 * 1024 * 1024;
+            private const int DefaultClearStringCapacity = 256;
+            private const int DefaultClearByteCapacity = 4096;
 
+            private List<byte[]> _slabs;
+            private int _activeSlabIndex;
+            private int _activeSlabOffset;
+            private int _nextSlabSize;
+            private long _totalSlabAllocatedBytes;
+
+            private int[] _slabIndices;
             private int[] _offsets;
             private int[] _lengths;
             private int[] _hashes;
@@ -2725,7 +3506,16 @@ namespace AssetStudio
             public Utf8StringPool(int initialStringCapacity, int initialByteCapacity)
             {
                 int strCap = NextPowerOfTwo(Math.Max(64, initialStringCapacity));
-                _bytes = new byte[Math.Max(1024, initialByteCapacity)];
+                int initialSlabBytes = Math.Clamp(initialByteCapacity, MinSlabSize, MaxSlabSize);
+                _slabs = new List<byte[]>(8) { new byte[initialSlabBytes] };
+                _activeSlabIndex = 0;
+                _activeSlabOffset = 0;
+                _totalSlabAllocatedBytes = initialSlabBytes;
+                _nextSlabSize = initialSlabBytes < MaxSlabSize
+                    ? Math.Min(MaxSlabSize, initialSlabBytes * 4)
+                    : MaxSlabSize;
+
+                _slabIndices = new int[strCap];
                 _offsets = new int[strCap];
                 _lengths = new int[strCap];
                 _hashes = new int[strCap];
@@ -2733,7 +3523,7 @@ namespace AssetStudio
                 _buckets = new int[strCap];
                 Array.Fill(_buckets, -1);
 
-                // ID 0 is always string.Empty
+                _slabIndices[0] = 0;
                 _offsets[0] = 0;
                 _lengths[0] = 0;
                 _hashes[0] = 0;
@@ -2772,7 +3562,9 @@ namespace AssetStudio
             {
                 int byteLen = utf8Span.Length;
                 if (byteLen == 0)
+                {
                     return 0;
+                }
 
                 int hash = ComputeUtf8Hash(utf8Span);
                 int bucketMask = _buckets.Length - 1;
@@ -2782,13 +3574,13 @@ namespace AssetStudio
                 {
                     if (_hashes[id] == hash
                         && _lengths[id] == byteLen
-                        && _bytes.AsSpan(_offsets[id], byteLen).SequenceEqual(utf8Span))
+                        && _slabs[_slabIndices[id]].AsSpan(_offsets[id], byteLen).SequenceEqual(utf8Span))
                     {
                         return id;
                     }
                 }
 
-                if (_count + 1 > (_buckets.Length * 3) >> 2)
+                if (_count + 1 > ((long)_buckets.Length * 3) >> 2 && _buckets.Length <= 0x20000000)
                 {
                     Rehash(_buckets.Length * 2);
                     bucket = hash & (_buckets.Length - 1);
@@ -2796,33 +3588,67 @@ namespace AssetStudio
 
                 int newId = _count++;
                 EnsureStringCapacity(newId + 1);
-                EnsureByteCapacity(_byteCount + byteLen);
+                AppendBytes(utf8Span, out int slabIndex, out int slabOffset);
 
-                utf8Span.CopyTo(_bytes.AsSpan(_byteCount, byteLen));
-                _offsets[newId] = _byteCount;
+                _slabIndices[newId] = slabIndex;
+                _offsets[newId] = slabOffset;
                 _lengths[newId] = byteLen;
                 _hashes[newId] = hash;
-                _byteCount += byteLen;
 
                 _next[newId] = _buckets[bucket];
                 _buckets[bucket] = newId;
                 return newId;
             }
 
+            private void AppendBytes(ReadOnlySpan<byte> utf8Span, out int slabIndex, out int slabOffset)
+            {
+                int byteLen = utf8Span.Length;
+                byte[] activeSlab = _slabs[_activeSlabIndex];
+                if (byteLen <= activeSlab.Length - _activeSlabOffset)
+                {
+                    utf8Span.CopyTo(activeSlab.AsSpan(_activeSlabOffset, byteLen));
+                    slabIndex = _activeSlabIndex;
+                    slabOffset = _activeSlabOffset;
+                    _activeSlabOffset += byteLen;
+                    return;
+                }
+
+                if (byteLen > MaxSlabSize)
+                {
+                    byte[] dedicated = new byte[byteLen];
+                    utf8Span.CopyTo(dedicated);
+                    slabIndex = _slabs.Count;
+                    _slabs.Add(dedicated);
+                    _totalSlabAllocatedBytes += byteLen;
+                    slabOffset = 0;
+                    return;
+                }
+
+                int slabSize = Math.Max(_nextSlabSize, NextPowerOfTwo(byteLen));
+                if (slabSize > MaxSlabSize)
+                {
+                    slabSize = MaxSlabSize;
+                }
+
+                byte[] nextSlab = new byte[slabSize];
+                utf8Span.CopyTo(nextSlab);
+                slabIndex = _slabs.Count;
+                _slabs.Add(nextSlab);
+                _totalSlabAllocatedBytes += slabSize;
+                _activeSlabIndex = slabIndex;
+                _activeSlabOffset = byteLen;
+                slabOffset = 0;
+
+                if (_nextSlabSize < MaxSlabSize)
+                {
+                    _nextSlabSize = Math.Min(MaxSlabSize, _nextSlabSize * 4);
+                }
+            }
+
             public string GetString(int id)
             {
-                if (id <= 0 || id >= _count)
-                {
-                    return string.Empty;
-                }
-
-                int len = _lengths[id];
-                if (len <= 0)
-                {
-                    return string.Empty;
-                }
-
-                return Encoding.UTF8.GetString(_bytes, _offsets[id], len);
+                ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                return bytes.IsEmpty ? string.Empty : Encoding.UTF8.GetString(bytes);
             }
 
             public int GetUtf8Length(int id)
@@ -2837,18 +3663,13 @@ namespace AssetStudio
 
             public bool StartsWithAsciiOrdinal(int id, ReadOnlySpan<byte> asciiPrefix)
             {
-                if (id <= 0 || id >= _count)
+                ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                if (bytes.Length < asciiPrefix.Length)
                 {
                     return false;
                 }
 
-                int len = _lengths[id];
-                if (len < asciiPrefix.Length)
-                {
-                    return false;
-                }
-
-                return _bytes.AsSpan(_offsets[id], asciiPrefix.Length).SequenceEqual(asciiPrefix);
+                return bytes.Slice(0, asciiPrefix.Length).SequenceEqual(asciiPrefix);
             }
 
             public bool ContainsOrdinalIgnoreCase(
@@ -2862,13 +3683,12 @@ namespace AssetStudio
                     return false;
                 }
 
-                int len = _lengths[id];
-                if (len < charNeedle.Length)
+                ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                if (bytes.Length < charNeedle.Length)
                 {
                     return false;
                 }
 
-                ReadOnlySpan<byte> bytes = _bytes.AsSpan(_offsets[id], len);
                 if (isAsciiNeedle && bytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0)
                 {
                     return ContainsAsciiIgnoreCase(bytes, upperAsciiNeedle);
@@ -3049,7 +3869,7 @@ namespace AssetStudio
                 return CompareUtf8TwoPartOrdinalIgnoreCase(leftDir, leftLeaf, rightDir, rightLeaf);
             }
 
-            private ReadOnlySpan<byte> GetValidUtf8Span(int id)
+            public ReadOnlySpan<byte> GetValidUtf8Span(int id)
             {
                 if (id <= 0 || id >= _count)
                 {
@@ -3057,7 +3877,76 @@ namespace AssetStudio
                 }
 
                 int len = _lengths[id];
-                return len <= 0 ? ReadOnlySpan<byte>.Empty : _bytes.AsSpan(_offsets[id], len);
+                return len <= 0 ? ReadOnlySpan<byte>.Empty : _slabs[_slabIndices[id]].AsSpan(_offsets[id], len);
+            }
+
+            public static bool IsAscii(ReadOnlySpan<byte> bytes) =>
+                bytes.IndexOfAnyInRange((byte)0x80, (byte)0xFF) < 0;
+
+            public static bool ContainsAsciiIgnoreCaseMixedNeedle(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
+            {
+                int needleLen = needle.Length;
+                int limit = haystack.Length - needleLen;
+                if (limit < 0)
+                {
+                    return false;
+                }
+
+                byte firstUpper = ToUpperAscii(needle[0]);
+                byte firstLower = (uint)(firstUpper - 'A') <= ('Z' - 'A') ? (byte)(firstUpper + 32) : firstUpper;
+
+                int i = 0;
+                while (i <= limit)
+                {
+                    ReadOnlySpan<byte> window = haystack.Slice(i, limit - i + 1);
+                    int rel = firstUpper == firstLower
+                        ? window.IndexOf(firstUpper)
+                        : window.IndexOfAny(firstUpper, firstLower);
+                    if (rel < 0)
+                    {
+                        return false;
+                    }
+
+                    int pos = i + rel;
+                    bool match = true;
+                    for (int j = 1; j < needleLen; j++)
+                    {
+                        if (ToUpperAscii(haystack[pos + j]) != ToUpperAscii(needle[j]))
+                        {
+                            match = false;
+                            break;
+                        }
+                    }
+
+                    if (match)
+                    {
+                        return true;
+                    }
+
+                    i = pos + 1;
+                }
+
+                return false;
+            }
+
+            public static bool ContainsUtf8Fallback(ReadOnlySpan<byte> haystackUtf8, ReadOnlySpan<byte> needleUtf8)
+            {
+                char[]? rentedNeedle = null;
+                Span<char> needleBuf = needleUtf8.Length <= 256
+                    ? stackalloc char[256]
+                    : (rentedNeedle = ArrayPool<char>.Shared.Rent(needleUtf8.Length));
+                try
+                {
+                    int needleWritten = Encoding.UTF8.GetChars(needleUtf8, needleBuf);
+                    return ContainsUtf16Fallback(haystackUtf8, ReadOnlySpan<byte>.Empty, needleBuf.Slice(0, needleWritten));
+                }
+                finally
+                {
+                    if (rentedNeedle != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rentedNeedle);
+                    }
+                }
             }
 
             private static byte ToUpperAscii(byte b) =>
@@ -3283,18 +4172,12 @@ namespace AssetStudio
 
             public bool StartsWithTrimmedAsciiIgnoreCase(int id, ReadOnlySpan<byte> asciiPrefix)
             {
-                if (id <= 0 || id >= _count)
+                ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                if (bytes.Length < asciiPrefix.Length)
                 {
                     return false;
                 }
 
-                int len = _lengths[id];
-                if (len < asciiPrefix.Length)
-                {
-                    return false;
-                }
-
-                ReadOnlySpan<byte> bytes = _bytes.AsSpan(_offsets[id], len);
                 int start = 0;
                 while (start < bytes.Length && bytes[start] <= 0x20)
                 {
@@ -3326,18 +4209,14 @@ namespace AssetStudio
 
             public bool EndsWithAsciiIgnoreCase(int id, ReadOnlySpan<byte> asciiSuffix)
             {
-                if (id <= 0 || id >= _count)
-                {
-                    return false;
-                }
-
-                int len = _lengths[id];
+                ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                int len = bytes.Length;
                 if (len < asciiSuffix.Length)
                 {
                     return false;
                 }
 
-                ReadOnlySpan<byte> tail = _bytes.AsSpan(_offsets[id] + len - asciiSuffix.Length, asciiSuffix.Length);
+                ReadOnlySpan<byte> tail = bytes.Slice(len - asciiSuffix.Length, asciiSuffix.Length);
                 for (int i = 0; i < asciiSuffix.Length; i++)
                 {
                     byte b = tail[i];
@@ -3358,18 +4237,13 @@ namespace AssetStudio
 
             public bool IsCandidatePresetName(int id)
             {
-                if (id <= 0 || id >= _count)
-                {
-                    return false;
-                }
-
-                int len = _lengths[id];
+                ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                int len = bytes.Length;
                 if (len < 7)
                 {
                     return false;
                 }
 
-                ReadOnlySpan<byte> bytes = _bytes.AsSpan(_offsets[id], len);
                 if (bytes.IndexOf((byte)'_') < 0)
                 {
                     return false;
@@ -3412,8 +4286,8 @@ namespace AssetStudio
                     return GetString(prefixId);
                 }
 
-                ReadOnlySpan<byte> prefixBytes = _bytes.AsSpan(_offsets[prefixId], _lengths[prefixId]);
-                ReadOnlySpan<byte> leafBytes = _bytes.AsSpan(_offsets[leafId], _lengths[leafId]);
+                ReadOnlySpan<byte> prefixBytes = GetValidUtf8Span(prefixId);
+                ReadOnlySpan<byte> leafBytes = GetValidUtf8Span(leafId);
 
                 int maxChars = prefixBytes.Length + leafBytes.Length;
                 char[]? rented = null;
@@ -3436,14 +4310,16 @@ namespace AssetStudio
                 }
             }
 
-            private const int DefaultClearStringCapacity = 256;
-            private const int DefaultClearByteCapacity = 4096;
-
             public void Clear()
             {
                 int strCap = NextPowerOfTwo(DefaultClearStringCapacity);
-                _bytes = new byte[DefaultClearByteCapacity];
-                _byteCount = 0;
+                _slabs = new List<byte[]>(8) { new byte[DefaultClearByteCapacity] };
+                _activeSlabIndex = 0;
+                _activeSlabOffset = 0;
+                _totalSlabAllocatedBytes = DefaultClearByteCapacity;
+                _nextSlabSize = DefaultClearByteCapacity * 4;
+
+                _slabIndices = new int[strCap];
                 _offsets = new int[strCap];
                 _lengths = new int[strCap];
                 _hashes = new int[strCap];
@@ -3451,6 +4327,7 @@ namespace AssetStudio
                 _buckets = new int[strCap];
                 Array.Fill(_buckets, -1);
 
+                _slabIndices[0] = 0;
                 _offsets[0] = 0;
                 _lengths[0] = 0;
                 _hashes[0] = 0;
@@ -3458,9 +4335,25 @@ namespace AssetStudio
                 _count = 1;
             }
 
+            public void TrimExcess()
+            {
+                _slabs.TrimExcess();
+                if (_offsets.Length > _count && (_offsets.Length - _count) > Math.Max(1024, _count / 4))
+                {
+                    int target = Math.Max(1, _count);
+                    Array.Resize(ref _slabIndices, target);
+                    Array.Resize(ref _offsets, target);
+                    Array.Resize(ref _lengths, target);
+                    Array.Resize(ref _hashes, target);
+                    Array.Resize(ref _next, target);
+                }
+            }
+
             public long EstimateMemoryBytes()
             {
-                long total = _bytes.Length;
+                long total = _totalSlabAllocatedBytes;
+                total += (long)_slabs.Capacity * IntPtr.Size;
+                total += (long)_slabIndices.Length * sizeof(int);
                 total += (long)_offsets.Length * sizeof(int);
                 total += (long)_lengths.Length * sizeof(int);
                 total += (long)_hashes.Length * sizeof(int);
@@ -3476,32 +4369,17 @@ namespace AssetStudio
                     return;
                 }
 
-                int newCap = _offsets.Length * 2;
+                int newCap = Math.Max(1, _offsets.Length);
                 while (newCap < required)
                 {
-                    newCap *= 2;
+                    newCap = newCap > Array.MaxLength / 2 ? required : newCap * 2;
                 }
 
+                Array.Resize(ref _slabIndices, newCap);
                 Array.Resize(ref _offsets, newCap);
                 Array.Resize(ref _lengths, newCap);
                 Array.Resize(ref _hashes, newCap);
                 Array.Resize(ref _next, newCap);
-            }
-
-            private void EnsureByteCapacity(int required)
-            {
-                if (required <= _bytes.Length)
-                {
-                    return;
-                }
-
-                int newCap = _bytes.Length * 2;
-                while (newCap < required)
-                {
-                    newCap *= 2;
-                }
-
-                Array.Resize(ref _bytes, newCap);
             }
 
             private void Rehash(int newBucketCount)

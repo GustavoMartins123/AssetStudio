@@ -926,7 +926,37 @@ namespace AssetStudio
                     return null;
                 }
 
-                return reader.ReadAlignedString();
+                var stream = reader.BaseStream;
+                if (reader.RemainingBytes < 4 || (stream.CanSeek && stream.Length - reader.Position < 4))
+                {
+                    return null;
+                }
+
+                int length = reader.ReadInt32();
+                if (length < 0 || length > reader.RemainingBytes || (stream.CanSeek && length > stream.Length - reader.Position))
+                {
+                    return null;
+                }
+
+                string name;
+                if (length == 0)
+                {
+                    name = string.Empty;
+                }
+                else
+                {
+                    byte[] bytes = reader.ReadBytes(length);
+                    reader.AlignStream(4);
+                    name = Encoding.UTF8.GetString(bytes);
+                }
+
+                if (string.IsNullOrEmpty(name)
+                    && reader.type == ClassIDType.Shader
+                    && reader.version is [> 5, ..] or [5, >= 5, ..])
+                {
+                    name = Shader.ReadDisplayName(reader);
+                }
+                return name;
             }
             catch
             {
@@ -945,11 +975,26 @@ namespace AssetStudio
                 }
 
                 int length = reader.ReadInt32();
-                var stream = reader.BaseStream;
-                if (length <= 0 || (stream.CanSeek && length > stream.Length - stream.Position))
+                if (length < 0)
                 {
+                    return false;
+                }
+                var stream = reader.BaseStream;
+                if (length == 0)
+                {
+                    if (reader.type == ClassIDType.Shader
+                        && reader.version is [> 5, ..] or [5, >= 5, ..])
+                    {
+                        var displayName = Shader.ReadDisplayName(reader);
+                        target.Append(displayName.AsSpan());
+                        return true;
+                    }
                     target.AppendUtf8(ReadOnlySpan<byte>.Empty);
                     return true;
+                }
+                if (stream.CanSeek && length > stream.Length - stream.Position)
+                {
+                    return false;
                 }
 
                 long remainingObj = reader.RemainingBytes;
@@ -1046,6 +1091,11 @@ namespace AssetStudio
                             SkipPPtr(reader);
                         }
                         reader.ReadInt32();
+                        if (reader.IsTuanjie)
+                        {
+                            _ = reader.ReadBoolean();
+                            reader.AlignStream();
+                        }
                         return true;
                     }
                 case ClassIDType.MonoBehaviour:

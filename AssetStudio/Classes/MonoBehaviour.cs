@@ -27,10 +27,70 @@ namespace AssetStudio
             if (file.TryGetObject(id, out var asset))
                 return asset is MonoScript script ? script.m_ClassName : string.Empty;
 
-            if (!file.ObjectInfoDic.TryGetValue(id, out var info) || info.classID != (int)ClassIDType.MonoScript)
+            if (!file.TryGetObjectMetadata(id, out long byteStart, out uint byteSize, out int classId, out int typeId)
+                || classId != (int)ClassIDType.MonoScript)
+                return string.Empty;
+            var resolvedType = file.ResolveSerializedTypeForObject(typeId, classId, id);
+            var info = new ObjectInfo
+            {
+                m_PathID = id,
+                byteStart = byteStart,
+                byteSize = byteSize,
+                classID = classId,
+                typeID = typeId,
+                serializedType = resolvedType
+            };
+            if (file.reader == null)
                 return string.Empty;
             using var reader = file.reader.Clone();
-            return new MonoScript(new ObjectReader(reader, file, info)).m_ClassName;
+            var objectReader = new ObjectReader(reader, file, info);
+            return ReadMonoScriptClassName(objectReader);
+        }
+
+        private static string ReadMonoScriptClassName(ObjectReader reader)
+        {
+            reader.Reset();
+            if (reader.platform == BuildTarget.NoTarget)
+            {
+                reader.ReadUInt32();
+                SkipPPtr(reader);
+                SkipPPtr(reader);
+            }
+            SkipAlignedString(reader); // m_Name
+            var version = reader.version;
+            if (version[0] > 3 || (version[0] == 3 && version[1] >= 4))
+            {
+                SkipBytes(reader, 4); // m_ExecutionOrder
+            }
+            SkipBytes(reader, version[0] < 5 ? 4 : 16); // m_PropertiesHash
+            if (version[0] < 3)
+            {
+                SkipAlignedString(reader); // m_PathName
+            }
+            return reader.ReadAlignedString(); // m_ClassName
+        }
+
+        private static void SkipPPtr(ObjectReader reader)
+        {
+            SkipBytes(reader, reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12);
+        }
+
+        private static void SkipBytes(ObjectReader reader, long byteCount)
+        {
+            if (byteCount < 0
+                || byteCount > reader.RemainingBytes
+                || (reader.BaseStream.CanSeek && byteCount > reader.BaseStream.Length - reader.Position))
+            {
+                throw new System.IO.EndOfStreamException($"Cannot skip {byteCount} bytes; only {reader.RemainingBytes} remain.");
+            }
+            reader.Position += byteCount;
+        }
+
+        private static void SkipAlignedString(ObjectReader reader)
+        {
+            int length = reader.ReadInt32();
+            SkipBytes(reader, length);
+            reader.AlignStream();
         }
     }
 }

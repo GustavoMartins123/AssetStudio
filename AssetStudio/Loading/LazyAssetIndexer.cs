@@ -98,26 +98,61 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
                 if (type == ClassIDType.AssetBundle || type == ClassIDType.ResourceManager)
                 {
                     string? name = null;
-                    var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);
-                    try
+                    if (collectMetadata)
                     {
-                        var obj = CreateObjectFromReader(objectReader);
-                        if (obj is AssetBundle bundle)
+                        var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);
+                        try
                         {
-                            if (collectMetadata)
+                            var obj = CreateObjectFromReader(objectReader);
+                            if (obj is AssetBundle bundle)
+                            {
                                 parsedAssetBundle = bundle;
-                            name = bundle.m_Name;
+                                name = bundle.m_Name;
+                            }
+                            else if (obj is ResourceManager)
+                            {
+                                name = "ResourceManager";
+                            }
+                            localContainers ??= new List<AssetContainerReference>();
+                            localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
                         }
-                        else if (obj is ResourceManager)
+                        catch
                         {
-                            name = "ResourceManager";
+                            // The object header is still indexable if its optional name cannot be read.
                         }
-                        localContainers ??= new List<AssetContainerReference>();
-                        localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
                     }
-                    catch
+                    else
                     {
-                        // The object header is still indexable if its optional name cannot be read.
+                        if (reusableObjectReader == null)
+                        {
+                            reusableObjectReader = new ObjectReader(localReader, assetsFile, objectInfo);
+                        }
+                        else
+                        {
+                            reusableObjectReader.Reset(localReader, assetsFile, objectInfo);
+                        }
+
+                        try
+                        {
+                            if (!SerializedFile.TryReadContainerReferencesSelective(reusableObjectReader, out name, ref localContainers))
+                            {
+                                var obj = CreateObjectFromReader(reusableObjectReader);
+                                if (obj is AssetBundle bundle)
+                                {
+                                    name = bundle.m_Name;
+                                }
+                                else if (obj is ResourceManager)
+                                {
+                                    name = "ResourceManager";
+                                }
+                                localContainers ??= new List<AssetContainerReference>();
+                                localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
+                            }
+                        }
+                        catch
+                        {
+                            // The object header is still indexable if its optional name cannot be read.
+                        }
                     }
                     names.Append(name.AsSpan());
                 }

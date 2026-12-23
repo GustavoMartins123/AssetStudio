@@ -107,20 +107,38 @@ namespace AssetStudio
 
         private ObjectInfo GetObjectInfo()
         {
-            assetsFile.ObjectInfoDic.TryGetValue(m_PathID, out var objectInfo);
-            if (objectInfo == null)
+            if (assetsFile.TryGetObjectMetadata(m_PathID, out long metaByteStart, out uint metaByteSize, out int metaClassId, out int metaTypeId))
             {
-                objectInfo = new ObjectInfo
+                var resolvedType = assetsFile.ResolveSerializedTypeForObject(metaTypeId, metaClassId, m_PathID);
+                if (resolvedType != null
+                    || assetsFile.header == null
+                    || assetsFile.header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex)
                 {
-                    byteStart = reader.byteStart,
-                    byteSize = byteSize,
-                    classID = (int)type,
-                    m_PathID = m_PathID,
-                    serializedType = serializedType
-                };
+                    return new ObjectInfo
+                    {
+                        byteStart = metaByteStart,
+                        byteSize = metaByteSize,
+                        classID = metaClassId,
+                        typeID = metaTypeId,
+                        m_PathID = m_PathID,
+                        serializedType = resolvedType ?? serializedType
+                    };
+                }
+
+                if (assetsFile.ObjectInfoDic != null && assetsFile.ObjectInfoDic.TryGetValue(m_PathID, out var legacyInfo) && legacyInfo != null)
+                {
+                    return legacyInfo;
+                }
             }
 
-            return objectInfo;
+            return new ObjectInfo
+            {
+                byteStart = reader.byteStart,
+                byteSize = byteSize,
+                classID = (int)type,
+                m_PathID = m_PathID,
+                serializedType = serializedType
+            };
         }
 
         private T ReadWithFreshReader<T>(System.Func<ObjectReader, T> read)

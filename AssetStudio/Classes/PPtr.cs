@@ -159,43 +159,54 @@ namespace AssetStudio
             // Fast-reject unmaterialized objects whose ClassID cannot instantiate a TObject subclass
             // before touching ProjectIndex or cloning a FileReader.
             if (typeof(TObject) != typeof(Object)
-                && sourceFile.ObjectInfoDic != null
-                && sourceFile.ObjectInfoDic.TryGetValue(m_PathID, out var objectInfo)
-                && objectInfo != null
-                && !AssetsManager.IsClassIdCompatibleWith<TObject>(ClassIDTypeHelper.FromClassId(objectInfo.classID)))
+                && sourceFile.TryGetObjectClassId(m_PathID, out int classId)
+                && !AssetsManager.IsClassIdCompatibleWith<TObject>(ClassIDTypeHelper.FromClassId(classId)))
             {
                 result = null!;
                 return false;
             }
 
-            var handle = sourceFile.assetsManager?.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(sourceFile, m_PathID));
-            if (handle != null && sourceFile.assetsManager != null)
+            var manager = sourceFile.assetsManager;
+            var arena = manager?.ProjectIndex?.Arena;
+            if (manager != null && arena != null)
             {
-                if (handle.RealObject != null)
+                var origin = AssetHandleOrigin.Intern(sourceFile);
+                var key = new AssetHandleKey(origin.KeyOriginId, m_PathID);
+                if (arena.TryGetIndex(key, out int arenaIndex))
                 {
-                    if (handle.RealObject is TObject cachedObject)
+                    var existingArenaObj = arena.GetRealObject(arenaIndex);
+                    if (existingArenaObj != null)
                     {
-                        result = cachedObject;
-                        return true;
+                        if (existingArenaObj is TObject cachedObject)
+                        {
+                            result = cachedObject;
+                            return true;
+                        }
+
+                        result = null!;
+                        return false;
                     }
 
-                    result = null!;
-                    return false;
-                }
+                    if (typeof(TObject) != typeof(Object))
+                    {
+                        var arenaType = arena.GetType(arenaIndex);
+                        if (arenaType != ClassIDType.UnknownType
+                            && !AssetsManager.IsClassIdCompatibleWith<TObject>(arenaType))
+                        {
+                            result = null!;
+                            return false;
+                        }
+                    }
 
-                if (typeof(TObject) != typeof(Object)
-                    && handle.Type != ClassIDType.UnknownType
-                    && !AssetsManager.IsClassIdCompatibleWith<TObject>(handle.Type))
-                {
-                    result = null!;
-                    return false;
-                }
-
-                var obj = sourceFile.assetsManager.ResolveHandle(handle);
-                if (obj is TObject variable)
-                {
-                    result = variable;
-                    return true;
+                    if (arena.TryMaterializeHandle(arenaIndex, out var handle) && handle != null)
+                    {
+                        var obj = manager.ResolveHandle(handle);
+                        if (obj is TObject variable)
+                        {
+                            result = variable;
+                            return true;
+                        }
+                    }
                 }
             }
 
@@ -206,7 +217,8 @@ namespace AssetStudio
         private bool TryGetObjectFromLoadedFiles<TObject>([System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out TObject result) where TObject : Object
         {
             result = null!;
-            if (m_FileID <= 0 || assetsFile == null || assetsFile.assetsManager == null)
+            var manager = assetsFile?.assetsManager;
+            if (m_FileID <= 0 || assetsFile == null || manager == null)
             {
                 return false;
             }
@@ -215,88 +227,144 @@ namespace AssetStudio
                 && assetsFile.GetStandaloneExternalPath(externals[m_FileID - 1]) != null)
                 return false;
 
-            var matches = new System.Collections.Generic.List<TObject>();
-            var matchFiles = new System.Collections.Generic.List<SerializedFile>();
             System.Collections.Generic.List<SerializedFile> filesSnapshot;
-            lock (assetsFile.assetsManager.loadLock)
+            lock (manager.loadLock)
             {
-                filesSnapshot = new System.Collections.Generic.List<SerializedFile>(assetsFile.assetsManager.assetsFileList);
+                filesSnapshot = new System.Collections.Generic.List<SerializedFile>(manager.assetsFileList);
             }
 
-            foreach (var sourceFile in filesSnapshot)
+            var arena = manager.ProjectIndex?.Arena;
+            SerializedFile? singleCandidate = null;
+            int singleSnapshotIndex = 0;
+            System.Collections.Generic.List<(SerializedFile File, int Score, int SnapshotIndex)>? scoredCandidates = null;
+            string? refDir = null;
+            string? refName = null;
+
+            for (int snapshotIndex = 0; snapshotIndex < filesSnapshot.Count; snapshotIndex++)
             {
+                var sourceFile = filesSnapshot[snapshotIndex];
                 if (sourceFile == assetsFile)
                 {
                     continue;
                 }
 
-                if (TryGetObject<TObject>(sourceFile, out var variable))
+                if (!IsCandidateCompatibleWithoutMaterializing<TObject>(sourceFile, arena))
                 {
-                    matches.Add(variable);
-                    matchFiles.Add(sourceFile);
+                    continue;
+                }
+
+                if (singleCandidate == null)
+                {
+                    singleCandidate = sourceFile;
+                    singleSnapshotIndex = snapshotIndex;
+                }
+                else
+                {
+                    if (scoredCandidates == null)
+                    {
+                        refDir = System.IO.Path.GetDirectoryName(assetsFile.fullName) ?? string.Empty;
+                        refName = System.IO.Path.GetFileNameWithoutExtension(assetsFile.fullName) ?? string.Empty;
+                        scoredCandidates = new System.Collections.Generic.List<(SerializedFile File, int Score, int SnapshotIndex)>
+                        {
+                            (singleCandidate, ScoreCandidateFile(singleCandidate, assetsFile, refDir, refName), singleSnapshotIndex)
+                        };
+                    }
+
+                    scoredCandidates.Add((sourceFile, ScoreCandidateFile(sourceFile, assetsFile, refDir!, refName!), snapshotIndex));
                 }
             }
 
-            if (matches.Count == 0)
+            if (singleCandidate == null)
             {
                 return false;
             }
 
-            if (matches.Count == 1)
+            if (scoredCandidates == null)
             {
-                result = matches[0];
-                return true;
+                return TryGetObject(singleCandidate, out result);
             }
 
-            TObject? bestMatch = null;
-            int bestScore = -1;
-
-            var refFile = assetsFile;
-            var refDir = System.IO.Path.GetDirectoryName(refFile.fullName) ?? string.Empty;
-            var refName = System.IO.Path.GetFileNameWithoutExtension(refFile.fullName) ?? string.Empty;
-
-            for (int i = 0; i < matches.Count; i++)
+            scoredCandidates.Sort(static (a, b) =>
             {
-                var candidate = matches[i];
-                var candidateFile = matchFiles[i];
-
-                int score = 0;
-
-                var candidateDir = System.IO.Path.GetDirectoryName(candidateFile.fullName) ?? string.Empty;
-                if (string.Equals(candidateDir, refDir, StringComparison.OrdinalIgnoreCase))
+                int cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.SnapshotIndex.CompareTo(b.SnapshotIndex);
+            });
+            for (int i = 0; i < scoredCandidates.Count; i++)
+            {
+                if (TryGetObject(scoredCandidates[i].File, out result))
                 {
-                    score += 10;
-                }
-
-                var candidateName = System.IO.Path.GetFileNameWithoutExtension(candidateFile.fullName) ?? string.Empty;
-                if (string.Equals(candidateName, refName, StringComparison.OrdinalIgnoreCase))
-                {
-                    score += 50;
-                }
-                else if (candidateName.Contains(refName, StringComparison.OrdinalIgnoreCase) || refName.Contains(candidateName, StringComparison.OrdinalIgnoreCase))
-                {
-                    score += 20;
-                }
-
-                if (string.Equals(candidateFile.originalPath, refFile.originalPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    score += 100;
-                }
-
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestMatch = candidate;
+                    return true;
                 }
             }
 
-            if (bestMatch != null)
+            result = null!;
+            return false;
+        }
+
+        private bool IsCandidateCompatibleWithoutMaterializing<TObject>(SerializedFile sourceFile, AssetIndexArena? arena) where TObject : Object
+        {
+            if (sourceFile.TryGetObject(m_PathID, out var existing) && existing != null)
             {
-                result = bestMatch;
-                return true;
+                return existing is TObject;
+            }
+
+            if (sourceFile.TryGetObjectMetadata(m_PathID, out _, out _, out int classId, out _))
+            {
+                return typeof(TObject) == typeof(Object)
+                    || AssetsManager.IsClassIdCompatibleWith<TObject>(ClassIDTypeHelper.FromClassId(classId));
+            }
+
+            if (arena != null)
+            {
+                var origin = AssetHandleOrigin.Intern(sourceFile);
+                if (arena.TryGetIndex(new AssetHandleKey(origin.KeyOriginId, m_PathID), out int arenaIndex))
+                {
+                    var existingArenaObj = arena.GetRealObject(arenaIndex);
+                    if (existingArenaObj != null)
+                    {
+                        return existingArenaObj is TObject;
+                    }
+
+                    if (typeof(TObject) == typeof(Object))
+                    {
+                        return true;
+                    }
+
+                    var arenaType = arena.GetType(arenaIndex);
+                    return arenaType == ClassIDType.UnknownType
+                        || AssetsManager.IsClassIdCompatibleWith<TObject>(arenaType);
+                }
             }
 
             return false;
+        }
+
+        private static int ScoreCandidateFile(SerializedFile candidateFile, SerializedFile refFile, string refDir, string refName)
+        {
+            int score = 0;
+
+            var candidateDir = System.IO.Path.GetDirectoryName(candidateFile.fullName) ?? string.Empty;
+            if (string.Equals(candidateDir, refDir, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 10;
+            }
+
+            var candidateName = System.IO.Path.GetFileNameWithoutExtension(candidateFile.fullName) ?? string.Empty;
+            if (string.Equals(candidateName, refName, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 50;
+            }
+            else if (candidateName.Contains(refName, StringComparison.OrdinalIgnoreCase) || refName.Contains(candidateName, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 20;
+            }
+
+            if (string.Equals(candidateFile.originalPath, refFile.originalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 100;
+            }
+
+            return score;
         }
 
         private static bool IsExternalFileMatch(SerializedFile candidate, FileIdentifier external)

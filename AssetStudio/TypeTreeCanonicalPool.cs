@@ -165,15 +165,16 @@ namespace AssetStudio
                 return cached;
             }
 
-            Interlocked.Increment(ref _cacheMisses);
             var parsed = ParseBlobNodes(blob, numberOfNodes, stringBufferSize, hasRefTypeHash, endian, this);
             lock (_mutationGate)
             {
                 if (_canonicalTrees.TryGetValue(key, out var raceCached))
                 {
+                    Interlocked.Increment(ref _cacheHits);
                     return raceCached;
                 }
 
+                Interlocked.Increment(ref _cacheMisses);
                 _canonicalTrees[key] = parsed;
                 long treeBytes = (long)numberOfNodes * (hasRefTypeHash ? 64L : 56L) + stringBufferSize + 64L;
                 Interlocked.Add(ref _estimatedMemoryBytes, treeBytes);

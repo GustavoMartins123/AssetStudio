@@ -1206,7 +1206,7 @@ namespace AssetStudio
         public Hash128? m_AssetGUID;
         public long m_AssetLocalIdentifierInFile;
 
-        public string DisplayName => m_ParsedForm?.m_Name ?? m_Name;
+        public string DisplayName => !string.IsNullOrWhiteSpace(m_ParsedForm?.m_Name) ? m_ParsedForm.m_Name : m_Name;
 
         public static string ReadDisplayName(ObjectReader reader) => new Shader(reader, readPrograms: false).DisplayName;
 

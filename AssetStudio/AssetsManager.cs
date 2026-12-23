@@ -58,7 +58,7 @@ namespace AssetStudio
             }
         }
 
-        public readonly AssetLruCache LruCache = new AssetLruCache(500, AssetLruCache.DefaultMaxByteBudget);
+        public readonly AssetLruCache LruCache = new AssetLruCache(AssetLruCache.DefaultMaxByteBudget);
 
         internal AssetLoadConcurrency Concurrency { get; } = new();
         internal AssetFileRegistry Files { get; }
@@ -69,6 +69,12 @@ namespace AssetStudio
         private readonly AssetHandleMaterializer materializer;
         private readonly UnityVersionResolver unityVersions;
         private readonly ExternalTypeTreeLoader externalTypeTrees;
+        private readonly object canonicalTypeTreeListLock = new();
+        private readonly Dictionary<CanonicalTypeTreeListKey, List<TypeTreeNode>> canonicalTypeTreeLists = new();
+
+        internal AssetHandleMaterializer Materializer => materializer;
+        internal long MaterializationDecodeCount => materializer.MaterializationDecodeCount;
+        internal long CoalescedMaterializationCount => materializer.CoalescedMaterializationCount;
 
         public AssetsManager()
         {
@@ -78,6 +84,7 @@ namespace AssetStudio
             loading = new AssetLoadPipeline(this);
             indexWorker = new IsolatedAssetIndexWorker(this);
             materializer = new AssetHandleMaterializer(this);
+            LruCache.Materializer = materializer;
             unityVersions = new UnityVersionResolver(this, LogInfo, LogWarning);
             externalTypeTrees = new ExternalTypeTreeLoader(this, LogWarning);
             RegisterManager();
@@ -277,11 +284,28 @@ namespace AssetStudio
             set => readerLimits = value ?? throw new ArgumentNullException(nameof(value));
         }
 
+        private MemoryBudgetTracker? memoryBudget;
+
         /// <summary>
         /// Optional runtime memory budget and concurrency governor applied during bundle decompression,
         /// file I/O loading, and parallel asset reading.
         /// </summary>
-        public MemoryBudgetTracker? MemoryBudget { get; set; }
+        public MemoryBudgetTracker? MemoryBudget
+        {
+            get => Volatile.Read(ref memoryBudget);
+            set
+            {
+                Volatile.Write(ref memoryBudget, value);
+                if (value != null && !LruCache.HasExplicitByteBudget)
+                {
+                    long cap = value.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.MaterializedObjects);
+                    if (cap > 0)
+                    {
+                        LruCache.ApplyAdaptiveByteBudget(cap);
+                    }
+                }
+            }
+        }
 
         private readonly object diagnosticsLock = new object();
         private readonly List<AssetDiagnostic> diagnostics = new List<AssetDiagnostic>();
@@ -711,10 +735,107 @@ namespace AssetStudio
 
         /// <param name="resetSharedState">Use false for a reader inside an active project.
         /// Other readers can still hold handles from the process-wide asset origin table.</param>
+        private readonly struct CanonicalTypeTreeListKey : IEquatable<CanonicalTypeTreeListKey>
+        {
+            private readonly List<TypeTreeNode> _nodes;
+            private readonly int _hashCode;
+
+            public CanonicalTypeTreeListKey(List<TypeTreeNode> nodes)
+            {
+                _nodes = nodes;
+                var hash = new HashCode();
+                hash.Add(nodes.Count);
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    var n = nodes[i];
+                    hash.Add(n.m_Version);
+                    hash.Add(n.m_Level);
+                    hash.Add(n.m_TypeFlags);
+                    hash.Add(n.m_TypeStrOffset);
+                    hash.Add(n.m_NameStrOffset);
+                    hash.Add(n.m_ByteSize);
+                    hash.Add(n.m_Index);
+                    hash.Add(n.m_MetaFlag);
+                    hash.Add(n.m_RefTypeHash);
+                    hash.Add(n.m_Type, StringComparer.Ordinal);
+                    hash.Add(n.m_Name, StringComparer.Ordinal);
+                }
+                _hashCode = hash.ToHashCode();
+            }
+
+            public bool Equals(CanonicalTypeTreeListKey other)
+            {
+                var left = _nodes;
+                var right = other._nodes;
+                if (ReferenceEquals(left, right))
+                {
+                    return true;
+                }
+                if (left.Count != right.Count || _hashCode != other._hashCode)
+                {
+                    return false;
+                }
+                for (int i = 0; i < left.Count; i++)
+                {
+                    var a = left[i];
+                    var b = right[i];
+                    if (a.m_Version != b.m_Version
+                        || a.m_Level != b.m_Level
+                        || a.m_TypeFlags != b.m_TypeFlags
+                        || a.m_TypeStrOffset != b.m_TypeStrOffset
+                        || a.m_NameStrOffset != b.m_NameStrOffset
+                        || a.m_ByteSize != b.m_ByteSize
+                        || a.m_Index != b.m_Index
+                        || a.m_MetaFlag != b.m_MetaFlag
+                        || a.m_RefTypeHash != b.m_RefTypeHash
+                        || !string.Equals(a.m_Type, b.m_Type, StringComparison.Ordinal)
+                        || !string.Equals(a.m_Name, b.m_Name, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            public override bool Equals(object? obj) => obj is CanonicalTypeTreeListKey other && Equals(other);
+
+            public override int GetHashCode() => _hashCode;
+        }
+
+        internal List<TypeTreeNode> GetOrInternCanonicalTypeTreeNodes(List<TypeTreeNode> nodes)
+        {
+            if (nodes.Count == 0)
+            {
+                return nodes;
+            }
+
+            var key = new CanonicalTypeTreeListKey(nodes);
+            lock (canonicalTypeTreeListLock)
+            {
+                if (canonicalTypeTreeLists.TryGetValue(key, out var canonical))
+                {
+                    return canonical;
+                }
+                canonicalTypeTreeLists.Add(key, nodes);
+                return nodes;
+            }
+        }
+
+        internal void OnSerializedFileMaterializedObjectsCleared(SerializedFile file)
+        {
+            ProjectIndex?.Arena?.ClearRealObjectsForSourceFile(file);
+            LruCache.RemoveForSourceFile(file);
+        }
+
         public void Clear(bool resetSharedState)
         {
             AdvanceSessionGeneration();
             TypeTreePool.Clear();
+            lock (canonicalTypeTreeListLock)
+            {
+                canonicalTypeTreeLists.Clear();
+                canonicalTypeTreeLists.TrimExcess();
+            }
             instanceShouldStopLoading = false;
             instanceMemoryPressureBypassed = false;
 
@@ -1033,14 +1154,28 @@ namespace AssetStudio
                 }
             }
 
-            private readonly int maxCapacity;
+            private int maxCapacity;
             private long maxByteBudget;
+            private bool hasExplicitByteBudget;
             private long currentEstimatedBytes;
             private readonly LinkedList<LruEntry> list = new LinkedList<LruEntry>();
             private readonly Dictionary<string, LinkedListNode<LruEntry>> map = new Dictionary<string, LinkedListNode<LruEntry>>(StringComparer.Ordinal);
             private readonly Dictionary<string, int> pinCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             private readonly object cacheLock = new object();
             private int evictionSuspendCount;
+
+            internal AssetHandleMaterializer? Materializer { get; set; }
+            internal bool HasExplicitByteBudget => Volatile.Read(ref hasExplicitByteBudget);
+
+            public AssetLruCache()
+                : this(capacity: 0, DefaultMaxByteBudget)
+            {
+            }
+
+            public AssetLruCache(long maxByteBudget)
+                : this(capacity: 0, maxByteBudget)
+            {
+            }
 
             public AssetLruCache(int capacity)
                 : this(capacity, DefaultMaxByteBudget)
@@ -1049,8 +1184,30 @@ namespace AssetStudio
 
             public AssetLruCache(int capacity, long maxByteBudget)
             {
-                maxCapacity = Math.Max(1, capacity);
+                maxCapacity = capacity <= 0 ? int.MaxValue : capacity;
                 this.maxByteBudget = Math.Max(0, maxByteBudget);
+            }
+
+            public int MaxCapacity
+            {
+                get
+                {
+                    lock (cacheLock)
+                    {
+                        return maxCapacity;
+                    }
+                }
+                set
+                {
+                    lock (cacheLock)
+                    {
+                        maxCapacity = value <= 0 ? int.MaxValue : value;
+                        if (evictionSuspendCount == 0)
+                        {
+                            EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                        }
+                    }
+                }
             }
 
             public int Count
@@ -1077,11 +1234,28 @@ namespace AssetStudio
                 {
                     lock (cacheLock)
                     {
+                        Volatile.Write(ref hasExplicitByteBudget, true);
                         maxByteBudget = Math.Max(0, value);
                         if (evictionSuspendCount == 0)
                         {
                             EvictOverBudgetUnlocked(keepAtLeastOne: false);
                         }
+                    }
+                }
+            }
+
+            internal void ApplyAdaptiveByteBudget(long byteBudget)
+            {
+                lock (cacheLock)
+                {
+                    if (Volatile.Read(ref hasExplicitByteBudget))
+                    {
+                        return;
+                    }
+                    maxByteBudget = Math.Max(0, byteBudget);
+                    if (evictionSuspendCount == 0)
+                    {
+                        EvictOverBudgetUnlocked(keepAtLeastOne: false);
                     }
                 }
             }
@@ -1150,8 +1324,83 @@ namespace AssetStudio
 
                 if (obj is Texture2D tex)
                 {
-                    long rawBytes = tex.image_data != null ? Math.Max(0L, tex.image_data.Size) : 0L;
-                    return Math.Max(4096L, Math.Min(rawBytes, handle.ByteSize > 0 ? handle.ByteSize : rawBytes));
+                    long rawBytes = tex.image_data != null
+                        ? Math.Max(0L, Math.Max(tex.image_data.InMemoryByteCount, tex.image_data.LongSize))
+                        : 0L;
+                    long streamBytes = tex.m_StreamData != null ? Math.Max(0L, tex.m_StreamData.size) : 0L;
+                    long extraBytes = (tex.m_PlatformBlob?.LongLength ?? 0L) + (tex.m_OriginalAssetGuid?.LongLength ?? 0L);
+                    long baseBytes = Math.Max(rawBytes, streamBytes);
+                    long totalBytes = baseBytes > long.MaxValue - extraBytes ? long.MaxValue : baseBytes + extraBytes;
+                    return Math.Max(4096L, Math.Max(handle.ByteSize, totalBytes));
+                }
+
+                if (obj is AudioClip audio)
+                {
+                    long audioBytes = audio.m_AudioData != null
+                        ? Math.Max(0L, Math.Max(audio.m_AudioData.InMemoryByteCount, audio.m_AudioData.LongSize))
+                        : 0L;
+                    long declaredBytes = Math.Max(0L, audio.m_Size);
+                    return Math.Max(1024L, Math.Max(handle.ByteSize, Math.Max(audioBytes, declaredBytes)));
+                }
+
+                if (obj is VideoClip video)
+                {
+                    long videoBytes = video.m_VideoData != null
+                        ? Math.Max(0L, Math.Max(video.m_VideoData.InMemoryByteCount, video.m_VideoData.LongSize))
+                        : 0L;
+                    long extBytes = video.m_ExternalResources != null ? Math.Max(0L, video.m_ExternalResources.m_Size) : 0L;
+                    return Math.Max(1024L, Math.Max(handle.ByteSize, Math.Max(videoBytes, extBytes)));
+                }
+
+                if (obj is TerrainData terrain)
+                {
+                    long terrainBytes = 0L;
+                    if (terrain.m_Heightmap != null)
+                    {
+                        terrainBytes += (terrain.m_Heightmap.m_Heights?.LongLength ?? 0L) * 2L;
+                        terrainBytes += terrain.m_Heightmap.m_Holes?.LongLength ?? 0L;
+                    }
+                    if (terrain.m_DetailDatabase != null)
+                    {
+                        if (terrain.m_DetailDatabase.m_Patches != null)
+                        {
+                            for (int i = 0; i < terrain.m_DetailDatabase.m_Patches.Count; i++)
+                            {
+                                var patch = terrain.m_DetailDatabase.m_Patches[i];
+                                if (patch != null)
+                                {
+                                    terrainBytes += patch.layerIndices?.LongLength ?? 0L;
+                                    terrainBytes += patch.numberOfObjects?.LongLength ?? 0L;
+                                }
+                            }
+                        }
+                        if (terrain.m_DetailDatabase.m_TreeInstances != null)
+                        {
+                            terrainBytes += (long)terrain.m_DetailDatabase.m_TreeInstances.Count * 32L;
+                        }
+                    }
+                    return Math.Max(1024L, Math.Max(handle.ByteSize, terrainBytes));
+                }
+
+                if (obj is Font font)
+                {
+                    long fontBytes = (font.m_FontData?.LongLength ?? 0L) + (long)font.m_CharacterRectCount * 44L;
+                    return Math.Max(1024L, Math.Max(handle.ByteSize, fontBytes));
+                }
+
+                if (obj is TextAsset textAsset)
+                {
+                    long textBytes = (textAsset.m_Script?.LongLength ?? 0L) + (long)(textAsset.m_PathName?.Length ?? 0) * 2L;
+                    return Math.Max(512L, Math.Max(handle.ByteSize, textBytes));
+                }
+
+                if (obj is AssetBundle bundle)
+                {
+                    long bundleBytes = ((long)(bundle.m_PreloadTable?.Length ?? 0) * 32L)
+                        + ((long)(bundle.m_Container?.Length ?? 0) * 96L)
+                        + ((long)(bundle.m_Dependencies?.Length ?? 0) * 48L)
+                        + ((long)(bundle.m_SceneHashes?.Length ?? 0) * 64L);
+                    return Math.Max(512L, Math.Max(handle.ByteSize, bundleBytes));
                 }
 
                 return Math.Max(512L, handle.ByteSize);
@@ -1172,6 +1421,14 @@ namespace AssetStudio
             {
                 if (handle == null || string.IsNullOrEmpty(handle.UniqueID)) return;
 
+                if (requireExpectedObject && handle.ArenaIndex < 0 && handle.SourceFile is { } sourceFile)
+                {
+                    if (!sourceFile.TryGetObject(handle.PathID, out var live) || !ReferenceEquals(live, expectedObject))
+                    {
+                        return;
+                    }
+                }
+
                 long estimatedBytes = EstimateHandleBytes(handle);
                 lock (cacheLock)
                 {
@@ -1182,9 +1439,9 @@ namespace AssetStudio
 
                     if (map.TryGetValue(handle.UniqueID, out var node))
                     {
-                        currentEstimatedBytes -= node.Value.EstimatedBytes;
+                        currentEstimatedBytes = Math.Max(0L, currentEstimatedBytes - node.Value.EstimatedBytes);
                         node.Value.EstimatedBytes = estimatedBytes;
-                        currentEstimatedBytes += estimatedBytes;
+                        currentEstimatedBytes = AddSaturating(currentEstimatedBytes, estimatedBytes);
                         list.Remove(node);
                         list.AddFirst(node);
                     }
@@ -1193,7 +1450,7 @@ namespace AssetStudio
                         var newNode = new LinkedListNode<LruEntry>(new LruEntry(handle, estimatedBytes));
                         list.AddFirst(newNode);
                         map[handle.UniqueID] = newNode;
-                        currentEstimatedBytes += estimatedBytes;
+                        currentEstimatedBytes = AddSaturating(currentEstimatedBytes, estimatedBytes);
                     }
 
                     if (evictionSuspendCount == 0)
@@ -1212,7 +1469,6 @@ namespace AssetStudio
                         return;
                     }
 
-                    RecomputeEstimatedBytesUnlocked();
                     EvictOverBudgetUnlocked(keepAtLeastOne: keepAtLeastOne);
                 }
             }
@@ -1226,10 +1482,13 @@ namespace AssetStudio
                         return 0;
                     }
 
-                    RecomputeEstimatedBytesUnlocked();
                     if (currentEstimatedBytes <= maxByteBudget)
                     {
-                        return 0;
+                        RecomputeEstimatedBytesUnlocked();
+                        if (currentEstimatedBytes <= maxByteBudget)
+                        {
+                            return 0;
+                        }
                     }
 
                     int evicted = 0;
@@ -1246,7 +1505,12 @@ namespace AssetStudio
                             continue;
                         }
 
-                        EvictHandle(entry.Handle);
+                        if (!EvictHandle(entry.Handle))
+                        {
+                            node = prev;
+                            continue;
+                        }
+
                         list.Remove(node);
                         map.Remove(entry.Handle.UniqueID);
                         currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
@@ -1284,13 +1548,22 @@ namespace AssetStudio
 
                     if (evictionSuspendCount == 0)
                     {
-                        if (maxByteBudget > 0)
-                        {
-                            RecomputeEstimatedBytesUnlocked();
-                        }
                         EvictOverBudgetUnlocked(keepAtLeastOne: false);
                     }
                 }
+            }
+
+            private static long AddSaturating(long left, long right)
+            {
+                if (left <= 0)
+                {
+                    return Math.Max(0L, right);
+                }
+                if (right <= 0)
+                {
+                    return left;
+                }
+                return left > long.MaxValue - right ? long.MaxValue : left + right;
             }
 
             private void RecomputeEstimatedBytesUnlocked()
@@ -1301,7 +1574,7 @@ namespace AssetStudio
                 {
                     long est = EstimateHandleBytes(node.Value.Handle);
                     node.Value.EstimatedBytes = est;
-                    total += est;
+                    total = AddSaturating(total, est);
                     node = node.Next;
                 }
                 currentEstimatedBytes = total;
@@ -1394,7 +1667,10 @@ namespace AssetStudio
                         return 0;
                     }
 
-                    RecomputeEstimatedBytesUnlocked();
+                    if (clamped > 0.0)
+                    {
+                        RecomputeEstimatedBytesUnlocked();
+                    }
                     long targetBytes = (long)Math.Floor(currentEstimatedBytes * clamped);
                     int targetCount = (int)Math.Floor(list.Count * clamped);
                     int evicted = 0;
@@ -1418,7 +1694,12 @@ namespace AssetStudio
                             continue;
                         }
 
-                        EvictHandle(entry.Handle);
+                        if (!EvictHandle(entry.Handle))
+                        {
+                            node = prev;
+                            continue;
+                        }
+
                         list.Remove(node);
                         map.Remove(entry.Handle.UniqueID);
                         currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
@@ -1473,7 +1754,12 @@ namespace AssetStudio
                         continue;
                     }
 
-                    EvictHandle(entry.Handle);
+                    if (!EvictHandle(entry.Handle))
+                    {
+                        node = prev;
+                        continue;
+                    }
+
                     list.Remove(node);
                     map.Remove(entry.Handle.UniqueID);
                     currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
@@ -1554,31 +1840,86 @@ namespace AssetStudio
                 }
             }
 
-            private void EvictHandle(AssetHandle handle)
+            internal void RemoveForSourceFile(SerializedFile file)
             {
-                lock (handle.SyncRoot)
+                if (file == null)
                 {
-                    var obj = handle.RealObject;
-                    handle.RealObject = null;
+                    return;
+                }
 
-                    if (handle.Tag is IAssetHandleTag tag)
+                lock (cacheLock)
+                {
+                    if (list.Count == 0)
                     {
-                        tag.ClearAsset();
+                        return;
                     }
 
-                    if (obj is Mesh mesh)
+                    int removed = 0;
+                    var node = list.First;
+                    while (node != null)
                     {
-                        mesh.ReleaseProcessedData();
-                    }
-
-                    if (obj != null)
-                    {
-                        var assetsFile = handle.SourceFile;
-                        if (assetsFile != null)
+                        var next = node.Next;
+                        var entry = node.Value;
+                        var handle = entry.Handle;
+                        if (ReferenceEquals(handle.SourceFile, file) || handle.RealObject == null)
                         {
-                            assetsFile.RemoveObject(obj);
+                            list.Remove(node);
+                            map.Remove(handle.UniqueID);
+                            currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
+                            removed++;
+                        }
+                        node = next;
+                    }
+
+                    if (removed >= 1024 || (removed > 0 && map.Count == 0))
+                    {
+                        map.TrimExcess();
+                    }
+                }
+            }
+
+            private bool EvictHandle(AssetHandle handle)
+            {
+                AssetHandleMaterializer.EvictionLease lease = default;
+                var activeMaterializer = Materializer;
+                if (activeMaterializer != null
+                    && !activeMaterializer.TryBeginEviction(handle.SourceFile, handle.PathID, out lease))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    lock (handle.SyncRoot)
+                    {
+                        var obj = handle.RealObject;
+                        handle.RealObject = null;
+
+                        if (handle.Tag is IAssetHandleTag tag)
+                        {
+                            tag.ClearAsset();
+                        }
+
+                        if (obj is Mesh mesh)
+                        {
+                            mesh.ReleaseProcessedData();
+                        }
+
+                        if (obj != null)
+                        {
+                            var assetsFile = handle.SourceFile;
+                            if (assetsFile != null)
+                            {
+                                assetsFile.RemoveObject(obj);
+                            }
                         }
                     }
+
+                    return true;
+                }
+                finally
+                {
+                    lease.Dispose();
                 }
             }
 
