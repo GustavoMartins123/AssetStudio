@@ -36,6 +36,9 @@ internal readonly record struct OpenGlContextCapabilities(
     internal bool SupportsTextureArrays { get; init; }
     internal bool SupportsEtc2 { get; init; }
     internal bool SupportsAstcLdr { get; init; }
+    internal bool SupportsNvxGpuMemoryInfo { get; init; }
+    internal bool SupportsAtiMeminfo { get; init; }
+    internal GpuMemoryArchitecture MemoryArchitecture { get; init; }
     internal bool SupportsGl41 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 1);
     internal bool SupportsGl43 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 3);
     internal bool SupportsGl45 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 5);
@@ -469,7 +472,12 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         bool isSoftware = renderer.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
             renderer.Contains("softpipe", StringComparison.OrdinalIgnoreCase) ||
             renderer.Contains("swrast", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase) ||
             renderer.Contains("Software Renderer", StringComparison.OrdinalIgnoreCase);
+
+        bool supportsNvxGpuMemoryInfo = extensions.Contains("GL_NVX_gpu_memory_info");
+        bool supportsAtiMeminfo = extensions.Contains("GL_ATI_meminfo");
+        GpuMemoryArchitecture memoryArchitecture = ClassifyMemoryArchitecture(vendor, renderer, isSoftware);
 
         gl.DrainErrors();
 
@@ -480,7 +488,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             Renderer: renderer,
             VersionString: versionStr,
             ContextApi: apiName,
-            IsSoftwareRenderer: isSoftware,
+            IsSoftwareRenderer: isSoftware || memoryArchitecture == GpuMemoryArchitecture.Software,
             SupportsClipControl: supportsClipControl,
             SupportsVertexLayerSelect: supportsVertexLayerSelect,
             SupportsCompute: supportsCompute,
@@ -504,9 +512,153 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 gl.UniformHandleui64ARB != null,
             SupportsTextureArrays = supportsTextureArrays,
             SupportsEtc2 = supportsEtc2,
-            SupportsAstcLdr = supportsAstcLdr
+            SupportsAstcLdr = supportsAstcLdr,
+            SupportsNvxGpuMemoryInfo = supportsNvxGpuMemoryInfo,
+            SupportsAtiMeminfo = supportsAtiMeminfo,
+            MemoryArchitecture = memoryArchitecture
         };
 
+    }
+
+    internal static GpuMemoryArchitecture ClassifyMemoryArchitecture(string vendor, string renderer, bool isSoftware)
+    {
+        if (isSoftware ||
+            renderer.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("softpipe", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("swrast", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Software Renderer", StringComparison.OrdinalIgnoreCase))
+        {
+            return GpuMemoryArchitecture.Software;
+        }
+
+        if (renderer.Contains("Mali", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Adreno", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("PowerVR", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Immortalis", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Xclipse", StringComparison.OrdinalIgnoreCase))
+        {
+            return GpuMemoryArchitecture.UnifiedMemory;
+        }
+
+        bool isApple = vendor.Contains("Apple", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Apple", StringComparison.OrdinalIgnoreCase);
+        if (isApple && (
+            renderer.Contains("Apple GPU", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Apple M1", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Apple M2", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Apple M3", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Apple M4", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Apple M", StringComparison.OrdinalIgnoreCase)))
+        {
+            return GpuMemoryArchitecture.UnifiedMemory;
+        }
+
+        bool isIntel = vendor.Contains("Intel", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Intel", StringComparison.OrdinalIgnoreCase);
+        if (isIntel)
+        {
+            bool isDiscreteArc = renderer.Contains("Arc(TM) A", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Arc A", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Arc(TM) B", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Arc B", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Arc Pro", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("DG1", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("DG2", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Data Center GPU", StringComparison.OrdinalIgnoreCase);
+            if (isDiscreteArc)
+            {
+                return GpuMemoryArchitecture.Discrete;
+            }
+            if (renderer.Contains("UHD", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("HD Graphics", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Iris", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Arc", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Mesa Intel", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Lake", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Haswell", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Broadwell", StringComparison.OrdinalIgnoreCase))
+            {
+                return GpuMemoryArchitecture.UnifiedMemory;
+            }
+            return GpuMemoryArchitecture.UnifiedMemory;
+        }
+
+        bool isAmd = vendor.Contains("AMD", StringComparison.OrdinalIgnoreCase) ||
+            vendor.Contains("ATI", StringComparison.OrdinalIgnoreCase) ||
+            vendor.Contains("Advanced Micro Devices", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("AMD", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Radeon", StringComparison.OrdinalIgnoreCase);
+        if (isAmd)
+        {
+            bool isDiscreteAmd = renderer.Contains(" RX ", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("RX ", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("FirePro", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Radeon Pro", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Instinct", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Vega 56", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Vega 64", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Radeon VII", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("WX ", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("R9 ", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("R7 ", StringComparison.OrdinalIgnoreCase);
+            if (isDiscreteAmd)
+            {
+                return GpuMemoryArchitecture.Discrete;
+            }
+            if (renderer.Contains("Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Radeon Graphics", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Vega", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("610M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("660M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("680M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("740M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("760M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("780M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("840M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("860M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("880M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("890M", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("8040S", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("8050S", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("8060S", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Cezanne", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Phoenix", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Strix", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Krackan", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Gorgon", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("VanGogh", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Rembrandt", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Renoir", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Raven", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Picasso", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Mendocino", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Hawk Point", StringComparison.OrdinalIgnoreCase))
+            {
+                return GpuMemoryArchitecture.UnifiedMemory;
+            }
+            return GpuMemoryArchitecture.Discrete;
+        }
+
+        if (vendor.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("GeForce", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Quadro", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("RTX", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("GTX", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Tesla", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("TITAN", StringComparison.OrdinalIgnoreCase))
+        {
+            if (renderer.Contains("Tegra", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Orin", StringComparison.OrdinalIgnoreCase) ||
+                renderer.Contains("Xavier", StringComparison.OrdinalIgnoreCase))
+            {
+                return GpuMemoryArchitecture.UnifiedMemory;
+            }
+            return GpuMemoryArchitecture.Discrete;
+        }
+
+        return GpuMemoryArchitecture.Unknown;
     }
 
     private static bool IsEnvEnabled(string name)

@@ -1,10 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Dxbc;
-using Texture2DDecoder;
-using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
@@ -17,32 +13,117 @@ internal struct BindlessUniform(GlslCombinedSamplerBinding binding, int location
     public ulong CurrentHandle;
 }
 
+internal static class OpenGlMemoryMath
+{
+    internal static long SaturatingAdd(long a, long b)
+    {
+        if (b <= 0L)
+        {
+            return a;
+        }
+        return a > long.MaxValue - b ? long.MaxValue : a + b;
+    }
+
+    internal static int SaturatingAddInt(int a, int b)
+    {
+        if (b <= 0)
+        {
+            return a;
+        }
+        return a > int.MaxValue - b ? int.MaxValue : a + b;
+    }
+
+    internal static long AlignUp(long value, long alignment)
+    {
+        if (value <= 0L)
+        {
+            return 0L;
+        }
+        long align = Math.Max(1L, alignment);
+        long remainder = value % align;
+        if (remainder == 0L)
+        {
+            return value;
+        }
+        return SaturatingAdd(value, align - remainder);
+    }
+}
+
+internal static class OpenGlMemoryCategoryInference
+{
+    internal static GpuMemoryCategory InferBufferCategory(PreviewBufferKind kind) => kind switch
+    {
+        PreviewBufferKind.Vertex => GpuMemoryCategory.VertexBuffers,
+        PreviewBufferKind.Index or PreviewBufferKind.Index16 => GpuMemoryCategory.IndexBuffers,
+        PreviewBufferKind.Constant => GpuMemoryCategory.ConstantBuffers,
+        PreviewBufferKind.StructuredShaderResource => GpuMemoryCategory.StorageBuffers,
+        _ => GpuMemoryCategory.StorageBuffers
+    };
+
+    internal static GpuMemoryCategory InferTextureCategory(PreviewTextureDesc desc)
+    {
+        if (desc.SharedKeyedMutex)
+        {
+            return GpuMemoryCategory.SharedResources;
+        }
+        if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0 || PreviewTextureFormatInfo.IsDepthFormat(desc.Format))
+        {
+            return GpuMemoryCategory.DepthBuffers;
+        }
+        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0)
+        {
+            return GpuMemoryCategory.RenderTargets;
+        }
+        if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0)
+        {
+            return GpuMemoryCategory.ComputeResources;
+        }
+        return GpuMemoryCategory.Textures;
+    }
+}
+
 internal sealed class GlBufferResource
 {
-    internal GlBufferResource(uint glBuffer, uint tboTexture, PreviewBufferKind kind, int byteSize, int structureStride, bool mutable, byte[]? cpuShadow)
+    internal GlBufferResource(
+        uint glBuffer,
+        uint tboTexture,
+        PreviewBufferKind kind,
+        long byteSize,
+        int structureStride,
+        bool mutable,
+        byte[]? cpuShadow,
+        GpuMemoryCategory? category = null,
+        long allocatedCapacityBytes = -1L)
     {
         GlBuffer = glBuffer;
         TboTexture = tboTexture;
         Kind = kind;
         ByteSize = byteSize;
+        AllocatedCapacityBytes = allocatedCapacityBytes >= 0L ? allocatedCapacityBytes : byteSize;
         StructureStride = structureStride;
         Mutable = mutable;
         CpuShadow = cpuShadow;
+        Category = category ?? OpenGlMemoryCategoryInference.InferBufferCategory(kind);
+        PeakRecentUsedBytes = byteSize;
     }
 
-    internal uint GlBuffer { get; }
+    internal uint GlBuffer { get; set; }
     internal uint TboTexture { get; set; }
     internal PreviewBufferKind Kind { get; }
-    internal int ByteSize { get; set; }
+    internal long ByteSize { get; set; }
+    internal long AllocatedCapacityBytes { get; set; }
     internal int StructureStride { get; }
     internal bool Mutable { get; }
+    internal GpuMemoryCategory Category { get; set; }
+    internal int ConsecutiveUndersizedUpdates { get; set; }
+    internal long PeakRecentUsedBytes { get; set; }
     internal byte[]? CpuShadow { get; set; }
     internal byte[]? ConstantReadbackCache { get; set; }
 }
 
 internal sealed class GlComputeBufferResource
 {
-    internal GlComputeBufferResource(uint glBuffer, uint tboTexture, int elementCount, int elementStride, int byteSize)
+    internal GlComputeBufferResource(uint glBuffer, uint tboTexture, int elementCount, int elementStride, long byteSize)
     {
         GlBuffer = glBuffer;
         TboTexture = tboTexture;
@@ -55,19 +136,31 @@ internal sealed class GlComputeBufferResource
     internal uint TboTexture { get; set; }
     internal int ElementCount { get; }
     internal int ElementStride { get; }
-    internal int ByteSize { get; }
+    internal long ByteSize { get; }
+    internal GpuMemoryCategory Category => GpuMemoryCategory.ComputeResources;
 }
 
-internal sealed record GlAppendBufferResource(uint DataBuffer, uint CounterBuffer, int Capacity, int ElementStride);
+internal sealed record GlAppendBufferResource(uint DataBuffer, uint CounterBuffer, int Capacity, int ElementStride)
+{
+    internal long DataByteSize => (long)Capacity * ElementStride;
+    internal long TotalByteSize => DataByteSize + sizeof(uint);
+    internal GpuMemoryCategory Category => GpuMemoryCategory.ComputeResources;
+}
 
 internal sealed class GlTextureResource
 {
-    internal GlTextureResource(uint glTexture, uint target, PreviewTextureDesc desc, GlTextureFormatInfo format)
+    internal GlTextureResource(
+        uint glTexture,
+        uint target,
+        PreviewTextureDesc desc,
+        GlTextureFormatInfo format,
+        GpuMemoryCategory? category = null)
     {
         GlTexture = glTexture;
         Target = target;
         Desc = desc;
         Format = format;
+        Category = category ?? OpenGlMemoryCategoryInference.InferTextureCategory(desc);
     }
 
     internal uint GlTexture { get; }
@@ -76,9 +169,12 @@ internal sealed class GlTextureResource
     internal uint Target { get; }
     internal PreviewTextureDesc Desc { get; }
     internal GlTextureFormatInfo Format { get; }
+    internal GpuMemoryCategory Category { get; set; }
     internal uint ShadowDepthMirror { get; set; }
+    internal long ShadowDepthMirrorBytes { get; set; }
     internal bool ShadowDepthMirrorDirty { get; set; }
 }
+
 internal sealed record GlSamplerResource(uint GlSampler, PreviewSamplerDesc Desc)
 {
     internal HashSet<GlTextureResource>? ResidentTextures { get; set; }
@@ -90,12 +186,14 @@ internal sealed record GlGraphicsPipelineResource(
     PreviewGraphicsPipelineDesc Desc,
     TranslatedGraphicsProgram Translated,
     VertexAttributeSlot[] VertexAttributes,
-    BindlessUniform[]? Bindless);
+    BindlessUniform[]? Bindless,
+    long ProgramBytes = 0L);
 
 internal sealed record GlCompiledComputeVariant(
     uint Program,
     TranslatedComputeProgram Translated,
-    Dictionary<int, DxbcImageFormat> OutputFormats);
+    Dictionary<int, DxbcImageFormat> OutputFormats,
+    long ProgramBytes = 0L);
 
 internal sealed class GlComputePipelineResource
 {

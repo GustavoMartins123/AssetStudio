@@ -31,6 +31,21 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
 {
     // Error & info constants
     internal const uint GL_NO_ERROR = 0;
+    internal const uint GL_OUT_OF_MEMORY = 0x0505;
+    internal const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    internal const uint GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
+    internal const uint GL_ALREADY_SIGNALED = 0x911A;
+    internal const uint GL_TIMEOUT_EXPIRED = 0x911B;
+    internal const uint GL_CONDITION_SATISFIED = 0x911C;
+    internal const uint GL_WAIT_FAILED = 0x911D;
+    internal const uint GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX = 0x9047;
+    internal const uint GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX = 0x9048;
+    internal const uint GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX = 0x9049;
+    internal const uint GL_GPU_MEMORY_INFO_EVICTED_MEMORY_NVX = 0x904B;
+    internal const uint GL_VBO_FREE_MEMORY_ATI = 0x87FB;
+    internal const uint GL_TEXTURE_FREE_MEMORY_ATI = 0x87FC;
+    internal const uint GL_RENDERBUFFER_FREE_MEMORY_ATI = 0x87FD;
+    internal const uint GL_PROGRAM_BINARY_LENGTH = 0x8741;
     internal const uint GL_VENDOR = 0x1F00;
     internal const uint GL_RENDERER = 0x1F01;
     internal const uint GL_VERSION = 0x1F02;
@@ -832,12 +847,56 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         }
     }
 
-    internal void CheckError(string operation)
+    internal void CheckError(string operation, long requestedBytes = 0)
     {
+        uint firstError = GL_NO_ERROR;
+        bool sawOom = false;
+        for (int i = 0; i < 32; i++)
+        {
+            uint err = GetError();
+            if (err == GL_NO_ERROR)
+            {
+                break;
+            }
+            if (err == GL_OUT_OF_MEMORY)
+            {
+                sawOom = true;
+            }
+            else if (firstError == GL_NO_ERROR)
+            {
+                firstError = err;
+            }
+        }
+
+        if (sawOom)
+        {
+            throw new GpuMemoryAllocationException(
+                $"OpenGL out of memory (0x{GL_OUT_OF_MEMORY:X4}) during {operation}.",
+                GpuAllocationFailureKind.OutOfDeviceMemory,
+                "OpenGL",
+                requestedBytes: requestedBytes,
+                nativeErrorCode: unchecked((int)GL_OUT_OF_MEMORY));
+        }
+        if (firstError != GL_NO_ERROR)
+        {
+            throw new InvalidOperationException($"OpenGL error 0x{firstError:X4} during {operation}.");
+        }
+    }
+
+    internal long MeasureProgramBytes(uint program, long fallbackSourceBytes)
+    {
+        if (program == 0)
+        {
+            return Math.Max(0L, fallbackSourceBytes);
+        }
+        int binaryLength = 0;
+        GetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &binaryLength);
         uint err = GetError();
         if (err != GL_NO_ERROR)
         {
-            throw new InvalidOperationException($"OpenGL error 0x{err:X4} during {operation}.");
+            DrainErrors();
+            return Math.Max(0L, fallbackSourceBytes);
         }
+        return binaryLength > 0 ? binaryLength : Math.Max(0L, fallbackSourceBytes);
     }
 }

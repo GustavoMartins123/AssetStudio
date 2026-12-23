@@ -106,6 +106,21 @@ void main()
         private bool hasTexture;
         private int textureWidth;
         private int textureHeight;
+        private long _quadVertexBufferBytes;
+        private long _quadIndexBufferBytes;
+        private long _uploadedTextureBytes;
+
+        internal GpuMemoryCategoryBreakdown CaptureViewportMemoryMetrics()
+        {
+            if (_renderer?.Device is { } device)
+            {
+                return device.CaptureDetailedMemoryMetrics();
+            }
+            return new GpuMemoryCategoryBreakdown(
+                TexturesBytes: _uploadedTextureBytes,
+                VertexBuffersBytes: _quadVertexBufferBytes,
+                IndexBuffersBytes: _quadIndexBufferBytes);
+        }
 
         // Panning & Zooming
         private Vector2 panOffset = Vector2.Zero;
@@ -1242,6 +1257,7 @@ void main()
             finally { glTextureId = 0; }
 
             hasTexture = false;
+            _uploadedTextureBytes = 0L;
             HasGlCapabilities = false;
             _explicitReleaseRequested = false;
 
@@ -1271,6 +1287,7 @@ void main()
                         GL.DeleteTexture(glTextureId);
                         glTextureId = 0;
                     }
+                    _uploadedTextureBytes = 0L;
                     CleanupBuffers();
                     GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
                     return;
@@ -1285,7 +1302,17 @@ void main()
                         GL.DeleteTexture(glTextureId);
                         glTextureId = 0;
                     }
-                    UploadPreparedTexture(prepared);
+                    _uploadedTextureBytes = 0L;
+                    try
+                    {
+                        UploadPreparedTexture(prepared);
+                    }
+                    catch (GpuMemoryAllocationException ex) when (ex.FailureKind == GpuAllocationFailureKind.OutOfDeviceMemory && !ex.RecoveryAttempted)
+                    {
+                        GL.Finish();
+                        DrainGlErrors();
+                        UploadPreparedTexture(prepared);
+                    }
                     currentNeedsYFlip = prepared.NeedsYFlip;
                     hasTexture = true;
                 }
@@ -1347,26 +1374,45 @@ void main()
                         2, 3, 0
                     };
 
-                    GL.GenVertexArrays(1, out vao);
-                    GL.BindVertexArray(vao);
+                    long vertexBytes = (long)vertices.Length * sizeof(float);
+                    long indexBytes = (long)indices.Length * sizeof(int);
+                    try
+                    {
+                        GL.GenVertexArrays(1, out vao);
+                        GL.BindVertexArray(vao);
 
-                    GL.GenBuffers(1, out vbo);
-                    GL.BindBuffer(BufferTarget.ArrayBuffer, vbo);
-                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(vertices.Length * sizeof(float)), vertices, BufferUsageHint.StaticDraw);
+                        DrainGlErrors();
+                        GL.GenBuffers(1, out vbo);
+                        GL.BindBuffer(BufferTarget.ArrayBuffer, vbo);
+                        GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)vertexBytes, vertices, BufferUsageHint.StaticDraw);
+                        CheckGlError("TextureGLPreviewControl.QuadVbo", vertexBytes);
 
-                    GL.GenBuffers(1, out ebo);
-                    GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
-                    GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(indices.Length * sizeof(int)), indices, BufferUsageHint.StaticDraw);
+                        DrainGlErrors();
+                        GL.GenBuffers(1, out ebo);
+                        GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
+                        GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)indexBytes, indices, BufferUsageHint.StaticDraw);
+                        CheckGlError("TextureGLPreviewControl.QuadEbo", indexBytes);
 
-                    int stride = 4 * sizeof(float);
-                    GL.VertexAttribPointer(LocationPosition, 2, VertexAttribPointerType.Float, false, stride, 0);
-                    GL.EnableVertexAttribArray(LocationPosition);
+                        int stride = 4 * sizeof(float);
+                        GL.VertexAttribPointer(LocationPosition, 2, VertexAttribPointerType.Float, false, stride, 0);
+                        GL.EnableVertexAttribArray(LocationPosition);
 
-                    GL.VertexAttribPointer(LocationTexCoord, 2, VertexAttribPointerType.Float, false, stride, (IntPtr)(2 * sizeof(float)));
-                    GL.EnableVertexAttribArray(LocationTexCoord);
+                        GL.VertexAttribPointer(LocationTexCoord, 2, VertexAttribPointerType.Float, false, stride, (IntPtr)(2 * sizeof(float)));
+                        GL.EnableVertexAttribArray(LocationTexCoord);
 
-                    GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
-                    GL.BindVertexArray(0);
+                        _quadVertexBufferBytes = vertexBytes;
+                        _quadIndexBufferBytes = indexBytes;
+                    }
+                    catch
+                    {
+                        CleanupBuffers();
+                        throw;
+                    }
+                    finally
+                    {
+                        GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+                        GL.BindVertexArray(0);
+                    }
                 }
 
                 GL.UseProgram(pgmID);
@@ -1405,7 +1451,7 @@ void main()
             textureHeight = payload.Height;
 
             var capabilities = CurrentGlCapabilities;
-            while (GL.GetError() != ErrorCode.NoError) { }
+            DrainGlErrors();
 
             glTextureId = GL.GenTexture();
             GL.BindTexture(TextureTarget.Texture2D, glTextureId);
@@ -1415,6 +1461,7 @@ void main()
                 int mipCount = Math.Max(1, payload.MipCount);
                 int totalLength = payload.TotalCompressedLength > 0 ? payload.TotalCompressedLength : payload.DataLength;
                 int uploadedMips = 0;
+                long uploadedBytes = 0L;
                 ErrorCode mip0Error = ErrorCode.NoError;
 
                 fixed (byte* pData = payload.Data)
@@ -1443,17 +1490,31 @@ void main()
                             (IntPtr)(pData + offset));
 
                         ErrorCode err = GL.GetError();
+                        if (err == ErrorCode.OutOfMemory)
+                        {
+                            GL.DeleteTexture(glTextureId);
+                            glTextureId = 0;
+                            _uploadedTextureBytes = 0L;
+                            DrainGlErrors();
+                            throw new GpuMemoryAllocationException(
+                                $"CompressedTexImage2D ran out of memory at mip level {level}.",
+                                GpuAllocationFailureKind.OutOfDeviceMemory,
+                                "OpenGL",
+                                requestedBytes: uploadedBytes + levelSize,
+                                nativeErrorCode: (int)ErrorCode.OutOfMemory);
+                        }
                         if (err != ErrorCode.NoError)
                         {
                             if (level == 0)
                             {
                                 mip0Error = err;
                             }
-                            while (GL.GetError() != ErrorCode.NoError) { }
+                            DrainGlErrors();
                             break;
                         }
 
                         offset += levelSize;
+                        uploadedBytes += levelSize;
                         uploadedMips++;
                     }
                 }
@@ -1463,14 +1524,20 @@ void main()
                     GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
                     GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, uploadedMips - 1);
                     SetupTextureParameters(hasMipmaps: uploadedMips > 1);
+                    _uploadedTextureBytes = uploadedBytes;
                     return;
                 }
 
                 GL.DeleteTexture(glTextureId);
                 glTextureId = 0;
-                while (GL.GetError() != ErrorCode.NoError) { }
+                _uploadedTextureBytes = 0L;
+                DrainGlErrors();
                 throw new Exception($"CompressedTexImage2D failed with OpenGL error: {mip0Error}");
             }
+
+            long expectedBytes = payload.UploadKind == PreparedGpuTextureUploadKind.Rgb24
+                ? (long)payload.Width * payload.Height * 3L
+                : (long)payload.Width * payload.Height * 4L;
 
             switch (payload.UploadKind)
             {
@@ -1511,14 +1578,19 @@ void main()
                     break;
             }
 
-            ErrorCode finalErr = GL.GetError();
-            if (finalErr != ErrorCode.NoError)
+            try
+            {
+                CheckGlError("TexImage2D", expectedBytes);
+            }
+            catch
             {
                 GL.DeleteTexture(glTextureId);
                 glTextureId = 0;
-                throw new Exception($"TexImage2D failed with OpenGL error: {finalErr}");
+                _uploadedTextureBytes = 0L;
+                throw;
             }
 
+            _uploadedTextureBytes = expectedBytes;
             SetupTextureParameters();
         }
 
@@ -1843,6 +1915,49 @@ void main()
             GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
         }
 
+        private static void DrainGlErrors()
+        {
+            for (int i = 0; i < 32 && GL.GetError() != ErrorCode.NoError; i++)
+            {
+            }
+        }
+
+        private static void CheckGlError(string operation, long requestedBytes = 0L)
+        {
+            ErrorCode firstError = ErrorCode.NoError;
+            bool sawOom = false;
+            for (int i = 0; i < 32; i++)
+            {
+                ErrorCode err = GL.GetError();
+                if (err == ErrorCode.NoError)
+                {
+                    break;
+                }
+                if (err == ErrorCode.OutOfMemory)
+                {
+                    sawOom = true;
+                }
+                else if (firstError == ErrorCode.NoError)
+                {
+                    firstError = err;
+                }
+            }
+
+            if (sawOom)
+            {
+                throw new GpuMemoryAllocationException(
+                    $"OpenGL out of memory during {operation}.",
+                    GpuAllocationFailureKind.OutOfDeviceMemory,
+                    "OpenGL",
+                    requestedBytes: requestedBytes,
+                    nativeErrorCode: (int)ErrorCode.OutOfMemory);
+            }
+            if (firstError != ErrorCode.NoError)
+            {
+                throw new InvalidOperationException($"OpenGL error {firstError} during {operation}.");
+            }
+        }
+
         private void CleanupBuffers()
         {
             if (vao != 0)
@@ -1860,6 +1975,8 @@ void main()
                 GL.DeleteBuffers(1, ref ebo);
                 ebo = 0;
             }
+            _quadVertexBufferBytes = 0L;
+            _quadIndexBufferBytes = 0L;
         }
 
         protected override void OnPointerPressed(PointerPressedEventArgs e)

@@ -680,6 +680,108 @@ void main()
         private nint _angleZeroCopyLastFailedHandle;
         private int _angleZeroCopyLastFailedWidth;
         private int _angleZeroCopyLastFailedHeight;
+        private readonly Dictionary<int, (long Bytes, GpuMemoryCategory Category)> _trackedVboEntries = new();
+        private long _meshVertexBufferBytes;
+        private long _meshIndexBufferBytes;
+
+        internal GpuMemoryCategoryBreakdown CaptureViewportMemoryMetrics()
+        {
+            var local = new GpuMemoryCategoryBreakdown(
+                VertexBuffersBytes: _meshVertexBufferBytes,
+                IndexBuffersBytes: _meshIndexBufferBytes);
+            return local + _sceneMeshes.CaptureMemoryBreakdown() + _sceneTextures.CaptureMemoryBreakdown();
+        }
+
+        private void TrackVboAllocation(int bufferId, long bytes, GpuMemoryCategory category)
+        {
+            if (bufferId == 0)
+            {
+                return;
+            }
+            long clamped = Math.Max(0L, bytes);
+            if (_trackedVboEntries.TryGetValue(bufferId, out var previous))
+            {
+                SubtractTrackedBufferBytes(previous.Bytes, previous.Category);
+            }
+            _trackedVboEntries[bufferId] = (clamped, category);
+            AddTrackedBufferBytes(clamped, category);
+        }
+
+        private void UntrackVboAllocation(int bufferId)
+        {
+            if (bufferId == 0 || !_trackedVboEntries.Remove(bufferId, out var previous))
+            {
+                return;
+            }
+            SubtractTrackedBufferBytes(previous.Bytes, previous.Category);
+        }
+
+        private void AddTrackedBufferBytes(long bytes, GpuMemoryCategory category)
+        {
+            if (category == GpuMemoryCategory.IndexBuffers)
+            {
+                _meshIndexBufferBytes = _meshIndexBufferBytes > long.MaxValue - bytes ? long.MaxValue : _meshIndexBufferBytes + bytes;
+            }
+            else
+            {
+                _meshVertexBufferBytes = _meshVertexBufferBytes > long.MaxValue - bytes ? long.MaxValue : _meshVertexBufferBytes + bytes;
+            }
+        }
+
+        private void SubtractTrackedBufferBytes(long bytes, GpuMemoryCategory category)
+        {
+            if (category == GpuMemoryCategory.IndexBuffers)
+            {
+                _meshIndexBufferBytes = Math.Max(0L, _meshIndexBufferBytes - bytes);
+            }
+            else
+            {
+                _meshVertexBufferBytes = Math.Max(0L, _meshVertexBufferBytes - bytes);
+            }
+        }
+
+        private static void DrainGlErrors()
+        {
+            for (int i = 0; i < 32 && GL.GetError() != ErrorCode.NoError; i++)
+            {
+            }
+        }
+
+        private static void CheckGlError(string operation, long requestedBytes = 0L)
+        {
+            ErrorCode firstError = ErrorCode.NoError;
+            bool sawOom = false;
+            for (int i = 0; i < 32; i++)
+            {
+                ErrorCode err = GL.GetError();
+                if (err == ErrorCode.NoError)
+                {
+                    break;
+                }
+                if (err == ErrorCode.OutOfMemory)
+                {
+                    sawOom = true;
+                }
+                else if (firstError == ErrorCode.NoError)
+                {
+                    firstError = err;
+                }
+            }
+
+            if (sawOom)
+            {
+                throw new GpuMemoryAllocationException(
+                    $"OpenGL out of memory during {operation}.",
+                    GpuAllocationFailureKind.OutOfDeviceMemory,
+                    "OpenGL",
+                    requestedBytes: requestedBytes,
+                    nativeErrorCode: (int)ErrorCode.OutOfMemory);
+            }
+            if (firstError != ErrorCode.NoError)
+            {
+                throw new InvalidOperationException($"OpenGL error {firstError} during {operation}.");
+            }
+        }
 
         public long? PreferredD3D11AdapterLuid => _preferredD3D11AdapterLuid;
         internal OpenGlOffscreenContext.Viewport? SharedOpenGlViewport { get; private set; }
@@ -713,6 +815,9 @@ void main()
                 vboPosition = 0;
                 vboNormal = 0;
                 vbos.Clear();
+                _trackedVboEntries.Clear();
+                _meshVertexBufferBytes = 0L;
+                _meshIndexBufferBytes = 0L;
                 pgmID = 0;
                 pgmColorID = 0;
                 pgmBlackID = 0;
@@ -953,7 +1058,7 @@ void main()
 
             try { DisposeVulkanZeroCopyInterop(); } catch { }
             try { DeleteMaterialShaderFrame(); } catch { materialShaderFramebuffer = 0; materialShaderTexture = 0; uploadedMaterialShaderFrame = null; }
-            try { CleanupBuffers(); } catch { vao = normalRebindVao = vaoWireframe = vaoSkeleton = vboSkeleton = vboPosition = vboNormal = 0; keepExistingTextures = false; normalRebindForcedKeepTextures = false; vaoVertexDataRef = null; vaoIndiceDataRef = null; vaoColorDataRef = null; vaoUvDataRef = null; vboNormalDataRef = null; vbos.Clear(); }
+            try { CleanupBuffers(); } catch { vao = normalRebindVao = vaoWireframe = vaoSkeleton = vboSkeleton = vboPosition = vboNormal = 0; keepExistingTextures = false; normalRebindForcedKeepTextures = false; vaoVertexDataRef = null; vaoIndiceDataRef = null; vaoColorDataRef = null; vaoUvDataRef = null; vboNormalDataRef = null; vbos.Clear(); _trackedVboEntries.Clear(); _meshVertexBufferBytes = 0L; _meshIndexBufferBytes = 0L; }
             try { DeleteProgramIfCreated(ref pgmID); } catch { pgmID = 0; }
             try { DeleteProgramIfCreated(ref pgmColorID); } catch { pgmColorID = 0; }
             try { DeleteProgramIfCreated(ref pgmBlackID); } catch { pgmBlackID = 0; }
@@ -1031,12 +1136,28 @@ void main()
                 return;
             }
 
-            GL.GenBuffers(1, out vboAddress);
-            vbos.Add(vboAddress);
-            GL.BindBuffer(BufferTarget.ArrayBuffer, vboAddress);
-            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(data.Length * 8), data, BufferUsageHint.StaticDraw);
-            GL.VertexAttribPointer(address, 2, VertexAttribPointerType.Float, false, 0, 0);
-            GL.EnableVertexAttribArray(address);
+            long byteSize = checked((long)data.Length * 8L);
+            GL.GenBuffers(1, out int createdVbo);
+            try
+            {
+                DrainGlErrors();
+                GL.BindBuffer(BufferTarget.ArrayBuffer, createdVbo);
+                GL.BufferData(BufferTarget.ArrayBuffer, checked((IntPtr)byteSize), data, BufferUsageHint.StaticDraw);
+                CheckGlError("MeshPreviewControl.CreateVBO(Vector2)", byteSize);
+                GL.VertexAttribPointer(address, 2, VertexAttribPointerType.Float, false, 0, 0);
+                GL.EnableVertexAttribArray(address);
+                vbos.Add(createdVbo);
+                TrackVboAllocation(createdVbo, byteSize, GpuMemoryCategory.VertexBuffers);
+                vboAddress = createdVbo;
+                createdVbo = 0;
+            }
+            finally
+            {
+                if (createdVbo != 0)
+                {
+                    GL.DeleteBuffer(createdVbo);
+                }
+            }
         }
 
         private void CreateVBO(out int vboAddress, Vector3[]? data, int address, BufferUsageHint usage = BufferUsageHint.StaticDraw)
@@ -1047,12 +1168,28 @@ void main()
                 return;
             }
 
-            GL.GenBuffers(1, out vboAddress);
-            vbos.Add(vboAddress);
-            GL.BindBuffer(BufferTarget.ArrayBuffer, vboAddress);
-            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(data.Length * 12), data, usage);
-            GL.VertexAttribPointer(address, 3, VertexAttribPointerType.Float, false, 0, 0);
-            GL.EnableVertexAttribArray(address);
+            long byteSize = checked((long)data.Length * 12L);
+            GL.GenBuffers(1, out int createdVbo);
+            try
+            {
+                DrainGlErrors();
+                GL.BindBuffer(BufferTarget.ArrayBuffer, createdVbo);
+                GL.BufferData(BufferTarget.ArrayBuffer, checked((IntPtr)byteSize), data, usage);
+                CheckGlError("MeshPreviewControl.CreateVBO(Vector3)", byteSize);
+                GL.VertexAttribPointer(address, 3, VertexAttribPointerType.Float, false, 0, 0);
+                GL.EnableVertexAttribArray(address);
+                vbos.Add(createdVbo);
+                TrackVboAllocation(createdVbo, byteSize, GpuMemoryCategory.VertexBuffers);
+                vboAddress = createdVbo;
+                createdVbo = 0;
+            }
+            finally
+            {
+                if (createdVbo != 0)
+                {
+                    GL.DeleteBuffer(createdVbo);
+                }
+            }
         }
 
         private void CreateVBO(out int vboAddress, Vector4[]? data, int address)
@@ -1063,12 +1200,28 @@ void main()
                 return;
             }
 
-            GL.GenBuffers(1, out vboAddress);
-            vbos.Add(vboAddress);
-            GL.BindBuffer(BufferTarget.ArrayBuffer, vboAddress);
-            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(data.Length * 16), data, BufferUsageHint.StaticDraw);
-            GL.VertexAttribPointer(address, 4, VertexAttribPointerType.Float, false, 0, 0);
-            GL.EnableVertexAttribArray(address);
+            long byteSize = checked((long)data.Length * 16L);
+            GL.GenBuffers(1, out int createdVbo);
+            try
+            {
+                DrainGlErrors();
+                GL.BindBuffer(BufferTarget.ArrayBuffer, createdVbo);
+                GL.BufferData(BufferTarget.ArrayBuffer, checked((IntPtr)byteSize), data, BufferUsageHint.StaticDraw);
+                CheckGlError("MeshPreviewControl.CreateVBO(Vector4)", byteSize);
+                GL.VertexAttribPointer(address, 4, VertexAttribPointerType.Float, false, 0, 0);
+                GL.EnableVertexAttribArray(address);
+                vbos.Add(createdVbo);
+                TrackVboAllocation(createdVbo, byteSize, GpuMemoryCategory.VertexBuffers);
+                vboAddress = createdVbo;
+                createdVbo = 0;
+            }
+            finally
+            {
+                if (createdVbo != 0)
+                {
+                    GL.DeleteBuffer(createdVbo);
+                }
+            }
         }
 
         private void CreateEBO(out int address, int[]? data)
@@ -1079,10 +1232,26 @@ void main()
                 return;
             }
 
-            GL.GenBuffers(1, out address);
-            vbos.Add(address);
-            GL.BindBuffer(BufferTarget.ElementArrayBuffer, address);
-            GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(data.Length * sizeof(int)), data, BufferUsageHint.StaticDraw);
+            long byteSize = checked((long)data.Length * sizeof(int));
+            GL.GenBuffers(1, out int createdEbo);
+            try
+            {
+                DrainGlErrors();
+                GL.BindBuffer(BufferTarget.ElementArrayBuffer, createdEbo);
+                GL.BufferData(BufferTarget.ElementArrayBuffer, checked((IntPtr)byteSize), data, BufferUsageHint.StaticDraw);
+                CheckGlError("MeshPreviewControl.CreateEBO", byteSize);
+                vbos.Add(createdEbo);
+                TrackVboAllocation(createdEbo, byteSize, GpuMemoryCategory.IndexBuffers);
+                address = createdEbo;
+                createdEbo = 0;
+            }
+            finally
+            {
+                if (createdEbo != 0)
+                {
+                    GL.DeleteBuffer(createdEbo);
+                }
+            }
         }
 
         internal static bool ShouldCreateWireframeVao(bool avatarMode, int currentWireframeMode)
@@ -1163,12 +1332,28 @@ void main()
                 {
                     if (isAvatarMode || !ReferenceEquals(vboNormalDataRef, activeNormals))
                     {
+                        long byteSize = checked((long)activeNormals.Length * 12L);
+                        DrainGlErrors();
                         GL.BindBuffer(BufferTarget.ArrayBuffer, vboNormal);
-                        GL.BufferData(
-                            BufferTarget.ArrayBuffer,
-                            (IntPtr)(activeNormals.Length * 12),
-                            activeNormals,
-                            isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                        try
+                        {
+                            GL.BufferData(
+                                BufferTarget.ArrayBuffer,
+                                checked((IntPtr)byteSize),
+                                activeNormals,
+                                isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                            CheckGlError("MeshPreviewControl.RebindNormalAttribute", byteSize);
+                        }
+                        catch
+                        {
+                            TrackVboAllocation(vboNormal, 0L, GpuMemoryCategory.VertexBuffers);
+                            vboNormalDataRef = null;
+                            _trackedVaoNormal = 0;
+                            _trackedVboNormal = 0;
+                            _vboNormalCapacityBytes = 0;
+                            throw;
+                        }
+                        TrackVboAllocation(vboNormal, byteSize, GpuMemoryCategory.VertexBuffers);
                         GL.VertexAttribPointer(LocationNormal, 3, VertexAttribPointerType.Float, false, 0, 0);
                         vboNormalDataRef = activeNormals;
                         _trackedVaoNormal = 0;
@@ -1306,6 +1491,7 @@ void main()
             {
                 GL.DeleteBuffer(vboSkeleton);
                 vbos.Remove(vboSkeleton);
+                UntrackVboAllocation(vboSkeleton);
                 vboSkeleton = 0;
             }
             ResetDynamicSkeletonVboCapacityTracking();
@@ -1315,17 +1501,41 @@ void main()
                 return;
             }
 
+            long byteSize = checked((long)vertices.Length * 12L);
             GL.GenVertexArrays(1, out vaoSkeleton);
             GL.BindVertexArray(vaoSkeleton);
 
-            GL.GenBuffers(1, out vboSkeleton);
-            vbos.Add(vboSkeleton);
-            GL.BindBuffer(BufferTarget.ArrayBuffer, vboSkeleton);
-            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(vertices.Length * 12), vertices, isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
-            GL.VertexAttribPointer(LocationPosition, 3, VertexAttribPointerType.Float, false, 0, 0);
-            GL.EnableVertexAttribArray(LocationPosition);
-
-            GL.BindVertexArray(0);
+            GL.GenBuffers(1, out int createdSkeletonVbo);
+            try
+            {
+                DrainGlErrors();
+                GL.BindBuffer(BufferTarget.ArrayBuffer, createdSkeletonVbo);
+                GL.BufferData(BufferTarget.ArrayBuffer, checked((IntPtr)byteSize), vertices, isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                CheckGlError("MeshPreviewControl.CreateSkeletonVAO", byteSize);
+                GL.VertexAttribPointer(LocationPosition, 3, VertexAttribPointerType.Float, false, 0, 0);
+                GL.EnableVertexAttribArray(LocationPosition);
+                vbos.Add(createdSkeletonVbo);
+                TrackVboAllocation(createdSkeletonVbo, byteSize, GpuMemoryCategory.VertexBuffers);
+                vboSkeleton = createdSkeletonVbo;
+                createdSkeletonVbo = 0;
+            }
+            catch
+            {
+                if (vaoSkeleton != 0)
+                {
+                    GL.DeleteVertexArrays(1, ref vaoSkeleton);
+                    vaoSkeleton = 0;
+                }
+                throw;
+            }
+            finally
+            {
+                if (createdSkeletonVbo != 0)
+                {
+                    GL.DeleteBuffer(createdSkeletonVbo);
+                }
+                GL.BindVertexArray(0);
+            }
         }
 
         private void CleanupBuffers(bool keepSkeleton = false)
@@ -1366,6 +1576,7 @@ void main()
                 {
                     GL.DeleteBuffer(vboSkeleton);
                     vbos.Remove(vboSkeleton);
+                    UntrackVboAllocation(vboSkeleton);
                     vboSkeleton = 0;
                 }
             }
@@ -1380,6 +1591,7 @@ void main()
                         foreach (var id in toDelete)
                         {
                             vbos.Remove(id);
+                            UntrackVboAllocation(id);
                         }
                     }
                 }
@@ -1388,6 +1600,9 @@ void main()
                     int[] arr = vbos.ToArray();
                     GL.DeleteBuffers(arr.Length, arr);
                     vbos.Clear();
+                    _trackedVboEntries.Clear();
+                    _meshVertexBufferBytes = 0L;
+                    _meshIndexBufferBytes = 0L;
                 }
             }
             vboPosition = 0;

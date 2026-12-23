@@ -27,14 +27,14 @@ internal sealed unsafe partial class OpenGlPreviewDevice
                 throw new InvalidOperationException($"OpenGL {binding.GlslUniformName} requires {binding.Dimension}.");
 
             if (texture.ResidentHandles == null || !texture.ResidentHandles.TryGetValue(samplerHandle.Id, out ulong handle))
-                handle = MakeTextureResident(texture, samplerHandle);
+                handle = MakeTextureResident(textureHandle, texture, samplerHandle);
             if (uniform.CurrentHandle == handle) continue;
             _gl.UniformHandleui64ARB(uniform.Location, handle);
             uniform.CurrentHandle = handle;
         }
     }
 
-    private ulong MakeTextureResident(GlTextureResource texture, GpuSamplerHandle samplerHandle)
+    private ulong MakeTextureResident(GpuTextureHandle textureHandle, GlTextureResource texture, GpuSamplerHandle samplerHandle)
     {
         var sampler = samplerHandle.IsValid ? _resources.GetSampler(samplerHandle) : null;
         if (sampler?.Desc.Comparison == true)
@@ -44,12 +44,25 @@ internal sealed unsafe partial class OpenGlPreviewDevice
             : _gl.GetTextureSamplerHandleARB(texture.GlTexture, sampler.GlSampler);
         _gl.CheckError("Get bindless texture handle");
         if (handle == 0) throw new InvalidOperationException("OpenGL returned an invalid bindless texture handle.");
-        _gl.MakeTextureHandleResidentARB(handle);
+        long estimatedBytes = OpenGlResourceTable.EstimateTextureStorageBytes(texture);
+        _resources.ExecuteWithOomRecovery(estimatedBytes, () =>
+        {
+            if (!_resources.IsTextureLive(textureHandle, texture) || !_resources.IsSamplerLive(samplerHandle, sampler))
+            {
+                throw new InvalidOperationException("Bindless texture or sampler was evicted during out-of-memory recovery.");
+            }
+            _gl.MakeTextureHandleResidentARB(handle);
+            _gl.CheckError("Make bindless texture resident", estimatedBytes);
+        });
+        if (!_resources.IsTextureLive(textureHandle, texture) || !_resources.IsSamplerLive(samplerHandle, sampler))
+        {
+            try { _gl.MakeTextureHandleNonResidentARB(handle); } catch { }
+            throw new InvalidOperationException("Bindless texture or sampler was evicted during out-of-memory recovery.");
+        }
         bool addedToTexture = false;
         bool addedToSampler = false;
         try
         {
-            _gl.CheckError("Make bindless texture resident");
             (texture.ResidentHandles ??= []).Add(samplerHandle.Id, handle);
             addedToTexture = true;
             if (sampler != null)

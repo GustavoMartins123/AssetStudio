@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using AssetStudio.Avalonia.Services.Dxbc;
 using Texture2DDecoder;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -74,8 +75,16 @@ internal sealed unsafe class OpenGlPipelineCompiler(
             vao = _gl.GenVertexArray();
             _gl.CheckError("CreateGraphicsPipeline");
 
+            long fallbackSourceBytes =
+                Encoding.UTF8.GetByteCount(translated.Vertex.GlslSource) +
+                (translated.TessControl != null ? Encoding.UTF8.GetByteCount(translated.TessControl.GlslSource) : 0L) +
+                (translated.TessEvaluation != null ? Encoding.UTF8.GetByteCount(translated.TessEvaluation.GlslSource) : 0L) +
+                (translated.Geometry != null ? Encoding.UTF8.GetByteCount(translated.Geometry.GlslSource) : 0L) +
+                (translated.Fragment != null ? Encoding.UTF8.GetByteCount(translated.Fragment.GlslSource) : 0L);
+            long programBytes = _gl.MeasureProgramBytes(program, fallbackSourceBytes);
+
             int id = resources.NextId();
-            resources.Add(id, new GlGraphicsPipelineResource(program, vao, desc, translated, attributeBindings, bindless));
+            resources.Add(id, new GlGraphicsPipelineResource(program, vao, desc, translated, attributeBindings, bindless, programBytes));
             return new GpuGraphicsPipelineHandle(id);
         }
         catch
@@ -225,7 +234,9 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
         try
         {
-            var compiled = new GlCompiledComputeVariant(program, translated, uavFormats);
+            long fallbackSourceBytes = Encoding.UTF8.GetByteCount(translated.Compute.GlslSource);
+            long programBytes = _gl.MeasureProgramBytes(program, fallbackSourceBytes);
+            var compiled = new GlCompiledComputeVariant(program, translated, uavFormats, programBytes);
             pipeline.CompiledVariants.Add(compiled);
             pipeline.LastVariant = compiled;
             return compiled;

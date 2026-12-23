@@ -57,7 +57,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private uint _zeroFallbackBuffer;
     private uint _zeroFallbackUavBuffer;
     private uint _zeroFallbackTbo;
-    private readonly Dictionary<ZeroFallbackTextureKey, uint> _zeroFallbackTextures = new();
+    private readonly Dictionary<ZeroFallbackTextureKey, (uint Texture, long Bytes)> _zeroFallbackTextures = new();
+    private long _zeroFallbackTextureBytes;
 
     // Active pipeline & binding state
     private GlGraphicsPipelineResource? _activeGraphicsPipeline;
@@ -80,10 +81,237 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public string BackendName { get; }
 
-    internal PreviewMemoryMetrics CaptureMemoryMetrics()
+    public PreviewMemoryMetrics CaptureMemoryMetrics()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return _resources.CaptureMemoryMetrics(_readback.ReservedBytes);
+        return CaptureDetailedMemoryMetrics().ToPreviewMemoryMetrics();
+    }
+
+    public GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        long zeroBufBytes = _zeroFallbackBuffer != 0 ? ZeroFallbackBufferBytes : 0L;
+        long zeroUavBytes = _zeroFallbackUavBuffer != 0 ? ZeroFallbackBufferBytes : 0L;
+        return _resources.CaptureDetailedMemoryMetrics(
+            _readback.ReservedBytes,
+            zeroBufBytes,
+            zeroUavBytes,
+            _zeroFallbackTextureBytes);
+    }
+
+    public GpuFragmentationMetrics QueryFragmentationMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        long zeroFallbackBytes = OpenGlMemoryMath.SaturatingAdd(
+            OpenGlMemoryMath.SaturatingAdd(
+                _zeroFallbackBuffer != 0 ? ZeroFallbackBufferBytes : 0L,
+                _zeroFallbackUavBuffer != 0 ? ZeroFallbackBufferBytes : 0L),
+            _zeroFallbackTextureBytes);
+        return _resources.QueryFragmentationMetrics(_readback.LogicalBytes, _readback.ReservedBytes, zeroFallbackBytes);
+    }
+
+    public GpuMemoryBudgetInfo QueryMemoryBudget()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var now = DateTimeOffset.UtcNow;
+        string adapterName = string.IsNullOrWhiteSpace(_caps.Renderer) ? _caps.Vendor : _caps.Renderer;
+        var architecture = _caps.MemoryArchitecture;
+        bool isUma = architecture == GpuMemoryArchitecture.UnifiedMemory;
+        var detailed = CaptureDetailedMemoryMetrics();
+        long trackedUsage = detailed.TotalTrackedDeviceBytes;
+
+        if (_caps.SupportsNvxGpuMemoryInfo || _caps.SupportsAtiMeminfo)
+        {
+            using (_context.EnterScope())
+            {
+                if (_caps.SupportsNvxGpuMemoryInfo)
+                {
+                    _gl.DrainErrors();
+                    int dedicatedKb = _gl.GetInteger(GlDispatchTable.GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX);
+                    int totalAvailKb = _gl.GetInteger(GlDispatchTable.GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX);
+                    int currentAvailKb = _gl.GetInteger(GlDispatchTable.GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX);
+                    int evictedKb = _gl.GetInteger(GlDispatchTable.GL_GPU_MEMORY_INFO_EVICTED_MEMORY_NVX);
+                    uint err = _gl.GetError();
+                    if (err != GlDispatchTable.GL_NO_ERROR)
+                    {
+                        _gl.DrainErrors();
+                    }
+                    else if (dedicatedKb > 0 || totalAvailKb > 0)
+                    {
+                        long dedicatedBytes = dedicatedKb > 0 ? dedicatedKb * 1024L : 0L;
+                        long totalAvailBytes = totalAvailKb > 0 ? totalAvailKb * 1024L : 0L;
+                        long currentAvailBytes = currentAvailKb >= 0 ? currentAvailKb * 1024L : 0L;
+                        long evictedBytes = evictedKb > 0 ? evictedKb * 1024L : 0L;
+
+                        if (isUma)
+                        {
+                            long localBudget = totalAvailBytes > 0L ? totalAvailBytes : dedicatedBytes;
+                            long localUsage = localBudget > 0L
+                                ? Math.Max(0L, localBudget - Math.Min(localBudget, currentAvailBytes))
+                                : trackedUsage;
+                            long nonLocalUsage = Math.Min(evictedBytes, localUsage);
+                            return new GpuMemoryBudgetInfo(
+                                BackendKind: GpuBackendKind.OpenGL,
+                                BackendName: BackendName,
+                                AdapterName: adapterName,
+                                AdapterLuid: 0L,
+                                Architecture: architecture,
+                                BudgetQuerySupported: true,
+                                BudgetSource: "GL_NVX_gpu_memory_info",
+                                LocalBudgetBytes: localBudget,
+                                LocalUsageBytes: localUsage,
+                                DedicatedVideoMemoryBytes: dedicatedBytes,
+                                NonLocalBudgetBytes: localBudget,
+                                NonLocalUsageBytes: nonLocalUsage,
+                                SharedSystemMemoryBytes: localBudget,
+                                SystemRamOverlapBytes: nonLocalUsage,
+                                CapturedUtc: now);
+                        }
+                        else
+                        {
+                            long localBudget = dedicatedBytes > 0L ? dedicatedBytes : totalAvailBytes;
+                            long localUsage = dedicatedBytes > 0L
+                                ? Math.Max(0L, dedicatedBytes - Math.Min(dedicatedBytes, currentAvailBytes))
+                                : trackedUsage;
+                            long sharedBytes = dedicatedBytes > 0L && totalAvailBytes > dedicatedBytes
+                                ? totalAvailBytes - dedicatedBytes
+                                : 0L;
+                            return new GpuMemoryBudgetInfo(
+                                BackendKind: GpuBackendKind.OpenGL,
+                                BackendName: BackendName,
+                                AdapterName: adapterName,
+                                AdapterLuid: 0L,
+                                Architecture: architecture,
+                                BudgetQuerySupported: true,
+                                BudgetSource: "GL_NVX_gpu_memory_info",
+                                LocalBudgetBytes: localBudget,
+                                LocalUsageBytes: localUsage,
+                                DedicatedVideoMemoryBytes: dedicatedBytes,
+                                NonLocalBudgetBytes: sharedBytes,
+                                NonLocalUsageBytes: evictedBytes,
+                                SharedSystemMemoryBytes: sharedBytes,
+                                SystemRamOverlapBytes: 0L,
+                                CapturedUtc: now);
+                        }
+                    }
+                }
+
+                if (_caps.SupportsAtiMeminfo)
+                {
+                    _gl.DrainErrors();
+                    int* vboInfo = stackalloc int[4];
+                    int* texInfo = stackalloc int[4];
+                    int* rbInfo = stackalloc int[4];
+                    _gl.GetIntegerv(GlDispatchTable.GL_VBO_FREE_MEMORY_ATI, vboInfo);
+                    _gl.GetIntegerv(GlDispatchTable.GL_TEXTURE_FREE_MEMORY_ATI, texInfo);
+                    _gl.GetIntegerv(GlDispatchTable.GL_RENDERBUFFER_FREE_MEMORY_ATI, rbInfo);
+                    uint err = _gl.GetError();
+                    if (err != GlDispatchTable.GL_NO_ERROR)
+                    {
+                        _gl.DrainErrors();
+                    }
+                    else
+                    {
+                        int freeDedicatedKb = Math.Max(vboInfo[0], Math.Max(texInfo[0], rbInfo[0]));
+                        int freeAuxKb = Math.Max(vboInfo[2], Math.Max(texInfo[2], rbInfo[2]));
+                        if (freeDedicatedKb > 0 || freeAuxKb > 0)
+                        {
+                            long freeDedicatedBytes = freeDedicatedKb > 0 ? freeDedicatedKb * 1024L : 0L;
+                            long freeAuxBytes = freeAuxKb > 0 ? freeAuxKb * 1024L : 0L;
+                            long localBudget = OpenGlMemoryMath.SaturatingAdd(freeDedicatedBytes, trackedUsage);
+                            long sharedBytes = isUma
+                                ? OpenGlMemoryMath.SaturatingAdd(Math.Max(freeDedicatedBytes, freeAuxBytes), trackedUsage)
+                                : freeAuxBytes;
+                            return new GpuMemoryBudgetInfo(
+                                BackendKind: GpuBackendKind.OpenGL,
+                                BackendName: BackendName,
+                                AdapterName: adapterName,
+                                AdapterLuid: 0L,
+                                Architecture: architecture,
+                                BudgetQuerySupported: true,
+                                BudgetSource: "GL_ATI_meminfo",
+                                LocalBudgetBytes: localBudget,
+                                LocalUsageBytes: trackedUsage,
+                                DedicatedVideoMemoryBytes: isUma ? 0L : localBudget,
+                                NonLocalBudgetBytes: sharedBytes,
+                                NonLocalUsageBytes: 0L,
+                                SharedSystemMemoryBytes: sharedBytes,
+                                SystemRamOverlapBytes: 0L,
+                                CapturedUtc: now);
+                        }
+                    }
+                }
+            }
+        }
+
+        return new GpuMemoryBudgetInfo(
+            BackendKind: GpuBackendKind.OpenGL,
+            BackendName: BackendName,
+            AdapterName: adapterName,
+            AdapterLuid: 0L,
+            Architecture: architecture,
+            BudgetQuerySupported: false,
+            BudgetSource: "TrackedFallback",
+            LocalBudgetBytes: 0L,
+            LocalUsageBytes: trackedUsage,
+            DedicatedVideoMemoryBytes: 0L,
+            NonLocalBudgetBytes: 0L,
+            NonLocalUsageBytes: 0L,
+            SharedSystemMemoryBytes: 0L,
+            SystemRamOverlapBytes: 0L,
+            CapturedUtc: now);
+    }
+
+    public GpuMemoryTrimResult TrimUnusedMemory(GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Idle)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        using (_context.EnterScope())
+        {
+            if (_disposed)
+            {
+                return default;
+            }
+            return _resources.TrimUnusedMemory(level);
+        }
+    }
+
+    public void TagBufferCategory(GpuBufferHandle buffer, GpuMemoryCategory category)
+    {
+        if (_disposed || !buffer.IsValid || !GpuMemoryCategoryInfo.IsValid(category))
+        {
+            return;
+        }
+        _resources.TagBufferCategory(buffer, category);
+    }
+
+    public void TagTextureCategory(GpuTextureHandle texture, GpuMemoryCategory category)
+    {
+        if (_disposed || !texture.IsValid || !GpuMemoryCategoryInfo.IsValid(category))
+        {
+            return;
+        }
+        _resources.TagTextureCategory(texture, category);
+    }
+
+    public void RegisterOomEvictionCallback(Func<long, long>? callback)
+    {
+        _resources.OomEvictionCallback = callback;
+    }
+
+    public void PollDeferredDestructions()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        using (_context.EnterScope())
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _resources.PollDeferredDestructions();
+        }
     }
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.OpenGL;
     public PreviewDeviceCapabilities Capabilities { get; }
@@ -218,6 +446,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _textureUploader = new(_context, _gl, _caps, _resources);
         _pipelines = new(_gl, _caps, _profile, _resources, Capabilities.SupportsAppendBuffer);
         _readback = new(_gl, _readFbo, _resources, _textureUploader);
+        _resources.TrimReadbackCallback = _readback.TrimReadback;
     }
 
     public IDisposable EnterContextScope() => _context.EnterScope();
@@ -311,6 +540,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 {
                     currentTarget = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba8Unorm,
                         PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                    device.TagTextureCategory(currentTarget, GpuMemoryCategory.SharedResources);
                     currentTexture = device._resources.GetTexture(currentTarget).GlTexture;
                 }
 
@@ -589,7 +819,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         if (!_disposed)
         {
+            _resources.SealPendingRetirements(flush: false);
             _gl.Flush();
+            _resources.PollDeferredDestructions();
         }
     }
 
@@ -671,19 +903,19 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.BindBuffer(target, resource.GlBuffer);
         try
         {
-            int remaining = resource.ByteSize;
-            int chunkLen = Math.Min(remaining, ZeroFallbackBufferBytes);
+            long remaining = resource.ByteSize;
+            int chunkLen = (int)Math.Min(remaining, ZeroFallbackBufferBytes);
             byte[] zeros = ArrayPool<byte>.Shared.Rent(chunkLen);
             try
             {
                 zeros.AsSpan(0, chunkLen).Clear();
-                int offset = 0;
+                long offset = 0L;
                 fixed (byte* ptr = zeros)
                 {
-                    while (remaining > 0)
+                    while (remaining > 0L)
                     {
-                        int writeLen = Math.Min(remaining, chunkLen);
-                        _gl.BufferSubData(target, offset, writeLen, ptr);
+                        int writeLen = (int)Math.Min(remaining, chunkLen);
+                        _gl.BufferSubData(target, (nint)offset, writeLen, ptr);
                         offset += writeLen;
                         remaining -= writeLen;
                     }
@@ -1241,7 +1473,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.BindBuffer(target, buf.GlBuffer);
             fixed (byte* ptr = updated)
             {
-                _gl.BufferSubData(target, 0, Math.Min(buf.ByteSize, updated.Length), ptr);
+                _gl.BufferSubData(target, 0, (nint)Math.Min(buf.ByteSize, updated.LongLength), ptr);
             }
             _gl.BindBuffer(target, 0);
         }
@@ -1282,13 +1514,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         return ReadGlBufferBytes(buffer.GlBuffer, buffer.ByteSize);
     }
 
-    private byte[] ReadGlBufferBytes(uint glBuffer, int byteSize)
+    private byte[] ReadGlBufferBytes(uint glBuffer, long byteSize)
     {
-        var data = new byte[byteSize];
+        if (byteSize > Array.MaxLength)
+        {
+            throw new OverflowException($"Buffer readback size {byteSize} exceeds supported array size.");
+        }
+        var data = new byte[(int)byteSize];
         _gl.BindBuffer(GlDispatchTable.GL_COPY_READ_BUFFER, glBuffer);
         fixed (byte* ptr = data)
         {
-            _gl.GetBufferSubData(GlDispatchTable.GL_COPY_READ_BUFFER, 0, byteSize, ptr);
+            _gl.GetBufferSubData(GlDispatchTable.GL_COPY_READ_BUFFER, 0, (nint)byteSize, ptr);
         }
         _gl.BindBuffer(GlDispatchTable.GL_COPY_READ_BUFFER, 0);
         return data;
@@ -1305,18 +1541,22 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             var b = _resources.GetBuffer(source.Buffer);
             int stride = Math.Max(4, b.StructureStride);
-            return new DxbcComputeBufferData(b.ByteSize / stride, stride, ReadBufferBytes(b));
+            return new DxbcComputeBufferData(checked((int)(b.ByteSize / stride)), stride, ReadBufferBytes(b));
         }
         var ab = _resources.GetAppendBuffer(source.AppendBuffer);
-        return new DxbcComputeBufferData(ab.Capacity, ab.ElementStride, ReadGlBufferBytes(ab.DataBuffer, ab.Capacity * ab.ElementStride));
+        return new DxbcComputeBufferData(ab.Capacity, ab.ElementStride, ReadGlBufferBytes(ab.DataBuffer, checked((long)ab.Capacity * ab.ElementStride)));
     }
 
     private DxbcComputeTextureData ReadTextureForCompute(GlTextureResource tex)
     {
         var imgFmt = MapToDxbcImageFormat(tex.Desc.Format);
         int bpp = PreviewTextureFormatInfo.GetBytesPerBlock(tex.Desc.Format);
-        int byteCount = checked(tex.Desc.Width * tex.Desc.Height * Math.Max(1, tex.Desc.ArraySize) * bpp);
-        var pixels = new byte[byteCount];
+        long byteCountLong = checked((long)tex.Desc.Width * tex.Desc.Height * Math.Max(1, tex.Desc.ArraySize) * bpp);
+        if (byteCountLong > Array.MaxLength)
+        {
+            throw new OverflowException($"Texture compute readback size {byteCountLong} exceeds supported array size.");
+        }
+        var pixels = new byte[(int)byteCountLong];
         _gl.BindTexture(tex.Target, tex.GlTexture);
         _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
         fixed (byte* ptr = pixels)
@@ -1345,10 +1585,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 var buf = _resources.GetBuffer(bound.Handle);
                 if (bound.ByteOffset > 0 || bound.ByteSize > 0)
                 {
-                    int size = bound.ByteSize > 0
-                        ? Math.Min(bound.ByteSize, Math.Max(1, buf.ByteSize - bound.ByteOffset))
-                        : Math.Max(1, buf.ByteSize - bound.ByteOffset);
-                    _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer, bound.ByteOffset, size);
+                    long remaining = Math.Max(1L, buf.ByteSize - bound.ByteOffset);
+                    long size = bound.ByteSize > 0 ? Math.Min(bound.ByteSize, remaining) : remaining;
+                    _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer, bound.ByteOffset, (nint)size);
                 }
                 else
                 {
@@ -1506,30 +1745,33 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private uint AllocateZeroBuffer(uint target, uint usage, string label)
     {
-        uint buffer = _gl.GenBuffer();
-        try
+        return _resources.ExecuteWithOomRecovery(ZeroFallbackBufferBytes, () =>
         {
-            var zeros = new byte[ZeroFallbackBufferBytes];
-            _gl.BindBuffer(target, buffer);
+            uint buffer = _gl.GenBuffer();
             try
             {
-                fixed (byte* ptr = zeros)
+                var zeros = new byte[ZeroFallbackBufferBytes];
+                _gl.BindBuffer(target, buffer);
+                try
                 {
-                    _gl.BufferData(target, ZeroFallbackBufferBytes, ptr, usage);
+                    fixed (byte* ptr = zeros)
+                    {
+                        _gl.BufferData(target, ZeroFallbackBufferBytes, ptr, usage);
+                    }
                 }
+                finally
+                {
+                    _gl.BindBuffer(target, 0);
+                }
+                _gl.CheckError(label, ZeroFallbackBufferBytes);
+                return buffer;
             }
-            finally
+            catch
             {
-                _gl.BindBuffer(target, 0);
+                if (buffer != 0) _gl.DeleteBuffer(buffer);
+                throw;
             }
-            _gl.CheckError(label);
-            return buffer;
-        }
-        catch
-        {
-            _gl.DeleteBuffer(buffer);
-            throw;
-        }
+        });
     }
 
     private uint EnsureZeroFallbackTbo()
@@ -1553,9 +1795,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY;
         var returnKind = isShadow ? ZeroFallbackReturnKind.Float : MapFallbackReturnKind(returnType);
         var key = new ZeroFallbackTextureKey(target, isShadow, returnKind);
-        if (_zeroFallbackTextures.TryGetValue(key, out uint existing))
+        if (_zeroFallbackTextures.TryGetValue(key, out var existing))
         {
-            return existing;
+            return existing.Texture;
         }
 
         int internalFormat;
@@ -1586,94 +1828,104 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             pixelType = GlDispatchTable.GL_UNSIGNED_BYTE;
         }
 
-        uint texture = _gl.GenTexture();
-        _gl.BindTexture(target, texture);
-        try
+        long fallbackTexBytes = target is GlDispatchTable.GL_TEXTURE_CUBE_MAP or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY
+            ? 6L * 4L
+            : 4L;
+
+        uint texture = _resources.ExecuteWithOomRecovery(fallbackTexBytes, () =>
         {
-            if (target == GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE)
+            uint tex = _gl.GenTexture();
+            _gl.BindTexture(target, tex);
+            try
             {
-                _gl.TexImage2DMultisample(target, 1, (uint)internalFormat, 1, 1, 1);
-            }
-            else if (target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
-            {
-                if (_glTexImage3DMultisample == null)
+                if (target == GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE)
                 {
-                    throw new NotSupportedException("OpenGL context does not expose glTexImage3DMultisample for multisample array fallback texture.");
+                    _gl.TexImage2DMultisample(target, 1, (uint)internalFormat, 1, 1, 1);
                 }
-                _glTexImage3DMultisample(target, 1, (uint)internalFormat, 1, 1, 1, 1);
-            }
-            else
-            {
-                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
-                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
-                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
-                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
-                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-                if (target != GL_TEXTURE_1D)
+                else if (target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
                 {
-                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    if (_glTexImage3DMultisample == null)
+                    {
+                        throw new NotSupportedException("OpenGL context does not expose glTexImage3DMultisample for multisample array fallback texture.");
+                    }
+                    _glTexImage3DMultisample(target, 1, (uint)internalFormat, 1, 1, 1, 1);
                 }
-                if (target is GlDispatchTable.GL_TEXTURE_3D or GlDispatchTable.GL_TEXTURE_CUBE_MAP or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+                else
                 {
-                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-                }
-                if (isShadow)
-                {
-                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_COMPARE_MODE, (int)GlDispatchTable.GL_COMPARE_REF_TO_TEXTURE);
-                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)GlDispatchTable.GL_LEQUAL);
+                    _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    if (target != GL_TEXTURE_1D)
+                    {
+                        _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    }
+                    if (target is GlDispatchTable.GL_TEXTURE_3D or GlDispatchTable.GL_TEXTURE_CUBE_MAP or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+                    {
+                        _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    }
+                    if (isShadow)
+                    {
+                        _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_COMPARE_MODE, (int)GlDispatchTable.GL_COMPARE_REF_TO_TEXTURE);
+                        _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)GlDispatchTable.GL_LEQUAL);
+                    }
+
+                    byte* zeroPtr = stackalloc byte[24];
+                    new Span<byte>(zeroPtr, 24).Clear();
+                    switch (target)
+                    {
+                        case GL_TEXTURE_1D:
+                            if (_glTexImage1D == null)
+                            {
+                                throw new NotSupportedException("OpenGL context does not expose glTexImage1D for 1D fallback texture.");
+                            }
+                            _glTexImage1D(GL_TEXTURE_1D, 0, internalFormat, 1, 0, pixelFormat, pixelType, zeroPtr);
+                            break;
+                        case GlDispatchTable.GL_TEXTURE_2D:
+                            _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                            break;
+                        case GlDispatchTable.GL_TEXTURE_3D:
+                            _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_3D, 0, internalFormat, 1, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                            break;
+                        case GlDispatchTable.GL_TEXTURE_CUBE_MAP:
+                            for (uint face = 0; face < 6; face++)
+                            {
+                                _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                            }
+                            break;
+                        case GL_TEXTURE_1D_ARRAY:
+                            _gl.TexImage2D(GL_TEXTURE_1D_ARRAY, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                            break;
+                        case GlDispatchTable.GL_TEXTURE_2D_ARRAY:
+                            _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, 0, internalFormat, 1, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
+                            break;
+                        case GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY:
+                            _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY, 0, internalFormat, 1, 1, 6, 0, pixelFormat, pixelType, zeroPtr);
+                            break;
+                        default:
+                            throw new ArgumentOutOfRangeException(nameof(target), $"Unsupported zero fallback texture target 0x{target:X4}.");
+                    }
                 }
 
-                byte* zeroPtr = stackalloc byte[24];
-                new Span<byte>(zeroPtr, 24).Clear();
-                switch (target)
-                {
-                    case GL_TEXTURE_1D:
-                        if (_glTexImage1D == null)
-                        {
-                            throw new NotSupportedException("OpenGL context does not expose glTexImage1D for 1D fallback texture.");
-                        }
-                        _glTexImage1D(GL_TEXTURE_1D, 0, internalFormat, 1, 0, pixelFormat, pixelType, zeroPtr);
-                        break;
-                    case GlDispatchTable.GL_TEXTURE_2D:
-                        _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
-                        break;
-                    case GlDispatchTable.GL_TEXTURE_3D:
-                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_3D, 0, internalFormat, 1, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
-                        break;
-                    case GlDispatchTable.GL_TEXTURE_CUBE_MAP:
-                        for (uint face = 0; face < 6; face++)
-                        {
-                            _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
-                        }
-                        break;
-                    case GL_TEXTURE_1D_ARRAY:
-                        _gl.TexImage2D(GL_TEXTURE_1D_ARRAY, 0, internalFormat, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
-                        break;
-                    case GlDispatchTable.GL_TEXTURE_2D_ARRAY:
-                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, 0, internalFormat, 1, 1, 1, 0, pixelFormat, pixelType, zeroPtr);
-                        break;
-                    case GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY:
-                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY, 0, internalFormat, 1, 1, 6, 0, pixelFormat, pixelType, zeroPtr);
-                        break;
-                    default:
-                        throw new ArgumentOutOfRangeException(nameof(target), $"Unsupported zero fallback texture target 0x{target:X4}.");
-                }
+                _gl.CheckError($"EnsureZeroFallbackTexture(0x{target:X4}, shadow={isShadow}, kind={returnKind})", fallbackTexBytes);
+                return tex;
             }
+            catch
+            {
+                if (tex != 0) _gl.DeleteTexture(tex);
+                throw;
+            }
+            finally
+            {
+                _gl.BindTexture(target, 0);
+            }
+        });
 
-            _gl.CheckError($"EnsureZeroFallbackTexture(0x{target:X4}, shadow={isShadow}, kind={returnKind})");
-            _zeroFallbackTextures.Add(key, texture);
-            return texture;
-        }
-        catch
-        {
-            _gl.DeleteTexture(texture);
-            throw;
-        }
-        finally
-        {
-            _gl.BindTexture(target, 0);
-        }
+        _zeroFallbackTextures.Add(key, (texture, fallbackTexBytes));
+        _zeroFallbackTextureBytes = OpenGlMemoryMath.SaturatingAdd(_zeroFallbackTextureBytes, fallbackTexBytes);
+        return texture;
     }
 
     private static uint MapSamplerTarget(DxbcResourceDimension dimension, bool isMultisampled) => dimension switch
@@ -2108,9 +2360,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 try { _resources.Dispose(); }
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlResourceTable dispose failed: {ex.Message}"); }
                 if (_zeroFallbackTbo != 0) try { _gl.DeleteTexture(_zeroFallbackTbo); } catch { }
-                foreach (uint fallbackTex in _zeroFallbackTextures.Values)
+                foreach (var fallbackTex in _zeroFallbackTextures.Values)
                 {
-                    if (fallbackTex != 0) try { _gl.DeleteTexture(fallbackTex); } catch { }
+                    if (fallbackTex.Texture != 0) try { _gl.DeleteTexture(fallbackTex.Texture); } catch { }
                 }
                 if (_zeroFallbackBuffer != 0) try { _gl.DeleteBuffer(_zeroFallbackBuffer); } catch { }
                 if (_zeroFallbackUavBuffer != 0) try { _gl.DeleteBuffer(_zeroFallbackUavBuffer); } catch { }
@@ -2139,8 +2391,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _boundComputeOutputTextures.Clear();
             _zeroFallbackTbo = 0;
             _zeroFallbackTextures.Clear();
+            _zeroFallbackTextureBytes = 0L;
             _zeroFallbackBuffer = 0;
             _zeroFallbackUavBuffer = 0;
+            _resources.OomEvictionCallback = null;
+            _resources.TrimReadbackCallback = null;
             _activeGraphicsPipeline = null;
             _activeComputePipeline = null;
             _activeAppendTarget = default;
