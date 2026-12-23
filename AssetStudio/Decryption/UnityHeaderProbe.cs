@@ -105,7 +105,41 @@ namespace AssetStudio
             {
                 kind = UnityBundleSignatureKind.UnityArchive;
                 signature = "UnityArchive";
-                formatVersion = header.Length >= 17 ? ReadUInt32BigEndian(header, 13) : 0u;
+                if (header.Length < 17)
+                {
+                    formatVersion = 0u;
+                }
+                else
+                {
+                    uint firstU32 = ReadUInt32BigEndian(header, 13);
+                    if (firstU32 is >= 6 and <= 9)
+                    {
+                        formatVersion = firstU32;
+                    }
+                    else if (firstU32 == 0)
+                    {
+                        if (header.Length >= 21)
+                        {
+                            long headerOffset = ReadInt64BigEndian(header, 13);
+                            if (headerOffset >= 21 && headerOffset <= header.Length - 4)
+                            {
+                                formatVersion = ReadUInt32BigEndian(header, (int)headerOffset);
+                            }
+                            else
+                            {
+                                formatVersion = headerOffset >= 21 ? 5u : 0u;
+                            }
+                        }
+                        else
+                        {
+                            formatVersion = 0u;
+                        }
+                    }
+                    else
+                    {
+                        formatVersion = firstU32;
+                    }
+                }
                 return true;
             }
 

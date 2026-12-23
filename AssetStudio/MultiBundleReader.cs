@@ -16,7 +16,7 @@ namespace AssetStudio
 
     /// <summary>
     /// Streaming zero-copy detector and reader for files containing multiple concatenated or embedded
-    /// Unity bundles (UnityFS, UnityRaw, UnityWeb, TuanjieWeb). Reads only bundle headers and exposes
+    /// Unity bundles (UnityFS, UnityRaw, UnityWeb, TuanjieWeb, UnityArchive). Reads only bundle headers and exposes
     /// each embedded bundle as a zero-copy SubStream/SharedFileHandle (or MemoryStream) slice with
     /// virtual path identity (<c>file.bundle#bundle[N]</c>) and no artificial cap on bundle count.
     /// </summary>
@@ -28,16 +28,18 @@ namespace AssetStudio
         private static readonly byte[] UnityRawMagic = "UnityRaw\0"u8.ToArray();
         private static readonly byte[] UnityWebMagic = "UnityWeb\0"u8.ToArray();
         private static readonly byte[] TuanjieWebMagic = "TuanjieWeb\0"u8.ToArray();
+        private static readonly byte[] UnityArchiveMagic = "UnityArchive\0"u8.ToArray();
 
         private static readonly (byte[] Magic, string Signature)[] BundleMagics =
         {
             (UnityFsMagic, "UnityFS"),
             (UnityRawMagic, "UnityRaw"),
             (UnityWebMagic, "UnityWeb"),
-            (TuanjieWebMagic, "TuanjieWeb")
+            (TuanjieWebMagic, "TuanjieWeb"),
+            (UnityArchiveMagic, "UnityArchive")
         };
 
-        private const int MaxSignatureLength = 11; // "TuanjieWeb\0"
+        private const int MaxSignatureLength = 13; // "UnityArchive\0"
 
         public static string FormatVirtualPath(string parentPath, int segmentIndex)
         {
@@ -369,8 +371,13 @@ namespace AssetStudio
             version = 0;
             size = 0;
 
-            Span<byte> versionBytes = stackalloc byte[sizeof(uint)];
             source.Position = offset + magicLength;
+            if (signature == "UnityArchive")
+            {
+                return TryReadUnityArchiveHeaderSize(source, offset, streamLength, out version, out size);
+            }
+
+            Span<byte> versionBytes = stackalloc byte[sizeof(uint)];
             if (source.ReadAtLeast(versionBytes, versionBytes.Length, throwOnEndOfStream: false) != versionBytes.Length)
             {
                 return false;
@@ -388,6 +395,221 @@ namespace AssetStudio
             }
 
             return TryReadLegacyBundleHeaderSize(source, offset, version, streamLength, out size);
+        }
+
+        private static bool TryReadUnityArchiveHeaderSize(
+            Stream source,
+            long offset,
+            long streamLength,
+            out uint version,
+            out long size)
+        {
+            version = 0;
+            size = 0;
+
+            long availableLength = streamLength - offset;
+            Span<byte> u32Bytes = stackalloc byte[sizeof(uint)];
+            if (source.ReadAtLeast(u32Bytes, u32Bytes.Length, throwOnEndOfStream: false) != u32Bytes.Length)
+            {
+                return false;
+            }
+
+            uint firstU32 = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            if (BundleFile.IsUnityArchiveV6PlusLayout(source, offset, availableLength, firstU32))
+            {
+                version = firstU32;
+                if (!SkipNullTerminatedString(source) || !SkipNullTerminatedString(source))
+                {
+                    return false;
+                }
+
+                return TryReadUnityFsHeaderSize(source, offset, "UnityArchive", version, streamLength, out size);
+            }
+
+            long headerOffset;
+            if (firstU32 == 0)
+            {
+                if (source.ReadAtLeast(u32Bytes, u32Bytes.Length, throwOnEndOfStream: false) != u32Bytes.Length)
+                {
+                    return false;
+                }
+                headerOffset = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            }
+            else if (firstU32 <= int.MaxValue && availableLength > ((long)firstU32 << 32))
+            {
+                if (source.ReadAtLeast(u32Bytes, u32Bytes.Length, throwOnEndOfStream: false) != u32Bytes.Length)
+                {
+                    return false;
+                }
+                headerOffset = ((long)firstU32 << 32) | BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            }
+            else
+            {
+                return false;
+            }
+
+            if (headerOffset < 21 || headerOffset > availableLength - 4)
+            {
+                return false;
+            }
+
+            source.Position = offset + headerOffset;
+            if (source.ReadAtLeast(u32Bytes, u32Bytes.Length, throwOnEndOfStream: false) != u32Bytes.Length)
+            {
+                return false;
+            }
+
+            uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            if (formatVersion != 5)
+            {
+                return false;
+            }
+
+            if (!SkipNullTerminatedString(source) || !SkipNullTerminatedString(source))
+            {
+                return false;
+            }
+
+            // 16-byte GUID + reserved1 + reserved2 + storageInfoOffset
+            if (streamLength - source.Position < 28)
+            {
+                return false;
+            }
+            source.Position += 24;
+            if (source.ReadAtLeast(u32Bytes, u32Bytes.Length, throwOnEndOfStream: false) != u32Bytes.Length)
+            {
+                return false;
+            }
+
+            uint storageInfoOffset = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            if (headerOffset > long.MaxValue - storageInfoOffset)
+            {
+                return false;
+            }
+
+            long storageInfoPos = headerOffset + storageInfoOffset;
+            if (storageInfoPos < source.Position - offset || storageInfoPos > availableLength - 8)
+            {
+                return false;
+            }
+
+            source.Position = offset + storageInfoPos;
+            Span<byte> u64Bytes = stackalloc byte[sizeof(ulong)];
+            if (source.ReadAtLeast(u32Bytes, 4, throwOnEndOfStream: false) != 4)
+            {
+                return false;
+            }
+            uint dataOffset = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            if (dataOffset > availableLength)
+            {
+                return false;
+            }
+
+            if (source.ReadAtLeast(u32Bytes, 4, throwOnEndOfStream: false) != 4)
+            {
+                return false;
+            }
+            uint numNodes = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            if ((long)numNodes * 21L > streamLength - source.Position)
+            {
+                return false;
+            }
+
+            for (uint i = 0; i < numNodes; i++)
+            {
+                if (streamLength - source.Position < 21)
+                {
+                    return false;
+                }
+                source.Position += 20;
+                if (!SkipNullTerminatedString(source))
+                {
+                    return false;
+                }
+            }
+
+            if (source.ReadAtLeast(u32Bytes, 4, throwOnEndOfStream: false) != 4)
+            {
+                return false;
+            }
+            uint numBlocks = BinaryPrimitives.ReadUInt32BigEndian(u32Bytes);
+            long remainingAfterBlockCount = streamLength - source.Position;
+            if (remainingAfterBlockCount < 24L || (ulong)numBlocks > (ulong)(remainingAfterBlockCount - 24L) / 24UL)
+            {
+                return false;
+            }
+
+            if (source.ReadAtLeast(u64Bytes, 8, throwOnEndOfStream: false) != 8)
+            {
+                return false;
+            }
+            ulong prevUncompressedOffset = BinaryPrimitives.ReadUInt64BigEndian(u64Bytes);
+            if (prevUncompressedOffset > long.MaxValue)
+            {
+                return false;
+            }
+
+            for (uint i = 0; i < numBlocks; i++)
+            {
+                if (source.ReadAtLeast(u64Bytes, 8, throwOnEndOfStream: false) != 8)
+                {
+                    return false;
+                }
+                ulong nextOffset = BinaryPrimitives.ReadUInt64BigEndian(u64Bytes);
+                if (nextOffset < prevUncompressedOffset || nextOffset - prevUncompressedOffset > uint.MaxValue)
+                {
+                    return false;
+                }
+                prevUncompressedOffset = nextOffset;
+            }
+
+            ulong prevFileOffset = 0;
+            ulong lastFileOffset = 0;
+            Span<byte> blockEntry = stackalloc byte[16];
+            for (ulong j = 0; j <= numBlocks; j++)
+            {
+                if (source.ReadAtLeast(blockEntry, 16, throwOnEndOfStream: false) != 16)
+                {
+                    return false;
+                }
+                ulong fileOffset = BinaryPrimitives.ReadUInt64BigEndian(blockEntry[..8]);
+                uint compressionType = BinaryPrimitives.ReadUInt32BigEndian(blockEntry.Slice(8, 4));
+                if (fileOffset > (ulong)long.MaxValue)
+                {
+                    return false;
+                }
+                if (j > 0 && (fileOffset < prevFileOffset || fileOffset - prevFileOffset > uint.MaxValue))
+                {
+                    return false;
+                }
+                if (j < numBlocks && compressionType > 0x3Fu)
+                {
+                    return false;
+                }
+                prevFileOffset = fileOffset;
+                lastFileOffset = fileOffset;
+            }
+
+            long dataEnd = dataOffset;
+            if (numBlocks > 0)
+            {
+                if (lastFileOffset > (ulong)long.MaxValue || (long)lastFileOffset > availableLength - dataOffset)
+                {
+                    return false;
+                }
+                dataEnd = (long)dataOffset + (long)lastFileOffset;
+            }
+
+            long metadataEnd = source.Position - offset;
+            long totalSize = Math.Max(dataEnd, metadataEnd);
+            if (totalSize < 21 || totalSize > availableLength)
+            {
+                return false;
+            }
+
+            version = 5u;
+            size = totalSize;
+            return true;
         }
 
         private static bool TryReadUnityFsHeaderSize(
@@ -410,7 +632,7 @@ namespace AssetStudio
                 return false;
             }
 
-            if (signature != "UnityFS")
+            if (signature is not ("UnityFS" or "UnityArchive"))
             {
                 int extraByte = source.ReadByte();
                 if (extraByte < 0)

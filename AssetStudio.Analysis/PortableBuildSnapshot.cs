@@ -2414,7 +2414,7 @@ namespace AssetStudio.Analysis
                             ? TryProbeUnityFsStorageCompression(reader, signature, bundleVersion) ?? "None"
                             : "None";
                     }
-                    else if (signature == "TuanjieWeb" || signature == "UnityArchive")
+                    else if (signature == "TuanjieWeb")
                     {
                         bundleVersion = reader.ReadUInt32();
                         _ = reader.ReadStringToNull();
@@ -2422,6 +2422,25 @@ namespace AssetStudio.Analysis
                         if (bundleVersion == 6)
                         {
                             compressionKind = TryProbeUnityFsStorageCompression(reader, signature, bundleVersion);
+                        }
+                    }
+                    else if (signature == "UnityArchive")
+                    {
+                        long archiveStart = reader.Position - 13;
+                        long availableLength = reader.BaseStream.CanSeek ? reader.BaseStream.Length - archiveStart : -1;
+                        uint firstU32 = reader.ReadUInt32();
+                        if (IsUnityArchiveV6PlusLayout(reader.BaseStream, archiveStart, availableLength, firstU32))
+                        {
+                            bundleVersion = firstU32;
+                            _ = reader.ReadStringToNull();
+                            bundleUnityVersion = reader.ReadStringToNull();
+                            compressionKind = TryProbeUnityFsStorageCompression(reader, signature, bundleVersion);
+                        }
+                        else if (TryReadUnityArchiveV5Metadata(reader, archiveStart, availableLength, firstU32, out uint v5Version, out string? v5Revision, out string? v5Compression))
+                        {
+                            bundleVersion = v5Version;
+                            bundleUnityVersion = v5Revision;
+                            compressionKind = v5Compression;
                         }
                     }
                 }
@@ -2460,6 +2479,273 @@ namespace AssetStudio.Analysis
             }
         }
 
+        private static bool IsUnityArchiveV6PlusLayout(Stream stream, long archiveStart, long availableLength, uint firstU32)
+        {
+            if (firstU32 is < 6 or > 9)
+            {
+                return false;
+            }
+
+            if (!stream.CanSeek || availableLength < 0)
+            {
+                return true;
+            }
+
+            long candidateHigh = (long)firstU32 << 32;
+            if (availableLength <= candidateHigh)
+            {
+                return true;
+            }
+
+            long savedPos = stream.Position;
+            try
+            {
+                long v6VersionOffset = checked(archiveStart + 17);
+                if (v6VersionOffset < 0 || v6VersionOffset > stream.Length - 4)
+                {
+                    return true;
+                }
+
+                stream.Position = v6VersionOffset;
+                Span<byte> lowBytes = stackalloc byte[4];
+                if (stream.ReadAtLeast(lowBytes, 4, throwOnEndOfStream: false) != 4)
+                {
+                    return true;
+                }
+
+                long candidateHeaderOffset = candidateHigh | BinaryPrimitives.ReadUInt32BigEndian(lowBytes);
+                bool looksLikeV6Strings = HasPrintableNullTerminatedAscii(stream, v6VersionOffset, 64, out long afterFirst)
+                    && HasPrintableNullTerminatedAscii(stream, afterFirst, 64, out _);
+                bool pointsToV5Header = candidateHeaderOffset >= 21
+                    && candidateHeaderOffset <= availableLength - 4
+                    && PeekUInt32BE(stream, checked(archiveStart + candidateHeaderOffset)) == 5u
+                    && HasPrintableNullTerminatedAscii(stream, checked(archiveStart + candidateHeaderOffset + 4), 64, out long afterTarget)
+                    && HasPrintableNullTerminatedAscii(stream, afterTarget, 64, out _);
+                return !(pointsToV5Header && !looksLikeV6Strings);
+            }
+            finally
+            {
+                stream.Position = savedPos;
+            }
+        }
+
+        private static uint PeekUInt32BE(Stream stream, long offset)
+        {
+            stream.Position = offset;
+            Span<byte> bytes = stackalloc byte[4];
+            return stream.ReadAtLeast(bytes, 4, throwOnEndOfStream: false) == 4
+                ? BinaryPrimitives.ReadUInt32BigEndian(bytes)
+                : 0u;
+        }
+
+        private static bool HasPrintableNullTerminatedAscii(Stream stream, long offset, int maxLength, out long nextOffset)
+        {
+            nextOffset = offset;
+            if (offset < 0 || offset >= stream.Length || maxLength <= 0)
+            {
+                return false;
+            }
+
+            stream.Position = offset;
+            Span<byte> buffer = stackalloc byte[Math.Min(maxLength, 64)];
+            int toRead = (int)Math.Min(buffer.Length, stream.Length - offset);
+            int read = stream.ReadAtLeast(buffer[..toRead], toRead, throwOnEndOfStream: false);
+            for (int i = 0; i < read; i++)
+            {
+                byte b = buffer[i];
+                if (b == 0)
+                {
+                    nextOffset = offset + i + 1;
+                    return i > 0;
+                }
+                if (b is < 0x20 or > 0x7E)
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryReadUnityArchiveV5Metadata(
+            FileReader reader,
+            long archiveStart,
+            long availableLength,
+            uint firstU32,
+            out uint version,
+            out string? unityRevision,
+            out string? compressionKind)
+        {
+            version = 0;
+            unityRevision = null;
+            compressionKind = null;
+
+            long headerOffset;
+            if (firstU32 == 0)
+            {
+                headerOffset = reader.ReadUInt32();
+            }
+            else if (reader.BaseStream.CanSeek && firstU32 <= int.MaxValue && availableLength > ((long)firstU32 << 32))
+            {
+                headerOffset = ((long)firstU32 << 32) | reader.ReadUInt32();
+            }
+            else
+            {
+                return false;
+            }
+
+            if (headerOffset < 21 || headerOffset > availableLength - 4)
+            {
+                return false;
+            }
+
+            reader.Position = checked(archiveStart + headerOffset);
+            uint formatVersion = reader.ReadUInt32();
+            if (formatVersion != 5)
+            {
+                version = formatVersion;
+                return false;
+            }
+
+            _ = reader.ReadStringToNull();
+            unityRevision = reader.ReadStringToNull();
+            byte[] guid = reader.ReadBytes(16);
+            if (guid.Length != 16)
+            {
+                return false;
+            }
+            _ = reader.ReadUInt32();
+            _ = reader.ReadUInt32();
+            uint storageInfoOffset = reader.ReadUInt32();
+            if (headerOffset > long.MaxValue - storageInfoOffset)
+            {
+                return false;
+            }
+
+            long storageInfoPos = headerOffset + storageInfoOffset;
+            if (storageInfoPos < reader.Position - archiveStart || storageInfoPos >= availableLength)
+            {
+                return false;
+            }
+
+            reader.Position = checked(archiveStart + storageInfoPos);
+            uint dataOffset = reader.ReadUInt32();
+            uint numNodes = reader.ReadUInt32();
+            if (dataOffset > availableLength || (long)numNodes * 21L > reader.BaseStream.Length - reader.Position)
+            {
+                return false;
+            }
+
+            for (uint i = 0; i < numNodes; i++)
+            {
+                if (reader.BaseStream.Length - reader.Position < 21)
+                {
+                    return false;
+                }
+                reader.Position += 20;
+                _ = reader.ReadStringToNull();
+            }
+
+            uint numBlocks = reader.ReadUInt32();
+            long remaining = reader.BaseStream.Length - reader.Position;
+            if (remaining < 24L || (ulong)numBlocks > (ulong)(remaining - 24L) / 24UL)
+            {
+                return false;
+            }
+
+            ulong prevUncompressedOffset = reader.ReadUInt64();
+            if (prevUncompressedOffset > (ulong)long.MaxValue)
+            {
+                return false;
+            }
+
+            for (uint i = 0; i < numBlocks; i++)
+            {
+                ulong nextUncompressedOffset = reader.ReadUInt64();
+                if (nextUncompressedOffset < prevUncompressedOffset
+                    || nextUncompressedOffset - prevUncompressedOffset > uint.MaxValue)
+                {
+                    return false;
+                }
+                prevUncompressedOffset = nextUncompressedOffset;
+            }
+
+            var observed = new HashSet<string>(StringComparer.Ordinal);
+            var blockInfos = new (ulong FileOffset, uint Codec, ulong NextFileOffset)[numBlocks];
+            ulong prevFileOffset = 0;
+            ulong lastFileOffset = 0;
+            for (ulong j = 0; j <= numBlocks; j++)
+            {
+                ulong fileOffset = reader.ReadUInt64();
+                uint codec = reader.ReadUInt32();
+                _ = reader.ReadUInt32();
+                if (fileOffset > (ulong)long.MaxValue)
+                {
+                    return false;
+                }
+                if (j > 0)
+                {
+                    if (fileOffset < prevFileOffset || fileOffset - prevFileOffset > uint.MaxValue)
+                    {
+                        return false;
+                    }
+                    blockInfos[j - 1].NextFileOffset = fileOffset;
+                }
+                if (j < numBlocks)
+                {
+                    if (codec > 0x3Fu)
+                    {
+                        return false;
+                    }
+                    blockInfos[j] = (fileOffset, codec, 0UL);
+                }
+                prevFileOffset = fileOffset;
+                lastFileOffset = fileOffset;
+            }
+
+            if (numBlocks > 0 && (long)lastFileOffset > availableLength - dataOffset)
+            {
+                return false;
+            }
+
+            Span<byte> magic = stackalloc byte[4];
+            long absDataOffset = checked(archiveStart + dataOffset);
+            for (int i = 0; i < blockInfos.Length; i++)
+            {
+                var (fileOffset, codec, nextFileOffset) = blockInfos[i];
+                int? zstdCodecId = null;
+                if (codec > 4
+                    && nextFileOffset > fileOffset
+                    && absDataOffset <= reader.BaseStream.Length - 4
+                    && fileOffset <= (ulong)(reader.BaseStream.Length - 4 - absDataOffset))
+                {
+                    long blockPos = absDataOffset + (long)fileOffset;
+                    reader.Position = blockPos;
+                    if (reader.BaseStream.ReadAtLeast(magic, 4, throwOnEndOfStream: false) == 4
+                        && (codec == 5 || ZstdBlockCompressionProvider.IsZstdFrame(magic)))
+                    {
+                        zstdCodecId = (int)codec;
+                    }
+                }
+                observed.Add(FormatCompressionType((CompressionType)codec, zstdCodecId));
+            }
+
+            version = 5u;
+            if (observed.Count == 1)
+            {
+                compressionKind = observed.First();
+            }
+            else if (observed.Count == 2 && observed.Contains("None"))
+            {
+                compressionKind = observed.First(static c => !string.Equals(c, "None", StringComparison.Ordinal));
+            }
+            else if (observed.Count > 1)
+            {
+                compressionKind = "Mixed";
+            }
+            return true;
+        }
+
         private static string? TryProbeUnityFsStorageCompression(FileReader reader, string signature, uint bundleVersion)
         {
             try
@@ -2468,7 +2754,7 @@ namespace AssetStudio.Analysis
                 uint compressedBlocksInfoSize = reader.ReadUInt32();
                 uint uncompressedBlocksInfoSize = reader.ReadUInt32();
                 var flags = (ArchiveFlags)reader.ReadUInt32();
-                if (!string.Equals(signature, "UnityFS", StringComparison.Ordinal))
+                if (signature is not ("UnityFS" or "UnityArchive"))
                 {
                     _ = reader.ReadByte();
                 }

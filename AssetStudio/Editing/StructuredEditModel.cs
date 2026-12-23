@@ -1901,25 +1901,128 @@ public sealed class AssetEditCapabilityRegistry
         stream.Position = 0;
         var reader = new EndianBinaryReader(stream, EndianType.BigEndian);
         string signature = reader.ReadStringToNull();
-        uint version = reader.ReadUInt32();
-        string unityVersion = reader.ReadStringToNull();
-        string unityRevision = reader.ReadStringToNull();
-
         if (signature == "UnityArchive")
         {
+            long archiveStart = stream.Position - 13;
+            long availableLength = stream.CanSeek ? stream.Length - archiveStart : -1;
+            uint firstU32;
+            try
+            {
+                firstU32 = reader.ReadUInt32();
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException)
+            {
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.ArchiveContainer,
+                    ContainerCompressionKind.Unknown,
+                    null,
+                    signature,
+                    reEncryptProfileId,
+                    $"UnityArchive container is ReadOnly ({ex.Message}).");
+            }
+
+            if (BundleFile.IsUnityArchiveV6PlusLayout(stream, archiveStart, availableLength, firstU32))
+            {
+                string archUnityVersion = reader.ReadStringToNull();
+                string archUnityRevision = reader.ReadStringToNull();
+                ContainerCompressionKind compressionKind = ContainerCompressionKind.Unknown;
+                string detail = $"UnityArchive v{firstU32} container is ReadOnly.";
+                try
+                {
+                    stream.Position = 0;
+                    using var plain = FileReader.OpenPlain(fullPath, new SubStream(stream, 0, stream.Length, leaveOpen: true));
+                    using var bundle = BundleFile.OpenForMetadataProbe(plain, UnityFsBundleRepacker.UnlimitedReaderLimits, validateEditLayout: false);
+                    compressionKind = ClassifyUnityFsCompression(bundle, out _);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException or OverflowException)
+                {
+                    detail = $"UnityArchive v{firstU32} container is ReadOnly ({ex.Message}).";
+                }
+
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.ArchiveContainer,
+                    compressionKind,
+                    firstU32,
+                    signature,
+                    reEncryptProfileId,
+                    detail)
+                {
+                    BundleUnityVersion = archUnityVersion,
+                    BundleUnityRevision = archUnityRevision
+                };
+            }
+
+            try
+            {
+                if (BundleFile.TryResolveUnityArchiveV5HeaderOffset(reader, archiveStart, availableLength, firstU32, out long headerOffset))
+                {
+                    stream.Position = checked(archiveStart + headerOffset);
+                    uint formatVersion = reader.ReadUInt32();
+                    string archUnityVersion = reader.ReadStringToNull();
+                    string archUnityRevision = reader.ReadStringToNull();
+                    ContainerCompressionKind compressionKind = ContainerCompressionKind.Unknown;
+                    string detail;
+                    if (formatVersion != 5)
+                    {
+                        detail = $"UnityArchive format version {formatVersion} is not supported (ReadOnly).";
+                    }
+                    else
+                    {
+                        detail = "UnityArchive v5 container is ReadOnly.";
+                        try
+                        {
+                            stream.Position = 0;
+                            using var plain = FileReader.OpenPlain(fullPath, new SubStream(stream, 0, stream.Length, leaveOpen: true));
+                            using var bundle = BundleFile.OpenForMetadataProbe(plain, UnityFsBundleRepacker.UnlimitedReaderLimits, validateEditLayout: false);
+                            compressionKind = ClassifyUnityFsCompression(bundle, out _);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException or OverflowException)
+                        {
+                            detail = $"UnityArchive v5 container is ReadOnly ({ex.Message}).";
+                        }
+                    }
+
+                    return new ContainerCapabilityProbeResult(
+                        fullPath,
+                        ContainerStorageKind.ArchiveContainer,
+                        compressionKind,
+                        formatVersion,
+                        signature,
+                        reEncryptProfileId,
+                        detail)
+                    {
+                        BundleUnityVersion = archUnityVersion,
+                        BundleUnityRevision = archUnityRevision
+                    };
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException or OverflowException)
+            {
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.ArchiveContainer,
+                    ContainerCompressionKind.Unknown,
+                    firstU32 == 0 ? 5u : firstU32,
+                    signature,
+                    reEncryptProfileId,
+                    $"UnityArchive container is ReadOnly ({ex.Message}).");
+            }
+
             return new ContainerCapabilityProbeResult(
                 fullPath,
                 ContainerStorageKind.ArchiveContainer,
                 ContainerCompressionKind.Unknown,
-                version,
+                firstU32,
                 signature,
                 reEncryptProfileId,
-                "UnityArchive container is ReadOnly.")
-            {
-                BundleUnityVersion = unityVersion,
-                BundleUnityRevision = unityRevision
-            };
+                $"UnityArchive format version {firstU32} is not supported (ReadOnly).");
         }
+
+        uint version = reader.ReadUInt32();
+        string unityVersion = reader.ReadStringToNull();
+        string unityRevision = reader.ReadStringToNull();
 
         if (signature is "UnityWeb" or "UnityRaw" && version != 6)
         {

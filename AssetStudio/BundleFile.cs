@@ -234,7 +234,7 @@ namespace AssetStudio
 
         internal long GetDeclaredContainerByteLength()
         {
-            if (m_Header.signature == "UnityFS" || m_Header.version == 6)
+            if (m_Header.signature is "UnityFS" or "UnityArchive" || m_Header.version == 6)
             {
                 return m_Header.size;
             }
@@ -426,6 +426,56 @@ namespace AssetStudio
 
             m_Header = new Header();
             m_Header.signature = reader.ReadStringToNull();
+            if (m_Header.signature == "UnityArchive")
+            {
+                long archiveStart = reader.Position - 13;
+                uint firstU32 = reader.ReadUInt32();
+                long availableLength = reader.BaseStream.CanSeek ? reader.BaseStream.Length - archiveStart : -1;
+
+                if (IsUnityArchiveV6PlusLayout(reader.BaseStream, archiveStart, availableLength, firstU32))
+                {
+                    m_Header.version = firstU32;
+                    m_Header.unityVersion = reader.ReadStringToNull();
+                    m_Header.unityRevision = reader.ReadStringToNull();
+                    EngineVariant = TuanjieDetector.DetectVariant(m_Header.unityRevision);
+                    if (editing)
+                    {
+                        throw new NotSupportedException($"Editing is not supported for {m_Header.signature} v{m_Header.version}.");
+                    }
+                    ReadHeader(reader);
+                    ReadBlocksInfoAndDirectory(reader);
+                    PayloadDataStart = reader.Position;
+                    if (metadataOnly)
+                    {
+                        ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: true);
+                        ProbeStorageBlockCodecs(reader);
+                        return;
+                    }
+                    LoadUnityFsPayload(reader, decompressionCache, serializedFilesOnly, lazyBlockDecompression, readLargeBundlesInPlace);
+                    return;
+                }
+
+                if (TryResolveUnityArchiveV5HeaderOffset(reader, archiveStart, availableLength, firstU32, out long headerOffset))
+                {
+                    if (editing)
+                    {
+                        m_Header.version = 5;
+                        throw new NotSupportedException($"Editing is not supported for {m_Header.signature} v{m_Header.version}.");
+                    }
+                    ReadUnityArchiveV5HeaderAndTables(reader, archiveStart, headerOffset);
+                    EngineVariant = TuanjieDetector.DetectVariant(m_Header.unityRevision);
+                    if (metadataOnly)
+                    {
+                        ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: true);
+                        ProbeStorageBlockCodecs(reader);
+                        return;
+                    }
+                    LoadUnityFsPayload(reader, decompressionCache, serializedFilesOnly, lazyBlockDecompression, readLargeBundlesInPlace);
+                    return;
+                }
+
+                throw new NotSupportedException($"UnityArchive format version {firstU32} is not supported.");
+            }
             m_Header.version = reader.ReadUInt32();
             m_Header.unityVersion = reader.ReadStringToNull();
             m_Header.unityRevision = reader.ReadStringToNull();
@@ -446,8 +496,6 @@ namespace AssetStudio
             }
             switch (m_Header.signature)
             {
-                case "UnityArchive":
-                    throw new NotSupportedException("UnityArchive format is not supported.");
                 case "UnityWeb":
                 case "TuanjieWeb":
                 case "UnityRaw":
@@ -498,6 +546,10 @@ namespace AssetStudio
                             break;
                         }
                         ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
+                        if (TryLoadLegacyUnityRawZeroCopy(reader))
+                        {
+                            break;
+                        }
                         if (decompressionCache != null
                             && HasCompressedBlocks()
                             && !string.IsNullOrEmpty(reader.FullPath)
@@ -1184,7 +1236,9 @@ namespace AssetStudio
             if (ShouldUseTemporaryStream(uncompressedSizeSum, lowMemoryThresholdOverride)
                 || (memoryBudget != null
                     && (uncompressedSizeSum > memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)
-                        || (uncompressedSizeSum > 0 && memoryBudget.PreferDiskSpill && LowMemoryMode && !lowMemoryThresholdOverride.HasValue))))
+                        || (memoryBudget.PreferDiskSpill
+                            && !lowMemoryThresholdOverride.HasValue
+                            && ((LowMemoryMode && uncompressedSizeSum > 0) || uncompressedSizeSum >= 1024 * 1024)))))
             {
                 /*var memoryMappedFile = MemoryMappedFile.CreateNew(null, uncompressedSizeSum);
                 assetsDataStream = memoryMappedFile.CreateViewStream();*/
@@ -1214,7 +1268,10 @@ namespace AssetStudio
                 }
                 else
                 {
-                    long boundedInitial = Math.Max(Math.Min(effectiveCompressed, int.MaxValue / 4) * 4L, 64L * 1024L);
+                    const long MaxConservativeInitialCapacity = 256L * 1024L;
+                    long boundedInitial = Math.Min(
+                        Math.Max(Math.Min(effectiveCompressed, int.MaxValue / 4) * 4L, 64L * 1024L),
+                        MaxConservativeInitialCapacity);
                     initialCapacity = (int)Math.Min(Math.Max(0L, uncompressedSizeSum), boundedInitial);
                 }
                 blocksStream = new MemoryStream(initialCapacity);
@@ -1251,7 +1308,7 @@ namespace AssetStudio
                 return false;
             }
 
-            if (string.Equals(m_Header.signature, "UnityFS", StringComparison.Ordinal))
+            if (m_Header.signature is "UnityFS" or "UnityArchive")
             {
                 for (int i = 0; i < m_BlocksInfo.Length; i++)
                 {
@@ -1401,9 +1458,10 @@ namespace AssetStudio
 
         private void ValidateBlocksBeforeFullDecompression(FileReader reader)
         {
-            long remaining = reader.BaseStream.CanSeek
+            long initialRemaining = reader.BaseStream.CanSeek
                 ? Math.Max(0L, reader.BaseStream.Length - reader.Position)
                 : long.MaxValue;
+            long remaining = initialRemaining;
             long expectedStreamLength = 0;
             foreach (var block in m_BlocksInfo)
             {
@@ -1442,7 +1500,15 @@ namespace AssetStudio
                         truncatedMessage = $"Unexpected end of bundle stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
                         break;
                 }
-                if (block.compressedOffset == null)
+                if (block.compressedOffset is long compOff)
+                {
+                    if (compOff < 0 || compOff > initialRemaining || block.compressedSize > initialRemaining - compOff)
+                    {
+                        long available = compOff < 0 || compOff > initialRemaining ? 0L : initialRemaining - compOff;
+                        throw new EndOfStreamException($"Unexpected end of bundle stream: expected {block.compressedSize} bytes at offset {compOff}, only {available} bytes remain.");
+                    }
+                }
+                else
                 {
                     if (block.compressedSize > remaining)
                     {
@@ -1461,9 +1527,187 @@ namespace AssetStudio
             }
         }
 
+        private bool TryLoadLegacyUnityRawZeroCopy(FileReader reader)
+        {
+            if (!string.Equals(m_Header.signature, "UnityRaw", StringComparison.Ordinal)
+                || !reader.BaseStream.CanSeek
+                || m_BlocksInfo == null
+                || m_BlocksInfo.Length != 1
+                || m_BlocksInfo[0].compressedSize != m_BlocksInfo[0].uncompressedSize
+                || !string.IsNullOrEmpty(ResolveEffectiveCacheDirectory()))
+            {
+                return false;
+            }
+
+            long payloadSize = m_BlocksInfo[0].compressedSize;
+            if (payloadSize > readerLimits.MaxBlockDecompressedBytes)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Legacy bundle block size {payloadSize} exceeds configured limit of {readerLimits.MaxBlockDecompressedBytes} bytes.");
+            }
+            if (payloadSize > readerLimits.MaxBundleTotalDecompressedBytes)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Legacy bundle total size {payloadSize} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.");
+            }
+            if (m_Header.size < 0 || m_Header.size > reader.BaseStream.Length || payloadSize > reader.BaseStream.Length - m_Header.size)
+            {
+                long available = Math.Max(0L, reader.BaseStream.Length - Math.Max(0L, m_Header.size));
+                throw new EndOfStreamException($"Unexpected end of bundle stream: expected {payloadSize} bytes, only {available} bytes remain.");
+            }
+
+            byte[]? sharedMemBuffer = null;
+            long memBaseOffset = 0;
+            Stream? ownedBacking = null;
+            SharedFileHandle? sharedHandle = null;
+            long backingBaseOffset = m_Header.size;
+            bool releaseLocalHandle = false;
+
+            if (reader.BaseStream is MemoryStream memStream && memStream.TryGetBuffer(out var seg) && seg.Array != null)
+            {
+                sharedMemBuffer = seg.Array;
+                memBaseOffset = checked(seg.Offset + m_Header.size);
+            }
+            else if (reader.BaseStream is FileStream fs && !string.IsNullOrEmpty(fs.Name))
+            {
+                ownedBacking = new PooledFileHandleStream(fs.Name, fs.Length);
+                backingBaseOffset = m_Header.size;
+            }
+            else if (reader.BaseStream is SubStream ss && ss.SharedHandle != null)
+            {
+                if (!ss.SharedHandle.IsUnpooled && !string.IsNullOrEmpty(ss.FilePath))
+                {
+                    ownedBacking = new PooledFileHandleStream(ss.FilePath);
+                    backingBaseOffset = checked(ss.Offset + m_Header.size);
+                }
+                else
+                {
+                    sharedHandle = ss.SharedHandle.AddRef();
+                    releaseLocalHandle = true;
+                    backingBaseOffset = checked(ss.Offset + m_Header.size);
+                }
+            }
+            else if (TryCloneWithPooledFileHandle(reader.BaseStream, out var pooledClone))
+            {
+                ownedBacking = pooledClone;
+                backingBaseOffset = m_Header.size;
+            }
+            else
+            {
+                return false;
+            }
+
+            try
+            {
+                reader.Position = m_Header.size;
+                using (var dirSlice = new SubStream(reader.BaseStream, m_Header.size, payloadSize, leaveOpen: true))
+                {
+                    ReadLegacyDirectoryInfo(dirSlice, strictPaths: false);
+                }
+
+                for (int i = 0; i < m_DirectoryInfo.Length; i++)
+                {
+                    var node = m_DirectoryInfo[i];
+                    if (node.offset < 0 || node.size < 0 || node.offset > payloadSize - node.size)
+                    {
+                        throw new InvalidDataException($"Invalid bundle node '{node.path}' range (offset {node.offset}, size {node.size}, stream length {payloadSize}).");
+                    }
+                }
+
+                if (m_DirectoryInfo.Length == 0)
+                {
+                    fileList = Array.Empty<StreamFile>();
+                    BlocksStream = null;
+                    TotalUncompressedBytes = payloadSize;
+                    UsedLazyBlockDecompression = true;
+                    UsedPartialDecompression = true;
+                    DecompressedBlockCount = 0;
+                    return true;
+                }
+
+                var files = new StreamFile[m_DirectoryInfo.Length];
+                try
+                {
+                    for (int i = 0; i < m_DirectoryInfo.Length; i++)
+                    {
+                        var node = m_DirectoryInfo[i];
+                        Stream entryStream;
+                        if (sharedMemBuffer != null)
+                        {
+                            if (node.offset > int.MaxValue
+                                || node.size > int.MaxValue
+                                || memBaseOffset + node.offset > sharedMemBuffer.Length - node.size)
+                            {
+                                throw new InvalidDataException($"Bundle node '{node.path}' exceeds in-memory buffer bounds.");
+                            }
+                            entryStream = new MemoryStream(
+                                sharedMemBuffer,
+                                checked((int)(memBaseOffset + node.offset)),
+                                (int)node.size,
+                                writable: false,
+                                publiclyVisible: true);
+                        }
+                        else if (sharedHandle != null)
+                        {
+                            entryStream = new SubStream(sharedHandle, checked(backingBaseOffset + node.offset), node.size);
+                        }
+                        else
+                        {
+                            entryStream = new SubStream(
+                                ownedBacking!,
+                                checked(backingBaseOffset + node.offset),
+                                node.size,
+                                syncRoot: ownedBacking,
+                                leaveOpen: true);
+                        }
+
+                        files[i] = new StreamFile
+                        {
+                            path = node.path,
+                            fileName = Path.GetFileName(node.path.Replace('\\', '/')),
+                            stream = entryStream
+                        };
+                    }
+                }
+                catch
+                {
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        files[i]?.stream?.Dispose();
+                    }
+                    throw;
+                }
+
+                fileList = files;
+                BlocksStream = ownedBacking;
+                ownedBacking = null;
+                TotalUncompressedBytes = payloadSize;
+                UsedLazyBlockDecompression = true;
+                UsedPartialDecompression = true;
+                DecompressedBlockCount = 0;
+                return true;
+            }
+            finally
+            {
+                if (releaseLocalHandle && sharedHandle != null)
+                {
+                    sharedHandle.Release();
+                }
+                ownedBacking?.Dispose();
+            }
+        }
+
         private bool CanReadInPlace(FileReader reader)
         {
-            if (!ShouldUseTemporaryStream(TotalUncompressedBytes, lowMemoryThresholdOverride))
+            bool pressureLazy = memoryBudget != null
+                && !lowMemoryThresholdOverride.HasValue
+                && (memoryBudget.PreferDiskSpill || memoryBudget.ParallelismScale < 1.0)
+                && TotalUncompressedBytes >= 256 * 1024;
+            if (!ShouldUseTemporaryStream(TotalUncompressedBytes, lowMemoryThresholdOverride) && !pressureLazy)
             {
                 return false;
             }
@@ -1807,51 +2051,19 @@ namespace AssetStudio
                 }
                 if (isCompressed)
                 {
-                    var compressedBytes = BigArrayPool<byte>.Shared.Rent(compressedSize);
-                    try
+                    long remainingTotalAllowed = readerLimits.MaxBundleTotalDecompressedBytes - totalDecompressed;
+                    if (remainingTotalAllowed < 0)
                     {
-                        ReadExact(reader, compressedBytes, compressedSize);
-                        using (var memoryStream = new MemoryStream(compressedBytes, 0, compressedSize))
-                        {
-                            using (var decompressStream = SevenZipHelper.StreamDecompress(memoryStream))
-                            {
-                                var copyBuffer = ArrayPool<byte>.Shared.Rent(81920);
-                                try
-                                {
-                                    long blockWritten = 0;
-                                    int bytesRead;
-                                    while ((bytesRead = decompressStream.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
-                                    {
-                                        blockWritten += bytesRead;
-                                        totalDecompressed += bytesRead;
-                                        if (blockWritten > readerLimits.MaxBlockDecompressedBytes)
-                                        {
-                                            throw AssetLimitViolation.Create(
-                                                AssetDiagnosticCode.DecompressLimitExceeded,
-                                                AssetOperationStage.Decompression,
-                                                $"Legacy bundle decompressed block size {blockWritten} exceeds configured limit of {readerLimits.MaxBlockDecompressedBytes} bytes.");
-                                        }
-                                        if (totalDecompressed > readerLimits.MaxBundleTotalDecompressedBytes)
-                                        {
-                                            throw AssetLimitViolation.Create(
-                                                AssetDiagnosticCode.DecompressLimitExceeded,
-                                                AssetOperationStage.Decompression,
-                                                $"Legacy bundle total decompressed size {totalDecompressed} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.");
-                                        }
-                                        blocksStream.Write(copyBuffer, 0, bytesRead);
-                                    }
-                                }
-                                finally
-                                {
-                                    ArrayPool<byte>.Shared.Return(copyBuffer);
-                                }
-                            }
-                        }
+                        remainingTotalAllowed = 0;
                     }
-                    finally
-                    {
-                        BigArrayPool<byte>.Shared.Return(compressedBytes);
-                    }
+                    long maxBlockAllowed = Math.Min(readerLimits.MaxBlockDecompressedBytes, remainingTotalAllowed);
+                    long blockWritten = SevenZipHelper.StreamDecompressAlone(
+                        reader.BaseStream,
+                        blocksStream,
+                        compressedSize,
+                        maxBlockAllowed,
+                        expectedUncompressedSize: -1);
+                    totalDecompressed = checked(totalDecompressed + blockWritten);
                 }
                 else
                 {
@@ -1983,13 +2195,343 @@ namespace AssetStudio
             }
         }
 
+        internal static bool IsUnityArchiveV6PlusLayout(Stream stream, long archiveStart, long availableLength, uint firstU32)
+        {
+            if (firstU32 is < 6 or > 9)
+            {
+                return false;
+            }
+
+            if (!stream.CanSeek || availableLength < 0)
+            {
+                return true;
+            }
+
+            long candidateHigh = (long)firstU32 << 32;
+            if (availableLength <= candidateHigh)
+            {
+                return true;
+            }
+
+            long savedPos = stream.Position;
+            try
+            {
+                long v6VersionOffset = checked(archiveStart + 17);
+                if (v6VersionOffset < 0 || v6VersionOffset > stream.Length - 4)
+                {
+                    return true;
+                }
+
+                stream.Position = v6VersionOffset;
+                Span<byte> lowBytes = stackalloc byte[4];
+                if (stream.ReadAtLeast(lowBytes, 4, throwOnEndOfStream: false) != 4)
+                {
+                    return true;
+                }
+
+                uint lowU32 = BinaryPrimitives.ReadUInt32BigEndian(lowBytes);
+                long candidateHeaderOffset = candidateHigh | lowU32;
+                bool looksLikeV6VersionString = HasPrintableNullTerminatedAscii(stream, v6VersionOffset, 64, out long afterFirstString)
+                    && HasPrintableNullTerminatedAscii(stream, afterFirstString, 64, out _);
+                bool pointsToV5Header = candidateHeaderOffset >= 21
+                    && candidateHeaderOffset <= availableLength - 4
+                    && PeekUInt32BE(stream, checked(archiveStart + candidateHeaderOffset)) == 5u
+                    && HasPrintableNullTerminatedAscii(stream, checked(archiveStart + candidateHeaderOffset + 4), 64, out long afterTarget)
+                    && HasPrintableNullTerminatedAscii(stream, afterTarget, 64, out _);
+
+                return !(pointsToV5Header && !looksLikeV6VersionString);
+            }
+            finally
+            {
+                stream.Position = savedPos;
+            }
+        }
+
+        internal static bool TryResolveUnityArchiveV5HeaderOffset(
+            EndianBinaryReader reader,
+            long archiveStart,
+            long availableLength,
+            uint firstU32,
+            out long headerOffset)
+        {
+            headerOffset = 0;
+            if (firstU32 == 0)
+            {
+                uint lowU32 = reader.ReadUInt32();
+                if (!reader.BaseStream.CanSeek)
+                {
+                    throw new NotSupportedException("UnityArchive v5 requires a seekable stream.");
+                }
+
+                headerOffset = lowU32;
+                if (headerOffset < 21 || headerOffset > availableLength - 4)
+                {
+                    throw new InvalidDataException($"Invalid UnityArchive header offset {headerOffset}.");
+                }
+
+                return true;
+            }
+
+            if (reader.BaseStream.CanSeek && firstU32 <= int.MaxValue && availableLength > ((long)firstU32 << 32))
+            {
+                long savedPos = reader.Position;
+                uint lowU32 = reader.ReadUInt32();
+                long candidate = ((long)firstU32 << 32) | lowU32;
+                if (candidate >= 21 && candidate <= availableLength - 4
+                    && PeekUInt32BE(reader.BaseStream, checked(archiveStart + candidate)) == 5u)
+                {
+                    reader.Position = savedPos + 4;
+                    headerOffset = candidate;
+                    return true;
+                }
+
+                reader.Position = savedPos;
+            }
+
+            return false;
+        }
+
+        private static uint PeekUInt32BE(Stream stream, long offset)
+        {
+            stream.Position = offset;
+            Span<byte> bytes = stackalloc byte[4];
+            if (stream.ReadAtLeast(bytes, 4, throwOnEndOfStream: false) != 4)
+            {
+                return 0u;
+            }
+
+            return BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        }
+
+        private static bool HasPrintableNullTerminatedAscii(Stream stream, long offset, int maxLength, out long nextOffset)
+        {
+            nextOffset = offset;
+            if (offset < 0 || offset >= stream.Length || maxLength <= 0)
+            {
+                return false;
+            }
+
+            stream.Position = offset;
+            Span<byte> buffer = stackalloc byte[Math.Min(maxLength, 64)];
+            int toRead = (int)Math.Min(buffer.Length, stream.Length - offset);
+            int read = stream.ReadAtLeast(buffer[..toRead], toRead, throwOnEndOfStream: false);
+            for (int i = 0; i < read; i++)
+            {
+                byte b = buffer[i];
+                if (b == 0)
+                {
+                    nextOffset = offset + i + 1;
+                    return i > 0;
+                }
+                if (b is < 0x20 or > 0x7E)
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        private void ReadUnityArchiveV5HeaderAndTables(EndianBinaryReader reader, long archiveStart, long headerOffset)
+        {
+            if (!reader.BaseStream.CanSeek)
+            {
+                throw new NotSupportedException("UnityArchive v5 requires a seekable stream.");
+            }
+
+            long availableLength = reader.BaseStream.Length - archiveStart;
+            if (headerOffset < 21 || headerOffset > availableLength - 4)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive header offset {headerOffset}.");
+            }
+
+            reader.Position = checked(archiveStart + headerOffset);
+
+            uint formatVersion = reader.ReadUInt32();
+            if (formatVersion != 5)
+            {
+                throw new NotSupportedException($"UnityArchive format version {formatVersion} is not supported.");
+            }
+
+            m_Header.version = formatVersion;
+            m_Header.unityVersion = reader.ReadStringToNull();
+            m_Header.unityRevision = reader.ReadStringToNull();
+
+            byte[] guid = reader.ReadBytes(16);
+            if (guid.Length != 16)
+            {
+                throw new EndOfStreamException("Unexpected end of UnityArchive v5 header while reading GUID.");
+            }
+            UncompressedDataHash = guid;
+
+            _ = reader.ReadUInt32(); // reserved1
+            _ = reader.ReadUInt32(); // reserved2
+            uint storageInfoOffset = reader.ReadUInt32();
+
+            if (headerOffset > long.MaxValue - storageInfoOffset)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive storage info offset {storageInfoOffset}.");
+            }
+
+            long storageInfoPos = headerOffset + storageInfoOffset;
+            long currentRelPos = reader.Position - archiveStart;
+            if (storageInfoPos < currentRelPos || storageInfoPos >= availableLength)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive storage info offset {storageInfoOffset}.");
+            }
+
+            reader.Position = checked(archiveStart + storageInfoPos);
+            uint dataOffset = reader.ReadUInt32();
+            long storageDataOffset = dataOffset;
+            if (storageDataOffset > availableLength)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive data offset {dataOffset}.");
+            }
+
+            uint numNodes = reader.ReadUInt32();
+            long remainingAfterNodeCount = reader.BaseStream.Length - reader.Position;
+            if (numNodes > readerLimits.MaxCollectionElements || (long)numNodes * 21L > remainingAfterNodeCount)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive node count {numNodes}.");
+            }
+
+            m_DirectoryInfo = new Node[numNodes];
+            for (int i = 0; i < (int)numNodes; i++)
+            {
+                ulong nodeOffset = reader.ReadUInt64();
+                ulong nodeSize = reader.ReadUInt64();
+                if (nodeOffset > long.MaxValue || nodeSize > long.MaxValue)
+                {
+                    throw new InvalidDataException($"Invalid UnityArchive node {i} range (offset {nodeOffset}, size {nodeSize}).");
+                }
+                uint status = reader.ReadUInt32();
+                string name = reader.ReadStringToNull();
+                m_DirectoryInfo[i] = new Node
+                {
+                    offset = (long)nodeOffset,
+                    size = (long)nodeSize,
+                    flags = status,
+                    path = name
+                };
+            }
+
+            uint numBlocks = reader.ReadUInt32();
+            long remainingAfterBlockCount = reader.BaseStream.Length - reader.Position;
+            if (numBlocks > readerLimits.MaxCollectionElements
+                || remainingAfterBlockCount < 24L + (long)numBlocks * 24L)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive block count {numBlocks}.");
+            }
+
+            ulong firstBlockOffset = reader.ReadUInt64();
+            if (firstBlockOffset > long.MaxValue)
+            {
+                throw new InvalidDataException($"Invalid UnityArchive first block offset {firstBlockOffset}.");
+            }
+
+            m_BlocksInfo = numBlocks == 0 ? Array.Empty<StorageBlock>() : new StorageBlock[numBlocks];
+            ulong prevUncompressedOffset = firstBlockOffset;
+            for (int i = 0; i < (int)numBlocks; i++)
+            {
+                ulong nextBlockOffset = reader.ReadUInt64();
+                if (nextBlockOffset < prevUncompressedOffset)
+                {
+                    throw new InvalidDataException($"UnityArchive uncompressed block offset {i} is not monotonic ({nextBlockOffset} < {prevUncompressedOffset}).");
+                }
+                ulong delta = nextBlockOffset - prevUncompressedOffset;
+                if (delta > uint.MaxValue)
+                {
+                    throw new InvalidDataException($"UnityArchive block {i} uncompressed size {delta} exceeds uint32 range.");
+                }
+                m_BlocksInfo[i] = new StorageBlock
+                {
+                    uncompressedSize = (uint)delta
+                };
+                prevUncompressedOffset = nextBlockOffset;
+            }
+
+            ulong prevFileOffset = 0;
+            ulong lastFileOffset = 0;
+            for (int j = 0; j <= (int)numBlocks; j++)
+            {
+                ulong fileOffset = reader.ReadUInt64();
+                uint compressionType = reader.ReadUInt32();
+                uint flag40 = reader.ReadUInt32();
+
+                if (j > 0)
+                {
+                    if (fileOffset < prevFileOffset)
+                    {
+                        throw new InvalidDataException($"UnityArchive compressed block offset {j} is not monotonic ({fileOffset} < {prevFileOffset}).");
+                    }
+                    ulong compressedDelta = fileOffset - prevFileOffset;
+                    if (compressedDelta > uint.MaxValue)
+                    {
+                        throw new InvalidDataException($"UnityArchive block {j - 1} compressed size {compressedDelta} exceeds uint32 range.");
+                    }
+                    m_BlocksInfo[j - 1].compressedSize = (uint)compressedDelta;
+                }
+                else if (fileOffset > long.MaxValue)
+                {
+                    throw new InvalidDataException($"UnityArchive block 0 file offset {fileOffset} exceeds int64 range.");
+                }
+
+                if (j < (int)numBlocks)
+                {
+                    if (fileOffset > long.MaxValue)
+                    {
+                        throw new InvalidDataException($"UnityArchive block {j} file offset {fileOffset} exceeds int64 range.");
+                    }
+                    if (compressionType > 0x3Fu)
+                    {
+                        throw new NotSupportedException($"Unsupported UnityArchive block compression type {compressionType}.");
+                    }
+                    m_BlocksInfo[j].compressedOffset = (long)fileOffset;
+                    m_BlocksInfo[j].flags = (StorageBlockFlags)(compressionType & 0x3Fu)
+                        | ((flag40 & 1u) != 0 ? StorageBlockFlags.Streamed : 0);
+                }
+
+                prevFileOffset = fileOffset;
+                lastFileOffset = fileOffset;
+            }
+
+            long absPayloadStart = checked(archiveStart + storageDataOffset);
+            if (numBlocks > 0)
+            {
+                if (lastFileOffset > (ulong)long.MaxValue || (long)lastFileOffset > availableLength - storageDataOffset)
+                {
+                    throw new EndOfStreamException($"UnityArchive block payload extends beyond stream length ({storageDataOffset} + {lastFileOffset} > {availableLength}).");
+                }
+            }
+
+            if (firstBlockOffset != 0)
+            {
+                long baseBlockOffset = (long)firstBlockOffset;
+                for (int i = 0; i < m_DirectoryInfo.Length; i++)
+                {
+                    long adjusted = checked(m_DirectoryInfo[i].offset - baseBlockOffset);
+                    if (adjusted < 0)
+                    {
+                        throw new InvalidDataException($"Invalid UnityArchive node '{m_DirectoryInfo[i].path}' offset {m_DirectoryInfo[i].offset} precedes firstBlockOffset {firstBlockOffset}.");
+                    }
+                    m_DirectoryInfo[i].offset = adjusted;
+                }
+            }
+
+            long metadataEnd = reader.Position - archiveStart;
+            long dataEnd = checked(storageDataOffset + (numBlocks > 0 ? (long)lastFileOffset : 0L));
+            m_Header.size = Math.Max(dataEnd, metadataEnd);
+            PayloadDataStart = absPayloadStart;
+            reader.Position = absPayloadStart;
+        }
+
         private void ReadHeader(EndianBinaryReader reader)
         {
             m_Header.size = reader.ReadInt64();
             m_Header.compressedBlocksInfoSize = reader.ReadUInt32();
             m_Header.uncompressedBlocksInfoSize = reader.ReadUInt32();
             m_Header.flags = (ArchiveFlags)reader.ReadUInt32();
-            if (m_Header.signature != "UnityFS")
+            if (m_Header.signature is not ("UnityFS" or "UnityArchive"))
             {
                 reader.ReadByte();
             }
@@ -2230,6 +2772,14 @@ namespace AssetStudio
                         IsBlocksInfoZstd = true;
                         DetectedZstdCodecId ??= codecId;
                     }
+                }
+
+                if (lzma && uncompressedSize <= 4 * 1024 * 1024
+                    && uncompressedSize <= Math.Max((long)compressedSize * 64L, 65536L))
+                {
+                    byte[] decodedBytes = new byte[uncompressedSize];
+                    SevenZipHelper.DecompressBlock(compressedBytes, 0, compressedSize, decodedBytes, 0, uncompressedSize);
+                    return new ReadOnlyMemoryStream(decodedBytes);
                 }
 
                 var decoded = new MemoryStream((int)Math.Min(uncompressedSize, Math.Max(compressedSize * 8L, 64L * 1024)));
@@ -2827,7 +3377,6 @@ namespace AssetStudio
             }
 
             Stream lazyStream;
-            object lazySyncRoot;
             if (EditLayout != null)
             {
                 // Editing keeps the input alive through verification. Borrow a bounded view so a
@@ -2835,7 +3384,7 @@ namespace AssetStudio
                 var view = new SubStream(reader.BaseStream, 0, reader.BaseStream.Length, leaveOpen: true);
                 if (useRegisteredCodecStream)
                 {
-                    var regStream = new RegisteredCodecBlockStream(
+                    lazyStream = new RegisteredCodecBlockStream(
                         view,
                         ownedDisposable: null,
                         baseCompressedOffset,
@@ -2845,27 +3394,23 @@ namespace AssetStudio
                         totalUncompressedSize,
                         blockTransform: blockTransform,
                         codecProviderOverride: blockCodecOverride,
-                        encryptUncompressedBlocks: encryptUncompressedBlocks);
-                    lazyStream = regStream;
-                    lazySyncRoot = regStream.SyncRoot;
+                        encryptUncompressedBlocks: encryptUncompressedBlocks,
+                        memoryBudget: memoryBudget);
                 }
                 else
                 {
-                    var blockStream = new UnityFsBlockStream(view, null, baseCompressedOffset, m_BlocksInfo,
-                        compressedOffsets, uncompressedOffsets, totalUncompressedSize);
-                    lazyStream = blockStream;
-                    lazySyncRoot = blockStream.SyncRoot;
+                    lazyStream = new UnityFsBlockStream(view, null, baseCompressedOffset, m_BlocksInfo,
+                        compressedOffsets, uncompressedOffsets, totalUncompressedSize, memoryBudget: memoryBudget);
                 }
             }
             else if (useRegisteredCodecStream)
             {
-                RegisteredCodecBlockStream regStream;
                 if (reader.BaseStream is FileStream fsReg && !string.IsNullOrEmpty(fsReg.Name))
                 {
                     var pooledStream = new PooledFileHandleStream(fsReg.Name, fsReg.Length);
                     try
                     {
-                        regStream = new RegisteredCodecBlockStream(
+                        lazyStream = new RegisteredCodecBlockStream(
                             pooledStream,
                             ownedDisposable: null,
                             baseCompressedOffset,
@@ -2875,7 +3420,8 @@ namespace AssetStudio
                             totalUncompressedSize,
                             blockTransform: blockTransform,
                             codecProviderOverride: blockCodecOverride,
-                            encryptUncompressedBlocks: encryptUncompressedBlocks);
+                            encryptUncompressedBlocks: encryptUncompressedBlocks,
+                            memoryBudget: memoryBudget);
                     }
                     catch
                     {
@@ -2888,7 +3434,7 @@ namespace AssetStudio
                     var sharedHandle = ssReg.SharedHandle.AddRef();
                     try
                     {
-                        regStream = new RegisteredCodecBlockStream(
+                        lazyStream = new RegisteredCodecBlockStream(
                             sharedHandle,
                             checked(ssReg.Offset + baseCompressedOffset),
                             m_BlocksInfo,
@@ -2897,7 +3443,8 @@ namespace AssetStudio
                             totalUncompressedSize,
                             blockTransform: blockTransform,
                             codecProviderOverride: blockCodecOverride,
-                            encryptUncompressedBlocks: encryptUncompressedBlocks);
+                            encryptUncompressedBlocks: encryptUncompressedBlocks,
+                            memoryBudget: memoryBudget);
                     }
                     catch
                     {
@@ -2909,7 +3456,7 @@ namespace AssetStudio
                 {
                     try
                     {
-                        regStream = new RegisteredCodecBlockStream(
+                        lazyStream = new RegisteredCodecBlockStream(
                             pooledWrappedRegStream,
                             ownedDisposable: null,
                             baseCompressedOffset,
@@ -2919,7 +3466,8 @@ namespace AssetStudio
                             totalUncompressedSize,
                             blockTransform: blockTransform,
                             codecProviderOverride: blockCodecOverride,
-                            encryptUncompressedBlocks: encryptUncompressedBlocks);
+                            encryptUncompressedBlocks: encryptUncompressedBlocks,
+                            memoryBudget: memoryBudget);
                     }
                     catch
                     {
@@ -2932,7 +3480,7 @@ namespace AssetStudio
                     var clonedReader = reader.Clone();
                     try
                     {
-                        regStream = new RegisteredCodecBlockStream(
+                        lazyStream = new RegisteredCodecBlockStream(
                             clonedReader.BaseStream,
                             clonedReader,
                             baseCompressedOffset,
@@ -2942,7 +3490,8 @@ namespace AssetStudio
                             totalUncompressedSize,
                             blockTransform: blockTransform,
                             codecProviderOverride: blockCodecOverride,
-                            encryptUncompressedBlocks: encryptUncompressedBlocks);
+                            encryptUncompressedBlocks: encryptUncompressedBlocks,
+                            memoryBudget: memoryBudget);
                     }
                     catch
                     {
@@ -2950,25 +3499,21 @@ namespace AssetStudio
                         throw;
                     }
                 }
-
-                lazyStream = regStream;
-                lazySyncRoot = regStream.SyncRoot;
             }
             else if (reader.BaseStream is FileStream fs && !string.IsNullOrEmpty(fs.Name))
             {
                 var pooledStream = new PooledFileHandleStream(fs.Name, fs.Length);
                 try
                 {
-                    var fsBlockStream = new UnityFsBlockStream(
+                    lazyStream = new UnityFsBlockStream(
                         pooledStream,
                         ownedDisposable: null,
                         baseCompressedOffset,
                         m_BlocksInfo,
                         compressedOffsets,
                         uncompressedOffsets,
-                        totalUncompressedSize);
-                    lazyStream = fsBlockStream;
-                    lazySyncRoot = fsBlockStream.SyncRoot;
+                        totalUncompressedSize,
+                        memoryBudget: memoryBudget);
                 }
                 catch
                 {
@@ -2978,21 +3523,20 @@ namespace AssetStudio
             }
             else if (reader.BaseStream is SubStream ss && ss.SharedHandle != null)
             {
-                if (!string.IsNullOrEmpty(ss.FilePath))
+                if (!ss.SharedHandle.IsUnpooled && !string.IsNullOrEmpty(ss.FilePath))
                 {
                     var pooledStream = new PooledFileHandleStream(ss.FilePath);
                     try
                     {
-                        var fsBlockStream = new UnityFsBlockStream(
+                        lazyStream = new UnityFsBlockStream(
                             pooledStream,
                             ownedDisposable: null,
                             checked(ss.Offset + baseCompressedOffset),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
-                            totalUncompressedSize);
-                        lazyStream = fsBlockStream;
-                        lazySyncRoot = fsBlockStream.SyncRoot;
+                            totalUncompressedSize,
+                            memoryBudget: memoryBudget);
                     }
                     catch
                     {
@@ -3005,15 +3549,14 @@ namespace AssetStudio
                     var sharedHandle = ss.SharedHandle.AddRef();
                     try
                     {
-                        var fsBlockStream = new UnityFsBlockStream(
+                        lazyStream = new UnityFsBlockStream(
                             sharedHandle,
                             checked(ss.Offset + baseCompressedOffset),
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
-                            totalUncompressedSize);
-                        lazyStream = fsBlockStream;
-                        lazySyncRoot = fsBlockStream.SyncRoot;
+                            totalUncompressedSize,
+                            memoryBudget: memoryBudget);
                     }
                     catch
                     {
@@ -3026,16 +3569,15 @@ namespace AssetStudio
             {
                 try
                 {
-                    var fsBlockStream = new UnityFsBlockStream(
+                    lazyStream = new UnityFsBlockStream(
                         pooledWrappedStream,
                         ownedDisposable: null,
                         baseCompressedOffset,
                         m_BlocksInfo,
                         compressedOffsets,
                         uncompressedOffsets,
-                        totalUncompressedSize);
-                    lazyStream = fsBlockStream;
-                    lazySyncRoot = fsBlockStream.SyncRoot;
+                        totalUncompressedSize,
+                        memoryBudget: memoryBudget);
                 }
                 catch
                 {
@@ -3048,16 +3590,15 @@ namespace AssetStudio
                 var clonedReader = reader.Clone();
                 try
                 {
-                    var fsBlockStream = new UnityFsBlockStream(
+                    lazyStream = new UnityFsBlockStream(
                         clonedReader.BaseStream,
                         clonedReader,
                         baseCompressedOffset,
                         m_BlocksInfo,
                         compressedOffsets,
                         uncompressedOffsets,
-                        totalUncompressedSize);
-                    lazyStream = fsBlockStream;
-                    lazySyncRoot = fsBlockStream.SyncRoot;
+                        totalUncompressedSize,
+                        memoryBudget: memoryBudget);
                 }
                 catch
                 {
@@ -3076,7 +3617,7 @@ namespace AssetStudio
                     {
                         path = node.path,
                         fileName = Path.GetFileName(node.path.Replace('\\', '/')),
-                        stream = new SubStream(lazyStream, node.offset, node.size, syncRoot: lazySyncRoot, leaveOpen: true)
+                        stream = new SubStream(lazyStream, node.offset, node.size, syncRoot: null, leaveOpen: true)
                     };
                 }
 
@@ -4236,8 +4777,28 @@ namespace AssetStudio
                                     }
                                     ReadExact(reader, compressedBuffer, compressedSize);
                                     blockTransform.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), blockIndex);
-                                    using var lzmaIn = new ReadOnlyMemoryStream(compressedBuffer.AsMemory(0, compressedSize));
-                                    SevenZipHelper.StreamDecompress(lzmaIn, blocksStream, blockInfo.compressedSize, blockInfo.uncompressedSize);
+                                    if (blockInfo.uncompressedSize <= 4L * 1024L * 1024L
+                                        && blockInfo.uncompressedSize <= Math.Max((long)compressedSize * 64L, 65536L))
+                                    {
+                                        int uncompressedSize = (int)blockInfo.uncompressedSize;
+                                        if (uncompressedBuffer == null || uncompressedBuffer.Length < uncompressedSize)
+                                        {
+                                            if (uncompressedBuffer != null)
+                                            {
+                                                var oldBuffer = uncompressedBuffer;
+                                                uncompressedBuffer = null;
+                                                BigArrayPool<byte>.Shared.Return(oldBuffer);
+                                            }
+                                            uncompressedBuffer = BigArrayPool<byte>.Shared.Rent(uncompressedSize);
+                                        }
+                                        SevenZipHelper.DecompressBlock(compressedBuffer, 0, compressedSize, uncompressedBuffer, 0, uncompressedSize);
+                                        blocksStream.Write(uncompressedBuffer, 0, uncompressedSize);
+                                    }
+                                    else
+                                    {
+                                        using var lzmaIn = new ReadOnlyMemoryStream(compressedBuffer.AsMemory(0, compressedSize));
+                                        SevenZipHelper.StreamDecompress(lzmaIn, blocksStream, blockInfo.compressedSize, blockInfo.uncompressedSize);
+                                    }
                                 }
                                 else
                                 {
@@ -4444,7 +5005,7 @@ namespace AssetStudio
 
             if (source is SubStream ss)
             {
-                if (ss.SharedHandle != null && !string.IsNullOrEmpty(ss.FilePath))
+                if (ss.SharedHandle != null && !ss.SharedHandle.IsUnpooled && !string.IsNullOrEmpty(ss.FilePath))
                 {
                     pooledClone = new SubStream(new PooledFileHandleStream(ss.FilePath), ss.Offset, ss.Length, syncRoot: null, leaveOpen: false);
                     return true;
