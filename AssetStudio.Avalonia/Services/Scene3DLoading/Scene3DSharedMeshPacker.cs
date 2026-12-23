@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -102,101 +103,125 @@ internal static class Scene3DSharedMeshPacker
         }
 
         int uvStride = mesh.Uv0Stride;
-        bool hasAnyInvalidUv0 = false;
-        if (uvStride != 0)
+        bool[]? finiteUv0 = null;
+        int[]? subMeshOffsets = null;
+        try
         {
-            for (int v = 0; v < vCount; v++)
+            bool hasAnyInvalidUv0 = false;
+            if (uvStride != 0)
             {
-                if (!mesh.HasFiniteUv0(v, uvStride))
+                finiteUv0 = ArrayPool<bool>.Shared.Rent(vCount);
+                for (int v = 0; v < vCount; v++)
                 {
-                    hasAnyInvalidUv0 = true;
-                    break;
+                    bool isFinite = mesh.HasFiniteUv0(v, uvStride);
+                    finiteUv0[v] = isFinite;
+                    if (!isFinite)
+                    {
+                        hasAnyInvalidUv0 = true;
+                    }
                 }
             }
+
+            if (mesh.m_SubMeshes is { Length: > 0 } subMeshes)
+            {
+                subMeshOffsets = ArrayPool<int>.Shared.Rent(subMeshes.Length);
+                int srcCount = mesh.m_Indices.Count;
+                long offsetCursor = 0;
+                for (int s = 0; s < subMeshes.Length; s++)
+                {
+                    subMeshOffsets[s] = (int)Math.Min(offsetCursor, srcCount);
+                    offsetCursor += subMeshes[s].indexCount;
+                }
+            }
+
+            var compactIndices = new List<(int SliceOrdinal, uint[] RawIndices)>(slices.Count);
+            var extendedIndices = new List<(int SliceOrdinal, uint[] RawIndices)>();
+
+            for (int i = 0; i < slices.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var slice = slices[i];
+                int firstSub = slice.Unique.FirstSubMesh;
+                int subCount = slice.Unique.SubMeshCount;
+                bool filterUv = hasAnyInvalidUv0;
+
+                var rawIndices = ExtractMeshSubMeshIndicesForSharedGroup(mesh, firstSub, subCount, vCount, filterUv, finiteUv0, subMeshOffsets);
+                if (rawIndices.Length < 3)
+                {
+                    continue;
+                }
+
+                bool sliceExtended = anyExtendedCandidate && CheckSliceRequiresExtendedStream(
+                    rawIndices,
+                    meshVertexCount,
+                    channels,
+                    colors,
+                    hasColors,
+                    skin,
+                    hasSkin);
+                if (sliceExtended)
+                {
+                    extendedIndices.Add((i, rawIndices));
+                }
+                else
+                {
+                    compactIndices.Add((i, rawIndices));
+                }
+            }
+
+            List<PreparedSharedScene3DShaderMeshGroup>? results = null;
+
+            void TryPackPartition(List<(int SliceOrdinal, uint[] RawIndices)> partition, bool isExtended)
+            {
+                if (partition.Count < 2)
+                {
+                    return;
+                }
+
+                var built = BuildSharedPartitionFromMesh(
+                    mesh,
+                    slices,
+                    partition,
+                    isExtended,
+                    sourceVertices,
+                    posStride,
+                    sourceNormals,
+                    normStride,
+                    hasNormals,
+                    meshVertexCount,
+                    vCount,
+                    tangents,
+                    hasTangents,
+                    colors,
+                    hasColors,
+                    skin,
+                    hasSkin,
+                    channels,
+                    uvStride,
+                    finiteUv0,
+                    cancellationToken);
+                if (built == null)
+                {
+                    return;
+                }
+
+                results ??= new List<PreparedSharedScene3DShaderMeshGroup>(2);
+                results.Add(built);
+                for (int p = 0; p < partition.Count; p++)
+                {
+                    handledSlices[partition[p].SliceOrdinal] = true;
+                }
+            }
+
+            TryPackPartition(compactIndices, isExtended: false);
+            TryPackPartition(extendedIndices, isExtended: true);
+            return results;
         }
-
-        var compactIndices = new List<(int SliceOrdinal, uint[] RawIndices)>(slices.Count);
-        var extendedIndices = new List<(int SliceOrdinal, uint[] RawIndices)>();
-
-        for (int i = 0; i < slices.Count; i++)
+        finally
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var slice = slices[i];
-            int firstSub = slice.Unique.FirstSubMesh;
-            int subCount = slice.Unique.SubMeshCount;
-            bool filterUv = subCount > 0 && mesh.m_SubMeshes is { Length: > 1 }
-                ? uvStride != 0
-                : hasAnyInvalidUv0;
-
-            var rawIndices = ExtractMeshSubMeshIndicesForSharedGroup(mesh, firstSub, subCount, vCount, filterUv, uvStride);
-            if (rawIndices.Length < 3)
-            {
-                continue;
-            }
-
-            bool sliceExtended = anyExtendedCandidate && CheckSliceRequiresExtendedStream(
-                rawIndices,
-                meshVertexCount,
-                channels,
-                colors,
-                hasColors,
-                skin,
-                hasSkin);
-            if (sliceExtended)
-            {
-                extendedIndices.Add((i, rawIndices));
-            }
-            else
-            {
-                compactIndices.Add((i, rawIndices));
-            }
+            if (finiteUv0 != null) ArrayPool<bool>.Shared.Return(finiteUv0);
+            if (subMeshOffsets != null) ArrayPool<int>.Shared.Return(subMeshOffsets);
         }
-
-        List<PreparedSharedScene3DShaderMeshGroup>? results = null;
-
-        void TryPackPartition(List<(int SliceOrdinal, uint[] RawIndices)> partition, bool isExtended)
-        {
-            if (partition.Count < 2)
-            {
-                return;
-            }
-
-            var built = BuildSharedPartitionFromMesh(
-                mesh,
-                slices,
-                partition,
-                isExtended,
-                sourceVertices,
-                posStride,
-                sourceNormals,
-                normStride,
-                hasNormals,
-                meshVertexCount,
-                tangents,
-                hasTangents,
-                colors,
-                hasColors,
-                skin,
-                hasSkin,
-                channels,
-                uvStride,
-                cancellationToken);
-            if (built == null)
-            {
-                return;
-            }
-
-            results ??= new List<PreparedSharedScene3DShaderMeshGroup>(2);
-            results.Add(built);
-            for (int p = 0; p < partition.Count; p++)
-            {
-                handledSlices[partition[p].SliceOrdinal] = true;
-            }
-        }
-
-        TryPackPartition(compactIndices, isExtended: false);
-        TryPackPartition(extendedIndices, isExtended: true);
-        return results;
     }
 
     public static PreparedScene3DShaderMesh ConvertInterleavedToVertices(
@@ -216,77 +241,90 @@ internal static class Scene3DSharedMeshPacker
 
         bool hasUv1 = uv1 != null && uv1.Length >= vertexCount * 2;
 
-        var positions = new NumericsVector3[vertexCount];
-        var normals = new NumericsVector3[vertexCount];
-        var uvs = new NumericsVector2[vertexCount];
-        for (int v = 0; v < vertexCount; v++)
+        var positions = ArrayPool<NumericsVector3>.Shared.Rent(vertexCount);
+        var normals = ArrayPool<NumericsVector3>.Shared.Rent(vertexCount);
+        var uvs = ArrayPool<NumericsVector2>.Shared.Rent(vertexCount);
+        var tan1 = ArrayPool<NumericsVector3>.Shared.Rent(vertexCount);
+        var tan2 = ArrayPool<NumericsVector3>.Shared.Rent(vertexCount);
+        try
         {
-            int o = v * Scene3DMeshGeometryPayload.VertexFloatStride;
-            positions[v] = new NumericsVector3(
-                -interleavedRightHanded[o],
-                interleavedRightHanded[o + 1],
-                interleavedRightHanded[o + 2]);
-            var n = new NumericsVector3(
-                -interleavedRightHanded[o + 3],
-                interleavedRightHanded[o + 4],
-                interleavedRightHanded[o + 5]);
-            float nLenSq = n.LengthSquared();
-            normals[v] = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? n / MathF.Sqrt(nLenSq) : NumericsVector3.UnitY;
-            uvs[v] = new NumericsVector2(
-                interleavedRightHanded[o + 6],
-                interleavedRightHanded[o + 7]);
-        }
-
-        // Synthesize orthogonal UV-space tangents so normal-mapped fallback meshes never collapse to
-        // a degenerate tangent frame parallel to (+/-1, 0, 0) normals.
-        var tan1 = new NumericsVector3[vertexCount];
-        var tan2 = new NumericsVector3[vertexCount];
-        for (int i = 0; i + 2 < indices.Length; i += 3)
-        {
-            uint i0 = indices[i];
-            uint i1 = indices[i + 1];
-            uint i2 = indices[i + 2];
-            if (i0 >= (uint)vertexCount || i1 >= (uint)vertexCount || i2 >= (uint)vertexCount)
+            for (int v = 0; v < vertexCount; v++)
             {
-                continue;
+                int o = v * Scene3DMeshGeometryPayload.VertexFloatStride;
+                positions[v] = new NumericsVector3(
+                    -interleavedRightHanded[o],
+                    interleavedRightHanded[o + 1],
+                    interleavedRightHanded[o + 2]);
+                var n = new NumericsVector3(
+                    -interleavedRightHanded[o + 3],
+                    interleavedRightHanded[o + 4],
+                    interleavedRightHanded[o + 5]);
+                float nLenSq = n.LengthSquared();
+                normals[v] = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? n / MathF.Sqrt(nLenSq) : NumericsVector3.UnitY;
+                uvs[v] = new NumericsVector2(
+                    interleavedRightHanded[o + 6],
+                    interleavedRightHanded[o + 7]);
             }
 
-            if (TryComputeTriangleTangentBasis(
-                positions[i0], positions[i1], positions[i2],
-                uvs[i0], uvs[i1], uvs[i2],
-                InterleavedFallbackTangentProfile.DetEpsilon,
-                out var sDir,
-                out var tDir))
+            // Synthesize orthogonal UV-space tangents so normal-mapped fallback meshes never collapse to
+            // a degenerate tangent frame parallel to (+/-1, 0, 0) normals.
+            Array.Clear(tan1, 0, vertexCount);
+            Array.Clear(tan2, 0, vertexCount);
+            for (int i = 0; i + 2 < indices.Length; i += 3)
             {
-                tan1[i0] += sDir;
-                tan1[i1] += sDir;
-                tan1[i2] += sDir;
-                tan2[i0] += tDir;
-                tan2[i1] += tDir;
-                tan2[i2] += tDir;
+                uint i0 = indices[i];
+                uint i1 = indices[i + 1];
+                uint i2 = indices[i + 2];
+                if (i0 >= (uint)vertexCount || i1 >= (uint)vertexCount || i2 >= (uint)vertexCount)
+                {
+                    continue;
+                }
+
+                if (TryComputeTriangleTangentBasis(
+                    positions[i0], positions[i1], positions[i2],
+                    uvs[i0], uvs[i1], uvs[i2],
+                    InterleavedFallbackTangentProfile.DetEpsilon,
+                    out var sDir,
+                    out var tDir))
+                {
+                    tan1[i0] += sDir;
+                    tan1[i1] += sDir;
+                    tan1[i2] += sDir;
+                    tan2[i0] += tDir;
+                    tan2[i1] += tDir;
+                    tan2[i2] += tDir;
+                }
             }
-        }
 
-        var vertices = new ShaderPreviewRenderer.Vertex[vertexCount];
-        for (int v = 0; v < vertexCount; v++)
+            var vertices = new ShaderPreviewRenderer.Vertex[vertexCount];
+            for (int v = 0; v < vertexCount; v++)
+            {
+                var n = normals[v];
+                var tangent = OrthonormalizeUvSpaceTangent(n, tan1[v], tan2[v], InterleavedFallbackTangentProfile);
+                var uv1Vec = hasUv1
+                    ? new NumericsVector4(uv1![v * 2], uv1[v * 2 + 1], 0f, 0f)
+                    : default;
+
+                vertices[v] = new ShaderPreviewRenderer.Vertex(
+                    new NumericsVector4(positions[v].X, positions[v].Y, positions[v].Z, 1f),
+                    new NumericsVector4(n.X, n.Y, n.Z, 0f),
+                    tangent,
+                    NumericsVector4.One,
+                    new NumericsVector4(uvs[v].X, uvs[v].Y, 0f, 0f),
+                    Uv1: uv1Vec,
+                    BlendWeights: NumericsVector4.UnitX);
+            }
+
+            return new PreparedScene3DShaderMesh(vertices, indices) { HasFullVertexData = false };
+        }
+        finally
         {
-            var n = normals[v];
-            var tangent = OrthonormalizeUvSpaceTangent(n, tan1[v], tan2[v], InterleavedFallbackTangentProfile);
-            var uv1Vec = hasUv1
-                ? new NumericsVector4(uv1![v * 2], uv1[v * 2 + 1], 0f, 0f)
-                : default;
-
-            vertices[v] = new ShaderPreviewRenderer.Vertex(
-                new NumericsVector4(positions[v].X, positions[v].Y, positions[v].Z, 1f),
-                new NumericsVector4(n.X, n.Y, n.Z, 0f),
-                tangent,
-                NumericsVector4.One,
-                new NumericsVector4(uvs[v].X, uvs[v].Y, 0f, 0f),
-                Uv1: uv1Vec,
-                BlendWeights: NumericsVector4.UnitX);
+            ArrayPool<NumericsVector3>.Shared.Return(positions);
+            ArrayPool<NumericsVector3>.Shared.Return(normals);
+            ArrayPool<NumericsVector2>.Shared.Return(uvs);
+            ArrayPool<NumericsVector3>.Shared.Return(tan1);
+            ArrayPool<NumericsVector3>.Shared.Return(tan2);
         }
-
-        return new PreparedScene3DShaderMesh(vertices, indices) { HasFullVertexData = false };
     }
 
     private static PreparedSharedScene3DShaderMeshGroup? BuildSharedPartitionFromMesh(
@@ -300,6 +338,7 @@ internal static class Scene3DSharedMeshPacker
         int normStride,
         bool hasNormals,
         int meshVertexCount,
+        int vCount,
         float[]? tangents,
         bool hasTangents,
         float[]? colors,
@@ -308,6 +347,7 @@ internal static class Scene3DSharedMeshPacker
         bool hasSkin,
         (float[]? Values, int Stride)[] channels,
         int uvStride,
+        bool[]? finiteUv0,
         CancellationToken cancellationToken)
     {
         int minSrc = int.MaxValue;
@@ -330,278 +370,298 @@ internal static class Scene3DSharedMeshPacker
         }
 
         int rangeLen = maxSrc - minSrc + 1;
-        var remap = new int[rangeLen];
-        var ownerSlicePlusOne = new int[rangeLen];
-        int packedVertexCount = 0;
-        bool hasSharedVertices = false;
-
-        for (int p = 0; p < partition.Count; p++)
+        int[]? remap = ArrayPool<int>.Shared.Rent(rangeLen);
+        int[]? ownerSlicePlusOne = ArrayPool<int>.Shared.Rent(rangeLen);
+        int[]? sourceVertexIndices = null;
+        bool[]? validAuthoredTangents = null;
+        int[]? visitedMark = null;
+        try
         {
-            int sliceTag = p + 1;
-            var raw = partition[p].RawIndices;
-            for (int k = 0; k < raw.Length; k++)
+            Array.Clear(remap, 0, rangeLen);
+            int packedVertexCount = 0;
+            bool hasSharedVertices = false;
+
+            for (int p = 0; p < partition.Count; p++)
             {
-                int slot = (int)raw[k] - minSrc;
-                if (remap[slot] == 0)
+                int sliceTag = p + 1;
+                var raw = partition[p].RawIndices;
+                for (int k = 0; k < raw.Length; k++)
                 {
-                    remap[slot] = ++packedVertexCount;
-                    ownerSlicePlusOne[slot] = sliceTag;
-                }
-                else if (ownerSlicePlusOne[slot] != sliceTag)
-                {
-                    hasSharedVertices = true;
-                }
-            }
-        }
-        if (packedVertexCount <= 0)
-        {
-            return null;
-        }
-
-        var sourceVertexIndices = new int[packedVertexCount];
-        var combinedIndices = new uint[totalIndices];
-        var sliceStarts = new int[partition.Count];
-        var sliceCounts = new int[partition.Count];
-        int cursor = 0;
-        for (int p = 0; p < partition.Count; p++)
-        {
-            var raw = partition[p].RawIndices;
-            sliceStarts[p] = cursor;
-            sliceCounts[p] = raw.Length;
-            for (int k = 0; k < raw.Length; k++)
-            {
-                int srcV = (int)raw[k];
-                int packed = remap[srcV - minSrc] - 1;
-                sourceVertexIndices[packed] = srcV;
-                combinedIndices[cursor + k] = (uint)packed;
-            }
-            cursor += raw.Length;
-        }
-
-        var stream0 = new ShaderPreviewRenderer.PositionUv0Vertex[packedVertexCount];
-        var stream1 = new ShaderPreviewRenderer.ShadingVertex[packedVertexCount];
-        var stream2 = isExtended ? new ShaderPreviewRenderer.ExtendedVertex[packedVertexCount] : null;
-        var validAuthoredTangents = hasTangents ? new bool[packedVertexCount] : null;
-        var sliceValidNormals = new int[partition.Count];
-        var sliceMissingTangent = new bool[partition.Count];
-        bool anyMissingTangentGlobal = !hasTangents;
-
-        var (uv0Values, uv0ChStride) = channels[0];
-        var (uv1Values, uv1ChStride) = channels[1];
-
-        for (int v = 0; v < packedVertexCount; v++)
-        {
-            if ((v & 4095) == 0) cancellationToken.ThrowIfCancellationRequested();
-            int srcV = sourceVertexIndices[v];
-            bool validSource = (uint)srcV < (uint)meshVertexCount;
-            int ownerP = ownerSlicePlusOne[srcV - minSrc] - 1;
-
-            int po = srcV * posStride;
-            float vx = sourceVertices[po + 0];
-            float vy = sourceVertices[po + 1];
-            float vz = sourceVertices[po + 2];
-            float rhX = float.IsFinite(vx) ? -vx : 0f;
-            float rhY = float.IsFinite(vy) ? vy : 0f;
-            float rhZ = float.IsFinite(vz) ? vz : 0f;
-            var pos = new NumericsVector3(-rhX, rhY, rhZ);
-
-            float rhNx = 0f, rhNy = 1f, rhNz = 0f;
-            if (hasNormals)
-            {
-                int no = srcV * normStride;
-                float nx = sourceNormals![no + 0];
-                float ny = sourceNormals[no + 1];
-                float nz = sourceNormals[no + 2];
-                if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
-                {
-                    float lenSq = nx * nx + ny * ny + nz * nz;
-                    if (lenSq > 1e-8f)
+                    int slot = (int)raw[k] - minSrc;
+                    if (remap[slot] == 0)
                     {
-                        float invLen = 1f / MathF.Sqrt(lenSq);
-                        rhNx = -nx * invLen;
-                        rhNy = ny * invLen;
-                        rhNz = nz * invLen;
-                        if ((uint)ownerP < (uint)sliceValidNormals.Length)
-                        {
-                            sliceValidNormals[ownerP]++;
-                        }
+                        remap[slot] = ++packedVertexCount;
+                        ownerSlicePlusOne[slot] = sliceTag;
+                    }
+                    else if (ownerSlicePlusOne[slot] != sliceTag)
+                    {
+                        hasSharedVertices = true;
                     }
                 }
             }
-            var normal = new NumericsVector3(-rhNx, rhNy, rhNz);
-
-            var tangent = new NumericsVector4(1f, 0f, 0f, 1f);
-            if (hasTangents && validSource)
-            {
-                int to = srcV * 4;
-                float tx = tangents![to], ty = tangents[to + 1], tz = tangents[to + 2], tw = tangents[to + 3];
-                if (float.IsFinite(tx) && float.IsFinite(ty) && float.IsFinite(tz) && float.IsFinite(tw)
-                    && (tx * tx + ty * ty + tz * tz) > 1e-8f)
-                {
-                    tangent = new NumericsVector4(tx, ty, tz, tw == 0f ? 1f : tw);
-                    validAuthoredTangents![v] = true;
-                }
-                else
-                {
-                    anyMissingTangentGlobal = true;
-                    if ((uint)ownerP < (uint)sliceMissingTangent.Length)
-                    {
-                        sliceMissingTangent[ownerP] = true;
-                    }
-                }
-            }
-            else if ((uint)ownerP < (uint)sliceMissingTangent.Length)
-            {
-                sliceMissingTangent[ownerP] = true;
-            }
-
-            var color = NumericsVector4.One;
-            if (hasColors && validSource)
-            {
-                int co = srcV * 4;
-                float cr = colors![co], cg = colors[co + 1], cb = colors[co + 2], ca = colors[co + 3];
-                if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
-                {
-                    color = new NumericsVector4(cr, cg, cb, ca);
-                }
-            }
-
-            NumericsVector4 uv0 = default;
-            if (uv0Values != null && validSource)
-            {
-                uv0 = ReadSharedUvChannelVector4(uv0Values, uv0ChStride, srcV);
-            }
-            else if (uvStride != 0 && mesh.HasFiniteUv0(srcV, uvStride))
-            {
-                int uo = srcV * uvStride;
-                uv0 = new NumericsVector4(mesh.m_UV0![uo + 0], mesh.m_UV0[uo + 1], 0f, 0f);
-            }
-
-            NumericsVector4 uv1 = uv1Values != null && validSource
-                ? ReadSharedUvChannelVector4(uv1Values, uv1ChStride, srcV)
-                : default;
-
-            stream0[v] = new ShaderPreviewRenderer.PositionUv0Vertex(pos, new NumericsVector2(uv0.X, uv0.Y));
-            stream1[v] = new ShaderPreviewRenderer.ShadingVertex(normal, tangent, ShaderPreviewRenderer.PackColorRgba8(color), new NumericsVector2(uv1.X, uv1.Y));
-
-            if (stream2 != null)
-            {
-                NumericsVector4 uv2 = channels[2].Values != null && validSource ? ReadSharedUvChannelVector4(channels[2].Values!, channels[2].Stride, srcV) : default;
-                NumericsVector4 uv3 = channels[3].Values != null && validSource ? ReadSharedUvChannelVector4(channels[3].Values!, channels[3].Stride, srcV) : default;
-                NumericsVector4 uv4 = channels[4].Values != null && validSource ? ReadSharedUvChannelVector4(channels[4].Values!, channels[4].Stride, srcV) : default;
-                NumericsVector4 uv5 = channels[5].Values != null && validSource ? ReadSharedUvChannelVector4(channels[5].Values!, channels[5].Stride, srcV) : default;
-                NumericsVector4 uv6 = channels[6].Values != null && validSource ? ReadSharedUvChannelVector4(channels[6].Values!, channels[6].Stride, srcV) : default;
-                NumericsVector4 uv7 = channels[7].Values != null && validSource ? ReadSharedUvChannelVector4(channels[7].Values!, channels[7].Stride, srcV) : default;
-
-                ReadSharedSkinAttributes(skin, hasSkin, validSource, srcV, out var weights, out var indicesAsUint, out var indicesAsFloat);
-                ShaderPreviewRenderer.UInt4 boneIndices = indicesAsUint != default
-                    ? new ShaderPreviewRenderer.UInt4(
-                        BitConverter.SingleToUInt32Bits(indicesAsUint.X),
-                        BitConverter.SingleToUInt32Bits(indicesAsUint.Y),
-                        BitConverter.SingleToUInt32Bits(indicesAsUint.Z),
-                        BitConverter.SingleToUInt32Bits(indicesAsUint.W))
-                    : indicesAsFloat != default
-                        ? new ShaderPreviewRenderer.UInt4(
-                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.X)),
-                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Y)),
-                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Z)),
-                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.W)))
-                        : default;
-
-                stream2[v] = new ShaderPreviewRenderer.ExtendedVertex(
-                    color, uv0, uv1, uv2, uv3, uv4, uv5, uv6, uv7, weights, boneIndices);
-            }
-        }
-
-        // If vertices are shared across submeshes and normals or tangents require triangle-based synthesis,
-        // fall back to per-slice packing so seam vertices remain bit-for-bit identical to standalone packing.
-        if (hasSharedVertices)
-        {
-            bool anySliceNeedsNormalSynth = false;
-            if (!hasNormals)
-            {
-                anySliceNeedsNormalSynth = true;
-            }
-            else
-            {
-                for (int p = 0; p < partition.Count; p++)
-                {
-                    if (sliceValidNormals[p] == 0)
-                    {
-                        anySliceNeedsNormalSynth = true;
-                        break;
-                    }
-                }
-            }
-            if (anySliceNeedsNormalSynth || anyMissingTangentGlobal)
+            if (packedVertexCount <= 0)
             {
                 return null;
             }
-        }
 
-        var sliceDescs = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[partition.Count];
-        var visitedMark = new int[packedVertexCount];
-        var uniqueSliceVerts = new List<int>(256);
-
-        for (int p = 0; p < partition.Count; p++)
-        {
-            int mark = p + 1;
-            int start = sliceStarts[p];
-            int count = sliceCounts[p];
-            var sliceSpan = combinedIndices.AsSpan(start, count);
-
-            uniqueSliceVerts.Clear();
-            var localMin = new NumericsVector3(float.PositiveInfinity);
-            var localMax = new NumericsVector3(float.NegativeInfinity);
-            for (int k = 0; k < count; k++)
+            sourceVertexIndices = ArrayPool<int>.Shared.Rent(packedVertexCount);
+            var combinedIndices = new uint[totalIndices];
+            var sliceStarts = new int[partition.Count];
+            var sliceCounts = new int[partition.Count];
+            int cursor = 0;
+            for (int p = 0; p < partition.Count; p++)
             {
-                int vi = (int)sliceSpan[k];
-                if (visitedMark[vi] != mark)
+                var raw = partition[p].RawIndices;
+                sliceStarts[p] = cursor;
+                sliceCounts[p] = raw.Length;
+                for (int k = 0; k < raw.Length; k++)
                 {
-                    visitedMark[vi] = mark;
-                    uniqueSliceVerts.Add(vi);
-                    var pos = stream0[vi].Position;
-                    localMin = NumericsVector3.Min(localMin, pos);
-                    localMax = NumericsVector3.Max(localMax, pos);
+                    int srcV = (int)raw[k];
+                    int packed = remap[srcV - minSrc] - 1;
+                    sourceVertexIndices[packed] = srcV;
+                    combinedIndices[cursor + k] = (uint)packed;
+                }
+                cursor += raw.Length;
+            }
+
+            var stream0 = new ShaderPreviewRenderer.PositionUv0Vertex[packedVertexCount];
+            var stream1 = new ShaderPreviewRenderer.ShadingVertex[packedVertexCount];
+            var stream2 = isExtended ? new ShaderPreviewRenderer.ExtendedVertex[packedVertexCount] : null;
+            if (hasTangents)
+            {
+                validAuthoredTangents = ArrayPool<bool>.Shared.Rent(packedVertexCount);
+                Array.Clear(validAuthoredTangents, 0, packedVertexCount);
+            }
+            var sliceValidNormals = new int[partition.Count];
+            var sliceMissingTangent = new bool[partition.Count];
+            bool anyMissingTangentGlobal = !hasTangents;
+
+            var (uv0Values, uv0ChStride) = channels[0];
+            var (uv1Values, uv1ChStride) = channels[1];
+
+            for (int v = 0; v < packedVertexCount; v++)
+            {
+                if ((v & 4095) == 0) cancellationToken.ThrowIfCancellationRequested();
+                int srcV = sourceVertexIndices[v];
+                bool validSource = (uint)srcV < (uint)meshVertexCount;
+                int ownerP = ownerSlicePlusOne[srcV - minSrc] - 1;
+
+                int po = srcV * posStride;
+                float vx = sourceVertices[po + 0];
+                float vy = sourceVertices[po + 1];
+                float vz = sourceVertices[po + 2];
+                float rhX = float.IsFinite(vx) ? -vx : 0f;
+                float rhY = float.IsFinite(vy) ? vy : 0f;
+                float rhZ = float.IsFinite(vz) ? vz : 0f;
+                var pos = new NumericsVector3(-rhX, rhY, rhZ);
+
+                float rhNx = 0f, rhNy = 1f, rhNz = 0f;
+                if (hasNormals)
+                {
+                    int no = srcV * normStride;
+                    float nx = sourceNormals![no + 0];
+                    float ny = sourceNormals[no + 1];
+                    float nz = sourceNormals[no + 2];
+                    if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
+                    {
+                        float lenSq = nx * nx + ny * ny + nz * nz;
+                        if (lenSq > 1e-8f)
+                        {
+                            float invLen = 1f / MathF.Sqrt(lenSq);
+                            rhNx = -nx * invLen;
+                            rhNy = ny * invLen;
+                            rhNz = nz * invLen;
+                            if ((uint)ownerP < (uint)sliceValidNormals.Length)
+                            {
+                                sliceValidNormals[ownerP]++;
+                            }
+                        }
+                    }
+                }
+                var normal = new NumericsVector3(-rhNx, rhNy, rhNz);
+
+                var tangent = new NumericsVector4(1f, 0f, 0f, 1f);
+                if (hasTangents && validSource)
+                {
+                    int to = srcV * 4;
+                    float tx = tangents![to], ty = tangents[to + 1], tz = tangents[to + 2], tw = tangents[to + 3];
+                    if (float.IsFinite(tx) && float.IsFinite(ty) && float.IsFinite(tz) && float.IsFinite(tw)
+                        && (tx * tx + ty * ty + tz * tz) > 1e-8f)
+                    {
+                        tangent = new NumericsVector4(tx, ty, tz, tw == 0f ? 1f : tw);
+                        validAuthoredTangents![v] = true;
+                    }
+                    else
+                    {
+                        anyMissingTangentGlobal = true;
+                        if ((uint)ownerP < (uint)sliceMissingTangent.Length)
+                        {
+                            sliceMissingTangent[ownerP] = true;
+                        }
+                    }
+                }
+                else if ((uint)ownerP < (uint)sliceMissingTangent.Length)
+                {
+                    sliceMissingTangent[ownerP] = true;
+                }
+
+                var color = NumericsVector4.One;
+                if (hasColors && validSource)
+                {
+                    int co = srcV * 4;
+                    float cr = colors![co], cg = colors[co + 1], cb = colors[co + 2], ca = colors[co + 3];
+                    if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                    {
+                        color = new NumericsVector4(cr, cg, cb, ca);
+                    }
+                }
+
+                NumericsVector4 uv0 = default;
+                if (uv0Values != null && validSource)
+                {
+                    uv0 = ReadSharedUvChannelVector4(uv0Values, uv0ChStride, srcV);
+                }
+                else if (uvStride != 0 && finiteUv0 != null && (uint)srcV < (uint)vCount && finiteUv0[srcV])
+                {
+                    int uo = srcV * uvStride;
+                    uv0 = new NumericsVector4(mesh.m_UV0![uo + 0], mesh.m_UV0[uo + 1], 0f, 0f);
+                }
+
+                NumericsVector4 uv1 = uv1Values != null && validSource
+                    ? ReadSharedUvChannelVector4(uv1Values, uv1ChStride, srcV)
+                    : default;
+
+                stream0[v] = new ShaderPreviewRenderer.PositionUv0Vertex(pos, new NumericsVector2(uv0.X, uv0.Y));
+                stream1[v] = new ShaderPreviewRenderer.ShadingVertex(normal, tangent, ShaderPreviewRenderer.PackColorRgba8(color), new NumericsVector2(uv1.X, uv1.Y));
+
+                if (stream2 != null)
+                {
+                    NumericsVector4 uv2 = channels[2].Values != null && validSource ? ReadSharedUvChannelVector4(channels[2].Values!, channels[2].Stride, srcV) : default;
+                    NumericsVector4 uv3 = channels[3].Values != null && validSource ? ReadSharedUvChannelVector4(channels[3].Values!, channels[3].Stride, srcV) : default;
+                    NumericsVector4 uv4 = channels[4].Values != null && validSource ? ReadSharedUvChannelVector4(channels[4].Values!, channels[4].Stride, srcV) : default;
+                    NumericsVector4 uv5 = channels[5].Values != null && validSource ? ReadSharedUvChannelVector4(channels[5].Values!, channels[5].Stride, srcV) : default;
+                    NumericsVector4 uv6 = channels[6].Values != null && validSource ? ReadSharedUvChannelVector4(channels[6].Values!, channels[6].Stride, srcV) : default;
+                    NumericsVector4 uv7 = channels[7].Values != null && validSource ? ReadSharedUvChannelVector4(channels[7].Values!, channels[7].Stride, srcV) : default;
+
+                    ReadSharedSkinAttributes(skin, hasSkin, validSource, srcV, out var weights, out var indicesAsUint, out var indicesAsFloat);
+                    ShaderPreviewRenderer.UInt4 boneIndices = indicesAsUint != default
+                        ? new ShaderPreviewRenderer.UInt4(
+                            BitConverter.SingleToUInt32Bits(indicesAsUint.X),
+                            BitConverter.SingleToUInt32Bits(indicesAsUint.Y),
+                            BitConverter.SingleToUInt32Bits(indicesAsUint.Z),
+                            BitConverter.SingleToUInt32Bits(indicesAsUint.W))
+                        : indicesAsFloat != default
+                            ? new ShaderPreviewRenderer.UInt4(
+                                (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.X)),
+                                (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Y)),
+                                (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Z)),
+                                (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.W)))
+                            : default;
+
+                    stream2[v] = new ShaderPreviewRenderer.ExtendedVertex(
+                        color, uv0, uv1, uv2, uv3, uv4, uv5, uv6, uv7, weights, boneIndices);
                 }
             }
-            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+
+            // If vertices are shared across submeshes and normals or tangents require triangle-based synthesis,
+            // fall back to per-slice packing so seam vertices remain bit-for-bit identical to standalone packing.
+            if (hasSharedVertices)
             {
-                localMin = new NumericsVector3(-0.5f);
-                localMax = new NumericsVector3(0.5f);
+                bool anySliceNeedsNormalSynth = false;
+                if (!hasNormals)
+                {
+                    anySliceNeedsNormalSynth = true;
+                }
+                else
+                {
+                    for (int p = 0; p < partition.Count; p++)
+                    {
+                        if (sliceValidNormals[p] == 0)
+                        {
+                            anySliceNeedsNormalSynth = true;
+                            break;
+                        }
+                    }
+                }
+                if (anySliceNeedsNormalSynth || anyMissingTangentGlobal)
+                {
+                    return null;
+                }
             }
 
-            if (sliceValidNormals[p] == 0)
+            var sliceDescs = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[partition.Count];
+            visitedMark = ArrayPool<int>.Shared.Rent(packedVertexCount);
+            Array.Clear(visitedMark, 0, packedVertexCount);
+            var uniqueSliceVerts = new List<int>(256);
+
+            for (int p = 0; p < partition.Count; p++)
             {
-                ComputeSmoothNormalsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts);
-            }
-            else
-            {
-                EnsureTriangleWindingMatchesVertexNormalsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts, packedVertexCount);
+                int mark = p + 1;
+                int start = sliceStarts[p];
+                int count = sliceCounts[p];
+                var sliceSpan = combinedIndices.AsSpan(start, count);
+
+                uniqueSliceVerts.Clear();
+                var localMin = new NumericsVector3(float.PositiveInfinity);
+                var localMax = new NumericsVector3(float.NegativeInfinity);
+                for (int k = 0; k < count; k++)
+                {
+                    int vi = (int)sliceSpan[k];
+                    if (visitedMark[vi] != mark)
+                    {
+                        visitedMark[vi] = mark;
+                        uniqueSliceVerts.Add(vi);
+                        var pos = stream0[vi].Position;
+                        localMin = NumericsVector3.Min(localMin, pos);
+                        localMax = NumericsVector3.Max(localMax, pos);
+                    }
+                }
+                if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+                {
+                    localMin = new NumericsVector3(-0.5f);
+                    localMax = new NumericsVector3(0.5f);
+                }
+
+                if (sliceValidNormals[p] == 0)
+                {
+                    ComputeSmoothNormalsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts);
+                }
+                else
+                {
+                    EnsureTriangleWindingMatchesVertexNormalsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts, packedVertexCount);
+                }
+
+                if (sliceMissingTangent[p])
+                {
+                    SynthesizeUvSpaceTangentsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts, validAuthoredTangents);
+                }
+
+                var batchSlice = allSlices[partition[p].SliceOrdinal];
+                sliceDescs[p] = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
+                    MeshKey: batchSlice.MeshIndex,
+                    StartIndex: start,
+                    IndexCount: count,
+                    LocalMin: localMin,
+                    LocalMax: localMax);
             }
 
-            if (sliceMissingTangent[p])
-            {
-                SynthesizeUvSpaceTangentsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts, validAuthoredTangents);
-            }
-
-            var batchSlice = allSlices[partition[p].SliceOrdinal];
-            sliceDescs[p] = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
-                MeshKey: batchSlice.MeshIndex,
-                StartIndex: start,
-                IndexCount: count,
-                LocalMin: localMin,
-                LocalMax: localMax);
+            return new PreparedSharedScene3DShaderMeshGroup(
+                stream0,
+                stream1,
+                stream2,
+                combinedIndices,
+                packedVertexCount,
+                totalIndices,
+                sliceDescs);
         }
-
-        return new PreparedSharedScene3DShaderMeshGroup(
-            stream0,
-            stream1,
-            stream2,
-            combinedIndices,
-            packedVertexCount,
-            totalIndices,
-            sliceDescs);
+        finally
+        {
+            if (remap != null) ArrayPool<int>.Shared.Return(remap);
+            if (ownerSlicePlusOne != null) ArrayPool<int>.Shared.Return(ownerSlicePlusOne);
+            if (sourceVertexIndices != null) ArrayPool<int>.Shared.Return(sourceVertexIndices);
+            if (validAuthoredTangents != null) ArrayPool<bool>.Shared.Return(validAuthoredTangents);
+            if (visitedMark != null) ArrayPool<int>.Shared.Return(visitedMark);
+        }
     }
 
     private static uint[] ExtractMeshSubMeshIndicesForSharedGroup(
@@ -610,7 +670,8 @@ internal static class Scene3DSharedMeshPacker
         int subMeshCount,
         int vertexCount,
         bool filterNonFiniteUv0,
-        int uvStride)
+        bool[]? finiteUv0,
+        int[]? subMeshOffsets)
     {
         var src = mesh.m_Indices;
         if (src == null || src.Count < 3)
@@ -619,26 +680,31 @@ internal static class Scene3DSharedMeshPacker
         }
 
         bool IsValidVertex(ulong idx) =>
-            idx < (ulong)vertexCount && (!filterNonFiniteUv0 || mesh.HasFiniteUv0((int)idx, uvStride));
+            idx < (ulong)vertexCount && (!filterNonFiniteUv0 || finiteUv0![(int)idx]);
 
-        if (mesh.m_SubMeshes is { Length: > 0 })
+        if (mesh.m_SubMeshes is { Length: > 0 } subMeshes)
         {
             int startSub = subMeshCount > 0 ? Math.Max(0, firstSubMesh) : 0;
-            if (subMeshCount > 0 && startSub >= mesh.m_SubMeshes.Length)
+            if (subMeshCount > 0 && startSub >= subMeshes.Length)
             {
                 return Array.Empty<uint>();
             }
             int endSub = subMeshCount > 0
-                ? Math.Min(mesh.m_SubMeshes.Length, startSub + subMeshCount)
-                : mesh.m_SubMeshes.Length;
+                ? Math.Min(subMeshes.Length, startSub + subMeshCount)
+                : subMeshes.Length;
 
-            int indexCursor = 0;
-            var sliced = new List<uint>(subMeshCount > 0 ? Math.Min(src.Count, 1024) : src.Count);
-            for (int s = 0; s < endSub; s++)
+            long estimatedCount = 0;
+            for (int s = startSub; s < endSub; s++)
             {
-                int count = (int)mesh.m_SubMeshes[s].indexCount;
-                uint baseV = mesh.m_SubMeshes[s].baseVertex;
-                if (s >= startSub && count >= 3)
+                estimatedCount += subMeshes[s].indexCount;
+            }
+            int indexCursor = subMeshOffsets != null ? subMeshOffsets[startSub] : 0;
+            var sliced = new List<uint>((int)Math.Min(src.Count, estimatedCount));
+            for (int s = startSub; s < endSub; s++)
+            {
+                int count = (int)subMeshes[s].indexCount;
+                uint baseV = subMeshes[s].baseVertex;
+                if (count >= 3)
                 {
                     int limit = Math.Min(src.Count, indexCursor + count);
                     for (int i = indexCursor; i + 2 < limit; i += 3)
@@ -819,48 +885,71 @@ internal static class Scene3DSharedMeshPacker
         ReadOnlySpan<uint> indices,
         List<int> sliceVerts)
     {
+        if (sliceVerts.Count == 0)
+        {
+            return;
+        }
+
+        int minV = int.MaxValue;
+        int maxV = int.MinValue;
         for (int k = 0; k < sliceVerts.Count; k++)
         {
             int v = sliceVerts[k];
-            stream1[v] = stream1[v] with { Normal = NumericsVector3.Zero };
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
         }
 
-        for (int i = 0; i + 2 < indices.Length; i += 3)
+        int spanLen = maxV - minV + 1;
+        var normalAccum = ArrayPool<NumericsVector3>.Shared.Rent(spanLen);
+        try
         {
-            int ia = (int)indices[i];
-            int ib = (int)indices[i + 1];
-            int ic = (int)indices[i + 2];
+            for (int k = 0; k < sliceVerts.Count; k++)
+            {
+                normalAccum[sliceVerts[k] - minV] = default;
+            }
 
-            var pa = stream0[ia].Position;
-            var pb = stream0[ib].Position;
-            var pc = stream0[ic].Position;
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                int ia = (int)indices[i];
+                int ib = (int)indices[i + 1];
+                int ic = (int)indices[i + 2];
 
-            float ax = -pa.X, ay = pa.Y, az = pa.Z;
-            float bx = -pb.X, by = pb.Y, bz = pb.Z;
-            float cx = -pc.X, cy = pc.Y, cz = pc.Z;
+                var pa = stream0[ia].Position;
+                var pb = stream0[ib].Position;
+                var pc = stream0[ic].Position;
 
-            float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-            float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+                float ax = -pa.X, ay = pa.Y, az = pa.Z;
+                float bx = -pb.X, by = pb.Y, bz = pb.Z;
+                float cx = -pc.X, cy = pc.Y, cz = pc.Z;
 
-            var faceNormal = new NumericsVector3(
-                e1y * e2z - e1z * e2y,
-                e1z * e2x - e1x * e2z,
-                e1x * e2y - e1y * e2x);
+                float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+                float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
 
-            stream1[ia] = stream1[ia] with { Normal = stream1[ia].Normal + faceNormal };
-            stream1[ib] = stream1[ib] with { Normal = stream1[ib].Normal + faceNormal };
-            stream1[ic] = stream1[ic] with { Normal = stream1[ic].Normal + faceNormal };
+                var faceNormal = new NumericsVector3(
+                    e1y * e2z - e1z * e2y,
+                    e1z * e2x - e1x * e2z,
+                    e1x * e2y - e1y * e2x);
+
+                normalAccum[ia - minV] += faceNormal;
+                normalAccum[ib - minV] += faceNormal;
+                normalAccum[ic - minV] += faceNormal;
+            }
+
+            for (int k = 0; k < sliceVerts.Count; k++)
+            {
+                int v = sliceVerts[k];
+                var n = normalAccum[v - minV];
+                float len = MathF.Sqrt(n.X * n.X + n.Y * n.Y + n.Z * n.Z);
+                var unityNormal = len > 1e-6f
+                    ? new NumericsVector3(-(n.X / len), n.Y / len, n.Z / len)
+                    : new NumericsVector3(-0f, 1f, 0f);
+                ref var sv = ref stream1[v];
+                sv = new ShaderPreviewRenderer.ShadingVertex(unityNormal, sv.Tangent, sv.ColorRgba8, sv.Uv1, sv.Padding);
+            }
         }
-
-        for (int k = 0; k < sliceVerts.Count; k++)
+        finally
         {
-            int v = sliceVerts[k];
-            var n = stream1[v].Normal;
-            float len = MathF.Sqrt(n.X * n.X + n.Y * n.Y + n.Z * n.Z);
-            var unityNormal = len > 1e-6f
-                ? new NumericsVector3(-(n.X / len), n.Y / len, n.Z / len)
-                : new NumericsVector3(-0f, 1f, 0f);
-            stream1[v] = stream1[v] with { Normal = unityNormal };
+            ArrayPool<NumericsVector3>.Shared.Return(normalAccum);
         }
     }
 
@@ -1008,45 +1097,60 @@ internal static class Scene3DSharedMeshPacker
         }
 
         int spanLen = maxV - minV + 1;
-        var tan1 = new NumericsVector3[spanLen];
-        var tan2 = new NumericsVector3[spanLen];
-
-        for (int i = 0; i + 2 < indices.Length; i += 3)
+        var tan1 = ArrayPool<NumericsVector3>.Shared.Rent(spanLen);
+        var tan2 = ArrayPool<NumericsVector3>.Shared.Rent(spanLen);
+        try
         {
-            int i0 = (int)indices[i];
-            int i1 = (int)indices[i + 1];
-            int i2 = (int)indices[i + 2];
-
-            if (TryComputeTriangleTangentBasis(
-                stream0[i0].Position, stream0[i1].Position, stream0[i2].Position,
-                stream0[i0].Uv0, stream0[i1].Uv0, stream0[i2].Uv0,
-                SharedSplitTangentProfile.DetEpsilon,
-                out var sdir,
-                out var tdir))
+            for (int k = 0; k < sliceVerts.Count; k++)
             {
-                tan1[i0 - minV] += sdir;
-                tan1[i1 - minV] += sdir;
-                tan1[i2 - minV] += sdir;
-                tan2[i0 - minV] += tdir;
-                tan2[i1 - minV] += tdir;
-                tan2[i2 - minV] += tdir;
+                int slot = sliceVerts[k] - minV;
+                tan1[slot] = default;
+                tan2[slot] = default;
+            }
+
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                int i0 = (int)indices[i];
+                int i1 = (int)indices[i + 1];
+                int i2 = (int)indices[i + 2];
+
+                if (TryComputeTriangleTangentBasis(
+                    stream0[i0].Position, stream0[i1].Position, stream0[i2].Position,
+                    stream0[i0].Uv0, stream0[i1].Uv0, stream0[i2].Uv0,
+                    SharedSplitTangentProfile.DetEpsilon,
+                    out var sdir,
+                    out var tdir))
+                {
+                    tan1[i0 - minV] += sdir;
+                    tan1[i1 - minV] += sdir;
+                    tan1[i2 - minV] += sdir;
+                    tan2[i0 - minV] += tdir;
+                    tan2[i1 - minV] += tdir;
+                    tan2[i2 - minV] += tdir;
+                }
+            }
+
+            for (int k = 0; k < sliceVerts.Count; k++)
+            {
+                int v = sliceVerts[k];
+                if (preserveAuthored != null && preserveAuthored[v])
+                {
+                    continue;
+                }
+
+                ref var sv = ref stream1[v];
+                var synthesized = OrthonormalizeUvSpaceTangent(
+                    sv.Normal,
+                    tan1[v - minV],
+                    tan2[v - minV],
+                    SharedSplitTangentProfile);
+                sv = new ShaderPreviewRenderer.ShadingVertex(sv.Normal, synthesized, sv.ColorRgba8, sv.Uv1, sv.Padding);
             }
         }
-
-        for (int k = 0; k < sliceVerts.Count; k++)
+        finally
         {
-            int v = sliceVerts[k];
-            if (preserveAuthored != null && preserveAuthored[v])
-            {
-                continue;
-            }
-
-            var synthesized = OrthonormalizeUvSpaceTangent(
-                stream1[v].Normal,
-                tan1[v - minV],
-                tan2[v - minV],
-                SharedSplitTangentProfile);
-            stream1[v] = stream1[v] with { Tangent = synthesized };
+            ArrayPool<NumericsVector3>.Shared.Return(tan1);
+            ArrayPool<NumericsVector3>.Shared.Return(tan2);
         }
     }
 

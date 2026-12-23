@@ -366,11 +366,13 @@ namespace AssetStudio.Avalonia
                 previewMaterialMode = false;
                 materialTintOverrides = null;
                 keepExistingTextures = false;
+                normalRebindForcedKeepTextures = false;
                 ClearPendingTextureUploads();
             }
             else
             {
                 keepExistingTextures = true;
+                normalRebindForcedKeepTextures = false;
             }
         }
 

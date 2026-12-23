@@ -12,8 +12,9 @@ internal sealed class SceneUniqueGpuMesh
     public int ElementEbo;
     public int VertexCount;
     public int IndexCount;
-    public int WireframeEbo { get; init; }
-    public int WireframeIndexCount { get; init; }
+    public int WireframeEbo { get; internal set; }
+    public int WireframeIndexCount { get; internal set; }
+    internal int[]? WireframeSourceIndices;
     public int DebugAttrVbo;
     public Scene3DMeshDebugMode DebugAttrMode;
     public bool DebugAttrPopulated;
@@ -84,6 +85,7 @@ internal sealed class SceneGlMeshStore
         if (mesh.VertexVbo != 0) GL.DeleteBuffer(mesh.VertexVbo);
         if (mesh.ElementEbo != 0) GL.DeleteBuffer(mesh.ElementEbo);
         if (mesh.WireframeEbo != 0) GL.DeleteBuffer(mesh.WireframeEbo);
+        mesh.WireframeSourceIndices = null;
         if (mesh.DebugAttrVbo != 0) GL.DeleteBuffer(mesh.DebugAttrVbo);
     }
 
@@ -129,7 +131,7 @@ internal sealed class SceneGlMeshStore
 
     internal SceneUniqueGpuMesh Create(float[] interleavedPosNormUv, int[] indices, bool isGles)
     {
-        int meshVao = 0, vbo = 0, ebo = 0, wireframeEbo = 0;
+        int meshVao = 0, vbo = 0, ebo = 0;
         try
         {
             meshVao = GL.GenVertexArray();
@@ -148,20 +150,6 @@ internal sealed class SceneGlMeshStore
             ebo = GL.GenBuffer();
             GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
             GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(indices.Length * sizeof(int)), indices, BufferUsageHint.StaticDraw);
-
-            int wireframeIndexCount = 0;
-            if (isGles && indices.Length >= 3)
-            {
-                var lineIndices = BuildTriangleEdgeLineIndices(indices);
-                if (lineIndices.Length >= 2)
-                {
-                    wireframeEbo = GL.GenBuffer();
-                    GL.BindBuffer(BufferTarget.ElementArrayBuffer, wireframeEbo);
-                    GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(lineIndices.Length * sizeof(int)), lineIndices, BufferUsageHint.StaticDraw);
-                    wireframeIndexCount = lineIndices.Length;
-                    GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
-                }
-            }
 
             // Enable per-instance attribute slots (4..11) on this VAO with divisor = 1
             GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
@@ -192,8 +180,7 @@ internal sealed class SceneGlMeshStore
                 ElementEbo = ebo,
                 VertexCount = interleavedPosNormUv.Length / SceneVertexFloatStride,
                 IndexCount = indices.Length,
-                WireframeEbo = wireframeEbo,
-                WireframeIndexCount = wireframeIndexCount
+                WireframeSourceIndices = isGles && indices.Length >= 3 ? indices : null
             };
         }
         catch
@@ -201,7 +188,6 @@ internal sealed class SceneGlMeshStore
             if (meshVao != 0) GL.DeleteVertexArray(meshVao);
             if (vbo != 0) GL.DeleteBuffer(vbo);
             if (ebo != 0) GL.DeleteBuffer(ebo);
-            if (wireframeEbo != 0) GL.DeleteBuffer(wireframeEbo);
             throw;
         }
         finally
@@ -214,6 +200,10 @@ internal sealed class SceneGlMeshStore
     internal void Draw(SceneUniqueGpuMesh gpuMesh, int baseInstance, int instanceCount, bool drawLines, bool supportsBaseInstanceDraw)
     {
         GL.BindVertexArray(gpuMesh.Vao);
+        if (drawLines && gpuMesh.WireframeEbo == 0 && gpuMesh.WireframeSourceIndices != null)
+        {
+            EnsureWireframeEbo(gpuMesh);
+        }
         bool useWireframeLines = drawLines && gpuMesh.WireframeEbo != 0 && gpuMesh.WireframeIndexCount >= 2;
         PrimitiveType primitiveType = useWireframeLines ? PrimitiveType.Lines : PrimitiveType.Triangles;
         int drawCount = useWireframeLines ? gpuMesh.WireframeIndexCount : gpuMesh.IndexCount;
@@ -259,14 +249,51 @@ internal sealed class SceneGlMeshStore
         }
     }
 
-    internal static int[] BuildTriangleEdgeLineIndices(int[]? triangleIndices)
+    private static void EnsureWireframeEbo(SceneUniqueGpuMesh gpuMesh)
     {
-        if (triangleIndices == null || triangleIndices.Length < 3)
+        var sourceIndices = gpuMesh.WireframeSourceIndices;
+        gpuMesh.WireframeSourceIndices = null;
+        if (gpuMesh.WireframeEbo != 0 || sourceIndices == null || sourceIndices.Length < 3)
+        {
+            return;
+        }
+
+        var lineIndices = BuildTriangleEdgeLineIndices(sourceIndices);
+        if (lineIndices.Length < 2)
+        {
+            return;
+        }
+
+        int wireframeEbo = 0;
+        try
+        {
+            wireframeEbo = GL.GenBuffer();
+            GL.BindBuffer(BufferTarget.ElementArrayBuffer, wireframeEbo);
+            GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(lineIndices.Length * sizeof(int)), lineIndices, BufferUsageHint.StaticDraw);
+            gpuMesh.WireframeEbo = wireframeEbo;
+            gpuMesh.WireframeIndexCount = lineIndices.Length;
+            wireframeEbo = 0;
+        }
+        finally
+        {
+            if (wireframeEbo != 0)
+            {
+                GL.DeleteBuffer(wireframeEbo);
+            }
+            GL.BindBuffer(BufferTarget.ElementArrayBuffer, gpuMesh.ElementEbo);
+        }
+    }
+
+    internal static int[] BuildTriangleEdgeLineIndices(int[]? triangleIndices)
+        => triangleIndices == null ? Array.Empty<int>() : BuildTriangleEdgeLineIndices(triangleIndices.AsSpan());
+
+    internal static int[] BuildTriangleEdgeLineIndices(ReadOnlySpan<int> triangleIndices)
+    {
+        int triCount = triangleIndices.Length / 3;
+        if (triCount <= 0)
         {
             return Array.Empty<int>();
         }
-
-        int triCount = triangleIndices.Length / 3;
         var lineIndices = new int[triCount * 6];
         int dst = 0;
         int limit = triCount * 3;

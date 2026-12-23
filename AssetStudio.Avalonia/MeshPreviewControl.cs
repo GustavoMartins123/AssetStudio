@@ -78,6 +78,13 @@ namespace AssetStudio.Avalonia
         // VBO / VAO state
         private int vao;
         private int vaoWireframe;
+        private int normalRebindVao;
+        private bool normalRebindForcedKeepTextures;
+        private Vector3[]? vaoVertexDataRef;
+        private int[]? vaoIndiceDataRef;
+        private Vector4[]? vaoColorDataRef;
+        private Vector2[]? vaoUvDataRef;
+        private Vector3[]? vboNormalDataRef;
         private readonly List<int> vbos = new List<int>();
 
         // Mesh geometry buffers
@@ -236,8 +243,22 @@ namespace AssetStudio.Avalonia
             get => normalMode;
             set
             {
+                if (normalMode == value)
+                {
+                    return;
+                }
+
                 normalMode = value;
-                vao = 0;
+                if (vao != 0)
+                {
+                    normalRebindVao = vao;
+                    if (!keepExistingTextures)
+                    {
+                        keepExistingTextures = true;
+                        normalRebindForcedKeepTextures = true;
+                    }
+                    vao = 0;
+                }
                 RequestNextFrameRendering();
             }
         }
@@ -367,6 +388,7 @@ namespace AssetStudio.Avalonia
             meshGroupPreviewSourceSubMeshTextureMap = null;
             previewSubMeshIndexCounts = null;
             keepExistingTextures = false;
+            normalRebindForcedKeepTextures = false;
             ClearPendingTextureUploads();
         }
     }

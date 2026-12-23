@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Viewport;
 using Avalonia.OpenGL;
 using OpenTK;
 using OpenTK.Graphics.OpenGL;
@@ -695,6 +696,17 @@ void main()
                 ReleaseSharedOpenGlViewport();
                 DisposeD3D11AngleInterop();
                 vao = 0;
+                normalRebindVao = 0;
+                if (normalRebindForcedKeepTextures)
+                {
+                    keepExistingTextures = false;
+                    normalRebindForcedKeepTextures = false;
+                }
+                vaoVertexDataRef = null;
+                vaoIndiceDataRef = null;
+                vaoColorDataRef = null;
+                vaoUvDataRef = null;
+                vboNormalDataRef = null;
                 vaoWireframe = 0;
                 vaoSkeleton = 0;
                 vboSkeleton = 0;
@@ -941,7 +953,7 @@ void main()
 
             try { DisposeVulkanZeroCopyInterop(); } catch { }
             try { DeleteMaterialShaderFrame(); } catch { materialShaderFramebuffer = 0; materialShaderTexture = 0; uploadedMaterialShaderFrame = null; }
-            try { CleanupBuffers(); } catch { vao = vaoWireframe = vaoSkeleton = vboSkeleton = vboPosition = vboNormal = 0; vbos.Clear(); }
+            try { CleanupBuffers(); } catch { vao = normalRebindVao = vaoWireframe = vaoSkeleton = vboSkeleton = vboPosition = vboNormal = 0; keepExistingTextures = false; normalRebindForcedKeepTextures = false; vaoVertexDataRef = null; vaoIndiceDataRef = null; vaoColorDataRef = null; vaoUvDataRef = null; vboNormalDataRef = null; vbos.Clear(); }
             try { DeleteProgramIfCreated(ref pgmID); } catch { pgmID = 0; }
             try { DeleteProgramIfCreated(ref pgmColorID); } catch { pgmColorID = 0; }
             try { DeleteProgramIfCreated(ref pgmBlackID); } catch { pgmBlackID = 0; }
@@ -1079,32 +1091,7 @@ void main()
         }
 
         internal static int[] BuildWireframeLineIndices(ReadOnlySpan<int> triangleIndices)
-        {
-            int triangleCount = triangleIndices.Length / 3;
-            if (triangleCount <= 0)
-            {
-                return Array.Empty<int>();
-            }
-
-            int[] lineIndices = new int[triangleCount * 6];
-            int dst = 0;
-            int limit = triangleCount * 3;
-            for (int i = 0; i < limit; i += 3)
-            {
-                int i0 = triangleIndices[i];
-                int i1 = triangleIndices[i + 1];
-                int i2 = triangleIndices[i + 2];
-                lineIndices[dst] = i0;
-                lineIndices[dst + 1] = i1;
-                lineIndices[dst + 2] = i1;
-                lineIndices[dst + 3] = i2;
-                lineIndices[dst + 4] = i2;
-                lineIndices[dst + 5] = i0;
-                dst += 6;
-            }
-
-            return lineIndices;
-        }
+            => SceneGlMeshStore.BuildTriangleEdgeLineIndices(triangleIndices);
 
         private void BindSolidAttribsAndEBO()
         {
@@ -1132,10 +1119,12 @@ void main()
             if (activeNormals != null)
             {
                 CreateVBO(out vboNormal, activeNormals, LocationNormal, isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                vboNormalDataRef = activeNormals;
             }
             else
             {
                 vboNormal = 0;
+                vboNormalDataRef = null;
             }
 
             if (colorData != null)
@@ -1149,7 +1138,69 @@ void main()
             }
 
             CreateEBO(out _, indiceData);
+            vaoVertexDataRef = vertexData;
+            vaoIndiceDataRef = indiceData;
+            vaoColorDataRef = colorData;
+            vaoUvDataRef = uvData;
             GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+        }
+
+        private void RebindNormalAttribute()
+        {
+            if (vao == 0)
+            {
+                return;
+            }
+
+            var activeNormals = normalMode == 0
+                ? (normalData ?? normal2Data)
+                : (normal2Data ?? normalData);
+
+            GL.BindVertexArray(vao);
+            if (activeNormals != null)
+            {
+                if (vboNormal != 0)
+                {
+                    if (isAvatarMode || !ReferenceEquals(vboNormalDataRef, activeNormals))
+                    {
+                        GL.BindBuffer(BufferTarget.ArrayBuffer, vboNormal);
+                        GL.BufferData(
+                            BufferTarget.ArrayBuffer,
+                            (IntPtr)(activeNormals.Length * 12),
+                            activeNormals,
+                            isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                        GL.VertexAttribPointer(LocationNormal, 3, VertexAttribPointerType.Float, false, 0, 0);
+                        vboNormalDataRef = activeNormals;
+                        _trackedVaoNormal = 0;
+                        _trackedVboNormal = 0;
+                        _vboNormalCapacityBytes = 0;
+                    }
+                    GL.EnableVertexAttribArray(LocationNormal);
+                }
+                else
+                {
+                    CreateVBO(
+                        out vboNormal,
+                        activeNormals,
+                        LocationNormal,
+                        isAvatarMode ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                    vboNormalDataRef = activeNormals;
+                    _trackedVaoNormal = 0;
+                    _trackedVboNormal = 0;
+                    _vboNormalCapacityBytes = 0;
+                }
+            }
+            else if (vboNormal != 0)
+            {
+                GL.DisableVertexAttribArray(LocationNormal);
+                vboNormalDataRef = null;
+                _trackedVaoNormal = 0;
+                _trackedVboNormal = 0;
+                _vboNormalCapacityBytes = 0;
+            }
+
+            GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+            GL.BindVertexArray(0);
         }
 
         private void EnsureWireframeVAO()
@@ -1177,6 +1228,28 @@ void main()
 
         private void CreateVAO()
         {
+            if (normalRebindVao != 0)
+            {
+                int candidateVao = normalRebindVao;
+                normalRebindVao = 0;
+                bool canReuse = ReferenceEquals(vaoVertexDataRef, vertexData)
+                    && ReferenceEquals(vaoIndiceDataRef, indiceData)
+                    && ReferenceEquals(vaoColorDataRef, colorData)
+                    && ReferenceEquals(vaoUvDataRef, uvData);
+                if (normalRebindForcedKeepTextures)
+                {
+                    keepExistingTextures = false;
+                    normalRebindForcedKeepTextures = false;
+                }
+
+                vao = candidateVao;
+                if (canReuse)
+                {
+                    RebindNormalAttribute();
+                    return;
+                }
+            }
+
             CleanupBuffers(isAvatarMode);
 
             GL.GenVertexArrays(1, out vao);
@@ -1184,25 +1257,41 @@ void main()
             BindSolidAttribsAndEBO();
             GL.BindVertexArray(0);
 
-            // Wireframe VAO is built lazily only when wireframe/avatar mode actually renders it.
             if (ShouldCreateWireframeVao(isAvatarMode, wireFrameMode))
             {
                 EnsureWireframeVAO();
             }
 
             Vector3[]? localSkeletonVerts = null;
+            int uploadingSkeletonSlot = -1;
             lock (skeletonLock)
             {
                 if (pendingSkeletonVertices != null)
                 {
                     localSkeletonVerts = pendingSkeletonVertices;
                     pendingSkeletonVertices = null;
+                    uploadingSkeletonSlot = _skeletonPendingSlot;
+                    _skeletonPendingSlot = -1;
+                    _skeletonUploadingSlot = uploadingSkeletonSlot;
                 }
             }
 
             if (localSkeletonVerts != null)
             {
-                CreateSkeletonVAO(localSkeletonVerts);
+                try
+                {
+                    CreateSkeletonVAO(localSkeletonVerts);
+                }
+                finally
+                {
+                    lock (skeletonLock)
+                    {
+                        if (_skeletonUploadingSlot == uploadingSkeletonSlot)
+                        {
+                            _skeletonUploadingSlot = -1;
+                        }
+                    }
+                }
             }
         }
 
@@ -1219,6 +1308,7 @@ void main()
                 vbos.Remove(vboSkeleton);
                 vboSkeleton = 0;
             }
+            ResetDynamicSkeletonVboCapacityTracking();
 
             if (vertices.Length == 0)
             {
@@ -1245,6 +1335,21 @@ void main()
                 GL.DeleteVertexArrays(1, ref vao);
                 vao = 0;
             }
+            if (normalRebindVao != 0)
+            {
+                GL.DeleteVertexArrays(1, ref normalRebindVao);
+                normalRebindVao = 0;
+            }
+            if (normalRebindForcedKeepTextures)
+            {
+                keepExistingTextures = false;
+                normalRebindForcedKeepTextures = false;
+            }
+            vaoVertexDataRef = null;
+            vaoIndiceDataRef = null;
+            vaoColorDataRef = null;
+            vaoUvDataRef = null;
+            vboNormalDataRef = null;
             if (vaoWireframe != 0)
             {
                 GL.DeleteVertexArrays(1, ref vaoWireframe);
@@ -1287,6 +1392,7 @@ void main()
             }
             vboPosition = 0;
             vboNormal = 0;
+            ResetDynamicVboCapacityTracking();
         }
 
         private sealed class AvaloniaBindingsContext : IBindingsContext
