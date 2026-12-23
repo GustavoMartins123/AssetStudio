@@ -929,6 +929,66 @@ public sealed class FileIoAndStreamingOptimizationTests
     }
 
     [Fact]
+    public void ProjectScanner_ReportsSmoothMonotonicProgress_AcrossMultiThreadedScan()
+    {
+        using var temp = new TempDirectoryScope();
+        string scanRoot = Path.Combine(temp.Path, "smooth_progress");
+        Directory.CreateDirectory(scanRoot);
+
+        const int fileCount = 1200;
+        byte[] payload = CreateDeterministicPayload(64, seed: 31);
+        for (int i = 0; i < fileCount; i++)
+        {
+            string sub = Path.Combine(scanRoot, $"d{i % 8}");
+            if (i < 8)
+            {
+                Directory.CreateDirectory(sub);
+            }
+
+            File.WriteAllBytes(Path.Combine(sub, $"f_{i:D4}.dat"), payload);
+        }
+
+        var reports = new List<ScanProgress>();
+        var gate = new object();
+        var progress = new DelegateProgress<ScanProgress>(p =>
+        {
+            lock (gate)
+            {
+                reports.Add(p);
+            }
+        });
+
+        ProjectScanResult scanResult = ProjectScanner.ScanFolder(scanRoot, CancellationToken.None, progress);
+        Assert.Equal(fileCount, scanResult.TotalFiles);
+        Assert.True(reports.Count >= 12, $"Expected smooth multi-thread progress updates, got only {reports.Count}.");
+
+        int prevScanned = 0;
+        int maxGap = 0;
+        for (int i = 0; i < reports.Count; i++)
+        {
+            ScanProgress report = reports[i];
+            Assert.Equal(fileCount, report.TotalFiles);
+            Assert.True(report.ScannedFiles >= prevScanned, $"Progress moved backwards at index {i}: {report.ScannedFiles} < {prevScanned}.");
+            int gap = report.ScannedFiles - prevScanned;
+            if (gap > maxGap)
+            {
+                maxGap = gap;
+            }
+
+            prevScanned = report.ScannedFiles;
+        }
+
+        Assert.Equal(fileCount, reports[^1].ScannedFiles);
+        int maxAllowedGap = Math.Max(256, AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6) * 24 + 64);
+        Assert.True(maxGap <= maxAllowedGap, $"Unexpectedly large unreported gap of {maxGap} files out of {fileCount} (limit {maxAllowedGap}).");
+    }
+
+    private sealed class DelegateProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
+
+    [Fact]
     public void ChunkedCatalogVfsReader_DiscoveredFiles_EnforcesRootContainmentGuard()
     {
         using var temp = new TempDirectoryScope();

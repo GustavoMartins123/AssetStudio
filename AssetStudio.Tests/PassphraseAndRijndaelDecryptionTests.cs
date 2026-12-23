@@ -300,6 +300,67 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void PassphraseProvider_StreamingAssemblyScan_CrossesChunkBoundary_AndSkipsPlainMediaHeaders()
+        {
+            PassphraseCtrTransformProvider.ClearCache();
+            string root = CreateTempDirectory();
+            try
+            {
+                const string secretPassphrase = "BoundaryPassphrase-2026";
+                string dataDir = Path.Combine(root, "Boundary_Data");
+                string managedDir = Path.Combine(dataDir, "Managed");
+                string bundleDir = Path.Combine(dataDir, "StreamingAssets", "packs");
+                Directory.CreateDirectory(managedDir);
+                Directory.CreateDirectory(bundleDir);
+
+                // Place an oversized UTF-16LE run followed by the passphrase straddling the 128 KiB streaming chunk boundary at an odd offset.
+                byte[] dllBytes = new byte[128 * 1024 + 4096];
+                Array.Fill(dllBytes, (byte)0xFF);
+                byte[] oversizedRun = Encoding.Unicode.GetBytes(new string('X', 200));
+                oversizedRun.CopyTo(dllBytes, 1024);
+                byte[] utf16Secret = Encoding.Unicode.GetBytes(secretPassphrase);
+                int straddleOffset = (128 * 1024) - 9;
+                utf16Secret.CopyTo(dllBytes, straddleOffset);
+                File.WriteAllBytes(Path.Combine(managedDir, "Game.Core.dll"), dllBytes);
+
+                var provider = new PassphraseCtrTransformProvider();
+
+                // More than MaxFailedAttempts (6) extensionless PNGs must be ignored without exhausting discovery attempts.
+                byte[] pngBytes = new byte[256];
+                new byte[] { 0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A }.CopyTo(pngBytes, 0);
+                for (int i = 0; i < 8; i++)
+                {
+                    string extlessPngPath = Path.Combine(bundleDir, $"plain_png_noext_{i}");
+                    Assert.Null(provider.TryTransform(new MemoryStream(pngBytes), extlessPngPath, pngBytes));
+                }
+
+                // Real encrypted bundle must still discover the passphrase straddling the 128 KiB boundary.
+                byte[] plain = BuildLz4Bundle("CAB-boundary", CreateSerializedNodePayload(CreateStructuredPayload(3000, 19)));
+                string bundlePath = Path.Combine(bundleDir, "boundary_pack.bundle");
+                byte[] cipher = XorAesCtrLittleEndian(plain, DeriveKey(secretPassphrase, "boundary_pack"), 128);
+                using (var transformed = Assert.IsType<CipherTransformStream>(provider.TryTransform(new MemoryStream(cipher), bundlePath, cipher)))
+                {
+                    Assert.Equal(128, transformed.RangeLength);
+                    Assert.Equal(plain, ReadAllBytes(transformed));
+                }
+
+                // Once passphrase is cached for the project, non-standard extensions still decrypt cleanly.
+                byte[] secondPlain = BuildLz4Bundle("CAB-custom-ext", CreateSerializedNodePayload(CreateStructuredPayload(2400, 23)));
+                string customExtPath = Path.Combine(bundleDir, "second_pack.customext");
+                byte[] secondCipher = XorAesCtrLittleEndian(secondPlain, DeriveKey(secretPassphrase, "second_pack"), 128);
+                using (var transformed = Assert.IsType<CipherTransformStream>(provider.TryTransform(new MemoryStream(secondCipher), customExtPath, secondCipher)))
+                {
+                    Assert.Equal(secondPlain, ReadAllBytes(transformed));
+                }
+            }
+            finally
+            {
+                PassphraseCtrTransformProvider.ClearCache();
+                TryDeleteDirectory(root);
+            }
+        }
+
+        [Fact]
         public void DeclarativeProfiles_RijndaelCbc_HeaderMasks_AndPbkdf1Ctr()
         {
             DecryptionHelper.Clear();
