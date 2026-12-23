@@ -91,13 +91,13 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
 
         lock (learningLock)
         {
-            var missing = new List<SerializedType>();
+            var missing = new List<(SerializedType Type, TypeTreeSchemaContext Context)>();
             if (!FindMissingTypes(store, files, allowed, missing) || !IsCurrent())
                 return 0;
 
             var missingClasses = new HashSet<int>();
-            foreach (var type in missing)
-                missingClasses.Add(type.classID);
+            foreach (var item in missing)
+                missingClasses.Add(item.Type.classID);
 
             int beforeCount = store.LearnedTypeTreeCount;
             foreach (var path in TypeTreeProbeCandidates.Enumerate(
@@ -107,10 +107,10 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
                     return 0;
                 TypeTreeSourceProbe.Probe(manager, path, store);
                 missingClasses.Clear();
-                foreach (var type in missing)
+                foreach (var item in missing)
                 {
-                    if (StillMissing(store, type))
-                        missingClasses.Add(type.classID);
+                    if (StillMissing(store, item.Type, item.Context))
+                        missingClasses.Add(item.Type.classID);
                 }
                 if (missingClasses.Count == 0)
                     break;
@@ -121,25 +121,25 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
             foreach (var file in files)
                 file?.ResolveExternalTypeTrees(store);
 
-            foreach (var type in missing)
+            foreach (var item in missing)
             {
-                if (StillMissing(store, type))
-                    store.MarkUnlearnedProbeAttempted(type.classID, type.m_OldTypeHash);
+                if (StillMissing(store, item.Type, item.Context))
+                    store.MarkUnlearnedProbeAttempted(item.Type.classID, item.Type.m_OldTypeHash, item.Context);
             }
             return Math.Max(0, store.LearnedTypeTreeCount - beforeCount);
         }
     }
 
-    private static bool StillMissing(TypeTreeStore store, SerializedType type) =>
+    private static bool StillMissing(TypeTreeStore store, SerializedType type, TypeTreeSchemaContext schemaContext) =>
         type.m_Type?.m_Nodes is not { Count: > 0 }
         && type.m_OldTypeHash is { Length: 16 } hash
-        && !store.TryGetLearnedTypeTree(type.classID, hash, out _);
+        && !store.TryGetLearnedTypeTree(type.classID, hash, schemaContext, out _);
 
     private static bool FindMissingTypes(
         TypeTreeStore store,
         IReadOnlyList<SerializedFile> files,
         HashSet<int>? allowedClassIds,
-        List<SerializedType>? result)
+        List<(SerializedType Type, TypeTreeSchemaContext Context)>? result)
     {
         for (int f = 0; f < files.Count; f++)
         {
@@ -147,6 +147,7 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
             if (file == null || file.IsTypeTreeEnabled || file.m_Types is not { Count: > 0 } || file.m_Objects is not { Count: > 0 })
                 continue;
 
+            var schemaContext = TypeTreeSchemaContext.FromSerializedFile(file);
             HashSet<int>? presentClassIds = null;
             foreach (var type in file.m_Types)
             {
@@ -155,12 +156,12 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
                     || (allowedClassIds != null && !allowedClassIds.Contains(type.classID)))
                     continue;
 
-                if (store.TryGetLearnedTypeTree(type.classID, hash, out var learned))
+                if (store.TryGetLearnedTypeTree(type.classID, hash, schemaContext, out var learned))
                 {
                     Interlocked.CompareExchange(ref type.m_Type, learned, null);
                     continue;
                 }
-                if (store.IsUnlearnedProbeAttempted(type.classID, hash))
+                if (store.IsUnlearnedProbeAttempted(type.classID, hash, schemaContext))
                     continue;
 
                 if (result == null)
@@ -174,7 +175,7 @@ internal sealed class ExternalTypeTreeLoader(AssetsManager manager, Action<strin
                         presentClassIds.Add(file.m_Objects.ReadForIndex(o, scratch).classID);
                 }
                 if (presentClassIds.Contains(type.classID))
-                    result.Add(type);
+                    result.Add((type, schemaContext));
             }
         }
         return result is { Count: > 0 };

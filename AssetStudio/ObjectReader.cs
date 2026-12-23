@@ -29,6 +29,88 @@ namespace AssetStudio
         public bool HasSharedTypeTrees => m_Version is SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees;
         public long RemainingBytes => byteStart < 0 || Position < byteStart ? 0L : Math.Max(0L, (long)byteSize - (Position - byteStart));
 
+        internal string ReadAlignedStringInterned(SessionStringCategory category)
+        {
+            var pool = assetsFile?.assetsManager?.SessionStrings;
+            if (pool == null)
+            {
+                return this.ReadAlignedString();
+            }
+
+            int length = ReadInt32();
+            var stream = BaseStream;
+            if (length > 0 && (!stream.CanSeek || length <= stream.Length - stream.Position))
+            {
+                long remainingObj = RemainingBytes;
+                if (length > remainingObj)
+                {
+                    throw new EndOfStreamException($"Trying to read aligned string of {length} bytes, but only {remainingObj} bytes remain in the object.");
+                }
+
+                string result;
+                if (stream is MemoryStream memStream && memStream.TryGetBuffer(out var segment))
+                {
+                    long pos = memStream.Position;
+                    result = pool.InternUtf8(segment.AsSpan((int)pos, length), category);
+                    memStream.Position = pos + length;
+                }
+                else if (length <= 512)
+                {
+                    Span<byte> stackData = stackalloc byte[length];
+                    ReadStreamExactly(stream, stackData);
+                    result = pool.InternUtf8(stackData, category);
+                }
+                else
+                {
+                    byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+                    try
+                    {
+                        var span = rented.AsSpan(0, length);
+                        ReadStreamExactly(stream, span);
+                        result = pool.InternUtf8(span, category);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+
+                this.AlignStream(4);
+                return result;
+            }
+
+            return string.Empty;
+        }
+
+        internal string[] ReadInternedStringArray(SessionStringCategory category)
+        {
+            int count = ReadInt32();
+            this.CheckArrayLength(count);
+            if (count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            var result = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                result[i] = ReadAlignedStringInterned(category);
+            }
+
+            return result;
+        }
+
+        internal string InternSessionString(string? value, SessionStringCategory category)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return string.Empty;
+            }
+
+            var pool = assetsFile?.assetsManager?.SessionStrings;
+            return pool != null ? pool.Intern(value, category) : value;
+        }
+
         public bool TryGetTuanjieVersion(out TuanjieVersionInfo? info)
         {
             if (!assetsFile.IsTuanjie)

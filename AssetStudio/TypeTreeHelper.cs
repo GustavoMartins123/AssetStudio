@@ -16,25 +16,14 @@ namespace AssetStudio
         private const int MaxInitialCollectionCapacity = 4096;
         private const int MaxZeroByteCollectionDumpCharacters = 4 * 1024 * 1024;
 
-        private sealed class SkipTableEntry
-        {
-            public readonly int NodeCount;
-            public readonly int[] NextSibling;
-
-            public SkipTableEntry(int nodeCount, int[] nextSibling)
-            {
-                NodeCount = nodeCount;
-                NextSibling = nextSibling;
-            }
-        }
-
-        private static readonly ConditionalWeakTable<List<TypeTreeNode>, SkipTableEntry> SkipTableCache = new();
+        private static readonly ConditionalWeakTable<List<TypeTreeNode>, TypeTreeReadPlan> ReadPlanCache = new();
 
         /// <summary>
-        /// Returns a precomputed next-sibling index skip table for <paramref name="nodes"/>,
-        /// caching the O(N) scan per node list so subtree traversal avoids <see cref="List{T}"/> allocations.
+        /// Returns a precomputed read plan (next-sibling table and packed node layout descriptors)
+        /// for <paramref name="nodes"/>, sharing the canonical plan when <paramref name="nodes"/>
+        /// originated from <see cref="TypeTreeCanonicalPool"/>.
         /// </summary>
-        public static int[] GetNextSiblingTable(List<TypeTreeNode> nodes)
+        public static TypeTreeReadPlan GetReadPlan(List<TypeTreeNode> nodes)
         {
             if (nodes == null)
             {
@@ -42,56 +31,30 @@ namespace AssetStudio
             }
             if (nodes.Count == 0)
             {
-                return Array.Empty<int>();
+                return TypeTreeReadPlan.Empty;
             }
 
-            if (SkipTableCache.TryGetValue(nodes, out var entry) && entry.NodeCount == nodes.Count)
+            if (TypeTreeCanonicalPool.TryGetCanonicalMetadata(nodes, out var canonical)
+                && canonical.ReadPlan.NodeCount == nodes.Count)
             {
-                return entry.NextSibling;
+                return canonical.ReadPlan;
             }
 
-            var nextSibling = ComputeNextSiblingTable(nodes);
-            SkipTableCache.AddOrUpdate(nodes, new SkipTableEntry(nodes.Count, nextSibling));
-            return nextSibling;
+            if (ReadPlanCache.TryGetValue(nodes, out var cached) && cached.NodeCount == nodes.Count)
+            {
+                return cached;
+            }
+
+            var built = TypeTreeReadPlan.Build(nodes);
+            ReadPlanCache.AddOrUpdate(nodes, built);
+            return built;
         }
 
-        private static int[] ComputeNextSiblingTable(List<TypeTreeNode> nodes)
-        {
-            int count = nodes.Count;
-            var nextSibling = new int[count];
-
-            const int StackThreshold = 256;
-            int[]? rentedStack = count > StackThreshold ? ArrayPool<int>.Shared.Rent(count) : null;
-            Span<int> stack = rentedStack != null ? rentedStack.AsSpan(0, count) : stackalloc int[StackThreshold];
-
-            try
-            {
-                int sp = 0;
-                for (int i = 0; i < count; i++)
-                {
-                    int level = nodes[i].m_Level;
-                    while (sp > 0 && nodes[stack[sp - 1]].m_Level >= level)
-                    {
-                        nextSibling[stack[--sp]] = i;
-                    }
-                    stack[sp++] = i;
-                }
-
-                while (sp > 0)
-                {
-                    nextSibling[stack[--sp]] = count;
-                }
-
-                return nextSibling;
-            }
-            finally
-            {
-                if (rentedStack != null)
-                {
-                    ArrayPool<int>.Shared.Return(rentedStack);
-                }
-            }
-        }
+        /// <summary>
+        /// Returns a precomputed next-sibling index skip table for <paramref name="nodes"/>,
+        /// caching the O(N) scan per node list so subtree traversal avoids <see cref="List{T}"/> allocations.
+        /// </summary>
+        public static int[] GetNextSiblingTable(List<TypeTreeNode> nodes) => GetReadPlan(nodes).NextSibling;
 
         [ThreadStatic]
         private static AssetReaderLimits? currentReaderLimits;
@@ -2316,14 +2279,23 @@ namespace AssetStudio
             return false;
         }
 
-        internal static bool TryReadString(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, out string value, int depth = 0)
+        internal static bool TryReadString(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            out string value,
+            int depth = 0,
+            SessionStringCategory? internCategory = null)
         {
             ValidateDepth(depth);
             var node = nodes[index];
             if (node.m_Type == "string")
             {
                 bool align = (node.m_MetaFlag & 0x4000) != 0;
-                value = reader.ReadAlignedString();
+                value = internCategory.HasValue
+                    ? reader.ReadAlignedStringInterned(internCategory.Value)
+                    : reader.ReadAlignedString();
                 if (align) reader.AlignStream();
                 index = nextSibling[index] - 1;
                 return true;

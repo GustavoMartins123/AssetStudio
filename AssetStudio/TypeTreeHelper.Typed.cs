@@ -18,20 +18,20 @@ namespace AssetStudio
             using var resolverScope = new ReferencedTypeResolverScope(m_Types);
             reader.Reset();
             var m_Nodes = m_Types.m_Nodes;
-            var nextSibling = GetNextSiblingTable(m_Nodes);
-            int initialCapacity = m_Nodes.Count > 1
-                ? Math.Min(CountDirectChildren(nextSibling, 1, m_Nodes.Count), MaxInitialCollectionCapacity)
-                : 0;
+            var plan = GetReadPlan(m_Nodes);
+            var packed = plan.PackedNodes;
+            int initialCapacity = Math.Min(plan.TopLevelFieldCount, MaxInitialCollectionCapacity);
             TypeTreeObject obj = [with(capacity: initialCapacity)];
+            bool hasSharedTypeTrees = reader.HasSharedTypeTrees;
             for (int i = 1; i < m_Nodes.Count; i++)
             {
                 var m_Node = m_Nodes[i];
                 var varNameStr = m_Node.m_Name;
-                if (HasRegistryFrame(reader, m_Node))
+                if (hasSharedTypeTrees && packed[i].HasRegistryFrame)
                 {
                     obj["references"] = new TypeTreeValue(ReadRegistryFrameTyped(reader, 0));
                 }
-                obj[varNameStr] = ReadValueTyped(m_Nodes, nextSibling, reader, ref i, depth: 0);
+                obj[varNameStr] = ReadValueTyped(m_Nodes, plan, reader, ref i, depth: 0);
             }
             var readed = reader.Position - reader.byteStart;
             if (readed != reader.byteSize)
@@ -70,79 +70,78 @@ namespace AssetStudio
 
         internal static TypeTreeValue ReadValueTyped(List<TypeTreeNode> m_Nodes, int[] nextSibling, ObjectReader reader, ref int i, int depth)
         {
+            var plan = GetReadPlan(m_Nodes);
+            return ReadValueTyped(m_Nodes, plan, reader, ref i, depth);
+        }
+
+        private static TypeTreeValue ReadValueTyped(List<TypeTreeNode> m_Nodes, TypeTreeReadPlan plan, ObjectReader reader, ref int i, int depth)
+        {
             ValidateDepth(depth);
-            var m_Node = m_Nodes[i];
-            var varTypeStr = m_Node.m_Type;
+            var packed = plan.PackedNodes;
+            var nextSibling = plan.NextSibling;
+            ref readonly var packedNode = ref packed[i];
             TypeTreeValue value;
-            var align = (m_Node.m_MetaFlag & 0x4000) != 0;
-            switch (varTypeStr)
+            bool align = packedNode.AlignBytes;
+            switch (packedNode.Kind)
             {
-                case "SInt8":
+                case TypeTreeFieldKind.SInt8:
                     CheckObjectBytesAvailable(reader, 1);
                     value = new TypeTreeValue(reader.ReadSByte());
                     break;
-                case "UInt8":
+                case TypeTreeFieldKind.UInt8:
                     CheckObjectBytesAvailable(reader, 1);
                     value = new TypeTreeValue(reader.ReadByte());
                     break;
-                case "char":
-                    value = new TypeTreeValue(ReadCharValue(reader, m_Node.m_ByteSize));
+                case TypeTreeFieldKind.Char:
+                    value = new TypeTreeValue(ReadCharValue(reader, packedNode.ByteSize));
                     break;
-                case "short":
-                case "SInt16":
+                case TypeTreeFieldKind.SInt16:
                     CheckObjectBytesAvailable(reader, 2);
                     value = new TypeTreeValue(reader.ReadInt16());
                     break;
-                case "UInt16":
-                case "unsigned short":
+                case TypeTreeFieldKind.UInt16:
                     CheckObjectBytesAvailable(reader, 2);
                     value = new TypeTreeValue(reader.ReadUInt16());
                     break;
-                case "int":
-                case "SInt32":
+                case TypeTreeFieldKind.SInt32:
                     CheckObjectBytesAvailable(reader, 4);
                     value = new TypeTreeValue(reader.ReadInt32());
                     break;
-                case "UInt32":
-                case "unsigned int":
-                case "Type*":
+                case TypeTreeFieldKind.UInt32:
                     CheckObjectBytesAvailable(reader, 4);
                     value = new TypeTreeValue(reader.ReadUInt32());
                     break;
-                case "long long":
-                case "SInt64":
+                case TypeTreeFieldKind.SInt64:
                     CheckObjectBytesAvailable(reader, 8);
                     value = new TypeTreeValue(reader.ReadInt64());
                     break;
-                case "UInt64":
-                case "unsigned long long":
-                case "FileSize":
+                case TypeTreeFieldKind.UInt64:
                     CheckObjectBytesAvailable(reader, 8);
                     value = new TypeTreeValue(reader.ReadUInt64());
                     break;
-                case "float":
+                case TypeTreeFieldKind.Float:
                     CheckObjectBytesAvailable(reader, 4);
                     value = new TypeTreeValue(reader.ReadSingle());
                     break;
-                case "double":
+                case TypeTreeFieldKind.Double:
                     CheckObjectBytesAvailable(reader, 8);
                     value = new TypeTreeValue(reader.ReadDouble());
                     break;
-                case "bool":
+                case TypeTreeFieldKind.Bool:
                     CheckObjectBytesAvailable(reader, 1);
                     value = new TypeTreeValue(reader.ReadBoolean());
                     break;
-                case "string":
+                case TypeTreeFieldKind.String:
                     CheckObjectBytesAvailable(reader, 4);
                     value = new TypeTreeValue(reader.ReadAlignedString());
-                    i = nextSibling[i] - 1;
+                    i = packedNode.NextSibling - 1;
                     break;
-                case "map":
+                case TypeTreeFieldKind.Map:
                     {
-                        int mapEnd = nextSibling[i];
-                        if (i + 1 < mapEnd && (m_Nodes[i + 1].m_MetaFlag & 0x4000) != 0)
+                        int mapEnd = packedNode.NextSibling;
+                        if (i + 1 < mapEnd && packed[i + 1].AlignBytes)
                             align = true;
-                        bool pairAlign = i + 3 < mapEnd && (m_Nodes[i + 3].m_MetaFlag & 0x4000) != 0;
+                        bool pairAlign = i + 3 < mapEnd && packed[i + 3].AlignBytes;
                         int firstIndex = i + 4;
                         int secondIndex = firstIndex < mapEnd ? nextSibling[firstIndex] : mapEnd;
                         i = mapEnd - 1;
@@ -177,8 +176,8 @@ namespace AssetStudio
                             int tmp1 = firstIndex;
                             int tmp2 = secondIndex;
                             dic.Add(new KeyValuePair<TypeTreeValue, TypeTreeValue>(
-                                ReadValueTyped(m_Nodes, nextSibling, reader, ref tmp1, depth + 1),
-                                ReadValueTyped(m_Nodes, nextSibling, reader, ref tmp2, depth + 1)));
+                                ReadValueTyped(m_Nodes, plan, reader, ref tmp1, depth + 1),
+                                ReadValueTyped(m_Nodes, plan, reader, ref tmp2, depth + 1)));
                             if (pairAlign)
                             {
                                 reader.AlignStream();
@@ -189,25 +188,25 @@ namespace AssetStudio
                         value = new TypeTreeValue(dic);
                         break;
                     }
-                case "TypelessData":
+                case TypeTreeFieldKind.TypelessData:
                     {
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
                         ValidateCollectionCount(reader, size, 1, "TypelessData", packed: true);
                         value = new TypeTreeValue(reader.ReadUInt8Array(size));
-                        i = nextSibling[i] - 1;
+                        i = packedNode.NextSibling - 1;
                         break;
                     }
-                case "ManagedReferencesRegistry":
+                case TypeTreeFieldKind.ManagedReferencesRegistry:
                     {
                         if (TryGetManagedReferencesRegistryV1Layout(m_Nodes, nextSibling, i, out int versionIdx, out int protoRefIdx))
                         {
-                            int regEnd = nextSibling[i];
+                            int regEnd = packedNode.NextSibling;
                             i = regEnd - 1;
                             TypeTreeObject regObj = [with(capacity: 4)];
                             CheckObjectBytesAvailable(reader, 4);
                             int regVersion = reader.ReadInt32();
-                            if ((m_Nodes[versionIdx].m_MetaFlag & 0x4000) != 0)
+                            if (packed[versionIdx].AlignBytes)
                             {
                                 reader.AlignStream();
                             }
@@ -220,7 +219,7 @@ namespace AssetStudio
                             {
                                 for (int j = nextSibling[versionIdx]; j < regEnd; j++)
                                 {
-                                    regObj[m_Nodes[j].m_Name] = ReadValueTyped(m_Nodes, nextSibling, reader, ref j, depth + 1);
+                                    regObj[m_Nodes[j].m_Name] = ReadValueTyped(m_Nodes, plan, reader, ref j, depth + 1);
                                 }
                             }
                             value = new TypeTreeValue(regObj);
@@ -228,10 +227,10 @@ namespace AssetStudio
                         }
                         goto default;
                     }
-                case "ReferencedObject":
+                case TypeTreeFieldKind.ReferencedObject:
                     {
                         int childStart = i + 1;
-                        int childEnd = nextSibling[i];
+                        int childEnd = packedNode.NextSibling;
                         i = childEnd - 1;
                         int childCount = Math.Min(CountDirectChildren(nextSibling, childStart, childEnd), MaxInitialCollectionCapacity);
                         TypeTreeObject obj = [with(capacity: childCount)];
@@ -246,12 +245,12 @@ namespace AssetStudio
                             if (childNode.m_Type == "ReferencedManagedType")
                             {
                                 CheckObjectBytesAvailable(reader, 12);
-                                bool typeAlign = (childNode.m_MetaFlag & 0x4000) != 0;
-                                className = reader.ReadAlignedString();
+                                bool typeAlign = packed[j].AlignBytes;
+                                className = reader.ReadAlignedStringInterned(SessionStringCategory.ClassName);
                                 CheckObjectBytesAvailable(reader, 4);
-                                nsName = reader.ReadAlignedString();
+                                nsName = reader.ReadAlignedStringInterned(SessionStringCategory.ClassName);
                                 CheckObjectBytesAvailable(reader, 4);
-                                asmName = reader.ReadAlignedString();
+                                asmName = reader.ReadAlignedStringInterned(SessionStringCategory.FileIdentifier);
                                 if (typeAlign)
                                 {
                                     reader.AlignStream();
@@ -265,27 +264,28 @@ namespace AssetStudio
                             }
                             else if (childNode.m_Type == "ReferencedObjectData")
                             {
-                                bool dataAlign = (childNode.m_MetaFlag & 0x4000) != 0;
+                                bool dataAlign = packed[j].AlignBytes;
                                 TypeTreeObject dataDict = [with(capacity: 0)];
                                 if (!string.IsNullOrEmpty(className) && rid != -2)
                                 {
                                     var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
                                     if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
                                     {
-                                        var refNextSibling = GetNextSiblingTable(refNodes);
-                                        int refChildCount = Math.Min(CountDirectChildren(refNextSibling, 1, refNodes.Count), MaxInitialCollectionCapacity);
+                                        var refPlan = GetReadPlan(refNodes);
+                                        var refNextSibling = refPlan.NextSibling;
+                                        int refChildCount = Math.Min(refPlan.TopLevelFieldCount, MaxInitialCollectionCapacity);
                                         dataDict = [with(capacity: refChildCount)];
                                         for (int r = 1; r < refNodes.Count; r++)
                                         {
                                             var refMember = refNodes[r];
-                                            if (refMember.m_Type == "ManagedReferencesRegistry")
+                                            if (refPlan.PackedNodes[r].Kind == TypeTreeFieldKind.ManagedReferencesRegistry)
                                             {
                                                 r = refNextSibling[r] - 1;
                                                 continue;
                                             }
-                                            dataDict[refMember.m_Name] = ReadValueTyped(refNodes, refNextSibling, reader, ref r, depth + 2);
+                                            dataDict[refMember.m_Name] = ReadValueTyped(refNodes, refPlan, reader, ref r, depth + 2);
                                         }
-                                        if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
+                                        if (refPlan.PackedNodes[0].AlignBytes)
                                         {
                                             reader.AlignStream();
                                         }
@@ -298,11 +298,11 @@ namespace AssetStudio
                                 obj[childNode.m_Name] = new TypeTreeValue(dataDict);
                                 j = nextSibling[j] - 1;
                             }
-                            else if (childNode.m_Name == "rid" && (childNode.m_Type == "SInt64" || childNode.m_Type == "long long"))
+                            else if (childNode.m_Name == "rid" && packed[j].Kind == TypeTreeFieldKind.SInt64)
                             {
                                 CheckObjectBytesAvailable(reader, 8);
                                 rid = reader.ReadInt64();
-                                if ((childNode.m_MetaFlag & 0x4000) != 0)
+                                if (packed[j].AlignBytes)
                                 {
                                     reader.AlignStream();
                                 }
@@ -310,7 +310,7 @@ namespace AssetStudio
                             }
                             else
                             {
-                                obj[childNode.m_Name] = ReadValueTyped(m_Nodes, nextSibling, reader, ref j, depth + 1);
+                                obj[childNode.m_Name] = ReadValueTyped(m_Nodes, plan, reader, ref j, depth + 1);
                             }
                         }
                         value = new TypeTreeValue(obj);
@@ -318,10 +318,10 @@ namespace AssetStudio
                     }
                 default:
                     {
-                        if (i < m_Nodes.Count - 1 && m_Nodes[i + 1].m_Type == "Array")
+                        if (i < m_Nodes.Count - 1 && packed[i + 1].Kind == TypeTreeFieldKind.Array)
                         {
-                            int arrayEnd = nextSibling[i];
-                            if ((m_Nodes[i + 1].m_MetaFlag & 0x4000) != 0)
+                            int arrayEnd = packedNode.NextSibling;
+                            if (packed[i + 1].AlignBytes)
                                 align = true;
                             int elemIndex = i + 3;
                             i = arrayEnd - 1;
@@ -335,12 +335,12 @@ namespace AssetStudio
                             {
                                 throw new InvalidDataException("Invalid Array TypeTree node layout.");
                             }
-                            bool packed = size > GetActiveLimits().MaxCollectionElements
-                                && (m_Nodes[elemIndex].m_MetaFlag & 0x4000) == 0
-                                && TryGetFixedPrimitiveByteSize(m_Nodes[elemIndex], out _);
+                            bool packedElem = size > GetActiveLimits().MaxCollectionElements
+                                && !packed[elemIndex].AlignBytes
+                                && packed[elemIndex].FixedSubtreeBytes > 0;
                             bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
-                                elemIndex, secondIndex: null, depth + 1, out bool alignElements, packed);
-                            if (packed)
+                                elemIndex, secondIndex: null, depth + 1, out bool alignElements, packedElem);
+                            if (packedElem)
                             {
                                 ValidateDepth(depth + 1);
                                 value = new TypeTreeValue(ReadPackedPrimitiveArray(reader, m_Nodes[elemIndex], size));
@@ -361,7 +361,7 @@ namespace AssetStudio
                             {
                                 long posBefore = reader.Position;
                                 int tmp = elemIndex;
-                                list.Add(ReadValueTyped(m_Nodes, nextSibling, reader, ref tmp, depth + 1));
+                                list.Add(ReadValueTyped(m_Nodes, plan, reader, ref tmp, depth + 1));
                                 if (!zeroByteElements && j == 0 && reader.Position == posBefore)
                                     ValidateEmptyCollectionCount(size, "Array");
                             }
@@ -371,19 +371,20 @@ namespace AssetStudio
                         else
                         {
                             int childStart = i + 1;
-                            int childEnd = nextSibling[i];
+                            int childEnd = packedNode.NextSibling;
                             i = childEnd - 1;
                             int childCount = Math.Min(CountDirectChildren(nextSibling, childStart, childEnd), MaxInitialCollectionCapacity);
                             TypeTreeObject obj = [with(capacity: childCount)];
+                            bool hasSharedTypeTrees = reader.HasSharedTypeTrees;
                             for (int j = childStart; j < childEnd; j++)
                             {
                                 var classmember = m_Nodes[j];
                                 var name = classmember.m_Name;
-                                if (HasRegistryFrame(reader, classmember))
+                                if (hasSharedTypeTrees && packed[j].HasRegistryFrame)
                                 {
                                     obj["references"] = new TypeTreeValue(ReadRegistryFrameTyped(reader, depth + 1));
                                 }
-                                obj[name] = ReadValueTyped(m_Nodes, nextSibling, reader, ref j, depth + 1);
+                                obj[name] = ReadValueTyped(m_Nodes, plan, reader, ref j, depth + 1);
                             }
                             value = new TypeTreeValue(obj);
                             break;
@@ -414,9 +415,9 @@ namespace AssetStudio
             while (true)
             {
                 CheckObjectBytesAvailable(reader, 12);
-                string className = reader.ReadAlignedString();
-                string nsName = reader.ReadAlignedString();
-                string asmName = reader.ReadAlignedString();
+                string className = reader.ReadAlignedStringInterned(SessionStringCategory.ClassName);
+                string nsName = reader.ReadAlignedStringInterned(SessionStringCategory.ClassName);
+                string asmName = reader.ReadAlignedStringInterned(SessionStringCategory.FileIdentifier);
                 if (typeAlign)
                 {
                     reader.AlignStream();
@@ -437,20 +438,21 @@ namespace AssetStudio
                     var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
                     if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
                     {
-                        var refNextSibling = GetNextSiblingTable(refNodes);
-                        int refChildCount = Math.Min(CountDirectChildren(refNextSibling, 1, refNodes.Count), MaxInitialCollectionCapacity);
+                        var refPlan = GetReadPlan(refNodes);
+                        var refNextSibling = refPlan.NextSibling;
+                        int refChildCount = Math.Min(refPlan.TopLevelFieldCount, MaxInitialCollectionCapacity);
                         dataDict = [with(capacity: refChildCount)];
                         for (int r = 1; r < refNodes.Count; r++)
                         {
                             var refMember = refNodes[r];
-                            if (refMember.m_Type == "ManagedReferencesRegistry")
+                            if (refPlan.PackedNodes[r].Kind == TypeTreeFieldKind.ManagedReferencesRegistry)
                             {
                                 r = refNextSibling[r] - 1;
                                 continue;
                             }
-                            dataDict[refMember.m_Name] = ReadValueTyped(refNodes, refNextSibling, reader, ref r, depth + 2);
+                            dataDict[refMember.m_Name] = ReadValueTyped(refNodes, refPlan, reader, ref r, depth + 2);
                         }
-                        if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
+                        if (refPlan.PackedNodes[0].AlignBytes)
                         {
                             reader.AlignStream();
                         }
@@ -489,11 +491,11 @@ namespace AssetStudio
             for (int i = 0; i < types.Length; i++)
             {
                 CheckObjectBytesAvailable(frame, 12);
-                string cls = frame.ReadAlignedString();
+                string cls = frame.ReadAlignedStringInterned(SessionStringCategory.ClassName);
                 CheckObjectBytesAvailable(frame, 4);
-                string ns = frame.ReadAlignedString();
+                string ns = frame.ReadAlignedStringInterned(SessionStringCategory.ClassName);
                 CheckObjectBytesAvailable(frame, 4);
-                string asm = frame.ReadAlignedString();
+                string asm = frame.ReadAlignedStringInterned(SessionStringCategory.FileIdentifier);
                 types[i] = (cls, ns, asm);
             }
 
@@ -521,17 +523,17 @@ namespace AssetStudio
                     if (tree == null || tree.m_Nodes == null || tree.m_Nodes.Count == 0)
                         throw new InvalidDataException($"Missing or empty registry TypeTree for {type.Class}.");
                     var payload = BoundedReader(frame, objectEnd);
-                    var siblings = GetNextSiblingTable(tree.m_Nodes);
+                    var refPlan = GetReadPlan(tree.m_Nodes);
                     if (tree.m_Nodes.Count > 1)
                     {
-                        int refChildCount = Math.Min(CountDirectChildren(siblings, 1, tree.m_Nodes.Count), MaxInitialCollectionCapacity);
+                        int refChildCount = Math.Min(refPlan.TopLevelFieldCount, MaxInitialCollectionCapacity);
                         data = [with(capacity: refChildCount)];
                     }
                     for (int j = 1; j < tree.m_Nodes.Count; j++)
                     {
-                        data[tree.m_Nodes[j].m_Name] = ReadValueTyped(tree.m_Nodes, siblings, payload, ref j, depth + 1);
+                        data[tree.m_Nodes[j].m_Name] = ReadValueTyped(tree.m_Nodes, refPlan, payload, ref j, depth + 1);
                     }
-                    if ((tree.m_Nodes[0].m_MetaFlag & 0x4000) != 0) payload.AlignStream();
+                    if (refPlan.PackedNodes[0].AlignBytes) payload.AlignStream();
                 }
                 else if (entry.Rid != -2 || entry.Size != 0)
                 {

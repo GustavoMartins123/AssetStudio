@@ -15,13 +15,34 @@ namespace AssetStudio
     /// </summary>
     public sealed class TypeTreeStore
     {
-        private readonly record struct LearnedTypeKey(int ClassId, ulong HashLo, ulong HashHi);
+        private readonly record struct LearnedTypeContext(
+            SerializedFileFormatVersion FormatVersion,
+            BuildTarget Platform,
+            EngineVariant EngineVariant,
+            EndianType Endian)
+        {
+            public bool IsUnspecified =>
+                FormatVersion == 0
+                && Platform == BuildTarget.UnknownPlatform
+                && EngineVariant == EngineVariant.Unknown
+                && Endian == EndianType.LittleEndian;
+
+            public static LearnedTypeContext FromSchemaContext(TypeTreeSchemaContext ctx) =>
+                new(ctx.FormatVersion, ctx.Platform, ctx.EngineVariant, ctx.Endian);
+        }
+
+        private readonly record struct LearnedTypeKey(int ClassId, ulong HashLo, ulong HashHi, LearnedTypeContext Context);
+        private readonly record struct UnscopedLearnedTypeKey(int ClassId, ulong HashLo, ulong HashHi);
+
+        private static readonly TypeTree AmbiguousLearnedTree = new();
 
         private const int HashLength = 16;
         private readonly ConcurrentDictionary<string, TypeTree> trees = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<LearnedTypeKey, TypeTree> learnedTrees = new();
+        private readonly ConcurrentDictionary<UnscopedLearnedTypeKey, TypeTree> learnedTreesUnscoped = new();
         private readonly ConcurrentDictionary<LearnedTypeKey, ConcurrentBag<WeakReference<SerializedType>>> pendingStrippedTypes = new();
         private readonly ConcurrentDictionary<LearnedTypeKey, byte> attemptedUnlearnedProbes = new();
+        private readonly ConcurrentDictionary<UnscopedLearnedTypeKey, byte> attemptedUnlearnedProbesUnscoped = new();
 
         private readonly object externalLock = new();
         private readonly List<ExternalTypeTreeEntry> externalEntries = new();
@@ -41,17 +62,54 @@ namespace AssetStudio
         /// Automatically backfills any previously loaded stripped <see cref="SerializedType"/> instances
         /// waiting on the same key without duplicating node lists.
         /// </summary>
-        public bool RegisterLearnedTypeTree(int classId, ReadOnlySpan<byte> oldTypeHash, TypeTree typeTree)
+        public bool RegisterLearnedTypeTree(int classId, ReadOnlySpan<byte> oldTypeHash, TypeTree typeTree) =>
+            RegisterLearnedTypeTree(classId, oldTypeHash, typeTree, schemaContext: default);
+
+        /// <summary>
+        /// Registers a canonical TypeTree learned from a TypeTree-enabled <see cref="SerializedFile"/>
+        /// in the current project session, isolated by <c>(classId, oldTypeHash, formatVersion, platform, engineVariant, endian)</c>
+        /// so incompatible schemas are never reused across platforms, endianness, format versions, or engine variants.
+        /// Automatically backfills compatible waiting stripped <see cref="SerializedType"/> instances.
+        /// </summary>
+        public bool RegisterLearnedTypeTree(
+            int classId,
+            ReadOnlySpan<byte> oldTypeHash,
+            TypeTree typeTree,
+            TypeTreeSchemaContext schemaContext)
         {
-            if (typeTree?.m_Nodes is not { Count: > 0 } || !TryCreateLearnedKey(classId, oldTypeHash, out var key))
+            if (typeTree?.m_Nodes is not { Count: > 0 } || !TryCreateLearnedKey(classId, oldTypeHash, schemaContext, out var key, out var unscopedKey))
             {
                 return false;
             }
 
             bool added = learnedTrees.TryAdd(key, typeTree);
             attemptedUnlearnedProbes.TryRemove(key, out _);
+            attemptedUnlearnedProbesUnscoped.TryRemove(unscopedKey, out _);
             var canonicalTree = added ? typeTree : (learnedTrees.TryGetValue(key, out var existing) ? existing : typeTree);
 
+            learnedTreesUnscoped.AddOrUpdate(
+                unscopedKey,
+                canonicalTree,
+                (_, prior) => ReferenceEquals(prior, canonicalTree) || ReferenceEquals(prior.m_Nodes, canonicalTree.m_Nodes)
+                    ? prior
+                    : AmbiguousLearnedTree);
+
+            BackfillWaiters(key, canonicalTree);
+
+            // Stripped files whose version string was "0.0.0" register with EngineVariant.Unknown;
+            // allow standard Unity schemas (never Tuanjie) of the exact same FormatVersion/Platform/Endian to backfill them.
+            if (key.Context.EngineVariant == EngineVariant.Unity)
+            {
+                var strippedUnityKey = key with { Context = key.Context with { EngineVariant = EngineVariant.Unknown } };
+                attemptedUnlearnedProbes.TryRemove(strippedUnityKey, out _);
+                BackfillWaiters(strippedUnityKey, canonicalTree);
+            }
+
+            return added;
+        }
+
+        private void BackfillWaiters(LearnedTypeKey key, TypeTree canonicalTree)
+        {
             if (pendingStrippedTypes.TryRemove(key, out var waiters))
             {
                 while (waiters.TryTake(out var weakRef))
@@ -62,22 +120,82 @@ namespace AssetStudio
                     }
                 }
             }
-
-            return added;
         }
 
         /// <summary>
         /// Looks up a previously learned project-wide TypeTree by exact <c>(classId, oldTypeHash)</c>.
+        /// Returns false if multiple incompatible contexts registered different trees for the same hash.
         /// </summary>
         public bool TryGetLearnedTypeTree(int classId, ReadOnlySpan<byte> oldTypeHash, [NotNullWhen(true)] out TypeTree? typeTree)
         {
             typeTree = null;
-            if (!TryCreateLearnedKey(classId, oldTypeHash, out var key))
+            if (!TryCreateUnscopedKey(classId, oldTypeHash, out var unscopedKey))
             {
                 return false;
             }
 
-            return learnedTrees.TryGetValue(key, out typeTree) && typeTree.m_Nodes.Count > 0;
+            var defaultKey = new LearnedTypeKey(unscopedKey.ClassId, unscopedKey.HashLo, unscopedKey.HashHi, default);
+            if (learnedTrees.TryGetValue(defaultKey, out typeTree) && typeTree.m_Nodes.Count > 0)
+            {
+                return true;
+            }
+
+            if (learnedTreesUnscoped.TryGetValue(unscopedKey, out var unscoped)
+                && !ReferenceEquals(unscoped, AmbiguousLearnedTree)
+                && unscoped.m_Nodes.Count > 0)
+            {
+                typeTree = unscoped;
+                return true;
+            }
+
+            typeTree = null;
+            return false;
+        }
+
+        /// <summary>
+        /// Looks up a previously learned project-wide TypeTree scoped strictly to <paramref name="schemaContext"/>.
+        /// </summary>
+        public bool TryGetLearnedTypeTree(
+            int classId,
+            ReadOnlySpan<byte> oldTypeHash,
+            TypeTreeSchemaContext schemaContext,
+            [NotNullWhen(true)] out TypeTree? typeTree)
+        {
+            typeTree = null;
+            if (!TryCreateLearnedKey(classId, oldTypeHash, schemaContext, out var key, out var unscopedKey))
+            {
+                return false;
+            }
+
+            if (key.Context.IsUnspecified)
+            {
+                return TryGetLearnedTypeTree(classId, oldTypeHash, out typeTree);
+            }
+
+            if (learnedTrees.TryGetValue(key, out typeTree) && typeTree.m_Nodes.Count > 0)
+            {
+                return true;
+            }
+
+            // A stripped file with "0.0.0" has EngineVariant.Unknown; match an exact (Format, Platform, Endian) Unity tree.
+            if (key.Context.EngineVariant == EngineVariant.Unknown)
+            {
+                var unityKey = key with { Context = key.Context with { EngineVariant = EngineVariant.Unity } };
+                if (learnedTrees.TryGetValue(unityKey, out typeTree) && typeTree.m_Nodes.Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            // Also allow explicitly context-free registrations (via legacy 3-argument RegisterLearnedTypeTree).
+            var defaultKey = new LearnedTypeKey(unscopedKey.ClassId, unscopedKey.HashLo, unscopedKey.HashHi, default);
+            if (learnedTrees.TryGetValue(defaultKey, out typeTree) && typeTree.m_Nodes.Count > 0)
+            {
+                return true;
+            }
+
+            typeTree = null;
+            return false;
         }
 
         /// <summary>
@@ -86,42 +204,65 @@ namespace AssetStudio
         public void ClearLearnedTypeTrees()
         {
             learnedTrees.Clear();
+            learnedTreesUnscoped.Clear();
             pendingStrippedTypes.Clear();
             attemptedUnlearnedProbes.Clear();
+            attemptedUnlearnedProbesUnscoped.Clear();
         }
 
         internal bool IsUnlearnedProbeAttempted(int classId, ReadOnlySpan<byte> oldTypeHash)
         {
-            return TryCreateLearnedKey(classId, oldTypeHash, out var key)
-                && attemptedUnlearnedProbes.ContainsKey(key);
+            return TryCreateUnscopedKey(classId, oldTypeHash, out var unscopedKey)
+                && attemptedUnlearnedProbesUnscoped.ContainsKey(unscopedKey);
+        }
+
+        internal bool IsUnlearnedProbeAttempted(int classId, ReadOnlySpan<byte> oldTypeHash, TypeTreeSchemaContext schemaContext)
+        {
+            if (!TryCreateLearnedKey(classId, oldTypeHash, schemaContext, out var key, out var unscopedKey))
+            {
+                return false;
+            }
+
+            return key.Context.IsUnspecified
+                ? attemptedUnlearnedProbesUnscoped.ContainsKey(unscopedKey)
+                : attemptedUnlearnedProbes.ContainsKey(key);
         }
 
         internal void MarkUnlearnedProbeAttempted(int classId, ReadOnlySpan<byte> oldTypeHash)
         {
-            if (TryCreateLearnedKey(classId, oldTypeHash, out var key))
+            MarkUnlearnedProbeAttempted(classId, oldTypeHash, schemaContext: default);
+        }
+
+        internal void MarkUnlearnedProbeAttempted(int classId, ReadOnlySpan<byte> oldTypeHash, TypeTreeSchemaContext schemaContext)
+        {
+            if (TryCreateLearnedKey(classId, oldTypeHash, schemaContext, out var key, out var unscopedKey))
             {
                 attemptedUnlearnedProbes.TryAdd(key, 0);
+                attemptedUnlearnedProbesUnscoped.TryAdd(unscopedKey, 0);
             }
         }
 
         /// <summary>
         /// Attaches a learned TypeTree immediately if already known, or tracks a weak reference
-        /// so that later TypeTree-enabled files in the same session backfill <see cref="SerializedType.m_Type"/>
-        /// automatically without retaining closed files in memory.
+        /// so that later compatible TypeTree-enabled files in the same session backfill
+        /// <see cref="SerializedType.m_Type"/> automatically without retaining closed files in memory.
         /// </summary>
-        internal bool AttachOrTrackStrippedType(SerializedType serializedType)
+        internal bool AttachOrTrackStrippedType(SerializedType serializedType) =>
+            AttachOrTrackStrippedType(serializedType, schemaContext: default);
+
+        internal bool AttachOrTrackStrippedType(SerializedType serializedType, TypeTreeSchemaContext schemaContext)
         {
             if (serializedType == null || serializedType.m_Type?.m_Nodes is { Count: > 0 } || serializedType.m_OldTypeHash == null)
             {
                 return false;
             }
 
-            if (!TryCreateLearnedKey(serializedType.classID, serializedType.m_OldTypeHash, out var key))
+            if (!TryCreateLearnedKey(serializedType.classID, serializedType.m_OldTypeHash, schemaContext, out var key, out _))
             {
                 return false;
             }
 
-            if (learnedTrees.TryGetValue(key, out var existing) && existing.m_Nodes.Count > 0)
+            if (TryGetLearnedTypeTree(serializedType.classID, serializedType.m_OldTypeHash, schemaContext, out var existing))
             {
                 Interlocked.CompareExchange(ref serializedType.m_Type, existing, null);
                 return true;
@@ -131,7 +272,7 @@ namespace AssetStudio
             waiters.Add(new WeakReference<SerializedType>(serializedType));
 
             // Re-check after enqueueing to close any concurrent registration window.
-            if (learnedTrees.TryGetValue(key, out existing) && existing.m_Nodes.Count > 0)
+            if (TryGetLearnedTypeTree(serializedType.classID, serializedType.m_OldTypeHash, schemaContext, out existing))
             {
                 Interlocked.CompareExchange(ref serializedType.m_Type, existing, null);
                 return true;
@@ -140,7 +281,7 @@ namespace AssetStudio
             return false;
         }
 
-        private static bool TryCreateLearnedKey(int classId, ReadOnlySpan<byte> oldTypeHash, out LearnedTypeKey key)
+        private static bool TryCreateUnscopedKey(int classId, ReadOnlySpan<byte> oldTypeHash, out UnscopedLearnedTypeKey key)
         {
             if (oldTypeHash.Length != HashLength)
             {
@@ -156,7 +297,28 @@ namespace AssetStudio
                 return false;
             }
 
-            key = new LearnedTypeKey(classId, lo, hi);
+            key = new UnscopedLearnedTypeKey(classId, lo, hi);
+            return true;
+        }
+
+        private static bool TryCreateLearnedKey(
+            int classId,
+            ReadOnlySpan<byte> oldTypeHash,
+            TypeTreeSchemaContext schemaContext,
+            out LearnedTypeKey key,
+            out UnscopedLearnedTypeKey unscopedKey)
+        {
+            if (!TryCreateUnscopedKey(classId, oldTypeHash, out unscopedKey))
+            {
+                key = default;
+                return false;
+            }
+
+            key = new LearnedTypeKey(
+                unscopedKey.ClassId,
+                unscopedKey.HashLo,
+                unscopedKey.HashHi,
+                LearnedTypeContext.FromSchemaContext(schemaContext));
             return true;
         }
 
@@ -345,7 +507,7 @@ namespace AssetStudio
             byte[]? typeHash,
             byte[]? scriptHash,
             [NotNullWhen(true)] out TypeTree? tree) =>
-            TryGetForType(classId, unityVersion, buildType: null, typeHash, scriptHash, out tree);
+            TryGetForType(classId, unityVersion, buildType: null, typeHash, scriptHash, schemaContext: default, out tree);
 
         internal bool TryGetForType(
             int classId,
@@ -353,6 +515,16 @@ namespace AssetStudio
             BuildType? buildType,
             byte[]? typeHash,
             byte[]? scriptHash,
+            [NotNullWhen(true)] out TypeTree? tree) =>
+            TryGetForType(classId, unityVersion, buildType, typeHash, scriptHash, schemaContext: default, out tree);
+
+        internal bool TryGetForType(
+            int classId,
+            int[]? unityVersion,
+            BuildType? buildType,
+            byte[]? typeHash,
+            byte[]? scriptHash,
+            TypeTreeSchemaContext schemaContext,
             [NotNullWhen(true)] out TypeTree? tree)
         {
             tree = null;
@@ -360,13 +532,12 @@ namespace AssetStudio
             bool hasNonZeroTypeHash = typeHash != null && typeHash.Length == HashLength && !ExternalTypeTreeEntry.IsAllZeroHash(typeHash);
             bool hasNonZeroScriptHash = scriptHash != null && scriptHash.Length == HashLength && !ExternalTypeTreeEntry.IsAllZeroHash(scriptHash);
 
-            // 1. Exact typeHash match (ExtractTypeTree archive first, then session-learned, then external schemas)
             if (hasNonZeroTypeHash && TryGet(typeHash!, out tree))
             {
                 return true;
             }
 
-            if (hasNonZeroTypeHash && TryGetLearnedTypeTree(classId, typeHash!, out tree))
+            if (hasNonZeroTypeHash && TryGetLearnedTypeTree(classId, typeHash!, schemaContext, out tree))
             {
                 return true;
             }

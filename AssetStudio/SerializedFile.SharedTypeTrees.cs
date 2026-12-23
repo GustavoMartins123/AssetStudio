@@ -55,7 +55,7 @@ namespace AssetStudio
                     HashSet<TypeTree> activeTrees = [with(capacity: 1)];
                     AppendNodes(tree, 0, 0, 0);
                     tree.m_Nodes = assetsManager != null && nodes.Count > 0
-                        ? assetsManager.GetOrInternCanonicalTypeTreeNodes(nodes)
+                        ? assetsManager.GetOrInternCanonicalTypeTreeNodes(nodes, TypeTreeSchemaContext.FromSerializedFile(this))
                         : nodes;
                     // All node strings are already resolved on m_Type / m_Name; drop dead raw buffer to keep RAM minimal.
                     tree.m_StringBuffer = Array.Empty<byte>();

@@ -69,8 +69,6 @@ namespace AssetStudio
         private readonly AssetHandleMaterializer materializer;
         private readonly UnityVersionResolver unityVersions;
         private readonly ExternalTypeTreeLoader externalTypeTrees;
-        private readonly object canonicalTypeTreeListLock = new();
-        private readonly Dictionary<CanonicalTypeTreeListKey, List<TypeTreeNode>> canonicalTypeTreeLists = new();
 
         internal AssetHandleMaterializer Materializer => materializer;
         internal long MaterializationDecodeCount => materializer.MaterializationDecodeCount;
@@ -78,6 +76,8 @@ namespace AssetStudio
 
         public AssetsManager()
         {
+            SessionStrings = new SessionStringPool();
+            TypeTreePool = new TypeTreeCanonicalPool(SessionStrings);
             Files = new AssetFileRegistry(this);
             Resources = new ResourceReaderRegistry(this);
             serialized = new SerializedFileLoader(this);
@@ -273,8 +273,10 @@ namespace AssetStudio
         public DecompressedBundleCache? DecompressionCache { get; set; }
         /// <summary>TypeTrees loaded from extracted TypeTree data archives (Unity 6000.5+ ExtractTypeTree builds).</summary>
         public TypeTreeStore TypeTreeStore { get; private set; } = new TypeTreeStore();
-        /// <summary>Project-scoped canonical pool deduplicating parsed TypeTrees and field strings without fixed caps.</summary>
-        public TypeTreeCanonicalPool TypeTreePool { get; } = new TypeTreeCanonicalPool();
+        /// <summary>Project/session-scoped string deduplication table released automatically on Clear/Dispose.</summary>
+        public SessionStringPool SessionStrings { get; }
+        /// <summary>Project-scoped canonical pool deduplicating parsed TypeTrees, nodes, and read/write plans without fixed caps.</summary>
+        public TypeTreeCanonicalPool TypeTreePool { get; }
 
         private AssetReaderLimits readerLimits = AssetReaderLimits.Default;
         /// <summary>Configurable resource and recursion safety limits applied when reading containers, bundles, and TypeTrees.</summary>
@@ -341,6 +343,34 @@ namespace AssetStudio
         /// <summary>Advances the active session generation so any superseded in-flight load cannot commit stale state.</summary>
         public long AdvanceSessionGeneration() => Interlocked.Increment(ref sessionGeneration);
 
+        private AssetDiagnostic InternDiagnosticStrings(AssetDiagnostic diagnostic)
+        {
+            string code = SessionStrings.Intern(diagnostic.Code, SessionStringCategory.DiagnosticMessage);
+            string message = SessionStrings.Intern(diagnostic.Message, SessionStringCategory.DiagnosticMessage);
+            string? filePath = diagnostic.FilePath != null
+                ? SessionStrings.Intern(diagnostic.FilePath, SessionStringCategory.Path)
+                : null;
+            string? engineVersion = diagnostic.EngineVersion != null
+                ? SessionStrings.Intern(diagnostic.EngineVersion, SessionStringCategory.General)
+                : null;
+
+            if (ReferenceEquals(code, diagnostic.Code)
+                && ReferenceEquals(message, diagnostic.Message)
+                && ReferenceEquals(filePath, diagnostic.FilePath)
+                && ReferenceEquals(engineVersion, diagnostic.EngineVersion))
+            {
+                return diagnostic;
+            }
+
+            return diagnostic with
+            {
+                Code = code,
+                Message = message,
+                FilePath = filePath,
+                EngineVersion = engineVersion
+            };
+        }
+
         internal void RecordDiagnostic(AssetDiagnostic diagnostic)
         {
             if (diagnostic == null)
@@ -348,6 +378,7 @@ namespace AssetStudio
                 return;
             }
 
+            diagnostic = InternDiagnosticStrings(diagnostic);
             lock (diagnosticsLock)
             {
                 diagnostics.Add(diagnostic);
@@ -356,6 +387,12 @@ namespace AssetStudio
 
         internal void RecordDiagnosticIfCurrent(long generation, AssetDiagnostic diagnostic)
         {
+            if (diagnostic == null)
+            {
+                return;
+            }
+
+            diagnostic = InternDiagnosticStrings(diagnostic);
             lock (diagnosticsLock)
             {
                 if (SessionGeneration == generation)
@@ -733,92 +770,23 @@ namespace AssetStudio
             Clear(resetSharedState: true);
         }
 
-        /// <param name="resetSharedState">Use false for a reader inside an active project.
-        /// Other readers can still hold handles from the process-wide asset origin table.</param>
-        private readonly struct CanonicalTypeTreeListKey : IEquatable<CanonicalTypeTreeListKey>
+        internal List<TypeTreeNode> GetOrInternCanonicalTypeTreeNodes(
+            List<TypeTreeNode> nodes,
+            TypeTreeSchemaContext schemaContext = default)
         {
-            private readonly List<TypeTreeNode> _nodes;
-            private readonly int _hashCode;
-
-            public CanonicalTypeTreeListKey(List<TypeTreeNode> nodes)
-            {
-                _nodes = nodes;
-                var hash = new HashCode();
-                hash.Add(nodes.Count);
-                for (int i = 0; i < nodes.Count; i++)
-                {
-                    var n = nodes[i];
-                    hash.Add(n.m_Version);
-                    hash.Add(n.m_Level);
-                    hash.Add(n.m_TypeFlags);
-                    hash.Add(n.m_TypeStrOffset);
-                    hash.Add(n.m_NameStrOffset);
-                    hash.Add(n.m_ByteSize);
-                    hash.Add(n.m_Index);
-                    hash.Add(n.m_MetaFlag);
-                    hash.Add(n.m_RefTypeHash);
-                    hash.Add(n.m_Type, StringComparer.Ordinal);
-                    hash.Add(n.m_Name, StringComparer.Ordinal);
-                }
-                _hashCode = hash.ToHashCode();
-            }
-
-            public bool Equals(CanonicalTypeTreeListKey other)
-            {
-                var left = _nodes;
-                var right = other._nodes;
-                if (ReferenceEquals(left, right))
-                {
-                    return true;
-                }
-                if (left.Count != right.Count || _hashCode != other._hashCode)
-                {
-                    return false;
-                }
-                for (int i = 0; i < left.Count; i++)
-                {
-                    var a = left[i];
-                    var b = right[i];
-                    if (a.m_Version != b.m_Version
-                        || a.m_Level != b.m_Level
-                        || a.m_TypeFlags != b.m_TypeFlags
-                        || a.m_TypeStrOffset != b.m_TypeStrOffset
-                        || a.m_NameStrOffset != b.m_NameStrOffset
-                        || a.m_ByteSize != b.m_ByteSize
-                        || a.m_Index != b.m_Index
-                        || a.m_MetaFlag != b.m_MetaFlag
-                        || a.m_RefTypeHash != b.m_RefTypeHash
-                        || !string.Equals(a.m_Type, b.m_Type, StringComparison.Ordinal)
-                        || !string.Equals(a.m_Name, b.m_Name, StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-                }
-                return true;
-            }
-
-            public override bool Equals(object? obj) => obj is CanonicalTypeTreeListKey other && Equals(other);
-
-            public override int GetHashCode() => _hashCode;
+            return TypeTreePool.GetOrInternNodes(nodes, schemaContext);
         }
 
-        internal List<TypeTreeNode> GetOrInternCanonicalTypeTreeNodes(List<TypeTreeNode> nodes)
+        /// <summary>
+        /// Compacts temporary session metadata tables (parse-time blob indices, cached TypeTree write plans,
+        /// session string pool buckets, and arena slack) without discarding live project data.
+        /// </summary>
+        public long TrimSessionMetadataCaches()
         {
-            if (nodes.Count == 0)
-            {
-                return nodes;
-            }
-
-            var key = new CanonicalTypeTreeListKey(nodes);
-            lock (canonicalTypeTreeListLock)
-            {
-                if (canonicalTypeTreeLists.TryGetValue(key, out var canonical))
-                {
-                    return canonical;
-                }
-                canonicalTypeTreeLists.Add(key, nodes);
-                return nodes;
-            }
+            long freed = TypeTreePool.TrimTemporaryCaches();
+            SessionStrings.Compact();
+            ProjectIndex?.Arena?.TrimExcess();
+            return freed;
         }
 
         internal void OnSerializedFileMaterializedObjectsCleared(SerializedFile file)
@@ -831,11 +799,7 @@ namespace AssetStudio
         {
             AdvanceSessionGeneration();
             TypeTreePool.Clear();
-            lock (canonicalTypeTreeListLock)
-            {
-                canonicalTypeTreeLists.Clear();
-                canonicalTypeTreeLists.TrimExcess();
-            }
+            SessionStrings.Clear();
             instanceShouldStopLoading = false;
             instanceMemoryPressureBypassed = false;
 
@@ -959,6 +923,8 @@ namespace AssetStudio
             }
 
             Clear(resetSharedState);
+            TypeTreePool.Dispose();
+            SessionStrings.Dispose();
 
             Concurrency.Dispose();
         }

@@ -151,9 +151,10 @@ namespace AssetStudio
             // Parsing can outlive a project clear. Never attach later types to the replacement store.
             typeTreeStore ??= assetsManager?.TypeTreeStore;
             this.reader = reader;
+            var sessionStrings = assetsManager?.SessionStrings;
             fullName = reader.FullPath;
             originalPath = reader.FullPath;
-            fileName = reader.FileName;
+            fileName = sessionStrings != null ? sessionStrings.Intern(reader.FileName, SessionStringCategory.FileIdentifier) : reader.FileName;
 
             // ReadHeader
             header = new SerializedFileHeader();
@@ -422,9 +423,14 @@ namespace AssetStudio
                     m_External.type = reader.ReadInt32();
                 }
                 var rawPathName = reader.ReadStringToNull();
-                m_External.pathName = assetsManager?.TypeTreePool.InternString(rawPathName) ?? rawPathName;
+                var extStrings = assetsManager?.SessionStrings;
+                m_External.pathName = extStrings != null
+                    ? extStrings.Intern(rawPathName, SessionStringCategory.Path)
+                    : rawPathName;
                 var rawExternalName = Path.GetFileName(m_External.pathName.Replace('\\', '/'));
-                m_External.fileName = assetsManager?.TypeTreePool.InternString(rawExternalName) ?? rawExternalName;
+                m_External.fileName = extStrings != null
+                    ? extStrings.Intern(rawExternalName, SessionStringCategory.FileIdentifier)
+                    : rawExternalName;
                 m_Externals.Add(m_External);
             }
 
@@ -840,7 +846,9 @@ namespace AssetStudio
                     ReadTypeTree(type.m_Type);
                     if (assetsManager != null && type.m_Type.m_Nodes.Count > 0)
                     {
-                        type.m_Type.m_Nodes = assetsManager.GetOrInternCanonicalTypeTreeNodes(type.m_Type.m_Nodes);
+                        type.m_Type.m_Nodes = assetsManager.GetOrInternCanonicalTypeTreeNodes(
+                            type.m_Type.m_Nodes,
+                            TypeTreeSchemaContext.FromSerializedFile(this));
                     }
                 }
                 type.HasEmbeddedTypeTree = type.m_Type?.m_Nodes.Count > 0;
@@ -848,9 +856,13 @@ namespace AssetStudio
                 {
                     if (isRefType)
                     {
-                        type.m_KlassName = reader.ReadStringToNull();
-                        type.m_NameSpace = reader.ReadStringToNull();
-                        type.m_AsmName = reader.ReadStringToNull();
+                        var refStrings = assetsManager?.SessionStrings;
+                        var rawKlass = reader.ReadStringToNull();
+                        var rawNs = reader.ReadStringToNull();
+                        var rawAsm = reader.ReadStringToNull();
+                        type.m_KlassName = refStrings != null ? refStrings.Intern(rawKlass, SessionStringCategory.ClassName) : rawKlass;
+                        type.m_NameSpace = refStrings != null ? refStrings.Intern(rawNs, SessionStringCategory.ClassName) : rawNs;
+                        type.m_AsmName = refStrings != null ? refStrings.Intern(rawAsm, SessionStringCategory.FileIdentifier) : rawAsm;
                     }
                     else
                     {
@@ -862,12 +874,16 @@ namespace AssetStudio
 
                 if (type.HasEmbeddedTypeTree && type.m_Type != null && type.m_OldTypeHash is { Length: 16 })
                 {
-                    typeTreeStore?.RegisterLearnedTypeTree(type.classID, type.m_OldTypeHash, type.m_Type);
+                    typeTreeStore?.RegisterLearnedTypeTree(
+                        type.classID,
+                        type.m_OldTypeHash,
+                        type.m_Type,
+                        TypeTreeSchemaContext.FromSerializedFile(this));
                 }
             }
             else if (type.m_OldTypeHash is { Length: 16 })
             {
-                typeTreeStore?.AttachOrTrackStrippedType(type);
+                typeTreeStore?.AttachOrTrackStrippedType(type, TypeTreeSchemaContext.FromSerializedFile(this));
             }
 
             return type;
@@ -887,8 +903,8 @@ namespace AssetStudio
             var stringPool = assetsManager?.TypeTreePool;
             var rawType = reader.ReadStringToNull();
             var rawName = reader.ReadStringToNull();
-            typeTreeNode.m_Type = stringPool != null ? stringPool.InternString(rawType) : rawType;
-            typeTreeNode.m_Name = stringPool != null ? stringPool.InternString(rawName) : rawName;
+            typeTreeNode.m_Type = stringPool != null ? stringPool.InternString(rawType, SessionStringCategory.ClassName) : rawType;
+            typeTreeNode.m_Name = stringPool != null ? stringPool.InternString(rawName, SessionStringCategory.PropertyName) : rawName;
             typeTreeNode.m_ByteSize = reader.ReadInt32();
             if (header.m_Version == SerializedFileFormatVersion.Unknown_2)
             {
@@ -932,7 +948,13 @@ namespace AssetStudio
             if (header.m_Version is SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees)
                 ReadSharedTreeBlock(blockSize, m_Type);
             else
-                ReadTypeTreeData(reader, blockSize, m_Type, fileName, assetsManager?.TypeTreePool);
+                ReadTypeTreeData(
+                    reader,
+                    blockSize,
+                    m_Type,
+                    fileName,
+                    assetsManager?.TypeTreePool,
+                    TypeTreeSchemaContext.FromSerializedFile(this));
             return true;
         }
 
@@ -941,12 +963,26 @@ namespace AssetStudio
         /// Used for TypeTrees inside format 23 files and for the entries of an extracted TypeTree data archive.
         /// </summary>
         internal static void ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName)
-            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _, canonicalPool: null);
+            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _, canonicalPool: null, schemaContext: null);
 
-        internal static void ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, TypeTreeCanonicalPool? canonicalPool)
-            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _, canonicalPool);
+        internal static void ReadTypeTreeData(
+            EndianBinaryReader reader,
+            long blockSize,
+            TypeTree m_Type,
+            string sourceName,
+            TypeTreeCanonicalPool? canonicalPool,
+            TypeTreeSchemaContext? schemaContext = null)
+            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _, canonicalPool, schemaContext);
 
-        private static Guid[] ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, bool shared, out uint dataVersion, TypeTreeCanonicalPool? canonicalPool = null)
+        private static Guid[] ReadTypeTreeData(
+            EndianBinaryReader reader,
+            long blockSize,
+            TypeTree m_Type,
+            string sourceName,
+            bool shared,
+            out uint dataVersion,
+            TypeTreeCanonicalPool? canonicalPool = null,
+            TypeTreeSchemaContext? schemaContext = null)
         {
             long blockStart = reader.Position;
             long remaining = reader.BaseStream.Length - blockStart;
@@ -975,7 +1011,16 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: {numberOfNodes} nodes and {stringBufferSize} string bytes do not fill {blockSize} bytes.");
             }
-            ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, hasRefTypeHash: true, sourceName, retainStringBuffer: shared, canonicalPool: canonicalPool);
+            ReadTypeTreeBlobNodes(
+                reader,
+                m_Type,
+                numberOfNodes,
+                stringBufferSize,
+                hasRefTypeHash: true,
+                sourceName,
+                retainStringBuffer: shared,
+                canonicalPool: canonicalPool,
+                schemaContext: schemaContext);
             Guid[] hashes = Array.Empty<Guid>();
             if (shared)
             {
@@ -1009,7 +1054,8 @@ namespace AssetStudio
                 header.m_Version >= SerializedFileFormatVersion.TypeTreeNodeWithTypeFlags,
                 fileName,
                 retainStringBuffer: false,
-                canonicalPool: assetsManager?.TypeTreePool);
+                canonicalPool: assetsManager?.TypeTreePool,
+                schemaContext: TypeTreeSchemaContext.FromSerializedFile(this));
         }
 
         private static void ReadTypeTreeBlobNodes(
@@ -1020,7 +1066,8 @@ namespace AssetStudio
             bool hasRefTypeHash,
             string sourceName,
             bool retainStringBuffer = false,
-            TypeTreeCanonicalPool? canonicalPool = null)
+            TypeTreeCanonicalPool? canonicalPool = null,
+            TypeTreeSchemaContext? schemaContext = null)
         {
             int nodeSize = hasRefTypeHash ? 32 : 24;
             ValidateCount(reader, numberOfNodes, nodeSize, "TypeTree node", sourceName);
@@ -1047,15 +1094,14 @@ namespace AssetStudio
 
                 if (!retainStringBuffer && m_Type.m_Nodes.Count == 0 && canonicalPool != null)
                 {
-                    // Project-scoped canonical deduplication (no fixed cap, no GC weak handles):
-                    // shares immutable TypeTree node lists across all bundles of the active AssetsManager
-                    // and drops the dead m_StringBuffer bytes immediately after parsing.
+                    var effectiveContext = schemaContext ?? TypeTreeSchemaContext.ForBlob(hasRefTypeHash, reader.Endian);
                     m_Type.m_Nodes = canonicalPool.GetOrParseBlob(
                         blobSpan,
                         numberOfNodes,
                         stringBufferSize,
                         hasRefTypeHash,
-                        reader.Endian);
+                        reader.Endian,
+                        effectiveContext);
                     m_Type.m_StringBuffer = Array.Empty<byte>();
                 }
                 else
@@ -1105,6 +1151,7 @@ namespace AssetStudio
             }
 
             var lookupVersion = EffectiveVersion;
+            var schemaContext = TypeTreeSchemaContext.FromSerializedFile(this);
 
             if (ExternalTypeTreeCount > 0 && (store.Count > 0 || store.ExternalSchemaEntryCount > 0))
             {
@@ -1123,7 +1170,7 @@ namespace AssetStudio
                         }
                         if (store.TryGet(type.m_TypeTreeHash, out var tree) ||
                             (store.ExternalSchemaEntryCount > 0 &&
-                             store.TryGetForType(type.classID, lookupVersion, buildType, type.m_TypeTreeHash, type.m_ScriptID, out tree)))
+                             store.TryGetForType(type.classID, lookupVersion, buildType, type.m_TypeTreeHash, type.m_ScriptID, schemaContext, out tree)))
                         {
                             type.m_Type = tree;
                         }
@@ -1147,14 +1194,14 @@ namespace AssetStudio
                     }
                     if (store.LearnedTypeTreeCount > 0
                         && type.m_OldTypeHash is { Length: 16 }
-                        && store.TryGetLearnedTypeTree(type.classID, type.m_OldTypeHash, out var learned))
+                        && store.TryGetLearnedTypeTree(type.classID, type.m_OldTypeHash, schemaContext, out var learned))
                     {
                         type.m_Type = learned;
                         attached++;
                         continue;
                     }
                     if (store.ExternalSchemaEntryCount > 0
-                        && store.TryGetForType(type.classID, lookupVersion, buildType, type.m_OldTypeHash, type.m_ScriptID, out var resolved))
+                        && store.TryGetForType(type.classID, lookupVersion, buildType, type.m_OldTypeHash, type.m_ScriptID, schemaContext, out var resolved))
                     {
                         type.m_Type = resolved;
                         attached++;

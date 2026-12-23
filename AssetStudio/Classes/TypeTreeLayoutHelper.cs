@@ -611,7 +611,7 @@ namespace AssetStudio
 
             if (st.m_OldTypeHash is { Length: 16 } hash
                 && reader.assetsFile?.assetsManager?.TypeTreeStore is { LearnedTypeTreeCount: > 0 } store
-                && store.TryGetLearnedTypeTree(st.classID, hash, out var learned))
+                && store.TryGetLearnedTypeTree(st.classID, hash, TypeTreeSchemaContext.FromSerializedFile(reader.assetsFile), out var learned))
             {
                 Interlocked.CompareExchange(ref st.m_Type, learned, null);
                 return st.m_Type ?? learned;

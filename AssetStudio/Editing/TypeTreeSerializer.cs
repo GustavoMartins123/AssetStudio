@@ -224,7 +224,23 @@ public static class TypeTreeSerializer
         }
 
         int count = nodes.Count;
-        int[] childCounts = ComputeAndValidateChildCounts(nodes);
+        int[] childCounts;
+        if (TypeTreeCanonicalPool.TryGetCanonicalMetadata(nodes, out var canonicalMeta)
+            && canonicalMeta.ReadPlan.NodeCount == count)
+        {
+            var writePlan = canonicalMeta.GetOrAddWritePlan(
+                new TypeTreeWritePlanKey(format, bigEndian),
+                key => new TypeTreeWritePlan(
+                    key.FormatVersion,
+                    key.BigEndian,
+                    encodedBlobBytes: null,
+                    recursiveChildCounts: ComputeAndValidateChildCounts(nodes)));
+            childCounts = writePlan.RecursiveChildCounts ?? ComputeAndValidateChildCounts(nodes);
+        }
+        else
+        {
+            childCounts = ComputeAndValidateChildCounts(nodes);
+        }
 
         for (int i = 0; i < count; i++)
         {
@@ -413,6 +429,54 @@ public static class TypeTreeSerializer
         int nodeCount = nodes.Count;
 
         byte[] existingStringBuffer = tree.m_StringBuffer ?? Array.Empty<byte>();
+        if (existingStringBuffer.Length == 0
+            && TypeTreeCanonicalPool.TryGetCanonicalMetadata(nodes, out var canonicalMeta)
+            && canonicalMeta.ReadPlan.NodeCount == nodeCount)
+        {
+            var writePlan = canonicalMeta.GetOrAddWritePlan(
+                new TypeTreeWritePlanKey(format, bigEndian),
+                key =>
+                {
+                    byte[] encoded = EncodeBlobTreeBytes(nodes, key.FormatVersion, key.BigEndian, Array.Empty<byte>());
+                    return new TypeTreeWritePlan(
+                        key.FormatVersion,
+                        key.BigEndian,
+                        encodedBlobBytes: encoded,
+                        recursiveChildCounts: null);
+                });
+
+            if (writePlan.EncodedBlobBytes is { Length: > 0 } cachedBytes)
+            {
+                output.Write(cachedBytes, 0, cachedBytes.Length);
+                return;
+            }
+        }
+
+        WriteBlobTreeDirect(output, nodes, existingStringBuffer, hasRefTypeHash, bigEndian);
+    }
+
+    private static byte[] EncodeBlobTreeBytes(
+        List<TypeTreeNode> nodes,
+        SerializedFileFormatVersion format,
+        bool bigEndian,
+        byte[] existingStringBuffer)
+    {
+        bool hasRefTypeHash = format >= SerializedFileFormatVersion.TypeTreeNodeWithTypeFlags;
+        int nodeSize = hasRefTypeHash ? 32 : 24;
+        int initialCapacity = 8 + nodes.Count * nodeSize + Math.Max(64, existingStringBuffer.Length);
+        using var ms = new MemoryStream(initialCapacity);
+        WriteBlobTreeDirect(ms, nodes, existingStringBuffer, hasRefTypeHash, bigEndian);
+        return ms.ToArray();
+    }
+
+    private static void WriteBlobTreeDirect(
+        Stream output,
+        List<TypeTreeNode> nodes,
+        byte[] existingStringBuffer,
+        bool hasRefTypeHash,
+        bool bigEndian)
+    {
+        int nodeCount = nodes.Count;
         bool preserveVerbatim = CanPreserveVerbatimStringBuffer(nodes, existingStringBuffer);
 
         uint[]? rebuiltTypeOffsets = null;

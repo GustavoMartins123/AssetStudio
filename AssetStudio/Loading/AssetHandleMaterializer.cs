@@ -371,10 +371,11 @@ internal sealed class AssetHandleMaterializer(AssetsManager manager)
                 ? assetsFile.ResolveSerializedTypeForObject(metaTypeId, metaClassId, handle.PathID)
                 : null;
 
+            var schemaContext = TypeTreeSchemaContext.FromSerializedFile(assetsFile);
             if (!assetsFile.IsTypeTreeEnabled
                 && existingSerializedType is { m_Type: null, HasEmbeddedTypeTree: false, m_OldTypeHash.Length: 16 } missingType
-                && !manager.TypeTreeStore.TryGetLearnedTypeTree(missingType.classID, missingType.m_OldTypeHash, out _)
-                && !manager.TypeTreeStore.IsUnlearnedProbeAttempted(missingType.classID, missingType.m_OldTypeHash)
+                && !manager.TypeTreeStore.TryGetLearnedTypeTree(missingType.classID, missingType.m_OldTypeHash, schemaContext, out _)
+                && !manager.TypeTreeStore.IsUnlearnedProbeAttempted(missingType.classID, missingType.m_OldTypeHash, schemaContext)
                 && manager.ProjectIndex.Arena.Count > 0)
             {
                 manager.EnsureLearnedTypeTreesForStrippedFiles(new[] { assetsFile }, new[] { handle.Type });

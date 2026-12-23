@@ -77,6 +77,26 @@ namespace AssetStudio
             return "";
         }
 
+        internal static string ReadAlignedStringInterned(this BinaryReader reader, SessionStringCategory category)
+        {
+            if (reader is ObjectReader objReader)
+            {
+                return objReader.ReadAlignedStringInterned(category);
+            }
+
+            return reader.ReadAlignedString();
+        }
+
+        internal static string[] ReadInternedStringArray(this BinaryReader reader, SessionStringCategory category)
+        {
+            if (reader is ObjectReader objReader)
+            {
+                return objReader.ReadInternedStringArray(category);
+            }
+
+            return reader.ReadStringArray();
+        }
+
         public static string ReadStringToNull(this BinaryReader reader, int maxLength = 32767)
         {
             if (maxLength <= 0)
