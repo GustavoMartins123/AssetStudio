@@ -75,15 +75,67 @@ public class AssetClassItem : INotifyPropertyChanged, IEquatable<AssetClassItem>
 
     public void CopyFrom(AssetClassItem other)
     {
-        ClassID = other.ClassID;
-        Name = other.Name;
-        Namespace = other.Namespace;
-        Assembly = other.Assembly;
-        UnityVersion = other.UnityVersion;
-        SourceFile = other.SourceFile;
-        SourceKind = other.SourceKind;
-        ObjectCount = other.ObjectCount;
-        SerializedType = other.SerializedType;
+        ArgumentNullException.ThrowIfNull(other);
+
+        if (_classID != other._classID)
+        {
+            _classID = other._classID;
+            OnPropertyChanged(nameof(ClassID));
+        }
+
+        var nextName = other._name ?? string.Empty;
+        if (!string.Equals(_name, nextName, StringComparison.Ordinal))
+        {
+            _name = nextName;
+            OnPropertyChanged(nameof(Name));
+        }
+
+        var nextNamespace = other._namespace ?? string.Empty;
+        if (!string.Equals(_namespace, nextNamespace, StringComparison.Ordinal))
+        {
+            _namespace = nextNamespace;
+            OnPropertyChanged(nameof(Namespace));
+        }
+
+        var nextAssembly = other._assembly ?? string.Empty;
+        if (!string.Equals(_assembly, nextAssembly, StringComparison.Ordinal))
+        {
+            _assembly = nextAssembly;
+            OnPropertyChanged(nameof(Assembly));
+        }
+
+        var nextUnityVersion = other._unityVersion ?? string.Empty;
+        if (!string.Equals(_unityVersion, nextUnityVersion, StringComparison.Ordinal))
+        {
+            _unityVersion = nextUnityVersion;
+            OnPropertyChanged(nameof(UnityVersion));
+        }
+
+        var nextSourceFile = other._sourceFile ?? string.Empty;
+        if (!string.Equals(_sourceFile, nextSourceFile, StringComparison.Ordinal))
+        {
+            _sourceFile = nextSourceFile;
+            OnPropertyChanged(nameof(SourceFile));
+        }
+
+        var nextSourceKind = other._sourceKind ?? string.Empty;
+        if (!string.Equals(_sourceKind, nextSourceKind, StringComparison.Ordinal))
+        {
+            _sourceKind = nextSourceKind;
+            OnPropertyChanged(nameof(SourceKind));
+        }
+
+        if (_objectCount != other._objectCount)
+        {
+            _objectCount = other._objectCount;
+            OnPropertyChanged(nameof(ObjectCount));
+        }
+
+        if (!EqualityComparer<SerializedType>.Default.Equals(_serializedType, other._serializedType))
+        {
+            _serializedType = other._serializedType;
+            OnPropertyChanged(nameof(SerializedType));
+        }
     }
 
     public bool Equals(AssetClassItem? other)

@@ -16,6 +16,9 @@ public class GameObjectNode : INotifyPropertyChanged
     private const byte FlagIsSceneLoading = 1 << 6;
 
     private static readonly IReadOnlyList<GameObjectNode> EmptyChildren = Array.Empty<GameObjectNode>();
+    private static readonly PropertyChangedEventArgs DepthChangedArgs = new(nameof(Depth));
+    private static readonly PropertyChangedEventArgs IndentWidthChangedArgs = new(nameof(IndentWidth));
+    private static readonly PropertyChangedEventArgs NameChangedArgs = new(nameof(Name));
     private static readonly PropertyChangedEventArgs SubtitleChangedArgs = new(nameof(Subtitle));
     private static readonly PropertyChangedEventArgs HasSubtitleChangedArgs = new(nameof(HasSubtitle));
     private static readonly PropertyChangedEventArgs IsPlaceholderChangedArgs = new(nameof(IsPlaceholder));
@@ -34,6 +37,7 @@ public class GameObjectNode : INotifyPropertyChanged
     private List<GameObjectNode>? children;
     private BulkObservableCollection<GameObjectNode>? observableChildren;
     private string? subtitle;
+    private int _cachedDepth;
     private byte flags;
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -51,20 +55,7 @@ public class GameObjectNode : INotifyPropertyChanged
     public bool HasCachedRenderer { get; set; }
     public bool IsFromPersistentCache => GameObject == null && CachedGameObjectPathId != 0;
 
-    public int Depth
-    {
-        get
-        {
-            int d = 0;
-            var p = Parent;
-            while (p != null && d < 128)
-            {
-                d++;
-                p = p.Parent;
-            }
-            return d;
-        }
-    }
+    public int Depth => _cachedDepth;
 
     public double IndentWidth => Depth * 16.0;
     public bool HasExpandableChildren => ChildCount > 0 || (IsLazySceneRoot && !IsSceneLoaded);
@@ -149,6 +140,18 @@ public class GameObjectNode : INotifyPropertyChanged
         }
     }
 
+    public void UpdatePlaceholderText(string text)
+    {
+        var normalized = text ?? string.Empty;
+        if (string.Equals(Name, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        Name = normalized;
+        OnPropertyChanged(NameChangedArgs);
+    }
+
     public bool IsChecked
     {
         get => (flags & FlagIsChecked) != 0;
@@ -158,15 +161,7 @@ public class GameObjectNode : INotifyPropertyChanged
             OnPropertyChanged(IsCheckedChangedArgs);
 
             if ((flags & FlagUpdatingChildren) != 0) return;
-            var currentChildren = Children;
-            for (var i = 0; i < currentChildren.Count; i++)
-            {
-                var child = currentChildren[i];
-                if (!child.IsPlaceholder)
-                {
-                    child.SetCheckedFromParent(value);
-                }
-            }
+            PropagateCheckedIterative(value);
         }
     }
 
@@ -207,7 +202,11 @@ public class GameObjectNode : INotifyPropertyChanged
     public void AddChild(GameObjectNode child)
     {
         ArgumentNullException.ThrowIfNull(child);
-        child.Parent = this;
+        if (!child.SetParentAndDepth(this))
+        {
+            return;
+        }
+
         if (observableChildren != null)
         {
             observableChildren.Add(child);
@@ -226,20 +225,40 @@ public class GameObjectNode : INotifyPropertyChanged
         var previous = Children;
         for (var i = 0; i < previous.Count; i++)
         {
-            if (ReferenceEquals(previous[i].Parent, this))
+            var prev = previous[i];
+            if (ReferenceEquals(prev.Parent, this))
             {
-                previous[i].Parent = null;
+                prev.SetParentAndDepth(null);
             }
         }
 
+        var acceptedChildren = newChildren;
+        List<GameObjectNode>? filteredChildren = null;
         for (var i = 0; i < newChildren.Count; i++)
         {
-            newChildren[i].Parent = this;
+            var next = newChildren[i];
+            if (next.SetParentAndDepth(this))
+            {
+                filteredChildren?.Add(next);
+            }
+            else if (filteredChildren == null)
+            {
+                filteredChildren = new List<GameObjectNode>(newChildren.Count - 1);
+                for (var j = 0; j < i; j++)
+                {
+                    filteredChildren.Add(newChildren[j]);
+                }
+            }
+        }
+
+        if (filteredChildren != null)
+        {
+            acceptedChildren = filteredChildren;
         }
 
         if (observableChildren != null)
         {
-            observableChildren.ReplaceAll(newChildren);
+            observableChildren.ReplaceAll(acceptedChildren);
             OnPropertyChanged(ChildCountChangedArgs);
             OnPropertyChanged(HasExpandableChildrenChangedArgs);
             OnPropertyChanged(ShowExpanderSpacerChangedArgs);
@@ -247,7 +266,7 @@ public class GameObjectNode : INotifyPropertyChanged
             return;
         }
 
-        observableChildren = new BulkObservableCollection<GameObjectNode>(newChildren);
+        observableChildren = new BulkObservableCollection<GameObjectNode>(acceptedChildren);
         children = null;
         OnPropertyChanged(ChildrenChangedArgs);
         OnPropertyChanged(ChildCountChangedArgs);
@@ -266,19 +285,155 @@ public class GameObjectNode : INotifyPropertyChanged
         }
     }
 
-    private void SetCheckedFromParent(bool value)
+    private bool SetParentAndDepth(GameObjectNode? newParent)
     {
-        flags |= FlagUpdatingChildren;
-        IsChecked = value;
-        flags = (byte)(flags & ~FlagUpdatingChildren);
-
-        var currentChildren = Children;
-        for (var i = 0; i < currentChildren.Count; i++)
+        if (ReferenceEquals(newParent, this))
         {
-            var child = currentChildren[i];
-            if (!child.IsPlaceholder)
+            return false;
+        }
+
+        if (newParent != null && ChildCount > 0 && WouldCreateCycle(newParent))
+        {
+            return false;
+        }
+
+        Parent = newParent;
+        var targetDepth = newParent != null ? newParent._cachedDepth + 1 : 0;
+        if (_cachedDepth != targetDepth)
+        {
+            UpdateDepthIterative(targetDepth);
+        }
+
+        return true;
+    }
+
+    private bool WouldCreateCycle(GameObjectNode candidateParent)
+    {
+        var slow = candidateParent.Parent;
+        var fast = slow?.Parent;
+        while (slow != null)
+        {
+            if (ReferenceEquals(slow, this) || ReferenceEquals(fast, this))
             {
-                child.SetCheckedFromParent(value);
+                return true;
+            }
+
+            if (ReferenceEquals(slow, fast))
+            {
+                break;
+            }
+
+            slow = slow.Parent;
+            fast = fast?.Parent?.Parent;
+        }
+
+        return false;
+    }
+
+    private void UpdateDepthIterative(int rootDepth)
+    {
+        _cachedDepth = rootDepth;
+        if (PropertyChanged != null)
+        {
+            OnPropertyChanged(DepthChangedArgs);
+            OnPropertyChanged(IndentWidthChangedArgs);
+        }
+
+        if (ChildCount == 0)
+        {
+            return;
+        }
+
+        var stack = new Stack<(GameObjectNode Node, int Depth)>();
+        var visited = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance) { this };
+        var rootChildren = Children;
+        for (var i = 0; i < rootChildren.Count; i++)
+        {
+            var child = rootChildren[i];
+            if (visited.Add(child))
+            {
+                stack.Push((child, rootDepth + 1));
+            }
+        }
+
+        while (stack.Count > 0)
+        {
+            var (node, depth) = stack.Pop();
+            if (node._cachedDepth == depth)
+            {
+                continue;
+            }
+
+            node._cachedDepth = depth;
+            if (node.PropertyChanged != null)
+            {
+                node.OnPropertyChanged(DepthChangedArgs);
+                node.OnPropertyChanged(IndentWidthChangedArgs);
+            }
+
+            var nodeChildren = node.Children;
+            for (var i = 0; i < nodeChildren.Count; i++)
+            {
+                var child = nodeChildren[i];
+                if (visited.Add(child))
+                {
+                    stack.Push((child, depth + 1));
+                }
+            }
+        }
+    }
+
+    private void PropagateCheckedIterative(bool value)
+    {
+        var rootChildren = Children;
+        if (rootChildren.Count == 0)
+        {
+            return;
+        }
+
+        var rootExpanded = IsExpanded;
+        var stack = new Stack<(GameObjectNode Node, bool BranchExpanded)>(rootChildren.Count);
+        var visited = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance) { this };
+        for (var i = rootChildren.Count - 1; i >= 0; i--)
+        {
+            var child = rootChildren[i];
+            if (!child.IsPlaceholder && visited.Add(child))
+            {
+                stack.Push((child, rootExpanded));
+            }
+        }
+
+        while (stack.Count > 0)
+        {
+            var (node, branchExpanded) = stack.Pop();
+            node.flags |= FlagUpdatingChildren;
+            try
+            {
+                var changed = node.SetFlag(FlagIsChecked, value);
+                if (changed && branchExpanded)
+                {
+                    node.OnPropertyChanged(IsCheckedChangedArgs);
+                }
+            }
+            finally
+            {
+                node.flags = (byte)(node.flags & ~FlagUpdatingChildren);
+            }
+
+            var nextChildren = node.Children;
+            if (nextChildren.Count == 0)
+            {
+                continue;
+            }
+
+            var childBranchExpanded = branchExpanded && node.IsExpanded;
+            for (var i = nextChildren.Count - 1; i >= 0; i--)
+            {
+                var nextChild = nextChildren[i];
+                if (!nextChild.IsPlaceholder && visited.Add(nextChild))
+                {
+                    stack.Push((nextChild, childBranchExpanded));
+                }
             }
         }
     }
