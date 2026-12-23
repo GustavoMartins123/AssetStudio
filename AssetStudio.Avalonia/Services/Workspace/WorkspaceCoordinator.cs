@@ -2696,7 +2696,7 @@ public sealed class WorkspaceCoordinator : IDisposable
                             for (var k = 0; k < state.ContainerNeedles.Length; k++)
                             {
                                 var cn = state.ContainerNeedles[k];
-                                if (!view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, state.ContainerDirMasks[k], cn.UpperAscii, cn.Chars, cn.IsAscii, cn.CanMatchPureAscii))
+                                if (!view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, state.ContainerDirMasks[k], cn.UpperAscii, cn.Chars, cn.IsAscii, cn.CanMatchPureAscii, cn.HasNoSeparator))
                                 {
                                     containerOk = false;
                                     break;
@@ -2711,7 +2711,7 @@ public sealed class WorkspaceCoordinator : IDisposable
                             for (var k = 0; k < state.ExcludeContainerNeedles.Length; k++)
                             {
                                 var cn = state.ExcludeContainerNeedles[k];
-                                if (view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, state.ExcludeContainerDirMasks[k], cn.UpperAscii, cn.Chars, cn.IsAscii, cn.CanMatchPureAscii))
+                                if (view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, state.ExcludeContainerDirMasks[k], cn.UpperAscii, cn.Chars, cn.IsAscii, cn.CanMatchPureAscii, cn.HasNoSeparator))
                                 {
                                     containerOk = false;
                                     break;
@@ -2944,6 +2944,7 @@ public sealed class WorkspaceCoordinator : IDisposable
             public readonly byte[] UpperAscii;
             public readonly bool IsAscii;
             public readonly bool CanMatchPureAscii;
+            public readonly bool HasNoSeparator;
             public readonly bool HasDigits;
 
             public PreparedNeedle(string text)
@@ -2965,6 +2966,10 @@ public sealed class WorkspaceCoordinator : IDisposable
                 {
                     UpperAscii = Array.Empty<byte>();
                 }
+
+                HasNoSeparator = IsAscii
+                    ? ((ReadOnlySpan<byte>)UpperAscii).IndexOfAny((byte)'/', (byte)'\\') < 0
+                    : ((ReadOnlySpan<char>)Chars).IndexOfAny('/', '\\') < 0;
 
                 var hasDigits = false;
                 for (var i = 0; i < Chars.Length; i++)

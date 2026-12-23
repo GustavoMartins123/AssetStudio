@@ -1082,14 +1082,16 @@ public static class AssetAdvancedFilterEngine
         public readonly byte[] Utf8Bytes;
         public readonly bool IsAscii;
         public readonly bool CanMatchPureAscii;
+        public readonly bool HasNoSeparator;
 
-        private CompiledArenaNeedle(string original, byte[] upperAsciiBytes, byte[] utf8Bytes, bool isAscii, bool canMatchPureAscii)
+        private CompiledArenaNeedle(string original, byte[] upperAsciiBytes, byte[] utf8Bytes, bool isAscii, bool canMatchPureAscii, bool hasNoSeparator)
         {
             Original = original;
             UpperAsciiBytes = upperAsciiBytes;
             Utf8Bytes = utf8Bytes;
             IsAscii = isAscii;
             CanMatchPureAscii = canMatchPureAscii;
+            HasNoSeparator = hasNoSeparator;
         }
 
         public static CompiledArenaNeedle Create(string original)
@@ -1117,7 +1119,10 @@ public static class AssetAdvancedFilterEngine
 
             var utf8 = Encoding.UTF8.GetBytes(original);
             var canMatchPureAscii = isAscii || AssetIndexArena.CanNeedleMatchPureAscii(original.AsSpan());
-            return new CompiledArenaNeedle(original, upperAscii, utf8, isAscii, canMatchPureAscii);
+            var hasNoSeparator = isAscii
+                ? ((ReadOnlySpan<byte>)upperAscii).IndexOfAny((byte)'/', (byte)'\\') < 0
+                : original.AsSpan().IndexOfAny('/', '\\') < 0;
+            return new CompiledArenaNeedle(original, upperAscii, utf8, isAscii, canMatchPureAscii, hasNoSeparator);
         }
     }
 
@@ -1651,7 +1656,7 @@ public static class AssetAdvancedFilterEngine
                     }
 
                     ref readonly var needle = ref includeContainers[c];
-                    if (!view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, mask, needle.UpperAsciiBytes, needle.Original.AsSpan(), needle.IsAscii, needle.CanMatchPureAscii))
+                    if (!view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, mask, needle.UpperAsciiBytes, needle.Original.AsSpan(), needle.IsAscii, needle.CanMatchPureAscii, needle.HasNoSeparator))
                     {
                         rejected = true;
                         break;
@@ -1673,7 +1678,7 @@ public static class AssetAdvancedFilterEngine
                     }
 
                     ref readonly var needle = ref excludeContainers[c];
-                    if (view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, mask, needle.UpperAsciiBytes, needle.Original.AsSpan(), needle.IsAscii, needle.CanMatchPureAscii))
+                    if (view.ContainerContainsPathNormalizedOrdinalIgnoreCase(arenaIndex, mask, needle.UpperAsciiBytes, needle.Original.AsSpan(), needle.IsAscii, needle.CanMatchPureAscii, needle.HasNoSeparator))
                     {
                         rejected = true;
                         break;

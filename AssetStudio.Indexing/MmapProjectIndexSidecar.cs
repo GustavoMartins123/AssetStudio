@@ -1618,65 +1618,104 @@ namespace AssetStudio.Indexing
                 throw new InvalidDataException("Corrupt container directory node id in .idx sidecar.");
             }
 
-            var segChain = new List<(int SegmentId, byte Separator, uint Length)>(16);
-            long totalLenLong = 0;
-            var current = dirNodeId;
-            while (current > 0)
+            DirSegmentSlice[]? rentedChain = null;
+            Span<DirSegmentSlice> chain = stackalloc DirSegmentSlice[64];
+            var chainCount = 0;
+            try
             {
-                var node = ReadDirNodeRecordV2(in lease, current);
-                if (node.ParentId < 0 || node.ParentId >= current)
+                long totalLenLong = 0;
+                var current = dirNodeId;
+                while (current > 0)
                 {
-                    throw new InvalidDataException("Corrupt cyclic directory node chain in .idx sidecar.");
+                    var node = ReadDirNodeRecordV2(in lease, current);
+                    if (node.ParentId < 0 || node.ParentId >= current)
+                    {
+                        throw new InvalidDataException("Corrupt cyclic directory node chain in .idx sidecar.");
+                    }
+
+                    ulong segOffset = 0;
+                    uint segLen = 0;
+                    if (node.SegmentId != 0)
+                    {
+                        var seg = ReadPathSegmentRecordV2(in lease, node.SegmentId);
+                        ValidateSliceU64(seg.Offset, seg.Length, _headerV2.PathSegmentPoolLength);
+                        segOffset = seg.Offset;
+                        segLen = seg.Length;
+                    }
+
+                    if (node.Separator != 0 && node.Separator != (byte)'/' && node.Separator != (byte)'\\')
+                    {
+                        throw new InvalidDataException("Corrupt directory separator byte in .idx sidecar.");
+                    }
+
+                    totalLenLong += segLen + (node.Separator != 0 ? 1L : 0L);
+                    if (totalLenLong > int.MaxValue)
+                    {
+                        throw new InvalidDataException("Reconstructed container path exceeds maximum supported byte length.");
+                    }
+
+                    if (chainCount == chain.Length)
+                    {
+                        var newCap = chain.Length > Array.MaxLength / 2 ? checked(chain.Length + 1) : chain.Length * 2;
+                        var grown = ArrayPool<DirSegmentSlice>.Shared.Rent(newCap);
+                        chain.Slice(0, chainCount).CopyTo(grown);
+                        if (rentedChain != null)
+                        {
+                            ArrayPool<DirSegmentSlice>.Shared.Return(rentedChain);
+                        }
+
+                        rentedChain = grown;
+                        chain = grown;
+                    }
+
+                    chain[chainCount++] = new DirSegmentSlice(segOffset, segLen, node.Separator);
+                    current = node.ParentId;
                 }
 
-                uint segLen = 0;
-                if (node.SegmentId != 0)
+                totalLength = (int)totalLenLong;
+                if (totalLength == 0)
                 {
-                    var seg = ReadPathSegmentRecordV2(in lease, node.SegmentId);
-                    ValidateSliceU64(seg.Offset, seg.Length, _headerV2.PathSegmentPoolLength);
-                    segLen = seg.Length;
+                    return ReadOnlySpan<byte>.Empty;
                 }
 
-                if (node.Separator != 0 && node.Separator != (byte)'/' && node.Separator != (byte)'\\')
+                rentedBuffer = ArrayPool<byte>.Shared.Rent(totalLength);
+                var writePos = 0;
+                for (var i = chainCount - 1; i >= 0; i--)
                 {
-                    throw new InvalidDataException("Corrupt directory separator byte in .idx sidecar.");
+                    ref readonly var entry = ref chain[i];
+                    if (entry.Length > 0)
+                    {
+                        var seg = new CompactPathSegmentRecordV2(entry.Offset, entry.Length);
+                        CopyPathSegmentBytesV2(in lease, in seg, rentedBuffer.AsSpan(writePos, (int)entry.Length));
+                        writePos += (int)entry.Length;
+                    }
+
+                    if (entry.Separator != 0)
+                    {
+                        rentedBuffer[writePos++] = entry.Separator;
+                    }
                 }
 
-                totalLenLong += segLen + (node.Separator != 0 ? 1L : 0L);
-                if (totalLenLong > int.MaxValue)
-                {
-                    throw new InvalidDataException("Reconstructed container path exceeds maximum supported byte length.");
-                }
-
-                segChain.Add((node.SegmentId, node.Separator, segLen));
-                current = node.ParentId;
+                return rentedBuffer.AsSpan(0, totalLength);
             }
-
-            totalLength = (int)totalLenLong;
-            if (totalLength == 0)
+            catch
             {
-                return ReadOnlySpan<byte>.Empty;
-            }
+                if (rentedBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedBuffer);
+                    rentedBuffer = null;
+                }
 
-            rentedBuffer = ArrayPool<byte>.Shared.Rent(totalLength);
-            var writePos = 0;
-            for (var i = segChain.Count - 1; i >= 0; i--)
+                totalLength = 0;
+                throw;
+            }
+            finally
             {
-                var (segId, sep, segLen) = segChain[i];
-                if (segId != 0 && segLen > 0)
+                if (rentedChain != null)
                 {
-                    var seg = ReadPathSegmentRecordV2(in lease, segId);
-                    CopyPathSegmentBytesV2(in lease, seg, rentedBuffer.AsSpan(writePos, (int)segLen));
-                    writePos += (int)segLen;
-                }
-
-                if (sep != 0)
-                {
-                    rentedBuffer[writePos++] = sep;
+                    ArrayPool<DirSegmentSlice>.Shared.Return(rentedChain);
                 }
             }
-
-            return rentedBuffer.AsSpan(0, totalLength);
         }
 
         private CompactDirNodeRecordV2 ReadDirNodeRecordV2(in ViewLease lease, int dirNodeId)
@@ -3714,6 +3753,20 @@ namespace AssetStudio.Indexing
             public int Offset;
             public int Length;
             public string? Value;
+        }
+
+        private readonly struct DirSegmentSlice
+        {
+            public readonly ulong Offset;
+            public readonly uint Length;
+            public readonly byte Separator;
+
+            public DirSegmentSlice(ulong offset, uint length, byte separator)
+            {
+                Offset = offset;
+                Length = length;
+                Separator = separator;
+            }
         }
 
         private struct DecodedStringSlotU64

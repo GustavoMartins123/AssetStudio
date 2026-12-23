@@ -435,6 +435,7 @@ namespace AssetStudio.BatchExport
             public readonly bool IsCaseInsensitiveSubstring;
             public readonly bool IsAsciiNeedle;
             public readonly bool CanMatchPureAscii;
+            public readonly bool NeedleHasNoSeparator;
             public readonly byte[] UpperAsciiNeedle;
             public readonly bool[]? ContainerDirMask;
             public readonly bool EndsWithSeparator;
@@ -458,12 +459,14 @@ namespace AssetStudio.BatchExport
                         UpperAsciiNeedle = bytes;
                         IsAsciiNeedle = true;
                         CanMatchPureAscii = true;
+                        NeedleHasNoSeparator = ((ReadOnlySpan<byte>)bytes).IndexOfAny((byte)'/', (byte)'\\') < 0;
                     }
                     else
                     {
                         UpperAsciiNeedle = Array.Empty<byte>();
                         IsAsciiNeedle = false;
                         CanMatchPureAscii = AssetIndexArena.CanNeedleMatchPureAscii(pattern.AsSpan());
+                        NeedleHasNoSeparator = pattern.AsSpan().IndexOfAny('/', '\\') < 0;
                     }
 
                     if (buildContainerDirMask && arena != null)
@@ -1018,7 +1021,8 @@ namespace AssetStudio.BatchExport
                             p.UpperAsciiNeedle,
                             p.Matcher.Pattern.AsSpan(),
                             p.IsAsciiNeedle,
-                            p.CanMatchPureAscii))
+                            p.CanMatchPureAscii,
+                            p.NeedleHasNoSeparator))
                         {
                             return true;
                         }

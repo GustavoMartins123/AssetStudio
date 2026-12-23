@@ -140,6 +140,7 @@ internal static class AssetListQuery
         private readonly byte[] _upperAsciiNeedle;
         private readonly bool _isAsciiNeedle;
         private readonly bool _canMatchPureAscii;
+        private readonly bool _needleHasNoSeparator;
         private readonly bool _endsWithSeparator;
         private readonly TextFilter[]? _subTerms;
         private bool[]? _normalTypeSmallMatches;
@@ -165,12 +166,14 @@ internal static class AssetListQuery
                 _upperAsciiNeedle = bytes;
                 _isAsciiNeedle = true;
                 _canMatchPureAscii = true;
+                _needleHasNoSeparator = ((ReadOnlySpan<byte>)bytes).IndexOfAny((byte)'/', (byte)'\\') < 0;
             }
             else
             {
                 _upperAsciiNeedle = Array.Empty<byte>();
                 _isAsciiNeedle = false;
                 _canMatchPureAscii = AssetIndexArena.CanNeedleMatchPureAscii(text.AsSpan());
+                _needleHasNoSeparator = text.AsSpan().IndexOfAny('/', '\\') < 0;
             }
         }
 
@@ -441,7 +444,7 @@ internal static class AssetListQuery
                     }
 
                     if (!_endsWithSeparator
-                        && view.ContainerContainsOrdinalIgnoreCase(arenaIndex, dirMask, upperAsciiNeedle, charNeedle, _isAsciiNeedle, _canMatchPureAscii))
+                        && view.ContainerContainsOrdinalIgnoreCase(arenaIndex, dirMask, upperAsciiNeedle, charNeedle, _isAsciiNeedle, _canMatchPureAscii, _needleHasNoSeparator))
                     {
                         return true;
                     }

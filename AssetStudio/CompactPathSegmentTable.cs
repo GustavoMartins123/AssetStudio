@@ -62,6 +62,7 @@ namespace AssetStudio
         private int[] _segSlabIndices;
         private int[] _segOffsets;
         private int[] _segLengths;
+        private int[] _segHashes;
         private int[] _segNext;
         private int[] _segBuckets;
         private int _segmentCount;
@@ -94,6 +95,7 @@ namespace AssetStudio
             _segSlabIndices = new int[segCap];
             _segOffsets = new int[segCap];
             _segLengths = new int[segCap];
+            _segHashes = new int[segCap];
             _segNext = new int[segCap];
             _segBuckets = new int[segCap];
             Array.Fill(_segBuckets, -1);
@@ -2213,6 +2215,7 @@ namespace AssetStudio
             _segSlabIndices = new int[segCap];
             _segOffsets = new int[segCap];
             _segLengths = new int[segCap];
+            _segHashes = new int[segCap];
             _segNext = new int[segCap];
             _segBuckets = new int[segCap];
             Array.Fill(_segBuckets, -1);
@@ -2262,6 +2265,7 @@ namespace AssetStudio
                 Array.Resize(ref _segSlabIndices, targetSeg);
                 Array.Resize(ref _segOffsets, targetSeg);
                 Array.Resize(ref _segLengths, targetSeg);
+                Array.Resize(ref _segHashes, targetSeg);
                 Array.Resize(ref _segNext, targetSeg);
             }
 
@@ -2282,6 +2286,7 @@ namespace AssetStudio
             total += (long)_segSlabIndices.Length * sizeof(int);
             total += (long)_segOffsets.Length * sizeof(int);
             total += (long)_segLengths.Length * sizeof(int);
+            total += (long)_segHashes.Length * sizeof(int);
             total += (long)_segNext.Length * sizeof(int);
             total += (long)_segBuckets.Length * sizeof(int);
 
@@ -2334,7 +2339,8 @@ namespace AssetStudio
 
             for (int id = _segBuckets[bucket]; id != -1; id = _segNext[id])
             {
-                if (_segLengths[id] == byteLen
+                if (_segHashes[id] == hash
+                    && _segLengths[id] == byteLen
                     && _slabs[_segSlabIndices[id]].AsSpan(_segOffsets[id], byteLen).SequenceEqual(utf8Span))
                 {
                     return id;
@@ -2354,6 +2360,7 @@ namespace AssetStudio
             _segSlabIndices[newId] = slabIndex;
             _segOffsets[newId] = slabOffset;
             _segLengths[newId] = byteLen;
+            _segHashes[newId] = hash;
             _segNext[newId] = _segBuckets[bucket];
             _segBuckets[bucket] = newId;
             return newId;
@@ -2466,6 +2473,7 @@ namespace AssetStudio
             Array.Resize(ref _segSlabIndices, newCap);
             Array.Resize(ref _segOffsets, newCap);
             Array.Resize(ref _segLengths, newCap);
+            Array.Resize(ref _segHashes, newCap);
             Array.Resize(ref _segNext, newCap);
         }
 
@@ -2495,8 +2503,7 @@ namespace AssetStudio
             int mask = newBucketCount - 1;
             for (int id = 1; id < _segmentCount; id++)
             {
-                int hash = ComputeUtf8Hash(GetSegmentUtf8Span(id));
-                int bucket = hash & mask;
+                int bucket = _segHashes[id] & mask;
                 _segNext[id] = newBuckets[bucket];
                 newBuckets[bucket] = id;
             }

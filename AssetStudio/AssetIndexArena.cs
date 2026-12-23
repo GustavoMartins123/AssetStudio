@@ -1403,7 +1403,11 @@ namespace AssetStudio
                 return _stringPool.GetValidUtf8Span(_nameIds[index]);
             }
 
-            public ReadOnlySpan<byte> GetContainerDirUtf8(int index)
+            [Obsolete("Allocates a new byte[] on every call because directory paths are reconstructed from a segment DAG. Use GetContainerDirUtf8Length + CopyContainerDirUtf8 for zero-allocation access, or ToContainerDirUtf8Array if a heap array is needed.")]
+            public ReadOnlySpan<byte> GetContainerDirUtf8(int index) =>
+                ToContainerDirUtf8Array(index);
+
+            public byte[] ToContainerDirUtf8Array(int index)
             {
                 ValidateIndex(index);
                 return _containerPathTable.ToUtf8Array(_containerDirIds[index]);
@@ -1680,6 +1684,28 @@ namespace AssetStudio
                 bool isAsciiNeedle,
                 bool canMatchPureAscii)
             {
+                bool needleHasNoSeparator = isAsciiNeedle
+                    ? upperAsciiNeedle.IndexOfAny((byte)'/', (byte)'\\') < 0
+                    : charNeedle.IndexOfAny('/', '\\') < 0;
+                return ContainerContainsOrdinalIgnoreCase(
+                    index,
+                    dirMatchMask,
+                    upperAsciiNeedle,
+                    charNeedle,
+                    isAsciiNeedle,
+                    canMatchPureAscii,
+                    needleHasNoSeparator);
+            }
+
+            public bool ContainerContainsOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<bool> dirMatchMask,
+                ReadOnlySpan<byte> upperAsciiNeedle,
+                ReadOnlySpan<char> charNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii,
+                bool needleHasNoSeparator)
+            {
                 ValidateIndex(index);
                 int dirId = _containerDirIds[index];
                 bool dirInMask = (uint)dirId < (uint)dirMatchMask.Length;
@@ -1694,9 +1720,6 @@ namespace AssetStudio
                     return false;
                 }
 
-                bool needleHasNoSeparator = isAsciiNeedle
-                    ? upperAsciiNeedle.IndexOfAny((byte)'/', (byte)'\\') < 0
-                    : charNeedle.IndexOfAny('/', '\\') < 0;
                 if (dirId <= 0 || (dirInMask && _containerPathTable.HasTrailingSeparator(dirId) && needleHasNoSeparator))
                 {
                     return _stringPool.ContainsOrdinalIgnoreCase(leafId, upperAsciiNeedle, charNeedle, isAsciiNeedle, canMatchPureAscii);
@@ -1752,6 +1775,28 @@ namespace AssetStudio
                 bool isAsciiNeedle,
                 bool canMatchPureAscii)
             {
+                bool needleHasNoSeparator = isAsciiNeedle
+                    ? upperAsciiNormalizedNeedle.IndexOfAny((byte)'/', (byte)'\\') < 0
+                    : normalizedCharNeedle.IndexOfAny('/', '\\') < 0;
+                return ContainerContainsPathNormalizedOrdinalIgnoreCase(
+                    index,
+                    dirMatchMask,
+                    upperAsciiNormalizedNeedle,
+                    normalizedCharNeedle,
+                    isAsciiNeedle,
+                    canMatchPureAscii,
+                    needleHasNoSeparator);
+            }
+
+            public bool ContainerContainsPathNormalizedOrdinalIgnoreCase(
+                int index,
+                ReadOnlySpan<bool> dirMatchMask,
+                ReadOnlySpan<byte> upperAsciiNormalizedNeedle,
+                ReadOnlySpan<char> normalizedCharNeedle,
+                bool isAsciiNeedle,
+                bool canMatchPureAscii,
+                bool needleHasNoSeparator)
+            {
                 ValidateIndex(index);
                 int dirId = _containerDirIds[index];
                 bool dirInMask = (uint)dirId < (uint)dirMatchMask.Length;
@@ -1766,9 +1811,6 @@ namespace AssetStudio
                     return false;
                 }
 
-                bool needleHasNoSeparator = isAsciiNeedle
-                    ? upperAsciiNormalizedNeedle.IndexOfAny((byte)'/', (byte)'\\') < 0
-                    : normalizedCharNeedle.IndexOfAny('/', '\\') < 0;
                 if (dirId <= 0 || (dirInMask && _containerPathTable.HasTrailingSeparator(dirId) && needleHasNoSeparator))
                 {
                     return _stringPool.ContainsOrdinalIgnoreCase(leafId, upperAsciiNormalizedNeedle, normalizedCharNeedle, isAsciiNeedle, canMatchPureAscii);
