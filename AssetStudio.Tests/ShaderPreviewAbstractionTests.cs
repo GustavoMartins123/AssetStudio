@@ -23,7 +23,7 @@ namespace AssetStudio.Tests
         public void PreviewTextureFormat_AllFormatsHaveMetadataAndDxgiMapping()
         {
             var formats = Enum.GetValues<PreviewTextureFormat>();
-            Assert.Equal(23, formats.Length);
+            Assert.Equal(36, formats.Length);
             Assert.Equal(4, PreviewTextureFormatInfo.GetBytesPerBlock(PreviewTextureFormat.R11G11B10Float));
             Assert.Equal(26, D3D11PreviewDevice.ToDxgiFormat(PreviewTextureFormat.R11G11B10Float));
             Assert.Equal(16, PreviewTextureFormatInfo.GetBytesPerBlock(PreviewTextureFormat.Bc2Unorm));
@@ -31,16 +31,39 @@ namespace AssetStudio.Tests
             Assert.True(PreviewTextureFormatInfo.IsBlockCompressed(PreviewTextureFormat.Bc2Unorm));
 
             var dxgiCodes = new HashSet<int>();
+            int mobileCompressedCount = 0;
             foreach (var format in formats)
             {
                 int bytesPerBlock = PreviewTextureFormatInfo.GetBytesPerBlock(format);
                 Assert.True(bytesPerBlock is 1 or 2 or 4 or 8 or 16, $"Unexpected block size {bytesPerBlock} for {format}.");
+
+                int blockWidth = PreviewTextureFormatInfo.GetBlockWidth(format);
+                int blockHeight = PreviewTextureFormatInfo.GetBlockHeight(format);
+                Assert.Equal(blockWidth, blockHeight);
+                if (PreviewTextureFormatInfo.IsBlockCompressed(format))
+                {
+                    Assert.True(blockWidth is 4 or 5 or 6 or 8 or 10 or 12, $"Unexpected block width {blockWidth} for {format}.");
+                }
+                else
+                {
+                    Assert.Equal(1, blockWidth);
+                }
+
+                if (PreviewTextureFormatInfo.IsEtc2OrEac(format) || PreviewTextureFormatInfo.IsAstcLdr(format))
+                {
+                    Assert.True(PreviewTextureFormatInfo.IsBlockCompressed(format), $"Expected {format} to be block-compressed.");
+                    Assert.Throws<ArgumentOutOfRangeException>(() => { _ = D3D11PreviewDevice.ToDxgiFormat(format); });
+                    mobileCompressedCount++;
+                    continue;
+                }
 
                 int dxgi = D3D11PreviewDevice.ToDxgiFormat(format);
                 Assert.True(dxgi > 0, $"Invalid DXGI format {dxgi} for {format}.");
                 Assert.True(dxgiCodes.Add(dxgi), $"Duplicate DXGI format {dxgi} for {format}.");
             }
 
+            Assert.Equal(23, dxgiCodes.Count);
+            Assert.Equal(13, mobileCompressedCount);
             Assert.True(PreviewTextureFormatInfo.IsBlockCompressed(PreviewTextureFormat.Bc1Unorm));
             Assert.True(PreviewTextureFormatInfo.IsBlockCompressed(PreviewTextureFormat.Bc7Unorm));
             Assert.False(PreviewTextureFormatInfo.IsBlockCompressed(PreviewTextureFormat.Rgba8Unorm));
