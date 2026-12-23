@@ -13,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Threading;
 using AssetStudio.Adapters;
 using AssetStudio.Containers;
 
@@ -57,6 +58,7 @@ namespace AssetStudio
 
         private static readonly object providerLock = new object();
         private static readonly List<DecryptionProfile> registeredProfiles = new List<DecryptionProfile>();
+        private static DecryptionProfile[] activeProfilesSnapshot = Array.Empty<DecryptionProfile>();
         private static readonly HashSet<string> registeredChunkedVfsProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> registeredObfuscatedBundleProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> loadedProfileFilePaths = new List<string>();
@@ -245,6 +247,7 @@ namespace AssetStudio
             {
                 registeredProfiles.RemoveAll(p => string.Equals(p.Id, copy.Id, StringComparison.OrdinalIgnoreCase));
                 registeredProfiles.Add(copy);
+                Volatile.Write(ref activeProfilesSnapshot, registeredProfiles.ToArray());
             }
         }
 
@@ -259,6 +262,12 @@ namespace AssetStudio
             lock (providerLock)
             {
                 removed = registeredProfiles.RemoveAll(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase)) > 0;
+                if (removed)
+                {
+                    Volatile.Write(ref activeProfilesSnapshot, registeredProfiles.Count == 0
+                        ? Array.Empty<DecryptionProfile>()
+                        : registeredProfiles.ToArray());
+                }
             }
 
             if (deleteUserFile)
@@ -1044,6 +1053,7 @@ namespace AssetStudio
             {
                 pluginGeneration++;
                 registeredProfiles.Clear();
+                Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
                 vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
                 registeredChunkedVfsProfileIds.Clear();
                 bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
@@ -1144,14 +1154,7 @@ namespace AssetStudio
         }
 
         private static IReadOnlyList<DecryptionProfile> GetProfilesSnapshot()
-        {
-            lock (providerLock)
-            {
-                return registeredProfiles.Count == 0
-                    ? Array.Empty<DecryptionProfile>()
-                    : registeredProfiles.ToArray();
-            }
-        }
+            => Volatile.Read(ref activeProfilesSnapshot);
 
         /// <summary>
         /// Clears per-project Addressables catalog decryption caches without removing user-configured
@@ -1184,6 +1187,7 @@ namespace AssetStudio
             {
                 pluginGeneration++;
                 registeredProfiles.Clear();
+                Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
                 vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
                 registeredChunkedVfsProfileIds.Clear();
                 bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();

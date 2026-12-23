@@ -69,7 +69,6 @@ namespace AssetStudio
     {
         public const int DefaultProbeBufferSize = 4096;
         private static readonly byte[] UnityFsMagicWithNull = { (byte)'U', (byte)'n', (byte)'i', (byte)'t', (byte)'y', (byte)'F', (byte)'S', 0 };
-        private static readonly string[] KnownBundleSignatures = { "UnityFS", "UnityWeb", "UnityRaw", "UnityArchive" };
 
         public static bool TryProbeUnityBundleSignature(
             ReadOnlySpan<byte> header,
@@ -319,18 +318,29 @@ namespace AssetStudio
             }
 
             var slice = buffer.Slice(offset);
-            string candidateSig = ReadNullTerminatedAscii(slice, 0, 16, out int pos);
-            bool knownSig = false;
-            for (int i = 0; i < KnownBundleSignatures.Length; i++)
+            string candidateSig;
+            int pos;
+            if (slice.Length >= 8 && slice.Slice(0, 8).SequenceEqual("UnityFS\0"u8))
             {
-                if (string.Equals(candidateSig, KnownBundleSignatures[i], StringComparison.Ordinal))
-                {
-                    knownSig = true;
-                    break;
-                }
+                candidateSig = "UnityFS";
+                pos = 8;
             }
-
-            if (!knownSig || pos <= candidateSig.Length)
+            else if (slice.Length >= 9 && slice.Slice(0, 9).SequenceEqual("UnityWeb\0"u8))
+            {
+                candidateSig = "UnityWeb";
+                pos = 9;
+            }
+            else if (slice.Length >= 9 && slice.Slice(0, 9).SequenceEqual("UnityRaw\0"u8))
+            {
+                candidateSig = "UnityRaw";
+                pos = 9;
+            }
+            else if (slice.Length >= 13 && slice.Slice(0, 13).SequenceEqual("UnityArchive\0"u8))
+            {
+                candidateSig = "UnityArchive";
+                pos = 13;
+            }
+            else
             {
                 if (ObfuscatedBundleRegistry.HasProfiles && slice.Length >= ObfuscatedBundleReader.MinHeaderBytes)
                 {
@@ -1305,18 +1315,18 @@ namespace AssetStudio
                 return false;
             }
 
-            string fileName = Path.GetFileName(filePath);
-            string ext = Path.GetExtension(fileName);
+            ReadOnlySpan<char> fileName = Path.GetFileName(filePath.AsSpan());
+            ReadOnlySpan<char> ext = Path.GetExtension(fileName);
 
-            // 1. Check for external VFS block/chunk container files (.blc / .chk)
-            if (string.Equals(ext, ".blc", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(ext, ".chk", StringComparison.OrdinalIgnoreCase))
+            // External VFS block/chunk container files (.blc / .chk)
+            if (ext.Equals(".blc", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".chk", StringComparison.OrdinalIgnoreCase))
             {
                 if (!TryParseUnityBundleHeader(probeBuffer, 0, totalStreamLength, out _, out _, out _, out _)
                     && !IsSerializedFileHeader(probeBuffer, totalStreamLength))
                 {
                     string prefixHex = FormatHexPrefix(probeBuffer, 16);
-                    string kindLabel = string.Equals(ext, ".blc", StringComparison.OrdinalIgnoreCase)
+                    string kindLabel = ext.Equals(".blc", StringComparison.OrdinalIgnoreCase)
                         ? "VFS block index (.blc)"
                         : "VFS data chunk (.chk)";
                     var candidates = AnalyzeEncryptionCandidates(probeBuffer, totalStreamLength, filePath, "VfsChunkContainer");
@@ -1331,7 +1341,7 @@ namespace AssetStudio
                 }
             }
 
-            // 2. Check for partially encrypted SerializedFile headers (high-entropy 0x0000..0x00FF followed by structured zero-padded pages at >= 0x0400)
+            // Partially encrypted SerializedFile headers (high-entropy 0x0000..0x00FF followed by structured zero-padded pages at >= 0x0400)
             if (IsStandardSerializedAssetFileName(fileName, ext)
                 && totalStreamLength >= 0x1000
                 && probeBuffer.Length >= 0x800
@@ -1364,8 +1374,8 @@ namespace AssetStudio
                 }
             }
 
-            // 3. Check for encrypted .enc / .bundle.enc containers (high-entropy or ECB repeated-block non-Unity, non-media payloads)
-            if (string.Equals(ext, ".enc", StringComparison.OrdinalIgnoreCase)
+            // Encrypted .enc / .bundle.enc containers (high-entropy or ECB repeated-block non-Unity, non-media payloads)
+            if (ext.Equals(".enc", StringComparison.OrdinalIgnoreCase)
                 && totalStreamLength >= 128
                 && !TryParseUnityBundleHeader(probeBuffer, 0, totalStreamLength, out _, out _, out _, out _)
                 && !IsSerializedFileHeader(probeBuffer, totalStreamLength)
@@ -1386,7 +1396,7 @@ namespace AssetStudio
                     barrier = new StreamEncryptionBarrier(
                         providerId: "EncryptedBundleContainer",
                         filePath: filePath,
-                        reason: $"Encrypted container ({fileName}) uses a non-standard cipher without a recognizable UnityFS header (prefix: {prefixHex}).",
+                        reason: $"Encrypted container ({fileName.ToString()}) uses a non-standard cipher without a recognizable UnityFS header (prefix: {prefixHex}).",
                         confidence: 0.92,
                         headerPrefixHex: prefixHex,
                         candidateAlgorithms: candidates);
@@ -1394,8 +1404,8 @@ namespace AssetStudio
                 }
             }
 
-            // 4. Check for cipher-encrypted .bundle files (high-entropy or ECB repeated-block encrypted header/blocksInfo prefix)
-            if (string.Equals(ext, ".bundle", StringComparison.OrdinalIgnoreCase)
+            // Cipher-encrypted .bundle files (high-entropy or ECB repeated-block encrypted header/blocksInfo prefix)
+            if (ext.Equals(".bundle", StringComparison.OrdinalIgnoreCase)
                 && totalStreamLength >= 128
                 && probeBuffer.Length >= 128
                 && !TryParseUnityBundleHeader(probeBuffer, 0, totalStreamLength, out _, out _, out _, out _)
@@ -1424,6 +1434,58 @@ namespace AssetStudio
                         candidateAlgorithms: candidates);
                     return true;
                 }
+            }
+
+            return false;
+        }
+
+        internal static bool HasKnownUnencryptedFileSignature(ReadOnlySpan<byte> buf)
+        {
+            if (buf.Length < 4)
+            {
+                return false;
+            }
+
+            if (buf.Length >= 8
+                && buf[0] == 0x89 && buf[1] == (byte)'P' && buf[2] == (byte)'N' && buf[3] == (byte)'G'
+                && buf[4] == 0x0D && buf[5] == 0x0A && buf[6] == 0x1A && buf[7] == 0x0A)
+            {
+                return true;
+            }
+
+            if (buf.Length >= 16
+                && (buf.Slice(0, 16).SequenceEqual("SQLite format 3\0"u8)
+                    || buf.Slice(0, 16).SequenceEqual("UnityWebData1.0\0"u8)))
+            {
+                return true;
+            }
+
+            if (buf.Length >= 8
+                && buf[0] == 0x00 && buf[1] == (byte)'a' && buf[2] == (byte)'s' && buf[3] == (byte)'m'
+                && buf[4] == 0x01 && buf[5] == 0x00 && buf[6] == 0x00 && buf[7] == 0x00)
+            {
+                return true;
+            }
+
+            if (buf.Length >= 12
+                && buf[0] == (byte)'R' && buf[1] == (byte)'I' && buf[2] == (byte)'F' && buf[3] == (byte)'F'
+                && (buf.Slice(8, 4).SequenceEqual("WAVE"u8)
+                    || buf.Slice(8, 4).SequenceEqual("AVI "u8)
+                    || buf.Slice(8, 4).SequenceEqual("WEBP"u8)))
+            {
+                return true;
+            }
+
+            if ((buf[0] == (byte)'P' && buf[1] == (byte)'K'
+                    && ((buf[2] == 0x03 && buf[3] == 0x04) || (buf[2] == 0x05 && buf[3] == 0x06)))
+                || (buf[0] == (byte)'O' && buf[1] == (byte)'g' && buf[2] == (byte)'g' && buf[3] == (byte)'S')
+                || (buf[0] == (byte)'f' && buf[1] == (byte)'L' && buf[2] == (byte)'a' && buf[3] == (byte)'C')
+                || (buf[0] == 0x7F && buf[1] == (byte)'E' && buf[2] == (byte)'L' && buf[3] == (byte)'F')
+                || (buf[0] == (byte)'C' && buf[1] == (byte)'R' && buf[2] == (byte)'I' && buf[3] == (byte)'D')
+                || (buf[0] == (byte)'@' && buf[1] == (byte)'U' && buf[2] == (byte)'T' && buf[3] == (byte)'F')
+                || (buf[0] == (byte)'A' && buf[1] == (byte)'F' && buf[2] == (byte)'S' && buf[3] == (byte)'2'))
+            {
+                return true;
             }
 
             return false;
@@ -1469,24 +1531,24 @@ namespace AssetStudio
             return count;
         }
 
-        private static bool IsStandardSerializedAssetFileName(string fileName, string ext)
+        private static bool IsStandardSerializedAssetFileName(ReadOnlySpan<char> fileName, ReadOnlySpan<char> ext)
         {
-            if (string.Equals(ext, ".assets", StringComparison.OrdinalIgnoreCase))
+            if (ext.Equals(".assets", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
-            if (string.Equals(fileName, "globalgamemanagers", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "mainData", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "unity default resources", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "tuanjie default resources", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "tuanjie_builtin_extra", StringComparison.OrdinalIgnoreCase))
+            if (fileName.Equals("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+                || fileName.Equals("mainData", StringComparison.OrdinalIgnoreCase)
+                || fileName.Equals("unity default resources", StringComparison.OrdinalIgnoreCase)
+                || fileName.Equals("unity_builtin_extra", StringComparison.OrdinalIgnoreCase)
+                || fileName.Equals("tuanjie default resources", StringComparison.OrdinalIgnoreCase)
+                || fileName.Equals("tuanjie_builtin_extra", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
-            if (fileName.StartsWith("level", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(ext))
+            if (fileName.StartsWith("level", StringComparison.OrdinalIgnoreCase) && ext.IsEmpty)
             {
                 for (int i = 5; i < fileName.Length; i++)
                 {

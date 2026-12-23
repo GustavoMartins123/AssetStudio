@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -7,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AssetStudio
@@ -18,6 +20,8 @@ namespace AssetStudio
         private const int MaxCandidates = 2_000_000;
         private const int MaxFailedAttempts = 6;
         private const int SequentialCandidateLimit = 2048;
+        private const int AssemblyScanBufferBytes = 128 * 1024;
+        [ThreadStatic] private static byte[]? threadKeyBuffer;
         private static readonly byte[] ExpectedPlain = Encoding.ASCII.GetBytes("UnityFS\0\0\0\0\0" + "5.x.");
         private static readonly ConcurrentDictionary<string, ProjectState> Projects = new(StringComparer.OrdinalIgnoreCase);
 
@@ -57,8 +61,14 @@ namespace AssetStudio
                 return null;
             }
 
-            string fileName = Path.GetFileNameWithoutExtension(filePath);
-            if (fileName.Length == 0 || fileName.Length > MaxCandidateChars)
+            bool isBundleLike = DecryptionSources.IsBundleLikeFile(filePath.AsSpan());
+            if (!isBundleLike && Projects.IsEmpty)
+            {
+                return null;
+            }
+
+            ReadOnlySpan<char> fileNameSpan = Path.GetFileNameWithoutExtension(filePath.AsSpan());
+            if (fileNameSpan.Length == 0 || fileNameSpan.Length > MaxCandidateChars)
             {
                 return null;
             }
@@ -71,17 +81,49 @@ namespace AssetStudio
                 return null;
             }
 
-            ProjectState state = Projects.GetOrAdd(sourceKey, static k => new ProjectState(k));
-            byte[] salt = Encoding.UTF8.GetBytes(fileName);
-            var cipherHead = new byte[16];
-            initialHeader.Slice(0, 16).CopyTo(cipherHead);
-
-            string? passphrase = state.Passphrase ?? state.Discover(fullPath, salt, cipherHead);
-            if (passphrase == null)
+            if (!Projects.TryGetValue(sourceKey, out ProjectState? state))
             {
-                return null;
+                if (!isBundleLike || UnityHeaderProbe.HasKnownUnencryptedFileSignature(initialHeader))
+                {
+                    return null;
+                }
+
+                state = Projects.GetOrAdd(sourceKey, static k => new ProjectState(k));
             }
 
+            string? passphrase = Volatile.Read(ref state.Passphrase);
+            if (passphrase == null)
+            {
+                if (!isBundleLike
+                    || Volatile.Read(ref state.DiscoveryExhausted)
+                    || UnityHeaderProbe.HasKnownUnencryptedFileSignature(initialHeader))
+                {
+                    return null;
+                }
+
+                byte[] discoverSalt = Encoding.UTF8.GetBytes(fileNameSpan.ToString());
+                var discoverCipherHead = new byte[16];
+                initialHeader.Slice(0, 16).CopyTo(discoverCipherHead);
+                passphrase = state.Discover(fullPath, discoverSalt, discoverCipherHead);
+                if (passphrase == null)
+                {
+                    return null;
+                }
+
+                return CreateTransformedStream(stream, initialHeader, state, passphrase, discoverSalt);
+            }
+
+            byte[] salt = Encoding.UTF8.GetBytes(fileNameSpan.ToString());
+            return CreateTransformedStream(stream, initialHeader, state, passphrase, salt);
+        }
+
+        private static Stream? CreateTransformedStream(
+            Stream stream,
+            ReadOnlySpan<byte> initialHeader,
+            ProjectState state,
+            string passphrase,
+            byte[] salt)
+        {
             byte[] key = LegacyKeyDerivation.Pbkdf1Sha1(Encoding.UTF8.GetBytes(passphrase), salt, 100, 16);
             int probe = (int)Math.Min(ProbeLength, initialHeader.Length);
             Span<byte> decoded = stackalloc byte[ProbeLength];
@@ -175,7 +217,7 @@ namespace AssetStudio
                 next.CopyTo(hash);
             }
 
-            var key = new byte[16];
+            byte[] key = threadKeyBuffer ??= new byte[16];
             hash.Slice(0, 16).CopyTo(key);
             Span<byte> keystream = stackalloc byte[16];
             AesCtr.FillKeystream(key, 0, keystream);
@@ -247,9 +289,22 @@ namespace AssetStudio
                 {
                     if (part.StartsWith("M:", StringComparison.Ordinal))
                     {
-                        foreach (string dll in DecryptionSources.OrderAssemblyPaths(Directory.EnumerateFiles(part[2..], "*.dll", SearchOption.TopDirectoryOnly)))
+                        byte[] scanBuffer = ArrayPool<byte>.Shared.Rent(AssemblyScanBufferBytes);
+                        char[] runChars = new char[MaxCandidateChars];
+                        try
                         {
-                            AddCandidates(primary, secondary, seen, ReadUtf16Strings(File.ReadAllBytes(dll)));
+                            foreach (string dll in DecryptionSources.OrderAssemblyPaths(Directory.EnumerateFiles(part[2..], "*.dll", SearchOption.TopDirectoryOnly)))
+                            {
+                                ScanUtf16StringsFromFile(dll, scanBuffer, runChars, primary, secondary, seen);
+                                if (primary.Count + secondary.Count >= MaxCandidates)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(scanBuffer);
                         }
                     }
                     else if (part.StartsWith("I:", StringComparison.Ordinal))
@@ -271,6 +326,121 @@ namespace AssetStudio
             }
 
             return (primary, secondary);
+        }
+
+        private static void ScanUtf16StringsFromFile(
+            string dllPath,
+            byte[] scanBuffer,
+            char[] runChars,
+            List<string> primary,
+            List<string> secondary,
+            HashSet<string> seen)
+        {
+            using var stream = new FileStream(dllPath, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                BufferSize = 65536,
+                Options = FileOptions.SequentialScan
+            });
+
+            int chunkCapacity = Math.Min(scanBuffer.Length, AssemblyScanBufferBytes);
+            int carry = 0;
+            int runLen = 0;
+            bool runOverflowed = false;
+
+            while (primary.Count + secondary.Count < MaxCandidates)
+            {
+                int bytesRead = stream.Read(scanBuffer, carry, chunkCapacity - carry);
+                if (bytesRead <= 0)
+                {
+                    break;
+                }
+
+                int total = carry + bytesRead;
+                int i = 0;
+                while (i + 1 < total)
+                {
+                    if (IsPrintable(scanBuffer[i]) && scanBuffer[i + 1] == 0)
+                    {
+                        if (!runOverflowed)
+                        {
+                            if (runLen < MaxCandidateChars)
+                            {
+                                runChars[runLen++] = (char)scanBuffer[i];
+                            }
+                            else
+                            {
+                                runOverflowed = true;
+                            }
+                        }
+
+                        i += 2;
+                    }
+                    else
+                    {
+                        if (runLen > 0)
+                        {
+                            if (!runOverflowed)
+                            {
+                                AddCandidateSpan(primary, secondary, seen, runChars.AsSpan(0, runLen));
+                                if (primary.Count + secondary.Count >= MaxCandidates)
+                                {
+                                    return;
+                                }
+                            }
+
+                            runLen = 0;
+                            runOverflowed = false;
+                        }
+
+                        i++;
+                    }
+                }
+
+                carry = total - i;
+                if (carry > 0)
+                {
+                    scanBuffer[0] = scanBuffer[i];
+                }
+            }
+
+            if (runLen > 0 && !runOverflowed && primary.Count + secondary.Count < MaxCandidates)
+            {
+                AddCandidateSpan(primary, secondary, seen, runChars.AsSpan(0, runLen));
+            }
+        }
+
+        private static void AddCandidateSpan(
+            List<string> primary,
+            List<string> secondary,
+            HashSet<string> seen,
+            ReadOnlySpan<char> candidateSpan)
+        {
+            if (candidateSpan.Length is 0 or > MaxCandidateChars)
+            {
+                return;
+            }
+
+            string candidate = new string(candidateSpan);
+            if (!seen.Add(candidate))
+            {
+                return;
+            }
+
+            bool token = candidate.Length >= 3;
+            for (int i = 0; i < candidate.Length; i++)
+            {
+                char c = candidate[i];
+                if (c < 0x21 || c > 0x7E)
+                {
+                    token = false;
+                    break;
+                }
+            }
+
+            (token ? primary : secondary).Add(candidate);
         }
 
         private static void AddCandidates(List<string> primary, List<string> secondary, HashSet<string> seen, IEnumerable<string> candidates)
@@ -386,6 +556,7 @@ namespace AssetStudio
             private (List<string> Primary, List<string> Secondary)? candidates;
             public readonly object Sync = new();
             public string? Passphrase;
+            public bool DiscoveryExhausted;
             public bool RangeExact;
             public long Range = -1;
             public long MinRange;
@@ -400,12 +571,18 @@ namespace AssetStudio
             {
                 lock (Sync)
                 {
-                    if (Passphrase != null || !DecryptionSources.IsBundleLikeFile(filePath))
+                    if (Passphrase != null || !DecryptionSources.IsBundleLikeFile(filePath.AsSpan()))
                     {
                         return Passphrase;
                     }
 
-                    if (attemptedFiles.Count >= MaxFailedAttempts || !attemptedFiles.Add(filePath))
+                    if (attemptedFiles.Count >= MaxFailedAttempts)
+                    {
+                        Volatile.Write(ref DiscoveryExhausted, true);
+                        return Passphrase;
+                    }
+
+                    if (!attemptedFiles.Add(filePath))
                     {
                         return Passphrase;
                     }
@@ -413,7 +590,15 @@ namespace AssetStudio
                     try
                     {
                         candidates ??= CollectCandidates(sourceKey);
-                        Passphrase = Search(candidates.Value.Primary, salt, cipherHead) ?? Search(candidates.Value.Secondary, salt, cipherHead);
+                        string? found = Search(candidates.Value.Primary, salt, cipherHead) ?? Search(candidates.Value.Secondary, salt, cipherHead);
+                        if (found != null)
+                        {
+                            Volatile.Write(ref Passphrase, found);
+                        }
+                        else if (attemptedFiles.Count >= MaxFailedAttempts)
+                        {
+                            Volatile.Write(ref DiscoveryExhausted, true);
+                        }
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {

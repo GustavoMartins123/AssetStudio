@@ -168,12 +168,20 @@ namespace AssetStudio
             return null;
         }
 
-        public static bool IsBundleLikeFile(string filePath)
+        public static bool IsBundleLikeFile(string? filePath)
+            => !string.IsNullOrEmpty(filePath) && IsBundleLikeFile(filePath.AsSpan());
+
+        public static bool IsBundleLikeFile(ReadOnlySpan<char> filePath)
         {
-            string extension = Path.GetExtension(filePath);
+            if (filePath.IsEmpty)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> extension = Path.GetExtension(filePath);
             foreach (string candidate in BundleExtensions)
             {
-                if (string.Equals(extension, candidate, StringComparison.OrdinalIgnoreCase))
+                if (extension.Equals(candidate.AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }

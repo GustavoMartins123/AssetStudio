@@ -396,11 +396,10 @@ namespace AssetStudio
                 return null;
             }
 
-            bool alreadyPlaintextUnity = UnityHeaderProbe.TryParseUnityBundleHeader(initialHeader, 0, stream.Length, out _, out _, out _, out _)
-                || UnityHeaderProbe.IsSerializedFileHeader(initialHeader, stream.Length);
-
-            string fileName = Path.GetFileName(filePath);
-            string normalizedPath = (filePath ?? string.Empty).Replace('\\', '/');
+            bool? alreadyPlaintextUnity = null;
+            ReadOnlySpan<char> fileNameSpan = Path.GetFileName(filePath.AsSpan());
+            string? fileName = null;
+            string? normalizedPath = null;
             long originalPos = stream.Position;
 
             for (int i = 0; i < profiles.Count; i++)
@@ -411,16 +410,22 @@ namespace AssetStudio
                     continue;
                 }
 
-                if (profile.ValidateUnityHeader && alreadyPlaintextUnity)
+                if (profile.ValidateUnityHeader)
+                {
+                    alreadyPlaintextUnity ??= UnityHeaderProbe.TryParseUnityBundleHeader(initialHeader, 0, stream.Length, out _, out _, out _, out _)
+                        || UnityHeaderProbe.IsSerializedFileHeader(initialHeader, stream.Length);
+                    if (alreadyPlaintextUnity.Value)
+                    {
+                        continue;
+                    }
+                }
+
+                if (!MatchesProfile(profile, fileNameSpan, filePath, ref normalizedPath, initialHeader, stream.Length))
                 {
                     continue;
                 }
 
-                if (!MatchesProfile(profile, fileName, normalizedPath, initialHeader, stream.Length))
-                {
-                    continue;
-                }
-
+                fileName ??= fileNameSpan.ToString();
                 stream.Position = originalPos;
                 var candidate = TryCreateTransformedStream(profile, stream, filePath, fileName, originalPos);
                 if (candidate == null)
@@ -1028,8 +1033,9 @@ namespace AssetStudio
 
         private static bool MatchesProfile(
             DecryptionProfile profile,
-            string fileName,
-            string normalizedPath,
+            ReadOnlySpan<char> fileName,
+            string? filePath,
+            ref string? normalizedPath,
             ReadOnlySpan<byte> initialHeader,
             long streamLength)
         {
@@ -1062,7 +1068,8 @@ namespace AssetStudio
             if (!string.IsNullOrWhiteSpace(profile.PathPattern))
             {
                 hasMatcher = true;
-                if (!MatchesAnyWildcard(normalizedPath, profile.PathPattern!))
+                normalizedPath ??= (filePath ?? string.Empty).Replace('\\', '/');
+                if (!MatchesAnyWildcard(normalizedPath.AsSpan(), profile.PathPattern!))
                 {
                     return false;
                 }
@@ -1081,13 +1088,26 @@ namespace AssetStudio
             return hasMatcher;
         }
 
-        private static bool MatchesAnyWildcard(string text, string patternList)
+        private static bool MatchesAnyWildcard(ReadOnlySpan<char> text, string patternList)
         {
-            var parts = patternList.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < parts.Length; i++)
+            ReadOnlySpan<char> remaining = patternList.AsSpan();
+            while (!remaining.IsEmpty)
             {
-                var p = parts[i].Trim();
-                if (p.Length > 0 && FileSystemName.MatchesSimpleExpression(p, text, ignoreCase: true))
+                int sep = remaining.IndexOfAny(';', ',');
+                ReadOnlySpan<char> segment;
+                if (sep >= 0)
+                {
+                    segment = remaining.Slice(0, sep);
+                    remaining = remaining.Slice(sep + 1);
+                }
+                else
+                {
+                    segment = remaining;
+                    remaining = ReadOnlySpan<char>.Empty;
+                }
+
+                ReadOnlySpan<char> trimmed = segment.Trim();
+                if (!trimmed.IsEmpty && FileSystemName.MatchesSimpleExpression(trimmed, text, ignoreCase: true))
                 {
                     return true;
                 }

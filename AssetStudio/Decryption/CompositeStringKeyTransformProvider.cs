@@ -90,6 +90,13 @@ namespace AssetStudio
                 return null;
             }
 
+            bool isEligibleCandidate = (stream.Length % 16 == 0 || stream.Length % 24 == 0)
+                && DecryptionSources.IsBundleLikeFile(filePath.AsSpan());
+            if (!isEligibleCandidate && Projects.IsEmpty)
+            {
+                return null;
+            }
+
             string fullPath = Path.GetFullPath(filePath);
             string? sourceKey = DecryptionSources.GetSourceKey(Path.GetDirectoryName(fullPath) ?? string.Empty);
             if (sourceKey == null)
@@ -97,11 +104,20 @@ namespace AssetStudio
                 return null;
             }
 
-            ProjectState state = Projects.GetOrAdd(sourceKey, static _ => new ProjectState());
+            if (!Projects.TryGetValue(sourceKey, out ProjectState? state))
+            {
+                if (!isEligibleCandidate)
+                {
+                    return null;
+                }
+
+                state = Projects.GetOrAdd(sourceKey, static _ => new ProjectState());
+            }
+
             Solution? solution = Volatile.Read(ref state.Solution);
             if (solution == null)
             {
-                if (Volatile.Read(ref state.Searched) || !IsEligible(fullPath, stream.Length, initialHeader))
+                if (Volatile.Read(ref state.Searched) || !isEligibleCandidate || !IsEligible(fullPath, stream.Length, initialHeader))
                 {
                     return null;
                 }

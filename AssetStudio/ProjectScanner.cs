@@ -220,6 +220,7 @@ namespace AssetStudio
         private const int MaxSamples = 20;
         private const int MaxEncryptionBarrierSamples = 200;
         private const int ProgressReportInterval = 200;
+        private const int ProgressThreadFlushBatch = 16;
 
         // Decompressed RAM usage is estimated at 6x size on disk.
         private const double MemoryMultiplier = 6.0;
@@ -388,7 +389,48 @@ namespace AssetStudio
             int progressBundles = unityBundleCount;
             int progressEncrypted = encryptedFileCount;
             int lastReportedCount = 0;
+            int effectiveReportInterval = totalFilesCount > 0
+                ? Math.Clamp(totalFilesCount / 25, ProgressThreadFlushBatch, ProgressReportInterval)
+                : ProgressReportInterval;
+            object progressReportLock = new object();
             object mergeLock = new object();
+
+            void FlushProgress(ScanThreadAccumulator acc)
+            {
+                if (progress == null || acc.PendingProgressFiles <= 0)
+                {
+                    return;
+                }
+
+                var currentScanned = Interlocked.Add(ref progressScanned, acc.PendingProgressFiles);
+                Interlocked.Add(ref progressBytes, acc.PendingProgressBytes);
+                Interlocked.Add(ref progressBundles, acc.PendingProgressBundles);
+                Interlocked.Add(ref progressEncrypted, acc.PendingProgressEncrypted);
+                acc.PendingProgressFiles = 0;
+                acc.PendingProgressBytes = 0;
+                acc.PendingProgressBundles = 0;
+                acc.PendingProgressEncrypted = 0;
+
+                if (currentScanned - Volatile.Read(ref lastReportedCount) >= effectiveReportInterval)
+                {
+                    lock (progressReportLock)
+                    {
+                        var latestScanned = Volatile.Read(ref progressScanned);
+                        if (latestScanned - lastReportedCount >= effectiveReportInterval)
+                        {
+                            lastReportedCount = latestScanned;
+                            progress.Report(new ScanProgress
+                            {
+                                ScannedFiles = latestScanned,
+                                TotalFiles = totalFilesCount,
+                                ScannedBytes = Volatile.Read(ref progressBytes),
+                                UnityBundleCount = Volatile.Read(ref progressBundles),
+                                EncryptedFileCount = Volatile.Read(ref progressEncrypted)
+                            });
+                        }
+                    }
+                }
+            }
 
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
             {
@@ -513,36 +555,20 @@ namespace AssetStudio
                         }
                     }
 
-                    if (progress != null && acc.PendingProgressFiles >= ProgressReportInterval)
+                    if (progress != null && acc.PendingProgressFiles >= ProgressThreadFlushBatch)
                     {
-                        var currentScanned = Interlocked.Add(ref progressScanned, acc.PendingProgressFiles);
-                        var currentBytes = Interlocked.Add(ref progressBytes, acc.PendingProgressBytes);
-                        var currentBundles = Interlocked.Add(ref progressBundles, acc.PendingProgressBundles);
-                        var currentEncrypted = Interlocked.Add(ref progressEncrypted, acc.PendingProgressEncrypted);
-                        acc.PendingProgressFiles = 0;
-                        acc.PendingProgressBytes = 0;
-                        acc.PendingProgressBundles = 0;
-                        acc.PendingProgressEncrypted = 0;
-
-                        var lastReported = Volatile.Read(ref lastReportedCount);
-                        if (currentScanned - lastReported >= ProgressReportInterval
-                            && Interlocked.CompareExchange(ref lastReportedCount, currentScanned, lastReported) == lastReported)
-                        {
-                            progress.Report(new ScanProgress
-                            {
-                                ScannedFiles = currentScanned,
-                                TotalFiles = totalFilesCount,
-                                ScannedBytes = currentBytes,
-                                UnityBundleCount = currentBundles,
-                                EncryptedFileCount = currentEncrypted
-                            });
-                        }
+                        FlushProgress(acc);
                     }
 
                     return acc;
                 },
                 acc =>
                 {
+                    if (progress != null && acc.PendingProgressFiles > 0)
+                    {
+                        FlushProgress(acc);
+                    }
+
                     lock (mergeLock)
                     {
                         result.Files.AddRange(acc.Files);
@@ -1239,7 +1265,7 @@ namespace AssetStudio
             if (fileSize <= 0)
             {
                 result.ContentSampleHash = XxHash64.ComputeFileSampleHash(path, 0, out _);
-                var zeroExt = Path.GetExtension(path);
+                ReadOnlySpan<char> zeroExt = Path.GetExtension(path.AsSpan());
                 if (zeroExt.Equals(".resS", StringComparison.OrdinalIgnoreCase)
                     || zeroExt.Equals(".resource", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1258,7 +1284,7 @@ namespace AssetStudio
                     Access = FileAccess.Read,
                     Share = FileShare.ReadWrite | FileShare.Delete,
                     BufferSize = Math.Max(4096, headerSize),
-                    Options = FileOptions.SequentialScan
+                    Options = FileOptions.None
                 });
                 int read = XxHash64.ReadUpTo(stream, header, headerSize);
                 var span = header.AsSpan(0, read);
@@ -1269,7 +1295,7 @@ namespace AssetStudio
 
                 if (fileSize < 4)
                 {
-                    var tinyExt = Path.GetExtension(path);
+                    ReadOnlySpan<char> tinyExt = Path.GetExtension(path.AsSpan());
                     if (tinyExt.Equals(".resS", StringComparison.OrdinalIgnoreCase)
                         || tinyExt.Equals(".resource", StringComparison.OrdinalIgnoreCase))
                     {
@@ -1363,7 +1389,7 @@ namespace AssetStudio
                 ArrayPool<byte>.Shared.Return(header);
             }
 
-            var extension = Path.GetExtension(path);
+            ReadOnlySpan<char> extension = Path.GetExtension(path.AsSpan());
             if (extension.Equals(".resS", StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".resource", StringComparison.OrdinalIgnoreCase))
             {
