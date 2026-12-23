@@ -27,11 +27,12 @@ internal static class ZipContainerLoader
             {
                 using var archive = new ZipArchive(reader.BaseStream, ZipArchiveMode.Read);
                 var plan = new ZipEntryPlan(archive, reader, traversal);
-                if (!LoadSplitFiles(traversal, reader.FullPath, plan, containerDepth))
+                var storedEntries = archiveSharedHandle != null ? ZipStoredEntryIndex.TryCreate(reader.BaseStream) : null;
+                if (!LoadSplitFiles(traversal, reader.FullPath, plan, containerDepth, archiveSharedHandle, archiveBaseOffset, storedEntries))
                 {
                     return;
                 }
-                LoadEntries(traversal, reader, plan, containerDepth, archiveSharedHandle, archiveBaseOffset);
+                LoadEntries(traversal, reader, plan, containerDepth, archiveSharedHandle, archiveBaseOffset, storedEntries);
             }
             finally
             {
@@ -49,7 +50,14 @@ internal static class ZipContainerLoader
         }
     }
 
-    private static bool LoadSplitFiles(AssetContainerLoader traversal, string archiveVirtualRoot, ZipEntryPlan plan, int containerDepth)
+    private static bool LoadSplitFiles(
+        AssetContainerLoader traversal,
+        string archiveVirtualRoot,
+        ZipEntryPlan plan,
+        int containerDepth,
+        SharedFileHandle? archiveSharedHandle,
+        long archiveBaseOffset,
+        ZipStoredEntryIndex? storedEntries)
     {
         var context = traversal.Context;
         foreach (var (basePath, parts) in plan.SplitFiles)
@@ -62,7 +70,14 @@ internal static class ZipContainerLoader
             try
             {
                 string virtualSplitPath = ArchiveContainerReader.FormatVirtualPath(archiveVirtualRoot, basePath);
-                var entryReader = ZipSplitReader.Open(traversal, basePath, virtualSplitPath, parts);
+                var entryReader = ZipSplitReader.Open(
+                    traversal,
+                    basePath,
+                    virtualSplitPath,
+                    parts,
+                    archiveSharedHandle,
+                    archiveBaseOffset,
+                    storedEntries);
                 LoadZipEntry(traversal, entryReader, entryReader.FileName, basePath, archiveVirtualRoot, containerDepth);
             }
             catch (OperationCanceledException)
@@ -89,13 +104,11 @@ internal static class ZipContainerLoader
     }
 
     private static void LoadEntries(AssetContainerLoader traversal, FileReader reader, ZipEntryPlan plan,
-        int containerDepth, SharedFileHandle? archiveSharedHandle, long archiveBaseOffset)
+        int containerDepth, SharedFileHandle? archiveSharedHandle, long archiveBaseOffset, ZipStoredEntryIndex? storedEntries)
     {
         var context = traversal.Context;
         var archiveVirtualRoot = reader.FullPath;
         var validatedEntries = plan.Entries;
-        // Stored entries use a zero-copy SubStream/SharedFileHandle slice over the package when available.
-        var storedEntries = archiveSharedHandle != null ? ZipStoredEntryIndex.TryCreate(reader.BaseStream) : null;
 
         // Pre-register sibling .resS/.resource files before loading .assets/.bundle entries so
         // sibling resource lookup inside the archive succeeds regardless of entry order.

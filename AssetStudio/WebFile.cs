@@ -135,6 +135,42 @@ namespace AssetStudio
                 }
             }
 
+            // Zero-copy ref-counted SubStream views over random-access cloneable streams
+            // (for example, SegmentedBufferStream or CompositeSplitStream) so entries outlive
+            // the parent reader without copying the container payload.
+            if (TryGetRandomAccessCloneable(baseStream, out var cloneableSource, out var randomAccessBaseOffset))
+            {
+                for (int i = 0; i < dataList.Count; i++)
+                {
+                    var data = dataList[i];
+                    Stream entryStream;
+                    if (data.dataLength == 0)
+                    {
+                        entryStream = new MemoryStream(Array.Empty<byte>(), writable: false);
+                    }
+                    else
+                    {
+                        Stream entryView = cloneableSource.CloneWithIndependentPosition();
+                        try
+                        {
+                            entryStream = new SubStream(
+                                entryView,
+                                checked(randomAccessBaseOffset + data.dataOffset),
+                                data.dataLength,
+                                syncRoot: null,
+                                leaveOpen: false);
+                        }
+                        catch
+                        {
+                            entryView.Dispose();
+                            throw;
+                        }
+                    }
+                    fileList[i] = CreateEntry(data, entryStream);
+                }
+                return;
+            }
+
             // 3. Fallback for non-exposable MemoryStream or custom seekable streams (e.g., DecryptedStream):
             // materialize the physical payload span [minPayloadOffset, maxPayloadEnd) ONCE and hand out zero-copy
             // slices over it, so overlapping/deduplicated entries never amplify memory beyond the physical container.
@@ -216,6 +252,31 @@ namespace AssetStudio
             }
 
             buffer = Array.Empty<byte>();
+            baseOffset = 0;
+            return false;
+        }
+
+        private static bool TryGetRandomAccessCloneable(
+            Stream stream,
+            out IIndependentPositionStream cloneable,
+            out long baseOffset)
+        {
+            long accumulatedOffset = 0;
+            Stream? current = stream;
+            while (current is SubStream sub)
+            {
+                accumulatedOffset = checked(accumulatedOffset + sub.Offset);
+                current = sub.BaseStream;
+            }
+
+            if (current is IRandomAccessBlockReader && current is IIndependentPositionStream independent)
+            {
+                cloneable = independent;
+                baseOffset = accumulatedOffset;
+                return true;
+            }
+
+            cloneable = null!;
             baseOffset = 0;
             return false;
         }

@@ -293,13 +293,9 @@ namespace AssetStudio
             }
 
             string fullPath = Path.GetFullPath(archivePath);
-            var fileStream = new FileStream(
-                fullPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: 65536,
-                FileOptions.RandomAccess);
+            var streamOptions = StorageVolumeProfiler.CreateReadFileStreamOptions(fullPath, FileAccessPattern.Random);
+            streamOptions.BufferSize = 4096;
+            var fileStream = new FileStream(fullPath, streamOptions);
             try
             {
                 return OpenCore(fullPath, fileStream, leaveOpen: false, throwOnUnsafeEntry);
@@ -641,7 +637,7 @@ namespace AssetStudio
         /// For <see cref="ArchiveEntryCompression.Stored"/> entries, returns a zero-copy <see cref="SubStream"/>
         /// (backed by <see cref="SharedFileHandle"/> for files, copying 0 bytes).
         /// For <see cref="ArchiveEntryCompression.Deflate"/> entries, streams on demand into a pooled
-        /// <see cref="MemoryStream"/> or a temporary <see cref="FileStream"/> when above <paramref name="inMemoryThresholdBytes"/>.
+        /// <see cref="SegmentedBufferStream"/> or a temporary <see cref="FileStream"/> when above <paramref name="inMemoryThresholdBytes"/>.
         /// </summary>
         public Stream OpenEntryStream(
             ArchiveContainerEntry entry,
@@ -703,7 +699,7 @@ namespace AssetStudio
 
             Stream compressedSlice = CreateZeroCopySlice(dataOffset, compressedSize);
             Stream? output = null;
-            byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(81920);
+            byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
             try
             {
                 using (compressedSlice)
@@ -713,7 +709,7 @@ namespace AssetStudio
                     bool useTempFile = entry.UncompressedSize > threshold || entry.UncompressedSize > int.MaxValue;
                     output = useTempFile
                         ? BundleFile.CreateTemporaryStream(entry.VirtualPath, "zipentry", entry.UncompressedSize)
-                        : new MemoryStream((int)Math.Min(Math.Max(entry.UncompressedSize, 0L), threshold));
+                        : new SegmentedBufferStream();
 
                     long totalWritten = 0;
                     int read;
@@ -731,21 +727,13 @@ namespace AssetStudio
 
                         onBytesExtracted?.Invoke(read);
 
-                        if (output is MemoryStream && totalWritten > threshold)
+                        if (output is SegmentedBufferStream && totalWritten > threshold)
                         {
-                            var tempStream = BundleFile.CreateTemporaryStream(entry.VirtualPath, "zipentry", Math.Max(entry.UncompressedSize, totalWritten));
-                            try
-                            {
-                                output.Position = 0;
-                                output.CopyTo(tempStream);
-                            }
-                            catch
-                            {
-                                tempStream.Dispose();
-                                throw;
-                            }
-                            output.Dispose();
-                            output = tempStream;
+                            output = ContainerStreamExtraction.SpillToDisk(
+                                output,
+                                entry.VirtualPath,
+                                "zipentry",
+                                Math.Max(entry.UncompressedSize, totalWritten));
                         }
 
                         output.Write(copyBuffer, 0, read);

@@ -134,6 +134,7 @@ namespace SevenZip.Compression.LZMA
 
 		readonly LZ.OutWindow m_OutWindow;
 		RangeCoder.Decoder m_RangeDecoder = new RangeCoder.Decoder();
+		readonly FixedBufferWriteStream _fixedOutput = new FixedBufferWriteStream();
 
 		BitDecoder[] m_IsMatchDecoders = new BitDecoder[Base.kNumStates << Base.kNumPosStatesBitsMax];
 		BitDecoder[] m_IsRepDecoders = new BitDecoder[Base.kNumStates];
@@ -203,11 +204,8 @@ namespace SevenZip.Compression.LZMA
 		}
 
 		bool _solid = false;
-		void Init(System.IO.Stream inStream, System.IO.Stream outStream)
+		void InitDecoders()
 		{
-			m_RangeDecoder.Init(inStream);
-			m_OutWindow.Init(outStream, _solid);
-
 			uint i;
 			for (i = 0; i < Base.kNumStates; i++)
 			{
@@ -226,7 +224,6 @@ namespace SevenZip.Compression.LZMA
 			m_LiteralDecoder.Init();
 			for (i = 0; i < Base.kNumLenToPosStates; i++)
 				m_PosSlotDecoder[i].Init();
-			// m_PosSpecDecoder.Init();
 			for (i = 0; i < Base.kNumFullDistances - Base.kEndPosModelIndex; i++)
 				m_PosDecoders[i].Init();
 
@@ -238,8 +235,111 @@ namespace SevenZip.Compression.LZMA
 		public void Code(System.IO.Stream inStream, System.IO.Stream outStream,
 			Int64 inSize, Int64 outSize, ICodeProgress? progress)
 		{
-			Init(inStream, outStream);
+			long maxBytes = inSize >= 0 ? inSize : -1;
+			bool succeeded = false;
+			try
+			{
+				m_RangeDecoder.Init(inStream, maxBytes);
+				m_OutWindow.Init(outStream, _solid);
+				InitDecoders();
+				DecodeCore(outSize);
+				m_OutWindow.Flush();
+				succeeded = true;
+			}
+			finally
+			{
+				if (succeeded)
+				{
+					m_OutWindow.ReleaseStream();
+					m_RangeDecoder.ReleaseStream();
+				}
+				else
+				{
+					m_RangeDecoder.ReleaseStream();
+					if (!_solid)
+					{
+						m_OutWindow.Dispose();
+					}
+				}
+			}
+		}
 
+		public void Code(byte[] inBuffer, int inOffset, int inCount,
+			System.IO.Stream outStream, Int64 outSize, ICodeProgress? progress)
+		{
+			ArgumentNullException.ThrowIfNull(inBuffer);
+			ArgumentNullException.ThrowIfNull(outStream);
+			bool succeeded = false;
+			try
+			{
+				m_RangeDecoder.Init(inBuffer, inOffset, inCount);
+				m_OutWindow.Init(outStream, _solid);
+				InitDecoders();
+				DecodeCore(outSize);
+				m_OutWindow.Flush();
+				succeeded = true;
+			}
+			finally
+			{
+				if (succeeded)
+				{
+					m_OutWindow.ReleaseStream();
+					m_RangeDecoder.ReleaseStream();
+				}
+				else
+				{
+					m_RangeDecoder.ReleaseStream();
+					if (!_solid)
+					{
+						m_OutWindow.Dispose();
+					}
+				}
+			}
+		}
+
+		public int Code(byte[] inBuffer, int inOffset, int inCount,
+			byte[] outBuffer, int outOffset, int outCount)
+		{
+			ArgumentNullException.ThrowIfNull(inBuffer);
+			ArgumentNullException.ThrowIfNull(outBuffer);
+			if ((uint)outOffset > (uint)outBuffer.Length || (uint)outCount > (uint)(outBuffer.Length - outOffset))
+			{
+				throw new ArgumentOutOfRangeException(nameof(outCount));
+			}
+
+			bool succeeded = false;
+			try
+			{
+				_fixedOutput.Reset(outBuffer, outOffset, outCount);
+				m_RangeDecoder.Init(inBuffer, inOffset, inCount);
+				m_OutWindow.Init(_fixedOutput, _solid);
+				InitDecoders();
+				DecodeCore(outCount);
+				m_OutWindow.Flush();
+				succeeded = true;
+				return _fixedOutput.BytesWritten;
+			}
+			finally
+			{
+				if (succeeded)
+				{
+					m_OutWindow.ReleaseStream();
+					m_RangeDecoder.ReleaseStream();
+				}
+				else
+				{
+					m_RangeDecoder.ReleaseStream();
+					if (!_solid)
+					{
+						m_OutWindow.Dispose();
+					}
+				}
+				_fixedOutput.Clear();
+			}
+		}
+
+		private void DecodeCore(Int64 outSize)
+		{
 			Base.State state = new Base.State();
 			state.Init();
 			uint rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
@@ -257,101 +357,94 @@ namespace SevenZip.Compression.LZMA
 			}
 			while (nowPos64 < outSize64)
 			{
-				// UInt64 next = Math.Min(nowPos64 + (1 << 18), outSize64);
-					// while(nowPos64 < next)
+				uint posState = (uint)nowPos64 & m_PosStateMask;
+				if (m_IsMatchDecoders[(state.Index << Base.kNumPosStatesBitsMax) + posState].Decode(m_RangeDecoder) == 0)
 				{
-					uint posState = (uint)nowPos64 & m_PosStateMask;
-					if (m_IsMatchDecoders[(state.Index << Base.kNumPosStatesBitsMax) + posState].Decode(m_RangeDecoder) == 0)
+					byte b;
+					byte prevByte = m_OutWindow.GetByte(0);
+					if (!state.IsCharState())
+						b = m_LiteralDecoder.DecodeWithMatchByte(m_RangeDecoder,
+							(uint)nowPos64, prevByte, m_OutWindow.GetByte(rep0));
+					else
+						b = m_LiteralDecoder.DecodeNormal(m_RangeDecoder, (uint)nowPos64, prevByte);
+					m_OutWindow.PutByte(b);
+					state.UpdateChar();
+					nowPos64++;
+				}
+				else
+				{
+					uint len;
+					if (m_IsRepDecoders[state.Index].Decode(m_RangeDecoder) == 1)
 					{
-						byte b;
-						byte prevByte = m_OutWindow.GetByte(0);
-						if (!state.IsCharState())
-							b = m_LiteralDecoder.DecodeWithMatchByte(m_RangeDecoder,
-								(uint)nowPos64, prevByte, m_OutWindow.GetByte(rep0));
+						if (m_IsRepG0Decoders[state.Index].Decode(m_RangeDecoder) == 0)
+						{
+							if (m_IsRep0LongDecoders[(state.Index << Base.kNumPosStatesBitsMax) + posState].Decode(m_RangeDecoder) == 0)
+							{
+								state.UpdateShortRep();
+								m_OutWindow.PutByte(m_OutWindow.GetByte(rep0));
+								nowPos64++;
+								continue;
+							}
+						}
 						else
-							b = m_LiteralDecoder.DecodeNormal(m_RangeDecoder, (uint)nowPos64, prevByte);
-						m_OutWindow.PutByte(b);
-						state.UpdateChar();
-						nowPos64++;
+						{
+							UInt32 distance;
+							if (m_IsRepG1Decoders[state.Index].Decode(m_RangeDecoder) == 0)
+							{
+								distance = rep1;
+							}
+							else
+							{
+								if (m_IsRepG2Decoders[state.Index].Decode(m_RangeDecoder) == 0)
+									distance = rep2;
+								else
+								{
+									distance = rep3;
+									rep3 = rep2;
+								}
+								rep2 = rep1;
+							}
+							rep1 = rep0;
+							rep0 = distance;
+						}
+						len = m_RepLenDecoder.Decode(m_RangeDecoder, posState) + Base.kMatchMinLen;
+						state.UpdateRep();
 					}
 					else
 					{
-						uint len;
-						if (m_IsRepDecoders[state.Index].Decode(m_RangeDecoder) == 1)
+						rep3 = rep2;
+						rep2 = rep1;
+						rep1 = rep0;
+						len = Base.kMatchMinLen + m_LenDecoder.Decode(m_RangeDecoder, posState);
+						state.UpdateMatch();
+						uint posSlot = m_PosSlotDecoder[Base.GetLenToPosState(len)].Decode(m_RangeDecoder);
+						if (posSlot >= Base.kStartPosModelIndex)
 						{
-							if (m_IsRepG0Decoders[state.Index].Decode(m_RangeDecoder) == 0)
-							{
-								if (m_IsRep0LongDecoders[(state.Index << Base.kNumPosStatesBitsMax) + posState].Decode(m_RangeDecoder) == 0)
-								{
-									state.UpdateShortRep();
-									m_OutWindow.PutByte(m_OutWindow.GetByte(rep0));
-									nowPos64++;
-									continue;
-								}
-							}
+							int numDirectBits = (int)((posSlot >> 1) - 1);
+							rep0 = ((2 | (posSlot & 1)) << numDirectBits);
+							if (posSlot < Base.kEndPosModelIndex)
+								rep0 += BitTreeDecoder.ReverseDecode(m_PosDecoders,
+										rep0 - posSlot - 1, m_RangeDecoder, numDirectBits);
 							else
 							{
-								UInt32 distance;
-								if (m_IsRepG1Decoders[state.Index].Decode(m_RangeDecoder) == 0)
-								{
-									distance = rep1;
-								}
-								else
-								{
-									if (m_IsRepG2Decoders[state.Index].Decode(m_RangeDecoder) == 0)
-										distance = rep2;
-									else
-									{
-										distance = rep3;
-										rep3 = rep2;
-									}
-									rep2 = rep1;
-								}
-								rep1 = rep0;
-								rep0 = distance;
+								rep0 += (m_RangeDecoder.DecodeDirectBits(
+									numDirectBits - Base.kNumAlignBits) << Base.kNumAlignBits);
+								rep0 += m_PosAlignDecoder.ReverseDecode(m_RangeDecoder);
 							}
-							len = m_RepLenDecoder.Decode(m_RangeDecoder, posState) + Base.kMatchMinLen;
-							state.UpdateRep();
 						}
 						else
-						{
-							rep3 = rep2;
-							rep2 = rep1;
-							rep1 = rep0;
-							len = Base.kMatchMinLen + m_LenDecoder.Decode(m_RangeDecoder, posState);
-							state.UpdateMatch();
-							uint posSlot = m_PosSlotDecoder[Base.GetLenToPosState(len)].Decode(m_RangeDecoder);
-							if (posSlot >= Base.kStartPosModelIndex)
-							{
-								int numDirectBits = (int)((posSlot >> 1) - 1);
-								rep0 = ((2 | (posSlot & 1)) << numDirectBits);
-								if (posSlot < Base.kEndPosModelIndex)
-									rep0 += BitTreeDecoder.ReverseDecode(m_PosDecoders,
-											rep0 - posSlot - 1, m_RangeDecoder, numDirectBits);
-								else
-								{
-									rep0 += (m_RangeDecoder.DecodeDirectBits(
-										numDirectBits - Base.kNumAlignBits) << Base.kNumAlignBits);
-									rep0 += m_PosAlignDecoder.ReverseDecode(m_RangeDecoder);
-								}
-							}
-							else
-								rep0 = posSlot;
-						}
-						if (rep0 >= m_OutWindow.TrainSize + nowPos64 || rep0 >= m_DictionarySizeCheck)
-						{
-							if (rep0 == 0xFFFFFFFF)
-								break;
-							throw new DataErrorException();
-						}
-						m_OutWindow.CopyBlock(rep0, len);
-						nowPos64 += len;
+							rep0 = posSlot;
 					}
+					if (rep0 >= m_OutWindow.TrainSize + nowPos64 || rep0 >= m_DictionarySizeCheck)
+					{
+						if (rep0 == 0xFFFFFFFF)
+							break;
+						throw new DataErrorException();
+					}
+					m_OutWindow.CopyBlock(rep0, len);
+					nowPos64 += len;
 				}
 			}
-			m_OutWindow.Flush();
-			m_OutWindow.ReleaseStream();
-			m_RangeDecoder.ReleaseStream();
 		}
 
 		public void SetDecoderProperties(byte[] properties)
@@ -384,11 +477,82 @@ namespace SevenZip.Compression.LZMA
 			return m_OutWindow.Train(stream);
 		}
 
+		internal void ResetForPool()
+		{
+			_solid = false;
+			m_RangeDecoder.ReleaseStream();
+			m_OutWindow.Dispose();
+			_fixedOutput.Clear();
+			m_DictionarySize = 0xFFFFFFFF;
+			m_DictionarySizeCheck = 0;
+			m_DictionarySizeInitialized = false;
+		}
+
 		public void Dispose()
 		{
 			_solid = false;
 			m_RangeDecoder.ReleaseStream();
 			m_OutWindow.Dispose();
+			_fixedOutput.Clear();
+		}
+
+		private sealed class FixedBufferWriteStream : System.IO.Stream
+		{
+			private byte[]? _buffer;
+			private int _offset;
+			private int _length;
+			private int _pos;
+
+			public int BytesWritten => _pos;
+
+			public void Reset(byte[] buffer, int offset, int length)
+			{
+				_buffer = buffer;
+				_offset = offset;
+				_length = length;
+				_pos = 0;
+			}
+
+			public void Clear()
+			{
+				_buffer = null;
+				_offset = 0;
+				_length = 0;
+				_pos = 0;
+			}
+
+			public override bool CanRead => false;
+			public override bool CanSeek => false;
+			public override bool CanWrite => _buffer != null;
+			public override long Length => _length;
+			public override long Position
+			{
+				get => _pos;
+				set => throw new NotSupportedException();
+			}
+
+			public override void Flush() { }
+
+			public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+			public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+
+			public override void SetLength(long value) => throw new NotSupportedException();
+
+			public override void Write(byte[] buffer, int offset, int count)
+			{
+				var dest = _buffer ?? throw new ObjectDisposedException(nameof(FixedBufferWriteStream));
+				if (count == 0)
+				{
+					return;
+				}
+				if (count > _length - _pos)
+				{
+					throw new DataErrorException();
+				}
+				Buffer.BlockCopy(buffer, offset, dest, _offset + _pos, count);
+				_pos += count;
+			}
 		}
 
 		/*

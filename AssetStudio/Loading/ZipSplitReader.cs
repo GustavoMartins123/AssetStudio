@@ -23,8 +23,14 @@ internal static class ZipSplitReader
         return totalSize;
     }
 
-    internal static FileReader Open(AssetContainerLoader traversal, string basePath, string virtualSplitPath,
-        List<(int Index, ZipArchiveEntry Entry)> parts)
+    internal static FileReader Open(
+        AssetContainerLoader traversal,
+        string basePath,
+        string virtualSplitPath,
+        List<(int Index, ZipArchiveEntry Entry)> parts,
+        SharedFileHandle? archiveSharedHandle = null,
+        long archiveBaseOffset = 0L,
+        ZipStoredEntryIndex? storedEntries = null)
     {
         var context = traversal.Context;
         long totalSize = GetCombinedLength(basePath, parts);
@@ -40,22 +46,51 @@ internal static class ZipSplitReader
 
         var extractionBudget = traversal.Budget;
         extractionBudget?.EnsureRoomFor(totalSize, virtualSplitPath);
+
+        if (archiveSharedHandle != null && storedEntries != null && parts.Count > 0)
+        {
+            var partSlices = new (long Offset, long Length)[parts.Count];
+            bool allStored = true;
+            long storedTotal = 0;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var (_, part) = parts[i];
+                if (!storedEntries.TryGetStoredData(part.FullName, out long dataOffset, out long dataSize)
+                    || dataSize != part.Length)
+                {
+                    allStored = false;
+                    break;
+                }
+
+                partSlices[i] = (checked(archiveBaseOffset + dataOffset), dataSize);
+                storedTotal = checked(storedTotal + dataSize);
+            }
+
+            if (allStored)
+            {
+                context.AddNestedExtractedBytesOrThrow(storedTotal, virtualSplitPath, AssetOperationStage.Read);
+                var compositeStream = new CompositeSplitStream(archiveSharedHandle, partSlices);
+                try
+                {
+                    return new FileReader(virtualSplitPath, compositeStream);
+                }
+                catch
+                {
+                    compositeStream.Dispose();
+                    throw;
+                }
+            }
+        }
+
         long inMemoryLimit = traversal.InMemoryLimit;
-        Stream splitStream;
-        if (ContainerStreamExtraction.ShouldExtractToTemporaryFile(totalSize, context, inMemoryLimit))
-        {
-            splitStream = BundleFile.CreateTemporaryStream(virtualSplitPath, "split", totalSize);
-        }
-        else
-        {
-            var initialCapacity = (int)Math.Min(Math.Min(Math.Max(totalSize, 0L), 16L * 1024 * 1024), Math.Max(4096L, remainingBudget));
-            splitStream = new MemoryStream(initialCapacity);
-        }
+        Stream splitStream = ContainerStreamExtraction.ShouldExtractToTemporaryFile(totalSize, context, inMemoryLimit)
+            ? BundleFile.CreateTemporaryStream(virtualSplitPath, "split", totalSize)
+            : new SegmentedBufferStream();
 
         try
         {
             long totalWritten = 0;
-            var copyBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(81920);
+            var copyBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(128 * 1024);
             try
             {
                 foreach (var (_, part) in parts)
@@ -76,7 +111,7 @@ internal static class ZipSplitReader
                         {
                             throw new InvalidDataException($"ZIP split part '{part.FullName}' exceeds its declared length.");
                         }
-                        if (splitStream is MemoryStream && ContainerStreamExtraction.ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
+                        if (splitStream is SegmentedBufferStream && ContainerStreamExtraction.ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
                         {
                             splitStream = ContainerStreamExtraction.SpillToDisk(splitStream, virtualSplitPath, "split", Math.Max(totalSize, totalWritten));
                         }
@@ -92,7 +127,7 @@ internal static class ZipSplitReader
             {
                 System.Buffers.ArrayPool<byte>.Shared.Return(copyBuffer);
             }
-            if (splitStream is MemoryStream)
+            if (splitStream is SegmentedBufferStream)
             {
                 context.AddInMemoryExtractedBytes(totalWritten);
             }

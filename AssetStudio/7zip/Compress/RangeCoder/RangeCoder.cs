@@ -1,39 +1,141 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace SevenZip.Compression.RangeCoder
 {
 	class Decoder
 	{
+		private const int StreamBufferSize = 16 * 1024;
+
 		public const uint kTopValue = (1 << 24);
 		public uint Range;
 		public uint Code;
-		// public Buffer.InBuffer Stream = new Buffer.InBuffer(1 << 16);
 		public System.IO.Stream? Stream;
 
+		private byte[]? _buffer;
+		private int _bufPos;
+		private int _bufEnd;
+		private bool _bufferRented;
+		private long _remainingStreamBytes = -1;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		internal byte ReadByteChecked()
 		{
-			int next = Stream!.ReadByte();
-			if (next < 0)
+			if (_bufPos < _bufEnd)
+			{
+				return _buffer![_bufPos++];
+			}
+			return FillBufferAndReadByte();
+		}
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		private byte FillBufferAndReadByte()
+		{
+			var stream = Stream;
+			if (stream == null)
 			{
 				throw new System.IO.EndOfStreamException("Unexpected end of LZMA range-coded stream.");
 			}
-			return (byte)next;
+
+			if (_remainingStreamBytes == 0)
+			{
+				throw new System.IO.EndOfStreamException("Unexpected end of LZMA range-coded stream.");
+			}
+
+			var buffer = _buffer!;
+			int toRead = buffer.Length;
+			if (_remainingStreamBytes > 0 && _remainingStreamBytes < toRead)
+			{
+				toRead = (int)_remainingStreamBytes;
+			}
+
+			int read = stream.Read(buffer, 0, toRead);
+			if (read <= 0)
+			{
+				throw new System.IO.EndOfStreamException("Unexpected end of LZMA range-coded stream.");
+			}
+
+			if (_remainingStreamBytes > 0)
+			{
+				_remainingStreamBytes -= read;
+			}
+
+			_bufPos = 1;
+			_bufEnd = read;
+			return buffer[0];
 		}
 
-		public void Init(System.IO.Stream stream)
+		public void Init(byte[] buffer, int offset, int count)
 		{
-			// Stream.Init(stream);
-			Stream = stream;
+			ArgumentNullException.ThrowIfNull(buffer);
+			if ((uint)offset > (uint)buffer.Length || (uint)count > (uint)(buffer.Length - offset))
+			{
+				throw new ArgumentOutOfRangeException(nameof(count));
+			}
 
-			Code = 0;
-			Range = 0xFFFFFFFF;
-			for (int i = 0; i < 5; i++)
-				Code = (Code << 8) | ReadByteChecked();
+			ReleaseStream();
+			_buffer = buffer;
+			_bufPos = offset;
+			_bufEnd = offset + count;
+			_bufferRented = false;
+			_remainingStreamBytes = 0;
+
+			try
+			{
+				Code = 0;
+				Range = 0xFFFFFFFF;
+				for (int i = 0; i < 5; i++)
+					Code = (Code << 8) | ReadByteChecked();
+			}
+			catch
+			{
+				ReleaseStream();
+				throw;
+			}
+		}
+
+		public void Init(System.IO.Stream stream, long maxBytes = -1)
+		{
+			ArgumentNullException.ThrowIfNull(stream);
+			if (maxBytes < -1)
+			{
+				throw new ArgumentOutOfRangeException(nameof(maxBytes));
+			}
+
+			ReleaseStream();
+			Stream = stream;
+			_buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+			_bufferRented = true;
+			_bufPos = 0;
+			_bufEnd = 0;
+			_remainingStreamBytes = maxBytes;
+
+			try
+			{
+				Code = 0;
+				Range = 0xFFFFFFFF;
+				for (int i = 0; i < 5; i++)
+					Code = (Code << 8) | ReadByteChecked();
+			}
+			catch
+			{
+				ReleaseStream();
+				throw;
+			}
 		}
 
 		public void ReleaseStream()
 		{
-			// Stream.ReleaseStream();
+			if (_bufferRented && _buffer != null)
+			{
+				ArrayPool<byte>.Shared.Return(_buffer);
+			}
+			_buffer = null;
+			_bufPos = 0;
+			_bufEnd = 0;
+			_bufferRented = false;
+			_remainingStreamBytes = -1;
 			Stream = null;
 		}
 

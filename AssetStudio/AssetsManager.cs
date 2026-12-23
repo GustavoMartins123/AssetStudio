@@ -651,6 +651,14 @@ namespace AssetStudio
 
             try
             {
+                SevenZipHelper.TrimDecoderPool();
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 FileReader.TrimPooledStreams();
             }
             catch

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -298,7 +299,12 @@ namespace AssetStudio
                 return false;
             }
 
-            const int SplitCopyBufferSize = 128 * 1024;
+            const int MinSplitCopyBufferSize = 64 * 1024;
+            const int MaxSplitCopyBufferSize = 1024 * 1024;
+            int splitCopyBufferSize = Math.Clamp(
+                StorageVolumeProfiler.GetProfileForPath(targetPath).SequentialBufferBytes,
+                MinSplitCopyBufferSize,
+                MaxSplitCopyBufferSize);
             var tempStagingDir = Path.Combine(Path.GetTempPath(), "AssetStudio_SplitStaging");
             try
             {
@@ -322,7 +328,7 @@ namespace AssetStudio
                         Mode = FileMode.CreateNew,
                         Access = FileAccess.Write,
                         Share = FileShare.None,
-                        BufferSize = SplitCopyBufferSize,
+                        BufferSize = splitCopyBufferSize,
                         Options = FileOptions.SequentialScan
                     });
                 }
@@ -339,15 +345,25 @@ namespace AssetStudio
                         Mode = FileMode.Open,
                         Access = FileAccess.Read,
                         Share = FileShare.ReadWrite | FileShare.Delete,
-                        BufferSize = SplitCopyBufferSize,
+                        BufferSize = splitCopyBufferSize,
                         Options = FileOptions.SequentialScan
                     };
-                    for (int i = 0; i < orderedParts.Count; i++)
+                    byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(splitCopyBufferSize);
+                    try
                     {
-                        using (var sourceStream = new FileStream(orderedParts[i], sourceOptions))
+                        for (int i = 0; i < orderedParts.Count; i++)
                         {
-                            sourceStream.CopyTo(destStream, SplitCopyBufferSize);
+                            using var sourceStream = new FileStream(orderedParts[i], sourceOptions);
+                            int bytesRead;
+                            while ((bytesRead = sourceStream.Read(copyBuffer, 0, splitCopyBufferSize)) > 0)
+                            {
+                                destStream.Write(copyBuffer, 0, bytesRead);
+                            }
                         }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(copyBuffer);
                     }
                     destStream.Flush();
                 }

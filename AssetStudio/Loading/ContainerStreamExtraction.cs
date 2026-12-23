@@ -37,8 +37,15 @@ internal static class ContainerStreamExtraction
         var tempStream = BundleFile.CreateTemporaryStream(sourcePath, kind, expectedLength);
         try
         {
-            output.Position = 0;
-            output.CopyTo(tempStream);
+            if (output is SegmentedBufferStream segmented)
+            {
+                segmented.SpillToStream(tempStream);
+            }
+            else
+            {
+                output.Position = 0;
+                output.CopyTo(tempStream);
+            }
         }
         catch
         {
@@ -122,13 +129,10 @@ internal static class ContainerStreamExtraction
                 sourcePath);
         }
 
-        long cappedHint = Math.Min(Math.Max(sizeHintBytes, 4096L), 16L * 1024 * 1024);
-        cappedHint = Math.Min(cappedHint, Math.Max(4096L, Math.Min(remainingNestedBudget, maxDecompressedBytes)));
-
         Stream output = declaredLength > 0 && ShouldExtractToTemporaryFile(declaredLength, context, inMemoryLimit)
             ? BundleFile.CreateTemporaryStream(sourcePath, kind, declaredLength)
-            : new MemoryStream((int)cappedHint);
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(81920);
+            : new SegmentedBufferStream();
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(128 * 1024);
         try
         {
             long totalWritten = 0;
@@ -159,7 +163,7 @@ internal static class ContainerStreamExtraction
                         minBytesForRatioCheck: 256 * 1024);
                 }
 
-                if (output is MemoryStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
+                if (output is SegmentedBufferStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
                 {
                     output = SpillToDisk(output, sourcePath, kind, Math.Max(declaredLength, totalWritten));
                 }
@@ -168,7 +172,7 @@ internal static class ContainerStreamExtraction
             }
 
             output.Position = 0;
-            if (output is MemoryStream)
+            if (output is SegmentedBufferStream)
             {
                 context?.AddInMemoryExtractedBytes(totalWritten);
             }

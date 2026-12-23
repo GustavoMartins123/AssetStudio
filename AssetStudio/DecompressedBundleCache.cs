@@ -105,6 +105,7 @@ namespace AssetStudio
         public const long DefaultMaxTotalBytes = 4L * 1024 * 1024 * 1024; // 4 GiB
         private const int ManifestVersion = 1;
         private const int StreamingBufferSize = 1024 * 1024; // 1 MiB
+        private const int MaxValidatedManifestCacheEntries = 4096;
         private const string BlocksFileName = "blocks.bin";
         private const string ManifestFileName = "manifest.json";
         private const string ReadyMarkerFileName = ".ready";
@@ -119,7 +120,9 @@ namespace AssetStudio
         private readonly Dictionary<string, RefCountedSemaphore> _keyedLocks = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _keyedLocksGate = new();
         private readonly object _evictionLock = new();
+        private readonly object _manifestCacheTrimLock = new();
         private readonly ConcurrentDictionary<string, long> _lastAccessTicks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, ValidatedManifestCacheEntry> _validatedManifestCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, CachedEntryState> _entries = new(StringComparer.OrdinalIgnoreCase);
         private bool _indexInitialized;
         private long _trackedTotalBytes;
@@ -248,6 +251,7 @@ namespace AssetStudio
             using (AcquireBundleLock(bundleDir, cancellationToken))
             {
                 if (TryValidateExistingEntry(
+                    bundleDir,
                     blocksPath,
                     manifestPath,
                     readyPath,
@@ -255,12 +259,12 @@ namespace AssetStudio
                     sourceLastWriteTicks,
                     expectedUncompressedSize,
                     decryptionFingerprint,
-                    out var existingManifest,
+                    out var existingNodes,
                     out var actualBlocksLength))
                 {
                     Interlocked.Increment(ref _cacheHits);
                     TouchAccessTimestamp(bundleDir, readyPath);
-                    var hitNodes = existingManifest?.Nodes ?? (directoryNodes != null ? new List<CachedBundleNode>(directoryNodes) : new List<CachedBundleNode>());
+                    var hitNodes = existingNodes ?? (directoryNodes != null ? (IReadOnlyList<CachedBundleNode>)new List<CachedBundleNode>(directoryNodes) : new List<CachedBundleNode>());
                     return new DecompressedBundleEntry(
                         bundleDir,
                         blocksPath,
@@ -327,6 +331,7 @@ namespace AssetStudio
 
                     cancellationToken.ThrowIfCancellationRequested();
 
+                    _validatedManifestCache.TryRemove(bundleDir, out _);
                     File.Move(tempBlocksPath, blocksPath, overwrite: true);
                     File.Move(tempManifestPath, manifestPath, overwrite: true);
                     File.Move(tempReadyPath, readyPath, overwrite: true);
@@ -393,6 +398,7 @@ namespace AssetStudio
             using (AcquireBundleLock(bundleDir))
             {
                 if (!TryValidateExistingEntry(
+                    bundleDir,
                     blocksPath,
                     manifestPath,
                     readyPath,
@@ -400,16 +406,16 @@ namespace AssetStudio
                     sourceLastWriteTicks,
                     expectedUncompressedSize: -1,
                     decryptionFingerprint,
-                    out var manifest,
+                    out var existingNodes,
                     out var actualBlocksLength)
-                    || manifest == null)
+                    || existingNodes == null)
                 {
                     return false;
                 }
 
                 Interlocked.Increment(ref _cacheHits);
                 TouchAccessTimestamp(bundleDir, readyPath);
-                streamFiles = CreateStreamFiles(blocksPath, actualBlocksLength, manifest.Nodes);
+                streamFiles = CreateStreamFiles(blocksPath, actualBlocksLength, existingNodes);
                 return true;
             }
         }
@@ -561,7 +567,9 @@ namespace AssetStudio
 
         public void Clear()
         {
+            _validatedManifestCache.Clear();
             EvictInternal(0, protectedBundleDirectory: null, refreshFromDisk: true);
+            _validatedManifestCache.Clear();
         }
 
         private void RecordWrittenEntryAndEvictIfNeeded(string bundleDir, long entryBytes, long accessTicks)
@@ -682,6 +690,7 @@ namespace AssetStudio
 
                     _entries.Remove(candidate.DirectoryPath);
                     _lastAccessTicks.TryRemove(candidate.DirectoryPath, out _);
+                    _validatedManifestCache.TryRemove(candidate.DirectoryPath, out _);
                     evictedCount++;
                     evictedBytes += candidate.TotalBytes;
                     remainingCount--;
@@ -824,6 +833,7 @@ namespace AssetStudio
         }
 
         private bool TryValidateExistingEntry(
+            string bundleDir,
             string blocksPath,
             string manifestPath,
             string readyPath,
@@ -831,14 +841,15 @@ namespace AssetStudio
             long expectedSourceLastWriteTicks,
             long expectedUncompressedSize,
             string? expectedDecryptionFingerprint,
-            out BundleCacheManifest? manifest,
+            out IReadOnlyList<CachedBundleNode>? nodes,
             out long actualBlocksLength)
         {
-            manifest = null;
+            nodes = null;
             actualBlocksLength = 0;
 
-            if (!File.Exists(readyPath) || !File.Exists(blocksPath) || !File.Exists(manifestPath))
+            if (!File.Exists(readyPath))
             {
+                _validatedManifestCache.TryRemove(bundleDir, out _);
                 return false;
             }
 
@@ -847,19 +858,44 @@ namespace AssetStudio
                 var blocksInfo = new FileInfo(blocksPath);
                 if (!blocksInfo.Exists)
                 {
+                    _validatedManifestCache.TryRemove(bundleDir, out _);
                     return false;
                 }
 
                 actualBlocksLength = blocksInfo.Length;
                 if (expectedUncompressedSize >= 0 && actualBlocksLength != expectedUncompressedSize)
                 {
+                    _validatedManifestCache.TryRemove(bundleDir, out _);
                     return false;
                 }
 
+                var manifestInfo = new FileInfo(manifestPath);
+                if (!manifestInfo.Exists)
+                {
+                    _validatedManifestCache.TryRemove(bundleDir, out _);
+                    return false;
+                }
+
+                long manifestLastWriteTicks = manifestInfo.LastWriteTimeUtc.Ticks;
+                long manifestLength = manifestInfo.Length;
+                if (_validatedManifestCache.TryGetValue(bundleDir, out var cached)
+                    && cached.ManifestLastWriteTicks == manifestLastWriteTicks
+                    && cached.ManifestLength == manifestLength
+                    && cached.UncompressedSize == actualBlocksLength
+                    && cached.SourceLength == expectedSourceLength
+                    && cached.SourceLastWriteTimeUtcTicks == expectedSourceLastWriteTicks
+                    && string.Equals(cached.DecryptionFingerprint, expectedDecryptionFingerprint, StringComparison.Ordinal))
+                {
+                    cached.MarkAccessed(NextMonotonicUtcTicks());
+                    nodes = cached.Nodes;
+                    return true;
+                }
+
                 var manifestText = File.ReadAllText(manifestPath, Encoding.UTF8);
-                manifest = JsonSerializer.Deserialize<BundleCacheManifest>(manifestText, ManifestJsonOptions);
+                var manifest = JsonSerializer.Deserialize<BundleCacheManifest>(manifestText, ManifestJsonOptions);
                 if (manifest == null || manifest.Version != ManifestVersion)
                 {
+                    _validatedManifestCache.TryRemove(bundleDir, out _);
                     return false;
                 }
 
@@ -868,20 +904,63 @@ namespace AssetStudio
                     || manifest.UncompressedSize != actualBlocksLength
                     || !string.Equals(manifest.DecryptionFingerprint, expectedDecryptionFingerprint, StringComparison.Ordinal))
                 {
+                    _validatedManifestCache.TryRemove(bundleDir, out _);
                     return false;
                 }
 
+                CacheValidatedManifest(
+                    bundleDir,
+                    new ValidatedManifestCacheEntry(
+                        manifest.SourceLength,
+                        manifest.SourceLastWriteTimeUtcTicks,
+                        manifest.UncompressedSize,
+                        manifest.DecryptionFingerprint,
+                        manifest.Nodes,
+                        manifestLastWriteTicks,
+                        manifestLength,
+                        NextMonotonicUtcTicks()));
+
+                nodes = manifest.Nodes;
                 return true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                _validatedManifestCache.TryRemove(bundleDir, out _);
                 var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: manifestPath);
                 Logger.Warning(
                     $"[{classified.Code}] Failed to validate decompressed cache entry '{manifestPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-                manifest = null;
+                nodes = null;
                 actualBlocksLength = 0;
                 return false;
             }
+        }
+
+        private void CacheValidatedManifest(string bundleDir, ValidatedManifestCacheEntry entry)
+        {
+            if (!_validatedManifestCache.ContainsKey(bundleDir) && _validatedManifestCache.Count >= MaxValidatedManifestCacheEntries)
+            {
+                lock (_manifestCacheTrimLock)
+                {
+                    if (_validatedManifestCache.Count >= MaxValidatedManifestCacheEntries)
+                    {
+                        int targetCount = MaxValidatedManifestCacheEntries - (MaxValidatedManifestCacheEntries / 4);
+                        var snapshot = new List<KeyValuePair<string, long>>(_validatedManifestCache.Count);
+                        foreach (var kv in _validatedManifestCache)
+                        {
+                            snapshot.Add(new KeyValuePair<string, long>(kv.Key, kv.Value.LastAccessTicks));
+                        }
+
+                        snapshot.Sort(static (a, b) => a.Value.CompareTo(b.Value));
+                        int removeCount = snapshot.Count - targetCount;
+                        for (int i = 0; i < removeCount; i++)
+                        {
+                            _validatedManifestCache.TryRemove(snapshot[i].Key, out _);
+                        }
+                    }
+                }
+            }
+
+            _validatedManifestCache[bundleDir] = entry;
         }
 
         private void TouchAccessTimestamp(string bundleDir, string readyPath, long? explicitTicks = null)
@@ -1092,6 +1171,42 @@ namespace AssetStudio
                 var owner = Interlocked.Exchange(ref _owner, null);
                 owner?.ReleaseBundleLock(_lockKey, _entry);
             }
+        }
+
+        private sealed class ValidatedManifestCacheEntry
+        {
+            private long _lastAccessTicks;
+
+            public ValidatedManifestCacheEntry(
+                long sourceLength,
+                long sourceLastWriteTimeUtcTicks,
+                long uncompressedSize,
+                string? decryptionFingerprint,
+                IReadOnlyList<CachedBundleNode> nodes,
+                long manifestLastWriteTicks,
+                long manifestLength,
+                long lastAccessTicks)
+            {
+                SourceLength = sourceLength;
+                SourceLastWriteTimeUtcTicks = sourceLastWriteTimeUtcTicks;
+                UncompressedSize = uncompressedSize;
+                DecryptionFingerprint = decryptionFingerprint;
+                Nodes = nodes;
+                ManifestLastWriteTicks = manifestLastWriteTicks;
+                ManifestLength = manifestLength;
+                _lastAccessTicks = lastAccessTicks;
+            }
+
+            public long SourceLength { get; }
+            public long SourceLastWriteTimeUtcTicks { get; }
+            public long UncompressedSize { get; }
+            public string? DecryptionFingerprint { get; }
+            public IReadOnlyList<CachedBundleNode> Nodes { get; }
+            public long ManifestLastWriteTicks { get; }
+            public long ManifestLength { get; }
+            public long LastAccessTicks => Volatile.Read(ref _lastAccessTicks);
+
+            public void MarkAccessed(long ticks) => Volatile.Write(ref _lastAccessTicks, ticks);
         }
 
         private sealed class BundleCacheManifest

@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Numerics;
 using System.Threading;
@@ -14,6 +15,120 @@ namespace AssetStudio
         public const int DefaultDictionarySize = 1 << 21;
         private const int MinDictionarySize = 1 << 12;
         private const int MaxDictionarySize = 1 << 27;
+
+        private static readonly int MaxPooledDecoders = Math.Max(4, Environment.ProcessorCount * 2);
+        private static readonly ConcurrentBag<Decoder> DecoderPool = new();
+        private static int s_pooledDecoderCount;
+
+        internal static void TrimDecoderPool()
+        {
+            while (DecoderPool.TryTake(out var decoder))
+            {
+                Interlocked.Decrement(ref s_pooledDecoderCount);
+                try
+                {
+                    decoder.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static Decoder RentDecoder()
+        {
+            if (DecoderPool.TryTake(out var decoder))
+            {
+                Interlocked.Decrement(ref s_pooledDecoderCount);
+                return decoder;
+            }
+
+            return new Decoder(BigArrayPool<byte>.Shared);
+        }
+
+        private static void ReturnDecoder(Decoder decoder)
+        {
+            if (Interlocked.Increment(ref s_pooledDecoderCount) <= MaxPooledDecoders)
+            {
+                try
+                {
+                    decoder.ResetForPool();
+                    DecoderPool.Add(decoder);
+                    return;
+                }
+                catch
+                {
+                    Interlocked.Decrement(ref s_pooledDecoderCount);
+                    decoder.Dispose();
+                    return;
+                }
+            }
+
+            Interlocked.Decrement(ref s_pooledDecoderCount);
+            decoder.Dispose();
+        }
+
+        internal static void DecompressBlock(
+            byte[] compressedBuffer,
+            int compressedOffset,
+            int compressedSize,
+            byte[] destinationBuffer,
+            int destinationOffset,
+            int decompressedSize)
+        {
+            ArgumentNullException.ThrowIfNull(compressedBuffer);
+            ArgumentNullException.ThrowIfNull(destinationBuffer);
+            if ((uint)compressedOffset > (uint)compressedBuffer.Length || compressedSize < 0 || compressedSize > compressedBuffer.Length - compressedOffset)
+            {
+                throw new ArgumentOutOfRangeException(nameof(compressedSize));
+            }
+            if ((uint)destinationOffset > (uint)destinationBuffer.Length || decompressedSize < 0 || decompressedSize > destinationBuffer.Length - destinationOffset)
+            {
+                throw new ArgumentOutOfRangeException(nameof(decompressedSize));
+            }
+            if (compressedSize < 5)
+            {
+                throw new InvalidDataException($"Invalid LZMA block sizes (compressed {compressedSize}, uncompressed {decompressedSize}).");
+            }
+
+            var decoder = RentDecoder();
+            try
+            {
+                try
+                {
+                    decoder.SetDecoderProperties(compressedBuffer.AsSpan(compressedOffset, 5));
+                }
+                catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+                {
+                    throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+                }
+
+                int written;
+                try
+                {
+                    written = decoder.Code(
+                        compressedBuffer,
+                        compressedOffset + 5,
+                        compressedSize - 5,
+                        destinationBuffer,
+                        destinationOffset,
+                        decompressedSize);
+                }
+                catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
+                {
+                    throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
+                }
+
+                if (written != decompressedSize)
+                {
+                    throw new InvalidDataException($"LZMA decompression wrote {written} bytes, expected {decompressedSize} bytes.");
+                }
+            }
+            finally
+            {
+                ReturnDecoder(decoder);
+            }
+        }
 
         public static long StreamCompress(
             Stream inStream,
@@ -169,32 +284,36 @@ namespace AssetStudio
                 throw new InvalidDataException($"LZMA-alone uncompressed size {outSize} does not match expected size {expectedUncompressedSize}.");
             }
 
-            using var decoder = new Decoder(BigArrayPool<byte>.Shared);
+            var decoder = RentDecoder();
             try
-            {
-                decoder.SetDecoderProperties(properties);
-            }
-            catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
-            {
-                throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
-            }
-
-            long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
-            using (var boundedInput = new BoundedReadStream(compressedStream, compressedSize - 13))
             {
                 try
                 {
-                    decoder.Code(boundedInput, decompressedStream, compressedSize - 13, outSize, null);
+                    decoder.SetDecoderProperties(properties);
+                }
+                catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+                {
+                    throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+                }
+
+                long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
+                try
+                {
+                    decoder.Code(compressedStream, decompressedStream, compressedSize - 13, outSize, null);
                 }
                 catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
                 {
                     throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
                 }
-            }
 
-            if (decompressedStream.CanSeek && decompressedStream.Position - outStart != outSize)
+                if (decompressedStream.CanSeek && decompressedStream.Position - outStart != outSize)
+                {
+                    throw new InvalidDataException($"LZMA decompression wrote {decompressedStream.Position - outStart} bytes, expected {outSize} bytes.");
+                }
+            }
+            finally
             {
-                throw new InvalidDataException($"LZMA decompression wrote {decompressedStream.Position - outStart} bytes, expected {outSize} bytes.");
+                ReturnDecoder(decoder);
             }
 
             if (compressedStream.CanSeek)
@@ -225,10 +344,8 @@ namespace AssetStudio
 
         public static MemoryStream StreamDecompress(MemoryStream inStream)
         {
-            using var decoder = new Decoder(BigArrayPool<byte>.Shared);
-
             inStream.Seek(0, SeekOrigin.Begin);
-            
+
             Span<byte> properties = stackalloc byte[5];
             if (inStream.ReadAtLeast(properties, 5, throwOnEndOfStream: false) != 5)
                 throw new EndOfStreamException("Input LZMA stream is too short for properties header.");
@@ -245,42 +362,58 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid LZMA uncompressed size {outSize}.");
             }
             var compressedSize = inStream.Length - inStream.Position;
+
+            var decoder = RentDecoder();
+            MemoryStream? newOutStream = null;
             try
             {
-                decoder.SetDecoderProperties(properties);
-            }
-            catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
-            {
-                throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
-            }
+                try
+                {
+                    decoder.SetDecoderProperties(properties);
+                }
+                catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+                {
+                    throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+                }
 
-            // Do not trust the header blindly for the up-front allocation; both OutWindow and MemoryStream grow lazily on demand.
-            var initialCapacity = (int)Math.Min(outSize, Math.Min(Math.Max(compressedSize * 4L, 4096L), 1L << 20));
-            var newOutStream = new MemoryStream(initialCapacity);
-            try
-            {
-                decoder.Code(inStream, newOutStream, compressedSize, outSize, null);
-            }
-            catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
-            {
-                newOutStream.Dispose();
-                throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
-            }
-            catch
-            {
-                newOutStream.Dispose();
-                throw;
-            }
+                // Do not trust the header blindly for the up-front allocation; both OutWindow and MemoryStream grow lazily on demand.
+                var initialCapacity = (int)Math.Min(outSize, Math.Min(Math.Max(compressedSize * 4L, 4096L), 1L << 20));
+                newOutStream = new MemoryStream(initialCapacity);
+                try
+                {
+                    if (inStream.TryGetBuffer(out var seg) && seg.Array != null)
+                    {
+                        int inOffset = seg.Offset + (int)inStream.Position;
+                        decoder.Code(seg.Array, inOffset, (int)compressedSize, newOutStream, outSize, null);
+                        inStream.Position = inStream.Length;
+                    }
+                    else
+                    {
+                        decoder.Code(inStream, newOutStream, compressedSize, outSize, null);
+                        inStream.Position = inStream.Length;
+                    }
+                }
+                catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
+                {
+                    throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
+                }
 
-            if (newOutStream.Length != outSize)
-            {
-                long actualLength = newOutStream.Length;
-                newOutStream.Dispose();
-                throw new InvalidDataException($"LZMA decompression wrote {actualLength} bytes, expected {outSize} bytes.");
-            }
+                if (newOutStream.Length != outSize)
+                {
+                    long actualLength = newOutStream.Length;
+                    throw new InvalidDataException($"LZMA decompression wrote {actualLength} bytes, expected {outSize} bytes.");
+                }
 
-            newOutStream.Position = 0;
-            return newOutStream;
+                newOutStream.Position = 0;
+                var result = newOutStream;
+                newOutStream = null;
+                return result;
+            }
+            finally
+            {
+                newOutStream?.Dispose();
+                ReturnDecoder(decoder);
+            }
         }
 
         public static void StreamDecompress(Stream compressedStream, Stream decompressedStream, long compressedSize, long decompressedSize)
@@ -289,7 +422,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid LZMA block sizes (compressed {compressedSize}, uncompressed {decompressedSize}).");
             }
-            var basePosition = compressedStream.Position;
+            var basePosition = compressedStream.CanSeek ? compressedStream.Position : 0;
             if (compressedStream.CanSeek)
             {
                 long available = Math.Max(0L, compressedStream.Length - basePosition);
@@ -298,35 +431,43 @@ namespace AssetStudio
                     throw new EndOfStreamException($"Unexpected end of LZMA block stream: expected {compressedSize} bytes, only {available} bytes remain.");
                 }
             }
-            using var decoder = new Decoder(BigArrayPool<byte>.Shared);
             Span<byte> properties = stackalloc byte[5];
             if (compressedStream.ReadAtLeast(properties, 5, throwOnEndOfStream: false) != 5)
                 throw new EndOfStreamException("input .lzma is too short");
+
+            var decoder = RentDecoder();
             try
-            {
-                decoder.SetDecoderProperties(properties);
-            }
-            catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
-            {
-                throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
-            }
-            long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
-            using (var boundedInput = new BoundedReadStream(compressedStream, compressedSize - 5))
             {
                 try
                 {
-                    decoder.Code(boundedInput, decompressedStream, compressedSize - 5, decompressedSize, null);
+                    decoder.SetDecoderProperties(properties);
+                }
+                catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+                {
+                    throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+                }
+                long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
+                try
+                {
+                    decoder.Code(compressedStream, decompressedStream, compressedSize - 5, decompressedSize, null);
                 }
                 catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
                 {
                     throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
                 }
+                if (decompressedStream.CanSeek && decompressedStream.Position - outStart != decompressedSize)
+                {
+                    throw new InvalidDataException($"LZMA decompression wrote {decompressedStream.Position - outStart} bytes, expected {decompressedSize} bytes.");
+                }
             }
-            if (decompressedStream.CanSeek && decompressedStream.Position - outStart != decompressedSize)
+            finally
             {
-                throw new InvalidDataException($"LZMA decompression wrote {decompressedStream.Position - outStart} bytes, expected {decompressedSize} bytes.");
+                ReturnDecoder(decoder);
             }
-            compressedStream.Position = basePosition + compressedSize;
+            if (compressedStream.CanSeek)
+            {
+                compressedStream.Position = basePosition + compressedSize;
+            }
         }
 
         private sealed class BoundedReadStream : Stream

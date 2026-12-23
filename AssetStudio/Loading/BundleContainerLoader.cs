@@ -53,7 +53,7 @@ internal static class BundleContainerLoader
                 var nodeFlags = i < bundleFile.DirectoryNodes.Count ? bundleFile.DirectoryNodes[i].flags : 0u;
                 handedOffCount = i + 1;
                 if (LoadEntry(traversal, file, nodeFlags, baseDir, effectivePath,
-                        bundleFile.m_Header.unityRevision, containerDepth, serializedFilesOnly))
+                        bundleFile.m_Header.unityRevision, containerDepth, serializedFilesOnly, bundleFile.UsedLazyBlockDecompression))
                 {
                     retainedAnyEntry = true;
                     if (!blocksStreamHandedOff && bundleFile.BlocksStream != null)
@@ -182,7 +182,8 @@ internal static class BundleContainerLoader
     }
 
     private static bool LoadEntry(AssetContainerLoader traversal, StreamFile file, uint nodeFlags,
-        string? baseDir, string effectivePath, string? unityRevision, int containerDepth, bool serializedFilesOnly)
+        string? baseDir, string effectivePath, string? unityRevision, int containerDepth, bool serializedFilesOnly,
+        bool usedLazyBlockDecompression)
     {
         var context = traversal.Context;
         var manager = traversal.Manager;
@@ -205,10 +206,11 @@ internal static class BundleContainerLoader
         }
 
         bool canContainArchive = !context.StrictInput && (nodeFlags & 4) == 0;
-        if (context.LazyBlockDecompression && canContainArchive && !serializedFilesOnly && isKnownResource
-            && file.stream is SubStream { BaseStream: UnityFsBlockStream or RegisteredCodecBlockStream })
+        if (canContainArchive && !serializedFilesOnly && isKnownResource
+            && ((context.LazyBlockDecompression && file.stream is SubStream { BaseStream: UnityFsBlockStream or RegisteredCodecBlockStream })
+                || (usedLazyBlockDecompression && file.stream is SubStream)))
         {
-            // Do not probe/decompress the first block of a known resource during a lazy scan.
+            // Do not probe or decompress the first block of a known resource backed by a lazy stream.
             manager.RegisterResourceFileReader(new BinaryReader(file.stream), context, effectivePath,
                 file.fileName, file.path, dummyPath);
             return true;
@@ -246,8 +248,8 @@ internal static class BundleContainerLoader
             subReader.Dispose();
             return false;
         }
-        if (context.LazyBlockDecompression
-            && subReader.BaseStream is SubStream { BaseStream: UnityFsBlockStream or RegisteredCodecBlockStream })
+        if ((context.LazyBlockDecompression || usedLazyBlockDecompression)
+            && subReader.BaseStream is SubStream)
         {
             subReader.Position = 0;
         }
