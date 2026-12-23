@@ -121,42 +121,102 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return entry.Handle;
         }
 
-        private void UploadOrResizeMutableStructuredBuffer(ref GpuBufferHandle handle, ref int currentByteLen, ReadOnlySpan<byte> data, int stride)
+        private sealed class StructuredBufferHysteresis
+        {
+            public int PeakRecentBytes;
+            public int ConsecutiveUndersizedFrames;
+        }
+
+        private readonly Dictionary<int, StructuredBufferHysteresis> _structuredBufferHysteresis = new();
+
+        private void UploadOrResizeMutableStructuredBuffer(
+            ref GpuBufferHandle handle,
+            ref int currentByteLen,
+            ReadOnlySpan<byte> data,
+            int stride,
+            GpuMemoryCategory category = GpuMemoryCategory.StorageBuffers)
         {
             int safeStride = Math.Max(4, stride);
             int targetLen = Math.Max(safeStride, ((data.Length + safeStride - 1) / safeStride) * safeStride);
-            if (!handle.IsValid || currentByteLen < targetLen)
+            bool needGrow = !handle.IsValid || currentByteLen < targetLen;
+            bool needShrink = false;
+            int shrunkLen = 0;
+
+            if (!needGrow && currentByteLen > safeStride)
             {
-                long grown = currentByteLen > 0 ? Math.Max((long)targetLen, (long)currentByteLen * 2L) : targetLen;
-                int capacityLen = checked((int)(((grown + safeStride - 1) / safeStride) * safeStride));
+                if (!_structuredBufferHysteresis.TryGetValue(handle.Id, out var state))
+                {
+                    state = new StructuredBufferHysteresis { PeakRecentBytes = targetLen };
+                    _structuredBufferHysteresis[handle.Id] = state;
+                }
+
+                if (targetLen <= currentByteLen / 4)
+                {
+                    state.PeakRecentBytes = state.ConsecutiveUndersizedFrames == 0
+                        ? targetLen
+                        : Math.Max(state.PeakRecentBytes, targetLen);
+                    state.ConsecutiveUndersizedFrames++;
+                    if (GpuBufferGrowthPolicy.ShouldShrinkOversized(currentByteLen, state.PeakRecentBytes, state.ConsecutiveUndersizedFrames))
+                    {
+                        long shrunk = GpuBufferGrowthPolicy.ComputeShrunkCapacity(currentByteLen, state.PeakRecentBytes, Math.Max(safeStride, 256L));
+                        shrunkLen = (int)Math.Clamp(((shrunk + safeStride - 1L) / safeStride) * safeStride, targetLen, currentByteLen);
+                        needShrink = shrunkLen < currentByteLen;
+                    }
+                }
+                else
+                {
+                    state.ConsecutiveUndersizedFrames = 0;
+                    state.PeakRecentBytes = Math.Max(state.PeakRecentBytes, targetLen);
+                }
+            }
+
+            if (needGrow || needShrink)
+            {
+                int capacityLen;
+                if (needShrink)
+                {
+                    capacityLen = shrunkLen;
+                }
+                else
+                {
+                    long grown = GpuBufferGrowthPolicy.ComputeBucketedCapacity(targetLen, currentByteLen, Math.Max(safeStride, 256L));
+                    capacityLen = checked((int)(((grown + safeStride - 1L) / safeStride) * safeStride));
+                }
+
                 byte[]? rented = null;
                 try
                 {
                     ReadOnlySpan<byte> initial = data;
                     if (capacityLen != data.Length)
                     {
-                        rented = ArrayPool<byte>.Shared.Rent(capacityLen);
+                        rented = BigArrayPool<byte>.Shared.Rent(capacityLen);
                         data.CopyTo(rented);
                         rented.AsSpan(data.Length, capacityLen - data.Length).Clear();
                         initial = rented.AsSpan(0, capacityLen);
                     }
                     var replacement = _device.CreateBuffer(initial, PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: safeStride);
+                    _device.TagBufferCategory(replacement, category);
+                    if (handle.IsValid)
+                    {
+                        _structuredBufferHysteresis.Remove(handle.Id);
+                    }
                     ReleaseBuffer(handle);
                     handle = replacement;
                     currentByteLen = capacityLen;
+                    _structuredBufferHysteresis[handle.Id] = new StructuredBufferHysteresis { PeakRecentBytes = targetLen };
                 }
                 finally
                 {
                     if (rented != null)
                     {
-                        ArrayPool<byte>.Shared.Return(rented);
+                        BigArrayPool<byte>.Shared.Return(rented);
                     }
                 }
                 return;
             }
             if (targetLen != data.Length)
             {
-                byte[] rented = ArrayPool<byte>.Shared.Rent(targetLen);
+                byte[] rented = BigArrayPool<byte>.Shared.Rent(targetLen);
                 try
                 {
                     data.CopyTo(rented);
@@ -165,11 +225,54 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 finally
                 {
-                    ArrayPool<byte>.Shared.Return(rented);
+                    BigArrayPool<byte>.Shared.Return(rented);
                 }
                 return;
             }
             _device.UpdateBuffer(handle, data);
+        }
+
+        private GpuMemoryTrimResult TrimDynamicStructuredBuffers(GpuMemoryTrimLevel level)
+        {
+            long reclaimedBytes = 0L;
+            int releasedCount = 0;
+
+            if (level >= GpuMemoryTrimLevel.Aggressive)
+            {
+                foreach (var entry in _dynamicAdditionalLightsByStride.Values)
+                {
+                    if (entry.Handle.IsValid)
+                    {
+                        _structuredBufferHysteresis.Remove(entry.Handle.Id);
+                        reclaimedBytes += Math.Max(0, entry.ByteLen);
+                        releasedCount++;
+                        ReleaseBuffer(entry.Handle);
+                    }
+                }
+                _dynamicAdditionalLightsByStride.Clear();
+
+                if (_dynamicForwardPlusZBinSb.IsValid)
+                {
+                    _structuredBufferHysteresis.Remove(_dynamicForwardPlusZBinSb.Id);
+                    reclaimedBytes += Math.Max(0, _dynamicForwardPlusZBinSbByteLen);
+                    releasedCount++;
+                    ReleaseBuffer(_dynamicForwardPlusZBinSb);
+                    _dynamicForwardPlusZBinSb = default;
+                    _dynamicForwardPlusZBinSbByteLen = 0;
+                }
+
+                if (_dynamicForwardPlusTileSb.IsValid)
+                {
+                    _structuredBufferHysteresis.Remove(_dynamicForwardPlusTileSb.Id);
+                    reclaimedBytes += Math.Max(0, _dynamicForwardPlusTileSbByteLen);
+                    releasedCount++;
+                    ReleaseBuffer(_dynamicForwardPlusTileSb);
+                    _dynamicForwardPlusTileSb = default;
+                    _dynamicForwardPlusTileSbByteLen = 0;
+                }
+            }
+
+            return new GpuMemoryTrimResult(reclaimedBytes, releasedCount, ReclaimedSlabs: 0, DrainedRetiredResources: 0, TrimmedDriverMemory: false);
         }
     }
 }

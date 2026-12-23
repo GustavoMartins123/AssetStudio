@@ -677,7 +677,8 @@ public static class Scene3DStreamingSceneAssembler
         Action<int, int>? onProgress = null,
         long maxPendingUploadBytes = DefaultMaxPendingMeshUploadBytes,
         CancellationToken cancellationToken = default,
-        Func<int, bool>? meshIndexFilter = null)
+        Func<int, bool>? meshIndexFilter = null,
+        Func<Scene3DUniqueMesh, GpuResidencySignals>? residencySignalSelector = null)
     {
         ArgumentNullException.ThrowIfNull(mainAssetsManager);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -777,11 +778,13 @@ public static class Scene3DStreamingSceneAssembler
             onProgress?.Invoke(streamedCount, totalToStream);
         }
 
-        foreach (var bundleGroup in byDiskPath)
+        var orderedBundles = BuildPrioritizedMeshBundleOrder(snapshot, byDiskPath, residencySignalSelector);
+        for (int bIdx = 0; bIdx < orderedBundles.Count; bIdx++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var diskPath = bundleGroup.Key;
-            var entries = bundleGroup.Value;
+            var bundleGroup = orderedBundles[bIdx];
+            var diskPath = bundleGroup.DiskPath;
+            var entries = bundleGroup.Entries;
 
             using (var fileReadLock = ResourceAccessCoordinator.Shared.AcquireRead(
                 ResourceAccessCoordinator.FileKey(diskPath),
@@ -961,6 +964,118 @@ public static class Scene3DStreamingSceneAssembler
             streamedCount++;
             FlushBatch(force: false);
         }
+    }
+
+    private static List<(string DiskPath, List<Scene3DUniqueMesh> Entries)> BuildPrioritizedMeshBundleOrder(
+        Scene3DPreviewSnapshot snapshot,
+        Dictionary<string, List<Scene3DUniqueMesh>> byDiskPath,
+        Func<Scene3DUniqueMesh, GpuResidencySignals>? residencySignalSelector)
+    {
+        var result = new List<(string DiskPath, List<Scene3DUniqueMesh> Entries)>(byDiskPath.Count);
+        if (byDiskPath.Count == 0)
+        {
+            return result;
+        }
+
+        if (byDiskPath.Count == 1)
+        {
+            foreach (var kv in byDiskPath)
+            {
+                result.Add((kv.Key, kv.Value));
+            }
+            return result;
+        }
+
+        Dictionary<int, GpuResidencySignals>? derivedByMeshIndex = null;
+        if (residencySignalSelector == null && snapshot.Items.Count > 0)
+        {
+            derivedByMeshIndex = new Dictionary<int, GpuResidencySignals>();
+            var min = snapshot.FocusBoundsMin;
+            var max = snapshot.FocusBoundsMax;
+            if (min == max)
+            {
+                min = snapshot.BoundsMin;
+                max = snapshot.BoundsMax;
+            }
+            var focusCenter = (min + max) * 0.5f;
+            for (int i = 0; i < snapshot.Items.Count; i++)
+            {
+                var item = snapshot.Items[i];
+                if (item == null || item.MeshIndex < 0)
+                {
+                    continue;
+                }
+                bool isVisible = item.IsActive && !item.IsCollider;
+                var center = (item.WorldMin + item.WorldMax) * 0.5f;
+                float distSq = System.Numerics.Vector3.DistanceSquared(focusCenter, center);
+                if (!float.IsFinite(distSq))
+                {
+                    distSq = float.PositiveInfinity;
+                }
+
+                if (!derivedByMeshIndex.TryGetValue(item.MeshIndex, out var existing))
+                {
+                    derivedByMeshIndex[item.MeshIndex] = new GpuResidencySignals(
+                        IsCurrentlyVisible: isVisible,
+                        IsUsedBySelectedObject: false,
+                        IsNeededForNextFrame: isVisible,
+                        ActiveOperationCount: 0,
+                        CameraDistanceSq: distSq);
+                }
+                else
+                {
+                    derivedByMeshIndex[item.MeshIndex] = existing with
+                    {
+                        IsCurrentlyVisible = existing.IsCurrentlyVisible || isVisible,
+                        IsNeededForNextFrame = existing.IsNeededForNextFrame || isVisible,
+                        CameraDistanceSq = MathF.Min(existing.CameraDistanceSq, distSq)
+                    };
+                }
+            }
+        }
+
+        var scored = new (string DiskPath, List<Scene3DUniqueMesh> Entries, GpuResidencySignals Signals)[byDiskPath.Count];
+        int cursor = 0;
+        foreach (var kv in byDiskPath)
+        {
+            var entries = kv.Value;
+            GpuResidencySignals best = default;
+            bool hasBest = false;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var mesh = entries[i];
+                GpuResidencySignals candidate;
+                if (residencySignalSelector != null)
+                {
+                    candidate = residencySignalSelector(mesh);
+                }
+                else if (derivedByMeshIndex != null && derivedByMeshIndex.TryGetValue(mesh.MeshIndex, out var derived))
+                {
+                    candidate = derived;
+                }
+                else
+                {
+                    candidate = default;
+                }
+
+                if (!hasBest || GpuResidencyManager.ComparePriority(in candidate, in best) > 0)
+                {
+                    best = candidate;
+                    hasBest = true;
+                }
+            }
+            scored[cursor++] = (kv.Key, entries, best);
+        }
+
+        Array.Sort(scored, static (left, right) =>
+            GpuResidencyManager.ComparePriority(in right.Signals, in left.Signals));
+
+        for (int i = 0; i < scored.Length; i++)
+        {
+            result.Add((scored[i].DiskPath, scored[i].Entries));
+        }
+
+        return result;
     }
 
     private static void ExtractSceneGraphFromRoots(

@@ -304,22 +304,82 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private int _cbRingLastCommittedOffset;
+        private int _cbRingFrameBytesConsumed;
+        private int _cbRingPeakUsedBytes;
+        private int _cbRingConsecutiveUndersizedFrames;
+
+        private void OnOuterFrameStarted()
+        {
+            _cbRingLastCommittedOffset = _cbRingOffset;
+            _cbRingFrameBytesConsumed = 0;
+        }
+
+        private void OnOuterFrameCompleted()
+        {
+            FlushPendingCbRingBytesConsumed();
+            AdvanceCbRingUsageWindow(_cbRingFrameBytesConsumed);
+            _cbRingFrameBytesConsumed = 0;
+        }
+
+        private void FlushPendingCbRingBytesConsumed()
+        {
+            if (_cbRingOffset > _cbRingLastCommittedOffset)
+            {
+                _cbRingFrameBytesConsumed += _cbRingOffset - _cbRingLastCommittedOffset;
+            }
+            _cbRingLastCommittedOffset = _cbRingOffset;
+        }
+
+        private void AdvanceCbRingUsageWindow(int sampleUsedBytes)
+        {
+            if (_cbRingAllocatedBytes <= 0)
+            {
+                _cbRingPeakUsedBytes = 0;
+                _cbRingConsecutiveUndersizedFrames = 0;
+                return;
+            }
+
+            if (sampleUsedBytes <= _cbRingAllocatedBytes / 4)
+            {
+                _cbRingPeakUsedBytes = _cbRingConsecutiveUndersizedFrames == 0
+                    ? sampleUsedBytes
+                    : Math.Max(_cbRingPeakUsedBytes, sampleUsedBytes);
+                _cbRingConsecutiveUndersizedFrames++;
+            }
+            else
+            {
+                _cbRingConsecutiveUndersizedFrames = 0;
+                _cbRingPeakUsedBytes = sampleUsedBytes;
+            }
+        }
+
         private GpuBufferHandle CreateZeroedConstantBuffer(int byteCount)
         {
+            GpuBufferHandle buffer;
             if (_device is D3D11PreviewDevice dx)
             {
-                return dx.CreateConstantBuffer(byteCount, dynamicWrite: true);
+                buffer = dx.CreateConstantBuffer(byteCount, dynamicWrite: true);
             }
-            byte[] zeros = BigArrayPool<byte>.Shared.Rent(byteCount);
-            try
+            else
             {
-                zeros.AsSpan(0, byteCount).Clear();
-                return _device.CreateBuffer<byte>(zeros.AsSpan(0, byteCount), PreviewBufferKind.Constant, mutable: true);
+                byte[] zeros = BigArrayPool<byte>.Shared.Rent(byteCount);
+                try
+                {
+                    zeros.AsSpan(0, byteCount).Clear();
+                    buffer = _device.CreateBuffer<byte>(zeros.AsSpan(0, byteCount), PreviewBufferKind.Constant, mutable: true);
+                }
+                finally
+                {
+                    BigArrayPool<byte>.Shared.Return(zeros);
+                }
             }
-            finally
+
+            if (buffer.IsValid)
             {
-                BigArrayPool<byte>.Shared.Return(zeros);
+                _device.TagBufferCategory(buffer, GpuMemoryCategory.ConstantBuffers);
             }
+            return buffer;
         }
 
         private bool EnsureCbRingBuffer()
@@ -344,7 +404,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _cbRingAllocatedBytes = capacity;
             _cbRingBuffer = buffer;
             _cbRingOffset = 0;
+            _cbRingLastCommittedOffset = 0;
+            _cbRingFrameBytesConsumed = 0;
+            _cbRingPeakUsedBytes = 0;
+            _cbRingConsecutiveUndersizedFrames = 0;
             return true;
+        }
+
+        private GpuMemoryTrimResult TrimCbRingBuffer(GpuMemoryTrimLevel level)
+        {
+            if (!_cbRingBuffer.IsValid
+                || _cbRingAllocatedBytes <= 0
+                || Volatile.Read(ref _activeFrameDepth) > 0
+                || _inOomEviction)
+            {
+                return default;
+            }
+
+            int align = Math.Max(256, _cbRingAlignment);
+            int baselineBytes = ((CbRingCapacityBytes + align - 1) / align) * align;
+
+            if (level == GpuMemoryTrimLevel.EmergencyOom)
+            {
+                long reclaimed = _cbRingAllocatedBytes;
+                ReleaseBuffer(_cbRingBuffer);
+                _cbRingBuffer = default;
+                _cbRingCapacity = 0;
+                _cbRingAllocatedBytes = 0;
+                _cbRingOffset = 0;
+                _cbRingLastCommittedOffset = 0;
+                _cbRingFrameBytesConsumed = 0;
+                _cbRingPeakUsedBytes = 0;
+                _cbRingConsecutiveUndersizedFrames = 0;
+                return new GpuMemoryTrimResult(reclaimed, ReleasedResources: 1, ReclaimedSlabs: 0, DrainedRetiredResources: 0, TrimmedDriverMemory: false);
+            }
+
+            if (_cbRingAllocatedBytes > baselineBytes)
+            {
+                bool shrinkNow = level >= GpuMemoryTrimLevel.Moderate
+                    ? _cbRingPeakUsedBytes <= _cbRingAllocatedBytes / 4
+                    : GpuBufferGrowthPolicy.ShouldShrinkOversized(_cbRingAllocatedBytes, _cbRingPeakUsedBytes, _cbRingConsecutiveUndersizedFrames);
+                if (shrinkNow)
+                {
+                    long shrunk = GpuBufferGrowthPolicy.ComputeShrunkCapacity(_cbRingAllocatedBytes, Math.Max(_cbRingPeakUsedBytes, baselineBytes / 2), align);
+                    int targetBytes = (int)Math.Clamp(shrunk, baselineBytes, _cbRingAllocatedBytes);
+                    if (targetBytes < _cbRingAllocatedBytes)
+                    {
+                        GpuBufferHandle replacement = CreateZeroedConstantBuffer(targetBytes);
+                        if (replacement.IsValid)
+                        {
+                            long reclaimed = _cbRingAllocatedBytes - targetBytes;
+                            ReleaseBuffer(_cbRingBuffer);
+                            _cbRingBuffer = replacement;
+                            _cbRingAllocatedBytes = targetBytes;
+                            _cbRingCapacity = targetBytes;
+                            _cbRingOffset = 0;
+                            _cbRingLastCommittedOffset = 0;
+                            _cbRingFrameBytesConsumed = 0;
+                            _cbRingConsecutiveUndersizedFrames = 0;
+                            _cbRingPeakUsedBytes = Math.Min(_cbRingPeakUsedBytes, targetBytes);
+                            return new GpuMemoryTrimResult(reclaimed, ReleasedResources: 1, ReclaimedSlabs: 0, DrainedRetiredResources: 0, TrimmedDriverMemory: false);
+                        }
+                    }
+                }
+            }
+
+            return default;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -652,16 +777,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private nint BeginCbRingChunkMap(int maxNeededBytes, out int startOffset)
         {
+            FlushPendingCbRingBytesConsumed();
             if (maxNeededBytes > _cbRingAllocatedBytes)
             {
-                int chunk = checked((maxNeededBytes + CbRingMaxSliceBytes - 1) & -CbRingMaxSliceBytes);
-                int bytes = chunk <= _cbRingCapacity / 2 ? chunk * 2 : Math.Max(chunk, _cbRingCapacity);
+                long align = Math.Max(CbRingMaxSliceBytes, _cbRingAlignment);
+                long grown = GpuBufferGrowthPolicy.ComputeBucketedCapacity(maxNeededBytes, _cbRingAllocatedBytes, align);
+                int bytes = checked((int)Math.Max(grown, Math.Max(_cbRingCapacity, maxNeededBytes)));
                 GpuBufferHandle buffer = CreateZeroedConstantBuffer(bytes);
                 ReleaseBuffer(_cbRingBuffer);
                 _cbRingBuffer = buffer;
                 _cbRingAllocatedBytes = bytes;
                 _cbRingCapacity = Math.Max(_cbRingCapacity, bytes);
                 _cbRingOffset = 0;
+                _cbRingLastCommittedOffset = 0;
+                _cbRingConsecutiveUndersizedFrames = 0;
                 BeginCbRingFrameWrapGuard();
             }
             bool noOverwrite = _cbRingOffset > 0
@@ -670,9 +799,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!noOverwrite)
             {
                 _cbRingOffset = 0;
+                _cbRingLastCommittedOffset = 0;
                 BeginCbRingFrameWrapGuard();
             }
             startOffset = _cbRingOffset;
+            _cbRingLastCommittedOffset = startOffset;
             LastFrameCbRingMapCount++;
             return _device.MapDynamicBuffer(_cbRingBuffer, noOverwrite);
         }

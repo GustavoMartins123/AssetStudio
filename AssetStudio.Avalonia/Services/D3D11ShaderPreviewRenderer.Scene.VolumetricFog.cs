@@ -37,6 +37,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!_volumetricFogCb.IsValid)
             {
                 _volumetricFogCb = _device.CreateBuffer<VolumetricFogCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_volumetricFogCb, GpuMemoryCategory.ConstantBuffers);
             }
 
             if (useCompute)
@@ -58,6 +59,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ArraySize: 1,
                         Dimension: ShaderPreviewTextureDimension.Texture3D,
                         Depth: VolumetricFogGridD));
+                    _device.TagTextureCategory(_volumetricFogFroxel3D, GpuMemoryCategory.ComputeResources);
                 }
                 if (_volumetricFogComputeInitialized)
                 {
@@ -98,7 +100,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     data[i * 5 + 4] = new Vec4(offset, tile.X / _hdrpCascadeAtlasWidth, tile.Y / _hdrpCascadeAtlasHeight);
                 }
                 if (!_hdrpFogCascades.IsValid)
+                {
                     _hdrpFogCascades = _device.CreateBuffer<Vec4>(data, PreviewBufferKind.Constant, mutable: true);
+                    _device.TagBufferCategory(_hdrpFogCascades, GpuMemoryCategory.ConstantBuffers);
+                }
                 else
                     _device.UpdateBuffer<Vec4>(_hdrpFogCascades, data);
             }

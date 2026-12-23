@@ -35,7 +35,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         bool forceGlUpload = false,
         Func<int, bool>? textureIndexFilter = null,
         Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? onTextureBatch = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<Scene3DTextureRef, GpuResidencySignals>? residencySignalSelector = null)
     {
         if (snapshot == null || snapshot.UniqueTextures.Count == 0 || !_host.IsViewportAvailable)
         {
@@ -43,7 +44,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         }
 
         int totalTextures = snapshot.UniqueTextures.Count;
-        var (baseMapTextureIndices, maskTextureIndices, prioritizedTextures) = BuildPrioritizedTextureList(snapshot, textureIndexFilter);
+        var (baseMapTextureIndices, maskTextureIndices, prioritizedTextures, signalsByTextureIndex) =
+            BuildPrioritizedTextureList(snapshot, textureIndexFilter, residencySignalSelector);
         var pendingBatch = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(24);
         var coldMissesByDiskPath = new Dictionary<string, List<ColdTextureRequest>>(StringComparer.OrdinalIgnoreCase);
         var coldMissDiskOrder = new List<string>(32);
@@ -77,6 +79,7 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
 
         FlushBatch(force: true);
 
+        PrioritizeDiskBundles(coldMissDiskOrder, coldMissesByDiskPath, signalsByTextureIndex);
         StreamColdBundleTexturesPass(
             coldMissDiskOrder, coldMissesByDiskPath, shouldCancel, cancellationToken, pendingBatch, FlushBatch, ref loadedTexCount);
         if (shouldCancel() || cancellationToken.IsCancellationRequested) return loadedTexCount;
@@ -102,49 +105,165 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
             maxWaitMs: 2500);
     }
 
-    private static (HashSet<int> BaseMaps, HashSet<int> MaskMaps, List<Scene3DTextureRef> Prioritized) BuildPrioritizedTextureList(
+    private static Vector3 ResolveFocusCenter(Scene3DPreviewSnapshot snapshot)
+    {
+        var min = snapshot.FocusBoundsMin;
+        var max = snapshot.FocusBoundsMax;
+        if (min == max)
+        {
+            min = snapshot.BoundsMin;
+            max = snapshot.BoundsMax;
+        }
+        return (min + max) * 0.5f;
+    }
+
+    private static (
+        HashSet<int> BaseMaps,
+        HashSet<int> MaskMaps,
+        List<Scene3DTextureRef> Prioritized,
+        Dictionary<int, GpuResidencySignals> SignalsByIndex) BuildPrioritizedTextureList(
         Scene3DPreviewSnapshot snapshot,
-        Func<int, bool>? textureIndexFilter)
+        Func<int, bool>? textureIndexFilter,
+        Func<Scene3DTextureRef, GpuResidencySignals>? residencySignalSelector)
     {
         var baseMapTextureIndices = new HashSet<int>();
         var maskTextureIndices = new HashSet<int>();
+        var derivedSignals = new Dictionary<int, GpuResidencySignals>();
+        var focusCenter = ResolveFocusCenter(snapshot);
+
+        static void AccumulateTextureSignal(
+            Dictionary<int, GpuResidencySignals> signalsMap,
+            int texIndex,
+            bool isVisible,
+            bool isNeededNextFrame,
+            float distSq)
+        {
+            if (texIndex < 0)
+            {
+                return;
+            }
+
+            if (!signalsMap.TryGetValue(texIndex, out var existing))
+            {
+                signalsMap[texIndex] = new GpuResidencySignals(
+                    IsCurrentlyVisible: isVisible,
+                    IsUsedBySelectedObject: false,
+                    IsNeededForNextFrame: isNeededNextFrame,
+                    ActiveOperationCount: 0,
+                    CameraDistanceSq: distSq);
+                return;
+            }
+
+            signalsMap[texIndex] = existing with
+            {
+                IsCurrentlyVisible = existing.IsCurrentlyVisible || isVisible,
+                IsNeededForNextFrame = existing.IsNeededForNextFrame || isNeededNextFrame,
+                CameraDistanceSq = MathF.Min(existing.CameraDistanceSq, distSq)
+            };
+        }
+
         for (int i = 0; i < snapshot.Items.Count; i++)
         {
             var renderItem = snapshot.Items[i];
             if (renderItem == null) continue;
-            if (renderItem.TextureIndex >= 0) baseMapTextureIndices.Add(renderItem.TextureIndex);
-            if (renderItem.MaskTextureIndex >= 0) maskTextureIndices.Add(renderItem.MaskTextureIndex);
+            bool isVisible = renderItem.IsActive && !renderItem.IsCollider;
+            var itemCenter = (renderItem.WorldMin + renderItem.WorldMax) * 0.5f;
+            float distSq = Vector3.DistanceSquared(focusCenter, itemCenter);
+            if (!float.IsFinite(distSq))
+            {
+                distSq = float.PositiveInfinity;
+            }
+
+            if (renderItem.TextureIndex >= 0)
+            {
+                baseMapTextureIndices.Add(renderItem.TextureIndex);
+                AccumulateTextureSignal(derivedSignals, renderItem.TextureIndex, isVisible, isNeededNextFrame: isVisible, distSq);
+            }
+            if (renderItem.NormalTextureIndex >= 0)
+            {
+                AccumulateTextureSignal(derivedSignals, renderItem.NormalTextureIndex, isVisible, isNeededNextFrame: false, distSq);
+            }
+            if (renderItem.MaskTextureIndex >= 0)
+            {
+                maskTextureIndices.Add(renderItem.MaskTextureIndex);
+                AccumulateTextureSignal(derivedSignals, renderItem.MaskTextureIndex, isVisible, isNeededNextFrame: false, distSq);
+            }
+            if (renderItem.EmissionTextureIndex >= 0)
+            {
+                AccumulateTextureSignal(derivedSignals, renderItem.EmissionTextureIndex, isVisible, isNeededNextFrame: false, distSq);
+            }
             if (renderItem.HdrpLit is { } lit)
             {
                 foreach (var map in lit.Maps)
                 {
                     (map.Srgb ? baseMapTextureIndices : maskTextureIndices).Add(map.TextureIndex);
+                    AccumulateTextureSignal(derivedSignals, map.TextureIndex, isVisible, isNeededNextFrame: map.Srgb && isVisible, distSq);
                 }
             }
         }
 
         int totalTextures = snapshot.UniqueTextures.Count;
-        var prioritized = new List<Scene3DTextureRef>(totalTextures);
+        var filtered = new List<Scene3DTextureRef>(totalTextures);
+        var signalsByIndex = new Dictionary<int, GpuResidencySignals>(totalTextures);
         for (int i = 0; i < totalTextures; i++)
         {
             var texRef = snapshot.UniqueTextures[i];
-            if ((textureIndexFilter == null || textureIndexFilter(texRef.TextureIndex))
-                && baseMapTextureIndices.Contains(texRef.TextureIndex))
+            if (textureIndexFilter != null && !textureIndexFilter(texRef.TextureIndex))
             {
-                prioritized.Add(texRef);
+                continue;
             }
-        }
-        for (int i = 0; i < totalTextures; i++)
-        {
-            var texRef = snapshot.UniqueTextures[i];
-            if ((textureIndexFilter == null || textureIndexFilter(texRef.TextureIndex))
-                && !baseMapTextureIndices.Contains(texRef.TextureIndex))
-            {
-                prioritized.Add(texRef);
-            }
+
+            filtered.Add(texRef);
+            signalsByIndex[texRef.TextureIndex] = residencySignalSelector != null
+                ? residencySignalSelector(texRef)
+                : (derivedSignals.TryGetValue(texRef.TextureIndex, out var derived) ? derived : default);
         }
 
-        return (baseMapTextureIndices, maskTextureIndices, prioritized);
+        var prioritized = GpuResidencyManager.GetPrioritizedStreamingOrder(
+            filtered,
+            texRef => signalsByIndex.TryGetValue(texRef.TextureIndex, out var sig) ? sig : default);
+
+        return (baseMapTextureIndices, maskTextureIndices, prioritized, signalsByIndex);
+    }
+
+    private static void PrioritizeDiskBundles(
+        List<string> coldMissDiskOrder,
+        Dictionary<string, List<ColdTextureRequest>> coldMissesByDiskPath,
+        Dictionary<int, GpuResidencySignals> signalsByTextureIndex)
+    {
+        if (coldMissDiskOrder.Count <= 1)
+        {
+            return;
+        }
+
+        var bundlePriorities = new (string DiskPath, GpuResidencySignals Signals)[coldMissDiskOrder.Count];
+        for (int i = 0; i < coldMissDiskOrder.Count; i++)
+        {
+            string diskPath = coldMissDiskOrder[i];
+            var requests = coldMissesByDiskPath[diskPath];
+            var bestSignals = default(GpuResidencySignals);
+            bool hasAny = false;
+            for (int r = 0; r < requests.Count; r++)
+            {
+                if (!signalsByTextureIndex.TryGetValue(requests[r].TexIndex, out var candidate))
+                {
+                    continue;
+                }
+                if (!hasAny || GpuResidencyManager.ComparePriority(in candidate, in bestSignals) > 0)
+                {
+                    bestSignals = candidate;
+                    hasAny = true;
+                }
+            }
+            bundlePriorities[i] = (diskPath, bestSignals);
+        }
+
+        Array.Sort(bundlePriorities, static (left, right) =>
+            GpuResidencyManager.ComparePriority(in right.Signals, in left.Signals));
+        for (int i = 0; i < bundlePriorities.Length; i++)
+        {
+            coldMissDiskOrder[i] = bundlePriorities[i].DiskPath;
+        }
     }
 
     private void ProcessWarmAndInMemoryTexturesPass(

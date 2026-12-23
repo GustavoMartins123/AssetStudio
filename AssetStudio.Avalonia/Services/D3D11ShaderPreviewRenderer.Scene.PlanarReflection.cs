@@ -44,6 +44,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Format: PreviewTextureFormat.Rgba16Float,
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
                     GenerateMips: rough));
+                _device.TagTextureCategory(_planarReflColor, GpuMemoryCategory.ReflectionResources);
                 _planarHasMips = rough;
             }
             if (!_planarReflDepth.IsValid || _planarReflSize != size || _planarReflHasStencil != needStencil)
@@ -55,6 +56,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Format: PreviewTextureFormat.Depth32Float,
                     Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                     IncludeStencil: needStencil));
+                _device.TagTextureCategory(_planarReflDepth, GpuMemoryCategory.ReflectionResources);
                 _planarReflSize = size;
                 _planarReflHasStencil = needStencil;
             }
@@ -236,6 +238,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 _advPlanarCompositePipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedPlanarReflectionCompositePsBytecode);
                 _advPlanarCompositeCb = _device.CreateBuffer<AdvancedPlanarCompositeCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_advPlanarCompositeCb, GpuMemoryCategory.ConstantBuffers);
                 _advPlanarInitialized = true;
             }
             _device.ClearBindings();

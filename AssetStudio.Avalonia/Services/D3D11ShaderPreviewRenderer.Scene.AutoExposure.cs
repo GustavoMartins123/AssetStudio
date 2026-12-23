@@ -68,6 +68,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ArraySize: 1),
                 MemoryMarshal.AsBytes(neutral),
                 [sub]);
+            _device.TagTextureCategory(_hdrpNeutralAutoExpTex, GpuMemoryCategory.TemporalHistoryBuffers);
             return _hdrpNeutralAutoExpTex;
         }
 
@@ -86,16 +87,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Height: HdrpAutoExpSize128,
                 Format: PreviewTextureFormat.Rgba32Float,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _device.TagTextureCategory(_expMeter128, GpuMemoryCategory.RenderTargets);
             _expMeter32 = _device.CreateTexture(new PreviewTextureDesc(
                 Width: HdrpAutoExpSize32,
                 Height: HdrpAutoExpSize32,
                 Format: PreviewTextureFormat.Rgba32Float,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _device.TagTextureCategory(_expMeter32, GpuMemoryCategory.RenderTargets);
             _expMeter8 = _device.CreateTexture(new PreviewTextureDesc(
                 Width: HdrpAutoExpSize8,
                 Height: HdrpAutoExpSize8,
                 Format: PreviewTextureFormat.Rgba32Float,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _device.TagTextureCategory(_expMeter8, GpuMemoryCategory.RenderTargets);
 
             var fsState = new ShaderPreviewState
             {
@@ -127,6 +131,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpAutoExpMeterCb = _device.CreateBuffer<HdrpAutoExpMeterCb>([default], PreviewBufferKind.Constant, mutable: true);
             _hdrpAutoExpReduceCb = _device.CreateBuffer<HdrpAutoExpReduceCb>([default], PreviewBufferKind.Constant, mutable: true);
             _hdrpAutoExpResolveCb = _device.CreateBuffer<HdrpAutoExpResolveCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _device.TagBufferCategory(_hdrpAutoExpMeterCb, GpuMemoryCategory.ConstantBuffers);
+            _device.TagBufferCategory(_hdrpAutoExpReduceCb, GpuMemoryCategory.ConstantBuffers);
+            _device.TagBufferCategory(_hdrpAutoExpResolveCb, GpuMemoryCategory.ConstantBuffers);
             _hdrpAutoExpResourcesInitialized = true;
         }
 
@@ -156,6 +163,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         Width: 1, Height: 1, Format: PreviewTextureFormat.Rgba32Float,
                         Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource))
                 };
+                _device.TagTextureCategory(history.Texture, GpuMemoryCategory.TemporalHistoryBuffers);
                 _exposureHistories.Add(camera, history);
             }
             var exp = frameCtx.HdrpVolumeState.Exposure;

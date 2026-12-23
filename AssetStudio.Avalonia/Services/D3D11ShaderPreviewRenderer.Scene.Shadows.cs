@@ -342,6 +342,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                 IncludeStencil: false));
+            _device.TagTextureCategory(_shadowMap, GpuMemoryCategory.ShadowMaps);
             _shadowComparisonSampler = _device.CreateSampler(new PreviewSamplerDesc(
                 FilterMode: 1,
                 WrapMode: 1,
@@ -357,6 +358,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 [ShadowCasterCb.CreateDefault()],
                 PreviewBufferKind.Constant,
                 mutable: true);
+            _device.TagBufferCategory(_fallbackShadowCasterCb, GpuMemoryCategory.ConstantBuffers);
             _shadowFallbackWhiteTex = CreateSolidInternalTexture2D(255, 255, 255, 255, wrapMode: 0);
             _shadowResourcesInitialized = true;
         }
@@ -381,6 +383,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     [ScreenSpaceShadowCb.CreateDefault()],
                     PreviewBufferKind.Constant,
                     mutable: true);
+                _device.TagBufferCategory(_screenSpaceShadowCb, GpuMemoryCategory.ConstantBuffers);
                 _screenSpaceShadowPipelineInitialized = true;
             }
 
@@ -397,6 +400,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Height: height,
                 Format: PreviewTextureFormat.R8Unorm,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _device.TagTextureCategory(_screenSpaceShadowTarget, GpuMemoryCategory.ShadowMaps);
             _screenSpaceShadowSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
             _screenSpaceShadowWidth = width;
             _screenSpaceShadowHeight = height;

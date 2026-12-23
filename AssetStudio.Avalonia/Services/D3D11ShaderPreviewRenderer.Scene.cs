@@ -524,13 +524,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastFrameSsrActive = false;
             LastFrameApvActive = false;
 
-            if (!options.UnifiedMode)
+            using (BeginFrameResidencyScope())
             {
-                InvalidateGpuOcclusionHistory();
-                return RenderLegacyOverlay(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
-            }
+                if (!options.UnifiedMode)
+                {
+                    InvalidateGpuOcclusionHistory();
+                    return RenderLegacyOverlay(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
+                }
 
-            return RenderUnifiedScene(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
+                return RenderUnifiedScene(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
+            }
         }
 
         private readonly struct FrameMeasurement(GpuFrameProfiler? profiler) : IDisposable

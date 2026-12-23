@@ -79,6 +79,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                     VertexStride: 0));
                 _hdrpBloomCb = _device.CreateBuffer<HdrpBloomCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_hdrpBloomCb, GpuMemoryCategory.ConstantBuffers);
                 _hdrpBloomPipelinesInitialized = true;
             }
 
@@ -102,6 +103,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Height: mipH,
                     Format: PreviewTextureFormat.Rgba16Float,
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _device.TagTextureCategory(_hdrpBloomDown[i], GpuMemoryCategory.ComputeResources);
                 if (i < _bloomMipCount - 1)
                 {
                     _hdrpBloomUp[i] = _device.CreateTexture(new PreviewTextureDesc(
@@ -109,6 +111,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         Height: mipH,
                         Format: PreviewTextureFormat.Rgba16Float,
                         Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                    _device.TagTextureCategory(_hdrpBloomUp[i], GpuMemoryCategory.ComputeResources);
                 }
             }
             _hdrpBloomBaseWidth = width;

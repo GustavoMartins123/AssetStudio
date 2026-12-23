@@ -30,14 +30,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 int newCap = GrowCapacity(_vkGpuCullMdiTemplateCapacity, totalInstances, GpuCullInitialInstanceCapacity);
                 ReleaseBuffer(_vkGpuCullMdiTemplateBuffer);
-                _vkGpuCullMdiTemplateBuffer = _device.CreateBuffer(
-                    new byte[checked(newCap * 5 * sizeof(uint))],
-                    PreviewBufferKind.StructuredShaderResource,
-                    mutable: true,
-                    structureStride: sizeof(uint));
+                _vkGpuCullMdiTemplateBuffer = default;
+                _vkGpuCullMdiTemplateCapacity = 0;
+                _vkGpuCullMdiTemplateBuffer = CreateZeroedCullStructuredBuffer(
+                    checked(newCap * 5 * sizeof(uint)),
+                    sizeof(uint));
                 _vkGpuCullMdiTemplateCapacity = newCap;
             }
-            // Double capacity for two-pass GPU culling (Pass 0 + Pass 1 rescue without overwriting in-flight commands).
+            // Double capacity for two-pass GPU culling (initial pass and rescue pass without overwriting in-flight commands).
             int neededOutCmds = Math.Max(1, totalMdiOutCmds);
             if (neededOutCmds > _vkGpuCullMdiOutCapacity)
             {
@@ -46,6 +46,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     _device.DestroyIndirectArgumentsBuffer(_vkGpuCullMdiOutBuffer);
                 }
+                _vkGpuCullMdiOutBuffer = default;
+                _vkGpuCullMdiOutCapacity = 0;
                 _vkGpuCullMdiOutBuffer = _device.CreateIndirectArgumentsBuffer(checked(newCap * 2));
                 _vkGpuCullMdiOutCapacity = newCap;
             }
@@ -57,6 +59,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     _device.DestroyComputeBuffer(_vkGpuCullMdiCountsBuffer);
                 }
+                _vkGpuCullMdiCountsBuffer = default;
+                _vkGpuCullMdiCountsCapacity = 0;
                 _vkGpuCullMdiCountsBuffer = _device.CreateComputeBuffer(checked(newCap * 2), sizeof(uint));
                 _vkGpuCullMdiCountsCapacity = newCap;
             }

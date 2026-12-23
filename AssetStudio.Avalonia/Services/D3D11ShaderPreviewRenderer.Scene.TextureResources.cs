@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -201,6 +202,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             try
             {
+                gl.TagTextureCategory(image, GpuMemoryCategory.Textures);
                 return new(image, gl.CreateSampler(new PreviewSamplerDesc(texture.Filter, texture.Wrap,
                     texture.Anisotropy, texture.MipBias, WrapV: texture.WrapV, WrapW: texture.WrapW)));
             }
@@ -211,27 +213,568 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private sealed class RefKeyEntry
+        {
+            public bool HasDirect;
+            public SharedTextureKey DirectKey;
+            public bool HasGenerateMips;
+            public SharedTextureKey GenerateMipsKey;
+        }
+
+        private sealed class TextureResidencyRecord
+        {
+            public required SharedTextureKey Key { get; init; }
+            public required string ResidencyKey { get; init; }
+            public required long EstimatedBytes { get; init; }
+            public required bool ProtectedInternal { get; set; }
+            public bool PinnedBySceneRef { get; set; }
+            public WeakReference<ShaderPreviewTexture>? PrimarySourceRef { get; set; }
+            public List<WeakReference<ShaderPreviewTexture>>? ExtraSourceRefs { get; set; }
+            public GpuResidencySignals Signals { get; set; }
+
+            public void TrackSourceRef(ShaderPreviewTexture texture)
+            {
+                if (PrimarySourceRef == null)
+                {
+                    PrimarySourceRef = new WeakReference<ShaderPreviewTexture>(texture);
+                    return;
+                }
+                if (PrimarySourceRef.TryGetTarget(out var primary) && ReferenceEquals(primary, texture))
+                {
+                    return;
+                }
+                if (!PrimarySourceRef.TryGetTarget(out _))
+                {
+                    PrimarySourceRef.SetTarget(texture);
+                    return;
+                }
+
+                if (ExtraSourceRefs != null)
+                {
+                    for (int i = ExtraSourceRefs.Count - 1; i >= 0; i--)
+                    {
+                        if (!ExtraSourceRefs[i].TryGetTarget(out var existing))
+                        {
+                            ExtraSourceRefs.RemoveAt(i);
+                            continue;
+                        }
+                        if (ReferenceEquals(existing, texture))
+                        {
+                            return;
+                        }
+                    }
+                }
+                else
+                {
+                    ExtraSourceRefs = new List<WeakReference<ShaderPreviewTexture>>(2);
+                }
+
+                ExtraSourceRefs.Add(new WeakReference<ShaderPreviewTexture>(texture));
+            }
+        }
+
+        private readonly ConditionalWeakTable<ShaderPreviewTexture, RefKeyEntry> _textureRefKeys = new();
+        private readonly Dictionary<SharedTextureKey, TextureResidencyRecord> _textureResidencyRecords = new();
+        private readonly HashSet<int> _activeTextureIdsScratch = new();
+
+        private static void AddTextureId(HashSet<int> ids, GpuTextureHandle handle)
+        {
+            if (handle.IsValid)
+            {
+                ids.Add(handle.Id);
+            }
+        }
+
+        private static void CollectCompiledStageTextureIds(CompiledStage? stage, HashSet<int> ids)
+        {
+            if (stage == null)
+            {
+                return;
+            }
+
+            var textures = stage.Textures;
+            for (int i = 0; i < textures.Length; i++)
+            {
+                AddTextureId(ids, textures[i].StaticTexture.Image);
+            }
+        }
+
+        private static void CollectCompiledPassTextureIds(CompiledPass? pass, HashSet<int> ids, bool includeInstanced = true)
+        {
+            if (pass == null)
+            {
+                return;
+            }
+
+            CollectCompiledStageTextureIds(pass.Vertex, ids);
+            CollectCompiledStageTextureIds(pass.Fragment, ids);
+            CollectCompiledStageTextureIds(pass.Geometry, ids);
+            CollectCompiledStageTextureIds(pass.Hull, ids);
+            CollectCompiledStageTextureIds(pass.Domain, ids);
+            if (includeInstanced && pass.InstancedPass != null && !ReferenceEquals(pass.InstancedPass, pass))
+            {
+                CollectCompiledPassTextureIds(pass.InstancedPass, ids, includeInstanced: false);
+            }
+        }
+
+        private void CollectActiveReferencedTextureIds(HashSet<int> ids)
+        {
+            ids.Clear();
+
+            for (int s = 0; s < _materialSlotHighWater; s++)
+            {
+                if (_denseMaterials[s] is not { } mat)
+                {
+                    continue;
+                }
+
+                AddTextureId(ids, mat.AlphaTestShadowBaseMap.Image);
+                for (int p = 0; p < mat.Passes.Length; p++)
+                {
+                    CollectCompiledPassTextureIds(mat.Passes[p], ids);
+                }
+                CollectCompiledPassTextureIds(mat.ShadowCasterPass, ids);
+                CollectCompiledPassTextureIds(mat.ForwardAddPass, ids);
+            }
+
+            for (int s = 0; s < _fallbackSlotHighWater; s++)
+            {
+                if (_denseFallbackMaterials[s] is not { } fb)
+                {
+                    continue;
+                }
+
+                AddTextureId(ids, fb.BaseMap.Image);
+                AddTextureId(ids, fb.NormalMap.Image);
+                AddTextureId(ids, fb.MaskMap.Image);
+                AddTextureId(ids, fb.EmissionMap.Image);
+                if (fb.HdrpLit is { } hdrpLit)
+                {
+                    for (int t = 0; t < hdrpLit.Textures.Length; t++)
+                    {
+                        AddTextureId(ids, hdrpLit.Textures[t]);
+                    }
+                }
+            }
+
+            foreach (var tex in _fallbackSceneTextures.Values)
+            {
+                AddTextureId(ids, tex.Image);
+            }
+
+            if (_skyboxMaterial != null)
+            {
+                for (int p = 0; p < _skyboxMaterial.Passes.Length; p++)
+                {
+                    CollectCompiledPassTextureIds(_skyboxMaterial.Passes[p], ids);
+                }
+            }
+
+            foreach (var lm in _lightmaps.Values)
+            {
+                AddTextureId(ids, lm.Color.Image);
+                AddTextureId(ids, lm.Dir.Image);
+                AddTextureId(ids, lm.ShadowMask.Image);
+            }
+
+            for (int i = 0; i < _reflectionProbes.Count; i++)
+            {
+                var probe = _reflectionProbes[i];
+                AddTextureId(ids, probe.Cubemap.Image);
+                AddTextureId(ids, probe.HdrpProjection);
+            }
+
+            if (_customEnvReflection is { } customEnv)
+            {
+                AddTextureId(ids, customEnv.Cubemap.Image);
+            }
+
+            foreach (var skyTex in _hdrpSkyCubemaps.Values)
+            {
+                AddTextureId(ids, skyTex.Image);
+            }
+
+            AddTextureId(ids, _defaultEnvSpecCube.Image);
+            AddTextureId(ids, _hdrpFgdLutImage);
+            AddTextureId(ids, _hdrpLtcLutImage);
+            AddTextureId(ids, _hdrpWhite2D);
+            AddTextureId(ids, _hdrpBlack2D);
+            AddTextureId(ids, _hdrpBlack2DArray);
+            AddTextureId(ids, _hdrpBlackCube);
+            AddTextureId(ids, _hdrpBlackCubeArray);
+            AddTextureId(ids, _fallbackWhiteTex.Image);
+            AddTextureId(ids, _fallbackNormalTex.Image);
+            AddTextureId(ids, _fallbackDirLightmapTex.Image);
+            AddTextureId(ids, _shadowFallbackWhiteTex.Image);
+        }
+
+        private void SyncActiveTexturePins(GpuResidencyManager manager)
+        {
+            CollectActiveReferencedTextureIds(_activeTextureIdsScratch);
+            foreach (var record in _textureResidencyRecords.Values)
+            {
+                if (record.ProtectedInternal)
+                {
+                    continue;
+                }
+
+                bool isActive = _sharedTextures.TryGetValue(record.Key, out var gpu)
+                    && _activeTextureIdsScratch.Contains(gpu.Image.Id);
+                if (isActive && !record.PinnedBySceneRef)
+                {
+                    manager.BeginActiveOperation(record.ResidencyKey);
+                    record.PinnedBySceneRef = true;
+                }
+                else if (!isActive && record.PinnedBySceneRef)
+                {
+                    manager.EndActiveOperation(record.ResidencyKey);
+                    record.PinnedBySceneRef = false;
+                }
+            }
+        }
+
+        private List<string>? PinCurrentFrameUploadedTextures(GpuResidencyManager manager)
+        {
+            List<string>? pinned = null;
+            foreach (var record in _textureResidencyRecords.Values)
+            {
+                if (record.ProtectedInternal || record.PinnedBySceneRef)
+                {
+                    continue;
+                }
+
+                if (record.Signals.LastUsedFrame == _residencyFrameCounter)
+                {
+                    manager.BeginActiveOperation(record.ResidencyKey);
+                    (pinned ??= new List<string>(8)).Add(record.ResidencyKey);
+                }
+            }
+            return pinned;
+        }
+
+        private static void ReleaseTemporaryPins(GpuResidencyManager manager, List<string> pinnedKeys)
+        {
+            for (int i = 0; i < pinnedKeys.Count; i++)
+            {
+                manager.EndActiveOperation(pinnedKeys[i]);
+            }
+        }
+
+        private bool IsTextureReferencedByActiveScene(GpuTextureHandle handle)
+        {
+            if (!handle.IsValid)
+            {
+                return false;
+            }
+
+            CollectActiveReferencedTextureIds(_activeTextureIdsScratch);
+            return _activeTextureIdsScratch.Contains(handle.Id);
+        }
+
+        private bool HasOtherResidentStubVariant(in SharedTextureKey evictedKey)
+        {
+            if (string.IsNullOrEmpty(evictedKey.AssetCacheKey))
+            {
+                return false;
+            }
+
+            foreach (var existingKey in _sharedTextures.Keys)
+            {
+                if (string.Equals(existingKey.AssetCacheKey, evictedKey.AssetCacheKey, StringComparison.Ordinal)
+                    && existingKey.Srgb == evictedKey.Srgb
+                    && existingKey.Dimension == evictedKey.Dimension)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string BuildTextureResidencyKey(in SharedTextureKey key) =>
+            !string.IsNullOrEmpty(key.AssetCacheKey)
+                ? $"tex:{key.AssetCacheKey}:srgb={(key.Srgb ? 1 : 0)}:dim={(int)key.Dimension}:mips={(key.GenerateMips ? 1 : 0)}"
+                : $"texh:{key.ContentHash0:x16}{key.ContentHash1:x16}{key.ContentHash2:x16}{key.ContentHash3:x16}:{key.Width}x{key.Height}:{key.Format}:srgb={(key.Srgb ? 1 : 0)}:mips={(key.GenerateMips ? 1 : 0)}";
+
+        private static long EstimateSharedTextureBytes(ShaderPreviewTexture texture, bool generateMips) =>
+            PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                Width: Math.Max(1, texture.Width),
+                Height: Math.Max(1, texture.Height),
+                Format: texture.Format,
+                Usage: PreviewTextureUsage.ShaderResource,
+                Dimension: texture.Dimension,
+                MipLevels: generateMips
+                    ? PreviewTextureFormatInfo.ComputeFullMipCount(Math.Max(1, texture.Width), Math.Max(1, texture.Height))
+                    : Math.Max(1, texture.MipCount),
+                ArraySize: Math.Max(1, texture.ArraySize),
+                Depth: Math.Max(1, texture.VolumeDepth),
+                Srgb: texture.Srgb,
+                GenerateMips: generateMips));
+
+        private void TrackSharedTextureResidency(
+            in SharedTextureKey key,
+            ShaderPreviewTexture texture,
+            bool generateMips,
+            bool protectedInternal)
+        {
+            var manager = EnsureResidencyManager();
+            long nowTicks = Stopwatch.GetTimestamp();
+            if (_textureResidencyRecords.TryGetValue(key, out var existing))
+            {
+                bool upgradedProtection = protectedInternal && !existing.ProtectedInternal;
+                if (upgradedProtection)
+                {
+                    existing.ProtectedInternal = true;
+                }
+                bool effectiveProtected = existing.ProtectedInternal;
+                var touched = existing.Signals with
+                {
+                    LastUsedFrame = _residencyFrameCounter,
+                    LastUsedTicks = nowTicks,
+                    ActiveOperationCount = effectiveProtected ? Math.Max(1, existing.Signals.ActiveOperationCount) : existing.Signals.ActiveOperationCount,
+                    IsCurrentlyVisible = effectiveProtected || existing.Signals.IsCurrentlyVisible,
+                    IsNeededForNextFrame = effectiveProtected || existing.Signals.IsNeededForNextFrame
+                };
+                existing.Signals = touched;
+                if (texture.Pixels.Length > 0)
+                {
+                    existing.TrackSourceRef(texture);
+                }
+                if (upgradedProtection)
+                {
+                    manager.RegisterOrUpdate(
+                        existing.ResidencyKey,
+                        GpuMemoryCategory.Textures,
+                        existing.EstimatedBytes,
+                        in touched,
+                        evictCallback: null);
+                }
+                else
+                {
+                    manager.Touch(existing.ResidencyKey, in touched);
+                }
+                return;
+            }
+
+            long estimatedBytes = EstimateSharedTextureBytes(texture, generateMips);
+            string residencyKey = BuildTextureResidencyKey(in key);
+            var signals = new GpuResidencySignals(
+                IsCurrentlyVisible: protectedInternal,
+                IsUsedBySelectedObject: false,
+                IsNeededForNextFrame: protectedInternal,
+                ActiveOperationCount: protectedInternal ? 1 : 0,
+                CameraDistanceSq: protectedInternal ? 0f : float.PositiveInfinity,
+                LastUsedFrame: _residencyFrameCounter,
+                LastUsedTicks: nowTicks);
+            var record = new TextureResidencyRecord
+            {
+                Key = key,
+                ResidencyKey = residencyKey,
+                EstimatedBytes = estimatedBytes,
+                ProtectedInternal = protectedInternal,
+                PrimarySourceRef = texture.Pixels.Length > 0 ? new WeakReference<ShaderPreviewTexture>(texture) : null,
+                Signals = signals
+            };
+            _textureResidencyRecords[key] = record;
+            var capturedKey = key;
+            manager.RegisterOrUpdate(
+                residencyKey,
+                GpuMemoryCategory.Textures,
+                estimatedBytes,
+                in signals,
+                protectedInternal ? null : () => EvictSharedTextureEntry(capturedKey));
+        }
+
+        internal void UpdateTextureResidencySignals(in SharedTextureKey key, in GpuResidencySignals signals)
+        {
+            if (!_textureResidencyRecords.TryGetValue(key, out var record))
+            {
+                return;
+            }
+
+            var effective = record.ProtectedInternal
+                ? signals with
+                {
+                    IsCurrentlyVisible = true,
+                    IsNeededForNextFrame = true,
+                    ActiveOperationCount = Math.Max(1, signals.ActiveOperationCount)
+                }
+                : signals;
+            record.Signals = effective;
+            EnsureResidencyManager().Touch(record.ResidencyKey, in effective);
+        }
+
+        internal bool UpdateTextureResidencySignals(
+            string assetCacheKey,
+            bool srgb,
+            ShaderPreviewTextureDimension dimension,
+            in GpuResidencySignals signals)
+        {
+            if (string.IsNullOrEmpty(assetCacheKey))
+            {
+                return false;
+            }
+
+            bool updated = false;
+            foreach (var kv in _textureResidencyRecords)
+            {
+                if (string.Equals(kv.Key.AssetCacheKey, assetCacheKey, StringComparison.Ordinal)
+                    && kv.Key.Srgb == srgb
+                    && kv.Key.Dimension == dimension)
+                {
+                    var key = kv.Key;
+                    UpdateTextureResidencySignals(in key, in signals);
+                    updated = true;
+                }
+            }
+            return updated;
+        }
+
+        internal void RegisterSharedTextureResidency(
+            in SharedTextureKey key,
+            long estimatedBytes,
+            in GpuResidencySignals signals,
+            ShaderPreviewTexture? sourceRef = null)
+        {
+            var manager = EnsureResidencyManager();
+            if (_textureResidencyRecords.TryGetValue(key, out var existing))
+            {
+                bool keepProtected = existing.ProtectedInternal;
+                var effective = keepProtected
+                    ? signals with
+                    {
+                        IsCurrentlyVisible = true,
+                        IsNeededForNextFrame = true,
+                        ActiveOperationCount = Math.Max(1, signals.ActiveOperationCount)
+                    }
+                    : signals;
+                existing.Signals = effective;
+                if (sourceRef != null)
+                {
+                    existing.TrackSourceRef(sourceRef);
+                }
+                var existingKey = key;
+                manager.RegisterOrUpdate(
+                    existing.ResidencyKey,
+                    GpuMemoryCategory.Textures,
+                    Math.Max(0L, estimatedBytes),
+                    in effective,
+                    keepProtected ? null : () => EvictSharedTextureEntry(existingKey));
+                return;
+            }
+
+            string residencyKey = BuildTextureResidencyKey(in key);
+            var record = new TextureResidencyRecord
+            {
+                Key = key,
+                ResidencyKey = residencyKey,
+                EstimatedBytes = Math.Max(0L, estimatedBytes),
+                ProtectedInternal = false,
+                PrimarySourceRef = sourceRef != null ? new WeakReference<ShaderPreviewTexture>(sourceRef) : null,
+                Signals = signals
+            };
+            _textureResidencyRecords[key] = record;
+            var capturedKey = key;
+            manager.RegisterOrUpdate(
+                residencyKey,
+                GpuMemoryCategory.Textures,
+                Math.Max(0L, estimatedBytes),
+                in signals,
+                () => EvictSharedTextureEntry(capturedKey));
+        }
+
+        private long EvictSharedTextureEntry(SharedTextureKey key)
+        {
+            if (_disposed)
+            {
+                return 0L;
+            }
+
+            if (!_textureResidencyRecords.TryGetValue(key, out var record)
+                || record.ProtectedInternal
+                || record.PinnedBySceneRef)
+            {
+                return 0L;
+            }
+
+            if (!_sharedTextures.TryGetValue(key, out var gpu))
+            {
+                _textureResidencyRecords.Remove(key);
+                return 0L;
+            }
+
+            if (IsTextureReferencedByActiveScene(gpu.Image))
+            {
+                EnsureResidencyManager().BeginActiveOperation(record.ResidencyKey);
+                record.PinnedBySceneRef = true;
+                return 0L;
+            }
+
+            _sharedTextures.Remove(key);
+            _textureResidencyRecords.Remove(key);
+            if (record.PrimarySourceRef != null && record.PrimarySourceRef.TryGetTarget(out var srcTex))
+            {
+                _texturesByReference.Remove(srcTex);
+                _textureRefKeys.Remove(srcTex);
+            }
+            if (record.ExtraSourceRefs != null)
+            {
+                for (int i = 0; i < record.ExtraSourceRefs.Count; i++)
+                {
+                    if (record.ExtraSourceRefs[i].TryGetTarget(out var extraTex))
+                    {
+                        _texturesByReference.Remove(extraTex);
+                        _textureRefKeys.Remove(extraTex);
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(key.AssetCacheKey) && !HasOtherResidentStubVariant(in key))
+            {
+                _residentTextureStubs.TryRemove((key.AssetCacheKey, key.Srgb, key.Dimension), out _);
+            }
+
+            using (_device.EnterContextScope())
+            {
+                ReleaseTexture(gpu.Image);
+                ReleaseSampler(gpu.Sampler);
+            }
+
+            return record.EstimatedBytes;
+        }
+
         private ShaderPreviewRenderer.GpuTexture GetOrUploadSharedTexture(
             ShaderPreviewTexture texture,
             string name,
             bool generateMips = false,
             bool retainReferenceCache = true)
         {
+            EnsureResidencyManager();
             bool effectiveGenMips = generateMips
                 && texture.Dimension == ShaderPreviewTextureDimension.Texture2D
                 && texture.MipCount == 1
                 && !texture.BlockCompressed
                 && texture.Width > 1
                 && texture.Height > 1;
+            bool protectedInternal = !retainReferenceCache || string.IsNullOrEmpty(texture.AssetCacheKey);
             UploadedTextureRefEntry? refEntry = null;
             if (retainReferenceCache && _texturesByReference.TryGetValue(texture, out refEntry))
             {
                 if (effectiveGenMips && refEntry.HasGenerateMips)
                 {
+                    if (_textureRefKeys.TryGetValue(texture, out var refKeys) && refKeys.HasGenerateMips)
+                    {
+                        var hitKey = refKeys.GenerateMipsKey;
+                        TrackSharedTextureResidency(in hitKey, texture, true, protectedInternal);
+                    }
                     return refEntry.GenerateMips;
                 }
                 if (!effectiveGenMips && refEntry.HasDirect)
                 {
+                    if (_textureRefKeys.TryGetValue(texture, out var refKeys) && refKeys.HasDirect)
+                    {
+                        var hitKey = refKeys.DirectKey;
+                        TrackSharedTextureResidency(in hitKey, texture, false, protectedInternal);
+                    }
                     return refEntry.Direct;
                 }
             }
@@ -252,9 +795,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     gpu = ShaderPreviewRenderer.UploadTexture(_device, texture, name, mutable: false, generateMips: effectiveGenMips);
+                    _device.TagTextureCategory(gpu.Image, GpuMemoryCategory.Textures);
                 }
                 _sharedTextures.Add(key, gpu);
             }
+            TrackSharedTextureResidency(in key, texture, effectiveGenMips, protectedInternal);
 
             if (!generateMips
                 && !effectiveGenMips
@@ -272,15 +817,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (retainReferenceCache)
             {
                 refEntry ??= _texturesByReference.GetOrCreateValue(texture);
+                var refKeys = _textureRefKeys.GetOrCreateValue(texture);
                 if (effectiveGenMips)
                 {
                     refEntry.GenerateMips = gpu;
                     refEntry.HasGenerateMips = true;
+                    refKeys.GenerateMipsKey = key;
+                    refKeys.HasGenerateMips = true;
                 }
                 else
                 {
                     refEntry.Direct = gpu;
                     refEntry.HasDirect = true;
+                    refKeys.DirectKey = key;
+                    refKeys.HasDirect = true;
                 }
             }
             return gpu;
@@ -301,6 +851,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     payload = padded;
                 }
                 handle = _device.CreateBuffer(payload, PreviewBufferKind.StructuredShaderResource, mutable: false, structureStride: stride);
+                _device.TagBufferCategory(handle, GpuMemoryCategory.StorageBuffers);
                 _namedStructuredBuffers.Add(key, handle);
             }
             return handle;
@@ -311,7 +862,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int normalizedStride = Math.Max(4, (stride + 3) & ~3);
             if (!_defaultStructuredBuffers.TryGetValue(normalizedStride, out var handle))
             {
-                handle = _device.CreateBuffer(new byte[checked(64 * normalizedStride)], PreviewBufferKind.StructuredShaderResource, mutable: false, structureStride: normalizedStride);
+                int totalBytes = checked(64 * normalizedStride);
+                byte[] rented = BigArrayPool<byte>.Shared.Rent(totalBytes);
+                try
+                {
+                    rented.AsSpan(0, totalBytes).Clear();
+                    handle = _device.CreateBuffer(rented.AsSpan(0, totalBytes), PreviewBufferKind.StructuredShaderResource, mutable: false, structureStride: normalizedStride);
+                }
+                finally
+                {
+                    BigArrayPool<byte>.Shared.Return(rented);
+                }
+                _device.TagBufferCategory(handle, GpuMemoryCategory.StorageBuffers);
                 _defaultStructuredBuffers.Add(normalizedStride, handle);
             }
             return handle;

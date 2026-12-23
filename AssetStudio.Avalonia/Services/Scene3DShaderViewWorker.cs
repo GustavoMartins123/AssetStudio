@@ -53,6 +53,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly TaskCompletionSource _exitCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private D3D11ShaderPreviewRenderer.SceneRenderer? _renderer;
+    private GpuMemoryTelemetryHub? _telemetryHub;
+    private IDisposable? _telemetryLease;
     private VulkanPreviewDevice? _vulkanDevice;
     private VulkanZeroCopyPresentRing? _vulkanPresentRing;
     private readonly bool _vulkanZeroCopyRequested;
@@ -65,12 +67,12 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private volatile bool _disposed;
 
     public Scene3DShaderViewWorker()
-        : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: false, singleThreaded: true), DefaultUploadBudgetMs)
+        : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: false, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub: null)
     {
     }
 
-    public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent)
-        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs)
+    public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent, GpuMemoryTelemetryHub? telemetryHub = null)
+        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub)
     {
         _d3d11SharedPresentRequested = enableSharedPresent;
         _activePresentationPath = enableSharedPresent
@@ -80,7 +82,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     internal OpenGlOffscreenContext.Viewport? OpenGlViewport { get; }
 
-    internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport viewport)
+    internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport viewport, GpuMemoryTelemetryHub? telemetryHub = null)
         : this(() =>
         {
             var glDevice = new OpenGlPreviewDevice(viewport);
@@ -93,7 +95,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 try { glDevice.Dispose(); } catch { }
                 throw;
             }
-        })
+        }, DefaultUploadBudgetMs, telemetryHub)
     {
         OpenGlViewport = viewport;
         _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
@@ -102,22 +104,25 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal static Scene3DShaderViewWorker CreateForVulkan(
         VulkanContextOptions? options = null,
         bool enableZeroCopyPresent = true,
-        double uploadBudgetMs = DefaultUploadBudgetMs)
+        double uploadBudgetMs = DefaultUploadBudgetMs,
+        GpuMemoryTelemetryHub? telemetryHub = null)
     {
         var effectiveOptions = options ?? new VulkanContextOptions(ForceSoftware: null);
-        return new Scene3DShaderViewWorker(effectiveOptions, enableZeroCopyPresent, uploadBudgetMs);
+        return new Scene3DShaderViewWorker(effectiveOptions, enableZeroCopyPresent, uploadBudgetMs, telemetryHub);
     }
 
     private Scene3DShaderViewWorker(
         VulkanContextOptions vulkanOptions,
         bool enableZeroCopyPresent,
-        double uploadBudgetMs)
+        double uploadBudgetMs,
+        GpuMemoryTelemetryHub? telemetryHub = null)
     {
         if (!double.IsFinite(uploadBudgetMs) || uploadBudgetMs < 0.0)
         {
             throw new ArgumentOutOfRangeException(nameof(uploadBudgetMs), uploadBudgetMs, "Upload budget must be non-negative.");
         }
 
+        _telemetryHub = telemetryHub;
         _vulkanZeroCopyRequested = enableZeroCopyPresent;
         _rendererFactory = () =>
         {
@@ -167,7 +172,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     internal Scene3DShaderViewWorker(
         Func<D3D11ShaderPreviewRenderer.SceneRenderer> rendererFactory,
-        double uploadBudgetMs = DefaultUploadBudgetMs)
+        double uploadBudgetMs = DefaultUploadBudgetMs,
+        GpuMemoryTelemetryHub? telemetryHub = null)
     {
         ArgumentNullException.ThrowIfNull(rendererFactory);
         if (!double.IsFinite(uploadBudgetMs) || uploadBudgetMs < 0.0)
@@ -175,11 +181,60 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             throw new ArgumentOutOfRangeException(nameof(uploadBudgetMs), uploadBudgetMs, "Upload budget must be non-negative.");
         }
 
+        _telemetryHub = telemetryHub;
         _rendererFactory = rendererFactory;
         _uploadBudgetMs = uploadBudgetMs;
         _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D shader view" };
         _thread.Start();
     }
+
+    internal void AttachMemoryTelemetryHub(GpuMemoryTelemetryHub? telemetryHub)
+    {
+        D3D11ShaderPreviewRenderer.SceneRenderer? renderer;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                Volatile.Write(ref _telemetryHub, null);
+                Interlocked.Exchange(ref _telemetryLease, null)?.Dispose();
+                return;
+            }
+
+            Volatile.Write(ref _telemetryHub, telemetryHub);
+            renderer = Volatile.Read(ref _renderer);
+        }
+
+        if (renderer == null)
+        {
+            Interlocked.Exchange(ref _telemetryLease, null)?.Dispose();
+            return;
+        }
+
+        var nextLease = telemetryHub != null
+            ? renderer.RegisterWithTelemetryHub(telemetryHub, BuildTelemetryDeviceId(renderer))
+            : null;
+        var previous = Interlocked.Exchange(ref _telemetryLease, nextLease);
+        previous?.Dispose();
+
+        bool disposedNow;
+        lock (_sync)
+        {
+            disposedNow = _disposed;
+        }
+        if (disposedNow && nextLease != null)
+        {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _telemetryLease, null, nextLease), nextLease))
+            {
+                nextLease.Dispose();
+            }
+        }
+    }
+
+    internal IMemoryRecoveryParticipant CreateMemoryRecoveryParticipant() =>
+        new WorkerMemoryRecoveryParticipant(this);
+
+    private string BuildTelemetryDeviceId(D3D11ShaderPreviewRenderer.SceneRenderer renderer) =>
+        $"Scene3DWorker:{renderer.BackendKind}:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this):x}";
 
     public int PendingUploadCount
     {
@@ -773,6 +828,14 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
 
             Volatile.Write(ref _vulkanDevice, null);
+            var telemetryLease = Interlocked.Exchange(ref _telemetryLease, null);
+            try
+            {
+                telemetryLease?.Dispose();
+            }
+            catch
+            {
+            }
             var renderer = Interlocked.Exchange(ref _renderer, null);
             try
             {
@@ -939,7 +1002,106 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         var created = _rendererFactory();
         Volatile.Write(ref _renderer, created);
+        var hub = Volatile.Read(ref _telemetryHub);
+        if (hub != null)
+        {
+            var nextLease = created.RegisterWithTelemetryHub(hub, BuildTelemetryDeviceId(created));
+            var previous = Interlocked.Exchange(ref _telemetryLease, nextLease);
+            previous?.Dispose();
+        }
         return created;
+    }
+
+    private sealed class WorkerMemoryRecoveryParticipant : IMemoryRecoveryParticipant
+    {
+        private readonly WeakReference<Scene3DShaderViewWorker> _workerRef;
+
+        public WorkerMemoryRecoveryParticipant(Scene3DShaderViewWorker worker)
+        {
+            _workerRef = new WeakReference<Scene3DShaderViewWorker>(worker);
+        }
+
+        public string Name => "Scene3DShaderViewWorker";
+        public MemoryBudgetCategory Category => MemoryBudgetCategory.GraphicsResources;
+        public ResourcePriority Priority => ResourcePriority.ForegroundPreview;
+        public MemoryRecoveryAction SupportedActions =>
+            MemoryRecoveryAction.RemoveUnreferencedGraphicsResources
+            | MemoryRecoveryAction.ShrinkUnusedCaches
+            | MemoryRecoveryAction.UnloadInactivePreviews;
+
+        public MemoryRecoveryResult ExecuteRecovery(MemoryRecoveryContext context)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+            if (context.CancellationToken.IsCancellationRequested
+                || !_workerRef.TryGetTarget(out var worker)
+                || worker._disposed)
+            {
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            var trimLevel = context.PressureLevel switch
+            {
+                MemoryPressureLevel.Normal => (GpuMemoryTrimLevel?)null,
+                MemoryPressureLevel.Moderate => GpuMemoryTrimLevel.Idle,
+                MemoryPressureLevel.Elevated => GpuMemoryTrimLevel.Moderate,
+                MemoryPressureLevel.Critical => GpuMemoryTrimLevel.Aggressive,
+                MemoryPressureLevel.Recovery => GpuMemoryTrimLevel.Idle,
+                _ => GpuMemoryTrimLevel.Idle
+            };
+
+            if (!trimLevel.HasValue)
+            {
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            var existingRenderer = Volatile.Read(ref worker._renderer);
+            if (existingRenderer == null)
+            {
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            long targetBytes = context.TargetBytesToReclaim > 0L
+                ? context.TargetBytesToReclaim
+                : long.MaxValue;
+
+            // Lossless eviction only: explicit user preview quality settings are never modified here.
+            if (Thread.CurrentThread == worker._thread)
+            {
+                var result = existingRenderer.EvictInactiveResourcesProgressively(targetBytes, trimLevel.Value);
+                return new MemoryRecoveryResult(
+                    result.ReclaimedBytes,
+                    result.EvictedCount,
+                    result.SkippedProtectedCount,
+                    SpilledToDisk: false);
+            }
+
+            try
+            {
+                var task = worker.ScheduleInteractiveAsync(
+                    renderer => renderer.EvictInactiveResourcesProgressively(targetBytes, trimLevel.Value),
+                    context.CancellationToken);
+                if (!task.Wait(TimeSpan.FromMilliseconds(1500), context.CancellationToken))
+                {
+                    return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+                }
+
+                var result = task.GetAwaiter().GetResult();
+                return new MemoryRecoveryResult(
+                    result.ReclaimedBytes,
+                    result.EvictedCount,
+                    result.SkippedProtectedCount,
+                    SpilledToDisk: false);
+            }
+            catch (OperationCanceledException)
+            {
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Warning($"Scene3D worker memory recovery failed: {ex.Message}");
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+        }
     }
 
     private void CancelActiveRenderLocked()

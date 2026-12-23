@@ -83,6 +83,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4[] Rotation { get; } = new NumericsVector4[count];
             public NumericsVector4[] ScaleOffsets { get; } = new NumericsVector4[count * MipsPerAtlasProbe];
             public Pipelines.ForwardPlusProbeBounds[] ClusterBounds { get; } = new Pipelines.ForwardPlusProbeBounds[count];
+            public long EstimatedBytes { get; set; }
         }
 
         private ProbeAtlas? _probeAtlas;
@@ -157,6 +158,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!_probeBlitConstants.IsValid)
             {
                 _probeBlitConstants = _device.CreateBuffer<NumericsVector4>([default, default], PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_probeBlitConstants, GpuMemoryCategory.ConstantBuffers);
             }
 
             GpuTextureHandle image;
@@ -167,6 +169,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     height,
                     PreviewTextureFormat.Rgba16Float,
                     PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _device.TagTextureCategory(image, GpuMemoryCategory.ReflectionResources);
             }
             catch (Exception ex)
             {
@@ -206,6 +209,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 _device.ClearBindings();
                 atlas.Texture = new ShaderPreviewRenderer.GpuTexture(image, _probeAtlasSampler);
+                atlas.EstimatedBytes = PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                    width,
+                    height,
+                    PreviewTextureFormat.Rgba16Float,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
                 _probeAtlas = atlas;
                 return atlas;
             }

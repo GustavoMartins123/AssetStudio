@@ -29,42 +29,8 @@ internal readonly record struct RenderGraphTextureDesc(
         Depth: Math.Max(1, Depth),
         SampleCount: Math.Max(1, SampleCount));
 
-    public long EstimateBytes()
-    {
-        int bpp = Format switch
-        {
-            PreviewTextureFormat.R8Unorm => 1,
-            PreviewTextureFormat.R16Float => 2,
-            PreviewTextureFormat.Rg16Float => 4,
-            PreviewTextureFormat.R32Float => 4,
-            PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm => 4,
-            PreviewTextureFormat.Depth32Float => 4,
-            PreviewTextureFormat.Depth24Stencil8 => 4,
-            PreviewTextureFormat.Rgba16Float => 8,
-            PreviewTextureFormat.Rgba32Float => 16,
-            _ => 4
-        };
-
-        int mips = Math.Max(1, MipLevels);
-        int slices = Math.Max(1, ArraySize);
-        int samples = Math.Max(1, SampleCount);
-        int w = Math.Max(1, Width);
-        int h = Math.Max(1, Height);
-        int d = Dimension == ShaderPreviewTextureDimension.Texture3D ? Math.Max(1, Depth) : 1;
-
-        long total = 0;
-        for (int m = 0; m < mips; m++)
-        {
-            total += (long)w * h * d * bpp * slices * samples;
-            w = Math.Max(1, w >> 1);
-            h = Math.Max(1, h >> 1);
-            if (Dimension == ShaderPreviewTextureDimension.Texture3D)
-            {
-                d = Math.Max(1, d >> 1);
-            }
-        }
-        return total;
-    }
+    public long EstimateBytes() =>
+        PreviewMemoryMetrics.EstimateTextureBytes(ToPreviewDesc());
 }
 
 internal enum Scene3DRenderGraphPassKind : byte
@@ -326,6 +292,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         public string Name;
         public ResourceKind Kind;
         public RenderGraphTextureDesc Desc;
+        public GpuMemoryCategory Category;
         public GpuTextureHandle ExternalHandle;
         public int PhysicalPoolIndex;
         public int FirstPass;
@@ -342,6 +309,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         public string Name;
         public ResourceKind Kind;
         public RenderGraphBufferDesc Desc;
+        public GpuMemoryCategory Category;
         public GpuComputeBufferHandle ExternalComputeHandle;
         public GpuIndirectBufferHandle ExternalIndirectHandle;
         public GpuBufferHandle ExternalGpuBufferHandle;
@@ -400,8 +368,22 @@ internal sealed class Scene3DRenderGraph : IDisposable
     private readonly RenderGraphBarrierPlanner _barriers;
     private readonly RenderGraphPassAnalysis _analysis;
     private int _eliminatedCopiesThisFrame;
+    private GpuMemoryTrimLevel _pressureTrimHint = GpuMemoryTrimLevel.Idle;
+    private bool _inFrame;
     private bool _compiled;
     private bool _disposed;
+
+    public int AutoPruneIdleFrames { get; set; } = 16;
+
+    internal bool IsInFrame => _inFrame;
+
+    public void SetPressureTrimHint(GpuMemoryTrimLevel level) => _pressureTrimHint = level;
+
+    public int OversizedBufferShrinkHysteresisFrames
+    {
+        get => _pool.OversizedShrinkHysteresisFrames;
+        set => _pool.OversizedShrinkHysteresisFrames = Math.Max(1, value);
+    }
 
     public Scene3DRenderGraph(IShaderPreviewDevice device)
     {
@@ -437,7 +419,9 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public void BeginFrame()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _inFrame = true;
         _pool.BeginFrame();
+        _pool.PruneUnusedPoolEntries(ResolveAutoPruneIdleFrames());
         _logicalResources.Clear();
         _logicalBuffers.Clear();
         _passes.Clear();
@@ -450,6 +434,71 @@ internal sealed class Scene3DRenderGraph : IDisposable
         _compiled = false;
     }
 
+    public void EndFrame()
+    {
+        _pool.MarkFrameExecuted();
+        _inFrame = false;
+    }
+
+    private int ResolveAutoPruneIdleFrames() => _pressureTrimHint switch
+    {
+        GpuMemoryTrimLevel.Idle => Math.Max(1, AutoPruneIdleFrames),
+        GpuMemoryTrimLevel.Moderate => Math.Min(Math.Max(1, AutoPruneIdleFrames), 4),
+        GpuMemoryTrimLevel.Aggressive => 1,
+        GpuMemoryTrimLevel.EmergencyOom => 1,
+        _ => Math.Max(1, AutoPruneIdleFrames)
+    };
+
+    internal static GpuMemoryCategory ClassifyTextureCategory(string name, RenderGraphTextureDesc desc)
+    {
+        if (!string.IsNullOrEmpty(name))
+        {
+            if (name.Contains("History", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Temporal", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("PrevHiZ", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("CurrHiZ", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Taa", StringComparison.OrdinalIgnoreCase))
+            {
+                return GpuMemoryCategory.TemporalHistoryBuffers;
+            }
+            if (name.Contains("Shadow", StringComparison.OrdinalIgnoreCase))
+            {
+                return GpuMemoryCategory.ShadowMaps;
+            }
+            if (name.Contains("Reflect", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Ssr", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Probe", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Planar", StringComparison.OrdinalIgnoreCase))
+            {
+                return GpuMemoryCategory.ReflectionResources;
+            }
+        }
+
+        if (PreviewTextureFormatInfo.IsDepthFormat(desc.Format)
+            || (desc.Usage & PreviewTextureUsage.DepthStencil) != 0)
+        {
+            return GpuMemoryCategory.DepthBuffers;
+        }
+        if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0)
+        {
+            return GpuMemoryCategory.ComputeResources;
+        }
+        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0)
+        {
+            return GpuMemoryCategory.RenderTargets;
+        }
+        return GpuMemoryCategory.Textures;
+    }
+
+    internal static GpuMemoryCategory ClassifyBufferCategory(RenderGraphBufferDesc desc) => desc.Kind switch
+    {
+        Scene3DGraphBufferKind.ComputeStructured => GpuMemoryCategory.ComputeResources,
+        Scene3DGraphBufferKind.IndirectArgs => GpuMemoryCategory.ComputeResources,
+        Scene3DGraphBufferKind.AppendConsume => GpuMemoryCategory.ComputeResources,
+        Scene3DGraphBufferKind.VertexOrStructured => GpuMemoryCategory.StorageBuffers,
+        _ => GpuMemoryCategory.StorageBuffers
+    };
+
     public RenderGraphResourceHandle ImportTexture(string name, GpuTextureHandle handle, RenderGraphTextureDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -459,6 +508,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
             Name = name,
             Kind = ResourceKind.Imported,
             Desc = desc,
+            Category = ClassifyTextureCategory(name, desc),
             ExternalHandle = handle,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -478,6 +528,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
             Name = name,
             Kind = ResourceKind.Transient,
             Desc = desc,
+            Category = ClassifyTextureCategory(name, desc),
             ExternalHandle = default,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -489,17 +540,19 @@ internal sealed class Scene3DRenderGraph : IDisposable
     }
 
     public RenderGraphResourceHandle GetOrCreatePersistentTexture(string name, RenderGraphTextureDesc desc, out bool wasRecreated) =>
-        _pool.GetOrCreatePersistentTexture(name, desc, out wasRecreated);
+        _pool.GetOrCreatePersistentTexture(name, desc, ClassifyTextureCategory(name, desc), out wasRecreated);
 
     public Scene3DGraphBufferHandle ImportComputeBuffer(string name, GpuComputeBufferHandle handle, RenderGraphBufferDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        var normalized = desc with { Kind = Scene3DGraphBufferKind.ComputeStructured };
         int idx = _logicalBuffers.Count;
         _logicalBuffers.Add(new LogicalBufferResource
         {
             Name = name,
             Kind = ResourceKind.Imported,
-            Desc = desc with { Kind = Scene3DGraphBufferKind.ComputeStructured },
+            Desc = normalized,
+            Category = ClassifyBufferCategory(normalized),
             ExternalComputeHandle = handle,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -513,12 +566,14 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public Scene3DGraphBufferHandle ImportIndirectBuffer(string name, GpuIndirectBufferHandle handle, RenderGraphBufferDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        var normalized = desc with { Kind = Scene3DGraphBufferKind.IndirectArgs };
         int idx = _logicalBuffers.Count;
         _logicalBuffers.Add(new LogicalBufferResource
         {
             Name = name,
             Kind = ResourceKind.Imported,
-            Desc = desc with { Kind = Scene3DGraphBufferKind.IndirectArgs },
+            Desc = normalized,
+            Category = ClassifyBufferCategory(normalized),
             ExternalIndirectHandle = handle,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -532,12 +587,14 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public Scene3DGraphBufferHandle ImportGpuBuffer(string name, GpuBufferHandle handle, RenderGraphBufferDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        var normalized = desc with { Kind = Scene3DGraphBufferKind.VertexOrStructured };
         int idx = _logicalBuffers.Count;
         _logicalBuffers.Add(new LogicalBufferResource
         {
             Name = name,
             Kind = ResourceKind.Imported,
-            Desc = desc with { Kind = Scene3DGraphBufferKind.VertexOrStructured },
+            Desc = normalized,
+            Category = ClassifyBufferCategory(normalized),
             ExternalGpuBufferHandle = handle,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -551,12 +608,14 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public Scene3DGraphBufferHandle ImportAppendBuffer(string name, GpuAppendBufferHandle handle, RenderGraphBufferDesc desc)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        var normalized = desc with { Kind = Scene3DGraphBufferKind.AppendConsume, HasCounter = true };
         int idx = _logicalBuffers.Count;
         _logicalBuffers.Add(new LogicalBufferResource
         {
             Name = name,
             Kind = ResourceKind.Imported,
-            Desc = desc with { Kind = Scene3DGraphBufferKind.AppendConsume, HasCounter = true },
+            Desc = normalized,
+            Category = ClassifyBufferCategory(normalized),
             ExternalAppendHandle = handle,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -576,6 +635,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
             Name = name,
             Kind = ResourceKind.Transient,
             Desc = desc,
+            Category = ClassifyBufferCategory(desc),
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
             LastPass = -1,
@@ -586,7 +646,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
     }
 
     public Scene3DGraphBufferHandle GetOrCreatePersistentBuffer(string name, RenderGraphBufferDesc desc, out bool wasRecreated) =>
-        _pool.GetOrCreatePersistentBuffer(name, desc, out wasRecreated);
+        _pool.GetOrCreatePersistentBuffer(name, desc, ClassifyBufferCategory(desc), out wasRecreated);
 
     public bool TryGetPersistentTextureHandle(string name, out GpuTextureHandle handle) =>
         _pool.TryGetPersistentTextureHandle(name, out handle);
@@ -959,6 +1019,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
             ActiveTransientBufferBytes: activeBufferBytes,
             NaiveDedicatedBufferBytes: naiveBufferBytes,
             SavedBufferBytes: Math.Max(0L, naiveBufferBytes - activeBufferBytes));
+        _pool.MarkFrameCompiled();
         _compiled = true;
     }
 
@@ -970,34 +1031,42 @@ internal sealed class Scene3DRenderGraph : IDisposable
             Compile();
         }
 
-        for (int i = 0; i < _passes.Count; i++)
+        try
         {
-            var pass = _passes[i];
-            if (!pass.IsLive)
+            for (int i = 0; i < _passes.Count; i++)
             {
-                continue;
-            }
-
-            if (pass.BarrierCount > 0)
-            {
-                var barriers = CollectionsMarshal.AsSpan(_compiledBarriers).Slice(pass.BarrierStart, pass.BarrierCount);
-                if (AutoApplyD3D11HazardUnbinds && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11)
+                var pass = _passes[i];
+                if (!pass.IsLive)
                 {
-                    ApplyD3D11BarrierUnbinds(barriers);
+                    continue;
                 }
 
-                _barrierDispatchScratch.Clear();
-                for (int b = 0; b < barriers.Length; b++)
+                if (pass.BarrierCount > 0)
                 {
-                    _barrierDispatchScratch.Add(barriers[b].ToGpuTransition());
-                }
-                _device.SubmitPipelineBarriers(CollectionsMarshal.AsSpan(_barrierDispatchScratch));
-            }
+                    var barriers = CollectionsMarshal.AsSpan(_compiledBarriers).Slice(pass.BarrierStart, pass.BarrierCount);
+                    if (AutoApplyD3D11HazardUnbinds && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11)
+                    {
+                        ApplyD3D11BarrierUnbinds(barriers);
+                    }
 
-            if (pass.Execute != null)
-            {
-                pass.Execute(new RenderGraphExecutionContext(this, i), pass.State);
+                    _barrierDispatchScratch.Clear();
+                    for (int b = 0; b < barriers.Length; b++)
+                    {
+                        _barrierDispatchScratch.Add(barriers[b].ToGpuTransition());
+                    }
+                    _device.SubmitPipelineBarriers(CollectionsMarshal.AsSpan(_barrierDispatchScratch));
+                }
+
+                if (pass.Execute != null)
+                {
+                    pass.Execute(new RenderGraphExecutionContext(this, i), pass.State);
+                }
             }
+        }
+        finally
+        {
+            _pool.MarkFrameExecuted();
+            _inFrame = false;
         }
     }
 
@@ -1062,6 +1131,24 @@ internal sealed class Scene3DRenderGraph : IDisposable
 
     public void PruneUnusedPoolEntries(int maxIdleFrames = 8) =>
         _pool.PruneUnusedPoolEntries(maxIdleFrames);
+
+    public GpuMemoryCategoryBreakdown CaptureCategoryBreakdown() =>
+        _pool.CaptureCategoryBreakdown();
+
+    public GpuMemoryTrimResult TrimMemory(GpuMemoryTrimLevel level)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int maxIdle = level switch
+        {
+            GpuMemoryTrimLevel.Idle => Math.Max(1, AutoPruneIdleFrames),
+            GpuMemoryTrimLevel.Moderate => Math.Min(Math.Max(1, AutoPruneIdleFrames), 4),
+            GpuMemoryTrimLevel.Aggressive => 0,
+            GpuMemoryTrimLevel.EmergencyOom => 0,
+            _ => Math.Max(1, AutoPruneIdleFrames)
+        };
+        bool includeInactivePersistent = level == GpuMemoryTrimLevel.EmergencyOom && !_inFrame;
+        return _pool.PruneUnusedPoolEntriesWithMetrics(maxIdle, includeInactivePersistent, isMidFrame: _inFrame);
+    }
 
     internal GpuTextureHandle ResolveTexture(RenderGraphResourceHandle handle) =>
         _pool.ResolveTexture(handle);
@@ -1178,6 +1265,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         _textureSubresourceStates.Clear();
         _bufferStates.Clear();
         _barrierDispatchScratch.Clear();
+        _inFrame = false;
         _disposed = true;
     }
 }

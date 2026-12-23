@@ -23,6 +23,344 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private GpuResidencyManager? _residencyManager;
+        private bool _oomEvictionRegistered;
+        private bool _inOomEviction;
+        private int _activeFrameDepth;
+        private long _residencyFrameCounter;
+
+        private sealed class FrameResidencyScope : IDisposable
+        {
+            private SceneRenderer? _owner;
+
+            public FrameResidencyScope(SceneRenderer owner)
+            {
+                _owner = owner;
+                if (Interlocked.Increment(ref owner._activeFrameDepth) == 1)
+                {
+                    owner.OnOuterFrameStarted();
+                }
+            }
+
+            public void Dispose()
+            {
+                var owner = Interlocked.Exchange(ref _owner, null);
+                if (owner != null && Interlocked.Decrement(ref owner._activeFrameDepth) == 0)
+                {
+                    owner.OnOuterFrameCompleted();
+                }
+            }
+        }
+
+        internal IDisposable BeginFrameResidencyScope() => new FrameResidencyScope(this);
+
+        internal GpuResidencyManager ResidencyManager => EnsureResidencyManager();
+
+        private GpuResidencyManager EnsureResidencyManager()
+        {
+            if (_residencyManager == null)
+            {
+                _residencyManager = new GpuResidencyManager();
+            }
+
+            if (!_oomEvictionRegistered && !_disposed)
+            {
+                _oomEvictionRegistered = true;
+                _device.RegisterOomEvictionCallback(OnDeviceOomEviction);
+            }
+
+            return _residencyManager;
+        }
+
+        internal void AdvanceResidencyFrame()
+        {
+            _residencyFrameCounter++;
+        }
+
+        internal IDisposable? RegisterWithTelemetryHub(GpuMemoryTelemetryHub? hub, string deviceId) =>
+            hub?.RegisterDevice(deviceId, _device);
+
+        internal GpuMemoryCategoryBreakdown CaptureDetailedMemoryMetrics()
+        {
+            var breakdown = PreviewMemoryMetrics.CaptureDetailed(_device);
+            return breakdown with { ManagedBufferBytes = breakdown.ManagedBufferBytes + _readback.ManagedBytes };
+        }
+
+        internal GpuMemoryCategoryBreakdown CaptureRenderGraphCategoryBreakdown() =>
+            _sceneRenderGraph?.CaptureCategoryBreakdown() ?? default;
+
+        private long OnDeviceOomEviction(long neededBytes)
+        {
+            if (_disposed || _inOomEviction)
+            {
+                return 0L;
+            }
+
+            _inOomEviction = true;
+            try
+            {
+                long target = neededBytes > 0L ? neededBytes : long.MaxValue;
+                var result = EvictInactiveResourcesProgressively(target, GpuMemoryTrimLevel.EmergencyOom);
+                return result.ReclaimedBytes;
+            }
+            finally
+            {
+                _inOomEviction = false;
+            }
+        }
+
+        private static long SaturatingAddLong(long current, long delta) =>
+            delta <= 0L ? current : (current > long.MaxValue - delta ? long.MaxValue : current + delta);
+
+        private static int SaturatingAddInt(int current, int delta) =>
+            delta <= 0 ? current : (current > int.MaxValue - delta ? int.MaxValue : current + delta);
+
+        internal GpuEvictionResult EvictInactiveResourcesProgressively(
+            long targetBytes,
+            GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Moderate)
+        {
+            if (_disposed || targetBytes <= 0L)
+            {
+                var current = EnsureResidencyManager();
+                return new GpuEvictionResult(
+                    ReclaimedBytes: 0L,
+                    EvictedCount: 0,
+                    SkippedProtectedCount: 0,
+                    RemainingResidentCount: current.ResidentCount,
+                    RemainingResidentBytes: current.ResidentBytes);
+            }
+
+            long reclaimedBytes = 0L;
+            int evictedCount = 0;
+            int skippedProtectedCount = 0;
+            var manager = EnsureResidencyManager();
+            bool midFrame = _inOomEviction
+                || Volatile.Read(ref _activeFrameDepth) > 0
+                || (_sceneRenderGraph?.IsInFrame ?? false);
+
+            using (_device.EnterContextScope())
+            {
+                if (_sceneRenderGraph != null)
+                {
+                    var rgTrim = _sceneRenderGraph.TrimMemory(level);
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, rgTrim.ReclaimedBytes);
+                    evictedCount = SaturatingAddInt(evictedCount, rgTrim.ReleasedResources);
+                }
+
+                long remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                if (remaining > 0L)
+                {
+                    SyncActiveTexturePins(manager);
+                    List<string>? currentFrameUploadPins = _inOomEviction
+                        ? PinCurrentFrameUploadedTextures(manager)
+                        : null;
+                    try
+                    {
+                        var residencyResult = manager.EvictProgressively(remaining, level);
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, residencyResult.ReclaimedBytes);
+                        evictedCount = SaturatingAddInt(evictedCount, residencyResult.EvictedCount);
+                        skippedProtectedCount = SaturatingAddInt(skippedProtectedCount, residencyResult.SkippedProtectedCount);
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+                    finally
+                    {
+                        if (currentFrameUploadPins != null)
+                        {
+                            ReleaseTemporaryPins(manager, currentFrameUploadPins);
+                        }
+                    }
+                }
+
+                if (!midFrame && remaining > 0L && level >= GpuMemoryTrimLevel.Moderate)
+                {
+                    if (_probeAtlas != null && _probeAtlas.Texture.Image.IsValid)
+                    {
+                        long atlasBytes = _probeAtlas.EstimatedBytes;
+                        InvalidateProbeAtlas();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, atlasBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
+                    if (remaining > 0L && (_litSsrTargets != null || _ssrDepthLevels != null))
+                    {
+                        long ssrBytes = EstimateLitSsrTargetBytes();
+                        ReleaseLitSsrTargets();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, ssrBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
+                    if (remaining > 0L && (_planarReflColor.IsValid || _planarReflDepth.IsValid))
+                    {
+                        long planarBytes = EstimatePlanarReflectionTargetBytes();
+                        ReleaseTexture(_planarReflColor);
+                        ReleaseTexture(_planarReflDepth);
+                        _planarReflColor = default;
+                        _planarReflDepth = default;
+                        _planarReflSize = 0;
+                        _planarHasMips = false;
+                        _planarReflHasStencil = false;
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, planarBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+                }
+
+                if (!midFrame && remaining > 0L && level >= GpuMemoryTrimLevel.Aggressive)
+                {
+                    if (_volumetricFogFroxel3D.IsValid)
+                    {
+                        long froxelBytes = (long)VolumetricFogGridW * VolumetricFogGridH * VolumetricFogGridD * 8L;
+                        ReleaseTexture(_volumetricFogFroxel3D);
+                        _volumetricFogFroxel3D = default;
+                        _volumetricFroxelHistoryValid = false;
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, froxelBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
+                    if (remaining > 0L && _bloomMipCount > 0)
+                    {
+                        long bloomBytes = EstimateBloomPyramidBytes();
+                        ReleaseHdrpBloomPyramid();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, bloomBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
+                    if (remaining > 0L && (_hdrpAoScratch.IsValid || _hdrpAoTexture.IsValid || _urpAoTexture.IsValid))
+                    {
+                        long aoBytes = (long)_hdrpAoWidth * _hdrpAoHeight * 8L + (long)_urpAoWidth * _urpAoHeight;
+                        ReleaseAmbientOcclusionTargets();
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, aoBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+
+                    if (remaining > 0L && _screenSpaceShadowTarget.IsValid)
+                    {
+                        long sssBytes = (long)_screenSpaceShadowWidth * _screenSpaceShadowHeight;
+                        ReleaseTexture(_screenSpaceShadowTarget);
+                        _screenSpaceShadowTarget = default;
+                        _screenSpaceShadowWidth = 0;
+                        _screenSpaceShadowHeight = 0;
+                        reclaimedBytes = SaturatingAddLong(reclaimedBytes, sssBytes);
+                        evictedCount++;
+                        remaining = Math.Max(0L, targetBytes - reclaimedBytes);
+                    }
+                }
+
+                if (!midFrame && (remaining > 0L || level >= GpuMemoryTrimLevel.Aggressive))
+                {
+                    var cullTrim = TrimGpuCullBuffers(level);
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, cullTrim.ReclaimedBytes);
+                    evictedCount = SaturatingAddInt(evictedCount, cullTrim.ReleasedResources);
+
+                    var sbTrim = TrimDynamicStructuredBuffers(level);
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, sbTrim.ReclaimedBytes);
+                    evictedCount = SaturatingAddInt(evictedCount, sbTrim.ReleasedResources);
+
+                    var ringTrim = TrimCbRingBuffer(level);
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, ringTrim.ReclaimedBytes);
+                    evictedCount = SaturatingAddInt(evictedCount, ringTrim.ReleasedResources);
+                }
+
+                var deviceTrim = _device.TrimUnusedMemory(level);
+                reclaimedBytes = SaturatingAddLong(reclaimedBytes, deviceTrim.ReclaimedBytes);
+                evictedCount = SaturatingAddInt(
+                    evictedCount,
+                    SaturatingAddInt(deviceTrim.ReleasedResources, deviceTrim.DrainedRetiredResources));
+            }
+
+            return new GpuEvictionResult(
+                ReclaimedBytes: reclaimedBytes,
+                EvictedCount: evictedCount,
+                SkippedProtectedCount: skippedProtectedCount,
+                RemainingResidentCount: manager.ResidentCount,
+                RemainingResidentBytes: manager.ResidentBytes);
+        }
+
+        private long EstimateLitSsrTargetBytes()
+        {
+            long total = 0L;
+            if (_litSsrTargets != null)
+            {
+                for (int i = 0; i < _litSsrTargets.Length && i + 1 < LitSsrFormats.Length; i++)
+                {
+                    if (_litSsrTargets[i].IsValid)
+                    {
+                        total += PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                            Math.Max(1, _ssrWidth),
+                            Math.Max(1, _ssrHeight),
+                            LitSsrFormats[i + 1],
+                            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                    }
+                }
+            }
+            if (_ssrDepthLevels != null)
+            {
+                int w = Math.Max(1, _ssrWidth);
+                int h = Math.Max(1, _ssrHeight);
+                for (int i = 0; i < _ssrDepthLevels.Length; i++)
+                {
+                    w = (w + 1) / 2;
+                    h = (h + 1) / 2;
+                    if (_ssrDepthLevels[i].IsValid)
+                    {
+                        total += (long)w * h * 4L;
+                    }
+                }
+            }
+            return total;
+        }
+
+        private long EstimatePlanarReflectionTargetBytes()
+        {
+            if (_planarReflSize <= 0)
+            {
+                return 0L;
+            }
+            long total = 0L;
+            if (_planarReflColor.IsValid)
+            {
+                total += PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                    _planarReflSize,
+                    _planarReflSize,
+                    PreviewTextureFormat.Rgba16Float,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                    GenerateMips: _planarHasMips));
+            }
+            if (_planarReflDepth.IsValid)
+            {
+                total += PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                    _planarReflSize,
+                    _planarReflSize,
+                    PreviewTextureFormat.Depth32Float,
+                    PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                    IncludeStencil: _planarReflHasStencil));
+            }
+            return total;
+        }
+
+        private long EstimateBloomPyramidBytes()
+        {
+            long total = 0L;
+            for (int i = 0; i < _bloomMipCount; i++)
+            {
+                long mipBytes = (long)_hdrpBloomWidths[i] * _hdrpBloomHeights[i] * 8L;
+                if (_hdrpBloomDown[i].IsValid)
+                {
+                    total += mipBytes;
+                }
+                if (i < _bloomMipCount - 1 && _hdrpBloomUp[i].IsValid)
+                {
+                    total += mipBytes;
+                }
+            }
+            return total;
+        }
+
         public long DeviceAdapterLuid => _device is D3D11PreviewDevice d3d11 ? d3d11.AdapterLuid : 0L;
 
         public int MaterialCount => _materialCount;
@@ -225,12 +563,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 foreach (var entry in _dynamicAdditionalLightsByStride.Values)
                 {
+                    _structuredBufferHysteresis.Remove(entry.Handle.Id);
                     ReleaseBuffer(entry.Handle);
                 }
                 _dynamicAdditionalLightsByStride.Clear();
+                if (_dynamicForwardPlusZBinSb.IsValid)
+                {
+                    _structuredBufferHysteresis.Remove(_dynamicForwardPlusZBinSb.Id);
+                }
                 ReleaseBuffer(_dynamicForwardPlusZBinSb);
                 _dynamicForwardPlusZBinSb = default;
                 _dynamicForwardPlusZBinSbByteLen = 0;
+                if (_dynamicForwardPlusTileSb.IsValid)
+                {
+                    _structuredBufferHysteresis.Remove(_dynamicForwardPlusTileSb.Id);
+                }
                 ReleaseBuffer(_dynamicForwardPlusTileSb);
                 _dynamicForwardPlusTileSb = default;
                 _dynamicForwardPlusTileSbByteLen = 0;
@@ -284,7 +631,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseSampler(gpu.Sampler);
                 }
                 _sharedTextures.Clear();
+                _textureResidencyRecords.Clear();
+                _residencyManager = new GpuResidencyManager();
                 _texturesByReference.Clear();
+                _textureRefKeys.Clear();
                 _residentTextureStubs.Clear();
                 if (_terrainLayers != null)
                 {
@@ -337,10 +687,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _urpDeferredBatchScratch.Clear();
                 _warnedPassErrors.Clear();
 
-                if (_device is VulkanPreviewDevice vkDevice)
-                {
-                    vkDevice.TrimUnusedMemory();
-                }
+                _device.TrimUnusedMemory(GpuMemoryTrimLevel.Moderate);
             }
         }
 
@@ -352,6 +699,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _disposed = true;
+            _device.RegisterOomEvictionCallback(null);
+            _oomEvictionRegistered = false;
             _residentTextureStubs.Clear();
             try
             {
@@ -488,7 +837,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _residentTextureStubs.Clear();
                 _terrainLayers?.Clear();
                 _sharedTextures.Clear();
+                _textureResidencyRecords.Clear();
+                _residencyManager = null;
+                _structuredBufferHysteresis.Clear();
                 _texturesByReference.Clear();
+                _textureRefKeys.Clear();
                 Array.Clear(_denseMaterials, 0, _materialSlotHighWater);
                 Array.Fill(_materialDirectSlots, -1);
                 _materialOverflowSlots.Clear();

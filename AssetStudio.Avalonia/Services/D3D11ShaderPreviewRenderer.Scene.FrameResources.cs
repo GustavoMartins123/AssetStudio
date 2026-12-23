@@ -44,6 +44,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _gbuffer1 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[1], usage));
             _gbuffer2 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[2], usage));
             _gbuffer3 = _device.CreateTexture(new PreviewTextureDesc(width, height, SceneGBufferFormats[3], usage));
+            _device.TagTextureCategory(_gbuffer0, GpuMemoryCategory.RenderTargets);
+            _device.TagTextureCategory(_gbuffer1, GpuMemoryCategory.RenderTargets);
+            _device.TagTextureCategory(_gbuffer2, GpuMemoryCategory.RenderTargets);
+            _device.TagTextureCategory(_gbuffer3, GpuMemoryCategory.RenderTargets);
             _gbufferExtraTargets[0] = _gbuffer2;
             _gbufferExtraTargets[1] = _gbuffer3;
             if (lightLayers) AllocateLightLayerTarget(width, height);
@@ -78,6 +82,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             _gbufferResolvePipeline = CreateDeferredResolvePipeline(SceneRendererBuiltinShaders.CreateStage(SceneDeferredResolvePsBytecode.Value));
             _gbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default], PreviewBufferKind.Constant, mutable: true);
+            _device.TagBufferCategory(_gbufferResolveCb, GpuMemoryCategory.ConstantBuffers);
             _gbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
             _gbufferResolveInitialized = true;
         }
@@ -94,6 +99,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 stackalloc NumericsVector4[UrpDeferredLighting.SceneConstantVectorCount],
                 PreviewBufferKind.Constant,
                 mutable: true);
+            _device.TagBufferCategory(_urpGbufferResolveCb, GpuMemoryCategory.ConstantBuffers);
             _urpGbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
             _urpGbufferResolveInitialized = true;
         }

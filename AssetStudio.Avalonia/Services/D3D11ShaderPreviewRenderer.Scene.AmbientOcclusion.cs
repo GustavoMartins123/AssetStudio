@@ -41,7 +41,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             EnsureHdrpExposureTexture();
             if (!_hdrpSsaoCb.IsValid)
+            {
                 _hdrpSsaoCb = _device.CreateBuffer<HdrpSsaoCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_hdrpSsaoCb, GpuMemoryCategory.ConstantBuffers);
+            }
 
             int halfW = Math.Max(1, width / 2);
             int halfH = Math.Max(1, height / 2);
@@ -54,6 +57,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Height: halfH,
                     Format: PreviewTextureFormat.Rgba8Unorm,
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _device.TagTextureCategory(_hdrpAoScratch, GpuMemoryCategory.ComputeResources);
                 _hdrpAoTexture = _device.CreateTexture(new PreviewTextureDesc(
                     Width: halfW,
                     Height: halfH,
@@ -61,6 +65,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
                     Dimension: ShaderPreviewTextureDimension.Texture2DArray,
                     ArraySize: 1));
+                _device.TagTextureCategory(_hdrpAoTexture, GpuMemoryCategory.ComputeResources);
                 _hdrpAoWidth = halfW;
                 _hdrpAoHeight = halfH;
             }
@@ -94,7 +99,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Cutoff = new Vec4(material.Data.AlphaCutoff, material.Data.BaseColorLinear.W, 0f, 0f)
                 };
                 if (!_hdrpLitDepthCb.IsValid)
+                {
                     _hdrpLitDepthCb = _device.CreateBuffer<ShadowCasterCb>([cb], PreviewBufferKind.Constant, mutable: true);
+                    _device.TagBufferCategory(_hdrpLitDepthCb, GpuMemoryCategory.ConstantBuffers);
+                }
                 else
                     _device.UpdateBuffer<ShadowCasterCb>(_hdrpLitDepthCb, [cb]);
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _hdrpLitDepthCb);
@@ -140,7 +148,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 cb[21] = new Vec4(probe.BlendDistance, probe.Weight, _planarReflSize, 2f * MathF.Atan(1f / MathF.Abs(projection.M22)));
             }
             if (!_hdrpLitScreenCb.IsValid)
+            {
                 _hdrpLitScreenCb = _device.CreateBuffer<Vec4>(cb, PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_hdrpLitScreenCb, GpuMemoryCategory.ConstantBuffers);
+            }
             else
                 _device.UpdateBuffer<Vec4>(_hdrpLitScreenCb, cb);
             frame.HdrpLitScreenActive = true;
@@ -245,9 +256,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Height: halfH,
                     Format: PreviewTextureFormat.R8Unorm,
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _device.TagTextureCategory(_urpAoTexture, GpuMemoryCategory.ComputeResources);
                 _urpAoWidth = halfW;
                 _urpAoHeight = halfH;
             }
+        }
+
+        private void ReleaseAmbientOcclusionTargets()
+        {
+            ReleaseTexture(_hdrpAoScratch);
+            ReleaseTexture(_hdrpAoTexture);
+            ReleaseTexture(_urpAoTexture);
+            _hdrpAoScratch = default;
+            _hdrpAoTexture = default;
+            _urpAoTexture = default;
+            _hdrpAoWidth = 0;
+            _hdrpAoHeight = 0;
+            _urpAoWidth = 0;
+            _urpAoHeight = 0;
         }
 
         private void RenderUrpSsao(SceneFrameContext frameCtx, Scene3DUrpRendererSettings urpSettings)

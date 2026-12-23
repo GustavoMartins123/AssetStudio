@@ -267,6 +267,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                 IncludeStencil: false));
+            _device.TagTextureCategory(_hdrpShadowDummyDepth, GpuMemoryCategory.ShadowMaps);
             _device.ClearDepth(_hdrpShadowDummyDepth, 0f, clearStencil: false);
 
             _hdrpShadowTileClearPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
@@ -315,6 +316,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                 IncludeStencil: false));
+            _device.TagTextureCategory(_hdrpCascadeShadowAtlas, GpuMemoryCategory.ShadowMaps);
             _hdrpCascadeAtlasWidth = width;
             _hdrpCascadeAtlasHeight = height;
             _hdrpDirShadowCached = false;
@@ -334,6 +336,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                 IncludeStencil: false));
+            _device.TagTextureCategory(_hdrpPunctualShadowAtlas, GpuMemoryCategory.ShadowMaps);
             _device.ClearDepth(_hdrpPunctualShadowAtlas, 0f, clearStencil: false);
             Array.Clear(_hdrpPunctualTileSlots);
         }

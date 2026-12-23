@@ -742,6 +742,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private Scene3DRenderGraph CreateSceneRenderGraph()
         {
+            EnsureResidencyManager();
             var graph = new Scene3DRenderGraph(_device);
             if (_device is Vulkan.VulkanPreviewDevice vkDevice)
             {
@@ -843,6 +844,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void UpdateTemporalAndEffectsFrameState(SceneFrameContext frameCtx, int cameraId = 0, bool forceCut = false)
         {
+            AdvanceResidencyFrame();
             _computeDispatchCoordinator?.BeginFrame();
             var taa = GetOrCreateCameraTaaState(cameraId);
             var prevCam = _motionTracker.GetOrCreateCamera(cameraId);

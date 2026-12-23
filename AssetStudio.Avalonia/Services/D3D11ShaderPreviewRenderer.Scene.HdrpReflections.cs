@@ -64,6 +64,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     VertexStride: 0,
                     ColorTargetFormats: [PreviewTextureFormat.R32Float]));
                 _litSsrCb = _device.CreateBuffer<AdvancedSsrCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _device.TagBufferCategory(_litSsrCb, GpuMemoryCategory.ConstantBuffers);
             }
             if (_litSsrTargets == null || _ssrWidth != frame.Width || _ssrHeight != frame.Height)
             {
@@ -73,8 +74,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 const PreviewTextureUsage usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource;
                 _litSsrTargets = new GpuTextureHandle[LitSsrFormats.Length - 1];
                 for (int i = 0; i < _litSsrTargets.Length; i++)
+                {
                     _litSsrTargets[i] = _device.CreateTexture(new PreviewTextureDesc(
                         _ssrWidth, _ssrHeight, LitSsrFormats[i + 1], usage));
+                    _device.TagTextureCategory(_litSsrTargets[i], GpuMemoryCategory.ReflectionResources);
+                }
 
                 // The finest level is the current depth attachment. Each reduction keeps the nearest surface.
                 _ssrDepthLevels = new GpuTextureHandle[4];
@@ -84,6 +88,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     w = (w + 1) / 2;
                     h = (h + 1) / 2;
                     _ssrDepthLevels[i] = _device.CreateTexture(new PreviewTextureDesc(w, h, PreviewTextureFormat.R32Float, usage));
+                    _device.TagTextureCategory(_ssrDepthLevels[i], GpuMemoryCategory.ReflectionResources);
                 }
             }
             // A zero smoothness marks pixels outside Lit geometry. Other attachments are read only for valid receivers.

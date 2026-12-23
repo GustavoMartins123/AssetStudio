@@ -352,67 +352,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             // so transient LDR targets alias across passes without pinning redundant dedicated textures.
             var rg = SceneRenderGraph;
             rg.BeginFrame();
-            var ldrDesc = new RenderGraphTextureDesc(
-                Width: width,
-                Height: height,
-                Format: PreviewTextureFormat.Rgba8Unorm,
-                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource);
-            var hdrImport = rg.ImportTexture("SceneHdrColor", hdrTarget, new RenderGraphTextureDesc(
-                width, height, PreviewTextureFormat.Rgba16Float, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
-            var ldrTransient = rg.CreateTransientTexture("TonemapLdrTransient", ldrDesc);
-            rg.AddPass("TonemapResolve", [hdrImport], [ldrTransient], null);
-            rg.AddPass("FinalPostFxConsume", [ldrTransient], [], null);
-            rg.Compile();
-            var ldrScratch = rg.ResolveTexture(ldrTransient);
-            if (!ldrScratch.IsValid)
+            try
             {
-                ldrScratch = _advPostFxLdrScratch;
-            }
+                var ldrDesc = new RenderGraphTextureDesc(
+                    Width: width,
+                    Height: height,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource);
+                var hdrImport = rg.ImportTexture("SceneHdrColor", hdrTarget, new RenderGraphTextureDesc(
+                    width, height, PreviewTextureFormat.Rgba16Float, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                var ldrTransient = rg.CreateTransientTexture("TonemapLdrTransient", ldrDesc);
+                rg.AddPass("TonemapResolve", [hdrImport], [ldrTransient], null);
+                rg.AddPass("FinalPostFxConsume", [ldrTransient], [], null);
+                rg.Compile();
+                var ldrScratch = rg.ResolveTexture(ldrTransient);
+                if (!ldrScratch.IsValid)
+                {
+                    ldrScratch = _advPostFxLdrScratch;
+                }
 
-            // Step 1: Run exact tonemap resolve into render-graph aliased LDR target
-            if (frameCtx.HasHdrpVolumeState)
-            {
-                EnsureHdrpTonemapPipeline();
-                var cb = BuildHdrpTonemapCb(frameCtx, width, height, out var bloomTex, out var autoExpTex);
-                if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
+                if (frameCtx.HasHdrpVolumeState)
                 {
-                    _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
-                    _hdrpCameraColorLast = cb;
+                    EnsureHdrpTonemapPipeline();
+                    var cb = BuildHdrpTonemapCb(frameCtx, width, height, out var bloomTex, out var autoExpTex);
+                    if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
+                    {
+                        _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
+                        _hdrpCameraColorLast = cb;
+                    }
+                    RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
                 }
-                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
-            }
-            else if (useUrpExtendedPostFx && urpEvaluatedColor.HasValue)
-            {
-                EnsureHdrpTonemapPipeline();
-                var cb = BuildUrpTonemapCb(frameCtx, urpEvaluatedColor.Value, width, height, out var bloomTex, out var autoExpTex);
-                if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
+                else if (useUrpExtendedPostFx && urpEvaluatedColor.HasValue)
                 {
-                    _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
-                    _hdrpCameraColorLast = cb;
+                    EnsureHdrpTonemapPipeline();
+                    var cb = BuildUrpTonemapCb(frameCtx, urpEvaluatedColor.Value, width, height, out var bloomTex, out var autoExpTex);
+                    if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
+                    {
+                        _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
+                        _hdrpCameraColorLast = cb;
+                    }
+                    RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
                 }
-                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
-            }
-            else
-            {
-                EnsureFullscreenPostPipelines();
-                var parameters = urpEvaluatedColor?.ShaderParameters ?? default;
-                if (parameters != _cameraColorParameters)
+                else
                 {
-                    _device.UpdateBuffer(_cameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(ref parameters, 1));
-                    _cameraColorParameters = parameters;
+                    EnsureFullscreenPostPipelines();
+                    var parameters = urpEvaluatedColor?.ShaderParameters ?? default;
+                    if (parameters != _cameraColorParameters)
+                    {
+                        _device.UpdateBuffer(_cameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(ref parameters, 1));
+                        _cameraColorParameters = parameters;
+                    }
+                    RunAcesTonemapPass(hdrTarget, ldrScratch, width, height);
                 }
-                RunAcesTonemapPass(hdrTarget, ldrScratch, width, height);
-            }
 
-            // Step 2: Run Lens Distortion + Chromatic Aberration + Film Grain directly into present target
-            using var target = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
-            RunAdvancedFinalPostFxPass(ldrScratch, target.Texture, width, height, frameCtx);
-            RenderWalkAvatarOverlayIfActive(target.Texture, width, height, frameCtx);
-            sharedHandle = target.SharedHandle;
-            presentSlotIndex = target.Slot;
-            return options.RequireCpuReadback
-                ? _readback.ReadPresentPixels(target.Texture, width, height, options.ReuseReadbackBuffer)
-                : Array.Empty<byte>();
+                using var target = _presentTargets.Acquire(width, height, options.UseSharedPresent, frameId);
+                RunAdvancedFinalPostFxPass(ldrScratch, target.Texture, width, height, frameCtx);
+                RenderWalkAvatarOverlayIfActive(target.Texture, width, height, frameCtx);
+                sharedHandle = target.SharedHandle;
+                presentSlotIndex = target.Slot;
+                return options.RequireCpuReadback
+                    ? _readback.ReadPresentPixels(target.Texture, width, height, options.ReuseReadbackBuffer)
+                    : Array.Empty<byte>();
+            }
+            finally
+            {
+                rg.EndFrame();
+            }
         }
     }
 }

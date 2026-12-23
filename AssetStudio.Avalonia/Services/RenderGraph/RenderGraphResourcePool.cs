@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -14,10 +15,13 @@ internal sealed class RenderGraphResourcePool(
     List<LogicalResource> _logicalResources,
     List<LogicalBufferResource> _logicalBuffers) : IDisposable
 {
+    internal const int DefaultOversizedShrinkHysteresisFrames = 30;
+
     private struct PhysicalTransientSlot
     {
         public RenderGraphTextureDesc Desc;
         public GpuTextureHandle Handle;
+        public GpuMemoryCategory Category;
         public long EstimatedBytes;
         public int LastAssignedPass;
         public int LastUsedFrameId;
@@ -32,6 +36,11 @@ internal sealed class RenderGraphResourcePool(
         public GpuIndirectBufferHandle IndirectHandle;
         public GpuBufferHandle GpuHandle;
         public GpuAppendBufferHandle AppendHandle;
+        public GpuMemoryCategory Category;
+        public int CapacityElements;
+        public int FramePeakElements;
+        public int PeakRecentElements;
+        public int ConsecutiveUndersizedFrames;
         public long EstimatedBytes;
         public int LastAssignedPass;
         public int LastUsedFrameId;
@@ -44,14 +53,16 @@ internal sealed class RenderGraphResourcePool(
         public string Name;
         public RenderGraphTextureDesc Desc;
         public GpuTextureHandle Handle;
+        public GpuMemoryCategory Category;
         public long EstimatedBytes;
         public int LastUsedFrameId;
 
-        public PersistentTextureEntry(string name, RenderGraphTextureDesc desc, GpuTextureHandle handle)
+        public PersistentTextureEntry(string name, RenderGraphTextureDesc desc, GpuTextureHandle handle, GpuMemoryCategory category)
         {
             Name = name;
             Desc = desc;
             Handle = handle;
+            Category = category;
             EstimatedBytes = desc.EstimateBytes();
         }
     }
@@ -64,13 +75,18 @@ internal sealed class RenderGraphResourcePool(
         public GpuIndirectBufferHandle IndirectHandle;
         public GpuBufferHandle GpuHandle;
         public GpuAppendBufferHandle AppendHandle;
+        public GpuMemoryCategory Category;
+        public int PeakRecentElements;
+        public int ConsecutiveUndersizedFrames;
         public long EstimatedBytes;
         public int LastUsedFrameId;
 
-        public PersistentBufferEntry(string name, RenderGraphBufferDesc desc)
+        public PersistentBufferEntry(string name, RenderGraphBufferDesc desc, GpuMemoryCategory category)
         {
             Name = name;
             Desc = desc;
+            Category = category;
+            PeakRecentElements = Math.Max(1, desc.ElementCount);
             EstimatedBytes = desc.EstimateBytes();
         }
 
@@ -95,9 +111,20 @@ internal sealed class RenderGraphResourcePool(
     private List<GpuTextureHandle>? _failedTextureRollbacks;
     private List<PersistentBufferEntry>? _failedBufferRollbacks;
     private int _frameId;
+    private bool _inCompiledActiveFrame;
     private bool _disposed;
 
-    public void BeginFrame() => _frameId++;
+    public int OversizedShrinkHysteresisFrames { get; set; } = DefaultOversizedShrinkHysteresisFrames;
+
+    public void BeginFrame()
+    {
+        _frameId++;
+        _inCompiledActiveFrame = false;
+    }
+
+    public void MarkFrameCompiled() => _inCompiledActiveFrame = true;
+
+    public void MarkFrameExecuted() => _inCompiledActiveFrame = false;
 
     public int PhysicalPoolCount
     {
@@ -132,7 +159,11 @@ internal sealed class RenderGraphResourcePool(
         }
     }
 
-    public RenderGraphResourceHandle GetOrCreatePersistentTexture(string name, RenderGraphTextureDesc desc, out bool wasRecreated)
+    public RenderGraphResourceHandle GetOrCreatePersistentTexture(
+        string name,
+        RenderGraphTextureDesc desc,
+        GpuMemoryCategory category,
+        out bool wasRecreated)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_persistentTextures.TryGetValue(name, out var existing))
@@ -141,10 +172,11 @@ internal sealed class RenderGraphResourcePool(
             {
                 existing.LastUsedFrameId = _frameId;
                 wasRecreated = false;
-                return RegisterPersistentLogical(name, desc, existing.Handle);
+                return RegisterPersistentLogical(name, desc, existing.Handle, existing.Category);
             }
 
             var recreated = _device.CreateTexture(desc.ToPreviewDesc());
+            _device.TagTextureCategory(recreated, category);
             try
             {
                 if (existing.Handle.IsValid) _device.DestroyTexture(existing.Handle);
@@ -161,33 +193,95 @@ internal sealed class RenderGraphResourcePool(
             }
             existing.Desc = desc;
             existing.Handle = recreated;
+            existing.Category = category;
             existing.EstimatedBytes = desc.EstimateBytes();
             existing.LastUsedFrameId = _frameId;
             wasRecreated = true;
-            return RegisterPersistentLogical(name, desc, recreated);
+            return RegisterPersistentLogical(name, desc, recreated, category);
         }
 
         var handle = _device.CreateTexture(desc.ToPreviewDesc());
-        var entry = new PersistentTextureEntry(name, desc, handle) { LastUsedFrameId = _frameId };
+        _device.TagTextureCategory(handle, category);
+        var entry = new PersistentTextureEntry(name, desc, handle, category) { LastUsedFrameId = _frameId };
         _persistentTextures[name] = entry;
         wasRecreated = true;
-        return RegisterPersistentLogical(name, desc, handle);
+        return RegisterPersistentLogical(name, desc, handle, category);
     }
 
-    public Scene3DGraphBufferHandle GetOrCreatePersistentBuffer(string name, RenderGraphBufferDesc desc, out bool wasRecreated)
+    public Scene3DGraphBufferHandle GetOrCreatePersistentBuffer(
+        string name,
+        RenderGraphBufferDesc desc,
+        GpuMemoryCategory category,
+        out bool wasRecreated)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        int requestedElements = Math.Max(1, desc.ElementCount);
+        int elemStride = Math.Max(4, desc.ElementStride);
+        var normalizedDesc = desc with { ElementCount = requestedElements, ElementStride = elemStride };
+
         if (_persistentBuffers.TryGetValue(name, out var existing))
         {
-            if (existing.Desc == desc && existing.IsValid)
+            bool compatible = existing.Desc.Kind == normalizedDesc.Kind
+                && existing.Desc.ElementStride == normalizedDesc.ElementStride
+                && existing.Desc.HasCounter == normalizedDesc.HasCounter
+                && existing.IsValid;
+
+            if (compatible && requestedElements <= existing.Desc.ElementCount)
             {
                 existing.LastUsedFrameId = _frameId;
+                if (requestedElements <= existing.Desc.ElementCount / 4)
+                {
+                    existing.PeakRecentElements = existing.ConsecutiveUndersizedFrames == 0
+                        ? requestedElements
+                        : Math.Max(existing.PeakRecentElements, requestedElements);
+                    existing.ConsecutiveUndersizedFrames++;
+                    long curBytes = (long)existing.Desc.ElementCount * elemStride;
+                    long peakBytes = (long)Math.Max(1, existing.PeakRecentElements) * elemStride;
+                    if (GpuBufferGrowthPolicy.ShouldShrinkOversized(
+                        curBytes,
+                        peakBytes,
+                        existing.ConsecutiveUndersizedFrames,
+                        OversizedShrinkHysteresisFrames))
+                    {
+                        int shrunkElems = ComputeShrunkElementCount(
+                            existing.Desc.ElementCount,
+                            existing.PeakRecentElements,
+                            requestedElements,
+                            elemStride);
+                        if (shrunkElems < existing.Desc.ElementCount)
+                        {
+                            var shrunkDesc = normalizedDesc with { ElementCount = shrunkElems };
+                            var shrunk = new PersistentBufferEntry(name, shrunkDesc, category) { LastUsedFrameId = _frameId };
+                            AllocatePersistentBufferEntry(shrunk, shrunkDesc, category);
+                            try { DestroyPersistentBufferEntry(existing); }
+                            catch (Exception failure)
+                            {
+                                try { DestroyPersistentBufferEntry(shrunk); }
+                                catch (Exception rollback)
+                                {
+                                    (_failedBufferRollbacks ??= []).Add(shrunk);
+                                    throw new AggregateException(failure, rollback);
+                                }
+                                throw;
+                            }
+                            _persistentBuffers[name] = shrunk;
+                            wasRecreated = true;
+                            return RegisterPersistentLogicalBuffer(name, shrunk);
+                        }
+                    }
+                }
+                else
+                {
+                    existing.ConsecutiveUndersizedFrames = 0;
+                    existing.PeakRecentElements = Math.Max(requestedElements, existing.PeakRecentElements);
+                }
+
                 wasRecreated = false;
                 return RegisterPersistentLogicalBuffer(name, existing);
             }
 
-            var replacement = new PersistentBufferEntry(name, desc) { LastUsedFrameId = _frameId };
-            AllocatePersistentBufferEntry(replacement, desc);
+            var replacement = new PersistentBufferEntry(name, normalizedDesc, category) { LastUsedFrameId = _frameId };
+            AllocatePersistentBufferEntry(replacement, normalizedDesc, category);
             try { DestroyPersistentBufferEntry(existing); }
             catch (Exception failure)
             {
@@ -204,8 +298,8 @@ internal sealed class RenderGraphResourcePool(
             return RegisterPersistentLogicalBuffer(name, replacement);
         }
 
-        var entry = new PersistentBufferEntry(name, desc);
-        AllocatePersistentBufferEntry(entry, desc);
+        var entry = new PersistentBufferEntry(name, normalizedDesc, category);
+        AllocatePersistentBufferEntry(entry, normalizedDesc, category);
         entry.LastUsedFrameId = _frameId;
         _persistentBuffers[name] = entry;
         wasRecreated = true;
@@ -232,6 +326,7 @@ internal sealed class RenderGraphResourcePool(
 
         (a.Handle, b.Handle) = (b.Handle, a.Handle);
         (a.Desc, b.Desc) = (b.Desc, a.Desc);
+        (a.Category, b.Category) = (b.Category, a.Category);
         (a.EstimatedBytes, b.EstimatedBytes) = (b.EstimatedBytes, a.EstimatedBytes);
         return true;
     }
@@ -250,17 +345,40 @@ internal sealed class RenderGraphResourcePool(
         _persistentBuffers.Remove(name);
     }
 
-    public void PruneUnusedPoolEntries(int maxIdleFrames = 8)
+    public void PruneUnusedPoolEntries(int maxIdleFrames = 8) =>
+        _ = PruneUnusedPoolEntriesWithMetrics(maxIdleFrames, includeInactivePersistent: false);
+
+    public GpuMemoryTrimResult PruneUnusedPoolEntriesWithMetrics(
+        int maxIdleFrames = 8,
+        bool includeInactivePersistent = false,
+        bool isMidFrame = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        int idleThreshold = Math.Max(1, maxIdleFrames);
+        int idleThreshold = Math.Max(0, maxIdleFrames);
+        long reclaimedBytes = 0L;
+        int releasedResources = 0;
+
         for (int p = 0; p < _transientPool.Count; p++)
         {
             var slot = _transientPool[p];
-            if (!slot.Released && slot.Handle.IsValid && (_frameId - slot.LastUsedFrameId) >= idleThreshold)
+            if (slot.Released || !slot.Handle.IsValid)
+            {
+                continue;
+            }
+
+            bool canRelease = isMidFrame
+                ? (!slot.UsedThisFrame && slot.LastUsedFrameId < _frameId && (idleThreshold == 0 || (_frameId - slot.LastUsedFrameId) >= idleThreshold))
+                : idleThreshold == 0
+                    ? (!_inCompiledActiveFrame || !slot.UsedThisFrame)
+                    : (_frameId - slot.LastUsedFrameId) >= idleThreshold;
+            if (canRelease)
             {
                 _device.DestroyTexture(slot.Handle);
+                reclaimedBytes += Math.Max(0L, slot.EstimatedBytes);
+                releasedResources++;
                 slot.Handle = default;
+                slot.EstimatedBytes = 0L;
+                slot.UsedThisFrame = false;
                 slot.Released = true;
                 _transientPool[p] = slot;
             }
@@ -269,9 +387,27 @@ internal sealed class RenderGraphResourcePool(
         for (int p = 0; p < _transientBufferPool.Count; p++)
         {
             var slot = _transientBufferPool[p];
-            if (!slot.Released && IsBufferSlotValid(in slot) && (_frameId - slot.LastUsedFrameId) >= idleThreshold)
+            if (slot.Released || !IsBufferSlotValid(in slot))
+            {
+                continue;
+            }
+
+            bool canRelease = isMidFrame
+                ? (!slot.UsedThisFrame && slot.LastUsedFrameId < _frameId && (idleThreshold == 0 || (_frameId - slot.LastUsedFrameId) >= idleThreshold))
+                : idleThreshold == 0
+                    ? (!_inCompiledActiveFrame || !slot.UsedThisFrame)
+                    : (_frameId - slot.LastUsedFrameId) >= idleThreshold;
+            if (canRelease)
             {
                 DestroyBufferSlot(ref slot);
+                reclaimedBytes += Math.Max(0L, slot.EstimatedBytes);
+                releasedResources++;
+                slot.CapacityElements = 0;
+                slot.FramePeakElements = 0;
+                slot.PeakRecentElements = 0;
+                slot.ConsecutiveUndersizedFrames = 0;
+                slot.EstimatedBytes = 0L;
+                slot.UsedThisFrame = false;
                 slot.Released = true;
                 _transientBufferPool[p] = slot;
             }
@@ -280,28 +416,127 @@ internal sealed class RenderGraphResourcePool(
         _pruneScratch.Clear();
         foreach (var kv in _persistentTextures)
         {
-            if ((_frameId - kv.Value.LastUsedFrameId) >= idleThreshold * 4)
+            int idleFrames = _frameId - kv.Value.LastUsedFrameId;
+            bool expire = (includeInactivePersistent && idleFrames >= 1)
+                || (idleThreshold > 0 && idleFrames >= idleThreshold * 4);
+            if (expire)
             {
                 _pruneScratch.Add(kv.Key);
             }
         }
         for (int i = 0; i < _pruneScratch.Count; i++)
         {
-            ReleasePersistentTexture(_pruneScratch[i]);
+            string key = _pruneScratch[i];
+            if (_persistentTextures.TryGetValue(key, out var entry))
+            {
+                reclaimedBytes += Math.Max(0L, entry.EstimatedBytes);
+                releasedResources++;
+                ReleasePersistentTexture(key);
+            }
         }
 
         _pruneScratch.Clear();
         foreach (var kv in _persistentBuffers)
         {
-            if ((_frameId - kv.Value.LastUsedFrameId) >= idleThreshold * 4)
+            int idleFrames = _frameId - kv.Value.LastUsedFrameId;
+            bool expire = (includeInactivePersistent && idleFrames >= 1)
+                || (idleThreshold > 0 && idleFrames >= idleThreshold * 4);
+            if (expire)
             {
                 _pruneScratch.Add(kv.Key);
             }
         }
         for (int i = 0; i < _pruneScratch.Count; i++)
         {
-            ReleasePersistentBuffer(_pruneScratch[i]);
+            string key = _pruneScratch[i];
+            if (_persistentBuffers.TryGetValue(key, out var entry))
+            {
+                reclaimedBytes += Math.Max(0L, entry.EstimatedBytes);
+                releasedResources++;
+                ReleasePersistentBuffer(key);
+            }
         }
+
+        return new GpuMemoryTrimResult(
+            ReclaimedBytes: reclaimedBytes,
+            ReleasedResources: releasedResources,
+            ReclaimedSlabs: 0,
+            DrainedRetiredResources: 0,
+            TrimmedDriverMemory: false);
+    }
+
+    public GpuMemoryCategoryBreakdown CaptureCategoryBreakdown()
+    {
+        GpuMemoryCategoryBreakdown breakdown = default;
+        long pooledIdleBytes = 0L;
+        long computeTextureBytes = 0L;
+
+        for (int p = 0; p < _transientPool.Count; p++)
+        {
+            var slot = _transientPool[p];
+            if (slot.Released || !slot.Handle.IsValid)
+            {
+                continue;
+            }
+
+            long bytes = Math.Max(0L, slot.EstimatedBytes);
+            breakdown = breakdown.WithCategoryDelta(slot.Category, bytes);
+            if (slot.Category == GpuMemoryCategory.ComputeResources)
+            {
+                computeTextureBytes += bytes;
+            }
+            if (!slot.UsedThisFrame)
+            {
+                pooledIdleBytes += bytes;
+            }
+        }
+
+        for (int p = 0; p < _transientBufferPool.Count; p++)
+        {
+            var slot = _transientBufferPool[p];
+            if (slot.Released || !IsBufferSlotValid(in slot))
+            {
+                continue;
+            }
+
+            long bytes = Math.Max(0L, slot.EstimatedBytes);
+            breakdown = breakdown.WithCategoryDelta(slot.Category, bytes);
+            if (!slot.UsedThisFrame)
+            {
+                pooledIdleBytes += bytes;
+            }
+        }
+
+        foreach (var entry in _persistentTextures.Values)
+        {
+            if (!entry.Handle.IsValid)
+            {
+                continue;
+            }
+
+            long bytes = Math.Max(0L, entry.EstimatedBytes);
+            breakdown = breakdown.WithCategoryDelta(entry.Category, bytes);
+            if (entry.Category == GpuMemoryCategory.ComputeResources)
+            {
+                computeTextureBytes += bytes;
+            }
+        }
+
+        foreach (var entry in _persistentBuffers.Values)
+        {
+            if (!entry.IsValid)
+            {
+                continue;
+            }
+
+            breakdown = breakdown.WithCategoryDelta(entry.Category, Math.Max(0L, entry.EstimatedBytes));
+        }
+
+        return breakdown with
+        {
+            PooledIdleBytes = pooledIdleBytes,
+            ComputeTextureBytes = computeTextureBytes
+        };
     }
 
     internal GpuTextureHandle ResolveTexture(RenderGraphResourceHandle handle)
@@ -472,6 +707,11 @@ internal sealed class RenderGraphResourcePool(
                 {
                     aliasedReuses++;
                 }
+                if (slot.Category != res.Category)
+                {
+                    _device.TagTextureCategory(slot.Handle, res.Category);
+                    slot.Category = res.Category;
+                }
                 slot.LastAssignedPass = res.EffectiveLastPass;
                 slot.LastUsedFrameId = _frameId;
                 slot.UsedThisFrame = true;
@@ -482,10 +722,12 @@ internal sealed class RenderGraphResourcePool(
             else
             {
                 var gpuHandle = _device.CreateTexture(res.Desc.ToPreviewDesc());
+                _device.TagTextureCategory(gpuHandle, res.Category);
                 var newSlot = new PhysicalTransientSlot
                 {
                     Desc = res.Desc,
                     Handle = gpuHandle,
+                    Category = res.Category,
                     EstimatedBytes = estBytes,
                     LastAssignedPass = res.EffectiveLastPass,
                     LastUsedFrameId = _frameId,
@@ -539,6 +781,7 @@ internal sealed class RenderGraphResourcePool(
         {
             var slot = _transientBufferPool[p];
             slot.LastAssignedPass = -1;
+            slot.FramePeakElements = 0;
             slot.UsedThisFrame = false;
             _transientBufferPool[p] = slot;
         }
@@ -585,7 +828,13 @@ internal sealed class RenderGraphResourcePool(
             long estBytes = buf.Desc.EstimateBytes();
             naiveBufferBytes += estBytes;
 
+            int reqCount = Math.Max(1, buf.Desc.ElementCount);
+            int elemStride = Math.Max(4, buf.Desc.ElementStride);
+            int bucketedReq = ComputeBucketedElementCount(reqCount, 0, elemStride);
+            long maxOversize = Math.Max((long)bucketedReq * 4L, (long)reqCount * 8L);
+
             int chosenSlot = -1;
+            int chosenCapacity = int.MaxValue;
             int freeReleasedSlot = -1;
             for (int p = 0; p < _transientBufferPool.Count; p++)
             {
@@ -599,10 +848,20 @@ internal sealed class RenderGraphResourcePool(
                     continue;
                 }
 
-                if (slot.Desc == buf.Desc && slot.LastAssignedPass < buf.EffectiveFirstPass)
+                if (slot.Desc.Kind == buf.Desc.Kind
+                    && slot.Desc.ElementStride == elemStride
+                    && slot.Desc.HasCounter == buf.Desc.HasCounter
+                    && slot.LastAssignedPass < buf.EffectiveFirstPass
+                    && slot.CapacityElements >= reqCount
+                    && slot.CapacityElements <= maxOversize
+                    && slot.CapacityElements < chosenCapacity)
                 {
                     chosenSlot = p;
-                    break;
+                    chosenCapacity = slot.CapacityElements;
+                    if (chosenCapacity == reqCount)
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -615,14 +874,23 @@ internal sealed class RenderGraphResourcePool(
                 }
                 slot.LastAssignedPass = buf.EffectiveLastPass;
                 slot.LastUsedFrameId = _frameId;
+                slot.FramePeakElements = Math.Max(slot.FramePeakElements, reqCount);
                 slot.UsedThisFrame = true;
+                slot.Category = buf.Category;
                 _transientBufferPool[chosenSlot] = slot;
                 buf.PhysicalPoolIndex = chosenSlot;
                 _logicalBuffers[i] = buf;
             }
             else
             {
-                var newSlot = CreatePhysicalBufferSlot(buf.Desc, estBytes, buf.EffectiveLastPass);
+                var bucketedDesc = buf.Desc with { ElementCount = bucketedReq, ElementStride = elemStride };
+                var newSlot = CreatePhysicalBufferSlot(
+                    bucketedDesc,
+                    bucketedDesc.EstimateBytes(),
+                    buf.Category,
+                    bucketedReq,
+                    reqCount,
+                    buf.EffectiveLastPass);
                 if (freeReleasedSlot >= 0)
                 {
                     _transientBufferPool[freeReleasedSlot] = newSlot;
@@ -639,6 +907,7 @@ internal sealed class RenderGraphResourcePool(
             }
         }
 
+        int hysteresis = Math.Max(1, OversizedShrinkHysteresisFrames);
         activePhysicalBuffers = 0;
         activeBufferBytes = 0;
         for (int p = 0; p < _transientBufferPool.Count; p++)
@@ -648,19 +917,134 @@ internal sealed class RenderGraphResourcePool(
             {
                 continue;
             }
+
             if (slot.UsedThisFrame)
             {
+                if (slot.FramePeakElements <= slot.CapacityElements / 4)
+                {
+                    slot.PeakRecentElements = slot.ConsecutiveUndersizedFrames == 0
+                        ? slot.FramePeakElements
+                        : Math.Max(slot.PeakRecentElements, slot.FramePeakElements);
+                    slot.ConsecutiveUndersizedFrames++;
+                    long curBytes = (long)slot.CapacityElements * slot.Desc.ElementStride;
+                    long peakBytes = (long)Math.Max(1, slot.PeakRecentElements) * slot.Desc.ElementStride;
+                    if (GpuBufferGrowthPolicy.ShouldShrinkOversized(curBytes, peakBytes, slot.ConsecutiveUndersizedFrames, hysteresis))
+                    {
+                        int shrunkElems = ComputeShrunkElementCount(
+                            slot.CapacityElements,
+                            slot.PeakRecentElements,
+                            slot.FramePeakElements,
+                            slot.Desc.ElementStride);
+                        if (shrunkElems < slot.CapacityElements)
+                        {
+                            var shrunkDesc = slot.Desc with { ElementCount = shrunkElems };
+                            var replacement = CreatePhysicalBufferSlot(
+                                shrunkDesc,
+                                shrunkDesc.EstimateBytes(),
+                                slot.Category,
+                                shrunkElems,
+                                slot.FramePeakElements,
+                                slot.LastAssignedPass);
+                            try
+                            {
+                                DestroyBufferSlot(ref slot);
+                            }
+                            catch (Exception failure)
+                            {
+                                try { DestroyBufferSlot(ref replacement); }
+                                catch (Exception rollback)
+                                {
+                                    (_failedBufferRollbacks ??= []).Add(new PersistentBufferEntry(string.Empty, replacement.Desc, replacement.Category)
+                                    {
+                                        ComputeHandle = replacement.ComputeHandle,
+                                        IndirectHandle = replacement.IndirectHandle,
+                                        GpuHandle = replacement.GpuHandle,
+                                        AppendHandle = replacement.AppendHandle
+                                    });
+                                    throw new AggregateException(failure, rollback);
+                                }
+                                throw;
+                            }
+                            slot = replacement;
+                        }
+                    }
+                }
+                else
+                {
+                    slot.ConsecutiveUndersizedFrames = 0;
+                    slot.PeakRecentElements = slot.FramePeakElements;
+                }
+
+                _transientBufferPool[p] = slot;
                 activePhysicalBuffers++;
                 activeBufferBytes += slot.EstimatedBytes;
             }
         }
     }
 
-    private PhysicalTransientBufferSlot CreatePhysicalBufferSlot(RenderGraphBufferDesc desc, long estimatedBytes, int lastAssignedPass)
+    private static int ComputeBucketedElementCount(int requestedElements, int currentCapacityElements, int elementStride)
+    {
+        long safeStride = Math.Max(4L, elementStride);
+        long reqBytes = Math.Max(safeStride, (long)Math.Max(1, requestedElements) * safeStride);
+        long curBytes = Math.Max(0L, (long)Math.Max(0, currentCapacityElements) * safeStride);
+        long align = Math.Max(safeStride, 256L);
+        long bucketBytes = GpuBufferGrowthPolicy.ComputeBucketedCapacity(reqBytes, curBytes, align);
+        long elements = (bucketBytes + safeStride - 1L) / safeStride;
+        return (int)Math.Clamp(elements, Math.Max(1, requestedElements), int.MaxValue);
+    }
+
+    private static int ComputeShrunkElementCount(
+        int currentCapacityElements,
+        int peakRecentElements,
+        int minRequiredElements,
+        int elementStride)
+    {
+        long safeStride = Math.Max(4L, elementStride);
+        long curBytes = (long)Math.Max(1, currentCapacityElements) * safeStride;
+        long peakBytes = (long)Math.Max(1, peakRecentElements) * safeStride;
+        long align = Math.Max(safeStride, 256L);
+        long shrunkBytes = GpuBufferGrowthPolicy.ComputeShrunkCapacity(curBytes, peakBytes, align);
+        long shrunkElems = (shrunkBytes + safeStride - 1L) / safeStride;
+        return (int)Math.Clamp(shrunkElems, Math.Max(1, minRequiredElements), Math.Max(1, currentCapacityElements));
+    }
+
+    private GpuBufferHandle CreateZeroedStructuredBuffer(int elemCount, int elemStride, GpuMemoryCategory category)
+    {
+        int totalBytes = checked(elemCount * elemStride);
+        byte[] rented = BigArrayPool<byte>.Shared.Rent(totalBytes);
+        try
+        {
+            rented.AsSpan(0, totalBytes).Clear();
+            var handle = _device.CreateBuffer(
+                rented.AsSpan(0, totalBytes),
+                PreviewBufferKind.StructuredShaderResource,
+                mutable: true,
+                structureStride: elemStride);
+            _device.TagBufferCategory(handle, category);
+            return handle;
+        }
+        finally
+        {
+            BigArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private PhysicalTransientBufferSlot CreatePhysicalBufferSlot(
+        RenderGraphBufferDesc desc,
+        long estimatedBytes,
+        GpuMemoryCategory category,
+        int capacityElements,
+        int framePeakElements,
+        int lastAssignedPass)
     {
         var slot = new PhysicalTransientBufferSlot
         {
             Desc = desc,
+            Category = category,
+            CapacityElements = capacityElements,
+            FramePeakElements = framePeakElements,
+            PeakRecentElements = framePeakElements,
+            ConsecutiveUndersizedFrames = 0,
             EstimatedBytes = estimatedBytes,
             LastAssignedPass = lastAssignedPass,
             LastUsedFrameId = _frameId,
@@ -668,7 +1052,7 @@ internal sealed class RenderGraphResourcePool(
             Released = false
         };
 
-        int elemCount = Math.Max(1, desc.ElementCount);
+        int elemCount = Math.Max(1, capacityElements);
         int elemStride = Math.Max(4, desc.ElementStride);
         switch (desc.Kind)
         {
@@ -682,15 +1066,16 @@ internal sealed class RenderGraphResourcePool(
                 slot.AppendHandle = _device.CreateAppendBuffer(elemCount, elemStride);
                 break;
             case Scene3DGraphBufferKind.VertexOrStructured:
-                slot.GpuHandle = _device.CreateBuffer(new byte[checked(elemCount * elemStride)], PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: elemStride);
+                slot.GpuHandle = CreateZeroedStructuredBuffer(elemCount, elemStride, category);
                 break;
         }
         return slot;
     }
 
-    private void AllocatePersistentBufferEntry(PersistentBufferEntry entry, RenderGraphBufferDesc desc)
+    private void AllocatePersistentBufferEntry(PersistentBufferEntry entry, RenderGraphBufferDesc desc, GpuMemoryCategory category)
     {
         entry.Desc = desc;
+        entry.Category = category;
         entry.EstimatedBytes = desc.EstimateBytes();
         int elemCount = Math.Max(1, desc.ElementCount);
         int elemStride = Math.Max(4, desc.ElementStride);
@@ -706,7 +1091,7 @@ internal sealed class RenderGraphResourcePool(
                 entry.AppendHandle = _device.CreateAppendBuffer(elemCount, elemStride);
                 break;
             case Scene3DGraphBufferKind.VertexOrStructured:
-                entry.GpuHandle = _device.CreateBuffer(new byte[checked(elemCount * elemStride)], PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: elemStride);
+                entry.GpuHandle = CreateZeroedStructuredBuffer(elemCount, elemStride, category);
                 break;
         }
     }
@@ -768,7 +1153,11 @@ internal sealed class RenderGraphResourcePool(
         _ => false
     };
 
-    private RenderGraphResourceHandle RegisterPersistentLogical(string name, RenderGraphTextureDesc desc, GpuTextureHandle handle)
+    private RenderGraphResourceHandle RegisterPersistentLogical(
+        string name,
+        RenderGraphTextureDesc desc,
+        GpuTextureHandle handle,
+        GpuMemoryCategory category)
     {
         int idx = _logicalResources.Count;
         _logicalResources.Add(new LogicalResource
@@ -776,6 +1165,7 @@ internal sealed class RenderGraphResourcePool(
             Name = name,
             Kind = ResourceKind.Persistent,
             Desc = desc,
+            Category = category,
             ExternalHandle = handle,
             PhysicalPoolIndex = -1,
             FirstPass = int.MaxValue,
@@ -794,6 +1184,7 @@ internal sealed class RenderGraphResourcePool(
             Name = name,
             Kind = ResourceKind.Persistent,
             Desc = entry.Desc,
+            Category = entry.Category,
             ExternalComputeHandle = entry.ComputeHandle,
             ExternalIndirectHandle = entry.IndirectHandle,
             ExternalGpuBufferHandle = entry.GpuHandle,
