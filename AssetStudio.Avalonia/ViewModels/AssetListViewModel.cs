@@ -56,7 +56,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private int _visibleArenaCount;
         private bool _visibleArenaIsIdentity;
         private bool _visibleArenaIsStrictlyIncreasing;
-        private Dictionary<int, int>? _visibleArenaRowByArenaIndex;
+        private WeakReference<Dictionary<int, int>>? _visibleArenaRowByArenaIndex;
 
         private readonly List<AssetItem> _selectedItems = new();
         private readonly HashSet<AssetSelectionKey> _selectedKeys = new();
@@ -954,15 +954,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 return found >= 0 ? found : -1;
             }
 
-            var map = _visibleArenaRowByArenaIndex;
-            if (map == null)
+            Dictionary<int, int>? map = null;
+            var weakMap = _visibleArenaRowByArenaIndex;
+            if (weakMap == null || !weakMap.TryGetTarget(out map))
             {
                 map = new Dictionary<int, int>(_visibleArenaCount);
                 for (var i = 0; i < _visibleArenaCount; i++)
                 {
                     map[_visibleArenaIndices[i]] = i;
                 }
-                _visibleArenaRowByArenaIndex = map;
+                _visibleArenaRowByArenaIndex = new WeakReference<Dictionary<int, int>>(map);
             }
 
             return map.TryGetValue(arenaIndex, out var row) ? row : -1;
@@ -1105,35 +1106,67 @@ namespace AssetStudio.Avalonia.ViewModels
             lock (_uiApplyLock)
             {
                 IsArenaMode = true;
-                var arenaCount = arena.Count;
                 var newExportableIndices = new List<int>(pendingIndices.Length);
+                var batchTypes = new ClassIDType[pendingIndices.Length];
+                var batchOriginIds = rememberOriginPaths != null ? new int[pendingIndices.Length] : Array.Empty<int>();
+                var batchValid = new bool[pendingIndices.Length];
+                var pendingCopy = pendingIndices.ToArray();
+
+                arena.ExecuteReadLocked(
+                    (Pending: pendingCopy, Types: batchTypes, OriginIds: batchOriginIds, Valid: batchValid, CaptureOrigins: rememberOriginPaths != null),
+                    static (view, state) =>
+                    {
+                        var count = view.Count;
+                        for (var i = 0; i < state.Pending.Length; i++)
+                        {
+                            var idx = state.Pending[i];
+                            if ((uint)idx >= (uint)count)
+                            {
+                                continue;
+                            }
+
+                            state.Valid[i] = true;
+                            state.Types[i] = view.GetType(idx);
+                            if (state.CaptureOrigins)
+                            {
+                                state.OriginIds[i] = view.GetOriginId(idx);
+                            }
+                        }
+                    });
+
+                var lastOriginId = -1;
                 string? lastRememberedOriginalPath = null;
                 string? lastRememberedSerializedFile = null;
 
-                for (var i = 0; i < pendingIndices.Length; i++)
+                for (var i = 0; i < pendingCopy.Length; i++)
                 {
-                    var idx = pendingIndices[i];
-                    if ((uint)idx >= (uint)arenaCount)
+                    if (!batchValid[i])
                     {
                         continue;
                     }
 
+                    var idx = pendingCopy[i];
                     if (rememberOriginPaths != null)
                     {
-                        var origin = arena.GetOrigin(idx);
-                        var originalPath = origin.OriginalPath;
-                        var serializedFileName = origin.SerializedFileName;
-                        if (!string.IsNullOrWhiteSpace(originalPath)
-                            && (!string.Equals(originalPath, lastRememberedOriginalPath, StringComparison.Ordinal)
-                                || !string.Equals(serializedFileName, lastRememberedSerializedFile, StringComparison.Ordinal)))
+                        var originId = batchOriginIds[i];
+                        if (originId != lastOriginId)
                         {
-                            rememberOriginPaths(serializedFileName, originalPath);
-                            lastRememberedOriginalPath = originalPath;
-                            lastRememberedSerializedFile = serializedFileName;
+                            lastOriginId = originId;
+                            var origin = arena.GetOrigin(idx);
+                            var originalPath = origin.OriginalPath;
+                            var serializedFileName = origin.SerializedFileName;
+                            if (!string.IsNullOrWhiteSpace(originalPath)
+                                && (!string.Equals(originalPath, lastRememberedOriginalPath, StringComparison.Ordinal)
+                                    || !string.Equals(serializedFileName, lastRememberedSerializedFile, StringComparison.Ordinal)))
+                            {
+                                rememberOriginPaths(serializedFileName, originalPath);
+                                lastRememberedOriginalPath = originalPath;
+                                lastRememberedSerializedFile = serializedFileName;
+                            }
                         }
                     }
 
-                    var type = arena.GetType(idx);
+                    var type = batchTypes[i];
                     if (!displayAllChecked && !isLazyExportableType(type))
                     {
                         continue;
@@ -1963,19 +1996,24 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var countsByType = new Dictionary<ClassIDType, int>(64);
-            var arenaCount = arena.Count;
-            for (var i = 0; i < exportableIndices.Count; i++)
-            {
-                var idx = exportableIndices[i];
-                if ((uint)idx >= (uint)arenaCount)
+            arena.ExecuteReadLocked(
+                (Indices: exportableIndices, Counts: countsByType),
+                static (view, state) =>
                 {
-                    continue;
-                }
+                    var arenaCount = view.Count;
+                    for (var i = 0; i < state.Indices.Count; i++)
+                    {
+                        var idx = state.Indices[i];
+                        if ((uint)idx >= (uint)arenaCount)
+                        {
+                            continue;
+                        }
 
-                var type = arena.GetType(idx);
-                ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(countsByType, type, out _);
-                entry++;
-            }
+                        var type = view.GetType(idx);
+                        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(state.Counts, type, out _);
+                        entry++;
+                    }
+                });
 
             var items = new List<AssetClassItem>(countsByType.Count);
             foreach (var kvp in countsByType)

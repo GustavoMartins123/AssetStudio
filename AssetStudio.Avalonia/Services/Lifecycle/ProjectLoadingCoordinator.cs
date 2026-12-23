@@ -787,29 +787,15 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                         _ = host.AssetsManager.ProjectIndex.DrainPendingIndices();
 
                         var arena = host.AssetsManager.ProjectIndex.Arena;
-                        var totalCount = arena.Count;
-                        var localExportable = new List<int>(totalCount);
-                        var bitset = new ulong[(totalCount + 63) >> 6];
-                        var localTypes = new HashSet<ClassIDType>();
-
-                        for (var idx = 0; idx < totalCount; idx++)
-                        {
-                            var type = arena.GetType(idx);
-                            if (!displayAllChecked && !ProjectLoadingService.IsLazyExportableType(type))
-                            {
-                                continue;
-                            }
-
-                            localExportable.Add(idx);
-                            bitset[idx >> 6] |= 1UL << (idx & 63);
-                            localTypes.Add(type);
-                        }
+                        var snapshotCt = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
+                        var (localExportable, bitset, localTypes) = BuildExportableArenaSnapshot(arena, displayAllChecked, snapshotCt);
 
                         var classItems = AssetListQuery.BuildArenaAssetClassItems(arena);
                         var exportableSnapshot = localExportable.ToArray();
-                        var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, classFilter, selectedTypes, filterText, host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None);
+                        var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, classFilter, selectedTypes, filterText, snapshotCt);
                         AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, sortMember, sortDescending);
 
+                        AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(snapshotCt);
                         return (Loaded: true, MissingPaths: false, ExportableIndices: localExportable, ExportableBitset: bitset, ExportableTypes: localTypes, ClassItems: classItems, VisibleIndices: visible);
                     });
 
@@ -974,28 +960,15 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                     _ = host.AssetsManager.ProjectIndex.DrainPendingIndices();
 
                     var arena = host.AssetsManager.ProjectIndex.Arena;
-                    var totalCount = arena.Count;
-                    var localExportable = new List<int>(totalCount);
-                    var bitset = new ulong[(totalCount + 63) >> 6];
-                    var localTypes = new HashSet<ClassIDType>();
-
-                    for (var idx = 0; idx < totalCount; idx++)
-                    {
-                        var type = arena.GetType(idx);
-                        if (!incDisplayAll && !ProjectLoadingService.IsLazyExportableType(type))
-                        {
-                            continue;
-                        }
-
-                        localExportable.Add(idx);
-                        bitset[idx >> 6] |= 1UL << (idx & 63);
-                        localTypes.Add(type);
-                    }
+                    var incCt = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
+                    var (localExportable, bitset, localTypes) = BuildExportableArenaSnapshot(arena, incDisplayAll, incCt);
 
                     var classItems = AssetListQuery.BuildArenaAssetClassItems(arena);
                     var exportableSnapshot = localExportable.ToArray();
-                    var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, incClassFilter, incSelectedTypes, incFilterText, host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None);
+                    var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, incClassFilter, incSelectedTypes, incFilterText, incCt);
                     AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, incSortMember, incSortDescending);
+
+                    AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(incCt);
 
                     return (
                         FilesToIndex: filesToIndex,
@@ -1642,23 +1615,8 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                     var projectIndex = host.AssetsManager.ProjectIndex;
                     var arena = projectIndex.Arena;
                     _ = projectIndex.DrainPendingIndices();
-                    var totalCount = arena.Count;
-                    var localExportable = new List<int>(totalCount);
-                    var localBitset = new ulong[(totalCount + 63) >> 6];
-                    var localTypes = new HashSet<ClassIDType>();
-
-                    for (var idx = 0; idx < totalCount; idx++)
-                    {
-                        var type = arena.GetType(idx);
-                        if (!displayAllChecked && !ProjectLoadingService.IsLazyExportableType(type))
-                        {
-                            continue;
-                        }
-
-                        localExportable.Add(idx);
-                        localBitset[idx >> 6] |= 1UL << (idx & 63);
-                        localTypes.Add(type);
-                    }
+                    var (localExportable, localBitset, localTypes) = BuildExportableArenaSnapshot(arena, displayAllChecked, CancellationToken.None);
+                    AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(CancellationToken.None);
 
                     PublishStructureStage(4, "Building class structures");
                     List<AssetClassItem> localAssetClassItems;
@@ -2730,5 +2688,50 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
             }
             host.StatusStripUpdate($"Error exporting class structures: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
         }
+    }
+
+    private static (List<int> ExportableIndices, ulong[] Bitset, HashSet<ClassIDType> Types) BuildExportableArenaSnapshot(
+        AssetIndexArena arena,
+        bool displayAllChecked,
+        CancellationToken cancellationToken)
+    {
+        var totalCount = arena.Count;
+        var localExportable = new List<int>(totalCount);
+        var bitset = new ulong[(totalCount + 63) >> 6];
+        var localTypes = new HashSet<ClassIDType>();
+        const int chunkSize = 16384;
+
+        for (var chunkStart = 0; chunkStart < totalCount; chunkStart += chunkSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var chunkEnd = Math.Min(chunkStart + chunkSize, totalCount);
+            arena.ExecuteReadLocked(
+                (
+                    Start: chunkStart,
+                    End: chunkEnd,
+                    DisplayAll: displayAllChecked,
+                    Exportable: localExportable,
+                    Bitset: bitset,
+                    Types: localTypes
+                ),
+                static (view, state) =>
+                {
+                    var limit = Math.Min(state.End, view.Count);
+                    for (var idx = state.Start; idx < limit; idx++)
+                    {
+                        var type = view.GetType(idx);
+                        if (!state.DisplayAll && !ProjectLoadingService.IsLazyExportableType(type))
+                        {
+                            continue;
+                        }
+
+                        state.Exportable.Add(idx);
+                        state.Bitset[idx >> 6] |= 1UL << (idx & 63);
+                        state.Types.Add(type);
+                    }
+                });
+        }
+
+        return (localExportable, bitset, localTypes);
     }
 }

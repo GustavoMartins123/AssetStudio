@@ -129,8 +129,23 @@ internal sealed class EphemeralObjectMaterializer
             return null;
         }
 
-        SerializedFile? matchedByName = null;
-        string? matchedOriginalPath = null;
+        if (manager.TryFindSerializedFile(leaf, originalPath, out var indexedMatch) && indexedMatch != null)
+        {
+            if (pathId == 0 || EphemeralBundleStore.MatchesObjectInfo(indexedMatch, pathId, expectedClassId))
+            {
+                return indexedMatch;
+            }
+
+            if (!string.IsNullOrEmpty(originalPath))
+            {
+                return null;
+            }
+        }
+
+        SerializedFile? matchedByName = indexedMatch;
+        string? matchedOriginalPath = !string.IsNullOrWhiteSpace(indexedMatch?.originalPath)
+            ? indexedMatch.originalPath
+            : null;
 
         SerializedFile[] list;
         lock (manager.loadLock)
@@ -138,12 +153,23 @@ internal sealed class EphemeralObjectMaterializer
             list = manager.assetsFileList.ToArray();
         }
 
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
         for (int i = 0; i < list.Length; i++)
         {
             var candidate = list[i];
-            if (candidate == null || (!string.IsNullOrEmpty(originalPath)
-                && !string.Equals(string.IsNullOrEmpty(candidate.originalPath) ? candidate.fullName : candidate.originalPath,
-                    originalPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+            if (candidate == null || ReferenceEquals(candidate, indexedMatch))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(originalPath)
+                && !string.Equals(
+                    string.IsNullOrEmpty(candidate.originalPath) ? candidate.fullName : candidate.originalPath,
+                    originalPath,
+                    pathComparison))
             {
                 continue;
             }
@@ -174,7 +200,7 @@ internal sealed class EphemeralObjectMaterializer
                     continue;
                 }
 
-                if (string.Equals(sibling.originalPath, matchedOriginalPath, StringComparison.OrdinalIgnoreCase)
+                if (string.Equals(sibling.originalPath, matchedOriginalPath, pathComparison)
                     && EphemeralBundleStore.MatchesObjectInfo(sibling, pathId, expectedClassId))
                 {
                     return sibling;

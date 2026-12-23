@@ -1314,11 +1314,58 @@ internal sealed class EphemeralBundleStore : IDisposable
         }
     }
 
+    private bool TryIncrementalEvictLocked(List<CachedBundleEntry> evictedEntries)
+    {
+        var activeManager = _activeManager;
+        if (activeManager == null || _lruList.Count == 0)
+        {
+            return false;
+        }
+
+        // Only unload incrementally when no evicted entry bound wrapper or external resource readers
+        // into activeManager, so closing evicted readers never leaves dangling entries in resource maps.
+        for (int i = 0; i < evictedEntries.Count; i++)
+        {
+            var entry = evictedEntries[i];
+            if (entry.UsesWrapperManagerResources || entry.ResourceRegistrations.Count > 0)
+            {
+                return false;
+            }
+        }
+
+        var evictedFiles = new List<SerializedFile>(evictedEntries.Count);
+        for (int i = 0; i < evictedEntries.Count; i++)
+        {
+            var files = evictedEntries[i].SerializedFiles;
+            for (int f = 0; f < files.Count; f++)
+            {
+                if (files[f] != null)
+                {
+                    evictedFiles.Add(files[f]);
+                }
+            }
+        }
+
+        if (evictedFiles.Count > 0)
+        {
+            activeManager.UnloadSerializedFiles(evictedFiles);
+        }
+
+        Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
+        Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+        return true;
+    }
+
     private void RebuildActiveManagerAfterEvictionLocked(
         List<CachedBundleEntry> evictedEntries,
         out List<Stream>? oldManagerStreams)
     {
         oldManagerStreams = null;
+
+        if (TryIncrementalEvictLocked(evictedEntries))
+        {
+            return;
+        }
 
         // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
         // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
@@ -1471,10 +1518,9 @@ internal sealed class EphemeralBundleStore : IDisposable
             ? sf.originalPath
             : (sf.fullName ?? string.Empty);
 
-        var snapshot = objects.ToArray();
-        for (int i = 0; i < snapshot.Length; i++)
+        for (int i = 0; i < objects.Count; i++)
         {
-            var info = snapshot[i];
+            var info = objects[i];
             if (info == null || !IsShaderResolutionAssetClass(info.classID))
             {
                 continue;

@@ -367,8 +367,7 @@ public sealed partial class OperationCoordinator
 
         if (loadedMonoScriptCount == 0 && projectIndex is not null)
         {
-            loadedMonoScriptCount = projectIndex.GetHandles()
-                .Count(static h => h.Type == ClassIDType.MonoScript);
+            loadedMonoScriptCount = projectIndex.Arena.CountByClass(ClassIDType.MonoScript);
         }
 
         return (loadedMonoScriptCount, loadedTypeTreeCount);

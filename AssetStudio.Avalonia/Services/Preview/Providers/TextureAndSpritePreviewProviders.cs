@@ -2613,6 +2613,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
         {
             private readonly object _lock = new();
             private readonly IPreviewSurfaceHost _surfaceHost;
+            private readonly SpriteAtlasPageInfo[] _pages;
+            private readonly PPtr<Texture2D>?[] _pageTexturePtrs;
             private SKBitmap? _rawPageBitmap;
             private bool _ownsRawPageBitmap;
             private int _activePageIndex;
@@ -2624,6 +2626,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             public ActiveSpriteAtlasState(
                 SpriteAtlas? atlas,
                 IReadOnlyList<SpriteAtlasPageInfo> pages,
+                IReadOnlyList<PPtr<Texture2D>?> pageTexturePtrs,
                 IReadOnlyList<SpriteAtlasPackedSpriteInfo> packedSprites,
                 SKBitmap? rawPageBitmap,
                 bool ownsRawPageBitmap,
@@ -2634,7 +2637,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 IPreviewSurfaceHost surfaceHost)
             {
                 Atlas = atlas;
-                Pages = pages;
+                _pages = pages is SpriteAtlasPageInfo[] arr ? arr : new List<SpriteAtlasPageInfo>(pages).ToArray();
+                _pageTexturePtrs = pageTexturePtrs is PPtr<Texture2D>?[] ptrArr ? ptrArr : new List<PPtr<Texture2D>?>(pageTexturePtrs).ToArray();
                 PackedSprites = packedSprites;
                 _rawPageBitmap = rawPageBitmap;
                 _ownsRawPageBitmap = ownsRawPageBitmap;
@@ -2646,11 +2650,63 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             }
 
             public SpriteAtlas? Atlas { get; }
-            public IReadOnlyList<SpriteAtlasPageInfo> Pages { get; }
+            public IReadOnlyList<SpriteAtlasPageInfo> Pages => _pages;
             public IReadOnlyList<SpriteAtlasPackedSpriteInfo> PackedSprites { get; }
             public IPreviewSurfaceHost SurfaceHost => _surfaceHost;
             public string ProviderId => DefaultProviderId;
             public PreviewSurfaceKind SurfaceKind => PreviewSurfaceKind.SpriteAtlas;
+
+            public Texture2D? ResolvePageTexture(int pageIndex)
+            {
+                if ((uint)pageIndex >= (uint)_pages.Length)
+                {
+                    return null;
+                }
+
+                lock (_lock)
+                {
+                    if (_disposed != 0)
+                    {
+                        return null;
+                    }
+
+                    var existing = _pages[pageIndex].Texture;
+                    if (existing != null)
+                    {
+                        return existing;
+                    }
+                }
+
+                PPtr<Texture2D>? ptr = (uint)pageIndex < (uint)_pageTexturePtrs.Length
+                    ? _pageTexturePtrs[pageIndex]
+                    : null;
+                if (ptr == null || ptr.IsNull || !ptr.TryGet(out var resolved) || resolved == null)
+                {
+                    return null;
+                }
+
+                lock (_lock)
+                {
+                    if (_disposed != 0)
+                    {
+                        return null;
+                    }
+
+                    var current = _pages[pageIndex];
+                    _pages[pageIndex] = current with
+                    {
+                        TextureName = !string.IsNullOrWhiteSpace(resolved.m_Name)
+                            ? resolved.m_Name
+                            : current.TextureName,
+                        Width = resolved.m_Width,
+                        Height = resolved.m_Height,
+                        Format = resolved.m_TextureFormat.ToString(),
+                        Texture = resolved
+                    };
+                }
+
+                return resolved;
+            }
 
             public int ActivePageIndex
             {
@@ -2799,65 +2855,32 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             }
 
             var deps = new List<AssetStudio.Object> { atlas };
-            var seenDeps = new HashSet<AssetStudio.Object> { atlas };
             var pinnedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, atlas);
 
-            var resolvedSprites = new List<Sprite>();
-            if (atlas.m_PackedSprites != null)
+            var pagePointers = CollectPageTexturePointers(atlas, out var totalPageCount);
+            int requestedPage = 0;
+            if (PreviewProviderSupport.TryReadIntParameter(context.Request.Options, out var optPage, "PageIndex", "ArraySlice", "Slice")
+                && totalPageCount > 0)
             {
-                for (int i = 0; i < atlas.m_PackedSprites.Length; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var spritePtr = atlas.m_PackedSprites[i];
-                    if (spritePtr != null && !spritePtr.IsNull && spritePtr.TryGet(out var sprite) && sprite != null)
-                    {
-                        resolvedSprites.Add(sprite);
-                        if (seenDeps.Add(sprite))
-                        {
-                            deps.Add(sprite);
-                            PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, sprite);
-                        }
-                    }
-                }
+                requestedPage = Math.Clamp(optPage, 0, totalPageCount - 1);
             }
 
             var resolvedTextures = new Dictionary<(int FileId, long PathId), Texture2D>();
-            if (atlas.m_RenderDataMap != null)
+            if (pagePointers.Count > 0)
             {
-                foreach (var entry in atlas.m_RenderDataMap)
+                var activePtr = pagePointers[requestedPage];
+                if (activePtr != null && !activePtr.IsNull)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var data = entry.Value;
-                    if (data == null)
+                    var key = (activePtr.m_FileID, activePtr.m_PathID);
+                    if (activePtr.TryGet(out var activeTex) && activeTex != null)
                     {
-                        continue;
-                    }
-
-                    if (data.texture != null && !data.texture.IsNull)
-                    {
-                        var key = (data.texture.m_FileID, data.texture.m_PathID);
-                        if (!resolvedTextures.ContainsKey(key) && data.texture.TryGet(out var tex) && tex != null)
+                        resolvedTextures[key] = activeTex;
+                        deps.Add(activeTex);
+                        PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, activeTex);
+                        if (!string.IsNullOrWhiteSpace(activeTex.m_StreamData?.path))
                         {
-                            resolvedTextures[key] = tex;
-                            if (seenDeps.Add(tex))
-                            {
-                                deps.Add(tex);
-                                PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, tex);
-                                if (!string.IsNullOrWhiteSpace(tex.m_StreamData?.path))
-                                {
-                                    pinnedFiles.Add(tex.m_StreamData.path);
-                                }
-                            }
-                        }
-                    }
-
-                    if (data.alphaTexture != null && !data.alphaTexture.IsNull && data.alphaTexture.TryGet(out var alphaTex) && alphaTex != null)
-                    {
-                        if (seenDeps.Add(alphaTex))
-                        {
-                            deps.Add(alphaTex);
-                            PreviewProviderSupport.AddSourceFileIfPresent(pinnedFiles, alphaTex);
+                            pinnedFiles.Add(activeTex.m_StreamData.path);
                         }
                     }
                 }
@@ -2865,8 +2888,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             var metadata = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                ["ResolvedSprites"] = resolvedSprites,
-                ["ResolvedTextures"] = resolvedTextures
+                ["PageTexturePointers"] = pagePointers,
+                ["ResolvedTextures"] = resolvedTextures,
+                ["ActivePageIndex"] = requestedPage
             };
 
             return ValueTask.FromResult(new PreviewDependencyBundle(
@@ -2882,26 +2906,30 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
         {
             cancellationToken.ThrowIfCancellationRequested();
             var atlas = context.Request.AssetObject as SpriteAtlas ?? context.CapabilityContext.AssetObject as SpriteAtlas;
-            var resolvedSprites = dependencies.Metadata.TryGetValue("ResolvedSprites", out var rawSprites) && rawSprites is List<Sprite> spriteList
-                ? spriteList
-                : new List<Sprite>();
+            var pagePointers = dependencies.Metadata.TryGetValue("PageTexturePointers", out var rawPtrs) && rawPtrs is List<PPtr<Texture2D>?> ptrList
+                ? ptrList
+                : new List<PPtr<Texture2D>?>();
             var resolvedTextures = dependencies.Metadata.TryGetValue("ResolvedTextures", out var rawTextures) && rawTextures is Dictionary<(int FileId, long PathId), Texture2D> texMap
                 ? texMap
                 : new Dictionary<(int FileId, long PathId), Texture2D>();
 
-            var pages = new List<SpriteAtlasPageInfo>();
-            var packedSprites = new List<SpriteAtlasPackedSpriteInfo>();
-            if (atlas != null)
+            int requestedPage = dependencies.Metadata.TryGetValue("ActivePageIndex", out var rawRequestedPage) && rawRequestedPage is int rp
+                ? rp
+                : 0;
+            if (PreviewProviderSupport.TryReadIntParameter(context.Request.Options, out var optPage, "PageIndex", "ArraySlice", "Slice"))
             {
-                ExtractPagesAndSprites(atlas, resolvedSprites, resolvedTextures, pages, packedSprites, cancellationToken);
+                requestedPage = Math.Max(0, optPage);
             }
 
-            int pageIndex = 0;
-            if (PreviewProviderSupport.TryReadIntParameter(context.Request.Options, out var requestedPage, "PageIndex", "ArraySlice", "Slice")
-                && pages.Count > 0)
+            var pages = new List<SpriteAtlasPageInfo>();
+            var packedSprites = new List<SpriteAtlasPackedSpriteInfo>();
+            var orderedPagePtrs = new List<PPtr<Texture2D>?>();
+            if (atlas != null)
             {
-                pageIndex = Math.Clamp(requestedPage, 0, pages.Count - 1);
+                ExtractPagesAndSprites(atlas, pagePointers, resolvedTextures, requestedPage, pages, orderedPagePtrs, packedSprites, cancellationToken);
             }
+
+            int pageIndex = pages.Count > 0 ? Math.Clamp(requestedPage, 0, pages.Count - 1) : 0;
 
             int? selectedSpriteIndex = null;
             if (PreviewProviderSupport.TryReadIntParameter(context.Request.Options, out var requestedSprite, "SelectedSpriteIndex", "SpriteIndex")
@@ -2938,6 +2966,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             {
                 ["Atlas"] = atlas,
                 ["Pages"] = pages,
+                ["PageTexturePointers"] = orderedPagePtrs,
                 ["PackedSprites"] = packedSprites,
                 ["ActivePageIndex"] = pageIndex,
                 ["SelectedSpriteIndex"] = selectedSpriteIndex,
@@ -3005,13 +3034,20 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 + (ownsMasked ? PreviewProviderSupport.EstimateBitmapBytes(masked) : 0L);
             long managedBytes = (long)summaryText.Length * 2L + (long)packedSprites.Count * 128L;
 
+            var pagePtrs = decoded.Metadata.TryGetValue("PageTexturePointers", out var rawPtrs) && rawPtrs is IReadOnlyList<PPtr<Texture2D>?> ptrs
+                ? ptrs
+                : Array.Empty<PPtr<Texture2D>?>();
             return ValueTask.FromResult(new PreviewPreparedData(
                 providerId: DefaultProviderId,
                 surfaceKind: PreviewSurfaceKind.SpriteAtlas,
                 data: payload,
                 sourceKind: decoded.SourceKind,
                 estimatedMemory: new PreviewMemorySnapshot(managedBytes, bitmapBytes, 0, 0, 0, 0),
-                metadata: new Dictionary<string, object?>(StringComparer.Ordinal) { ["RawPageBitmap"] = rawBitmap },
+                metadata: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["RawPageBitmap"] = rawBitmap,
+                    ["PageTexturePointers"] = pagePtrs
+                },
                 diagnostics: diagnostics,
                 ownsData: true));
         }
@@ -3067,7 +3103,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     ["SelectedSpriteIndex"] = payload.SelectedSpriteIndex,
                     ["IsVariant"] = payload.Atlas?.m_IsVariant ?? false,
                     ["ChannelMask"] = payload.ChannelMask,
-                    ["RawPageBitmap"] = prepared.Metadata.TryGetValue("RawPageBitmap", out var rawObj) ? rawObj : null
+                    ["RawPageBitmap"] = prepared.Metadata.TryGetValue("RawPageBitmap", out var rawObj) ? rawObj : null,
+                    ["PageTexturePointers"] = prepared.Metadata.TryGetValue("PageTexturePointers", out var ptrsObj) ? ptrsObj : Array.Empty<PPtr<Texture2D>?>()
                 }
             };
         }
@@ -3085,9 +3122,14 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 ? bmp
                 : payload?.ActivePageBitmap;
 
+            var pageTexturePtrs = presentation.Properties.TryGetValue("PageTexturePointers", out var ptrsObj) && ptrsObj is IReadOnlyList<PPtr<Texture2D>?> ptrList
+                ? ptrList
+                : Array.Empty<PPtr<Texture2D>?>();
+
             return new ActiveSpriteAtlasState(
                 atlas: payload?.Atlas,
                 pages: payload?.Pages ?? Array.Empty<SpriteAtlasPageInfo>(),
+                pageTexturePtrs: pageTexturePtrs,
                 packedSprites: payload?.PackedSprites ?? Array.Empty<SpriteAtlasPackedSpriteInfo>(),
                 rawPageBitmap: rawBitmap,
                 ownsRawPageBitmap: false,
@@ -3134,9 +3176,13 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             if (isPage && PreviewProviderSupport.TryReadIntParameter(update.Parameters, out var requestedPage, "PageIndex", "ArraySlice", "Slice"))
             {
                 targetPage = state.Pages.Count > 0 ? Math.Clamp(requestedPage, 0, state.Pages.Count - 1) : 0;
-                if (state.Pages.Count > 0 && state.Pages[targetPage].Texture != null)
+                if (state.Pages.Count > 0)
                 {
-                    nextRaw = state.Pages[targetPage].Texture!.ConvertToImage(flip: true);
+                    var pageTex = state.ResolvePageTexture(targetPage);
+                    if (pageTex != null)
+                    {
+                        nextRaw = pageTex.ConvertToImage(flip: true);
+                    }
                 }
             }
 
@@ -3149,9 +3195,10 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     if (spritePage >= 0 && spritePage < state.Pages.Count && spritePage != targetPage)
                     {
                         targetPage = spritePage;
-                        if (state.Pages[targetPage].Texture != null)
+                        var pageTex = state.ResolvePageTexture(targetPage);
+                        if (pageTex != null)
                         {
-                            nextRaw = state.Pages[targetPage].Texture!.ConvertToImage(flip: true);
+                            nextRaw = pageTex.ConvertToImage(flip: true);
                         }
                     }
                 }
@@ -3234,17 +3281,45 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             return presented;
         }
 
+        private static List<PPtr<Texture2D>?> CollectPageTexturePointers(SpriteAtlas atlas, out int pageCount)
+        {
+            var seen = new HashSet<(int FileId, long PathId)>();
+            var pointers = new List<PPtr<Texture2D>?>();
+            if (atlas.m_RenderDataMap != null)
+            {
+                foreach (var entry in atlas.m_RenderDataMap)
+                {
+                    var texPtr = entry.Value?.texture;
+                    if (texPtr == null || texPtr.IsNull)
+                    {
+                        continue;
+                    }
+
+                    var key = (texPtr.m_FileID, texPtr.m_PathID);
+                    if (seen.Add(key))
+                    {
+                        pointers.Add(texPtr);
+                    }
+                }
+            }
+
+            pageCount = pointers.Count;
+            return pointers;
+        }
+
         private static void ExtractPagesAndSprites(
             SpriteAtlas atlas,
-            IReadOnlyList<Sprite> resolvedSprites,
+            IReadOnlyList<PPtr<Texture2D>?> initialPagePointers,
             Dictionary<(int FileId, long PathId), Texture2D> resolvedTextures,
+            int requestedActivePageIndex,
             List<SpriteAtlasPageInfo> pages,
+            List<PPtr<Texture2D>?> orderedPagePtrs,
             List<SpriteAtlasPackedSpriteInfo> packedSprites,
             CancellationToken cancellationToken)
         {
             var pageIndexByKey = new Dictionary<(int FileId, long PathId), int>();
             var pageSpriteCounts = new List<int>();
-            var pageMeta = new List<(int FileId, long PathId, Texture2D? Texture)>();
+            var pageMeta = new List<(int FileId, long PathId, PPtr<Texture2D>? Ptr)>();
 
             int InternPage(PPtr<Texture2D>? texPtr)
             {
@@ -3258,26 +3333,27 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 {
                     pageIdx = pageMeta.Count;
                     pageIndexByKey[key] = pageIdx;
-                    resolvedTextures.TryGetValue(key, out var resolvedTex);
-                    if (resolvedTex == null)
-                    {
-                        texPtr.TryGet(out resolvedTex);
-                    }
-
-                    pageMeta.Add((key.m_FileID, key.m_PathID, resolvedTex));
+                    pageMeta.Add((key.m_FileID, key.m_PathID, texPtr));
                     pageSpriteCounts.Add(0);
                 }
 
                 return pageIdx;
             }
 
-            var spriteByKey = new Dictionary<KeyValuePair<Guid, long>, Sprite>();
-            for (int i = 0; i < resolvedSprites.Count; i++)
+            // Pre-register render data pages in deterministic order so activePageIndex matches LoadDependenciesAsync.
+            for (int i = 0; i < initialPagePointers.Count; i++)
             {
-                var s = resolvedSprites[i];
-                spriteByKey.TryAdd(s.m_RenderDataKey, s);
+                InternPage(initialPagePointers[i]);
             }
 
+            int clampedActivePage = pageMeta.Count > 0
+                ? Math.Clamp(requestedActivePageIndex, 0, pageMeta.Count - 1)
+                : 0;
+            var activePageKey = pageMeta.Count > 0
+                ? (pageMeta[clampedActivePage].FileId, pageMeta[clampedActivePage].PathId)
+                : (-1, 0L);
+
+            var spriteByKey = new Dictionary<KeyValuePair<Guid, long>, Sprite>();
             var matchedKeys = new HashSet<KeyValuePair<Guid, long>>();
             int spriteOrdinal = 0;
 
@@ -3290,6 +3366,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     Sprite? sprite = null;
                     if (spritePtr != null && !spritePtr.IsNull)
                     {
+                        // Sprite headers do not decode Texture2D pixels; keep off-page Texture2D pages deferred.
                         spritePtr.TryGet(out sprite);
                     }
 
@@ -3298,9 +3375,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                         && atlas.m_RenderDataMap.TryGetValue(sprite.m_RenderDataKey, out atlasData))
                     {
                         matchedKeys.Add(sprite.m_RenderDataKey);
+                        spriteByKey.TryAdd(sprite.m_RenderDataKey, sprite);
                     }
 
-                    int pageIdx = InternPage(atlasData?.texture ?? sprite?.m_RD?.texture);
+                    var texPtrForSprite = atlasData?.texture ?? sprite?.m_RD?.texture;
+                    int pageIdx = InternPage(texPtrForSprite);
                     if (pageIdx >= 0)
                     {
                         pageSpriteCounts[pageIdx]++;
@@ -3374,9 +3453,25 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 }
             }
 
+            int finalActivePage = pageMeta.Count > 0 ? Math.Clamp(requestedActivePageIndex, 0, pageMeta.Count - 1) : 0;
             for (int i = 0; i < pageMeta.Count; i++)
             {
-                var (fileId, pathId, tex) = pageMeta[i];
+                var (fileId, pathId, texPtr) = pageMeta[i];
+                orderedPagePtrs.Add(texPtr);
+                Texture2D? tex = null;
+                var key = (fileId, pathId);
+                if (i == finalActivePage || key == activePageKey)
+                {
+                    if (!resolvedTextures.TryGetValue(key, out tex) && texPtr != null && !texPtr.IsNull)
+                    {
+                        texPtr.TryGet(out tex);
+                    }
+                }
+                else if (texPtr != null && texPtr.m_FileID == 0 && atlas.assetsFile != null && atlas.assetsFile.TryGetObject(pathId, out var cachedObj))
+                {
+                    tex = cachedObj as Texture2D;
+                }
+
                 pages.Add(new SpriteAtlasPageInfo(
                     PageIndex: i,
                     TextureName: !string.IsNullOrWhiteSpace(tex?.m_Name)
@@ -3385,7 +3480,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     TexturePathId: pathId,
                     Width: tex?.m_Width ?? 0,
                     Height: tex?.m_Height ?? 0,
-                    Format: tex != null ? tex.m_TextureFormat.ToString() : "Unresolved",
+                    Format: tex != null ? tex.m_TextureFormat.ToString() : "Deferred",
                     SpriteCount: pageSpriteCounts[i],
                     Texture: tex));
             }

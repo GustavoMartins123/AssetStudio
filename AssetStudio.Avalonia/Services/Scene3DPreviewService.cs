@@ -2831,8 +2831,24 @@ public static class Scene3DSceneBuilder
             {
                 mesh = resolveUniqueMesh(entry.MeshSourceFileName, entry.MeshPathId);
                 if (mesh == null) continue;
-                mesh.EnsureProcessed();
-                if (mesh.m_VertexCount <= 0 || mesh.m_Vertices is not { Length: >= 3 }) continue;
+                bool hasReadableVertexPayload = mesh.m_Vertices is { Length: > 0 }
+                    || mesh.m_VertexData?.m_DataSize is { Length: > 0 }
+                    || mesh.m_StreamData?.size > 0;
+                bool hasRawVertexHeader = mesh.m_VertexCount > 0
+                    && mesh.m_SubMeshes is { Length: > 0 }
+                    && hasReadableVertexPayload;
+                if (!hasRawVertexHeader)
+                {
+                    bool wasProcessed = mesh.IsDataProcessed;
+                    mesh.EnsureProcessed();
+                    bool hasVertices = mesh.m_VertexCount > 0 && mesh.m_Vertices is { Length: >= 3 };
+                    if (!wasProcessed && mesh.CanReleaseProcessedData)
+                    {
+                        mesh.ReleaseProcessedData();
+                    }
+
+                    if (!hasVertices) continue;
+                }
             }
 
             int idx = uniqueMeshes.Count;
@@ -3316,11 +3332,57 @@ public static class Scene3DSceneBuilder
 
                 if (resolvedMesh != null)
                 {
-                    resolvedMesh.EnsureProcessed();
-                    if (resolvedMesh.m_VertexCount <= 0 || resolvedMesh.m_Vertices is not { Length: >= 3 })
+                    bool hasReadableVertexPayload = resolvedMesh.m_Vertices is { Length: > 0 }
+                        || resolvedMesh.m_VertexData?.m_DataSize is { Length: > 0 }
+                        || resolvedMesh.m_StreamData?.size > 0;
+                    bool hasValidHeader = resolvedMesh.m_VertexCount > 0
+                        && resolvedMesh.m_SubMeshes is { Length: > 0 }
+                        && hasReadableVertexPayload;
+                    bool needsTemporaryProcessing = !hasValidHeader;
+                    if (!needsTemporaryProcessing && !resolvedMesh.IsDataProcessed)
                     {
+                        var subMeshes = resolvedMesh.m_SubMeshes!;
+                        for (int s = 0; s < subMeshes.Length; s++)
+                        {
+                            var aabb = subMeshes[s]?.localAABB;
+                            if (aabb == null)
+                            {
+                                needsTemporaryProcessing = true;
+                                break;
+                            }
+
+                            var e = aabb.m_Extent;
+                            if (!float.IsFinite(e.X)
+                                || !float.IsFinite(e.Y)
+                                || !float.IsFinite(e.Z)
+                                || (e.X * e.X + e.Y * e.Y + e.Z * e.Z) <= 1e-8f)
+                            {
+                                needsTemporaryProcessing = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    bool temporarilyProcessed = false;
+                    if (needsTemporaryProcessing && !resolvedMesh.IsDataProcessed)
+                    {
+                        resolvedMesh.EnsureProcessed();
+                        temporarilyProcessed = true;
+                    }
+
+                    if (needsTemporaryProcessing
+                        && (resolvedMesh.m_VertexCount <= 0 || resolvedMesh.m_Vertices is not { Length: >= 3 }))
+                    {
+                        if (temporarilyProcessed && resolvedMesh.CanReleaseProcessedData)
+                        {
+                            resolvedMesh.ReleaseProcessedData();
+                        }
+
                         goto CollectColliders;
                     }
+
+                    try
+                    {
 
                     int meshSubMeshTotal = resolvedMesh.m_SubMeshes is { Length: > 0 } ? resolvedMesh.m_SubMeshes.Length : 1;
                     bool isStaticBatched = false;
@@ -3489,6 +3551,14 @@ public static class Scene3DSceneBuilder
                         rendererCount++;
                         rendererCounted = true;
                     }
+                    }
+                    finally
+                    {
+                        if (temporarilyProcessed && resolvedMesh.CanReleaseProcessedData)
+                        {
+                            resolvedMesh.ReleaseProcessedData();
+                        }
+                    }
                 }
             }
 
@@ -3572,6 +3642,8 @@ public static class Scene3DSceneBuilder
             out var lightmaps,
             cancellationToken: cancellationToken,
             reflectionProbes: collectedProbes);
+
+        AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(cancellationToken);
 
         return new Scene3DPreviewSnapshot
         {

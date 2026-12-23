@@ -903,7 +903,6 @@ namespace AssetStudio.Avalonia.Services
                     $"Mid-index mutation detected in '{folderPath}' ({revalidation.AddedFiles.Count} added, {revalidation.ModifiedFiles.Count} modified, {revalidation.DeletedFiles.Count} deleted); " +
                     $"re-indexing changed files before cache commit (retry {retries}/{maxRetries}).");
 
-                var baseHandles = workingHandles ?? assetsManager.ProjectIndex.GetHandles().ToList();
                 var dropPaths = new HashSet<string>(PathKeyComparer);
                 foreach (var p in revalidation.ModifiedFiles)
                 {
@@ -914,14 +913,71 @@ namespace AssetStudio.Avalonia.Services
                     dropPaths.Add(NormalizePendingPathKey(p));
                 }
 
-                var filtered = new List<AssetHandle>(baseHandles.Count);
-                for (var i = 0; i < baseHandles.Count; i++)
+                List<AssetHandle> filtered;
+                if (workingHandles != null)
                 {
-                    var h = baseHandles[i];
-                    var key = NormalizePendingPathKey(h.OriginalPath);
-                    if (!dropPaths.Contains(key))
+                    filtered = new List<AssetHandle>(workingHandles.Count);
+                    for (var i = 0; i < workingHandles.Count; i++)
                     {
-                        filtered.Add(h);
+                        var h = workingHandles[i];
+                        var key = NormalizePendingPathKey(h.OriginalPath);
+                        if (!dropPaths.Contains(key))
+                        {
+                            filtered.Add(h);
+                        }
+                    }
+                }
+                else
+                {
+                    var arena = assetsManager.ProjectIndex.Arena;
+                    var totalCount = arena.Count;
+                    var dropByOriginId = new Dictionary<int, bool>(64);
+                    var survivingIndices = new List<int>(totalCount);
+                    const int chunkSize = 16384;
+                    for (var chunkStart = 0; chunkStart < totalCount; chunkStart += chunkSize)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var chunkEnd = Math.Min(chunkStart + chunkSize, totalCount);
+                        var chunkOriginIds = new int[chunkEnd - chunkStart];
+                        var actualLimit = arena.ExecuteReadLocked(
+                            (Start: chunkStart, End: chunkEnd, OriginIds: chunkOriginIds),
+                            static (view, state) =>
+                            {
+                                var limit = Math.Min(state.End, view.Count);
+                                for (var idx = state.Start; idx < limit; idx++)
+                                {
+                                    state.OriginIds[idx - state.Start] = view.GetOriginId(idx);
+                                }
+
+                                return limit;
+                            });
+
+                        for (var idx = chunkStart; idx < actualLimit; idx++)
+                        {
+                            var originId = chunkOriginIds[idx - chunkStart];
+                            if (!dropByOriginId.TryGetValue(originId, out var shouldDrop))
+                            {
+                                var origin = arena.GetOrigin(idx);
+                                shouldDrop = dropPaths.Contains(NormalizePendingPathKey(origin.OriginalPath));
+                                dropByOriginId[originId] = shouldDrop;
+                            }
+
+                            if (!shouldDrop)
+                            {
+                                survivingIndices.Add(idx);
+                            }
+                        }
+
+                        if (actualLimit < chunkEnd)
+                        {
+                            break;
+                        }
+                    }
+
+                    filtered = new List<AssetHandle>(survivingIndices.Count);
+                    for (var i = 0; i < survivingIndices.Count; i++)
+                    {
+                        filtered.Add(arena.MaterializeHandle(survivingIndices[i]));
                     }
                 }
 
@@ -971,7 +1027,16 @@ namespace AssetStudio.Avalonia.Services
                             }
                         }
 
-                        filtered.AddRange(scratchManager.ProjectIndex.GetHandles());
+                        var scratchArena = scratchManager.ProjectIndex.Arena;
+                        var scratchCount = scratchArena.Count;
+                        if (scratchCount > 0)
+                        {
+                            filtered.Capacity = Math.Max(filtered.Capacity, filtered.Count + scratchCount);
+                            for (var i = 0; i < scratchCount; i++)
+                            {
+                                filtered.Add(scratchArena.MaterializeHandle(i));
+                            }
+                        }
                     }
                     finally
                     {
@@ -982,6 +1047,7 @@ namespace AssetStudio.Avalonia.Services
                 workingHandles = filtered;
                 effectiveScan = revalidation.CurrentScanResult;
                 knownDirty = null;
+                AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(cancellationToken);
             }
         }
 

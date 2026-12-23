@@ -218,7 +218,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     }
                 }
 
-                if (material.m_SavedProperties?.m_TexEnvs != null)
+                bool skipEagerTextures = context.PreferInteractiveHostDecode
+                    || ReadBoolOption(context, ForceTextSummaryOptionKey);
+                if (!skipEagerTextures && material.m_SavedProperties?.m_TexEnvs != null)
                 {
                     var seen = new HashSet<UnityObject>(ReferenceEqualityComparer.Instance);
                     for (int i = 0; i < material.m_SavedProperties.m_TexEnvs.Length; i++)
@@ -262,7 +264,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             int colorCount = material?.m_SavedProperties?.m_Colors?.Length ?? 0;
             int keywordCount = material?.m_ValidKeywords?.Length ?? 0;
 
-            string summary = BuildMaterialSummaryText(materialName, shaderName, material);
+            bool avoidEagerTextureMaterialization = context.PreferInteractiveHostDecode
+                || ReadBoolOption(context, ForceTextSummaryOptionKey);
+            string summary = BuildMaterialSummaryText(materialName, shaderName, material, !avoidEagerTextureMaterialization);
 
             var decoded = new MaterialDecodedSnapshot(
                 MaterialName: materialName,
@@ -474,7 +478,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 ? material.m_Name
                 : (!string.IsNullOrWhiteSpace(context.Request.Identity.DisplayName) ? context.Request.Identity.DisplayName : "Material");
             string shaderName = ResolveShaderName(material);
-            string summary = BuildMaterialSummaryText(materialName, shaderName, material);
+            string summary = BuildMaterialSummaryText(materialName, shaderName, material, materializeTextureNames: false);
 
             var payload = new MaterialPreviewPresentationPayload(
                 MaterialName: materialName,
@@ -599,7 +603,11 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             return "Unknown Shader";
         }
 
-        private static string BuildMaterialSummaryText(string materialName, string shaderName, Material? material)
+        private static string BuildMaterialSummaryText(
+            string materialName,
+            string shaderName,
+            Material? material,
+            bool materializeTextureNames = true)
         {
             var sb = new StringBuilder(512);
             sb.AppendLine($"Material: {materialName}");
@@ -626,11 +634,28 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     for (int i = 0; i < props.m_TexEnvs.Length; i++)
                     {
                         var kv = props.m_TexEnvs[i];
-                        string texLabel = kv.Value?.m_Texture != null && kv.Value.m_Texture.TryGet(out var tex) && tex != null
-                            ? tex.m_Name
-                            : (kv.Value?.m_Texture != null && !kv.Value.m_Texture.IsNull
-                                ? string.Create(CultureInfo.InvariantCulture, $"PathID {kv.Value.m_Texture.m_PathID}")
-                                : "(none)");
+                        var texPtr = kv.Value?.m_Texture;
+                        string texLabel;
+                        if (texPtr == null || texPtr.IsNull)
+                        {
+                            texLabel = "(none)";
+                        }
+                        else if (materializeTextureNames && texPtr.TryGet(out var tex) && tex != null)
+                        {
+                            texLabel = tex.m_Name;
+                        }
+                        else if (!materializeTextureNames
+                            && texPtr.m_FileID == 0
+                            && material.assetsFile != null
+                            && material.assetsFile.TryGetObject(texPtr.m_PathID, out var cachedObj)
+                            && cachedObj is Texture cachedTex)
+                        {
+                            texLabel = cachedTex.m_Name;
+                        }
+                        else
+                        {
+                            texLabel = string.Create(CultureInfo.InvariantCulture, $"PathID {texPtr.m_PathID}");
+                        }
                         sb.AppendLine($"  {kv.Key}: {texLabel}");
                     }
                 }
@@ -766,7 +791,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                     pinned.Add(shaderFile);
                 }
 
-                if (shader.m_Dependencies != null)
+                bool skipEagerDependencies = context.PreferInteractiveHostDecode
+                    || MaterialPreviewProvider.ReadBoolOption(context, ForceShaderLabTextOptionKey);
+                if (!skipEagerDependencies && shader.m_Dependencies != null)
                 {
                     for (int i = 0; i < shader.m_Dependencies.Length; i++)
                     {

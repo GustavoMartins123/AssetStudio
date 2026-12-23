@@ -881,38 +881,188 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 && rawFiles is IReadOnlyList<SerializedFile> files
                 && files.Count > 0)
             {
-                var discovered = Live2DPreviewDiscoveryService.DiscoverModels(files);
-                discoveredBundles.AddRange(discovered);
-
                 long targetPathId = context.Request.Identity.PathId;
-                for (int i = 0; i < discoveredBundles.Count; i++)
+                string targetFileName = context.Request.Identity.SerializedFileName;
+                SerializedFile? assetObjectFile = context.Request.AssetObject?.assetsFile;
+                string modelHint = StripLive2DExtensions(displayName);
+
+                var triedFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+                Live2DLoadedModelBundle? DiscoverAndPick(IReadOnlyList<SerializedFile> candidateFiles)
                 {
-                    var candidate = discoveredBundles[i];
-                    if (targetPathId != 0 && candidate.MocPathId == targetPathId)
+                    var discovered = Live2DPreviewDiscoveryService.DiscoverModels(candidateFiles);
+                    Live2DLoadedModelBundle? picked = null;
+                    for (int i = 0; i < discovered.Count; i++)
                     {
-                        matchedBundle = candidate;
-                        break;
+                        var candidate = discovered[i];
+                        if (targetPathId != 0 && candidate.MocPathId == targetPathId)
+                        {
+                            picked = candidate;
+                            break;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(candidate.ModelName)
+                            && displayName.Contains(candidate.ModelName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            picked = candidate;
+                        }
                     }
 
-                    if (!string.IsNullOrWhiteSpace(candidate.ModelName)
-                        && displayName.Contains(candidate.ModelName, StringComparison.OrdinalIgnoreCase))
+                    if (picked == null && discovered.Count == 1)
                     {
+                        picked = discovered[0];
+                    }
+
+                    for (int i = 0; i < discovered.Count; i++)
+                    {
+                        if (!ReferenceEquals(discovered[i], picked))
+                        {
+                            discovered[i].Dispose();
+                        }
+                    }
+
+                    return picked;
+                }
+
+                bool matchedExactTarget = false;
+
+                bool ShouldAcceptCandidate(Live2DLoadedModelBundle? current, Live2DLoadedModelBundle candidate, bool currentIsExact)
+                {
+                    bool candidateIsExact = targetPathId != 0 && candidate.MocPathId == targetPathId;
+                    if (current == null)
+                    {
+                        return true;
+                    }
+
+                    if (candidateIsExact && !currentIsExact)
+                    {
+                        return true;
+                    }
+
+                    if (currentIsExact && !candidateIsExact)
+                    {
+                        return false;
+                    }
+
+                    return candidate.Textures.Count > current.Textures.Count;
+                }
+
+                void TryAdoptCandidate(Live2DLoadedModelBundle? candidate)
+                {
+                    if (candidate == null)
+                    {
+                        return;
+                    }
+
+                    if (ShouldAcceptCandidate(matchedBundle, candidate, matchedExactTarget))
+                    {
+                        matchedBundle?.Dispose();
                         matchedBundle = candidate;
+                        matchedExactTarget = targetPathId != 0 && candidate.MocPathId == targetPathId;
+                    }
+                    else
+                    {
+                        candidate.Dispose();
                     }
                 }
 
-                if (matchedBundle == null && discoveredBundles.Count == 1)
+                // Prefer the target object's own file before widening to sibling or unrelated files.
+                var targetFiles = new List<SerializedFile>(files.Count);
+                for (int i = 0; i < files.Count; i++)
                 {
-                    matchedBundle = discoveredBundles[0];
+                    var file = files[i];
+                    if (file == null)
+                    {
+                        continue;
+                    }
+
+                    bool isExactFile = ReferenceEquals(file, assetObjectFile)
+                        || (!string.IsNullOrWhiteSpace(targetFileName)
+                            && (string.Equals(file.fileName, targetFileName, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(Path.GetFileName(file.fileName), Path.GetFileName(targetFileName), StringComparison.OrdinalIgnoreCase)));
+                    if (isExactFile && triedFiles.Add(file))
+                    {
+                        targetFiles.Add(file);
+                    }
                 }
 
-                // Dispose any unmatched bundles immediately so no SKBitmaps ever leak.
-                for (int i = 0; i < discoveredBundles.Count; i++)
+                if (targetFiles.Count > 0)
                 {
-                    if (!ReferenceEquals(discoveredBundles[i], matchedBundle))
+                    TryAdoptCandidate(DiscoverAndPick(targetFiles));
+                }
+
+                // Widen to sibling serialized files in the same bundle only if textures were not resolved yet.
+                if (matchedBundle == null || matchedBundle.Textures.Count == 0)
+                {
+                    var bundleOriginPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < targetFiles.Count; i++)
                     {
-                        discoveredBundles[i].Dispose();
+                        if (!string.IsNullOrWhiteSpace(targetFiles[i].originalPath))
+                        {
+                            bundleOriginPaths.Add(targetFiles[i].originalPath);
+                        }
                     }
+
+                    if (bundleOriginPaths.Count > 0)
+                    {
+                        var sameBundleFiles = new List<SerializedFile>(targetFiles);
+                        for (int i = 0; i < files.Count; i++)
+                        {
+                            var file = files[i];
+                            if (file != null
+                                && !string.IsNullOrWhiteSpace(file.originalPath)
+                                && bundleOriginPaths.Contains(file.originalPath)
+                                && triedFiles.Add(file))
+                            {
+                                sameBundleFiles.Add(file);
+                            }
+                        }
+
+                        if (sameBundleFiles.Count > targetFiles.Count)
+                        {
+                            TryAdoptCandidate(DiscoverAndPick(sameBundleFiles));
+                        }
+                    }
+                }
+
+                // Widen to files matching target PathID or model name hint while keeping already-matched target files included.
+                if (matchedBundle == null || matchedBundle.Textures.Count == 0)
+                {
+                    var hintFiles = new List<SerializedFile>(triedFiles);
+                    bool addedHintFile = false;
+                    for (int i = 0; i < files.Count; i++)
+                    {
+                        var file = files[i];
+                        if (file == null || triedFiles.Contains(file))
+                        {
+                            continue;
+                        }
+
+                        bool matchesPathId = targetPathId != 0 && file.TryGetObjectClassId(targetPathId, out _);
+                        bool matchesName = !string.IsNullOrWhiteSpace(modelHint)
+                            && ((!string.IsNullOrWhiteSpace(file.fileName) && file.fileName.Contains(modelHint, StringComparison.OrdinalIgnoreCase))
+                                || (!string.IsNullOrWhiteSpace(file.originalPath) && file.originalPath.Contains(modelHint, StringComparison.OrdinalIgnoreCase)));
+                        if (matchesPathId || matchesName)
+                        {
+                            hintFiles.Add(file);
+                            triedFiles.Add(file);
+                            addedHintFile = true;
+                        }
+                    }
+
+                    if (addedHintFile)
+                    {
+                        TryAdoptCandidate(DiscoverAndPick(hintFiles));
+                    }
+                }
+
+                if ((matchedBundle == null || matchedBundle.Textures.Count == 0) && triedFiles.Count < files.Count)
+                {
+                    TryAdoptCandidate(DiscoverAndPick(files));
+                }
+
+                if (matchedBundle != null)
+                {
+                    discoveredBundles.Add(matchedBundle);
                 }
             }
 

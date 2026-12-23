@@ -558,10 +558,15 @@ internal sealed class Scene3DMeshBatchLoader
                 continue;
             }
 
+            bool hasRereadableIdentity = candidate.MeshPathId != 0
+                && !string.IsNullOrWhiteSpace(candidate.MeshSourceFileName)
+                && (candidate.SourceMesh == null || candidate.SourceMesh.CanReleaseProcessedData);
+            Mesh? retainedFallbackMesh = hasRereadableIdentity ? null : candidate.SourceMesh;
+
             if (!map.TryGetValue(candidate.MeshIndex, out var existing))
             {
                 map[candidate.MeshIndex] = new MeshFallbackItemMetadata(
-                    candidate.SourceMesh,
+                    retainedFallbackMesh,
                     string.IsNullOrWhiteSpace(candidate.MeshSourceFileName) ? null : candidate.MeshSourceFileName,
                     string.IsNullOrWhiteSpace(candidate.SourceFileName) ? null : candidate.SourceFileName,
                     candidate.MeshPathId);
@@ -572,7 +577,7 @@ internal sealed class Scene3DMeshBatchLoader
                 || existing.MeshPathId == 0)
             {
                 map[candidate.MeshIndex] = new MeshFallbackItemMetadata(
-                    existing.SourceMesh ?? candidate.SourceMesh,
+                    existing.SourceMesh ?? retainedFallbackMesh,
                     existing.MeshSourceFileName ?? (string.IsNullOrWhiteSpace(candidate.MeshSourceFileName) ? null : candidate.MeshSourceFileName),
                     existing.SourceFileName ?? (string.IsNullOrWhiteSpace(candidate.SourceFileName) ? null : candidate.SourceFileName),
                     existing.MeshPathId != 0 ? existing.MeshPathId : candidate.MeshPathId);
@@ -790,17 +795,28 @@ internal sealed class Scene3DMeshBatchLoader
             case MeshWorkGroupKind.DirectSourceMesh:
                 if (group.DirectSourceMesh != null)
                 {
-                    group.DirectSourceMesh.EnsureProcessed();
-                    EmitSlicesFromProcessedMesh(
-                        group.DirectSourceMesh,
-                        group.Slices,
-                        preparedSlots,
-                        onMeshPrepared,
-                        onSharedGroupPrepared,
-                        ref preparedSlices,
-                        ref sharedGroupCount,
-                        ref sharedSliceCount,
-                        cancellationToken);
+                    bool wasProcessed = group.DirectSourceMesh.IsDataProcessed;
+                    try
+                    {
+                        group.DirectSourceMesh.EnsureProcessed();
+                        EmitSlicesFromProcessedMesh(
+                            group.DirectSourceMesh,
+                            group.Slices,
+                            preparedSlots,
+                            onMeshPrepared,
+                            onSharedGroupPrepared,
+                            ref preparedSlices,
+                            ref sharedGroupCount,
+                            ref sharedSliceCount,
+                            cancellationToken);
+                    }
+                    finally
+                    {
+                        if (!wasProcessed && group.DirectSourceMesh.CanReleaseProcessedData)
+                        {
+                            group.DirectSourceMesh.ReleaseProcessedData();
+                        }
+                    }
                 }
                 return;
 
@@ -987,6 +1003,7 @@ internal sealed class Scene3DMeshBatchLoader
 
         // Ensure Mesh.ProcessData() runs once for the entire multi-submesh group.
         bool processed = false;
+        bool wasAlreadyProcessed = resolvedMesh?.IsDataProcessed ?? false;
         if (resolvedMesh != null)
         {
             try
@@ -1013,6 +1030,7 @@ internal sealed class Scene3DMeshBatchLoader
                 if (diskMesh != null)
                 {
                     loadedFromSessionEntry = true;
+                    wasAlreadyProcessed = false;
                     if (decodedRetry)
                     {
                         Interlocked.Increment(ref uniqueMeshDecodes);
@@ -1033,16 +1051,26 @@ internal sealed class Scene3DMeshBatchLoader
 
         if (processed && resolvedMesh != null)
         {
-            EmitSlicesFromProcessedMesh(
-                resolvedMesh,
-                group.Slices,
-                preparedSlots,
-                onMeshPrepared,
-                onSharedGroupPrepared,
-                ref preparedSlices,
-                ref sharedGroupCount,
-                ref sharedSliceCount,
-                cancellationToken);
+            try
+            {
+                EmitSlicesFromProcessedMesh(
+                    resolvedMesh,
+                    group.Slices,
+                    preparedSlots,
+                    onMeshPrepared,
+                    onSharedGroupPrepared,
+                    ref preparedSlices,
+                    ref sharedGroupCount,
+                    ref sharedSliceCount,
+                    cancellationToken);
+            }
+            finally
+            {
+                if ((loadedFromSessionEntry || !wasAlreadyProcessed) && resolvedMesh.CanReleaseProcessedData)
+                {
+                    resolvedMesh.ReleaseProcessedData();
+                }
+            }
             return;
         }
 

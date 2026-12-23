@@ -753,34 +753,161 @@ public sealed class WorkspaceCoordinator : IDisposable
 
                 var matchedIndices = await Task.Run(() =>
                 {
-                    var matched = new List<int>(Math.Min(exportableIndices.Length, 1024));
-                    for (var i = 0; i < exportableIndices.Length; i++)
+                    var parsed = spec.GetParsed();
+                    if (parsed.HasError)
                     {
-                        if ((i & 255) == 0)
+                        return Array.Empty<int>();
+                    }
+
+                    bool hasIncludePattern = spec.UseRegex
+                        ? parsed.CompiledIncludeRegexes.Count > 0
+                        : parsed.IncludeTerms.Count > 0;
+                    bool hasExcludePattern = spec.UseRegex
+                        ? parsed.CompiledExcludeRegexes.Count > 0
+                        : parsed.ExcludeTerms.Count > 0;
+                    bool needsName = hasIncludePattern || hasExcludePattern;
+                    bool needsUniqueId = hasIncludePattern || spec.FavoritesOnly || parsed.FavoritesFilter.HasValue;
+                    bool needsContainer = needsName
+                        || !string.IsNullOrWhiteSpace(spec.ContainerFilter)
+                        || parsed.ContainerTokens.Count > 0
+                        || parsed.ExcludeContainerTokens.Count > 0;
+                    bool needsFile = needsName
+                        || !string.IsNullOrWhiteSpace(spec.FileFilter)
+                        || parsed.FileTokens.Count > 0
+                        || parsed.ExcludeFileTokens.Count > 0
+                        || spec.ModifiedOnly
+                        || parsed.ModifiedFilter.HasValue;
+
+                    long? effectiveMin = spec.MinByteSize.HasValue && parsed.MinByteSize.HasValue
+                        ? Math.Max(spec.MinByteSize.Value, parsed.MinByteSize.Value)
+                        : spec.MinByteSize ?? parsed.MinByteSize;
+                    long? effectiveMax = spec.MaxByteSize.HasValue && parsed.MaxByteSize.HasValue
+                        ? Math.Min(spec.MaxByteSize.Value, parsed.MaxByteSize.Value)
+                        : spec.MaxByteSize ?? parsed.MaxByteSize;
+                    HashSet<long>? pathIdSet = parsed.PathIds.Count > 0
+                        ? new HashSet<long>(parsed.PathIds)
+                        : null;
+                    var structuredTypes = spec.GetStructuredTypes();
+
+                    var matched = new List<int>(Math.Min(exportableIndices.Length, 1024));
+                    var candidates = new List<(int ArenaIndex, int OriginId, ClassIDType Type, long PathId, long ByteSize, string Name, string Container)>(256);
+                    var originCache = needsFile ? new Dictionary<int, SourceOriginRecord>(64) : null;
+                    const int chunkSize = 16384;
+
+                    for (var chunkStart = 0; chunkStart < exportableIndices.Length; chunkStart += chunkSize)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        candidates.Clear();
+                        var chunkEnd = Math.Min(chunkStart + chunkSize, exportableIndices.Length);
+
+                        arena.ExecuteReadLocked(
+                            (
+                                Start: chunkStart,
+                                End: chunkEnd,
+                                Indices: exportableIndices,
+                                Parsed: parsed,
+                                StructuredTypes: structuredTypes,
+                                EffectiveMin: effectiveMin,
+                                EffectiveMax: effectiveMax,
+                                PathIdSet: pathIdSet,
+                                NeedsName: needsName,
+                                NeedsContainer: needsContainer,
+                                Candidates: candidates
+                            ),
+                            static (view, state) =>
+                            {
+                                var arenaCount = view.Count;
+                                for (var i = state.Start; i < state.End; i++)
+                                {
+                                    var arenaIndex = state.Indices[i];
+                                    if ((uint)arenaIndex >= (uint)arenaCount)
+                                    {
+                                        continue;
+                                    }
+
+                                    var byteSize = view.GetByteSize(arenaIndex);
+                                    if (state.EffectiveMin.HasValue && byteSize < state.EffectiveMin.Value)
+                                    {
+                                        continue;
+                                    }
+
+                                    if (state.EffectiveMax.HasValue && byteSize > state.EffectiveMax.Value)
+                                    {
+                                        continue;
+                                    }
+
+                                    var pathId = view.GetPathId(arenaIndex);
+                                    if (state.PathIdSet != null && !state.PathIdSet.Contains(pathId))
+                                    {
+                                        continue;
+                                    }
+
+                                    var type = view.GetType(arenaIndex);
+                                    if (state.StructuredTypes.Count > 0 || state.Parsed.TypeTokens.Count > 0 || state.Parsed.ExcludeTypeTokens.Count > 0)
+                                    {
+                                        var typeName = AssetItem.GetCachedTypeString(type);
+                                        if (state.StructuredTypes.Count > 0 && !MatchesAnyTypeTokenFast(typeName, state.StructuredTypes))
+                                        {
+                                            continue;
+                                        }
+
+                                        if (state.Parsed.TypeTokens.Count > 0 && !MatchesAnyTypeTokenFast(typeName, state.Parsed.TypeTokens))
+                                        {
+                                            continue;
+                                        }
+
+                                        if (state.Parsed.ExcludeTypeTokens.Count > 0 && MatchesAnyTypeTokenFast(typeName, state.Parsed.ExcludeTypeTokens))
+                                        {
+                                            continue;
+                                        }
+                                    }
+
+                                    var originId = view.GetOriginId(arenaIndex);
+                                    var name = state.NeedsName ? view.GetName(arenaIndex) : string.Empty;
+                                    var container = state.NeedsContainer ? view.GetContainer(arenaIndex) : string.Empty;
+                                    state.Candidates.Add((arenaIndex, originId, type, pathId, byteSize, name, container));
+                                }
+                            });
+
+                        for (var c = 0; c < candidates.Count; c++)
                         {
-                            ct.ThrowIfCancellationRequested();
-                        }
+                            if ((c & 255) == 0)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                            }
 
-                        var arenaIndex = exportableIndices[i];
-                        var uniqueId = arena.GetUniqueId(arenaIndex);
-                        var type = arena.GetType(arenaIndex);
-                        var sourceFile = arena.GetSerializedFileName(arenaIndex);
-                        var pathId = arena.GetPathId(arenaIndex);
+                            var cand = candidates[c];
+                            var sourceFile = string.Empty;
+                            if (needsFile && originCache != null)
+                            {
+                                if (!originCache.TryGetValue(cand.OriginId, out var origin))
+                                {
+                                    origin = arena.GetOrigin(cand.ArenaIndex);
+                                    originCache[cand.OriginId] = origin;
+                                }
 
-                        var target = new AssetFilterTarget(
-                            UniqueId: uniqueId,
-                            Name: arena.GetName(arenaIndex),
-                            TypeName: AssetItem.GetCachedTypeString(type),
-                            SourceFile: sourceFile,
-                            Container: arena.GetContainer(arenaIndex),
-                            PathId: pathId,
-                            ByteSize: arena.GetByteSize(arenaIndex),
-                            IsBookmarked: bookmarkedIds.Contains(uniqueId),
-                            IsModified: IsAssetModified(modifiedTargets, sourceFile, pathId));
+                                sourceFile = origin.SerializedFileName;
+                            }
 
-                        if (AssetAdvancedFilterEngine.Matches(spec, target))
-                        {
-                            matched.Add(arenaIndex);
+                            var uniqueId = needsUniqueId ? arena.GetUniqueId(cand.ArenaIndex) : string.Empty;
+                            var isBookmarked = needsUniqueId && bookmarkedIds.Count > 0 && bookmarkedIds.Contains(uniqueId);
+                            var isModified = needsFile && modifiedTargets.Count > 0 && IsAssetModified(modifiedTargets, sourceFile, cand.PathId);
+
+                            var target = new AssetFilterTarget(
+                                UniqueId: uniqueId,
+                                Name: cand.Name,
+                                TypeName: AssetItem.GetCachedTypeString(cand.Type),
+                                SourceFile: sourceFile,
+                                Container: cand.Container,
+                                PathId: cand.PathId,
+                                ByteSize: cand.ByteSize,
+                                IsBookmarked: isBookmarked,
+                                IsModified: isModified);
+
+                            if (AssetAdvancedFilterEngine.Matches(spec, target))
+                            {
+                                matched.Add(cand.ArenaIndex);
+                            }
                         }
                     }
 
@@ -1609,11 +1736,45 @@ public sealed class WorkspaceCoordinator : IDisposable
         return false;
     }
 
+    private static bool MatchesAnyTypeTokenFast(string typeName, IReadOnlyList<string> tokens)
+    {
+        if (string.IsNullOrEmpty(typeName))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            if (string.Equals(typeName, token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (typeName.Length > token.Length
+                && typeName.StartsWith(token, StringComparison.OrdinalIgnoreCase)
+                && typeName[token.Length] == ' ')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private sealed class ArenaCommandPaletteAssetSource : ICommandPaletteAssetSource
     {
         private readonly AssetIndexArena _arena;
         private readonly int[]? _exportableIndices;
         private readonly HashSet<(string FileKey, long PathId)> _modifiedTargets;
+        private int _cachedArenaIndex = -1;
+        private SourceOriginRecord? _cachedOrigin;
+        private string? _cachedUniqueId;
+        private string? _cachedName;
+        private string? _cachedContainer;
+        private long _cachedPathId;
+        private long _cachedByteSize;
+        private ClassIDType _cachedType;
 
         public ArenaCommandPaletteAssetSource(
             AssetIndexArena arena,
@@ -1629,19 +1790,73 @@ public sealed class WorkspaceCoordinator : IDisposable
 
         private int MapIndex(int index) => _exportableIndices != null ? _exportableIndices[index] : index;
 
-        public string GetName(int index) => _arena.GetName(MapIndex(index));
+        private void EnsureRowMetadata(int arenaIndex)
+        {
+            if (_cachedArenaIndex == arenaIndex)
+            {
+                return;
+            }
 
-        public string GetTypeName(int index) => AssetItem.GetCachedTypeString(_arena.GetType(MapIndex(index)));
+            _cachedArenaIndex = arenaIndex;
+            _cachedOrigin = null;
+            _cachedUniqueId = null;
+            _cachedName = null;
+            _cachedContainer = null;
 
-        public string GetSourceFile(int index) => _arena.GetSerializedFileName(MapIndex(index));
+            (_cachedType, _cachedPathId, _cachedByteSize) = _arena.ExecuteReadLocked(
+                arenaIndex,
+                static (view, idx) => (view.GetType(idx), view.GetPathId(idx), view.GetByteSize(idx)));
+        }
 
-        public string GetContainer(int index) => _arena.GetContainer(MapIndex(index));
+        private SourceOriginRecord GetOriginCached(int arenaIndex)
+        {
+            EnsureRowMetadata(arenaIndex);
+            return _cachedOrigin ??= _arena.GetOrigin(arenaIndex);
+        }
 
-        public long GetPathId(int index) => _arena.GetPathId(MapIndex(index));
+        public string GetName(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            EnsureRowMetadata(arenaIndex);
+            return _cachedName ??= _arena.GetName(arenaIndex);
+        }
 
-        public long GetByteSize(int index) => _arena.GetByteSize(MapIndex(index));
+        public string GetTypeName(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            EnsureRowMetadata(arenaIndex);
+            return AssetItem.GetCachedTypeString(_cachedType);
+        }
 
-        public string GetUniqueId(int index) => _arena.GetUniqueId(MapIndex(index));
+        public string GetSourceFile(int index) => GetOriginCached(MapIndex(index)).SerializedFileName;
+
+        public string GetContainer(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            EnsureRowMetadata(arenaIndex);
+            return _cachedContainer ??= _arena.GetContainer(arenaIndex);
+        }
+
+        public long GetPathId(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            EnsureRowMetadata(arenaIndex);
+            return _cachedPathId;
+        }
+
+        public long GetByteSize(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            EnsureRowMetadata(arenaIndex);
+            return _cachedByteSize;
+        }
+
+        public string GetUniqueId(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            EnsureRowMetadata(arenaIndex);
+            return _cachedUniqueId ??= _arena.GetUniqueId(arenaIndex);
+        }
 
         public bool GetIsModified(int index)
         {
@@ -1651,26 +1866,26 @@ public sealed class WorkspaceCoordinator : IDisposable
             }
 
             var arenaIndex = MapIndex(index);
-            return IsAssetModified(_modifiedTargets, _arena.GetSerializedFileName(arenaIndex), _arena.GetPathId(arenaIndex));
+            return IsAssetModified(_modifiedTargets, GetOriginCached(arenaIndex).SerializedFileName, _cachedPathId);
         }
 
         public CommandPaletteAssetDescriptor Materialize(int index)
         {
             var arenaIndex = MapIndex(index);
-            var type = _arena.GetType(arenaIndex);
-            var sourceFile = _arena.GetSerializedFileName(arenaIndex);
-            var pathId = _arena.GetPathId(arenaIndex);
+            EnsureRowMetadata(arenaIndex);
+            var sourceFile = GetOriginCached(arenaIndex).SerializedFileName;
+            var pathId = _cachedPathId;
             return new CommandPaletteAssetDescriptor
             {
-                UniqueId = _arena.GetUniqueId(arenaIndex),
-                Name = _arena.GetName(arenaIndex),
-                TypeName = AssetItem.GetCachedTypeString(type),
-                AssetType = type,
+                UniqueId = _cachedUniqueId ??= _arena.GetUniqueId(arenaIndex),
+                Name = _cachedName ??= _arena.GetName(arenaIndex),
+                TypeName = AssetItem.GetCachedTypeString(_cachedType),
+                AssetType = _cachedType,
                 SourceFile = sourceFile,
-                Container = _arena.GetContainer(arenaIndex),
+                Container = _cachedContainer ??= _arena.GetContainer(arenaIndex),
                 PathId = pathId,
-                ByteSize = _arena.GetByteSize(arenaIndex),
-                IsModified = IsAssetModified(_modifiedTargets, sourceFile, pathId)
+                ByteSize = _cachedByteSize,
+                IsModified = _modifiedTargets.Count > 0 && IsAssetModified(_modifiedTargets, sourceFile, pathId)
             };
         }
     }

@@ -8,10 +8,16 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
 {
+    private const long MinEvaluationIntervalMs = 500L;
+    private static readonly object ActiveBridgesGate = new();
+    private static readonly List<WeakReference<AvaloniaAdaptiveMemoryBridge>> ActiveBridges = new();
+
     private readonly object _gate = new();
     private readonly AdaptiveMemoryCoordinator _coordinator;
     private readonly List<IDisposable> _registrations = new();
     private IDisposable? _sharedDevicePoolRegistration;
+    private long _lastEvaluationTickMs = -MinEvaluationIntervalMs;
+    private int _evaluationInFlight;
     private int _disposed;
 
     public AvaloniaAdaptiveMemoryBridge(
@@ -39,9 +45,127 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         {
             AttachSharedDevicePool(sharedDevicePool);
         }
+
+        RegisterActiveBridge(this);
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    internal static void TryEvaluateActivePressure(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        List<AvaloniaAdaptiveMemoryBridge>? liveBridges = null;
+        lock (ActiveBridgesGate)
+        {
+            for (int i = ActiveBridges.Count - 1; i >= 0; i--)
+            {
+                if (!ActiveBridges[i].TryGetTarget(out var bridge) || bridge.IsDisposed)
+                {
+                    ActiveBridges.RemoveAt(i);
+                    continue;
+                }
+
+                liveBridges ??= new List<AvaloniaAdaptiveMemoryBridge>(ActiveBridges.Count);
+                liveBridges.Add(bridge);
+            }
+        }
+
+        if (liveBridges == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < liveBridges.Count; i++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            liveBridges[i].TryEvaluateThrottled(cancellationToken);
+        }
+    }
+
+    private void TryEvaluateThrottled(CancellationToken cancellationToken)
+    {
+        if (IsDisposed || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        long nowTick = Environment.TickCount64;
+        long previousTick = Volatile.Read(ref _lastEvaluationTickMs);
+        if (unchecked(nowTick - previousTick) < MinEvaluationIntervalMs)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _evaluationInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            nowTick = Environment.TickCount64;
+            previousTick = Volatile.Read(ref _lastEvaluationTickMs);
+            if (IsDisposed || cancellationToken.IsCancellationRequested || unchecked(nowTick - previousTick) < MinEvaluationIntervalMs)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _lastEvaluationTickMs, nowTick);
+            _coordinator.EvaluateAndApplyPressure(cancellationToken);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logger.Warning($"Adaptive memory evaluation failed: {ex.Message}");
+        }
+        finally
+        {
+            Volatile.Write(ref _evaluationInFlight, 0);
+        }
+    }
+
+    private static void RegisterActiveBridge(AvaloniaAdaptiveMemoryBridge bridge)
+    {
+        lock (ActiveBridgesGate)
+        {
+            for (int i = ActiveBridges.Count - 1; i >= 0; i--)
+            {
+                if (!ActiveBridges[i].TryGetTarget(out var existing) || existing.IsDisposed)
+                {
+                    ActiveBridges.RemoveAt(i);
+                }
+            }
+
+            ActiveBridges.Add(new WeakReference<AvaloniaAdaptiveMemoryBridge>(bridge));
+        }
+    }
+
+    private static void UnregisterActiveBridge(AvaloniaAdaptiveMemoryBridge bridge)
+    {
+        lock (ActiveBridgesGate)
+        {
+            for (int i = ActiveBridges.Count - 1; i >= 0; i--)
+            {
+                if (!ActiveBridges[i].TryGetTarget(out var existing) || existing.IsDisposed || ReferenceEquals(existing, bridge))
+                {
+                    ActiveBridges.RemoveAt(i);
+                }
+            }
+        }
+    }
 
     internal void AttachSharedDevicePool(SharedPreviewDevicePool? sharedDevicePool)
     {
@@ -86,6 +210,8 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         {
             return;
         }
+
+        UnregisterActiveBridge(this);
 
         IDisposable? poolRegistration;
         IDisposable[] registrations;

@@ -462,22 +462,10 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     session.TryTransitionState(PreviewSessionState.InitializingResources);
                     session.ReportProgress(7, TotalPipelineSteps, "InitializingResources", provider.Descriptor.DisplayName);
 
-                    if (!ReferenceEquals(dependencies, PreviewDependencyBundle.Empty))
-                    {
-                        if (!session.TryAcquireResource(dependencies))
-                        {
-                            DisposeUnowned(activeHandle, presentation, prepared, decoded, null,
-                                presentationOwnedBySession, preparedOwnedBySession, decodedOwnedBySession, true);
-                            return BuildCancelledResult(session, sw.Elapsed);
-                        }
-
-                        dependenciesOwnedBySession = true;
-                    }
-
                     if (!session.TryAcquireResource(decoded))
                     {
-                        DisposeUnowned(activeHandle, presentation, prepared, null, null,
-                            presentationOwnedBySession, preparedOwnedBySession, true, true);
+                        DisposeUnowned(activeHandle, presentation, prepared, null, dependencies,
+                            presentationOwnedBySession, preparedOwnedBySession, true, dependenciesOwnedBySession);
                         return BuildCancelledResult(session, sw.Elapsed);
                     }
 
@@ -485,8 +473,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                     if (!session.TryAcquireResource(prepared))
                     {
-                        DisposeUnowned(activeHandle, presentation, null, null, null,
-                            presentationOwnedBySession, true, true, true);
+                        DisposeUnowned(activeHandle, presentation, null, null, dependencies,
+                            presentationOwnedBySession, true, true, dependenciesOwnedBySession);
                         return BuildCancelledResult(session, sw.Elapsed);
                     }
 
@@ -494,6 +482,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                     if (!session.TryAcquireResource(presentation))
                     {
+                        DisposeUnowned(activeHandle, null, null, null, dependencies,
+                            true, true, true, dependenciesOwnedBySession);
                         return BuildCancelledResult(session, sw.Elapsed);
                     }
 
@@ -513,7 +503,17 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     if (!IsUsable(session, surfaceHost) || !session.AttachActiveHandle(activeHandle))
                     {
                         DisposeSafely(activeHandle);
+                        DisposeUnowned(null, null, null, null, dependencies,
+                            true, true, true, dependenciesOwnedBySession);
                         return BuildCancelledResult(session, sw.Elapsed);
+                    }
+
+                    // Release the transient dependency bundle once the active preview handle is committed so
+                    // evicted Unity Objects and discovery metadata are not strong-rooted for the session lifetime.
+                    if (!ReferenceEquals(dependencies, PreviewDependencyBundle.Empty))
+                    {
+                        DisposeSafely(dependencies);
+                        dependencies = null;
                     }
 
                     activeHandle = null;
@@ -523,6 +523,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                     var settledState = usedFallback ? PreviewSessionState.DegradedFallback : PreviewSessionState.Active;
                     session.TryTransitionState(settledState);
                     session.ReportProgress(8, TotalPipelineSteps, "Active", provider.Descriptor.DisplayName);
+                    AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(session.CancellationToken);
                     bool deferCompletionToHost = (committedHandle?.DeferCompletionToHost ?? false)
                         || session.IsCompletionDeferredToHost;
                     if (!deferCompletionToHost)

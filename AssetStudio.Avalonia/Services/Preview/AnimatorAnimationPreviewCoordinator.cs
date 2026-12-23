@@ -1442,56 +1442,86 @@ internal sealed class AnimatorAnimationPreviewCoordinator
             filesSnapshot = assetsManager.assetsFileList.ToList();
         }
 
-        foreach (var file in filesSnapshot)
+        if (controllerPathId != 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (file == null)
+            for (int f = 0; f < filesSnapshot.Count; f++)
             {
-                continue;
-            }
-
-            var objectsSnapshot = SnapshotFileObjects(file);
-            for (int i = 0; i < objectsSnapshot.Length; i++)
-            {
-                var obj = objectsSnapshot[i];
-                if (obj == null)
+                cancellationToken.ThrowIfCancellationRequested();
+                var file = filesSnapshot[f];
+                if (file == null)
                 {
                     continue;
                 }
 
-                if (obj.m_PathID == controllerPathId && obj is RuntimeAnimatorController globalController)
+                if (file.TryGetObjectClassId(controllerPathId, out int controllerClassId)
+                    && ClassIDTypeHelper.FromClassId(controllerClassId) is ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController
+                    && file.TryGetObject(controllerPathId, out var existingController)
+                    && existingController is RuntimeAnimatorController globalController)
                 {
                     controllerByPathId = globalController;
                     break;
                 }
+            }
+        }
 
-                if (matchingNameController == null
-                    && obj is AnimatorController acCandidate
-                    && !string.IsNullOrEmpty(acCandidate.m_Name)
-                    && (acCandidate.m_Name.Contains(animName, StringComparison.OrdinalIgnoreCase)
-                        || animName.Contains(acCandidate.m_Name, StringComparison.OrdinalIgnoreCase)))
+        if (controllerByPathId == null && !hasDirectAvatar && avatarPathId != 0)
+        {
+            for (int f = 0; f < filesSnapshot.Count; f++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var file = filesSnapshot[f];
+                if (file == null)
                 {
-                    matchingNameController = acCandidate;
-                    candidateClips = null;
+                    continue;
                 }
 
-                if (matchingNameController == null)
+                if (file.TryGetObjectClassId(avatarPathId, out int avatarClassId)
+                    && ClassIDTypeHelper.FromClassId(avatarClassId) == ClassIDType.Avatar
+                    && file.TryGetObject(avatarPathId, out var existingAvatar)
+                    && existingAvatar is Avatar avCandidate)
                 {
-                    if (!hasDirectAvatar && avatarByPathId == null && obj.m_PathID == avatarPathId && obj is Avatar avCandidate)
+                    avatarByPathId = avCandidate;
+                    break;
+                }
+            }
+        }
+
+        if (controllerByPathId == null)
+        {
+            foreach (var file in filesSnapshot)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (file == null || file.Objects.Count == 0)
+                {
+                    continue;
+                }
+
+                var objectsSnapshot = SnapshotFileObjects(file);
+                for (int i = 0; i < objectsSnapshot.Length; i++)
+                {
+                    var obj = objectsSnapshot[i];
+                    if (obj == null)
                     {
-                        avatarByPathId = avCandidate;
+                        continue;
                     }
-                    else if (obj is AnimationClip clipCandidate)
+
+                    if (matchingNameController == null
+                        && obj is AnimatorController acCandidate
+                        && !string.IsNullOrEmpty(acCandidate.m_Name)
+                        && (acCandidate.m_Name.Contains(animName, StringComparison.OrdinalIgnoreCase)
+                            || animName.Contains(acCandidate.m_Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        matchingNameController = acCandidate;
+                        candidateClips = null;
+                        break;
+                    }
+
+                    if (matchingNameController == null && obj is AnimationClip clipCandidate)
                     {
                         candidateClips ??= new List<AnimationClip>();
                         candidateClips.Add(clipCandidate);
                     }
                 }
-            }
-
-            if (controllerByPathId != null)
-            {
-                break;
             }
         }
 

@@ -984,6 +984,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             var mesh = dependencies.Metadata.TryGetValue("Mesh", out var rawMesh) ? rawMesh as Mesh : null;
 
             string? warning = null;
+            bool meshWasAlreadyProcessed = mesh?.IsDataProcessed ?? false;
             if (mesh != null)
             {
                 try
@@ -1004,7 +1005,8 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             var metadata = new Dictionary<string, object?>(dependencies.Metadata, StringComparer.Ordinal)
             {
                 ["BlendShapes"] = blendShapes,
-                ["Warning"] = warning
+                ["Warning"] = warning,
+                ["MeshWasAlreadyProcessed"] = meshWasAlreadyProcessed
             };
 
             long vertexBytes = (mesh?.m_Vertices?.LongLength ?? 0L) * sizeof(float);
@@ -1047,29 +1049,47 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 initialWeights[i] = blendShapes[i].Weight;
             }
 
+            int boneCount = smr?.m_Bones?.Length ?? 0;
+            int bindPoseCount = mesh?.m_BindPose?.Length ?? 0;
+            int vertexCount = (mesh?.m_Vertices?.Length ?? 0) / 3;
+            int subMeshCount = mesh?.m_SubMeshes?.Length ?? 0;
+
+            bool meshWasAlreadyProcessed = decoded.Metadata.TryGetValue("MeshWasAlreadyProcessed", out var rawProcessed)
+                && rawProcessed is bool wasProcessedFlag
+                && wasProcessedFlag;
             Scene3DPreviewSnapshot? snapshot = null;
             long gpuBytes = 0;
             if (mesh != null && mesh.m_Vertices is { Length: > 0 })
             {
-                var subMeshSurfaces = BuildSubMeshSurfaces(mesh, materials);
-                var part = new UnifiedMeshPartInput
+                try
                 {
-                    Mesh = mesh,
-                    WorldMatrix = NumericsMatrix4x4.Identity,
-                    Name = displayName,
-                    SourceFileName = smr?.assetsFile?.fileName ?? mesh.assetsFile?.fileName ?? string.Empty,
-                    GameObjectPathId = smr?.m_GameObject?.m_PathID ?? 0L,
-                    SubMeshSurfaces = subMeshSurfaces,
-                    InitialBlendShapeWeights = initialWeights
-                };
-
-                snapshot = UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(new[] { part }, displayName);
-                for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)
-                {
-                    var geom = snapshot.UniqueMeshes[i].PreparedGeometry;
-                    if (geom != null)
+                    var subMeshSurfaces = BuildSubMeshSurfaces(mesh, materials);
+                    var part = new UnifiedMeshPartInput
                     {
-                        gpuBytes += (long)geom.InterleavedPosNormUv.Length * sizeof(float) + (long)geom.Indices.Length * sizeof(int);
+                        Mesh = mesh,
+                        WorldMatrix = NumericsMatrix4x4.Identity,
+                        Name = displayName,
+                        SourceFileName = smr?.assetsFile?.fileName ?? mesh.assetsFile?.fileName ?? string.Empty,
+                        GameObjectPathId = smr?.m_GameObject?.m_PathID ?? 0L,
+                        SubMeshSurfaces = subMeshSurfaces,
+                        InitialBlendShapeWeights = initialWeights
+                    };
+
+                    snapshot = UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(new[] { part }, displayName);
+                    for (int i = 0; i < snapshot.UniqueMeshes.Count; i++)
+                    {
+                        var geom = snapshot.UniqueMeshes[i].PreparedGeometry;
+                        if (geom != null)
+                        {
+                            gpuBytes += (long)geom.InterleavedPosNormUv.Length * sizeof(float) + (long)geom.Indices.Length * sizeof(int);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (!meshWasAlreadyProcessed && mesh.CanReleaseProcessedData)
+                    {
+                        mesh.ReleaseProcessedData();
                     }
                 }
             }
@@ -1077,11 +1097,6 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
             {
                 warning = "Resolved Mesh has no vertex data; displaying SkinnedMeshRenderer metadata.";
             }
-
-            int boneCount = smr?.m_Bones?.Length ?? 0;
-            int bindPoseCount = mesh?.m_BindPose?.Length ?? 0;
-            int vertexCount = (mesh?.m_Vertices?.Length ?? 0) / 3;
-            int subMeshCount = mesh?.m_SubMeshes?.Length ?? 0;
 
             var summary = BuildMetadataSummary(
                 displayName,
@@ -1265,19 +1280,34 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
                 warning: null);
 
             Scene3DPreviewSnapshot? rebuiltSnapshot = null;
-            if (handle.Mesh != null && handle.Mesh.m_Vertices is { Length: > 0 })
+            if (handle.Mesh != null)
             {
-                var part = new UnifiedMeshPartInput
+                bool wasProcessed = handle.Mesh.IsDataProcessed;
+                try
                 {
-                    Mesh = handle.Mesh,
-                    WorldMatrix = NumericsMatrix4x4.Identity,
-                    Name = title,
-                    SourceFileName = handle.Renderer?.assetsFile?.fileName ?? string.Empty,
-                    GameObjectPathId = handle.Renderer?.m_GameObject?.m_PathID ?? 0L,
-                    SubMeshSurfaces = BuildSubMeshSurfaces(handle.Mesh, handle.Materials),
-                    InitialBlendShapeWeights = updatedWeights
-                };
-                rebuiltSnapshot = UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(new[] { part }, title);
+                    handle.Mesh.EnsureProcessed();
+                    if (handle.Mesh.m_Vertices is { Length: > 0 })
+                    {
+                        var part = new UnifiedMeshPartInput
+                        {
+                            Mesh = handle.Mesh,
+                            WorldMatrix = NumericsMatrix4x4.Identity,
+                            Name = title,
+                            SourceFileName = handle.Renderer?.assetsFile?.fileName ?? string.Empty,
+                            GameObjectPathId = handle.Renderer?.m_GameObject?.m_PathID ?? 0L,
+                            SubMeshSurfaces = BuildSubMeshSurfaces(handle.Mesh, handle.Materials),
+                            InitialBlendShapeWeights = updatedWeights
+                        };
+                        rebuiltSnapshot = UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(new[] { part }, title);
+                    }
+                }
+                finally
+                {
+                    if (!wasProcessed && handle.Mesh.CanReleaseProcessedData)
+                    {
+                        handle.Mesh.ReleaseProcessedData();
+                    }
+                }
             }
 
             var updatedPayload = new SkinnedMeshPreviewPayload
