@@ -634,7 +634,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase, IDisposable
 
         if (EffectiveScope is CommandPaletteScope.Favorites or CommandPaletteScope.All)
         {
-            RefreshResults(preserveUniqueId: previousUniqueId, fallbackIndex: previousIndex, forceSync: true);
+            RefreshResults(preserveUniqueId: previousUniqueId, fallbackIndex: previousIndex);
         }
 
         StatusText = nowBookmarked
@@ -675,7 +675,22 @@ public sealed class CommandPaletteViewModel : ViewModelBase, IDisposable
         }
 
         var previousIndex = Results.IndexOf(item);
-        RefreshResults(preserveUniqueId: null, fallbackIndex: previousIndex, forceSync: true);
+        if (previousIndex >= 0)
+        {
+            _results.RemoveAt(previousIndex);
+            OnPropertyChanged(nameof(HasNoResults));
+            if (ReferenceEquals(SelectedItem, item))
+            {
+                SelectedItem = _results.Count > 0
+                    ? _results[Math.Clamp(previousIndex, 0, _results.Count - 1)]
+                    : null;
+            }
+        }
+        else
+        {
+            RefreshResults(preserveUniqueId: null, fallbackIndex: 0);
+        }
+
         StatusText = $"Deleted saved filter: {filterName}";
         RequestFocusSearchBox?.Invoke();
         return true;
@@ -683,7 +698,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase, IDisposable
 
     public void RefreshResults()
     {
-        RefreshResults(preserveUniqueId: null, fallbackIndex: 0, forceSync: false);
+        RefreshResults(preserveUniqueId: null, fallbackIndex: 0);
     }
 
     public static int ComputeAdaptiveDebounceMilliseconds(int assetCount)
@@ -1061,7 +1076,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private void RefreshResults(string? preserveUniqueId, int fallbackIndex, bool forceSync)
+    private void RefreshResults(string? preserveUniqueId, int fallbackIndex)
     {
         if (_disposed)
         {
@@ -1073,9 +1088,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase, IDisposable
 
         var trimmedTerm = term.Trim();
         var hasTerm = trimmedTerm.Length > 0;
-        var shouldRunAsync = !forceSync
-            && _uiSyncContext != null
-            && _assetSource is IArenaCommandPaletteScanSource
+        var shouldRunAsync = _uiSyncContext != null
+            && _assetSource is not ListCommandPaletteAssetSource
             && _assetSource.Count > AsyncRefreshAssetThreshold
             && scope is CommandPaletteScope.All or CommandPaletteScope.Assets
             && hasTerm;

@@ -520,8 +520,11 @@ public sealed class WorkspaceCoordinator : IDisposable
                 viewModel.KeyboardShortcuts));
         }
 
-        var modifiedTargets = SnapshotModifiedAssetTargets(_host.SessionModBatchQueue);
-        var assetSource = BuildCommandPaletteAssetSource(modifiedTargets);
+        var batchQueue = _host.SessionModBatchQueue;
+        var lazyModifiedTargets = new Lazy<HashSet<(string FileKey, long PathId)>>(
+            () => SnapshotModifiedAssetTargets(batchQueue),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        var assetSource = BuildCommandPaletteAssetSourceLazy(lazyModifiedTargets);
 
         return includeWorkspaceCommands
             ? new CommandPaletteViewModel(
@@ -977,6 +980,12 @@ public sealed class WorkspaceCoordinator : IDisposable
     public ICommandPaletteAssetSource BuildCommandPaletteAssetSource(HashSet<(string FileKey, long PathId)> modifiedTargets)
     {
         ArgumentNullException.ThrowIfNull(modifiedTargets);
+        return BuildCommandPaletteAssetSourceLazy(new Lazy<HashSet<(string FileKey, long PathId)>>(modifiedTargets));
+    }
+
+    internal ICommandPaletteAssetSource BuildCommandPaletteAssetSourceLazy(Lazy<HashSet<(string FileKey, long PathId)>> lazyModifiedTargets)
+    {
+        ArgumentNullException.ThrowIfNull(lazyModifiedTargets);
 
         var projectIndex = _host.AssetsManager.ProjectIndex;
         if (_host.IsArenaAssetListMode && projectIndex.Count > 0)
@@ -984,40 +993,21 @@ public sealed class WorkspaceCoordinator : IDisposable
             var arena = projectIndex.Arena;
             if (_host.ViewModel.AssetList.TryGetExportableArenaIndicesForPalette(arena, out var subsetSnapshot, out var isFullArenaIdentity))
             {
-                return new ArenaCommandPaletteAssetSource(arena, isFullArenaIdentity ? null : subsetSnapshot, modifiedTargets);
+                return new ArenaCommandPaletteAssetSource(arena, isFullArenaIdentity ? null : subsetSnapshot, lazyModifiedTargets);
             }
 
             var exportableIndices = _host.SnapshotExportableArenaIndices();
-            return new ArenaCommandPaletteAssetSource(arena, exportableIndices, modifiedTargets);
+            return new ArenaCommandPaletteAssetSource(arena, exportableIndices, lazyModifiedTargets);
         }
 
         var eager = _host.EagerExportableAssets;
         if (eager.Count == 0 && projectIndex.Count > 0)
         {
-            return new ArenaCommandPaletteAssetSource(projectIndex.Arena, exportableIndices: null, modifiedTargets);
+            return new ArenaCommandPaletteAssetSource(projectIndex.Arena, exportableIndices: null, lazyModifiedTargets);
         }
 
-        var descriptors = new List<CommandPaletteAssetDescriptor>(eager.Count);
-        for (var i = 0; i < eager.Count; i++)
-        {
-            var item = eager[i];
-            var uniqueId = ResolveCanonicalAssetUniqueId(item);
-            var sourceFile = ResolveAssetSourceFileName(item);
-            descriptors.Add(new CommandPaletteAssetDescriptor
-            {
-                UniqueId = uniqueId,
-                Name = item.Name,
-                TypeName = item.TypeString,
-                AssetType = item.Type,
-                SourceFile = sourceFile,
-                Container = item.Container,
-                PathId = item.PathID,
-                ByteSize = item.FullSize > 0 ? item.FullSize : item.Size,
-                IsModified = IsAssetModified(modifiedTargets, sourceFile, item.PathID)
-            });
-        }
-
-        return new ListCommandPaletteAssetSource(descriptors);
+        var eagerSnapshot = eager is AssetItem[] arr ? arr : eager.ToArray();
+        return new LazyEagerCommandPaletteAssetSource(eagerSnapshot, lazyModifiedTargets);
     }
 
     public IReadOnlyList<CommandPaletteCommandDescriptor> BuildCommandPaletteCommands(string projectKey)
@@ -1763,11 +1753,71 @@ public sealed class WorkspaceCoordinator : IDisposable
         return false;
     }
 
+    private sealed class LazyEagerCommandPaletteAssetSource : ICommandPaletteAssetSource
+    {
+        private readonly AssetItem[] _items;
+        private readonly Lazy<HashSet<(string FileKey, long PathId)>> _lazyModifiedTargets;
+
+        public LazyEagerCommandPaletteAssetSource(
+            AssetItem[] items,
+            Lazy<HashSet<(string FileKey, long PathId)>> lazyModifiedTargets)
+        {
+            _items = items ?? Array.Empty<AssetItem>();
+            _lazyModifiedTargets = lazyModifiedTargets;
+        }
+
+        public int Count => _items.Length;
+        public string GetName(int index) => _items[index].Name ?? string.Empty;
+        public string GetTypeName(int index) => _items[index].TypeString ?? string.Empty;
+        public string GetSourceFile(int index) => ResolveAssetSourceFileName(_items[index]);
+        public string GetContainer(int index) => _items[index].Container ?? string.Empty;
+        public long GetPathId(int index) => _items[index].PathID;
+        public long GetByteSize(int index)
+        {
+            var item = _items[index];
+            return item.FullSize > 0 ? item.FullSize : item.Size;
+        }
+
+        public string GetUniqueId(int index) => ResolveCanonicalAssetUniqueId(_items[index]);
+
+        public bool GetIsModified(int index)
+        {
+            var modifiedTargets = _lazyModifiedTargets.Value;
+            if (modifiedTargets.Count == 0)
+            {
+                return false;
+            }
+
+            var item = _items[index];
+            return IsAssetModified(modifiedTargets, ResolveAssetSourceFileName(item), item.PathID);
+        }
+
+        public CommandPaletteAssetDescriptor Materialize(int index)
+        {
+            var item = _items[index];
+            var sourceFile = ResolveAssetSourceFileName(item);
+            var modifiedTargets = _lazyModifiedTargets.Value;
+            return new CommandPaletteAssetDescriptor
+            {
+                UniqueId = ResolveCanonicalAssetUniqueId(item),
+                Name = item.Name,
+                TypeName = item.TypeString,
+                AssetType = item.Type,
+                SourceFile = sourceFile,
+                Container = item.Container,
+                PathId = item.PathID,
+                ByteSize = item.FullSize > 0 ? item.FullSize : item.Size,
+                IsModified = modifiedTargets.Count > 0 && IsAssetModified(modifiedTargets, sourceFile, item.PathID)
+            };
+        }
+    }
+
     private sealed class ArenaCommandPaletteAssetSource : IArenaCommandPaletteScanSource
     {
         private readonly AssetIndexArena _arena;
         private readonly int[]? _exportableIndices;
-        private readonly HashSet<(string FileKey, long PathId)> _modifiedTargets;
+        private readonly Lazy<HashSet<(string FileKey, long PathId)>> _lazyModifiedTargets;
+        private readonly object _rowCacheLock = new();
         private int _cachedArenaIndex = -1;
         private SourceOriginRecord? _cachedOrigin;
         private string? _cachedUniqueId;
@@ -1781,11 +1831,21 @@ public sealed class WorkspaceCoordinator : IDisposable
             AssetIndexArena arena,
             int[]? exportableIndices,
             HashSet<(string FileKey, long PathId)> modifiedTargets)
+            : this(arena, exportableIndices, new Lazy<HashSet<(string FileKey, long PathId)>>(modifiedTargets))
+        {
+        }
+
+        public ArenaCommandPaletteAssetSource(
+            AssetIndexArena arena,
+            int[]? exportableIndices,
+            Lazy<HashSet<(string FileKey, long PathId)>> lazyModifiedTargets)
         {
             _arena = arena;
             _exportableIndices = exportableIndices is { Length: > 0 } ? exportableIndices : null;
-            _modifiedTargets = modifiedTargets;
+            _lazyModifiedTargets = lazyModifiedTargets;
         }
+
+        private HashSet<(string FileKey, long PathId)> ModifiedTargets => _lazyModifiedTargets.Value;
 
         public int Count => _exportableIndices?.Length ?? _arena.Count;
 
@@ -2523,15 +2583,16 @@ public sealed class WorkspaceCoordinator : IDisposable
                 excludeContainerDirMasks[k] = _arena.BuildContainerDirMatchMaskNormalized(excludeContainerNeedles[k].Chars);
             }
 
+            var modifiedTargets = ModifiedTargets;
             bool requiresFav = advancedSpec.FavoritesOnly || parsed.FavoritesFilter == true;
             bool excludesFav = parsed.FavoritesFilter == false;
             bool requiresMod = advancedSpec.ModifiedOnly || parsed.ModifiedFilter == true;
             bool excludesMod = parsed.ModifiedFilter == false;
             HashSet<long>? modifiedPathIds = null;
-            if (_modifiedTargets.Count > 0)
+            if (modifiedTargets.Count > 0)
             {
-                modifiedPathIds = new HashSet<long>(_modifiedTargets.Count);
-                foreach (var entry in _modifiedTargets)
+                modifiedPathIds = new HashSet<long>(modifiedTargets.Count);
+                foreach (var entry in modifiedTargets)
                 {
                     modifiedPathIds.Add(entry.PathId);
                 }
@@ -2708,7 +2769,7 @@ public sealed class WorkspaceCoordinator : IDisposable
                         || (hasUnresolvedBookmarks && bookmarkedUniqueIds.Contains(uniqueId));
                     var isModified = modifiedPathIds != null
                         && modifiedPathIds.Contains(pathId)
-                        && IsAssetModified(_modifiedTargets, sourceFile, pathId);
+                        && IsAssetModified(modifiedTargets, sourceFile, pathId);
 
                     if (excludesMod && isModified)
                     {
@@ -3010,7 +3071,7 @@ public sealed class WorkspaceCoordinator : IDisposable
             }
         }
 
-        private void EnsureRowMetadata(int arenaIndex)
+        private void EnsureRowMetadataLocked(int arenaIndex)
         {
             if (_cachedArenaIndex == arenaIndex)
             {
@@ -3028,84 +3089,135 @@ public sealed class WorkspaceCoordinator : IDisposable
                 static (view, idx) => (view.GetType(idx), view.GetPathId(idx), view.GetByteSize(idx)));
         }
 
-        private SourceOriginRecord GetOriginCached(int arenaIndex)
+        private SourceOriginRecord GetOriginCachedLocked(int arenaIndex)
         {
-            EnsureRowMetadata(arenaIndex);
+            EnsureRowMetadataLocked(arenaIndex);
             return _cachedOrigin ??= _arena.GetOrigin(arenaIndex);
         }
 
         public string GetName(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            return _cachedName ??= _arena.GetName(arenaIndex);
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                return _cachedName ??= _arena.GetName(arenaIndex);
+            }
         }
 
         public string GetTypeName(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            return AssetItem.GetCachedTypeString(_cachedType);
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                return AssetItem.GetCachedTypeString(_cachedType);
+            }
         }
 
-        public string GetSourceFile(int index) => GetOriginCached(MapIndex(index)).SerializedFileName;
+        public string GetSourceFile(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            lock (_rowCacheLock)
+            {
+                return GetOriginCachedLocked(arenaIndex).SerializedFileName;
+            }
+        }
 
         public string GetContainer(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            return _cachedContainer ??= _arena.GetContainer(arenaIndex);
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                return _cachedContainer ??= _arena.GetContainer(arenaIndex);
+            }
         }
 
         public long GetPathId(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            return _cachedPathId;
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                return _cachedPathId;
+            }
         }
 
         public long GetByteSize(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            return _cachedByteSize;
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                return _cachedByteSize;
+            }
         }
 
         public string GetUniqueId(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            return _cachedUniqueId ??= _arena.GetUniqueId(arenaIndex);
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                return _cachedUniqueId ??= _arena.GetUniqueId(arenaIndex);
+            }
         }
 
         public bool GetIsModified(int index)
         {
-            if (_modifiedTargets.Count == 0)
+            var modifiedTargets = ModifiedTargets;
+            if (modifiedTargets.Count == 0)
             {
                 return false;
             }
 
             var arenaIndex = MapIndex(index);
-            return IsAssetModified(_modifiedTargets, GetOriginCached(arenaIndex).SerializedFileName, _cachedPathId);
+            string sourceFile;
+            long pathId;
+            lock (_rowCacheLock)
+            {
+                sourceFile = GetOriginCachedLocked(arenaIndex).SerializedFileName;
+                pathId = _cachedPathId;
+            }
+
+            return IsAssetModified(modifiedTargets, sourceFile, pathId);
         }
 
         public CommandPaletteAssetDescriptor Materialize(int index)
         {
             var arenaIndex = MapIndex(index);
-            EnsureRowMetadata(arenaIndex);
-            var sourceFile = GetOriginCached(arenaIndex).SerializedFileName;
-            var pathId = _cachedPathId;
+            var modifiedTargets = ModifiedTargets;
+            string uniqueId;
+            string name;
+            string container;
+            string sourceFile;
+            long pathId;
+            long byteSize;
+            ClassIDType type;
+            lock (_rowCacheLock)
+            {
+                EnsureRowMetadataLocked(arenaIndex);
+                sourceFile = GetOriginCachedLocked(arenaIndex).SerializedFileName;
+                pathId = _cachedPathId;
+                byteSize = _cachedByteSize;
+                type = _cachedType;
+                uniqueId = _cachedUniqueId ??= _arena.GetUniqueId(arenaIndex);
+                name = _cachedName ??= _arena.GetName(arenaIndex);
+                container = _cachedContainer ??= _arena.GetContainer(arenaIndex);
+            }
+
             return new CommandPaletteAssetDescriptor
             {
-                UniqueId = _cachedUniqueId ??= _arena.GetUniqueId(arenaIndex),
-                Name = _cachedName ??= _arena.GetName(arenaIndex),
-                TypeName = AssetItem.GetCachedTypeString(_cachedType),
-                AssetType = _cachedType,
+                UniqueId = uniqueId,
+                Name = name,
+                TypeName = AssetItem.GetCachedTypeString(type),
+                AssetType = type,
                 SourceFile = sourceFile,
-                Container = _cachedContainer ??= _arena.GetContainer(arenaIndex),
+                Container = container,
                 PathId = pathId,
-                ByteSize = _cachedByteSize,
-                IsModified = _modifiedTargets.Count > 0 && IsAssetModified(_modifiedTargets, sourceFile, pathId)
+                ByteSize = byteSize,
+                IsModified = modifiedTargets.Count > 0 && IsAssetModified(modifiedTargets, sourceFile, pathId)
             };
         }
     }

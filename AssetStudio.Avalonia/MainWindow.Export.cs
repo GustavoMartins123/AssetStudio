@@ -155,13 +155,24 @@ public partial class MainWindow
                     return;
                 }
 
-                Dispatcher.UIThread.Post(() =>
+                Volatile.Write(ref _uiVirtualizationState.PendingExportLoadingProgress, p);
+                var isTerminal = p >= 100 || p <= 0;
+                if (isTerminal || Interlocked.CompareExchange(ref _uiVirtualizationState.ExportLoadingProgressDispatchPending, 1, 0) == 0)
                 {
-                    if (IsExportSessionCurrent())
+                    if (isTerminal)
                     {
-                        ViewModel.LoadingProgress = p;
+                        Interlocked.Exchange(ref _uiVirtualizationState.ExportLoadingProgressDispatchPending, 1);
                     }
-                });
+
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        Interlocked.Exchange(ref _uiVirtualizationState.ExportLoadingProgressDispatchPending, 0);
+                        if (IsExportSessionCurrent())
+                        {
+                            ViewModel.LoadingProgress = Volatile.Read(ref _uiVirtualizationState.PendingExportLoadingProgress);
+                        }
+                    }, isTerminal ? DispatcherPriority.Normal : DispatcherPriority.Background);
+                }
             },
             PostProgressBarValue = p =>
             {
@@ -170,13 +181,24 @@ public partial class MainWindow
                     return;
                 }
 
-                Dispatcher.UIThread.Post(() =>
+                Volatile.Write(ref _uiVirtualizationState.PendingExportProgressBarValue, p);
+                var isTerminal = p >= 100 || p <= 0;
+                if (isTerminal || Interlocked.CompareExchange(ref _uiVirtualizationState.ExportProgressBarDispatchPending, 1, 0) == 0)
                 {
-                    if (IsExportSessionCurrent() && progressBar != null)
+                    if (isTerminal)
                     {
-                        progressBar.Value = p;
+                        Interlocked.Exchange(ref _uiVirtualizationState.ExportProgressBarDispatchPending, 1);
                     }
-                });
+
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        Interlocked.Exchange(ref _uiVirtualizationState.ExportProgressBarDispatchPending, 0);
+                        if (IsExportSessionCurrent() && progressBar != null)
+                        {
+                            progressBar.Value = Volatile.Read(ref _uiVirtualizationState.PendingExportProgressBarValue);
+                        }
+                    }, isTerminal ? DispatcherPriority.Normal : DispatcherPriority.Background);
+                }
             },
             SetProgressBarValue = v =>
             {
@@ -237,7 +259,8 @@ public partial class MainWindow
                     return null;
                 }
             },
-            SessionCancellationTokenProvider = () => _projectSessionScope?.CancellationToken ?? CancellationToken.None
+            SessionCancellationTokenProvider = () => _projectSessionScope?.CancellationToken ?? CancellationToken.None,
+            GetLoggedErrorCount = () => logger?.ErrorCount ?? 0
         };
         return createdCoordinator;
     }

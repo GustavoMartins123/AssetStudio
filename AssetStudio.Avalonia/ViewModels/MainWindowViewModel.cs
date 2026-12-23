@@ -457,9 +457,11 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewSession.IsDisplayInfoEnabled = Options.DisplayInfo;
 
             IndexingProgress.PropertyChanged += OnIndexingProgressPropertyChanged;
+            IndexingProgress.SnapshotApplied += OnIndexingProgressSnapshotApplied;
             PreviewSession.PropertyChanged += OnPreviewSessionPropertyChanged;
             MeshPreview.PropertyChanged += OnMeshPreviewPropertyChanged;
             Export.PropertyChanged += OnExportPropertyChanged;
+            Export.SnapshotApplied += OnExportSnapshotApplied;
             Options.EnablePreviewChanged += OnOptionsEnablePreviewChanged;
             Options.DisplayInfoChanged += OnOptionsDisplayInfoChanged;
             Options.SpecifyUnityVersionChanged += OnOptionsSpecifyUnityVersionChanged;
@@ -619,7 +621,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ExpandAllMonoBehaviourCommand = new RelayCommand(() => PreviewSession.ExpandAllMonoBehaviourNodes());
             CollapseAllMonoBehaviourCommand = new RelayCommand(() => PreviewSession.CollapseAllMonoBehaviourNodes());
             CopyMonoBehaviourJsonCommand = new AsyncRelayCommand(ExecuteCopyMonoBehaviourJsonAsync,
-                () => !string.IsNullOrEmpty(PreviewSession.MonoBehaviourFullJsonText), onException: HandleCommandException);
+                () => !string.IsNullOrEmpty(PreviewSession.MonoBehaviourFullJsonText) || PreviewSession.HasDeferredMonoBehaviourJson,
+                onException: HandleCommandException);
             NavigateToPPtrCommand = new AsyncRelayCommand<AssetReferenceItem>(
                 ExecuteNavigateToPPtrAsync,
                 canExecute: item => !_disposed && item?.IsNavigable == true,
@@ -1042,6 +1045,7 @@ namespace AssetStudio.Avalonia.ViewModels
             switch (e.PropertyName)
             {
                 case nameof(PreviewSessionViewModel.MonoBehaviourFullJsonText):
+                case nameof(PreviewSessionViewModel.HasDeferredMonoBehaviourJson):
                     CopyMonoBehaviourJsonCommand.NotifyCanExecuteChanged();
                     break;
                 case nameof(PreviewSessionViewModel.ActiveKind):
@@ -1086,6 +1090,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void OnExportPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            var suppressTaskCenterSync = Export.IsApplyingSnapshot;
             switch (e.PropertyName)
             {
                 case nameof(ExportViewModel.IsExporting):
@@ -1096,14 +1101,20 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         LoadingProgress = Export.ProgressPercent;
                     }
-                    SyncExportToTaskCenter();
+                    if (!suppressTaskCenterSync)
+                    {
+                        SyncExportToTaskCenter();
+                    }
                     break;
                 case nameof(ExportViewModel.ProgressPercent):
                     if (Export.IsExporting || Export.Status == ExportOperationStatus.Completed)
                     {
                         LoadingProgress = Export.ProgressPercent;
                     }
-                    SyncExportToTaskCenter();
+                    if (!suppressTaskCenterSync)
+                    {
+                        SyncExportToTaskCenter();
+                    }
                     break;
                 case nameof(ExportViewModel.Status):
                 case nameof(ExportViewModel.IsBusy):
@@ -1111,13 +1122,27 @@ namespace AssetStudio.Avalonia.ViewModels
                 case nameof(ExportViewModel.StatusText):
                 case nameof(ExportViewModel.FailedCount):
                 case nameof(ExportViewModel.LastErrorLogPath):
-                    SyncExportToTaskCenter();
+                    if (!suppressTaskCenterSync)
+                    {
+                        SyncExportToTaskCenter();
+                    }
                     break;
             }
         }
 
+        private void OnExportSnapshotApplied()
+        {
+            if (Export.IsExporting || Export.Status == ExportOperationStatus.Completed)
+            {
+                LoadingProgress = Export.ProgressPercent;
+            }
+
+            SyncExportToTaskCenter();
+        }
+
         private void OnIndexingProgressPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            var suppressTaskCenterSync = IndexingProgress.IsApplyingSnapshot;
             switch (e.PropertyName)
             {
                 case nameof(IndexingProgressViewModel.CanPause):
@@ -1128,7 +1153,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     break;
                 case nameof(IndexingProgressViewModel.CanCancel):
                     IsStopEnabled = IndexingProgress.CanCancel;
-                    SyncIndexingProgressToTaskCenter();
+                    if (!suppressTaskCenterSync)
+                    {
+                        SyncIndexingProgressToTaskCenter();
+                    }
                     break;
                 case nameof(IndexingProgressViewModel.Status):
                 case nameof(IndexingProgressViewModel.IsActive):
@@ -1136,9 +1164,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 case nameof(IndexingProgressViewModel.PrimaryStatusText):
                 case nameof(IndexingProgressViewModel.DetailStatusText):
                 case nameof(IndexingProgressViewModel.CurrentFileName):
-                    SyncIndexingProgressToTaskCenter();
+                    if (!suppressTaskCenterSync)
+                    {
+                        SyncIndexingProgressToTaskCenter();
+                    }
                     break;
             }
+        }
+
+        private void OnIndexingProgressSnapshotApplied()
+        {
+            SyncIndexingProgressToTaskCenter();
         }
 
         private void SyncIndexingProgressToTaskCenter()
@@ -2747,6 +2783,12 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var json = PreviewSession.MonoBehaviourFullJsonText;
+            if (string.IsNullOrEmpty(json) && PreviewSession.HasDeferredMonoBehaviourJson)
+            {
+                var materialized = await PreviewSession.EnsureMonoBehaviourJsonMaterializedAsync();
+                json = materialized.FullText;
+            }
+
             if (!string.IsNullOrEmpty(json) && await _dialogService.CopyTextToClipboardAsync(json))
             {
                 StatusText = "Copied MonoBehaviour JSON to clipboard.";
@@ -3153,9 +3195,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _disposed = true;
             IndexingProgress.PropertyChanged -= OnIndexingProgressPropertyChanged;
+            IndexingProgress.SnapshotApplied -= OnIndexingProgressSnapshotApplied;
             PreviewSession.PropertyChanged -= OnPreviewSessionPropertyChanged;
             MeshPreview.PropertyChanged -= OnMeshPreviewPropertyChanged;
             Export.PropertyChanged -= OnExportPropertyChanged;
+            Export.SnapshotApplied -= OnExportSnapshotApplied;
             Options.EnablePreviewChanged -= OnOptionsEnablePreviewChanged;
             Options.DisplayInfoChanged -= OnOptionsDisplayInfoChanged;
             Options.SpecifyUnityVersionChanged -= OnOptionsSpecifyUnityVersionChanged;

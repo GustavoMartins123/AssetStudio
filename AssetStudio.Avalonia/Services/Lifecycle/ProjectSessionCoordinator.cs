@@ -30,6 +30,40 @@ public sealed class ProjectSessionCoordinator
     private int _projectAutoIndexStarted;
     private string? _pendingStatusText;
     private int _statusUpdatePending;
+    private int _pendingProgressBarValue;
+    private int _progressBarUpdatePending;
+    private readonly object _indexingPanelLock = new();
+    private PendingIndexingSnapshot? _pendingIndexingSnapshot;
+    private int _indexingSnapshotUpdatePending;
+    private PendingHidePanel? _pendingHidePanel;
+    private int _hidePanelUpdatePending;
+    private long _indexingPanelSequence;
+
+    private sealed class PendingHidePanel
+    {
+        public readonly long Sequence;
+        public readonly Action Hide;
+
+        public PendingHidePanel(long sequence, Action hide)
+        {
+            Sequence = sequence;
+            Hide = hide;
+        }
+    }
+
+    private sealed class PendingIndexingSnapshot
+    {
+        public readonly long Sequence;
+        public readonly IndexingProgressSnapshot Snapshot;
+        public readonly Action<IndexingProgressSnapshot> Apply;
+
+        public PendingIndexingSnapshot(long sequence, IndexingProgressSnapshot snapshot, Action<IndexingProgressSnapshot> apply)
+        {
+            Sequence = sequence;
+            Snapshot = snapshot;
+            Apply = apply;
+        }
+    }
 
     public ProjectSessionCoordinator(
         ApplicationScope? applicationScope,
@@ -310,10 +344,22 @@ public sealed class ProjectSessionCoordinator
         ArgumentNullException.ThrowIfNull(computeEffectiveProgress);
         ArgumentNullException.ThrowIfNull(applyProgressOnUi);
 
-        _uiDispatcher.Post(() =>
+        Volatile.Write(ref _pendingProgressBarValue, value);
+        var isTerminal = value >= 100 || value <= 0;
+        if (isTerminal || Interlocked.CompareExchange(ref _progressBarUpdatePending, 1, 0) == 0)
         {
-            applyProgressOnUi(isExporting() ? value : computeEffectiveProgress(value));
-        }, UiDispatchPriority.Normal);
+            if (isTerminal)
+            {
+                Interlocked.Exchange(ref _progressBarUpdatePending, 1);
+            }
+
+            _uiDispatcher.Post(() =>
+            {
+                Interlocked.Exchange(ref _progressBarUpdatePending, 0);
+                var latestValue = Volatile.Read(ref _pendingProgressBarValue);
+                applyProgressOnUi(isExporting() ? latestValue : computeEffectiveProgress(latestValue));
+            }, isTerminal ? UiDispatchPriority.Normal : UiDispatchPriority.Background);
+        }
     }
 
     public void PostIndexingProgressSnapshot(
@@ -322,26 +368,115 @@ public sealed class ProjectSessionCoordinator
     {
         ArgumentNullException.ThrowIfNull(applySnapshotOnUi);
 
-        if (!_uiDispatcher.CheckAccess())
+        var isTerminal = snapshot.Status is IndexingStatus.Completed
+            or IndexingStatus.Cancelled
+            or IndexingStatus.Failed
+            or IndexingStatus.Idle;
+
+        if (_uiDispatcher.CheckAccess())
         {
-            _uiDispatcher.Post(() => applySnapshotOnUi(snapshot), UiDispatchPriority.Normal);
+            lock (_indexingPanelLock)
+            {
+                _indexingPanelSequence++;
+                _pendingHidePanel = null;
+                _pendingIndexingSnapshot = null;
+            }
+
+            applySnapshotOnUi(snapshot);
             return;
         }
 
-        applySnapshotOnUi(snapshot);
+        bool shouldPost;
+        lock (_indexingPanelLock)
+        {
+            var sequence = ++_indexingPanelSequence;
+            _pendingHidePanel = null;
+            _pendingIndexingSnapshot = new PendingIndexingSnapshot(sequence, snapshot, applySnapshotOnUi);
+            if (isTerminal || _indexingSnapshotUpdatePending == 0)
+            {
+                _indexingSnapshotUpdatePending = 1;
+                shouldPost = true;
+            }
+            else
+            {
+                shouldPost = false;
+            }
+        }
+
+        if (shouldPost)
+        {
+            _uiDispatcher.Post(() =>
+            {
+                PendingIndexingSnapshot? pending;
+                lock (_indexingPanelLock)
+                {
+                    _indexingSnapshotUpdatePending = 0;
+                    pending = _pendingIndexingSnapshot;
+                    _pendingIndexingSnapshot = null;
+                    if (pending != null && pending.Sequence < _indexingPanelSequence)
+                    {
+                        pending = null;
+                    }
+                }
+
+                pending?.Apply(pending.Snapshot);
+            }, isTerminal ? UiDispatchPriority.Normal : UiDispatchPriority.Background);
+        }
     }
 
     public void PostHideIndexingProgressPanel(Action hidePanelOnUi)
     {
         ArgumentNullException.ThrowIfNull(hidePanelOnUi);
 
-        if (!_uiDispatcher.CheckAccess())
+        if (_uiDispatcher.CheckAccess())
         {
-            _uiDispatcher.Post(hidePanelOnUi, UiDispatchPriority.Normal);
+            lock (_indexingPanelLock)
+            {
+                _indexingPanelSequence++;
+                _pendingIndexingSnapshot = null;
+                _pendingHidePanel = null;
+            }
+
+            hidePanelOnUi();
             return;
         }
 
-        hidePanelOnUi();
+        bool shouldPost;
+        lock (_indexingPanelLock)
+        {
+            var sequence = ++_indexingPanelSequence;
+            _pendingIndexingSnapshot = null;
+            _pendingHidePanel = new PendingHidePanel(sequence, hidePanelOnUi);
+            if (_hidePanelUpdatePending == 0)
+            {
+                _hidePanelUpdatePending = 1;
+                shouldPost = true;
+            }
+            else
+            {
+                shouldPost = false;
+            }
+        }
+
+        if (shouldPost)
+        {
+            _uiDispatcher.Post(() =>
+            {
+                PendingHidePanel? pending;
+                lock (_indexingPanelLock)
+                {
+                    _hidePanelUpdatePending = 0;
+                    pending = _pendingHidePanel;
+                    _pendingHidePanel = null;
+                    if (pending != null && pending.Sequence < _indexingPanelSequence)
+                    {
+                        pending = null;
+                    }
+                }
+
+                pending?.Hide();
+            }, UiDispatchPriority.Background);
+        }
     }
 
     public void PrioritizeUserInteraction(int milliseconds = DefaultUserInteractionPriorityMilliseconds)

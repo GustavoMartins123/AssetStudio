@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 
@@ -28,6 +29,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class UnreadableFilesViewModel : ViewModelBase
     {
+        private const int AsyncPublishThreshold = 256;
         private static readonly StringComparer PathComparer =
             OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
@@ -37,6 +39,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly AsyncRelayCommand _copyCommand;
         private readonly RelayCommand _closeCommand;
         private string? _rootFolder;
+        private long _publishGeneration;
         private IReadOnlyList<UnreadableFileEntry> _entries = Array.Empty<UnreadableFileEntry>();
         private IReadOnlyList<AssetDiagnostic> _publishedFailures = Array.Empty<AssetDiagnostic>();
 
@@ -75,6 +78,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void BeginLoad(string? rootFolder)
         {
+            Interlocked.Increment(ref _publishGeneration);
             lock (_pendingLock)
             {
                 _pending.Clear();
@@ -102,6 +106,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void Publish()
         {
+            var generation = Interlocked.Increment(ref _publishGeneration);
             string? rootFolder;
             AssetDiagnostic[] failures;
             lock (_pendingLock)
@@ -110,12 +115,51 @@ namespace AssetStudio.Avalonia.ViewModels
                 failures = _pending.Values.ToArray();
             }
 
-            var entries = failures
-                .Select(d => new UnreadableFileEntry(d.FilePath!, DisplayPathFor(d.FilePath!, rootFolder), ReasonFor(d.Code), d.Message))
-                .OrderBy(static e => e.DisplayPath, PathComparer)
-                .ToArray();
+            var syncContext = SynchronizationContext.Current;
+            if (failures.Length >= AsyncPublishThreshold && syncContext != null)
+            {
+                _ = Task.Run(() =>
+                {
+                    var sorted = BuildSortedEntries(failures, rootFolder);
+                    if (generation != Volatile.Read(ref _publishGeneration))
+                    {
+                        return;
+                    }
+
+                    syncContext.Post(_ =>
+                    {
+                        if (generation != Volatile.Read(ref _publishGeneration))
+                        {
+                            return;
+                        }
+
+                        _publishedFailures = failures;
+                        SetEntries(sorted);
+                    }, null);
+                });
+                return;
+            }
+
+            var entries = BuildSortedEntries(failures, rootFolder);
             _publishedFailures = failures;
             SetEntries(entries);
+        }
+
+        private static UnreadableFileEntry[] BuildSortedEntries(AssetDiagnostic[] failures, string? rootFolder)
+        {
+            var entries = new UnreadableFileEntry[failures.Length];
+            for (var i = 0; i < failures.Length; i++)
+            {
+                var d = failures[i];
+                entries[i] = new UnreadableFileEntry(
+                    d.FilePath!,
+                    DisplayPathFor(d.FilePath!, rootFolder),
+                    ReasonFor(d.Code),
+                    d.Message);
+            }
+
+            Array.Sort(entries, static (a, b) => PathComparer.Compare(a.DisplayPath, b.DisplayPath));
+            return entries;
         }
 
         public string BuildListText()

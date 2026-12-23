@@ -177,7 +177,14 @@
                              ItemsSource="{Binding Results}"
                              SelectedItem="{Binding SelectedResult, Mode=TwoWay}"
                              Background="Transparent"
-                             BorderThickness="0">
+                             BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto">
+                        <ListBox.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <VirtualizingStackPanel />
+                            </ItemsPanelTemplate>
+                        </ListBox.ItemsPanel>
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="vm:GlobalSearchResultItem" x:CompileBindings="True">
                                 <Grid ColumnDefinitions="115,200,190,150,*" ColumnSpacing="8" Margin="2,2">
@@ -238,6 +245,10 @@
                        TextTrimming="CharacterEllipsis"
                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                <Button Content="Load More"
+                        MinWidth="88"
+                        IsVisible="{Binding CanLoadMore}"
+                        Command="{Binding LoadMoreCommand}" />
                 <Button Content="Find Usages"
                         MinWidth="96"
                         Command="{Binding InspectSelectedUsageCommand}" />

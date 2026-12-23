@@ -388,6 +388,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 
     private volatile MemoryBudgetTracker? _budgetTracker;
     private long _nextSequence;
+    private long _revision;
     private int _consecutiveInteractiveDequeues;
     private int _workersStarted;
     private Task[]? _workerTasks;
@@ -410,6 +411,8 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
     }
 
     public event Action<TaskCenterChangeEvent>? TaskChanged;
+
+    public long Revision => Volatile.Read(ref _revision);
 
     public int MaxConcurrency => _maxConcurrency;
 
@@ -952,11 +955,14 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         }
     }
 
-    public IReadOnlyList<TaskCenterEntry> GetSnapshot()
+    public IReadOnlyList<TaskCenterEntry> GetSnapshot() => GetSnapshotWithRevision(out _);
+
+    internal IReadOnlyList<TaskCenterEntry> GetSnapshotWithRevision(out long revision)
     {
         var nowTimestamp = Stopwatch.GetTimestamp();
         lock (_syncRoot)
         {
+            revision = Volatile.Read(ref _revision);
             var result = new TaskCenterEntry[_orderedRecords.Count];
             for (var i = 0; i < _orderedRecords.Count; i++)
             {
@@ -967,16 +973,25 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         }
     }
 
-    public IReadOnlyList<TaskCenterEntry> GetSessionSnapshot(string sessionId)
+    public IReadOnlyList<TaskCenterEntry> GetSessionSnapshot(string sessionId) =>
+        GetSessionSnapshotWithRevision(sessionId, out _);
+
+    internal IReadOnlyList<TaskCenterEntry> GetSessionSnapshotWithRevision(string sessionId, out long revision)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
+            lock (_syncRoot)
+            {
+                revision = Volatile.Read(ref _revision);
+            }
+
             return Array.Empty<TaskCenterEntry>();
         }
 
         var nowTimestamp = Stopwatch.GetTimestamp();
         lock (_syncRoot)
         {
+            revision = Volatile.Read(ref _revision);
             var matches = new List<TaskCenterEntry>();
             for (var i = 0; i < _orderedRecords.Count; i++)
             {
@@ -1900,6 +1915,8 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                     {
                         cancelQueuedCallbacks.Add(record.CancelQueuedCompletion);
                     }
+
+                    Interlocked.Increment(ref _revision);
                 }
 
                 ScrubRecordReferencesLocked(record);
@@ -2738,6 +2755,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 return false;
             }
 
+            Interlocked.Increment(ref _revision);
             _pendingNotifications.Enqueue(new TaskCenterChangeEvent(taskId, kind, isHighPriority));
             if (_isDispatchingNotifications)
             {

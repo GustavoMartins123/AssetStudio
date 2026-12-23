@@ -50,6 +50,7 @@ public sealed class ExportCoordinator
     internal Func<ExecutionContextToken>? CaptureExportExecutionToken { get; set; }
     internal Func<OperationDescriptor, OperationScope?>? BeginOperationScope { get; set; }
     internal Func<CancellationToken>? SessionCancellationTokenProvider { get; set; }
+    internal Func<int>? GetLoggedErrorCount { get; set; }
     internal ExecutionContextToken CurrentExportExecutionToken => _activeExportToken.Value;
 
     public ExportPreparationService Preparation => _preparation;
@@ -58,7 +59,7 @@ public sealed class ExportCoordinator
 
     private int GetHostLoggedErrorCount()
     {
-        return _host.GetLoggedErrors()?.Length ?? 0;
+        return GetLoggedErrorCount?.Invoke() ?? _host.GetLoggedErrors()?.Length ?? 0;
     }
 
     private ExecutionContextToken EnterExportInvocationToken(out ExecutionContextToken previousToken)
@@ -214,28 +215,28 @@ public sealed class ExportCoordinator
     {
         return _host.GetIsArenaAssetListMode()
             ? ExportArenaAssetsAsync(_host.SnapshotExportableArenaIndices(), mode)
-            : ExportAssetsAsync(_host.GetEagerExportableAssets().ToList(), mode);
+            : ExportAssetsCoreAsync(_host.GetEagerExportableAssets(), mode);
     }
 
     public Task ExportFilteredAssetsAsync(ExportMode mode)
     {
         return _host.GetIsArenaAssetListMode()
             ? ExportArenaAssetsAsync(_host.SnapshotVisibleArenaIndices(), mode)
-            : ExportAssetsAsync(_host.GetEagerVisibleAssets().ToList(), mode);
+            : ExportAssetsCoreAsync(_host.GetEagerVisibleAssets(), mode);
     }
 
     public Task ExportAllAssetsListAsync()
     {
         return _host.GetIsArenaAssetListMode()
             ? ExportArenaAssetsListAsync(_host.SnapshotExportableArenaIndices())
-            : ExportAssetsListAsync(_host.GetEagerExportableAssets().ToList());
+            : ExportAssetsListCoreAsync(_host.GetEagerExportableAssets());
     }
 
     public Task ExportFilteredAssetsListAsync()
     {
         return _host.GetIsArenaAssetListMode()
             ? ExportArenaAssetsListAsync(_host.SnapshotVisibleArenaIndices())
-            : ExportAssetsListAsync(_host.GetEagerVisibleAssets().ToList());
+            : ExportAssetsListCoreAsync(_host.GetEagerVisibleAssets());
     }
 
     public async Task ExportArenaAssetsListAsync(int[] arenaIndices)
@@ -566,7 +567,10 @@ public sealed class ExportCoordinator
         }
     }
 
-    public async Task ExportAssetsListAsync(List<AssetItem> toExport)
+    public Task ExportAssetsListAsync(List<AssetItem> toExport)
+        => ExportAssetsListCoreAsync(toExport);
+
+    private async Task ExportAssetsListCoreAsync(IReadOnlyList<AssetItem> toExport)
     {
         var validation = _validation.ValidateAssetListForXml(toExport);
         if (!validation.IsValid)
@@ -702,11 +706,14 @@ public sealed class ExportCoordinator
         await ExportAssetsListAsync(items);
     }
 
-    public async Task ExportAssetsAsync(List<AssetItem> toExport, ExportMode mode)
-    {
-        toExport = ExportPreparationService.FilterAndOrderAssetsForExport(toExport, mode);
+    public Task ExportAssetsAsync(List<AssetItem> toExport, ExportMode mode)
+        => ExportAssetsCoreAsync(toExport, mode);
 
-        var validation = _validation.ValidateExportableAssets(toExport);
+    private async Task ExportAssetsCoreAsync(IReadOnlyList<AssetItem> toExport, ExportMode mode)
+    {
+        IReadOnlyList<AssetItem> orderedToExport = ExportPreparationService.FilterAndOrderAssetsForExport(toExport, mode);
+
+        var validation = _validation.ValidateExportableAssets(orderedToExport);
         if (!validation.IsValid)
         {
             _host.StatusUpdate(validation.Message!);
@@ -714,7 +721,7 @@ public sealed class ExportCoordinator
         }
 
         var assemblyLoader = _host.GetAssemblyLoader();
-        if (ExportPreparationService.NeedsAssemblyLoader(mode, toExport, assemblyLoader?.Loaded ?? true))
+        if (ExportPreparationService.NeedsAssemblyLoader(mode, orderedToExport, assemblyLoader?.Loaded ?? true))
         {
             await _host.EnsureAssemblyLoaderReadyAsync();
         }
@@ -727,7 +734,7 @@ public sealed class ExportCoordinator
 
         _host.SaveExportFolder(savePath!);
 
-        int total = toExport.Count;
+        int total = orderedToExport.Count;
         BulkExportSummary summary = default;
         var exportState = _host.GetExportState();
         var capturedToken = EnterExportInvocationToken(out var previousToken);
@@ -764,13 +771,13 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
-                var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: savePath, toExport, out var allSourceFilesLocked);
+                var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: savePath, orderedToExport, out var allSourceFilesLocked);
                 using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
                     .ConfigureAwait(false);
                 using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
 
                 summary = ExportAssetsBatchCoreInternal(
-                    toExport,
+                    orderedToExport,
                     mode,
                     savePath!,
                     _host.PostLoadingProgress,

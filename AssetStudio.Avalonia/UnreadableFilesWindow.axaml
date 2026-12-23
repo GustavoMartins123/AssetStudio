@@ -30,7 +30,13 @@
                 CornerRadius="4">
             <ListBox x:Name="UnreadableFilesList"
                      ItemsSource="{Binding Entries}"
-                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto">
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
                 <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="vm:UnreadableFileEntry">
                         <StackPanel Spacing="2" Margin="0,2">

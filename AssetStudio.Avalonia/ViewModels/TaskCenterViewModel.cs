@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
@@ -193,6 +194,9 @@ public sealed class TaskCenterItemViewModel : ViewModelBase
     public bool IsFailed => _state == TaskCenterState.Failed;
 
     public void UpdateFrom(TaskCenterEntry entry, LocalizationService localization)
+        => UpdateFrom(entry, localization, updateElapsed: true);
+
+    public void UpdateFrom(TaskCenterEntry entry, LocalizationService localization, bool updateElapsed)
     {
         Category = entry.Category;
         CategoryLabel = localization.GetString($"TaskCenter.Category.{entry.Category}");
@@ -208,7 +212,10 @@ public sealed class TaskCenterItemViewModel : ViewModelBase
         CreatedUtc = entry.CreatedUtc;
         StartedUtc = entry.StartedUtc;
         FinishedUtc = entry.FinishedUtc;
-        ElapsedText = FormatElapsed(entry.Elapsed, localization.CurrentCulture);
+        if (updateElapsed)
+        {
+            ElapsedText = FormatElapsed(entry.Elapsed, localization.CurrentCulture);
+        }
         ErrorSummary = entry.ErrorSummary;
         DiagnosticDetail = entry.DiagnosticDetail;
         CanCancel = entry.CanCancel;
@@ -253,12 +260,25 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
     private readonly object _uiSyncLock = new();
     private readonly object _timerLock = new();
     private readonly Dictionary<string, TaskCenterItemViewModel> _itemsById = new(StringComparer.Ordinal);
+    private readonly BulkObservableCollection<TaskCenterItemViewModel> _tasks;
+    private readonly BulkObservableCollection<TaskCenterItemViewModel> _activeTasks;
+    private readonly BulkObservableCollection<TaskCenterItemViewModel> _historyTasks;
 
     private Timer? _trailingFlushTimer;
     private int _trailingFlushScheduled;
     private long _lastSyncTicks;
+    private long _lastSyncedRevision = -1;
+    private string? _lastFilterSessionId;
+    private string? _lastFilterProjectKey;
+    private bool _collectionsDirty = true;
+    private bool _activeTasksObserved;
+    private bool _historyTasksObserved;
+    private bool _activeTasksDirty = true;
+    private bool _historyTasksDirty = true;
+    private bool _syncTasksWhileClosed;
     private int _syncQueued;
     private int _resyncRequested;
+    private int _forceFullSyncRequested;
     private int _pendingProgressUpdate;
     private int _uiRefreshCount;
     private string? _sessionIdFilter;
@@ -270,6 +290,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
     private int _runningTaskCount;
     private int _completedTaskCount;
     private int _failedTaskCount;
+    private int _historyTaskCount;
     private int _totalTaskCount;
     private int _cancellableActiveCount;
     private double _overallProgressPercent;
@@ -294,9 +315,9 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         _clockTicksProvider = clockTicksProvider ?? (static () => Environment.TickCount64);
         _lastSyncTicks = _clockTicksProvider() - _throttleMs - 1;
 
-        Tasks = new ObservableCollection<TaskCenterItemViewModel>();
-        ActiveTasks = new ObservableCollection<TaskCenterItemViewModel>();
-        HistoryTasks = new ObservableCollection<TaskCenterItemViewModel>();
+        _tasks = new BulkObservableCollection<TaskCenterItemViewModel>();
+        _activeTasks = new BulkObservableCollection<TaskCenterItemViewModel>();
+        _historyTasks = new BulkObservableCollection<TaskCenterItemViewModel>();
 
         TogglePanelCommand = new RelayCommand(() => IsPanelOpen = !IsPanelOpen);
         OpenPanelCommand = new RelayCommand(() => IsPanelOpen = true);
@@ -323,16 +344,32 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         _service.TaskChanged += OnServiceTaskChanged;
         _localization.CultureChanged += OnLocalizationCultureChanged;
 
-        SyncFromServiceOnUi();
+        SyncFromServiceOnUi(forceFullCollectionSync: _throttleMs == 0);
     }
 
     public event Action<bool>? PanelOpenChanged;
 
     public TaskCenterService Service => _service;
 
-    public ObservableCollection<TaskCenterItemViewModel> Tasks { get; }
-    public ObservableCollection<TaskCenterItemViewModel> ActiveTasks { get; }
-    public ObservableCollection<TaskCenterItemViewModel> HistoryTasks { get; }
+    public ObservableCollection<TaskCenterItemViewModel> Tasks => _tasks;
+
+    public ObservableCollection<TaskCenterItemViewModel> ActiveTasks
+    {
+        get
+        {
+            EnsureSubCollectionSynced(ref _activeTasksObserved, ref _activeTasksDirty, _activeTasks, isActive: true);
+            return _activeTasks;
+        }
+    }
+
+    public ObservableCollection<TaskCenterItemViewModel> HistoryTasks
+    {
+        get
+        {
+            EnsureSubCollectionSynced(ref _historyTasksObserved, ref _historyTasksDirty, _historyTasks, isActive: false);
+            return _historyTasks;
+        }
+    }
 
     public RelayCommand TogglePanelCommand { get; }
     public RelayCommand OpenPanelCommand { get; }
@@ -429,7 +466,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
     public bool HasActiveTasks => _activeTaskCount > 0;
     public bool HasFailedTasks => _failedTaskCount > 0;
-    public bool HasHistoryTasks => HistoryTasks.Count > 0;
+    public bool HasHistoryTasks => _historyTaskCount > 0;
     public bool HasAnyTasks => _totalTaskCount > 0;
     public bool IsEmpty => _totalTaskCount == 0;
 
@@ -452,6 +489,12 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         {
             if (SetProperty(ref _isPanelOpen, value))
             {
+                _syncTasksWhileClosed = false;
+                if (value && Volatile.Read(ref _disposed) == 0)
+                {
+                    ScheduleUiSync(forceImmediate: true, forceFullCollectionSync: true);
+                }
+
                 PanelOpenChanged?.Invoke(value);
             }
         }
@@ -482,7 +525,12 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        ScheduleUiSync(forceImmediate: true);
+        if (!_isPanelOpen)
+        {
+            _syncTasksWhileClosed = true;
+        }
+
+        ScheduleUiSync(forceImmediate: true, forceFullCollectionSync: true);
     }
 
     public void Dispose()
@@ -512,9 +560,12 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             lock (_uiSyncLock)
             {
                 _itemsById.Clear();
-                Tasks.Clear();
-                ActiveTasks.Clear();
-                HistoryTasks.Clear();
+                _tasks.ReplaceAll(Array.Empty<TaskCenterItemViewModel>());
+                _activeTasks.ReplaceAll(Array.Empty<TaskCenterItemViewModel>());
+                _historyTasks.ReplaceAll(Array.Empty<TaskCenterItemViewModel>());
+                _collectionsDirty = false;
+                _activeTasksDirty = false;
+                _historyTasksDirty = false;
             }
 
             CopyDiagnosticsCommand.NotifyCanExecuteChanged();
@@ -533,15 +584,15 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        if (change.IsHighPriority)
+        if (_throttleMs == 0)
         {
-            ScheduleUiSync(forceImmediate: true);
+            ScheduleUiSync(forceImmediate: true, forceFullCollectionSync: true);
             return;
         }
 
         var now = _clockTicksProvider();
         var prev = Interlocked.Read(ref _lastSyncTicks);
-        if (_throttleMs > 0 && now - prev < _throttleMs)
+        if (now - prev < _throttleMs)
         {
             Volatile.Write(ref _pendingProgressUpdate, 1);
             var remainingMs = Math.Max(1, _throttleMs - (int)Math.Min(_throttleMs, Math.Max(0, now - prev)));
@@ -556,7 +607,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        ScheduleUiSync(forceImmediate: false);
+        ScheduleUiSync(forceImmediate: false, forceFullCollectionSync: false);
     }
 
     private void EnsureTrailingFlushScheduled(int delayMs)
@@ -601,11 +652,16 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         ScheduleUiSync(forceImmediate: true);
     }
 
-    private void ScheduleUiSync(bool forceImmediate)
+    private void ScheduleUiSync(bool forceImmediate, bool forceFullCollectionSync = false)
     {
         if (forceImmediate)
         {
             Interlocked.Exchange(ref _lastSyncTicks, _clockTicksProvider());
+        }
+
+        if (forceFullCollectionSync)
+        {
+            Volatile.Write(ref _forceFullSyncRequested, 1);
         }
 
         Volatile.Write(ref _pendingProgressUpdate, 0);
@@ -621,7 +677,8 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             {
                 while (Volatile.Read(ref _disposed) == 0 && Interlocked.Exchange(ref _resyncRequested, 0) != 0)
                 {
-                    SyncFromServiceOnUi();
+                    var fullSync = Interlocked.Exchange(ref _forceFullSyncRequested, 0) != 0;
+                    SyncFromServiceOnUi(forceFullCollectionSync: fullSync);
                 }
             }
             finally
@@ -631,12 +688,52 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
             if (Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _resyncRequested) != 0)
             {
-                ScheduleUiSync(forceImmediate: false);
+                ScheduleUiSync(forceImmediate: false, forceFullCollectionSync: Volatile.Read(ref _forceFullSyncRequested) != 0);
             }
         });
     }
 
-    private void SyncFromServiceOnUi()
+    private void EnsureSubCollectionSynced(
+        ref bool observed,
+        ref bool dirty,
+        BulkObservableCollection<TaskCenterItemViewModel> target,
+        bool isActive)
+    {
+        lock (_uiSyncLock)
+        {
+            observed = true;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (_collectionsDirty)
+            {
+                SyncFromServiceOnUi(forceFullCollectionSync: true);
+                return;
+            }
+
+            if (!dirty)
+            {
+                return;
+            }
+
+            var desired = new List<TaskCenterItemViewModel>();
+            for (var i = 0; i < _tasks.Count; i++)
+            {
+                var item = _tasks[i];
+                if (item.IsActive == isActive)
+                {
+                    desired.Add(item);
+                }
+            }
+
+            ReconcileCollection(target, desired);
+            dirty = false;
+        }
+    }
+
+    private void SyncFromServiceOnUi(bool forceFullCollectionSync)
     {
         lock (_uiSyncLock)
         {
@@ -645,113 +742,210 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            Interlocked.Increment(ref _uiRefreshCount);
-
             var sessionFilter = _sessionIdFilter;
             var projectFilter = _projectKeyFilter;
+            var shouldReconcileCollections = _isPanelOpen || _syncTasksWhileClosed || _throttleMs == 0 || forceFullCollectionSync;
+            var filtersUnchanged = string.Equals(sessionFilter, _lastFilterSessionId, StringComparison.Ordinal)
+                && string.Equals(projectFilter, _lastFilterProjectKey, StringComparison.Ordinal);
+
+            if (!forceFullCollectionSync && filtersUnchanged && _service.Revision == _lastSyncedRevision && (!shouldReconcileCollections || !_collectionsDirty))
+            {
+                return;
+            }
+
             var rawSnapshot = sessionFilter != null
-                ? _service.GetSessionSnapshot(sessionFilter)
-                : _service.GetSnapshot();
+                ? _service.GetSessionSnapshotWithRevision(sessionFilter, out var revision)
+                : _service.GetSnapshotWithRevision(out revision);
+
+            if (!forceFullCollectionSync && filtersUnchanged && revision == _lastSyncedRevision && (!shouldReconcileCollections || !_collectionsDirty))
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _uiRefreshCount);
+
             var snapshot = projectFilter != null
                 ? FilterByProject(rawSnapshot, projectFilter)
                 : rawSnapshot;
-            var liveIds = new HashSet<string>(snapshot.Count, StringComparer.Ordinal);
 
             var activeCount = 0;
             var queuedCount = 0;
             var runningCount = 0;
             var completedCount = 0;
             var failedCount = 0;
+            var historyCount = 0;
             var cancellableActiveCount = 0;
             double determinateSum = 0.0;
             var determinateCount = 0;
             var anyIndeterminateActive = false;
 
-            // Display newest entries first while mutating existing ViewModels in-place.
-            var desiredOrder = new List<TaskCenterItemViewModel>(snapshot.Count);
-            var desiredActive = new List<TaskCenterItemViewModel>();
-            var desiredHistory = new List<TaskCenterItemViewModel>();
-
-            for (var i = snapshot.Count - 1; i >= 0; i--)
+            if (!shouldReconcileCollections)
             {
-                var entry = snapshot[i];
-                liveIds.Add(entry.Id);
-
-                if (!_itemsById.TryGetValue(entry.Id, out var vm))
+                for (var i = snapshot.Count - 1; i >= 0; i--)
                 {
-                    vm = new TaskCenterItemViewModel(entry, _localization, id => _service.CancelTask(id));
-                    _itemsById[entry.Id] = vm;
-                }
-                else
-                {
-                    vm.UpdateFrom(entry, _localization);
-                }
-
-                desiredOrder.Add(vm);
-
-                if (entry.IsActive)
-                {
-                    activeCount++;
-                    desiredActive.Add(vm);
-                    if (entry.State == TaskCenterState.Queued)
+                    var entry = snapshot[i];
+                    if (entry.IsActive)
                     {
-                        queuedCount++;
+                        activeCount++;
+                        if (entry.State == TaskCenterState.Queued)
+                        {
+                            queuedCount++;
+                        }
+                        else
+                        {
+                            runningCount++;
+                        }
+
+                        if (entry.CanCancel)
+                        {
+                            cancellableActiveCount++;
+                        }
+
+                        if (entry.ProgressPercent.HasValue)
+                        {
+                            determinateSum += entry.ProgressPercent.Value;
+                            determinateCount++;
+                        }
+                        else
+                        {
+                            anyIndeterminateActive = true;
+                        }
                     }
                     else
                     {
-                        runningCount++;
+                        historyCount++;
+                        if (entry.State == TaskCenterState.Completed)
+                        {
+                            completedCount++;
+                        }
+                        else if (entry.State == TaskCenterState.Failed)
+                        {
+                            failedCount++;
+                        }
                     }
+                }
 
-                    if (entry.CanCancel)
-                    {
-                        cancellableActiveCount++;
-                    }
+                _collectionsDirty = true;
+                _activeTasksDirty = true;
+                _historyTasksDirty = true;
+            }
+            else
+            {
+                var liveIds = new HashSet<string>(snapshot.Count, StringComparer.Ordinal);
+                var desiredOrder = new List<TaskCenterItemViewModel>(snapshot.Count);
+                var buildActive = _activeTasksObserved;
+                var buildHistory = _historyTasksObserved;
+                var desiredActive = buildActive ? new List<TaskCenterItemViewModel>() : null;
+                var desiredHistory = buildHistory ? new List<TaskCenterItemViewModel>() : null;
+                var updateElapsed = _isPanelOpen;
 
-                    if (entry.ProgressPercent.HasValue)
+                for (var i = snapshot.Count - 1; i >= 0; i--)
+                {
+                    var entry = snapshot[i];
+                    liveIds.Add(entry.Id);
+
+                    if (!_itemsById.TryGetValue(entry.Id, out var vm))
                     {
-                        determinateSum += entry.ProgressPercent.Value;
-                        determinateCount++;
+                        vm = new TaskCenterItemViewModel(entry, _localization, id => _service.CancelTask(id));
+                        _itemsById[entry.Id] = vm;
                     }
                     else
                     {
-                        anyIndeterminateActive = true;
+                        vm.UpdateFrom(entry, _localization, updateElapsed);
                     }
+
+                    desiredOrder.Add(vm);
+
+                    if (entry.IsActive)
+                    {
+                        activeCount++;
+                        desiredActive?.Add(vm);
+                        if (entry.State == TaskCenterState.Queued)
+                        {
+                            queuedCount++;
+                        }
+                        else
+                        {
+                            runningCount++;
+                        }
+
+                        if (entry.CanCancel)
+                        {
+                            cancellableActiveCount++;
+                        }
+
+                        if (entry.ProgressPercent.HasValue)
+                        {
+                            determinateSum += entry.ProgressPercent.Value;
+                            determinateCount++;
+                        }
+                        else
+                        {
+                            anyIndeterminateActive = true;
+                        }
+                    }
+                    else
+                    {
+                        historyCount++;
+                        desiredHistory?.Add(vm);
+                        if (entry.State == TaskCenterState.Completed)
+                        {
+                            completedCount++;
+                        }
+                        else if (entry.State == TaskCenterState.Failed)
+                        {
+                            failedCount++;
+                        }
+                    }
+                }
+
+                if (_itemsById.Count != liveIds.Count)
+                {
+                    var staleIds = new List<string>();
+                    foreach (var key in _itemsById.Keys)
+                    {
+                        if (!liveIds.Contains(key))
+                        {
+                            staleIds.Add(key);
+                        }
+                    }
+
+                    for (var i = 0; i < staleIds.Count; i++)
+                    {
+                        _itemsById.Remove(staleIds[i]);
+                    }
+                }
+
+                ReconcileCollection(_tasks, desiredOrder);
+                _collectionsDirty = false;
+
+                if (desiredActive != null)
+                {
+                    ReconcileCollection(_activeTasks, desiredActive);
+                    _activeTasksDirty = false;
                 }
                 else
                 {
-                    desiredHistory.Add(vm);
-                    if (entry.State == TaskCenterState.Completed)
-                    {
-                        completedCount++;
-                    }
-                    else if (entry.State == TaskCenterState.Failed)
-                    {
-                        failedCount++;
-                    }
+                    _activeTasksDirty = true;
+                }
+
+                if (desiredHistory != null)
+                {
+                    ReconcileCollection(_historyTasks, desiredHistory);
+                    _historyTasksDirty = false;
+                }
+                else
+                {
+                    _historyTasksDirty = true;
                 }
             }
 
-            // Remove purged history items from lookup map
-            if (_itemsById.Count != liveIds.Count)
-            {
-                var staleIds = new List<string>();
-                foreach (var key in _itemsById.Keys)
-                {
-                    if (!liveIds.Contains(key))
-                    {
-                        staleIds.Add(key);
-                    }
-                }
+            _lastSyncedRevision = revision;
+            _lastFilterSessionId = sessionFilter;
+            _lastFilterProjectKey = projectFilter;
 
-                for (var i = 0; i < staleIds.Count; i++)
-                {
-                    _itemsById.Remove(staleIds[i]);
-                }
-            }
-
-            ReconcileCollection(Tasks, desiredOrder);
-            ReconcileCollection(ActiveTasks, desiredActive);
-            ReconcileCollection(HistoryTasks, desiredHistory);
+            var hadHistory = _historyTaskCount > 0;
+            _historyTaskCount = historyCount;
 
             ActiveTaskCount = activeCount;
             QueuedTaskCount = queuedCount;
@@ -771,15 +965,18 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
                 : 0.0;
             IsOverallIndeterminate = activeCount > 0 && determinateCount == 0 && anyIndeterminateActive;
 
-            OnPropertyChanged(nameof(HasHistoryTasks));
-            ClearCompletedHistoryCommand.NotifyCanExecuteChanged();
+            if (hadHistory != (_historyTaskCount > 0))
+            {
+                OnPropertyChanged(nameof(HasHistoryTasks));
+                ClearCompletedHistoryCommand.NotifyCanExecuteChanged();
+            }
 
             RefreshSummaryStrings();
         }
     }
 
     private static void ReconcileCollection(
-        ObservableCollection<TaskCenterItemViewModel> target,
+        BulkObservableCollection<TaskCenterItemViewModel> target,
         List<TaskCenterItemViewModel> desired)
     {
         if (target.Count == desired.Count)
@@ -802,11 +999,42 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
         if (desired.Count == 0)
         {
-            target.Clear();
+            target.ReplaceAll(Array.Empty<TaskCenterItemViewModel>());
+            return;
+        }
+
+        if (target.Count == 0 || desired.Count > 256 || target.Count > 256)
+        {
+            target.ReplaceAll(desired);
             return;
         }
 
         var desiredSet = new HashSet<TaskCenterItemViewModel>(desired);
+        var currentSet = new HashSet<TaskCenterItemViewModel>(target);
+        var removals = 0;
+        for (var i = 0; i < target.Count; i++)
+        {
+            if (!desiredSet.Contains(target[i]))
+            {
+                removals++;
+            }
+        }
+
+        var additions = 0;
+        for (var i = 0; i < desired.Count; i++)
+        {
+            if (!currentSet.Contains(desired[i]))
+            {
+                additions++;
+            }
+        }
+
+        if (removals + additions > 16)
+        {
+            target.ReplaceAll(desired);
+            return;
+        }
+
         for (var i = target.Count - 1; i >= 0; i--)
         {
             if (!desiredSet.Contains(target[i]))
@@ -882,6 +1110,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
                 "TaskCenter.HistoryCleared.Singular",
                 "TaskCenter.HistoryCleared.Plural",
                 cleared);
+            ScheduleUiSync(forceImmediate: true, forceFullCollectionSync: _isPanelOpen || _syncTasksWhileClosed || _throttleMs == 0);
         }
     }
 
@@ -938,9 +1167,16 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
                     return;
                 }
 
-                foreach (var item in Tasks)
+                if (_isPanelOpen || _syncTasksWhileClosed || _throttleMs == 0)
                 {
-                    item.RefreshLocalizedLabels(_localization);
+                    for (var i = 0; i < _tasks.Count; i++)
+                    {
+                        _tasks[i].RefreshLocalizedLabels(_localization);
+                    }
+                }
+                else
+                {
+                    _collectionsDirty = true;
                 }
 
                 RefreshSummaryStrings();

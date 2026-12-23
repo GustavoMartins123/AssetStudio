@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.BatchExport;
 using AssetStudio.Interchange;
+using AssetStudio.Models;
 using AssetStudio.UseCases;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -19,10 +20,16 @@ namespace AssetStudio.Avalonia.ViewModels
     /// </summary>
     public sealed class BatchExportPresetViewModel : ViewModelBase, IDisposable
     {
+        private const int ProgressThrottleMs = 50;
+
         private readonly string? _presetDirectory;
         private readonly Func<AssetsManager?> _assetsManagerProvider;
         private readonly Func<IBatchDependencyResolver?>? _dependencyResolverProvider;
+        private readonly SynchronizationContext? _uiSyncContext;
+        private readonly BulkObservableCollection<ExportPresetLibraryEntry> _presets;
+        private readonly BulkObservableCollection<string> _validationErrors;
         private readonly object _cancelLock = new();
+        private readonly object _progressTimerLock = new();
 
         private ExportPreset _workingPreset = ExportPreset.CreateDefault();
         private ExportPresetLibraryEntry? _selectedPresetEntry;
@@ -42,7 +49,33 @@ namespace AssetStudio.Avalonia.ViewModels
         private UsdCapabilityAssessment? _usdAssessment;
         private string _usdAssessmentSummary = string.Empty;
         private CancellationTokenSource? _activeRunCts;
-        private bool _disposed;
+        private CancellationTokenSource? _usdAssessmentCts;
+        private long _activeRunGeneration;
+        private long _usdAssessmentGeneration;
+        private Timer? _progressFlushTimer;
+        private ProgressSnapshot? _pendingProgress;
+        private SynchronizationContext? _activeProgressSyncContext;
+        private int _progressFlushQueued;
+        private long _lastProgressDispatchTicks;
+        private int _disposed;
+
+        private sealed class ProgressSnapshot
+        {
+            public readonly long Generation;
+            public readonly int ProcessedCount;
+            public readonly int TotalCount;
+            public readonly double ProgressPercent;
+            public readonly string Message;
+
+            public ProgressSnapshot(long generation, int processedCount, int totalCount, double progressPercent, string message)
+            {
+                Generation = generation;
+                ProcessedCount = processedCount;
+                TotalCount = totalCount;
+                ProgressPercent = progressPercent;
+                Message = message;
+            }
+        }
 
         public BatchExportPresetViewModel(
             Func<AssetsManager?>? assetsManagerProvider = null,
@@ -52,9 +85,10 @@ namespace AssetStudio.Avalonia.ViewModels
             _assetsManagerProvider = assetsManagerProvider ?? (static () => null);
             _presetDirectory = presetDirectory;
             _dependencyResolverProvider = dependencyResolverProvider;
+            _uiSyncContext = SynchronizationContext.Current;
 
-            Presets = new ObservableCollection<ExportPresetLibraryEntry>();
-            ValidationErrors = new ObservableCollection<string>();
+            _presets = new BulkObservableCollection<ExportPresetLibraryEntry>();
+            _validationErrors = new BulkObservableCollection<string>();
             AvailableModelProfiles = new ReadOnlyCollection<string>(
                 BatchExportUseCases.GetBuiltInModelProfiles().Select(static p => p.Name).ToList());
             AvailableModelFormats = new ReadOnlyCollection<ModelExportFormat>(Enum.GetValues<ModelExportFormat>());
@@ -97,8 +131,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public string PresetLibraryDirectory =>
             BatchExportUseCases.CreatePresetLibrary(_presetDirectory).LibraryDirectory;
 
-        public ObservableCollection<ExportPresetLibraryEntry> Presets { get; }
-        public ObservableCollection<string> ValidationErrors { get; }
+        public ObservableCollection<ExportPresetLibraryEntry> Presets => _presets;
+        public ObservableCollection<string> ValidationErrors => _validationErrors;
         public IReadOnlyList<string> AvailableModelProfiles { get; }
         public IReadOnlyList<ModelExportFormat> AvailableModelFormats { get; }
         public IReadOnlyList<ImageFormat> AvailableImageFormats { get; }
@@ -682,11 +716,7 @@ namespace AssetStudio.Avalonia.ViewModels
             string? previouslySelectedName = _selectedPresetEntry?.Name;
             var entries = BatchExportUseCases.ListPresets(_presetDirectory);
 
-            Presets.Clear();
-            for (int i = 0; i < entries.Count; i++)
-            {
-                Presets.Add(entries[i]);
-            }
+            _presets.ReplaceAll(entries);
 
             if (!string.IsNullOrEmpty(previouslySelectedName))
             {
@@ -859,18 +889,75 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        public Task AssessUsdCapabilitiesAsync()
+        public async Task AssessUsdCapabilitiesAsync()
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             string targetFormat = ModelFormat == ModelExportFormat.Usda ? "USDA" : "USDZ";
             var manager = _assetsManagerProvider();
-            var assessment = manager != null
-                ? BatchExportUseCases.AssessUsdCapabilities(manager, targetFormat)
-                : BatchExportUseCases.GetUsdBaselineCapabilities(targetFormat);
+            var generation = Interlocked.Increment(ref _usdAssessmentGeneration);
 
-            UsdAssessment = assessment;
-            UsdAssessmentSummary = assessment.Summary;
-            StatusText = assessment.Summary;
-            return Task.CompletedTask;
+            CancellationTokenSource? previous;
+            var cts = new CancellationTokenSource();
+            var ct = cts.Token;
+            lock (_cancelLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    cts.Dispose();
+                    return;
+                }
+
+                previous = _usdAssessmentCts;
+                _usdAssessmentCts = cts;
+            }
+
+            CancelAndDisposeQuietly(previous);
+
+            try
+            {
+                var assessment = await Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return manager != null
+                        ? BatchExportUseCases.AssessUsdCapabilities(manager, targetFormat)
+                        : BatchExportUseCases.GetUsdBaselineCapabilities(targetFormat);
+                }, ct);
+
+                if (Volatile.Read(ref _disposed) != 0
+                    || ct.IsCancellationRequested
+                    || generation != Volatile.Read(ref _usdAssessmentGeneration))
+                {
+                    return;
+                }
+
+                UsdAssessment = assessment;
+                UsdAssessmentSummary = assessment.Summary;
+                StatusText = assessment.Summary;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                var shouldDispose = false;
+                lock (_cancelLock)
+                {
+                    if (ReferenceEquals(_usdAssessmentCts, cts))
+                    {
+                        _usdAssessmentCts = null;
+                        shouldDispose = true;
+                    }
+                }
+
+                if (shouldDispose)
+                {
+                    cts.Dispose();
+                }
+            }
         }
 
         public void CancelBatchExport()
@@ -932,6 +1019,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 _activeRunCts = linkedCts;
             }
 
+            var runGeneration = Interlocked.Increment(ref _activeRunGeneration);
+            var syncContext = SynchronizationContext.Current ?? _uiSyncContext;
+            Volatile.Write(ref _activeProgressSyncContext, syncContext);
+            Interlocked.Exchange(ref _pendingProgress, null);
+            Interlocked.Exchange(ref _progressFlushQueued, 0);
+            Interlocked.Exchange(ref _lastProgressDispatchTicks, Environment.TickCount64 - ProgressThrottleMs - 1);
+
             IsBusy = true;
             ProcessedCount = 0;
             TotalCount = 0;
@@ -950,16 +1044,17 @@ namespace AssetStudio.Avalonia.ViewModels
                     CancellationToken = linkedCts.Token,
                     ProgressCallback = progress =>
                     {
-                        ProcessedCount = progress.ProcessedCount;
-                        TotalCount = progress.TotalCount;
-                        ProgressPercent = progress.TotalCount > 0
+                        var percent = progress.TotalCount > 0
                             ? Math.Clamp((double)progress.ProcessedCount * 100.0 / progress.TotalCount, 0.0, 100.0)
                             : 0.0;
-                        ProgressMessage = $"{progress.ProcessedCount}/{progress.TotalCount} [{progress.CurrentAssetType}] {progress.CurrentAssetName}";
+                        var message = $"{progress.ProcessedCount}/{progress.TotalCount} [{progress.CurrentAssetType}] {progress.CurrentAssetName}";
+                        var isFinal = progress.TotalCount > 0 && progress.ProcessedCount >= progress.TotalCount;
+                        EnqueueProgressSnapshot(new ProgressSnapshot(runGeneration, progress.ProcessedCount, progress.TotalCount, percent, message), isFinal);
                     }
                 };
 
                 var result = await BatchExportUseCases.ExecuteBatchExportAsync(manager, presetSnapshot, request);
+                FlushPendingProgressOnUi(runGeneration);
                 LastResult = result;
 
                 var s = result.Manifest.Summary;
@@ -982,6 +1077,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             finally
             {
+                FlushPendingProgressOnUi(runGeneration);
                 lock (_cancelLock)
                 {
                     if (ReferenceEquals(_activeRunCts, linkedCts))
@@ -991,6 +1087,104 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
                 IsBusy = false;
             }
+        }
+
+        private void EnqueueProgressSnapshot(ProgressSnapshot snapshot, bool isFinal)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || snapshot.Generation != Volatile.Read(ref _activeRunGeneration))
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref _pendingProgress, snapshot);
+            var now = Environment.TickCount64;
+            var prev = Interlocked.Read(ref _lastProgressDispatchTicks);
+            var elapsed = now - prev;
+
+            if (isFinal || elapsed >= ProgressThrottleMs)
+            {
+                if (Interlocked.CompareExchange(ref _progressFlushQueued, 1, 0) == 0)
+                {
+                    Interlocked.Exchange(ref _lastProgressDispatchTicks, now);
+                    DispatchProgressFlush(snapshot.Generation);
+                }
+
+                return;
+            }
+
+            var remainingMs = Math.Max(1, ProgressThrottleMs - (int)Math.Max(0, elapsed));
+            lock (_progressTimerLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                if (_progressFlushTimer == null)
+                {
+                    _progressFlushTimer = new Timer(OnProgressTimerElapsed, null, remainingMs, Timeout.Infinite);
+                }
+                else
+                {
+                    _progressFlushTimer.Change(remainingMs, Timeout.Infinite);
+                }
+            }
+        }
+
+        private void OnProgressTimerElapsed(object? state)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            var snapshot = Volatile.Read(ref _pendingProgress);
+            if (snapshot == null)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _progressFlushQueued, 1, 0) == 0)
+            {
+                Interlocked.Exchange(ref _lastProgressDispatchTicks, Environment.TickCount64);
+                DispatchProgressFlush(snapshot.Generation);
+            }
+        }
+
+        private void DispatchProgressFlush(long expectedGeneration)
+        {
+            var syncContext = Volatile.Read(ref _activeProgressSyncContext);
+            if (syncContext != null)
+            {
+                syncContext.Post(_ =>
+                {
+                    Interlocked.Exchange(ref _progressFlushQueued, 0);
+                    FlushPendingProgressOnUi(expectedGeneration);
+                }, null);
+                return;
+            }
+
+            Interlocked.Exchange(ref _progressFlushQueued, 0);
+            FlushPendingProgressOnUi(expectedGeneration);
+        }
+
+        private void FlushPendingProgressOnUi(long expectedGeneration)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || expectedGeneration != Volatile.Read(ref _activeRunGeneration))
+            {
+                return;
+            }
+
+            var snapshot = Interlocked.Exchange(ref _pendingProgress, null);
+            if (snapshot == null || snapshot.Generation != expectedGeneration)
+            {
+                return;
+            }
+
+            ProcessedCount = snapshot.ProcessedCount;
+            TotalCount = snapshot.TotalCount;
+            ProgressPercent = snapshot.ProgressPercent;
+            ProgressMessage = snapshot.Message;
         }
 
         private void LoadWorkingPreset(ExportPreset preset)
@@ -1047,11 +1241,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            ValidationErrors.Clear();
             var errs = BatchExportUseCases.ValidatePreset(_workingPreset);
-            for (int i = 0; i < errs.Count; i++)
+            if (!AreStringListsEqual(_validationErrors, errs))
             {
-                ValidationErrors.Add(errs[i]);
+                _validationErrors.ReplaceAll(errs);
             }
 
             OptionsFingerprint = BatchExportUseCases.ComputeOptionsFingerprint(_workingPreset);
@@ -1123,14 +1316,73 @@ namespace AssetStudio.Avalonia.ViewModels
             CancelBatchExportCommand.NotifyCanExecuteChanged();
         }
 
-        public void Dispose()
+        private static bool AreStringListsEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
         {
-            if (_disposed)
+            if (left.Count != right.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void CancelAndDisposeQuietly(CancellationTokenSource? cts)
+        {
+            if (cts == null)
             {
                 return;
             }
-            _disposed = true;
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                cts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            CancellationTokenSource? assessmentCts;
+            lock (_cancelLock)
+            {
+                assessmentCts = _usdAssessmentCts;
+                _usdAssessmentCts = null;
+            }
+
+            CancelAndDisposeQuietly(assessmentCts);
             CancelBatchExport();
+
+            lock (_progressTimerLock)
+            {
+                _progressFlushTimer?.Dispose();
+                _progressFlushTimer = null;
+            }
+
+            Interlocked.Exchange(ref _pendingProgress, null);
+            Volatile.Write(ref _activeProgressSyncContext, null);
         }
     }
 }

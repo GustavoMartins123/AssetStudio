@@ -53,51 +53,80 @@
                 CornerRadius="4"
                 Padding="4">
             <Grid>
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <ItemsControl ItemsSource="{Binding FilteredScenes}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate x:DataType="vm:SceneSelectionItemViewModel" x:CompileBindings="True">
-                                <Border Padding="8,6"
-                                        Margin="0,0,0,2"
-                                        CornerRadius="4"
-                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
-                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
-                                        <CheckBox Grid.Column="0"
-                                                  IsChecked="{Binding IsSelected, Mode=TwoWay}"
-                                                  VerticalAlignment="Center" />
-                                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                                <TextBlock Text="{Binding BuildIndexDisplay}"
-                                                           IsVisible="{Binding HasBuildIndex}"
-                                                           FontWeight="SemiBold"
-                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
-                                                           Foreground="{DynamicResource SystemAccentColor}" />
-                                                <TextBlock Text="{Binding Name}"
-                                                           FontWeight="SemiBold"
-                                                           TextTrimming="CharacterEllipsis" />
-                                            </StackPanel>
-                                            <TextBlock Text="{Binding SubtitleDisplay}"
-                                                       FontSize="11"
-                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                <ListBox x:Name="FilteredScenesListBox"
+                         ItemsSource="{Binding FilteredScenes}"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <VirtualizingStackPanel />
+                        </ItemsPanelTemplate>
+                    </ListBox.ItemsPanel>
+                    <ListBox.Styles>
+                        <Style Selector="ListBoxItem">
+                            <Setter Property="Padding" Value="0" />
+                            <Setter Property="Margin" Value="0" />
+                            <Setter Property="MinHeight" Value="0" />
+                            <Setter Property="Background" Value="Transparent" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                            <Setter Property="Background" Value="Transparent" />
+                        </Style>
+                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+                            <Setter Property="Background" Value="Transparent" />
+                        </Style>
+                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                            <Setter Property="Background" Value="Transparent" />
+                        </Style>
+                        <Style Selector="ListBoxItem:selected:focus /template/ ContentPresenter#PART_ContentPresenter">
+                            <Setter Property="Background" Value="Transparent" />
+                        </Style>
+                    </ListBox.Styles>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:SceneSelectionItemViewModel" x:CompileBindings="True">
+                            <Border Padding="8,6"
+                                    Margin="0,0,0,2"
+                                    CornerRadius="4"
+                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                    <CheckBox Grid.Column="0"
+                                              IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                              VerticalAlignment="Center" />
+                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <TextBlock Text="{Binding BuildIndexDisplay}"
+                                                       IsVisible="{Binding HasBuildIndex}"
+                                                       FontWeight="SemiBold"
+                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                       Foreground="{DynamicResource SystemAccentColor}" />
+                                            <TextBlock Text="{Binding Name}"
+                                                       FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis" />
                                         </StackPanel>
-                                        <Border Grid.Column="2"
-                                                VerticalAlignment="Center"
-                                                Padding="6,2"
-                                                CornerRadius="10"
-                                                BorderThickness="1"
-                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
-                                                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}">
-                                            <TextBlock Text="{Binding SourceKind}"
-                                                       FontSize="10"
-                                                       FontWeight="SemiBold" />
-                                        </Border>
-                                    </Grid>
-                                </Border>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                </ScrollViewer>
+                                        <TextBlock Text="{Binding SubtitleDisplay}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                    <Border Grid.Column="2"
+                                            VerticalAlignment="Center"
+                                            Padding="6,2"
+                                            CornerRadius="10"
+                                            BorderThickness="1"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}">
+                                        <TextBlock Text="{Binding SourceKind}"
+                                                   FontSize="10"
+                                                   FontWeight="SemiBold" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
 
                 <TextBlock Text="No scenes match the current filter."
                            IsVisible="{Binding HasNoFilteredScenes}"

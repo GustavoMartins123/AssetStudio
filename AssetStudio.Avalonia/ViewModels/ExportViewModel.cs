@@ -34,8 +34,19 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly int _progressThrottleMs;
         private readonly Func<long> _clockTicksProvider;
         private readonly object _lifecycleLock = new();
+        private readonly object _timerLock = new();
 
         private CancellationTokenSource? _activeCts;
+        private Timer? _trailingFlushTimer;
+        private PendingProgressPayload? _pendingProgressPayload;
+        private PendingStagePayload? _pendingStagePayload;
+        private PendingStatusPayload? _pendingStatusPayload;
+        private int _progressFlushQueued;
+        private int _stageFlushQueued;
+        private int _statusFlushQueued;
+        private long _lastStageDispatchTicks;
+        private long _lastStatusDispatchTicks;
+        private int _snapshotBatchDepth;
         private long _operationGeneration;
         private long _activeOperationGeneration;
         private int _isBusyFlag;
@@ -48,6 +59,31 @@ namespace AssetStudio.Avalonia.ViewModels
         private int _uiMaxCompletedCount;
         private ExportOperationMode _lastStartedMode = ExportOperationMode.None;
         private bool _disposed;
+
+        public event Action? SnapshotApplied;
+
+        internal bool IsApplyingSnapshot => _snapshotBatchDepth > 0;
+
+        private sealed record PendingProgressPayload(
+            long Generation,
+            int EffectiveTotal,
+            int SafeCompleted,
+            int Percent,
+            int SafeSucceeded,
+            int SafeSkipped,
+            int SafeFailed,
+            string SafeItem,
+            bool Force);
+
+        private sealed record PendingStagePayload(
+            long Generation,
+            int ClampedPercent,
+            bool HasStatus,
+            string CleanText);
+
+        private sealed record PendingStatusPayload(
+            long Generation,
+            string CleanText);
 
         private bool _isExporting;
         private bool _isExtracting;
@@ -75,7 +111,10 @@ namespace AssetStudio.Avalonia.ViewModels
             _dispatchToUi = dispatchToUi ?? (static action => action());
             _progressThrottleMs = Math.Max(0, progressThrottleMs);
             _clockTicksProvider = clockTicksProvider ?? (static () => Environment.TickCount64);
-            _lastProgressDispatchTicks = _clockTicksProvider() - _progressThrottleMs - 1;
+            var initialTicks = _clockTicksProvider() - _progressThrottleMs - 1;
+            _lastProgressDispatchTicks = initialTicks;
+            _lastStageDispatchTicks = initialTicks;
+            _lastStatusDispatchTicks = initialTicks;
         }
 
         public bool IsExporting
@@ -392,7 +431,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 Volatile.Write(ref _isExtractingFlag, isExtracting ? 1 : 0);
                 Volatile.Write(ref _currentTotalCount, safeTotal);
                 Volatile.Write(ref _lastReportedPercent, -1);
-                Interlocked.Exchange(ref _lastProgressDispatchTicks, _clockTicksProvider() - _progressThrottleMs - 1);
+                var resetTicks = _clockTicksProvider() - _progressThrottleMs - 1;
+                Interlocked.Exchange(ref _lastProgressDispatchTicks, resetTicks);
+                Interlocked.Exchange(ref _lastStageDispatchTicks, resetTicks);
+                Interlocked.Exchange(ref _lastStatusDispatchTicks, resetTicks);
+                Interlocked.Exchange(ref _pendingProgressPayload, null);
+                Interlocked.Exchange(ref _pendingStagePayload, null);
+                Interlocked.Exchange(ref _pendingStatusPayload, null);
                 Interlocked.Exchange(ref _progressDispatchCount, 0);
                 Volatile.Write(ref _uiMaxCompletedCount, 0);
             }
@@ -412,26 +457,36 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                ActiveMode = mode;
-                Status = ExportOperationStatus.Running;
-                IsExporting = isExporting;
-                IsExtracting = isExtracting;
-                IsBusy = true;
-                CanCancel = true;
-                IsCancellationRequested = false;
-                ProgressPercent = 0;
-                CompletedCount = 0;
-                TotalCount = safeTotal;
-                SucceededCount = 0;
-                SkippedCount = 0;
-                FailedCount = 0;
-                CurrentItemName = string.Empty;
-                LastErrorLogPath = null;
-                if (cleanFolder != null)
+                _snapshotBatchDepth++;
+                try
                 {
-                    LastExportFolder = cleanFolder;
+                    ActiveMode = mode;
+                    Status = ExportOperationStatus.Running;
+                    IsExporting = isExporting;
+                    IsExtracting = isExtracting;
+                    IsBusy = true;
+                    CanCancel = true;
+                    IsCancellationRequested = false;
+                    ProgressPercent = 0;
+                    CompletedCount = 0;
+                    TotalCount = safeTotal;
+                    SucceededCount = 0;
+                    SkippedCount = 0;
+                    FailedCount = 0;
+                    CurrentItemName = string.Empty;
+                    LastErrorLogPath = null;
+                    if (cleanFolder != null)
+                    {
+                        LastExportFolder = cleanFolder;
+                    }
+                    StatusText = resolvedStatus;
                 }
-                StatusText = resolvedStatus;
+                finally
+                {
+                    _snapshotBatchDepth--;
+                }
+
+                SnapshotApplied?.Invoke();
             });
 
             cancellationToken = newCts.Token;
@@ -476,13 +531,23 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                CanCancel = false;
-                IsCancellationRequested = true;
-                if (IsBusy)
+                _snapshotBatchDepth++;
+                try
                 {
-                    Status = ExportOperationStatus.Cancelling;
-                    StatusText = cancellingText;
+                    CanCancel = false;
+                    IsCancellationRequested = true;
+                    if (IsBusy)
+                    {
+                        Status = ExportOperationStatus.Cancelling;
+                        StatusText = cancellingText;
+                    }
                 }
+                finally
+                {
+                    _snapshotBatchDepth--;
+                }
+
+                SnapshotApplied?.Invoke();
             });
         }
 
@@ -559,34 +624,62 @@ namespace AssetStudio.Avalonia.ViewModels
 
             Interlocked.Increment(ref _progressDispatchCount);
 
-            var safeItem = currentItem ?? string.Empty;
-            var safeSucceeded = Math.Max(0, succeeded);
-            var safeSkipped = Math.Max(0, skipped);
-            var safeFailed = Math.Max(0, failed);
+            var payload = new PendingProgressPayload(
+                generation,
+                effectiveTotal,
+                safeCompleted,
+                percent,
+                Math.Max(0, succeeded),
+                Math.Max(0, skipped),
+                Math.Max(0, failed),
+                currentItem ?? string.Empty,
+                force);
+            Interlocked.Exchange(ref _pendingProgressPayload, payload);
 
-            _dispatchToUi(() =>
+            if (Interlocked.CompareExchange(ref _progressFlushQueued, 1, 0) == 0)
             {
-                if (Volatile.Read(ref _operationGeneration) != generation)
-                {
-                    return;
-                }
+                _dispatchToUi(DrainPendingProgressOnUi);
+            }
+        }
 
-                // Prevent out-of-order concurrent worker posts from regressing progress backwards.
-                var priorCompleted = Volatile.Read(ref _uiMaxCompletedCount);
-                if (!force && safeCompleted < priorCompleted)
-                {
-                    return;
-                }
+        private void DrainPendingProgressOnUi()
+        {
+            Interlocked.Exchange(ref _progressFlushQueued, 0);
+            var payload = Interlocked.Exchange(ref _pendingProgressPayload, null);
+            if (payload == null || Volatile.Read(ref _operationGeneration) != payload.Generation)
+            {
+                return;
+            }
 
-                Volatile.Write(ref _uiMaxCompletedCount, safeCompleted);
-                TotalCount = effectiveTotal;
-                CompletedCount = safeCompleted;
-                ProgressPercent = percent;
-                SucceededCount = safeSucceeded;
-                SkippedCount = safeSkipped;
-                FailedCount = safeFailed;
-                CurrentItemName = safeItem;
-            });
+            // Prevent out-of-order concurrent worker posts from regressing progress backwards.
+            var priorCompleted = Volatile.Read(ref _uiMaxCompletedCount);
+            if (!payload.Force && payload.SafeCompleted < priorCompleted)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _uiMaxCompletedCount, payload.SafeCompleted);
+            var anyChanged = false;
+            _snapshotBatchDepth++;
+            try
+            {
+                if (_totalCount != payload.EffectiveTotal) { TotalCount = payload.EffectiveTotal; anyChanged = true; }
+                if (_completedCount != payload.SafeCompleted) { CompletedCount = payload.SafeCompleted; anyChanged = true; }
+                if (_progressPercent != payload.Percent) { ProgressPercent = payload.Percent; anyChanged = true; }
+                if (_succeededCount != payload.SafeSucceeded) { SucceededCount = payload.SafeSucceeded; anyChanged = true; }
+                if (_skippedCount != payload.SafeSkipped) { SkippedCount = payload.SafeSkipped; anyChanged = true; }
+                if (_failedCount != payload.SafeFailed) { FailedCount = payload.SafeFailed; anyChanged = true; }
+                if (!string.Equals(_currentItemName, payload.SafeItem, StringComparison.Ordinal)) { CurrentItemName = payload.SafeItem; anyChanged = true; }
+            }
+            finally
+            {
+                _snapshotBatchDepth--;
+            }
+
+            if (anyChanged)
+            {
+                SnapshotApplied?.Invoke();
+            }
         }
 
         public void UpdateStatusText(string? statusText)
@@ -600,7 +693,7 @@ namespace AssetStudio.Avalonia.ViewModels
             long generation;
             lock (_lifecycleLock)
             {
-                if (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value)
+                if (_disposed || (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value))
                 {
                     return;
                 }
@@ -609,15 +702,36 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var cleanText = statusText ?? string.Empty;
-            _dispatchToUi(() =>
+            Interlocked.Exchange(ref _pendingStatusPayload, new PendingStatusPayload(generation, cleanText));
+
+            var nowTicks = _clockTicksProvider();
+            var prevTicks = Interlocked.Read(ref _lastStatusDispatchTicks);
+            var timeElapsed = _progressThrottleMs == 0 || (nowTicks - prevTicks >= _progressThrottleMs);
+
+            if (timeElapsed)
             {
-                if (Volatile.Read(ref _operationGeneration) != generation)
+                Interlocked.Exchange(ref _lastStatusDispatchTicks, nowTicks);
+                if (Interlocked.CompareExchange(ref _statusFlushQueued, 1, 0) == 0)
                 {
-                    return;
+                    _dispatchToUi(DrainPendingStatusOnUi);
                 }
 
-                StatusText = cleanText;
-            });
+                return;
+            }
+
+            ScheduleTrailingFlush(Math.Max(1, _progressThrottleMs - (int)Math.Max(0, nowTicks - prevTicks)));
+        }
+
+        private void DrainPendingStatusOnUi()
+        {
+            Interlocked.Exchange(ref _statusFlushQueued, 0);
+            var payload = Interlocked.Exchange(ref _pendingStatusPayload, null);
+            if (payload == null || Volatile.Read(ref _operationGeneration) != payload.Generation)
+            {
+                return;
+            }
+
+            StatusText = payload.CleanText;
         }
 
         public void ReportStageProgress(int percent, string? statusText = null)
@@ -631,7 +745,7 @@ namespace AssetStudio.Avalonia.ViewModels
             long generation;
             lock (_lifecycleLock)
             {
-                if (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value)
+                if (_disposed || (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value))
                 {
                     return;
                 }
@@ -641,23 +755,108 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var clampedPercent = Math.Clamp(percent, 0, 100);
             Volatile.Write(ref _lastReportedPercent, clampedPercent);
-            Interlocked.Increment(ref _progressDispatchCount);
 
             var hasStatus = statusText != null;
             var cleanText = statusText ?? string.Empty;
-            _dispatchToUi(() =>
+            Interlocked.Exchange(ref _pendingStagePayload, new PendingStagePayload(generation, clampedPercent, hasStatus, cleanText));
+
+            var isBoundary = clampedPercent == 0 || clampedPercent >= 100;
+            var nowTicks = _clockTicksProvider();
+            var prevTicks = Interlocked.Read(ref _lastStageDispatchTicks);
+            var timeElapsed = _progressThrottleMs == 0 || (nowTicks - prevTicks >= _progressThrottleMs);
+
+            if (!isBoundary && !timeElapsed)
             {
-                if (Volatile.Read(ref _operationGeneration) != generation)
+                ScheduleTrailingFlush(Math.Max(1, _progressThrottleMs - (int)Math.Max(0, nowTicks - prevTicks)));
+                return;
+            }
+
+            Interlocked.Exchange(ref _lastStageDispatchTicks, nowTicks);
+            Interlocked.Increment(ref _progressDispatchCount);
+
+            if (Interlocked.CompareExchange(ref _stageFlushQueued, 1, 0) == 0)
+            {
+                _dispatchToUi(DrainPendingStageOnUi);
+            }
+        }
+
+        private void DrainPendingStageOnUi()
+        {
+            Interlocked.Exchange(ref _stageFlushQueued, 0);
+            var payload = Interlocked.Exchange(ref _pendingStagePayload, null);
+            if (payload == null || Volatile.Read(ref _operationGeneration) != payload.Generation)
+            {
+                return;
+            }
+
+            var anyChanged = false;
+            _snapshotBatchDepth++;
+            try
+            {
+                if (_progressPercent != payload.ClampedPercent) { ProgressPercent = payload.ClampedPercent; anyChanged = true; }
+                if (payload.HasStatus && !string.Equals(_statusText, payload.CleanText, StringComparison.Ordinal))
+                {
+                    StatusText = payload.CleanText;
+                    anyChanged = true;
+                }
+            }
+            finally
+            {
+                _snapshotBatchDepth--;
+            }
+
+            if (anyChanged)
+            {
+                SnapshotApplied?.Invoke();
+            }
+        }
+
+        private void ScheduleTrailingFlush(int delayMs)
+        {
+            if (_progressThrottleMs <= 0)
+            {
+                return;
+            }
+
+            lock (_timerLock)
+            {
+                if (_disposed)
                 {
                     return;
                 }
 
-                ProgressPercent = clampedPercent;
-                if (hasStatus)
+                if (_trailingFlushTimer == null)
                 {
-                    StatusText = cleanText;
+                    _trailingFlushTimer = new Timer(OnTrailingFlushTimerElapsed, null, delayMs, Timeout.Infinite);
                 }
-            });
+                else
+                {
+                    _trailingFlushTimer.Change(delayMs, Timeout.Infinite);
+                }
+            }
+        }
+
+        private void OnTrailingFlushTimerElapsed(object? state)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (Volatile.Read(ref _pendingStatusPayload) != null
+                && Interlocked.CompareExchange(ref _statusFlushQueued, 1, 0) == 0)
+            {
+                Interlocked.Exchange(ref _lastStatusDispatchTicks, _clockTicksProvider());
+                _dispatchToUi(DrainPendingStatusOnUi);
+            }
+
+            if (Volatile.Read(ref _pendingStagePayload) != null
+                && Interlocked.CompareExchange(ref _stageFlushQueued, 1, 0) == 0)
+            {
+                Interlocked.Exchange(ref _lastStageDispatchTicks, _clockTicksProvider());
+                Interlocked.Increment(ref _progressDispatchCount);
+                _dispatchToUi(DrainPendingStageOnUi);
+            }
         }
 
         public void Complete(
@@ -709,6 +908,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 Volatile.Write(ref _isBusyFlag, 0);
                 Volatile.Write(ref _isExportingFlag, 0);
                 Volatile.Write(ref _isExtractingFlag, 0);
+                Interlocked.Exchange(ref _pendingProgressPayload, null);
+                Interlocked.Exchange(ref _pendingStagePayload, null);
+                Interlocked.Exchange(ref _pendingStatusPayload, null);
                 generation = Interlocked.Increment(ref _operationGeneration);
             }
 
@@ -738,22 +940,32 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                IsExporting = false;
-                IsExtracting = false;
-                IsBusy = false;
-                CanCancel = false;
-                IsCancellationRequested = effectiveCancelled;
-                ActiveMode = ExportOperationMode.None;
-                Status = effectiveCancelled ? ExportOperationStatus.Cancelled : ExportOperationStatus.Completed;
-                TotalCount = finalTotal;
-                CompletedCount = finalCompleted;
-                SucceededCount = safeSucceeded;
-                SkippedCount = safeSkipped;
-                FailedCount = safeFailed;
-                ProgressPercent = finalPercent;
-                CurrentItemName = string.Empty;
-                LastErrorLogPath = cleanErrorLog;
-                StatusText = resolvedStatus;
+                _snapshotBatchDepth++;
+                try
+                {
+                    IsExporting = false;
+                    IsExtracting = false;
+                    IsBusy = false;
+                    CanCancel = false;
+                    IsCancellationRequested = effectiveCancelled;
+                    ActiveMode = ExportOperationMode.None;
+                    Status = effectiveCancelled ? ExportOperationStatus.Cancelled : ExportOperationStatus.Completed;
+                    TotalCount = finalTotal;
+                    CompletedCount = finalCompleted;
+                    SucceededCount = safeSucceeded;
+                    SkippedCount = safeSkipped;
+                    FailedCount = safeFailed;
+                    ProgressPercent = finalPercent;
+                    CurrentItemName = string.Empty;
+                    LastErrorLogPath = cleanErrorLog;
+                    StatusText = resolvedStatus;
+                }
+                finally
+                {
+                    _snapshotBatchDepth--;
+                }
+
+                SnapshotApplied?.Invoke();
             });
         }
 
@@ -780,6 +992,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 Volatile.Write(ref _isBusyFlag, 0);
                 Volatile.Write(ref _isExportingFlag, 0);
                 Volatile.Write(ref _isExtractingFlag, 0);
+                Interlocked.Exchange(ref _pendingProgressPayload, null);
+                Interlocked.Exchange(ref _pendingStagePayload, null);
+                Interlocked.Exchange(ref _pendingStatusPayload, null);
                 generation = Interlocked.Increment(ref _operationGeneration);
             }
 
@@ -797,18 +1012,28 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                IsExporting = false;
-                IsExtracting = false;
-                IsBusy = false;
-                CanCancel = false;
-                ActiveMode = ExportOperationMode.None;
-                Status = ExportOperationStatus.Failed;
-                CurrentItemName = string.Empty;
-                if (cleanErrorLog != null)
+                _snapshotBatchDepth++;
+                try
                 {
-                    LastErrorLogPath = cleanErrorLog;
+                    IsExporting = false;
+                    IsExtracting = false;
+                    IsBusy = false;
+                    CanCancel = false;
+                    ActiveMode = ExportOperationMode.None;
+                    Status = ExportOperationStatus.Failed;
+                    CurrentItemName = string.Empty;
+                    if (cleanErrorLog != null)
+                    {
+                        LastErrorLogPath = cleanErrorLog;
+                    }
+                    StatusText = cleanError;
                 }
-                StatusText = cleanError;
+                finally
+                {
+                    _snapshotBatchDepth--;
+                }
+
+                SnapshotApplied?.Invoke();
             });
         }
 
@@ -830,7 +1055,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 Volatile.Write(ref _isExtractingFlag, 0);
                 Volatile.Write(ref _currentTotalCount, 0);
                 Volatile.Write(ref _lastReportedPercent, -1);
-                Interlocked.Exchange(ref _lastProgressDispatchTicks, _clockTicksProvider() - _progressThrottleMs - 1);
+                var resetTicks = _clockTicksProvider() - _progressThrottleMs - 1;
+                Interlocked.Exchange(ref _lastProgressDispatchTicks, resetTicks);
+                Interlocked.Exchange(ref _lastStageDispatchTicks, resetTicks);
+                Interlocked.Exchange(ref _lastStatusDispatchTicks, resetTicks);
+                Interlocked.Exchange(ref _pendingProgressPayload, null);
+                Interlocked.Exchange(ref _pendingStagePayload, null);
+                Interlocked.Exchange(ref _pendingStatusPayload, null);
                 Interlocked.Exchange(ref _progressDispatchCount, 0);
                 Volatile.Write(ref _uiMaxCompletedCount, 0);
             }
@@ -844,23 +1075,33 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                IsExporting = false;
-                IsExtracting = false;
-                IsBusy = false;
-                CanCancel = false;
-                IsCancellationRequested = false;
-                ProgressPercent = 0;
-                CompletedCount = 0;
-                TotalCount = 0;
-                SucceededCount = 0;
-                SkippedCount = 0;
-                FailedCount = 0;
-                CurrentItemName = string.Empty;
-                StatusText = string.Empty;
-                LastExportFolder = string.Empty;
-                LastErrorLogPath = null;
-                ActiveMode = ExportOperationMode.None;
-                Status = ExportOperationStatus.Idle;
+                _snapshotBatchDepth++;
+                try
+                {
+                    IsExporting = false;
+                    IsExtracting = false;
+                    IsBusy = false;
+                    CanCancel = false;
+                    IsCancellationRequested = false;
+                    ProgressPercent = 0;
+                    CompletedCount = 0;
+                    TotalCount = 0;
+                    SucceededCount = 0;
+                    SkippedCount = 0;
+                    FailedCount = 0;
+                    CurrentItemName = string.Empty;
+                    StatusText = string.Empty;
+                    LastExportFolder = string.Empty;
+                    LastErrorLogPath = null;
+                    ActiveMode = ExportOperationMode.None;
+                    Status = ExportOperationStatus.Idle;
+                }
+                finally
+                {
+                    _snapshotBatchDepth--;
+                }
+
+                SnapshotApplied?.Invoke();
             });
         }
 
@@ -881,7 +1122,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 Volatile.Write(ref _isExportingFlag, 0);
                 Volatile.Write(ref _isExtractingFlag, 0);
                 _externalTaskCenterGenerations.Clear();
+                Interlocked.Exchange(ref _pendingProgressPayload, null);
+                Interlocked.Exchange(ref _pendingStagePayload, null);
+                Interlocked.Exchange(ref _pendingStatusPayload, null);
                 Interlocked.Increment(ref _operationGeneration);
+            }
+
+            lock (_timerLock)
+            {
+                _trailingFlushTimer?.Dispose();
+                _trailingFlushTimer = null;
             }
 
             CancelAndDisposeQuietly(ctsToCancel);

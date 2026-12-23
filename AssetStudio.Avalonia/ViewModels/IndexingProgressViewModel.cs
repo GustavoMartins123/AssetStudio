@@ -107,6 +107,11 @@ namespace AssetStudio.Avalonia.ViewModels
         private int _encryptedFileCount;
         private int _readableAssetFileCount;
         private double _coverageCapPercent = 100.0;
+        private int _snapshotBatchDepth;
+
+        public event Action? SnapshotApplied;
+
+        internal bool IsApplyingSnapshot => _snapshotBatchDepth > 0;
 
         public IndexingStatus Status
         {
@@ -457,20 +462,35 @@ namespace AssetStudio.Avalonia.ViewModels
         public void MarkFailed(string? reason = null, string rawStatus = "failed")
         {
             var cleanReason = reason?.Trim() ?? string.Empty;
-            ApplySnapshot(new IndexingProgressSnapshot(
-                status: IndexingStatus.Failed,
-                processedFiles: _processedFiles,
-                totalFiles: _totalFiles,
-                currentFile: cleanReason,
-                lastReadFile: string.IsNullOrWhiteSpace(cleanReason) ? _currentFileName : cleanReason,
-                pendingFiles: _pendingFiles,
-                percentComplete: _progressPercent,
-                rawStatus: string.IsNullOrWhiteSpace(rawStatus) ? "failed" : rawStatus,
-                percentDecimals: 1));
-
-            if (!string.IsNullOrWhiteSpace(cleanReason))
+            var notify = false;
+            _snapshotBatchDepth++;
+            try
             {
-                DetailStatusText = cleanReason;
+                ApplySnapshot(new IndexingProgressSnapshot(
+                    status: IndexingStatus.Failed,
+                    processedFiles: _processedFiles,
+                    totalFiles: _totalFiles,
+                    currentFile: cleanReason,
+                    lastReadFile: string.IsNullOrWhiteSpace(cleanReason) ? _currentFileName : cleanReason,
+                    pendingFiles: _pendingFiles,
+                    percentComplete: _progressPercent,
+                    rawStatus: string.IsNullOrWhiteSpace(rawStatus) ? "failed" : rawStatus,
+                    percentDecimals: 1));
+
+                if (!string.IsNullOrWhiteSpace(cleanReason))
+                {
+                    DetailStatusText = cleanReason;
+                }
+            }
+            finally
+            {
+                _snapshotBatchDepth--;
+                notify = _snapshotBatchDepth == 0;
+            }
+
+            if (notify)
+            {
+                SnapshotApplied?.Invoke();
             }
         }
 
@@ -639,62 +659,107 @@ namespace AssetStudio.Avalonia.ViewModels
             var canCancel = (resolvedStatus is IndexingStatus.Scanning or IndexingStatus.Indexing or IndexingStatus.Paused)
                 && !isStageProgress;
 
-            Status = resolvedStatus;
-            RawStatus = rawStatus;
-            IsActive = isActive;
-            IsIndexing = isIndexing;
-            IsConnectionsPhase = isConnections;
-            IsPaused = isPaused;
-            IsIndeterminate = isIndeterminate;
-            IsPanelVisible = true;
-            ProcessedFiles = safeProcessed;
-            TotalFiles = safeTotal;
-            PendingFiles = safePending;
-            ProgressPercent = percent;
-            FormattedPercentText = formattedPercent;
-            CurrentFileName = effectiveFileName;
-            PrimaryStatusText = primaryText;
-            DetailStatusText = detailText;
-            CanPause = canPause;
-            CanResume = canResume;
-            CanCancel = canCancel;
+            var notify = false;
+            _snapshotBatchDepth++;
+            try
+            {
+                Status = resolvedStatus;
+                RawStatus = rawStatus;
+                IsActive = isActive;
+                IsIndexing = isIndexing;
+                IsConnectionsPhase = isConnections;
+                IsPaused = isPaused;
+                IsIndeterminate = isIndeterminate;
+                IsPanelVisible = true;
+                ProcessedFiles = safeProcessed;
+                TotalFiles = safeTotal;
+                PendingFiles = safePending;
+                ProgressPercent = percent;
+                FormattedPercentText = formattedPercent;
+                CurrentFileName = effectiveFileName;
+                PrimaryStatusText = primaryText;
+                DetailStatusText = detailText;
+                CanPause = canPause;
+                CanResume = canResume;
+                CanCancel = canCancel;
+            }
+            finally
+            {
+                _snapshotBatchDepth--;
+                notify = _snapshotBatchDepth == 0;
+            }
+
+            if (notify)
+            {
+                SnapshotApplied?.Invoke();
+            }
         }
 
         public void HidePanel()
         {
-            IsPanelVisible = false;
-            PrimaryStatusText = string.Empty;
-            DetailStatusText = string.Empty;
-            FormattedPercentText = "0%";
-            ProgressPercent = 0.0;
+            var notify = false;
+            _snapshotBatchDepth++;
+            try
+            {
+                IsPanelVisible = false;
+                PrimaryStatusText = string.Empty;
+                DetailStatusText = string.Empty;
+                FormattedPercentText = "0%";
+                ProgressPercent = 0.0;
+            }
+            finally
+            {
+                _snapshotBatchDepth--;
+                notify = _snapshotBatchDepth == 0;
+            }
+
+            if (notify)
+            {
+                SnapshotApplied?.Invoke();
+            }
         }
 
         public void Reset()
         {
-            Status = IndexingStatus.Idle;
-            RawStatus = string.Empty;
-            IsActive = false;
-            IsIndexing = false;
-            IsConnectionsPhase = false;
-            IsPaused = false;
-            IsIndeterminate = false;
-            IsPanelVisible = false;
-            ProcessedFiles = 0;
-            TotalFiles = 0;
-            PendingFiles = 0;
-            ProgressPercent = 0.0;
-            FormattedPercentText = "0%";
-            CurrentFileName = string.Empty;
-            PrimaryStatusText = string.Empty;
-            DetailStatusText = string.Empty;
-            CanPause = false;
-            CanResume = false;
-            CanCancel = false;
-            HasPreviousIncompleteSession = false;
-            IncompleteSessionSummary = string.Empty;
-            EncryptedFileCount = 0;
-            ReadableAssetFileCount = 0;
-            CoverageCapPercent = 100.0;
+            var notify = false;
+            _snapshotBatchDepth++;
+            try
+            {
+                Status = IndexingStatus.Idle;
+                RawStatus = string.Empty;
+                IsActive = false;
+                IsIndexing = false;
+                IsConnectionsPhase = false;
+                IsPaused = false;
+                IsIndeterminate = false;
+                IsPanelVisible = false;
+                ProcessedFiles = 0;
+                TotalFiles = 0;
+                PendingFiles = 0;
+                ProgressPercent = 0.0;
+                FormattedPercentText = "0%";
+                CurrentFileName = string.Empty;
+                PrimaryStatusText = string.Empty;
+                DetailStatusText = string.Empty;
+                CanPause = false;
+                CanResume = false;
+                CanCancel = false;
+                HasPreviousIncompleteSession = false;
+                IncompleteSessionSummary = string.Empty;
+                EncryptedFileCount = 0;
+                ReadableAssetFileCount = 0;
+                CoverageCapPercent = 100.0;
+            }
+            finally
+            {
+                _snapshotBatchDepth--;
+                notify = _snapshotBatchDepth == 0;
+            }
+
+            if (notify)
+            {
+                SnapshotApplied?.Invoke();
+            }
         }
 
         private static string BuildPartialCompletedTitle(string? rawStatus)

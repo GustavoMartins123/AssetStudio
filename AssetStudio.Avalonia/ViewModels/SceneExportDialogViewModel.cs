@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -159,6 +160,8 @@ namespace AssetStudio.Avalonia.ViewModels
         };
 
         private readonly List<SceneSelectionItemViewModel> _allScenes;
+        private readonly BulkObservableCollection<SceneSelectionItemViewModel> _filteredScenes;
+        private readonly BulkObservableCollection<string> _stagePresetOptions;
         private readonly RelayCommand _confirmCommand;
         private readonly RelayCommand _cancelCommand;
         private readonly RelayCommand _selectAllFilteredCommand;
@@ -208,8 +211,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 _allScenes.Add(new SceneSelectionItemViewModel(candidate, preselected, OnItemSelectionChanged));
             }
 
-            FilteredScenes = new ObservableCollection<SceneSelectionItemViewModel>(_allScenes);
-            StagePresetOptions = new ObservableCollection<string>();
+            _filteredScenes = new BulkObservableCollection<SceneSelectionItemViewModel>(_allScenes);
+            _stagePresetOptions = new BulkObservableCollection<string>();
             RefreshStagePresetOptions();
 
             _confirmCommand = new RelayCommand(Confirm, () => HasSelection);
@@ -227,11 +230,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<SceneSelectionItemViewModel> AllScenes => _allScenes;
 
-        public ObservableCollection<SceneSelectionItemViewModel> FilteredScenes { get; }
+        public ObservableCollection<SceneSelectionItemViewModel> FilteredScenes => _filteredScenes;
 
         public IReadOnlyList<string> LodModeOptions => LodModeChoices;
 
-        public ObservableCollection<string> StagePresetOptions { get; }
+        public ObservableCollection<string> StagePresetOptions => _stagePresetOptions;
 
         public string SearchText
         {
@@ -400,15 +403,23 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ApplyFilter()
         {
             var query = _searchText.Trim();
-            FilteredScenes.Clear();
-
-            for (var i = 0; i < _allScenes.Count; i++)
+            if (string.IsNullOrEmpty(query))
             {
-                var item = _allScenes[i];
-                if (string.IsNullOrEmpty(query) || MatchesSearch(item, query))
+                _filteredScenes.ReplaceAll(_allScenes);
+            }
+            else
+            {
+                var matched = new List<SceneSelectionItemViewModel>();
+                for (var i = 0; i < _allScenes.Count; i++)
                 {
-                    FilteredScenes.Add(item);
+                    var item = _allScenes[i];
+                    if (MatchesSearch(item, query))
+                    {
+                        matched.Add(item);
+                    }
                 }
+
+                _filteredScenes.ReplaceAll(matched);
             }
 
             OnPropertyChanged(nameof(FilteredCount));
@@ -508,11 +519,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
-            StagePresetOptions.Clear();
-            for (var i = 0; i < desired.Count; i++)
-            {
-                StagePresetOptions.Add(desired[i]);
-            }
+            _stagePresetOptions.ReplaceAll(desired);
 
             OnPropertyChanged(nameof(SelectedStagePresetIndex));
         }
