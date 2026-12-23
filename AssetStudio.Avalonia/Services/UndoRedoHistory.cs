@@ -54,10 +54,22 @@ public sealed class UndoRedoHistory
             return;
         }
 
+        bool prevCanUndo = CanUndo;
+        bool prevCanRedo = CanRedo;
+        string? prevUndoDescription = NextUndoDescription;
+        string? prevRedoDescription = NextRedoDescription;
+
         _redo.Clear();
         if (_mergeAllowed && _undo.Last != null && _undo.Last.Value.TryMerge(edit))
         {
-            Changed?.Invoke();
+            if (prevCanUndo != CanUndo
+                || prevCanRedo != CanRedo
+                || !string.Equals(prevUndoDescription, NextUndoDescription, StringComparison.Ordinal)
+                || !string.Equals(prevRedoDescription, NextRedoDescription, StringComparison.Ordinal))
+            {
+                Changed?.Invoke();
+            }
+
             return;
         }
 

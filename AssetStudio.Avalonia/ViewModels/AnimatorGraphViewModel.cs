@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -82,6 +83,12 @@ namespace AssetStudio.Avalonia.ViewModels
         private const double CanvasPaddingRight = 96.0;
         private const double CanvasPaddingBottom = 96.0;
 
+        private readonly BulkObservableCollection<AnimatorGraphState> _filteredStates = new();
+        private readonly BulkObservableCollection<AnimatorGraphTransition> _selectedStateOutgoingTransitions = new();
+        private readonly BulkObservableCollection<AnimatorGraphTransition> _selectedStateIncomingTransitions = new();
+        private readonly BulkObservableCollection<AnimatorGraphCanvasNode> _canvasNodes = new();
+        private readonly BulkObservableCollection<AnimatorGraphCanvasEdge> _canvasEdges = new();
+
         private AnimatorGraphLayer? _selectedLayer;
         private string _filterText = string.Empty;
         private AnimatorGraphState? _selectedState;
@@ -102,12 +109,6 @@ namespace AssetStudio.Avalonia.ViewModels
         public AnimatorGraphViewModel(AnimatorGraphDocument document)
         {
             Document = document ?? throw new ArgumentNullException(nameof(document));
-
-            FilteredStates = new ObservableCollection<AnimatorGraphState>();
-            SelectedStateOutgoingTransitions = new ObservableCollection<AnimatorGraphTransition>();
-            SelectedStateIncomingTransitions = new ObservableCollection<AnimatorGraphTransition>();
-            CanvasNodes = new ObservableCollection<AnimatorGraphCanvasNode>();
-            CanvasEdges = new ObservableCollection<AnimatorGraphCanvasEdge>();
 
             SelectStateCommand = new RelayCommand<AnimatorGraphState>(state =>
             {
@@ -168,15 +169,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string NotesText { get; }
 
-        public ObservableCollection<AnimatorGraphState> FilteredStates { get; }
+        public ObservableCollection<AnimatorGraphState> FilteredStates => _filteredStates;
 
-        public ObservableCollection<AnimatorGraphTransition> SelectedStateOutgoingTransitions { get; }
+        public ObservableCollection<AnimatorGraphTransition> SelectedStateOutgoingTransitions => _selectedStateOutgoingTransitions;
 
-        public ObservableCollection<AnimatorGraphTransition> SelectedStateIncomingTransitions { get; }
+        public ObservableCollection<AnimatorGraphTransition> SelectedStateIncomingTransitions => _selectedStateIncomingTransitions;
 
-        public ObservableCollection<AnimatorGraphCanvasNode> CanvasNodes { get; }
+        public ObservableCollection<AnimatorGraphCanvasNode> CanvasNodes => _canvasNodes;
 
-        public ObservableCollection<AnimatorGraphCanvasEdge> CanvasEdges { get; }
+        public ObservableCollection<AnimatorGraphCanvasEdge> CanvasEdges => _canvasEdges;
 
         public RelayCommand<AnimatorGraphState> SelectStateCommand { get; }
         public RelayCommand<int> SelectStateByIndexCommand { get; }
@@ -400,62 +401,63 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildFilteredStates()
         {
-            FilteredStates.Clear();
             var layer = _selectedLayer;
             if (layer == null)
             {
+                _filteredStates.ReplaceAll(Array.Empty<AnimatorGraphState>());
                 return;
             }
 
             var needle = _filterText.Trim();
+            var matchedStates = new List<AnimatorGraphState>(layer.States.Count);
             var matchedIndices = new HashSet<int>();
 
             foreach (var state in layer.States)
             {
                 if (MatchesFilter(state, needle))
                 {
-                    FilteredStates.Add(state);
+                    matchedStates.Add(state);
                     matchedIndices.Add(state.StateIndex);
                 }
             }
 
+            _filteredStates.ReplaceAll(matchedStates);
+
             bool hasFilter = !string.IsNullOrEmpty(needle);
-            foreach (var node in CanvasNodes)
+            foreach (var node in _canvasNodes)
             {
-                if (node.IsSpecialNode)
+                bool shouldDim = !node.IsSpecialNode && hasFilter && !matchedIndices.Contains(node.StateIndex);
+                if (node.IsDimmed != shouldDim)
                 {
-                    node.IsDimmed = false;
-                }
-                else
-                {
-                    node.IsDimmed = hasFilter && !matchedIndices.Contains(node.StateIndex);
+                    node.IsDimmed = shouldDim;
                 }
             }
         }
 
         private void RebuildSelectedStateDetails()
         {
-            SelectedStateOutgoingTransitions.Clear();
-            SelectedStateIncomingTransitions.Clear();
-
             var state = _selectedState;
             var layer = _selectedLayer;
             if (state == null || layer == null)
             {
+                _selectedStateOutgoingTransitions.ReplaceAll(Array.Empty<AnimatorGraphTransition>());
+                _selectedStateIncomingTransitions.ReplaceAll(Array.Empty<AnimatorGraphTransition>());
                 SelectedStateBlendTreeSummary = string.Empty;
                 return;
             }
 
+            var outgoing = new List<AnimatorGraphTransition>(state.Transitions.Count);
             foreach (var tr in state.Transitions)
             {
-                SelectedStateOutgoingTransitions.Add(tr);
+                outgoing.Add(tr);
             }
 
+            var incoming = new List<AnimatorGraphTransition>();
             foreach (var tr in layer.EntryTransitions)
             {
                 if (tr.DestinationStateIndex == state.StateIndex)
                 {
-                    SelectedStateIncomingTransitions.Add(tr);
+                    incoming.Add(tr);
                 }
             }
 
@@ -463,7 +465,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (tr.DestinationStateIndex == state.StateIndex)
                 {
-                    SelectedStateIncomingTransitions.Add(tr);
+                    incoming.Add(tr);
                 }
             }
 
@@ -473,10 +475,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     if (tr.DestinationStateIndex == state.StateIndex)
                     {
-                        SelectedStateIncomingTransitions.Add(tr);
+                        incoming.Add(tr);
                     }
                 }
             }
+
+            _selectedStateOutgoingTransitions.ReplaceAll(outgoing);
+            _selectedStateIncomingTransitions.ReplaceAll(incoming);
 
             SelectedStateBlendTreeSummary = state.BlendTree != null
                 ? AnimatorGraphService.FormatBlendTreeOutline(state.BlendTree).TrimEnd()
@@ -485,17 +490,18 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildCanvasGeometry()
         {
-            CanvasNodes.Clear();
-            CanvasEdges.Clear();
-
             var layer = _selectedLayer;
             if (layer == null)
             {
+                _canvasNodes.ReplaceAll(Array.Empty<AnimatorGraphCanvasNode>());
+                _canvasEdges.ReplaceAll(Array.Empty<AnimatorGraphCanvasEdge>());
                 CanvasWidth = MinCanvasWidth;
                 CanvasHeight = MinCanvasHeight;
                 return;
             }
 
+            var nodes = new List<AnimatorGraphCanvasNode>(layer.States.Count + 2);
+            var edges = new List<AnimatorGraphCanvasEdge>();
             var nodeByStateIndex = new Dictionary<int, AnimatorGraphCanvasNode>();
             double maxX = MinCanvasWidth;
             double maxY = MinCanvasHeight;
@@ -517,7 +523,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     IsEntry = true,
                     SelectCommand = new RelayCommand(() => { }, () => false)
                 };
-                CanvasNodes.Add(entryNode);
+                nodes.Add(entryNode);
             }
 
             AnimatorGraphCanvasNode? anyStateNode = null;
@@ -537,7 +543,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     IsAnyState = true,
                     SelectCommand = new RelayCommand(() => { }, () => false)
                 };
-                CanvasNodes.Add(anyStateNode);
+                nodes.Add(anyStateNode);
             }
 
             foreach (var state in layer.States)
@@ -567,14 +573,13 @@ namespace AssetStudio.Avalonia.ViewModels
                     SelectCommand = new RelayCommand(() => SelectStateByIndex(capturedIndex))
                 };
 
-                CanvasNodes.Add(node);
+                nodes.Add(node);
                 nodeByStateIndex[state.StateIndex] = node;
 
                 maxX = Math.Max(maxX, node.X + node.Width + CanvasPaddingRight);
                 maxY = Math.Max(maxY, node.Y + node.Height + CanvasPaddingBottom);
             }
 
-            // Entry edges
             if (entryNode != null)
             {
                 if (layer.EntryTransitions.Count > 0)
@@ -583,17 +588,16 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         if (nodeByStateIndex.TryGetValue(tr.DestinationStateIndex, out var destNode))
                         {
-                            CanvasEdges.Add(CreateEdge(entryNode, destNode, TruncateEdgeLabel(tr.SummaryLabel), isEntry: true, isAnyState: false, offsetIndex: 0));
+                            edges.Add(CreateEdge(entryNode, destNode, TruncateEdgeLabel(tr.SummaryLabel), isEntry: true, isAnyState: false, offsetIndex: 0));
                         }
                     }
                 }
                 else if (layer.DefaultStateIndex >= 0 && nodeByStateIndex.TryGetValue(layer.DefaultStateIndex, out var defaultNode))
                 {
-                    CanvasEdges.Add(CreateEdge(entryNode, defaultNode, "Default", isEntry: true, isAnyState: false, offsetIndex: 0));
+                    edges.Add(CreateEdge(entryNode, defaultNode, "Default", isEntry: true, isAnyState: false, offsetIndex: 0));
                 }
             }
 
-            // AnyState edges
             if (anyStateNode != null)
             {
                 for (int i = 0; i < layer.AnyStateTransitions.Count; i++)
@@ -601,12 +605,11 @@ namespace AssetStudio.Avalonia.ViewModels
                     var tr = layer.AnyStateTransitions[i];
                     if (nodeByStateIndex.TryGetValue(tr.DestinationStateIndex, out var destNode))
                     {
-                        CanvasEdges.Add(CreateEdge(anyStateNode, destNode, TruncateEdgeLabel(tr.SummaryLabel), isEntry: false, isAnyState: true, offsetIndex: i));
+                        edges.Add(CreateEdge(anyStateNode, destNode, TruncateEdgeLabel(tr.SummaryLabel), isEntry: false, isAnyState: true, offsetIndex: i));
                     }
                 }
             }
 
-            // Track directed edge multiplicity to offset parallel/bidirectional lines cleanly
             var pairCount = new Dictionary<(int, int), int>();
             foreach (var state in layer.States)
             {
@@ -629,10 +632,12 @@ namespace AssetStudio.Avalonia.ViewModels
                     pairCount.TryGetValue(undirectedKey, out int count);
                     pairCount[undirectedKey] = count + 1;
 
-                    CanvasEdges.Add(CreateEdge(srcNode, dstNode, TruncateEdgeLabel(tr.SummaryLabel), isEntry: false, isAnyState: false, offsetIndex: count));
+                    edges.Add(CreateEdge(srcNode, dstNode, TruncateEdgeLabel(tr.SummaryLabel), isEntry: false, isAnyState: false, offsetIndex: count));
                 }
             }
 
+            _canvasNodes.ReplaceAll(nodes);
+            _canvasEdges.ReplaceAll(edges);
             CanvasWidth = maxX;
             CanvasHeight = maxY;
         }

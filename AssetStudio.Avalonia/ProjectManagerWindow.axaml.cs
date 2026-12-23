@@ -13,6 +13,8 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace AssetStudio.Avalonia;
 
@@ -22,6 +24,7 @@ public partial class ProjectManagerWindow : Window
     private readonly ApplicationCompositionRoot? _compositionRoot;
     private readonly Action? _onOpenedStartupUpdateCheck;
     private readonly Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? _navigateToMainWindow;
+    private readonly HashSet<Control> _realizedProjectContainers = new();
     private Bitmap? _windowIconBitmap;
     private CancellationTokenSource? _refreshCts;
     private bool _isClosed;
@@ -98,6 +101,13 @@ public partial class ProjectManagerWindow : Window
         ViewModel.ShowError ??= (message, title) => MessageBox.Show(this, message, title);
         ViewModel.LaunchProject ??= LaunchMainWindow;
         ViewModel.RequestClose += OnRequestClose;
+        if (ProjectListBox != null)
+        {
+            ProjectListBox.ContainerPrepared += ProjectListBox_ContainerPrepared;
+            ProjectListBox.ContainerClearing += ProjectListBox_ContainerClearing;
+        }
+        ProjectIconPathToBitmapConverter.RegisterWindow(this);
+        ProjectIconPathToBitmapConverter.IconDecoded += OnProjectIconDecoded;
 
         DataContext = ViewModel;
         if (autoRefresh)
@@ -141,6 +151,7 @@ public partial class ProjectManagerWindow : Window
             }
 
             await ViewModel.RefreshProjectsAsync(selectProjectId);
+            ProjectIconPathToBitmapConverter.MarkNeedsRevalidation();
         }
         finally
         {
@@ -193,6 +204,14 @@ public partial class ProjectManagerWindow : Window
         }
 
         ViewModel.RequestClose -= OnRequestClose;
+        ProjectIconPathToBitmapConverter.IconDecoded -= OnProjectIconDecoded;
+        ProjectIconPathToBitmapConverter.UnregisterWindow(this);
+        if (ProjectListBox != null)
+        {
+            ProjectListBox.ContainerPrepared -= ProjectListBox_ContainerPrepared;
+            ProjectListBox.ContainerClearing -= ProjectListBox_ContainerClearing;
+        }
+        _realizedProjectContainers.Clear();
         ViewModel.EditProjectAsync = null;
         ViewModel.ConfirmDeleteAsync = null;
         ViewModel.PickIl2CppDumperPathAsync = null;
@@ -203,7 +222,7 @@ public partial class ProjectManagerWindow : Window
         Icon = null;
         _windowIconBitmap?.Dispose();
         _windowIconBitmap = null;
-        ProjectIconPathToBitmapConverter.ClearCache();
+        ProjectIconPathToBitmapConverter.ClearCacheIfNoActiveWindows();
         base.OnClosed(e);
     }
 
@@ -212,6 +231,42 @@ public partial class ProjectManagerWindow : Window
         if (!launched)
         {
             Close();
+        }
+    }
+
+    private void OnProjectIconDecoded(string iconPath)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        ViewModel.NotifyIconDecoded(iconPath);
+    }
+
+    private void ProjectListBox_ContainerPrepared(object? sender, ContainerPreparedEventArgs e)
+    {
+        _realizedProjectContainers.Add(e.Container);
+    }
+
+    private void ProjectListBox_ContainerClearing(object? sender, ContainerClearingEventArgs e)
+    {
+        _realizedProjectContainers.Remove(e.Container);
+    }
+
+    internal void CollectLiveIconBitmaps(HashSet<Bitmap> liveBitmaps)
+    {
+        if (DetailIcon?.Source is Bitmap detailBitmap)
+        {
+            liveBitmaps.Add(detailBitmap);
+        }
+
+        foreach (var container in _realizedProjectContainers)
+        {
+            if (container.FindDescendantOfType<Image>()?.Source is Bitmap rowBitmap)
+            {
+                liveBitmaps.Add(rowBitmap);
+            }
         }
     }
 
@@ -317,85 +372,297 @@ public partial class ProjectManagerWindow : Window
 public sealed class ProjectIconPathToBitmapConverter : IValueConverter
 {
     private const int MaxCachedIcons = 64;
-    private readonly record struct IconCacheKey(string Path, long Ticks);
-    private readonly record struct IconCacheEntry(IconCacheKey Key, Bitmap? Bitmap);
+    private const long RevalidateIntervalMs = 2000;
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private sealed class IconCacheEntry : IDisposable
+    {
+        public IconCacheEntry(string path, long? fileTicks, Bitmap? bitmap, long lastCheckedTickMs)
+        {
+            Path = path;
+            FileTicks = fileTicks;
+            Bitmap = bitmap;
+            LastCheckedTickMs = lastCheckedTickMs;
+        }
+
+        public string Path { get; }
+        public long? FileTicks { get; set; }
+        public Bitmap? Bitmap { get; set; }
+        public long LastCheckedTickMs { get; set; }
+
+        public void Dispose()
+        {
+            var bitmap = Bitmap;
+            Bitmap = null;
+            bitmap?.Dispose();
+        }
+    }
 
     private static readonly Lazy<Bitmap?> DefaultIcon = new(LoadDefaultIcon);
     private static readonly object CacheLock = new();
-    private static readonly Dictionary<IconCacheKey, LinkedListNode<IconCacheEntry>> CacheMap = new();
+    private static readonly Dictionary<string, LinkedListNode<IconCacheEntry>> CacheMap = new(PathComparer);
     private static readonly LinkedList<IconCacheEntry> CacheOrder = new();
+    private static readonly HashSet<string> InFlightPaths = new(PathComparer);
+    private static readonly List<Bitmap> RetiredBitmaps = new();
+    private static readonly List<ProjectManagerWindow> ActiveWindows = new();
+    private static int _cacheGeneration;
+    private static int _sweepScheduled;
+
+    internal static event Action<string>? IconDecoded;
+
+    internal static void RegisterWindow(ProjectManagerWindow window)
+    {
+        lock (CacheLock)
+        {
+            if (!ActiveWindows.Contains(window))
+            {
+                ActiveWindows.Add(window);
+            }
+        }
+    }
+
+    internal static void UnregisterWindow(ProjectManagerWindow window)
+    {
+        lock (CacheLock)
+        {
+            ActiveWindows.Remove(window);
+        }
+    }
+
+    internal static void MarkNeedsRevalidation()
+    {
+        long staleTick = Environment.TickCount64 - RevalidateIntervalMs;
+        lock (CacheLock)
+        {
+            foreach (var entry in CacheOrder)
+            {
+                entry.LastCheckedTickMs = staleTick;
+            }
+        }
+    }
 
     public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {
         var path = value as string;
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return DefaultIcon.Value;
         }
+
+        int generation;
+        bool shouldQueueLoad = false;
+        bool hasCachedEntry = false;
+        long? knownTicks = null;
+        Bitmap? resultBitmap = null;
+        long nowTickMs = Environment.TickCount64;
+
+        lock (CacheLock)
+        {
+            generation = _cacheGeneration;
+            if (CacheMap.TryGetValue(path, out var existingNode))
+            {
+                CacheOrder.Remove(existingNode);
+                CacheOrder.AddFirst(existingNode);
+                resultBitmap = existingNode.Value.Bitmap;
+                hasCachedEntry = true;
+                knownTicks = existingNode.Value.FileTicks;
+                if (unchecked(nowTickMs - existingNode.Value.LastCheckedTickMs) >= RevalidateIntervalMs
+                    && InFlightPaths.Add(path))
+                {
+                    shouldQueueLoad = true;
+                }
+            }
+            else if (InFlightPaths.Add(path))
+            {
+                shouldQueueLoad = true;
+            }
+        }
+
+        if (shouldQueueLoad)
+        {
+            AsyncTaskObserver.Observe(
+                LoadOrValidateIconAsync(path, generation, knownTicks, hasCachedEntry),
+                "ProjectIconPathToBitmapConverter.LoadIcon");
+        }
+
+        return resultBitmap ?? DefaultIcon.Value;
+    }
+
+    private static async Task LoadOrValidateIconAsync(
+        string path,
+        int generation,
+        long? knownTicks,
+        bool hasCachedEntry)
+    {
+        Bitmap? loaded = null;
+        long? fileTicks = null;
+        bool unchanged = false;
+        bool insertedIntoCache = false;
+        bool shouldNotify = false;
+        bool shouldSweep = false;
 
         try
         {
-            var key = new IconCacheKey(path, File.GetLastWriteTimeUtc(path).Ticks);
-            lock (CacheLock)
+            var probeResult = await Task.Run(() =>
             {
-                if (CacheMap.TryGetValue(key, out var existingNode))
+                if (!File.Exists(path))
                 {
-                    CacheOrder.Remove(existingNode);
-                    CacheOrder.AddFirst(existingNode);
-                    return existingNode.Value.Bitmap ?? DefaultIcon.Value;
+                    return (Exists: false, Ticks: (long?)null, Bitmap: (Bitmap?)null, Unchanged: hasCachedEntry && !knownTicks.HasValue);
                 }
-            }
 
-            var loaded = LoadBitmap(path);
+                long ticks = File.GetLastWriteTimeUtc(path).Ticks;
+                if (hasCachedEntry && knownTicks.HasValue && knownTicks.Value == ticks)
+                {
+                    return (Exists: true, Ticks: (long?)ticks, Bitmap: (Bitmap?)null, Unchanged: true);
+                }
+
+                return (Exists: true, Ticks: (long?)ticks, Bitmap: LoadBitmap(path), Unchanged: false);
+            }).ConfigureAwait(false);
+
+            fileTicks = probeResult.Ticks;
+            loaded = probeResult.Bitmap;
+            unchanged = probeResult.Unchanged;
+            long nowTickMs = Environment.TickCount64;
+
             lock (CacheLock)
             {
-                if (CacheMap.TryGetValue(key, out var existingNode))
+                if (generation != _cacheGeneration)
                 {
                     loaded?.Dispose();
+                    return;
+                }
+
+                InFlightPaths.Remove(path);
+
+                if (CacheMap.TryGetValue(path, out var existingNode))
+                {
+                    if (unchanged || existingNode.Value.FileTicks == fileTicks)
+                    {
+                        existingNode.Value.LastCheckedTickMs = nowTickMs;
+                        loaded?.Dispose();
+                        return;
+                    }
+
+                    if (existingNode.Value.Bitmap != null)
+                    {
+                        RetiredBitmaps.Add(existingNode.Value.Bitmap);
+                    }
+
+                    existingNode.Value.FileTicks = fileTicks;
+                    existingNode.Value.Bitmap = loaded;
+                    existingNode.Value.LastCheckedTickMs = nowTickMs;
+                    insertedIntoCache = true;
                     CacheOrder.Remove(existingNode);
                     CacheOrder.AddFirst(existingNode);
-                    return existingNode.Value.Bitmap ?? DefaultIcon.Value;
+                    shouldNotify = true;
+                    shouldSweep = RetiredBitmaps.Count > 0;
                 }
-
-                while (CacheMap.Count >= MaxCachedIcons && CacheOrder.Last != null)
+                else
                 {
-                    var victim = CacheOrder.Last;
-                    CacheOrder.RemoveLast();
-                    CacheMap.Remove(victim.Value.Key);
+                    while (CacheMap.Count >= MaxCachedIcons && CacheOrder.Last != null)
+                    {
+                        var victim = CacheOrder.Last;
+                        CacheOrder.RemoveLast();
+                        CacheMap.Remove(victim.Value.Path);
+                        var evictedBitmap = victim.Value.Bitmap;
+                        victim.Value.Bitmap = null;
+                        if (evictedBitmap != null)
+                        {
+                            RetiredBitmaps.Add(evictedBitmap);
+                        }
+                    }
+
+                    var newNode = new LinkedListNode<IconCacheEntry>(new IconCacheEntry(path, fileTicks, loaded, nowTickMs));
+                    CacheOrder.AddFirst(newNode);
+                    CacheMap[path] = newNode;
+                    insertedIntoCache = true;
+                    shouldNotify = loaded != null;
+                    shouldSweep = RetiredBitmaps.Count > 0;
                 }
-
-                var newNode = new LinkedListNode<IconCacheEntry>(new IconCacheEntry(key, loaded));
-                CacheOrder.AddFirst(newNode);
-                CacheMap[key] = newNode;
             }
-
-            return loaded ?? DefaultIcon.Value;
         }
         catch
         {
-            return DefaultIcon.Value;
-        }
-    }
-
-    internal static void ClearCache()
-    {
-        List<Bitmap>? toDispose = null;
-        lock (CacheLock)
-        {
-            if (CacheOrder.Count > 0)
+            if (!insertedIntoCache)
             {
-                toDispose = new List<Bitmap>(CacheOrder.Count);
-                foreach (var entry in CacheOrder)
+                loaded?.Dispose();
+            }
+
+            lock (CacheLock)
+            {
+                if (generation == _cacheGeneration)
                 {
-                    if (entry.Bitmap != null)
-                    {
-                        toDispose.Add(entry.Bitmap);
-                    }
+                    InFlightPaths.Remove(path);
                 }
             }
 
-            CacheMap.Clear();
-            CacheOrder.Clear();
+            return;
+        }
+
+        if (shouldNotify)
+        {
+            TryPostToUi(() =>
+            {
+                IconDecoded?.Invoke(path);
+                if (shouldSweep)
+                {
+                    ScheduleRetiredSweep();
+                }
+            });
+        }
+        else if (shouldSweep)
+        {
+            ScheduleRetiredSweep();
+        }
+    }
+
+    private static void ScheduleRetiredSweep()
+    {
+        if (Interlocked.Exchange(ref _sweepScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        if (!TryPostToUi(SweepRetiredBitmaps))
+        {
+            Interlocked.Exchange(ref _sweepScheduled, 0);
+        }
+    }
+
+    private static void SweepRetiredBitmaps()
+    {
+        Interlocked.Exchange(ref _sweepScheduled, 0);
+        ProjectManagerWindow[] windows;
+        lock (CacheLock)
+        {
+            if (RetiredBitmaps.Count == 0)
+            {
+                return;
+            }
+
+            windows = ActiveWindows.ToArray();
+        }
+
+        var liveBitmaps = new HashSet<Bitmap>();
+        for (int i = 0; i < windows.Length; i++)
+        {
+            windows[i].CollectLiveIconBitmaps(liveBitmaps);
+        }
+
+        List<Bitmap>? toDispose = null;
+        lock (CacheLock)
+        {
+            for (int i = RetiredBitmaps.Count - 1; i >= 0; i--)
+            {
+                var candidate = RetiredBitmaps[i];
+                if (!liveBitmaps.Contains(candidate))
+                {
+                    RetiredBitmaps.RemoveAt(i);
+                    toDispose ??= new List<Bitmap>();
+                    toDispose.Add(candidate);
+                }
+            }
         }
 
         if (toDispose != null)
@@ -403,6 +670,76 @@ public sealed class ProjectIconPathToBitmapConverter : IValueConverter
             for (int i = 0; i < toDispose.Count; i++)
             {
                 toDispose[i].Dispose();
+            }
+        }
+    }
+
+    private static bool TryPostToUi(Action action)
+    {
+        try
+        {
+            Dispatcher.UIThread.Post(action, DispatcherPriority.Background);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static void ClearCacheIfNoActiveWindows()
+    {
+        bool hasActiveWindows;
+        lock (CacheLock)
+        {
+            hasActiveWindows = ActiveWindows.Count > 0;
+        }
+
+        if (hasActiveWindows)
+        {
+            ScheduleRetiredSweep();
+            return;
+        }
+
+        ClearCache();
+    }
+
+    internal static void ClearCache()
+    {
+        List<IconCacheEntry>? entriesToDispose = null;
+        List<Bitmap>? retiredToDispose = null;
+        lock (CacheLock)
+        {
+            _cacheGeneration++;
+            InFlightPaths.Clear();
+            if (CacheOrder.Count > 0)
+            {
+                entriesToDispose = new List<IconCacheEntry>(CacheOrder);
+            }
+
+            if (RetiredBitmaps.Count > 0)
+            {
+                retiredToDispose = new List<Bitmap>(RetiredBitmaps);
+                RetiredBitmaps.Clear();
+            }
+
+            CacheMap.Clear();
+            CacheOrder.Clear();
+        }
+
+        if (entriesToDispose != null)
+        {
+            for (int i = 0; i < entriesToDispose.Count; i++)
+            {
+                entriesToDispose[i].Dispose();
+            }
+        }
+
+        if (retiredToDispose != null)
+        {
+            for (int i = 0; i < retiredToDispose.Count; i++)
+            {
+                retiredToDispose[i].Dispose();
             }
         }
     }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
+using AssetStudio.Models;
 using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -171,6 +172,7 @@ namespace AssetStudio.Avalonia.ViewModels
         };
 
         private readonly List<CSharpExportAssemblyRowViewModel> _allAssemblies;
+        private readonly BulkObservableCollection<CSharpExportAssemblyRowViewModel> _filteredAssemblies = new();
         private readonly RelayCommand _selectAllVisibleCommand;
         private readonly RelayCommand _selectGameOnlyCommand;
         private readonly RelayCommand _deselectAllCommand;
@@ -217,8 +219,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 _allAssemblies.Add(new CSharpExportAssemblyRowViewModel(entry, isDefaultSelected, OnRowSelectionChanged));
             }
 
-            FilteredAssemblies = new ObservableCollection<CSharpExportAssemblyRowViewModel>();
-
             _selectAllVisibleCommand = new RelayCommand(SelectAllVisible, () => FilteredAssemblies.Count > 0);
             _selectGameOnlyCommand = new RelayCommand(SelectGameOnly, () => _allAssemblies.Count > 0);
             _deselectAllCommand = new RelayCommand(DeselectAll, () => SelectedCount > 0);
@@ -245,7 +245,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<CSharpExportAssemblyRowViewModel> AllAssemblies => _allAssemblies;
 
-        public ObservableCollection<CSharpExportAssemblyRowViewModel> FilteredAssemblies { get; }
+        public ObservableCollection<CSharpExportAssemblyRowViewModel> FilteredAssemblies => _filteredAssemblies;
 
         public IReadOnlyList<string> LayoutModeOptions => LayoutModeChoices;
 
@@ -420,7 +420,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ApplyFilter()
         {
             var query = _searchText.Trim();
-            FilteredAssemblies.Clear();
+            var filtered = new List<CSharpExportAssemblyRowViewModel>(_allAssemblies.Count);
 
             for (var i = 0; i < _allAssemblies.Count; i++)
             {
@@ -435,8 +435,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     continue;
                 }
 
-                FilteredAssemblies.Add(row);
+                filtered.Add(row);
             }
+
+            _filteredAssemblies.ReplaceAll(filtered);
 
             OnPropertyChanged(nameof(FilteredCount));
             OnPropertyChanged(nameof(HasNoFilteredAssemblies));

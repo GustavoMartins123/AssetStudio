@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -96,9 +97,21 @@ public sealed class EditingCoordinator
 {
     private const int Scene3DTexturePreviewCacheLimit = 16;
 
+    private readonly record struct TexturePreviewCacheEntry(string Path, MaterialLiveTexturePayload? Payload);
+
     private readonly ModBatchQueueService? _defaultBatchQueue;
     private readonly object _texturePreviewCacheLock = new();
-    private readonly Dictionary<string, MaterialLiveTexturePayload?> _scene3DTexturePreviewCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, LinkedListNode<TexturePreviewCacheEntry>> _scene3DTexturePreviewCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<TexturePreviewCacheEntry> _scene3DTexturePreviewLru = new();
+
+    private IEditingWorkflowHost? _hookedHost;
+    private Action<string>? _editHistoryAppliedHandler;
+    private PropertyChangedEventHandler? _scene3DPreviewPropertyChangedHandler;
+    private Action<Scene3DRenderItem>? _editMeshRequestedHandler;
+    private Action<Scene3DRenderItem>? _editTextureRequestedHandler;
+    private Action<Scene3DRenderItem>? _editScriptRequestedHandler;
+    private Action<Scene3DScriptChoice>? _scriptChoiceSelectedHandler;
+    private Action<Scene3DAssetSessionEdit, bool>? _assetStateAppliedHandler;
 
     public EditingCoordinator()
         : this(batchQueue: null)
@@ -118,8 +131,11 @@ public sealed class EditingCoordinator
     public void InitializeEditHistoryHooks(IEditingWorkflowHost host)
     {
         ArgumentNullException.ThrowIfNull(host);
-        host.EditHistory.Applied += message => host.UpdateStatus(message);
-        host.Scene3DPreview.PropertyChanged += (_, e) =>
+        DetachEditHistoryHooks();
+
+        _hookedHost = host;
+        _editHistoryAppliedHandler = message => host.UpdateStatus(message);
+        _scene3DPreviewPropertyChangedHandler = (_, e) =>
         {
             if (e.PropertyName == nameof(Scene3DPreviewViewModel.IsSceneModeActive))
             {
@@ -130,12 +146,73 @@ public sealed class EditingCoordinator
                 host.UpdateSelectedItemEditBadge();
             }
         };
-        host.Scene3DPreview.EditMeshRequested += item => _ = EditScene3DMeshWorkflowAsync(host, item);
-        host.Scene3DPreview.EditTextureRequested += item => _ = EditScene3DTextureWorkflowAsync(host, item);
-        host.Scene3DPreview.EditScriptRequested += item => _ = EditScene3DScriptWorkflowAsync(host, item);
-        host.Scene3DPreview.ScriptChoiceSelected += choice => _ = EditScene3DScriptChoiceWorkflowAsync(host, choice);
-        host.Scene3DSessionEdits.AssetStateApplied += host.OnScene3DSessionAssetStateApplied;
+        _editMeshRequestedHandler = item => _ = EditScene3DMeshWorkflowAsync(host, item);
+        _editTextureRequestedHandler = item => _ = EditScene3DTextureWorkflowAsync(host, item);
+        _editScriptRequestedHandler = item => _ = EditScene3DScriptWorkflowAsync(host, item);
+        _scriptChoiceSelectedHandler = choice => _ = EditScene3DScriptChoiceWorkflowAsync(host, choice);
+        _assetStateAppliedHandler = host.OnScene3DSessionAssetStateApplied;
+
+        host.EditHistory.Applied += _editHistoryAppliedHandler;
+        host.Scene3DPreview.PropertyChanged += _scene3DPreviewPropertyChangedHandler;
+        host.Scene3DPreview.EditMeshRequested += _editMeshRequestedHandler;
+        host.Scene3DPreview.EditTextureRequested += _editTextureRequestedHandler;
+        host.Scene3DPreview.EditScriptRequested += _editScriptRequestedHandler;
+        host.Scene3DPreview.ScriptChoiceSelected += _scriptChoiceSelectedHandler;
+        host.Scene3DSessionEdits.AssetStateApplied += _assetStateAppliedHandler;
         host.RefreshActiveEditHistory();
+    }
+
+    public void DetachEditHistoryHooks()
+    {
+        var host = _hookedHost;
+        if (host == null)
+        {
+            return;
+        }
+
+        if (_editHistoryAppliedHandler != null)
+        {
+            host.EditHistory.Applied -= _editHistoryAppliedHandler;
+        }
+
+        if (_scene3DPreviewPropertyChangedHandler != null)
+        {
+            host.Scene3DPreview.PropertyChanged -= _scene3DPreviewPropertyChangedHandler;
+        }
+
+        if (_editMeshRequestedHandler != null)
+        {
+            host.Scene3DPreview.EditMeshRequested -= _editMeshRequestedHandler;
+        }
+
+        if (_editTextureRequestedHandler != null)
+        {
+            host.Scene3DPreview.EditTextureRequested -= _editTextureRequestedHandler;
+        }
+
+        if (_editScriptRequestedHandler != null)
+        {
+            host.Scene3DPreview.EditScriptRequested -= _editScriptRequestedHandler;
+        }
+
+        if (_scriptChoiceSelectedHandler != null)
+        {
+            host.Scene3DPreview.ScriptChoiceSelected -= _scriptChoiceSelectedHandler;
+        }
+
+        if (_assetStateAppliedHandler != null)
+        {
+            host.Scene3DSessionEdits.AssetStateApplied -= _assetStateAppliedHandler;
+        }
+
+        _hookedHost = null;
+        _editHistoryAppliedHandler = null;
+        _scene3DPreviewPropertyChangedHandler = null;
+        _editMeshRequestedHandler = null;
+        _editTextureRequestedHandler = null;
+        _editScriptRequestedHandler = null;
+        _scriptChoiceSelectedHandler = null;
+        _assetStateAppliedHandler = null;
     }
 
     public StructuredEditWorkbenchTarget ResolveStructuredEditWorkbenchTarget(
@@ -192,7 +269,7 @@ public sealed class EditingCoordinator
 
         if (!string.IsNullOrWhiteSpace(target.ContainerPath))
         {
-            vm.ProbeContainer();
+            AsyncTaskObserver.Observe(vm.ProbeContainerAsync(), "EditingCoordinator.ProbeStructuredEditWorkbench");
         }
         else
         {
@@ -221,6 +298,28 @@ public sealed class EditingCoordinator
         }
 
         return (sourcePath, serializedEntryName);
+    }
+
+    private static async Task<(string? SourcePath, string? SerializedEntryName)> ResolveEditableSourcePathWithSceneFallbackAsync(
+        AssetItem item,
+        Func<AssetItem, string?> resolveEditableSourcePath,
+        Func<string, string?> resolveSceneDependencyDiskPath)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+        string? sourcePath = resolveEditableSourcePath(item);
+        bool sourceExists = !string.IsNullOrWhiteSpace(sourcePath) && await Task.Run(() => File.Exists(sourcePath));
+        if (!sourceExists && !string.IsNullOrWhiteSpace(serializedEntryName))
+        {
+            string? diskPath = resolveSceneDependencyDiskPath(serializedEntryName);
+            if (!string.IsNullOrWhiteSpace(diskPath) && await Task.Run(() => File.Exists(diskPath)))
+            {
+                sourcePath = diskPath;
+                sourceExists = true;
+            }
+        }
+
+        return (sourceExists ? sourcePath : null, serializedEntryName);
     }
 
     public (AssetEditCapabilityAssessment Assessment, ContainerEditCapabilityMatrix? Matrix) EvaluateAssetEditCapability(
@@ -425,11 +524,11 @@ public sealed class EditingCoordinator
             return;
         }
 
-        var (sourcePath, serializedEntryName) = ResolveEditableSourcePathWithSceneFallback(
+        var (sourcePath, serializedEntryName) = await ResolveEditableSourcePathWithSceneFallbackAsync(
             item,
             host.ResolveEditableSourceFilePath,
             host.ResolveSceneDependencyDiskPath);
-        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        if (string.IsNullOrWhiteSpace(sourcePath))
         {
             const string msg = "Could not locate the source file on disk for the selected Material.";
             host.UpdateStatus(msg);
@@ -576,7 +675,7 @@ public sealed class EditingCoordinator
         }
 
         string? sourcePath = host.ResolveEditableSourceFilePath(item);
-        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        if (string.IsNullOrWhiteSpace(sourcePath) || !await Task.Run(() => File.Exists(sourcePath)))
         {
             const string msg = "Could not locate the source file on disk for the selected AudioClip.";
             host.UpdateStatus(msg);
@@ -679,7 +778,7 @@ public sealed class EditingCoordinator
         }
 
         string? sourcePath = host.ResolveEditableSourceFilePath(item);
-        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        if (string.IsNullOrWhiteSpace(sourcePath) || !await Task.Run(() => File.Exists(sourcePath)))
         {
             const string msg = "Could not locate the source file on disk for the selected AnimationClip.";
             host.UpdateStatus(msg);
@@ -1222,16 +1321,18 @@ public sealed class EditingCoordinator
         var goItem = host.ResolveScene3DAssetItem(item.SourceFileName, item.GameObjectPathId, ClassIDType.GameObject, item.Name);
         string? sourcePath = goItem != null ? host.ResolveEditableSourceFilePath(goItem) : null;
         string? serializedEntryName = goItem?.SourceFile?.fileName ?? goItem?.Handle?.SerializedFileName ?? item.SourceFileName;
-        if ((string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath)) && !string.IsNullOrWhiteSpace(serializedEntryName))
+        bool sourceExists = !string.IsNullOrWhiteSpace(sourcePath) && await Task.Run(() => File.Exists(sourcePath));
+        if (!sourceExists && !string.IsNullOrWhiteSpace(serializedEntryName))
         {
             string? diskPath = host.ResolveSceneDependencyDiskPath(serializedEntryName);
-            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+            if (!string.IsNullOrWhiteSpace(diskPath) && await Task.Run(() => File.Exists(diskPath)))
             {
                 sourcePath = diskPath;
+                sourceExists = true;
             }
         }
 
-        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        if (!sourceExists || string.IsNullOrWhiteSpace(sourcePath))
         {
             string msg = goItem == null
                 ? $"Could not locate GameObject '{item.Name}' (PathID {item.GameObjectPathId}) or its scene file on disk for Transform editing."
@@ -1985,11 +2086,21 @@ public sealed class EditingCoordinator
         }
 
         string path = state.ReplacementFilePath;
-        MaterialLiveTexturePayload? payload;
+        MaterialLiveTexturePayload? payload = null;
         bool cacheHit;
         lock (_texturePreviewCacheLock)
         {
-            cacheHit = _scene3DTexturePreviewCache.TryGetValue(path, out payload);
+            if (_scene3DTexturePreviewCache.TryGetValue(path, out var existingNode))
+            {
+                _scene3DTexturePreviewLru.Remove(existingNode);
+                _scene3DTexturePreviewLru.AddFirst(existingNode);
+                payload = existingNode.Value.Payload;
+                cacheHit = true;
+            }
+            else
+            {
+                cacheHit = false;
+            }
         }
 
         if (!cacheHit)
@@ -1997,11 +2108,25 @@ public sealed class EditingCoordinator
             payload = await Task.Run(() => MaterialLivePreviewService.TryDecodeImageFileToLivePayload(path));
             lock (_texturePreviewCacheLock)
             {
-                if (_scene3DTexturePreviewCache.Count >= Scene3DTexturePreviewCacheLimit)
+                if (_scene3DTexturePreviewCache.TryGetValue(path, out var existingNode))
                 {
-                    _scene3DTexturePreviewCache.Clear();
+                    existingNode.Value = new TexturePreviewCacheEntry(path, payload);
+                    _scene3DTexturePreviewLru.Remove(existingNode);
+                    _scene3DTexturePreviewLru.AddFirst(existingNode);
                 }
-                _scene3DTexturePreviewCache[path] = payload;
+                else
+                {
+                    while (_scene3DTexturePreviewCache.Count >= Scene3DTexturePreviewCacheLimit && _scene3DTexturePreviewLru.Last != null)
+                    {
+                        var victim = _scene3DTexturePreviewLru.Last;
+                        _scene3DTexturePreviewLru.RemoveLast();
+                        _scene3DTexturePreviewCache.Remove(victim.Value.Path);
+                    }
+
+                    var node = new LinkedListNode<TexturePreviewCacheEntry>(new TexturePreviewCacheEntry(path, payload));
+                    _scene3DTexturePreviewLru.AddFirst(node);
+                    _scene3DTexturePreviewCache[path] = node;
+                }
             }
         }
 
@@ -2146,6 +2271,7 @@ public sealed class EditingCoordinator
         lock (_texturePreviewCacheLock)
         {
             _scene3DTexturePreviewCache.Clear();
+            _scene3DTexturePreviewLru.Clear();
         }
     }
 

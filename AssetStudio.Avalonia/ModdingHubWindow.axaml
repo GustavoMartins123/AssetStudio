@@ -131,6 +131,11 @@
                                              SelectedItem="{Binding SelectedModInstall, Mode=TwoWay}"
                                              Background="Transparent"
                                              BorderThickness="0">
+                                        <ListBox.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <VirtualizingStackPanel />
+                                            </ItemsPanelTemplate>
+                                        </ListBox.ItemsPanel>
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:ModInstallRowViewModel" x:CompileBindings="True">
                                                 <Grid ColumnDefinitions="124,220,*,84,140" ColumnSpacing="8" Margin="2,2">
@@ -260,6 +265,11 @@
                                                  ItemsSource="{Binding SelectedInstallFiles}"
                                                  Background="Transparent"
                                                  BorderThickness="0">
+                                            <ListBox.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <VirtualizingStackPanel />
+                                                </ItemsPanelTemplate>
+                                            </ListBox.ItemsPanel>
                                             <ListBox.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:ModInstallFileRowViewModel" x:CompileBindings="True">
                                                     <Grid ColumnDefinitions="82,*,240" ColumnSpacing="8">
@@ -334,6 +344,11 @@
                                              SelectedItem="{Binding SelectedAssetEdit, Mode=TwoWay}"
                                              Background="Transparent"
                                              BorderThickness="0">
+                                        <ListBox.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <VirtualizingStackPanel />
+                                            </ItemsPanelTemplate>
+                                        </ListBox.ItemsPanel>
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:ModAssetEditRowViewModel" x:CompileBindings="True">
                                                 <Grid ColumnDefinitions="136,105,180,145,145,62,*" ColumnSpacing="8" Margin="2,2">
@@ -519,6 +534,11 @@
                                              SelectedItem="{Binding SelectedBatchQueueItem, Mode=TwoWay}"
                                              Background="Transparent"
                                              BorderThickness="0">
+                                        <ListBox.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <VirtualizingStackPanel />
+                                            </ItemsPanelTemplate>
+                                        </ListBox.ItemsPanel>
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:ModBatchQueueRowViewModel" x:CompileBindings="True">
                                                 <Grid ColumnDefinitions="105,190,155,155,*,74" ColumnSpacing="8" Margin="2,2">

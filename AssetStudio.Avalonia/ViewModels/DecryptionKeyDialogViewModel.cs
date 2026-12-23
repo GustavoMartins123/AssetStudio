@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using AssetStudio.Analysis;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Decryption;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -192,7 +193,12 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly IDialogService? _dialogService;
         private readonly string? _userProfilesDirectoryOverride;
         private readonly DecryptionKeyWorkflowService _workflowService;
+        private readonly BulkObservableCollection<DecryptionProfileListItemViewModel> _profiles = new();
+        private readonly BulkObservableCollection<DecryptionBarrierSampleItem> _barrierSamples = new();
+        private readonly BulkObservableCollection<DetectedAlgorithmCandidateItem> _detectedAlgorithms = new();
+        private readonly BulkObservableCollection<VariantAdapterOptionViewModel> _variantAdapterOptions = new();
         private bool _profilesModified;
+        private bool _isBusy;
 
         private DecryptionProfileListItemViewModel? _selectedProfile;
         private string _profileId = string.Empty;
@@ -262,11 +268,6 @@ namespace AssetStudio.Avalonia.ViewModels
             SaltFormatOptions = DecryptionKeyWorkflowService.DefaultSaltFormatOptions;
             DerivedKeyLengthOptions = DecryptionKeyWorkflowService.DefaultDerivedKeyLengthOptions;
 
-            Profiles = new ObservableCollection<DecryptionProfileListItemViewModel>();
-            BarrierSamples = new ObservableCollection<DecryptionBarrierSampleItem>();
-            DetectedAlgorithms = new ObservableCollection<DetectedAlgorithmCandidateItem>();
-            VariantAdapterOptions = new ObservableCollection<VariantAdapterOptionViewModel>();
-
             var defaultPattern = _workflowService.DeriveDefaultFilePattern(_context.DetectedBarriers);
             if (!string.IsNullOrWhiteSpace(defaultPattern))
             {
@@ -275,10 +276,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (_context.DetectedBarriers != null && _context.DetectedBarriers.Count > 0)
             {
-                foreach (var barrier in _context.DetectedBarriers.Take(6))
-                {
-                    BarrierSamples.Add(new DecryptionBarrierSampleItem(barrier));
-                }
+                var samples = _context.DetectedBarriers.Take(6).Select(static b => new DecryptionBarrierSampleItem(b)).ToArray();
+                _barrierSamples.ReplaceAll(samples);
             }
 
             _captureCandidateFiles.AddRange(_workflowService.CollectInitialCaptureCandidates(
@@ -294,7 +293,7 @@ namespace AssetStudio.Avalonia.ViewModels
             NewProfileCommand = new RelayCommand(ResetEditorForm);
             LoadSelectedProfileCommand = new RelayCommand(LoadSelectedProfileIntoEditor, () => SelectedProfile != null);
             SaveProfileCommand = new RelayCommand(ExecuteSaveProfile);
-            TestKeyCommand = new RelayCommand(ExecuteTestKey);
+            TestKeyCommand = new RelayCommand(ExecuteTestKey, () => !IsBusy);
             BrowseBlock512CatalogCommand = new AsyncRelayCommand(ExecuteBrowseBlock512CatalogAsync);
             DeleteSelectedProfileCommand = new RelayCommand(ExecuteDeleteSelectedProfile, () => SelectedProfile != null);
             ImportJsonCommand = new AsyncRelayCommand(ExecuteImportJsonAsync);
@@ -327,10 +326,22 @@ namespace AssetStudio.Avalonia.ViewModels
         public IReadOnlyList<string> SaltFormatOptions { get; }
         public IReadOnlyList<string> DerivedKeyLengthOptions { get; }
 
-        public ObservableCollection<DecryptionProfileListItemViewModel> Profiles { get; }
-        public ObservableCollection<DecryptionBarrierSampleItem> BarrierSamples { get; }
-        public ObservableCollection<DetectedAlgorithmCandidateItem> DetectedAlgorithms { get; }
-        public ObservableCollection<VariantAdapterOptionViewModel> VariantAdapterOptions { get; }
+        public ObservableCollection<DecryptionProfileListItemViewModel> Profiles => _profiles;
+        public ObservableCollection<DecryptionBarrierSampleItem> BarrierSamples => _barrierSamples;
+        public ObservableCollection<DetectedAlgorithmCandidateItem> DetectedAlgorithms => _detectedAlgorithms;
+        public ObservableCollection<VariantAdapterOptionViewModel> VariantAdapterOptions => _variantAdapterOptions;
+
+        public bool IsBusy
+        {
+            get => _isBusy;
+            private set
+            {
+                if (SetProperty(ref _isBusy, value))
+                {
+                    TestKeyCommand.NotifyCanExecuteChanged();
+                }
+            }
+        }
 
         public bool IsInitialLoadPrompt => _context.IsInitialLoadPrompt;
         public bool HasEncryptedFiles => _context.EncryptedFileCount > 0;
@@ -932,11 +943,13 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             var snapshot = _workflowService.GetProfilesAndPluginsSnapshot();
 
-            Profiles.Clear();
-            foreach (var p in snapshot.Profiles)
+            var profileItems = new DecryptionProfileListItemViewModel[snapshot.Profiles.Count];
+            for (int i = 0; i < snapshot.Profiles.Count; i++)
             {
-                Profiles.Add(new DecryptionProfileListItemViewModel(p));
+                profileItems[i] = new DecryptionProfileListItemViewModel(snapshot.Profiles[i]);
             }
+
+            _profiles.ReplaceAll(profileItems);
 
             OnPropertyChanged(nameof(HasProfiles));
             PluginsSummaryText = snapshot.PluginsSummaryText;
@@ -944,17 +957,20 @@ namespace AssetStudio.Avalonia.ViewModels
             _isRefreshingVariantAdapters = true;
             try
             {
-                VariantAdapterOptions.Clear();
-                foreach (var spec in snapshot.VariantAdapterOptions)
+                var adapterItems = new VariantAdapterOptionViewModel[snapshot.VariantAdapterOptions.Count];
+                for (int i = 0; i < snapshot.VariantAdapterOptions.Count; i++)
                 {
-                    VariantAdapterOptions.Add(new VariantAdapterOptionViewModel(spec.AdapterId, spec.DisplayLabel, spec.DetailText));
+                    var spec = snapshot.VariantAdapterOptions[i];
+                    adapterItems[i] = new VariantAdapterOptionViewModel(spec.AdapterId, spec.DisplayLabel, spec.DetailText);
                 }
 
-                var autoOption = VariantAdapterOptions.FirstOrDefault();
+                _variantAdapterOptions.ReplaceAll(adapterItems);
+
+                var autoOption = _variantAdapterOptions.FirstOrDefault();
                 string? activeId = snapshot.SelectedVariantAdapterId;
                 SelectedVariantAdapter = string.IsNullOrWhiteSpace(activeId)
                     ? autoOption
-                    : VariantAdapterOptions.FirstOrDefault(o => string.Equals(o.AdapterId, activeId, StringComparison.OrdinalIgnoreCase)) ?? autoOption;
+                    : _variantAdapterOptions.FirstOrDefault(o => string.Equals(o.AdapterId, activeId, StringComparison.OrdinalIgnoreCase)) ?? autoOption;
 
                 VariantAdaptersSummaryText = snapshot.VariantAdaptersSummaryText;
                 OnPropertyChanged(nameof(HasRegisteredVariantAdapters));
@@ -1175,16 +1191,16 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void PopulateDetectedAlgorithmCandidates(string defaultBarrierPattern)
         {
-            DetectedAlgorithms.Clear();
-
             var candidateSpecs = _workflowService.DiscoverAlgorithmCandidates(
                 _context.DetectedBarriers,
                 _context.CatalogHints,
                 defaultBarrierPattern);
 
-            foreach (var spec in candidateSpecs)
+            var candidates = new DetectedAlgorithmCandidateItem[candidateSpecs.Count];
+            for (int i = 0; i < candidateSpecs.Count; i++)
             {
-                DetectedAlgorithms.Add(new DetectedAlgorithmCandidateItem(
+                var spec = candidateSpecs[i];
+                candidates[i] = new DetectedAlgorithmCandidateItem(
                     schemeId: spec.SchemeId,
                     algorithmIndex: spec.AlgorithmIndex,
                     displayName: spec.DisplayName,
@@ -1199,8 +1215,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     suggestedIvModeIndex: spec.SuggestedIvModeIndex,
                     suggestedIvFromPrefix: spec.SuggestedIvFromPrefix,
                     suggestedCatalogPath: spec.SuggestedCatalogPath,
-                    onSelect: selected => ApplyDetectedCandidate(selected, preserveUserInputs: true)));
+                    onSelect: selected => ApplyDetectedCandidate(selected, preserveUserInputs: true));
             }
+
+            _detectedAlgorithms.ReplaceAll(candidates);
 
             OnPropertyChanged(nameof(HasDetectedAlgorithms));
             OnPropertyChanged(nameof(HasMultipleDetectedAlgorithms));
@@ -1311,10 +1329,50 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public async Task<bool> TestKeyAsync(CancellationToken cancellationToken = default)
+        {
+            if (IsBusy)
+            {
+                return false;
+            }
+
+            ClearFeedback();
+            var input = CreateEditorInput();
+            var checkedOtherCandidates = BuildCheckedOtherCandidates();
+            IsBusy = true;
+            StatusMessage = "Testing decryption key...";
+            try
+            {
+                var result = await Task.Run(
+                    () => _workflowService.TestKey(_context.DetectedBarriers, input, checkedOtherCandidates),
+                    cancellationToken);
+                return ApplyTestKeyResult(result);
+            }
+            catch (OperationCanceledException)
+            {
+                StatusMessage = "Key test cancelled.";
+                return false;
+            }
+            finally
+            {
+                IsBusy = false;
+            }
+        }
+
         private void ExecuteTestKey()
         {
-            ClearFeedback();
+            if (IsBusy)
+            {
+                return;
+            }
 
+            ClearFeedback();
+            var result = _workflowService.TestKey(_context.DetectedBarriers, CreateEditorInput(), BuildCheckedOtherCandidates());
+            ApplyTestKeyResult(result);
+        }
+
+        private List<TestKeyCandidateOption> BuildCheckedOtherCandidates()
+        {
             var checkedOtherCandidates = new List<TestKeyCandidateOption>();
             for (int i = 0; i < DetectedAlgorithms.Count; i++)
             {
@@ -1335,11 +1393,15 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
-            var result = _workflowService.TestKey(_context.DetectedBarriers, CreateEditorInput(), checkedOtherCandidates);
+            return checkedOtherCandidates;
+        }
+
+        private bool ApplyTestKeyResult(TestKeyWorkflowResult result)
+        {
             if (!result.Succeeded)
             {
                 ValidationError = result.ValidationError;
-                return;
+                return false;
             }
 
             if (result.AutoEnabledStreamPrefixIv)
@@ -1361,6 +1423,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             StatusMessage = result.StatusMessage;
+            return true;
         }
 
         private void ApplyVerifiedCandidateWin(

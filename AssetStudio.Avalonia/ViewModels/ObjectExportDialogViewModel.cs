@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -26,6 +27,8 @@ namespace AssetStudio.Avalonia.ViewModels
     public sealed class ObjectExportDialogViewModel : ViewModelBase
     {
         private readonly IReadOnlyList<ObjectExportItem> _items;
+        private readonly BulkObservableCollection<string> _availableModes = new();
+        private readonly BulkObservableCollection<ObjectExportItem> _availableExtras = new();
         private readonly RelayCommand _cancelCommand;
         private readonly RelayCommand _exportCommand;
 
@@ -49,8 +52,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 .Select(static f => new ExportDependencyItem(f))
                 .ToList();
 
-            AvailableModes = new ObservableCollection<string>();
-            AvailableExtras = new ObservableCollection<ObjectExportItem>();
             SelectedExtras = new ObservableCollection<ObjectExportItem>();
             SelectedDependencies = new ObservableCollection<ExportDependencyItem>();
 
@@ -69,9 +70,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<ExportDependencyItem> AvailableDependencies { get; }
 
-        public ObservableCollection<string> AvailableModes { get; }
+        public ObservableCollection<string> AvailableModes => _availableModes;
 
-        public ObservableCollection<ObjectExportItem> AvailableExtras { get; }
+        public ObservableCollection<ObjectExportItem> AvailableExtras => _availableExtras;
 
         public ObservableCollection<ObjectExportItem> SelectedExtras { get; }
 
@@ -89,14 +90,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                AvailableModes.Clear();
-                if (_selectedPrimary != null)
-                {
-                    foreach (var mode in ObjectExportService.ModesFor(_selectedPrimary.Type))
-                    {
-                        AvailableModes.Add(mode);
-                    }
-                }
+                _availableModes.ReplaceAll(
+                    _selectedPrimary != null
+                        ? ObjectExportService.ModesFor(_selectedPrimary.Type).ToArray()
+                        : Array.Empty<string>());
 
                 string? firstMode = AvailableModes.Count > 0 ? AvailableModes[0] : null;
                 if (!string.Equals(_selectedMode, firstMode, StringComparison.Ordinal))
@@ -163,7 +160,7 @@ namespace AssetStudio.Avalonia.ViewModels
             if (_selectedPrimary is not ObjectExportItem primary || string.IsNullOrEmpty(_selectedMode))
             {
                 SelectedExtras.Clear();
-                AvailableExtras.Clear();
+                _availableExtras.ReplaceAll(Array.Empty<ObjectExportItem>());
                 IsExtrasPanelVisible = false;
                 IsDependencyPanelVisible = false;
                 IsUseAssembliesVisible = false;
@@ -177,11 +174,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 || (model && i.Type is ClassIDType.GameObject or ClassIDType.AnimationClip))).ToArray();
 
             SelectedExtras.Clear();
-            AvailableExtras.Clear();
-            foreach (var extra in extras)
-            {
-                AvailableExtras.Add(extra);
-            }
+            _availableExtras.ReplaceAll(extras);
 
             IsExtrasPanelVisible = extras.Length > 0;
             IsDependencyPanelVisible = hierarchy;

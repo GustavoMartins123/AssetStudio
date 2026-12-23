@@ -9,6 +9,7 @@ using System.Windows.Input;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Analysis;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -91,6 +92,8 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(AnalysisListDisplay));
             OnPropertyChanged(nameof(AnalysisDetail));
         }
+
+        internal void NotifyIconPathChanged() => OnPropertyChanged(nameof(IconPath));
 
         public bool MatchesSearch(string? searchText)
         {
@@ -333,6 +336,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly Action<Action> _dispatchToUi;
         private readonly bool _ownsUpdateState;
         private readonly List<ProjectEntryViewModel> _allProjects = new();
+        private readonly BulkObservableCollection<ProjectEntryViewModel> _projects = new();
         private readonly HashSet<string> _runningAnalysisProjectIds = new(StringComparer.Ordinal);
 
         private readonly AsyncRelayCommand _openCommand;
@@ -381,8 +385,6 @@ namespace AssetStudio.Avalonia.ViewModels
             ShowError = showError;
             LaunchProject = launchProject;
 
-            Projects = new ObservableCollection<ProjectEntryViewModel>();
-
             _openCommand = new AsyncRelayCommand(OpenSelectedProjectAsync, () => CanOpen);
             _openWithoutProjectCommand = new RelayCommand(OpenWithoutProject, () => CanOpenWithoutProject);
             _newProjectCommand = new AsyncRelayCommand(AddProjectAsync, () => CanAdd);
@@ -405,7 +407,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public UnexpectedErrorViewModel UnexpectedErrors { get; }
 
-        public ObservableCollection<ProjectEntryViewModel> Projects { get; }
+        public ObservableCollection<ProjectEntryViewModel> Projects => _projects;
 
         public Func<ManagedProject?, Task<ManagedProject?>>? EditProjectAsync { get; set; }
 
@@ -996,12 +998,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ApplyFilter(string? preserveSelectionId)
         {
             var filtered = _allProjects.Where(entry => entry.MatchesSearch(_searchText)).ToList();
-
-            Projects.Clear();
-            foreach (var entry in filtered)
-            {
-                Projects.Add(entry);
-            }
+            _projects.ReplaceAll(filtered);
 
             OnPropertyChanged(nameof(IsEmpty));
             OnPropertyChanged(nameof(EmptyListMessage));
@@ -1128,6 +1125,29 @@ namespace AssetStudio.Avalonia.ViewModels
             _rerunAnalysisCommand.NotifyCanExecuteChanged();
             _browseIl2CppDumperCommand.NotifyCanExecuteChanged();
             _saveAnalysisPreferencesCommand.NotifyCanExecuteChanged();
+        }
+
+        internal void NotifyIconDecoded(string iconPath)
+        {
+            if (_disposed || string.IsNullOrWhiteSpace(iconPath))
+            {
+                return;
+            }
+
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            for (int i = 0; i < _allProjects.Count; i++)
+            {
+                var entry = _allProjects[i];
+                if (string.Equals(entry.IconPath, iconPath, comparison))
+                {
+                    entry.NotifyIconPathChanged();
+                }
+            }
+
+            if (_selectedProject != null && string.Equals(_selectedProject.IconPath, iconPath, comparison))
+            {
+                OnPropertyChanged(nameof(DetailIconPath));
+            }
         }
 
         private static string Blank(string? value)

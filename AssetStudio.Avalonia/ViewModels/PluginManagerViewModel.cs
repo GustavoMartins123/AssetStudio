@@ -7,7 +7,9 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Extensions;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -110,6 +112,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class PluginItemViewModel : ViewModelBase
     {
+        private readonly BulkObservableCollection<ExtensionDiagnosticItemViewModel> _verificationDiagnostics = new();
+        private readonly BulkObservableCollection<PluginConformanceCheckItemViewModel> _conformanceChecks = new();
         private string _lastVerificationSummary = string.Empty;
         private string _conformanceStatusBadge = "NOT RUN";
         private bool _hasConformancePassed;
@@ -190,10 +194,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             PermissionRisks = BuildPermissionRisks(entry);
 
-            VerificationDiagnostics = new ObservableCollection<ExtensionDiagnosticItemViewModel>();
             PopulateInitialDiagnostics(entry);
-
-            ConformanceChecks = new ObservableCollection<PluginConformanceCheckItemViewModel>();
         }
 
         public PluginRuntimeEntry UnderlyingEntry { get; }
@@ -247,12 +248,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool HasPermissionRisks => PermissionRisks.Count > 0;
         public bool HasNoPermissionRisks => PermissionRisks.Count == 0;
 
-        public ObservableCollection<ExtensionDiagnosticItemViewModel> VerificationDiagnostics { get; }
-        public bool HasVerificationDiagnostics => VerificationDiagnostics.Count > 0;
-        public bool HasNoVerificationDiagnostics => VerificationDiagnostics.Count == 0;
+        public ObservableCollection<ExtensionDiagnosticItemViewModel> VerificationDiagnostics => _verificationDiagnostics;
+        public bool HasVerificationDiagnostics => _verificationDiagnostics.Count > 0;
+        public bool HasNoVerificationDiagnostics => _verificationDiagnostics.Count == 0;
 
-        public ObservableCollection<PluginConformanceCheckItemViewModel> ConformanceChecks { get; }
-        public bool HasConformanceChecks => ConformanceChecks.Count > 0;
+        public ObservableCollection<PluginConformanceCheckItemViewModel> ConformanceChecks => _conformanceChecks;
+        public bool HasConformanceChecks => _conformanceChecks.Count > 0;
 
         public string LastVerificationSummary
         {
@@ -292,7 +293,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 OnPropertyChanged(nameof(IntegrityStatusBadge));
             }
 
-            VerificationDiagnostics.Clear();
+            var diagnostics = new List<ExtensionDiagnosticItemViewModel>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             if (report.Diagnostics is not null)
             {
@@ -302,7 +303,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     string key = $"{diag.Code}|{diag.Severity}|{diag.SourceExtensionId}|{diag.Message}";
                     if (seen.Add(key))
                     {
-                        VerificationDiagnostics.Add(new ExtensionDiagnosticItemViewModel(diag));
+                        diagnostics.Add(new ExtensionDiagnosticItemViewModel(diag));
                     }
                 }
             }
@@ -313,18 +314,25 @@ namespace AssetStudio.Avalonia.ViewModels
                 string key = $"{fault.Code}|{fault.Severity}|{fault.SourceExtensionId}|{fault.Message}";
                 if (seen.Add(key))
                 {
-                    VerificationDiagnostics.Add(new ExtensionDiagnosticItemViewModel(fault));
+                    diagnostics.Add(new ExtensionDiagnosticItemViewModel(fault));
                 }
             }
 
-            ConformanceChecks.Clear();
+            _verificationDiagnostics.ReplaceAll(diagnostics);
+
             if (report.ConformanceReport is not null)
             {
+                var checks = new PluginConformanceCheckItemViewModel[report.ConformanceReport.Checks.Count];
                 for (int i = 0; i < report.ConformanceReport.Checks.Count; i++)
                 {
-                    ExtensionConformanceCheckResult check = report.ConformanceReport.Checks[i];
-                    ConformanceChecks.Add(new PluginConformanceCheckItemViewModel(check));
+                    checks[i] = new PluginConformanceCheckItemViewModel(report.ConformanceReport.Checks[i]);
                 }
+
+                _conformanceChecks.ReplaceAll(checks);
+            }
+            else
+            {
+                _conformanceChecks.ReplaceAll(Array.Empty<PluginConformanceCheckItemViewModel>());
             }
 
             if (report.IsValid && report.ConformanceReport is not null)
@@ -391,6 +399,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void PopulateInitialDiagnostics(PluginRuntimeEntry entry)
         {
+            var diagnostics = new List<ExtensionDiagnosticItemViewModel>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             if (entry.VerificationResult?.Diagnostics is not null)
             {
@@ -400,7 +409,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     string key = $"{diag.Code}|{diag.Severity}|{diag.SourceExtensionId}|{diag.Message}";
                     if (seen.Add(key))
                     {
-                        VerificationDiagnostics.Add(new ExtensionDiagnosticItemViewModel(diag));
+                        diagnostics.Add(new ExtensionDiagnosticItemViewModel(diag));
                     }
                 }
             }
@@ -411,9 +420,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 string key = $"{fault.Code}|{fault.Severity}|{fault.SourceExtensionId}|{fault.Message}";
                 if (seen.Add(key))
                 {
-                    VerificationDiagnostics.Add(new ExtensionDiagnosticItemViewModel(fault));
+                    diagnostics.Add(new ExtensionDiagnosticItemViewModel(fault));
                 }
             }
+
+            _verificationDiagnostics.ReplaceAll(diagnostics);
         }
 
         private static IReadOnlyList<PluginPermissionRiskItemViewModel> BuildPermissionRisks(PluginRuntimeEntry entry)
@@ -655,6 +666,10 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly bool _requireIntegrityCheck;
         private readonly bool _ownsRuntimeManager;
         private readonly List<PluginItemViewModel> _allPlugins = new();
+        private readonly BulkObservableCollection<PluginItemViewModel> _filteredPlugins = new();
+        private readonly BulkObservableCollection<string> _pluginDirectories = new();
+        private readonly BulkObservableCollection<ExtensionDiagnosticItemViewModel> _hostDiagnostics = new();
+        private readonly BulkObservableCollection<ExtensionDiagnosticItemViewModel> _conflictResolutions = new();
         private readonly HashSet<string> _configuredAdditionalDirectories = new(SafePathValidator.PathComparer);
 
         private readonly RelayCommand _reloadPluginsCommand;
@@ -692,12 +707,9 @@ namespace AssetStudio.Avalonia.ViewModels
             _requireIntegrityCheck = requireIntegrityCheck;
             _ownsRuntimeManager = ownsRuntimeManager;
 
-            FilteredPlugins = new ObservableCollection<PluginItemViewModel>();
-            PluginDirectories = new ObservableCollection<string>();
-            HostDiagnostics = new ObservableCollection<ExtensionDiagnosticItemViewModel>();
-            ConflictResolutions = new ObservableCollection<ExtensionDiagnosticItemViewModel>();
-
-            _reloadPluginsCommand = new RelayCommand(ReloadPlugins, () => !IsBusy && !_disposed);
+            _reloadPluginsCommand = new RelayCommand(
+                () => AsyncTaskObserver.Observe(ReloadPluginsAsync(), "PluginManagerViewModel.ReloadPlugins"),
+                () => !IsBusy && !_disposed);
             _enableSelectedPluginCommand = new RelayCommand(
                 () => EnableSelectedPlugin(confirmedInProcessConsent: false),
                 () => !IsBusy && !_disposed && SelectedPlugin is { CanEnable: true });
@@ -714,7 +726,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 PickAndAddPluginDirectoryAsync,
                 () => !IsBusy && !_disposed);
             _removeSelectedPluginDirectoryCommand = new RelayCommand(
-                () => RemoveSelectedPluginDirectory(),
+                () => AsyncTaskObserver.Observe(RemoveSelectedPluginDirectoryAsync(), "PluginManagerViewModel.RemoveSelectedPluginDirectory"),
                 () => !IsBusy && !_disposed && CanRemoveSelectedPluginDirectory);
             _verifySelectedPluginCommand = new AsyncRelayCommand(
                 ct => VerifySelectedPluginAsync(ct),
@@ -758,13 +770,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<string> StatusFilterOptions => StatusFilterChoices;
 
-        public ObservableCollection<PluginItemViewModel> FilteredPlugins { get; }
+        public ObservableCollection<PluginItemViewModel> FilteredPlugins => _filteredPlugins;
 
-        public ObservableCollection<string> PluginDirectories { get; }
+        public ObservableCollection<string> PluginDirectories => _pluginDirectories;
 
-        public ObservableCollection<ExtensionDiagnosticItemViewModel> HostDiagnostics { get; }
+        public ObservableCollection<ExtensionDiagnosticItemViewModel> HostDiagnostics => _hostDiagnostics;
 
-        public ObservableCollection<ExtensionDiagnosticItemViewModel> ConflictResolutions { get; }
+        public ObservableCollection<ExtensionDiagnosticItemViewModel> ConflictResolutions => _conflictResolutions;
 
         public string OpenPluginsDirectoryPath => PluginRuntimeManager.GetUserPluginsDirectory();
 
@@ -1006,6 +1018,67 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public async Task ReloadPluginsAsync(CancellationToken cancellationToken = default)
+        {
+            if (_disposed || IsBusy)
+            {
+                return;
+            }
+
+            string? previousSelectedId = SelectedPlugin?.Id;
+            HashSet<string> providersBefore = CaptureActiveDecryptionSignature();
+
+            RunOnUi(() =>
+            {
+                IsBusy = true;
+                StatusText = "Reloading plugins...";
+            });
+
+            try
+            {
+                await Task.Run(() => _runtimeManager.ReloadAll(_requireIntegrityCheck), cancellationToken).ConfigureAwait(false);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                RunOnUi(() =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    PendingConsentPlugin = null;
+                    RefreshFromManager(previousSelectedId);
+
+                    if (DecryptionSignatureChanged(providersBefore)
+                        || _allPlugins.Any(static p => p.Origin == PluginOrigin.LegacyDecryptionPlugin
+                            || p.UnderlyingEntry.RegisteredProviderIds.Count > 0
+                            || p.UnderlyingEntry.RegisteredVariantAdapterIds.Count > 0))
+                    {
+                        HasDecryptionPluginsChanged = true;
+                    }
+
+                    StatusText = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Reloaded plugins: {_allPlugins.Count} discovered ({CountActivePlugins()} active).");
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                RunOnUi(() => StatusText = "Plugin reload cancelled.");
+            }
+            catch (Exception ex)
+            {
+                RunOnUi(() => StatusText = $"Failed to reload plugins: {ex.Message}");
+            }
+            finally
+            {
+                RunOnUi(() => IsBusy = false);
+            }
+        }
+
         public PluginOperationResult? EnableSelectedPlugin(bool confirmedInProcessConsent)
         {
             if (_disposed || SelectedPlugin is null)
@@ -1203,6 +1276,173 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 StatusText = $"Failed to remove plugin folder: {ex.Message}";
                 return false;
+            }
+        }
+
+        public async Task<bool> AddPluginDirectoryAsync(string path, CancellationToken cancellationToken = default)
+        {
+            if (_disposed || IsBusy)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                RunOnUi(() => StatusText = "Enter or select a valid plugin folder path.");
+                return false;
+            }
+
+            string normalized;
+            try
+            {
+                normalized = Path.GetFullPath(path.Trim());
+            }
+            catch (Exception ex)
+            {
+                RunOnUi(() => StatusText = $"Invalid plugin folder path: {ex.Message}");
+                return false;
+            }
+
+            RunOnUi(() =>
+            {
+                IsBusy = true;
+                StatusText = $"Adding plugin folder '{normalized}'...";
+            });
+
+            try
+            {
+                HashSet<string> providersBefore = CaptureActiveDecryptionSignature();
+                bool added = await Task.Run(() =>
+                {
+                    if (!_runtimeManager.AddPluginDirectory(normalized))
+                    {
+                        return false;
+                    }
+
+                    _runtimeManager.ReloadAll(_requireIntegrityCheck);
+                    return true;
+                }, cancellationToken).ConfigureAwait(false);
+
+                if (_disposed)
+                {
+                    return added;
+                }
+
+                RunOnUi(() =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    if (!added)
+                    {
+                        StatusText = $"Plugin folder '{normalized}' is already configured.";
+                        RefreshDirectories();
+                        SelectedPluginDirectory = normalized;
+                        return;
+                    }
+
+                    RefreshFromManager(SelectedPlugin?.Id);
+                    SelectedPluginDirectory = normalized;
+
+                    if (DecryptionSignatureChanged(providersBefore))
+                    {
+                        HasDecryptionPluginsChanged = true;
+                    }
+
+                    StatusText = $"Added plugin folder '{normalized}' ({_allPlugins.Count} plugin(s) discovered).";
+                });
+
+                return added;
+            }
+            catch (OperationCanceledException)
+            {
+                RunOnUi(() => StatusText = "Adding plugin folder cancelled.");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                RunOnUi(() => StatusText = $"Failed to add plugin folder: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                RunOnUi(() => IsBusy = false);
+            }
+        }
+
+        public async Task<bool> RemoveSelectedPluginDirectoryAsync(CancellationToken cancellationToken = default)
+        {
+            if (_disposed || IsBusy || string.IsNullOrWhiteSpace(SelectedPluginDirectory))
+            {
+                return false;
+            }
+
+            string targetDir = SelectedPluginDirectory;
+            RunOnUi(() =>
+            {
+                IsBusy = true;
+                StatusText = $"Removing plugin folder '{targetDir}'...";
+            });
+
+            try
+            {
+                HashSet<string> providersBefore = CaptureActiveDecryptionSignature();
+                bool removed = await Task.Run(() =>
+                {
+                    if (!_runtimeManager.RemovePluginDirectory(targetDir))
+                    {
+                        return false;
+                    }
+
+                    _runtimeManager.ReloadAll(_requireIntegrityCheck);
+                    return true;
+                }, cancellationToken).ConfigureAwait(false);
+
+                if (_disposed)
+                {
+                    return removed;
+                }
+
+                RunOnUi(() =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    if (!removed)
+                    {
+                        StatusText = $"Built-in or session plugin folder '{targetDir}' cannot be removed.";
+                        return;
+                    }
+
+                    RefreshFromManager(SelectedPlugin?.Id);
+
+                    if (DecryptionSignatureChanged(providersBefore))
+                    {
+                        HasDecryptionPluginsChanged = true;
+                    }
+
+                    StatusText = $"Removed plugin folder '{targetDir}'.";
+                });
+
+                return removed;
+            }
+            catch (OperationCanceledException)
+            {
+                RunOnUi(() => StatusText = "Removing plugin folder cancelled.");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                RunOnUi(() => StatusText = $"Failed to remove plugin folder: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                RunOnUi(() => IsBusy = false);
             }
         }
 
@@ -1531,7 +1771,7 @@ namespace AssetStudio.Avalonia.ViewModels
             string? picked = await PickFolderAsync("Select Plugin Search Folder", OpenPluginsDirectoryPath);
             if (!string.IsNullOrWhiteSpace(picked))
             {
-                AddPluginDirectory(picked);
+                await AddPluginDirectoryAsync(picked);
             }
         }
 
@@ -1603,7 +1843,7 @@ namespace AssetStudio.Avalonia.ViewModels
             string query = _searchText.Trim();
             string statusFilter = SelectedStatusFilter;
 
-            FilteredPlugins.Clear();
+            var filtered = new List<PluginItemViewModel>(_allPlugins.Count);
             for (int i = 0; i < _allPlugins.Count; i++)
             {
                 PluginItemViewModel item = _allPlugins[i];
@@ -1617,9 +1857,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     continue;
                 }
 
-                FilteredPlugins.Add(item);
+                filtered.Add(item);
             }
 
+            _filteredPlugins.ReplaceAll(filtered);
             OnPropertyChanged(nameof(HasNoPlugins));
 
             PluginItemViewModel? nextSelection = null;
@@ -1701,12 +1942,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
-            PluginDirectories.Clear();
             IReadOnlyList<string> roots = _runtimeManager.GetDiscoveryDirectories();
-            for (int i = 0; i < roots.Count; i++)
-            {
-                PluginDirectories.Add(roots[i]);
-            }
+            _pluginDirectories.ReplaceAll(roots);
 
             if (!string.IsNullOrWhiteSpace(previousDir)
                 && PluginDirectories.Any(d => string.Equals(d, previousDir, SafePathValidator.PathComparison)))
@@ -1725,19 +1962,19 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RefreshConflictResolutionsAndDiagnostics(IReadOnlyList<ExtensionDiagnostic>? extraDiagnostics)
         {
-            ConflictResolutions.Clear();
+            var conflicts = new List<ExtensionDiagnosticItemViewModel>();
             var conflictSeen = new HashSet<string>(StringComparer.Ordinal);
-            DetectActiveCapabilityConflicts(conflictSeen);
+            DetectActiveCapabilityConflicts(conflicts, conflictSeen);
 
-            HostDiagnostics.Clear();
+            var hostDiagnostics = new List<ExtensionDiagnosticItemViewModel>();
             var diagSeen = new HashSet<string>(StringComparer.Ordinal);
 
-            AppendDiagnostics(_runtimeManager.Diagnostics.Snapshot(), diagSeen, conflictSeen);
-            AppendDiagnostics(_runtimeManager.Registry.Diagnostics.Snapshot(), diagSeen, conflictSeen);
+            AppendDiagnostics(_runtimeManager.Diagnostics.Snapshot(), hostDiagnostics, diagSeen, conflicts, conflictSeen);
+            AppendDiagnostics(_runtimeManager.Registry.Diagnostics.Snapshot(), hostDiagnostics, diagSeen, conflicts, conflictSeen);
 
             if (extraDiagnostics is not null)
             {
-                AppendDiagnostics(extraDiagnostics, diagSeen, conflictSeen);
+                AppendDiagnostics(extraDiagnostics, hostDiagnostics, diagSeen, conflicts, conflictSeen);
             }
 
             for (int i = 0; i < _allPlugins.Count; i++)
@@ -1745,9 +1982,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 ExtensionDiagnostic? fault = _allPlugins[i].UnderlyingEntry.LastFault;
                 if (fault is not null)
                 {
-                    AppendDiagnostic(fault, diagSeen, conflictSeen);
+                    AppendDiagnostic(fault, hostDiagnostics, diagSeen, conflicts, conflictSeen);
                 }
             }
+
+            _conflictResolutions.ReplaceAll(conflicts);
+            _hostDiagnostics.ReplaceAll(hostDiagnostics);
 
             OnPropertyChanged(nameof(HasHostDiagnostics));
             OnPropertyChanged(nameof(HasNoHostDiagnostics));
@@ -1755,7 +1995,9 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(HasNoConflictResolutions));
         }
 
-        private void DetectActiveCapabilityConflicts(HashSet<string> conflictSeen)
+        private void DetectActiveCapabilityConflicts(
+            List<ExtensionDiagnosticItemViewModel> conflicts,
+            HashSet<string> conflictSeen)
         {
             ExtensionRegistry registry = _runtimeManager.Registry;
             var grouped = new Dictionary<(ExtensionCapabilityKind Kind, string FormatId), HashSet<string>>();
@@ -1804,7 +2046,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     string key = FormatDiagnosticKey(resolution.Diagnostic);
                     if (conflictSeen.Add(key))
                     {
-                        ConflictResolutions.Add(new ExtensionDiagnosticItemViewModel(resolution.Diagnostic));
+                        conflicts.Add(new ExtensionDiagnosticItemViewModel(resolution.Diagnostic));
                     }
                 }
             }
@@ -1812,30 +2054,34 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void AppendDiagnostics(
             IReadOnlyList<ExtensionDiagnostic> diagnostics,
+            List<ExtensionDiagnosticItemViewModel> hostDiagnostics,
             HashSet<string> diagSeen,
+            List<ExtensionDiagnosticItemViewModel> conflicts,
             HashSet<string> conflictSeen)
         {
             for (int i = 0; i < diagnostics.Count; i++)
             {
-                AppendDiagnostic(diagnostics[i], diagSeen, conflictSeen);
+                AppendDiagnostic(diagnostics[i], hostDiagnostics, diagSeen, conflicts, conflictSeen);
             }
         }
 
         private void AppendDiagnostic(
             ExtensionDiagnostic diag,
+            List<ExtensionDiagnosticItemViewModel> hostDiagnostics,
             HashSet<string> diagSeen,
+            List<ExtensionDiagnosticItemViewModel> conflicts,
             HashSet<string> conflictSeen)
         {
             string key = FormatDiagnosticKey(diag);
             if (diagSeen.Add(key))
             {
-                HostDiagnostics.Add(new ExtensionDiagnosticItemViewModel(diag));
+                hostDiagnostics.Add(new ExtensionDiagnosticItemViewModel(diag));
             }
 
             if (string.Equals(diag.Code, "EXT_CAPABILITY_CONFLICT", StringComparison.Ordinal)
                 && conflictSeen.Add(key))
             {
-                ConflictResolutions.Add(new ExtensionDiagnosticItemViewModel(diag));
+                conflicts.Add(new ExtensionDiagnosticItemViewModel(diag));
             }
         }
 

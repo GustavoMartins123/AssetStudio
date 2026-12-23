@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.Middleware;
 using AssetStudio.ExternalMiddleware;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -330,6 +331,17 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly ExternalMiddlewareSessionService _sessionService;
         private readonly bool _ownsSessionService;
         private readonly List<ExternalResourceItemViewModel> _allResources = new();
+        private readonly BulkObservableCollection<ExternalResourceItemViewModel> _filteredResources = new();
+        private readonly BulkObservableCollection<ExternalStreamItemViewModel> _selectedResourceStreams = new();
+        private readonly BulkObservableCollection<ExternalDiagnosticItemViewModel> _selectedDiagnostics = new();
+        private readonly BulkObservableCollection<ExternalDiagnosticItemViewModel> _allDiagnostics = new();
+        private readonly BulkObservableCollection<ExternalModuleMatrixItemViewModel> _moduleMatrix = new();
+        private readonly BulkObservableCollection<ExternalKeyValueItemViewModel> _selectedResourceMetadata = new();
+        private readonly BulkObservableCollection<ExternalKeyValueItemViewModel> _selectedStreamMetadata = new();
+        private readonly BulkObservableCollection<ExternalEventItemViewModel> _selectedResourceEvents = new();
+        private readonly BulkObservableCollection<ExternalKeyValueItemViewModel> _selectedResourceAssociations = new();
+        private readonly BulkObservableCollection<string> _selectedResourceCompanions = new();
+        private readonly BulkObservableCollection<ExternalKeyValueItemViewModel> _activeKeyProfileEntries = new();
 
         private readonly AsyncRelayCommand _browseRootFolderCommand;
         private readonly AsyncRelayCommand _scanCommand;
@@ -413,24 +425,14 @@ namespace AssetStudio.Avalonia.ViewModels
             _sessionService = sessionService ?? new ExternalMiddlewareSessionService(registry);
             _scanRootDirectory = initialRootDirectory?.Trim() ?? string.Empty;
 
-            FilteredResources = new ObservableCollection<ExternalResourceItemViewModel>();
-            SelectedResourceStreams = new ObservableCollection<ExternalStreamItemViewModel>();
-            SelectedDiagnostics = new ObservableCollection<ExternalDiagnosticItemViewModel>();
-            AllDiagnostics = new ObservableCollection<ExternalDiagnosticItemViewModel>();
-            ModuleMatrix = new ObservableCollection<ExternalModuleMatrixItemViewModel>();
-            SelectedResourceMetadata = new ObservableCollection<ExternalKeyValueItemViewModel>();
-            SelectedStreamMetadata = new ObservableCollection<ExternalKeyValueItemViewModel>();
-            SelectedResourceEvents = new ObservableCollection<ExternalEventItemViewModel>();
-            SelectedResourceAssociations = new ObservableCollection<ExternalKeyValueItemViewModel>();
-            SelectedResourceCompanions = new ObservableCollection<string>();
-            ActiveKeyProfileEntries = new ObservableCollection<ExternalKeyValueItemViewModel>();
-
             ModuleFilterOptions = _sessionService.BuildModuleFilterOptions();
             RefreshModuleMatrix();
-            foreach (var diag in _sessionService.StartupDiagnostics)
+            var startupDiagnostics = new ExternalDiagnosticItemViewModel[_sessionService.StartupDiagnostics.Count];
+            for (int i = 0; i < startupDiagnostics.Length; i++)
             {
-                AllDiagnostics.Add(new ExternalDiagnosticItemViewModel(diag));
+                startupDiagnostics[i] = new ExternalDiagnosticItemViewModel(_sessionService.StartupDiagnostics[i]);
             }
+            _allDiagnostics.ReplaceAll(startupDiagnostics);
 
             _browseRootFolderCommand = new AsyncRelayCommand(BrowseRootFolderInternalAsync, () => !IsBusy);
             _scanCommand = new AsyncRelayCommand(ct => ScanAsync(ct), () => !IsBusy && !string.IsNullOrWhiteSpace(ScanRootDirectory));
@@ -472,17 +474,17 @@ namespace AssetStudio.Avalonia.ViewModels
         public IReadOnlyList<string> ModuleFilterOptions { get; }
         public IReadOnlyList<string> KindFilterOptions => _sessionService.KindFilterOptions;
 
-        public ObservableCollection<ExternalResourceItemViewModel> FilteredResources { get; }
-        public ObservableCollection<ExternalStreamItemViewModel> SelectedResourceStreams { get; }
-        public ObservableCollection<ExternalDiagnosticItemViewModel> SelectedDiagnostics { get; }
-        public ObservableCollection<ExternalDiagnosticItemViewModel> AllDiagnostics { get; }
-        public ObservableCollection<ExternalModuleMatrixItemViewModel> ModuleMatrix { get; }
-        public ObservableCollection<ExternalKeyValueItemViewModel> SelectedResourceMetadata { get; }
-        public ObservableCollection<ExternalKeyValueItemViewModel> SelectedStreamMetadata { get; }
-        public ObservableCollection<ExternalEventItemViewModel> SelectedResourceEvents { get; }
-        public ObservableCollection<ExternalKeyValueItemViewModel> SelectedResourceAssociations { get; }
-        public ObservableCollection<string> SelectedResourceCompanions { get; }
-        public ObservableCollection<ExternalKeyValueItemViewModel> ActiveKeyProfileEntries { get; }
+        public ObservableCollection<ExternalResourceItemViewModel> FilteredResources => _filteredResources;
+        public ObservableCollection<ExternalStreamItemViewModel> SelectedResourceStreams => _selectedResourceStreams;
+        public ObservableCollection<ExternalDiagnosticItemViewModel> SelectedDiagnostics => _selectedDiagnostics;
+        public ObservableCollection<ExternalDiagnosticItemViewModel> AllDiagnostics => _allDiagnostics;
+        public ObservableCollection<ExternalModuleMatrixItemViewModel> ModuleMatrix => _moduleMatrix;
+        public ObservableCollection<ExternalKeyValueItemViewModel> SelectedResourceMetadata => _selectedResourceMetadata;
+        public ObservableCollection<ExternalKeyValueItemViewModel> SelectedStreamMetadata => _selectedStreamMetadata;
+        public ObservableCollection<ExternalEventItemViewModel> SelectedResourceEvents => _selectedResourceEvents;
+        public ObservableCollection<ExternalKeyValueItemViewModel> SelectedResourceAssociations => _selectedResourceAssociations;
+        public ObservableCollection<string> SelectedResourceCompanions => _selectedResourceCompanions;
+        public ObservableCollection<ExternalKeyValueItemViewModel> ActiveKeyProfileEntries => _activeKeyProfileEntries;
 
         public AsyncRelayCommand BrowseRootFolderCommand => _browseRootFolderCommand;
         public AsyncRelayCommand ScanCommand => _scanCommand;
@@ -1434,7 +1436,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private void RefreshKeyProfileBindings()
         {
             var display = ExternalMiddlewareSessionService.BuildKeyProfileDisplayState(BuildEffectiveKeyProfiles());
-            ReplaceItems(ActiveKeyProfileEntries, display.Entries);
+            ReplaceItems(_activeKeyProfileEntries, display.Entries);
             KeyProfileStatusText = display.StatusText;
             OnPropertyChanged(nameof(KeyProfiles));
             OnPropertyChanged(nameof(HasActiveKeyProfiles));
@@ -1506,15 +1508,16 @@ namespace AssetStudio.Avalonia.ViewModels
             _allResources.Clear();
             _allResources.AddRange(_sessionService.BuildResourceItems(report));
 
-            AllDiagnostics.Clear();
-            foreach (var diag in _sessionService.StartupDiagnostics)
+            var diagnostics = new List<ExternalDiagnosticItemViewModel>(_sessionService.StartupDiagnostics.Count + report.Diagnostics.Count);
+            for (int i = 0; i < _sessionService.StartupDiagnostics.Count; i++)
             {
-                AllDiagnostics.Add(new ExternalDiagnosticItemViewModel(diag));
+                diagnostics.Add(new ExternalDiagnosticItemViewModel(_sessionService.StartupDiagnostics[i]));
             }
             for (int i = 0; i < report.Diagnostics.Count; i++)
             {
-                AllDiagnostics.Add(new ExternalDiagnosticItemViewModel(report.Diagnostics[i]));
+                diagnostics.Add(new ExternalDiagnosticItemViewModel(report.Diagnostics[i]));
             }
+            ReplaceItems(_allDiagnostics, diagnostics);
             OnPropertyChanged(nameof(HasAllDiagnostics));
 
             RefreshModuleMatrix(report.ModuleMatrix);
@@ -1536,7 +1539,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 SelectedKindFilter,
                 SearchText);
 
-            ReplaceItems(FilteredResources, filtered);
+            ReplaceItems(_filteredResources, filtered);
             OnPropertyChanged(nameof(HasNoResources));
             if (_lastReport != null)
             {
@@ -1561,12 +1564,12 @@ namespace AssetStudio.Avalonia.ViewModels
             var resourceItem = _selectedResource;
             if (resourceItem == null)
             {
-                SelectedResourceStreams.Clear();
-                SelectedDiagnostics.Clear();
-                SelectedResourceMetadata.Clear();
-                SelectedResourceEvents.Clear();
-                SelectedResourceAssociations.Clear();
-                SelectedResourceCompanions.Clear();
+                _selectedResourceStreams.ReplaceAll(Array.Empty<ExternalStreamItemViewModel>());
+                _selectedDiagnostics.ReplaceAll(Array.Empty<ExternalDiagnosticItemViewModel>());
+                _selectedResourceMetadata.ReplaceAll(Array.Empty<ExternalKeyValueItemViewModel>());
+                _selectedResourceEvents.ReplaceAll(Array.Empty<ExternalEventItemViewModel>());
+                _selectedResourceAssociations.ReplaceAll(Array.Empty<ExternalKeyValueItemViewModel>());
+                _selectedResourceCompanions.ReplaceAll(Array.Empty<string>());
                 SelectedResourceLicenseSummary = "Select a resource to view module and license information.";
                 SelectedStream = null;
                 UpdatePreviewAvailability();
@@ -1577,12 +1580,12 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var inspection = _sessionService.InspectSelectedResource(resourceItem, CreateKeySnapshot());
-            ReplaceItems(SelectedResourceStreams, inspection.Streams);
-            ReplaceItems(SelectedDiagnostics, inspection.Diagnostics);
-            ReplaceItems(SelectedResourceMetadata, inspection.Metadata);
-            ReplaceItems(SelectedResourceCompanions, inspection.Companions);
-            ReplaceItems(SelectedResourceEvents, inspection.Events);
-            ReplaceItems(SelectedResourceAssociations, inspection.Associations);
+            ReplaceItems(_selectedResourceStreams, inspection.Streams);
+            ReplaceItems(_selectedDiagnostics, inspection.Diagnostics);
+            ReplaceItems(_selectedResourceMetadata, inspection.Metadata);
+            ReplaceItems(_selectedResourceCompanions, inspection.Companions);
+            ReplaceItems(_selectedResourceEvents, inspection.Events);
+            ReplaceItems(_selectedResourceAssociations, inspection.Associations);
             SelectedResourceLicenseSummary = inspection.LicenseSummary;
 
             RaiseSelectionMetadataPropertyChanges();
@@ -1607,7 +1610,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(SelectedStreamUnsupportedReason));
 
             ReplaceItems(
-                SelectedStreamMetadata,
+                _selectedStreamMetadata,
                 ExternalMiddlewareSessionService.BuildSelectedStreamMetadata(_selectedStream));
 
             ResetAudioPlaybackState();
@@ -1642,7 +1645,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RefreshModuleMatrix(IReadOnlyList<ExternalModuleMatrixEntry>? entries = null)
         {
-            ReplaceItems(ModuleMatrix, _sessionService.BuildModuleMatrix(entries));
+            ReplaceItems(_moduleMatrix, _sessionService.BuildModuleMatrix(entries));
         }
 
         private void NotifyCommandStates()
@@ -1900,13 +1903,9 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        private static void ReplaceItems<T>(ObservableCollection<T> target, IReadOnlyList<T> items)
+        private static void ReplaceItems<T>(BulkObservableCollection<T> target, IReadOnlyList<T> items)
         {
-            target.Clear();
-            for (int i = 0; i < items.Count; i++)
-            {
-                target.Add(items[i]);
-            }
+            target.ReplaceAll(items);
         }
     }
 

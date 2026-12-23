@@ -6,9 +6,11 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Editing;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -55,14 +57,19 @@ namespace AssetStudio.Avalonia.ViewModels
         private ModInstallLiveVerification? _lastVerification;
 
         public ModInstallRowViewModel(ModInstallHistoryEntry entry)
+            : this(entry, hasRestoreManifest: !string.IsNullOrWhiteSpace(entry?.RestoreManifestPath))
+        {
+        }
+
+        internal ModInstallRowViewModel(ModInstallHistoryEntry entry, bool hasRestoreManifest)
         {
             Entry = entry ?? throw new ArgumentNullException(nameof(entry));
+            NormalizedTargetGameRoot = ModdingHubViewModel.NormalizeFolderPath(entry.TargetGameRoot);
             Files = (entry.Files ?? new List<ModHistoryFileChange>())
                 .Select(static f => new ModInstallFileRowViewModel(f))
                 .ToArray();
 
             bool isRestored = string.Equals(entry.Status, ModHistoryStore.StatusRestored, StringComparison.OrdinalIgnoreCase);
-            bool hasManifest = !string.IsNullOrWhiteSpace(entry.RestoreManifestPath) && File.Exists(entry.RestoreManifestPath);
 
             if (isRestored)
             {
@@ -72,7 +79,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     ? $"Marked restored on {entry.RestoredUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)}. Click Verify Integrity to re-check files on disk."
                     : "Marked restored. Click Verify Integrity to re-check files on disk.";
             }
-            else if (!hasManifest)
+            else if (!hasRestoreManifest)
             {
                 _liveStatus = ModHistoryStore.LiveStatusMissingBackup;
                 _canRestoreOneClick = false;
@@ -87,6 +94,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _statusBadgeText = FormatStatusBadge(_liveStatus);
         }
+
+        internal string NormalizedTargetGameRoot { get; }
 
         public ModInstallHistoryEntry Entry { get; }
 
@@ -190,7 +199,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public ModAssetEditRowViewModel(ModAssetEditHistoryEntry entry)
         {
             Entry = entry ?? throw new ArgumentNullException(nameof(entry));
+            NormalizedProjectRoot = ModdingHubViewModel.NormalizeFolderPath(entry.ProjectRoot);
+            NormalizedSourceFilePath = ModdingHubViewModel.NormalizeFolderPath(entry.SourceFilePath);
         }
+
+        internal string NormalizedProjectRoot { get; }
+        internal string NormalizedSourceFilePath { get; }
 
         public ModAssetEditHistoryEntry Entry { get; }
 
@@ -258,8 +272,13 @@ namespace AssetStudio.Avalonia.ViewModels
             ArgumentNullException.ThrowIfNull(removeAction);
             ArgumentNullException.ThrowIfNull(canRemove);
 
+            NormalizedProjectRoot = ModdingHubViewModel.NormalizeFolderPath(item.ProjectRoot);
+            NormalizedSourceFilePath = ModdingHubViewModel.NormalizeFolderPath(item.SourceFilePath);
             RemoveCommand = new RelayCommand(() => removeAction(Item.Id), canRemove);
         }
+
+        internal string NormalizedProjectRoot { get; }
+        internal string NormalizedSourceFilePath { get; }
 
         public ModBatchQueuedItem Item { get; }
 
@@ -304,7 +323,14 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly List<ModInstallRowViewModel> _allModInstalls = new();
         private readonly List<ModAssetEditRowViewModel> _allAssetEdits = new();
         private readonly List<ModBatchQueueRowViewModel> _allBatchQueueItems = new();
+        private readonly BulkObservableCollection<ModInstallRowViewModel> _filteredModInstalls = new();
+        private readonly BulkObservableCollection<ModAssetEditRowViewModel> _filteredAssetEdits = new();
+        private readonly BulkObservableCollection<ModBatchQueueRowViewModel> _filteredBatchQueueItems = new();
+        private readonly BulkObservableCollection<ModInstallFileRowViewModel> _selectedInstallFiles = new();
 
+        private CancellationTokenSource? _reloadCts;
+        private int _reloadVersion;
+        private int _batchQueueFileCount;
         private string _searchText = string.Empty;
         private bool _filterToCurrentProject;
         private int _selectedTabIndex;
@@ -330,11 +356,6 @@ namespace AssetStudio.Avalonia.ViewModels
             _defaultBackupDirectory = string.IsNullOrWhiteSpace(defaultBackupDirectory)
                 ? Path.Combine(DecryptionHelper.GetUserDataDirectory(), "ModBackups")
                 : Path.GetFullPath(defaultBackupDirectory);
-
-            FilteredModInstalls = new ObservableCollection<ModInstallRowViewModel>();
-            FilteredAssetEdits = new ObservableCollection<ModAssetEditRowViewModel>();
-            FilteredBatchQueueItems = new ObservableCollection<ModBatchQueueRowViewModel>();
-            SelectedInstallFiles = new ObservableCollection<ModInstallFileRowViewModel>();
 
             ApplyModCommand = new AsyncRelayCommand(ApplyModAsync, () => !IsBusy);
             RestoreSelectedModCommand = new AsyncRelayCommand(
@@ -402,13 +423,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string DefaultBackupDirectory => _defaultBackupDirectory;
 
-        public ObservableCollection<ModInstallRowViewModel> FilteredModInstalls { get; }
+        public ObservableCollection<ModInstallRowViewModel> FilteredModInstalls => _filteredModInstalls;
 
-        public ObservableCollection<ModAssetEditRowViewModel> FilteredAssetEdits { get; }
+        public ObservableCollection<ModAssetEditRowViewModel> FilteredAssetEdits => _filteredAssetEdits;
 
-        public ObservableCollection<ModBatchQueueRowViewModel> FilteredBatchQueueItems { get; }
+        public ObservableCollection<ModBatchQueueRowViewModel> FilteredBatchQueueItems => _filteredBatchQueueItems;
 
-        public ObservableCollection<ModInstallFileRowViewModel> SelectedInstallFiles { get; }
+        public ObservableCollection<ModInstallFileRowViewModel> SelectedInstallFiles => _selectedInstallFiles;
 
         public IReadOnlyList<string> CompressionModeOptions { get; } = new[]
         {
@@ -519,10 +540,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public int BatchQueueCount => _allBatchQueueItems.Count;
 
-        public int BatchQueueFileCount => _allBatchQueueItems
-            .Select(static x => x.SourceFilePath)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Count();
+        public int BatchQueueFileCount => _batchQueueFileCount;
 
         public string BatchQueueTabHeader => BatchQueueCount > 0
             ? string.Create(CultureInfo.InvariantCulture, $"Batch Queue ({BatchQueueCount})")
@@ -593,7 +611,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _isBusy, value))
                 {
-                    NotifyAllCommands();
+                    NotifyAllCommands(includeRowRemoveCommands: true);
                 }
             }
         }
@@ -677,31 +695,105 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _disposed = true;
             _batchQueue.QueueChanged -= OnBatchQueueChanged;
+            CancelPendingReload();
         }
 
         public void ReloadFromStore(string? preserveSelectedInstallId = null, string? preserveSelectedEditId = null)
+        {
+            var snapshot = ModPackageUseCases.LoadModHistory(_store);
+            var manifestFlags = new bool[snapshot.ModInstalls.Count];
+            for (int i = 0; i < snapshot.ModInstalls.Count; i++)
+            {
+                string? manifestPath = snapshot.ModInstalls[i].RestoreManifestPath;
+                manifestFlags[i] = !string.IsNullOrWhiteSpace(manifestPath) && File.Exists(manifestPath);
+            }
+
+            ApplyStoreSnapshot(snapshot, manifestFlags, preserveSelectedInstallId, preserveSelectedEditId);
+        }
+
+        public async Task ReloadFromStoreAsync(
+            string? preserveSelectedInstallId = null,
+            string? preserveSelectedEditId = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            CancelPendingReload();
+            var nextCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _reloadCts = nextCts;
+            int version = ++_reloadVersion;
+
+            try
+            {
+                var ct = nextCts.Token;
+                var (snapshot, manifestFlags) = await Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var loaded = ModPackageUseCases.LoadModHistory(_store);
+                    var flags = new bool[loaded.ModInstalls.Count];
+                    for (int i = 0; i < loaded.ModInstalls.Count; i++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string? manifestPath = loaded.ModInstalls[i].RestoreManifestPath;
+                        flags[i] = !string.IsNullOrWhiteSpace(manifestPath) && File.Exists(manifestPath);
+                    }
+
+                    return (loaded, flags);
+                }, ct);
+
+                if (_disposed || version != _reloadVersion || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                ApplyStoreSnapshot(snapshot, manifestFlags, preserveSelectedInstallId, preserveSelectedEditId);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(_reloadCts, nextCts))
+                {
+                    _reloadCts = null;
+                }
+
+                nextCts.Dispose();
+            }
+        }
+
+        private void ApplyStoreSnapshot(
+            ModHistoryDocument snapshot,
+            bool[] manifestFlags,
+            string? preserveSelectedInstallId,
+            string? preserveSelectedEditId)
         {
             var previousVerifications = _allModInstalls
                 .Where(static r => r.LastVerification != null)
                 .ToDictionary(static r => r.InstallId, static r => r.LastVerification!, StringComparer.OrdinalIgnoreCase);
 
-            var snapshot = ModPackageUseCases.LoadModHistory(_store);
-
             _allModInstalls.Clear();
-            foreach (var entry in snapshot.ModInstalls)
+            _allModInstalls.EnsureCapacity(snapshot.ModInstalls.Count);
+            for (int i = 0; i < snapshot.ModInstalls.Count; i++)
             {
-                var row = new ModInstallRowViewModel(entry);
+                var entry = snapshot.ModInstalls[i];
+                var row = new ModInstallRowViewModel(entry, manifestFlags[i]);
                 if (previousVerifications.TryGetValue(entry.InstallId, out var prevVerif))
                 {
                     row.ApplyVerification(prevVerif);
                 }
+
                 _allModInstalls.Add(row);
             }
 
             _allAssetEdits.Clear();
-            foreach (var edit in snapshot.AssetEdits)
+            _allAssetEdits.EnsureCapacity(snapshot.AssetEdits.Count);
+            for (int i = 0; i < snapshot.AssetEdits.Count; i++)
             {
-                _allAssetEdits.Add(new ModAssetEditRowViewModel(edit));
+                _allAssetEdits.Add(new ModAssetEditRowViewModel(snapshot.AssetEdits[i]));
             }
 
             RefreshBatchQueueBackingList();
@@ -711,11 +803,29 @@ namespace AssetStudio.Avalonia.ViewModels
             NotifyAllCommands();
         }
 
+        private void CancelPendingReload()
+        {
+            var cts = _reloadCts;
+            _reloadCts = null;
+            if (cts == null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
         private async Task RefreshAsync()
         {
             string? selectedInstallId = SelectedModInstall?.InstallId;
             string? selectedEditId = SelectedAssetEdit?.Id;
-            ReloadFromStore(selectedInstallId, selectedEditId);
+            await ReloadFromStoreAsync(selectedInstallId, selectedEditId);
 
             if (_allModInstalls.Count > 0)
             {
@@ -797,13 +907,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            try
+            await Task.Run(() =>
             {
-                Directory.CreateDirectory(_defaultBackupDirectory);
-            }
-            catch
-            {
-            }
+                try
+                {
+                    Directory.CreateDirectory(_defaultBackupDirectory);
+                }
+                catch
+                {
+                }
+            });
 
             string? backupRoot = _defaultBackupDirectory;
             if (PickFolderAsync != null)
@@ -882,7 +995,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         allowOriginalHashMismatch: allowHashMismatch,
                         historyStore: _store));
 
-                ReloadFromStore(preserveSelectedInstallId: result.Manifest.InstallId, preserveSelectedEditId: SelectedAssetEdit?.Id);
+                await ReloadFromStoreAsync(preserveSelectedInstallId: result.Manifest.InstallId, preserveSelectedEditId: SelectedAssetEdit?.Id);
 
                 var appliedRow = _allModInstalls.FirstOrDefault(r =>
                     string.Equals(r.InstallId, result.Manifest.InstallId, StringComparison.OrdinalIgnoreCase));
@@ -949,7 +1062,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         deleteBackupAfterRestore: false,
                         historyStore: _store));
 
-                ReloadFromStore(preserveSelectedInstallId: installId, preserveSelectedEditId: SelectedAssetEdit?.Id);
+                await ReloadFromStoreAsync(preserveSelectedInstallId: installId, preserveSelectedEditId: SelectedAssetEdit?.Id);
 
                 var restoredRow = _allModInstalls.FirstOrDefault(r =>
                     string.Equals(r.InstallId, installId, StringComparison.OrdinalIgnoreCase));
@@ -1127,7 +1240,7 @@ namespace AssetStudio.Avalonia.ViewModels
             try
             {
                 int imported = await Task.Run(() => ModPackageUseCases.ImportModBackupsFromDirectory(folder, _store));
-                ReloadFromStore(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
+                await ReloadFromStoreAsync(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
 
                 if (_allModInstalls.Count > 0 && imported > 0)
                 {
@@ -1213,7 +1326,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             bool removed = _store.RemoveModInstall(row.Id);
-            ReloadFromStore(preserveSelectedInstallId: null, preserveSelectedEditId: SelectedAssetEdit?.Id);
+            await ReloadFromStoreAsync(preserveSelectedInstallId: null, preserveSelectedEditId: SelectedAssetEdit?.Id);
             StatusText = removed
                 ? $"Removed '{row.ModNameAndVersion}' from history (no game or backup files were deleted)."
                 : "History entry was already removed.";
@@ -1239,7 +1352,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             bool removed = _store.RemoveAssetEdit(row.Id);
-            ReloadFromStore(preserveSelectedInstallId: SelectedModInstall?.InstallId, preserveSelectedEditId: null);
+            await ReloadFromStoreAsync(preserveSelectedInstallId: SelectedModInstall?.InstallId, preserveSelectedEditId: null);
             StatusText = removed
                 ? "Removed asset edit entry from history (no files on disk were deleted)."
                 : "History entry was already removed.";
@@ -1280,11 +1393,18 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RefreshBatchQueueBackingList()
         {
+            var snapshot = _batchQueue.GetSnapshot();
             _allBatchQueueItems.Clear();
-            foreach (var queued in _batchQueue.GetSnapshot())
+            _allBatchQueueItems.EnsureCapacity(snapshot.Count);
+            var distinctFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < snapshot.Count; i++)
             {
+                var queued = snapshot[i];
                 _allBatchQueueItems.Add(new ModBatchQueueRowViewModel(queued, RemoveQueueItemById, () => !IsBusy));
+                distinctFiles.Add(queued.SourceFilePath);
             }
+
+            _batchQueueFileCount = distinctFiles.Count;
         }
 
         private void RemoveQueueItemById(string id)
@@ -1371,7 +1491,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     alsoBuildModPackage: false,
                     historyStore: _store));
 
-                ReloadFromStore(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
+                await ReloadFromStoreAsync(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
 
                 var sb = new StringBuilder();
                 sb.AppendLine($"Batch execution completed safely (original source files were not modified).");
@@ -1478,7 +1598,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     modPackageMetadata: metadata,
                     historyStore: _store));
 
-                ReloadFromStore(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
+                await ReloadFromStoreAsync(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
 
                 var sb = new StringBuilder();
                 sb.AppendLine("Batch execution and .asmod packaging completed safely (original game files were not modified).");
@@ -1512,10 +1632,11 @@ namespace AssetStudio.Avalonia.ViewModels
             string needle = _searchText.Trim();
             bool restrictToProject = _filterToCurrentProject && HasCurrentProject;
 
-            FilteredModInstalls.Clear();
-            foreach (var row in _allModInstalls)
+            var matchingInstalls = new List<ModInstallRowViewModel>(_allModInstalls.Count);
+            for (int i = 0; i < _allModInstalls.Count; i++)
             {
-                if (restrictToProject && !IsUnderOrEqualProjectRoot(row.TargetGameRoot, CurrentProjectRoot))
+                var row = _allModInstalls[i];
+                if (restrictToProject && !IsUnderOrEqualNormalizedProjectRoot(row.NormalizedTargetGameRoot, CurrentProjectRoot))
                 {
                     continue;
                 }
@@ -1525,15 +1646,18 @@ namespace AssetStudio.Avalonia.ViewModels
                     continue;
                 }
 
-                FilteredModInstalls.Add(row);
+                matchingInstalls.Add(row);
             }
 
-            FilteredAssetEdits.Clear();
-            foreach (var edit in _allAssetEdits)
+            _filteredModInstalls.ReplaceAll(matchingInstalls);
+
+            var matchingEdits = new List<ModAssetEditRowViewModel>(_allAssetEdits.Count);
+            for (int i = 0; i < _allAssetEdits.Count; i++)
             {
+                var edit = _allAssetEdits[i];
                 if (restrictToProject
-                    && !IsUnderOrEqualProjectRoot(edit.ProjectRoot, CurrentProjectRoot)
-                    && !IsUnderOrEqualProjectRoot(edit.SourceFilePath, CurrentProjectRoot))
+                    && !IsUnderOrEqualNormalizedProjectRoot(edit.NormalizedProjectRoot, CurrentProjectRoot)
+                    && !IsUnderOrEqualNormalizedProjectRoot(edit.NormalizedSourceFilePath, CurrentProjectRoot))
                 {
                     continue;
                 }
@@ -1543,8 +1667,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     continue;
                 }
 
-                FilteredAssetEdits.Add(edit);
+                matchingEdits.Add(edit);
             }
+
+            _filteredAssetEdits.ReplaceAll(matchingEdits);
 
             SelectedModInstall = !string.IsNullOrEmpty(targetInstallId)
                 ? FilteredModInstalls.FirstOrDefault(r => string.Equals(r.InstallId, targetInstallId, StringComparison.OrdinalIgnoreCase))
@@ -1568,12 +1694,13 @@ namespace AssetStudio.Avalonia.ViewModels
             string needle = _searchText.Trim();
             bool restrictToProject = _filterToCurrentProject && HasCurrentProject;
 
-            FilteredBatchQueueItems.Clear();
-            foreach (var item in _allBatchQueueItems)
+            var matchingQueue = new List<ModBatchQueueRowViewModel>(_allBatchQueueItems.Count);
+            for (int i = 0; i < _allBatchQueueItems.Count; i++)
             {
+                var item = _allBatchQueueItems[i];
                 if (restrictToProject
-                    && !IsUnderOrEqualProjectRoot(item.ProjectRoot, CurrentProjectRoot)
-                    && !IsUnderOrEqualProjectRoot(item.SourceFilePath, CurrentProjectRoot))
+                    && !IsUnderOrEqualNormalizedProjectRoot(item.NormalizedProjectRoot, CurrentProjectRoot)
+                    && !IsUnderOrEqualNormalizedProjectRoot(item.NormalizedSourceFilePath, CurrentProjectRoot))
                 {
                     continue;
                 }
@@ -1583,8 +1710,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     continue;
                 }
 
-                FilteredBatchQueueItems.Add(item);
+                matchingQueue.Add(item);
             }
+
+            _filteredBatchQueueItems.ReplaceAll(matchingQueue);
 
             SelectedBatchQueueItem = !string.IsNullOrEmpty(targetQueueId)
                 ? FilteredBatchQueueItems.FirstOrDefault(q => string.Equals(q.Id, targetQueueId, StringComparison.OrdinalIgnoreCase))
@@ -1605,16 +1734,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildSelectedInstallFiles()
         {
-            SelectedInstallFiles.Clear();
             if (_selectedModInstall == null)
             {
+                _selectedInstallFiles.ReplaceAll(Array.Empty<ModInstallFileRowViewModel>());
                 return;
             }
 
-            foreach (var file in _selectedModInstall.Files)
-            {
-                SelectedInstallFiles.Add(file);
-            }
+            _selectedInstallFiles.ReplaceAll(_selectedModInstall.Files);
         }
 
         private void UpdateSummaryBadge()
@@ -1633,7 +1759,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     $"{activeCount} active mod(s) · {restoredCount} restored · {editCount} verified asset edit(s)");
         }
 
-        private void NotifyAllCommands()
+        private void NotifyAllCommands(bool includeRowRemoveCommands = false)
         {
             ApplyModCommand.NotifyCanExecuteChanged();
             RestoreSelectedModCommand.NotifyCanExecuteChanged();
@@ -1651,9 +1777,12 @@ namespace AssetStudio.Avalonia.ViewModels
             RemoveSelectedQueueItemCommand.NotifyCanExecuteChanged();
             ClearBatchQueueCommand.NotifyCanExecuteChanged();
             RefreshCommand.NotifyCanExecuteChanged();
-            foreach (var row in _allBatchQueueItems)
+            if (includeRowRemoveCommands)
             {
-                row.RemoveCommand.NotifyCanExecuteChanged();
+                for (int i = 0; i < _allBatchQueueItems.Count; i++)
+                {
+                    _allBatchQueueItems[i].RemoveCommand.NotifyCanExecuteChanged();
+                }
             }
         }
 
@@ -1712,15 +1841,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 || item.Summary.Contains(needle, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool IsUnderOrEqualProjectRoot(string? candidatePath, string normalizedProjectRoot)
+        private static bool IsUnderOrEqualNormalizedProjectRoot(string normalizedCandidate, string normalizedProjectRoot)
         {
-            if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(normalizedProjectRoot))
-            {
-                return false;
-            }
-
-            string normalizedCandidate = NormalizeFolderPath(candidatePath);
-            if (string.IsNullOrEmpty(normalizedCandidate))
+            if (string.IsNullOrEmpty(normalizedCandidate) || string.IsNullOrEmpty(normalizedProjectRoot))
             {
                 return false;
             }
@@ -1731,11 +1854,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 return true;
             }
 
-            string prefix = normalizedProjectRoot + Path.DirectorySeparatorChar;
-            return normalizedCandidate.StartsWith(prefix, comparison);
+            return normalizedCandidate.Length > normalizedProjectRoot.Length
+                && normalizedCandidate[normalizedProjectRoot.Length] == Path.DirectorySeparatorChar
+                && normalizedCandidate.StartsWith(normalizedProjectRoot, comparison);
         }
 
-        private static string NormalizeFolderPath(string? path)
+        internal static string NormalizeFolderPath(string? path)
         {
             if (string.IsNullOrWhiteSpace(path))
             {

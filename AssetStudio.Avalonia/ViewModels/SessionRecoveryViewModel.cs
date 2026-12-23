@@ -1,8 +1,10 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Models;
 using AssetStudio.ProjectStorage;
 
 namespace AssetStudio.Avalonia.ViewModels;
@@ -11,6 +13,7 @@ public sealed class SessionRecoveryViewModel : ViewModelBase, IDisposable
 {
     private readonly SessionRecoveryService _service;
     private readonly LocalizationService _localization;
+    private readonly BulkObservableCollection<UncommittedDraftDescriptor> _uncommittedDrafts = new();
     private bool _disposed;
 
     private SessionRecoveryState? _pendingState;
@@ -32,8 +35,6 @@ public sealed class SessionRecoveryViewModel : ViewModelBase, IDisposable
         _service = service ?? SessionRecoveryService.Shared;
         _localization = localization ?? LocalizationService.Default;
 
-        UncommittedDrafts = new ObservableCollection<UncommittedDraftDescriptor>();
-
         RestoreWorkspaceSessionCommand = new AsyncRelayCommand(
             ExecuteRestoreWorkspaceSessionAsync,
             canExecute: () => !_disposed && HasPendingRecovery);
@@ -49,7 +50,7 @@ public sealed class SessionRecoveryViewModel : ViewModelBase, IDisposable
 
     public SessionRecoveryService Service => _service;
 
-    public ObservableCollection<UncommittedDraftDescriptor> UncommittedDrafts { get; }
+    public ObservableCollection<UncommittedDraftDescriptor> UncommittedDrafts => _uncommittedDrafts;
 
     public AsyncRelayCommand RestoreWorkspaceSessionCommand { get; }
     public RelayCommand DismissRecoveryCommand { get; }
@@ -219,20 +220,22 @@ public sealed class SessionRecoveryViewModel : ViewModelBase, IDisposable
     private void ApplyDetectedRecovery(SessionRecoveryState state)
     {
         PendingState = state.Clone();
-        UncommittedDrafts.Clear();
 
         var draftSummary = PendingState.UncommittedEdits;
         var hasDrafts = draftSummary != null && (draftSummary.HasUncommittedEdits || draftSummary.DraftCount > 0 || draftSummary.Drafts.Count > 0);
+        var clonedDrafts = new List<UncommittedDraftDescriptor>(draftSummary?.Drafts?.Count ?? 0);
         if (draftSummary?.Drafts != null)
         {
             for (var i = 0; i < draftSummary.Drafts.Count; i++)
             {
                 if (draftSummary.Drafts[i] != null)
                 {
-                    UncommittedDrafts.Add(draftSummary.Drafts[i].Clone());
+                    clonedDrafts.Add(draftSummary.Drafts[i].Clone());
                 }
             }
         }
+
+        _uncommittedDrafts.ReplaceAll(clonedDrafts);
 
         UncommittedDraftCount = hasDrafts ? Math.Max(UncommittedDrafts.Count, draftSummary!.DraftCount) : 0;
         HasUncommittedEdits = hasDrafts;
@@ -288,7 +291,7 @@ public sealed class SessionRecoveryViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        UncommittedDrafts.Clear();
+        _uncommittedDrafts.ReplaceAll(Array.Empty<UncommittedDraftDescriptor>());
         UncommittedDraftCount = 0;
         HasUncommittedEdits = false;
         if (_pendingState != null)
@@ -303,7 +306,7 @@ public sealed class SessionRecoveryViewModel : ViewModelBase, IDisposable
     private void ClearPendingState()
     {
         PendingState = null;
-        UncommittedDrafts.Clear();
+        _uncommittedDrafts.ReplaceAll(Array.Empty<UncommittedDraftDescriptor>());
         UncommittedDraftCount = 0;
         HasUncommittedEdits = false;
         HasPendingRecovery = false;

@@ -7,6 +7,10 @@ namespace AssetStudio.Avalonia.ViewModels
     public sealed class EditHistoryViewModel : ViewModelBase
     {
         private UndoRedoHistory? _history;
+        private bool _lastCanUndo;
+        private bool _lastCanRedo;
+        private string _lastUndoTip = "Nothing to undo (Ctrl+Z)";
+        private string _lastRedoTip = "Nothing to redo (Ctrl+Shift+Z)";
 
         public EditHistoryViewModel()
         {
@@ -90,12 +94,36 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void Refresh()
         {
-            OnPropertyChanged(nameof(CanUndo));
-            OnPropertyChanged(nameof(CanRedo));
-            OnPropertyChanged(nameof(UndoToolTip));
-            OnPropertyChanged(nameof(RedoToolTip));
-            UndoCommand.NotifyCanExecuteChanged();
-            RedoCommand.NotifyCanExecuteChanged();
+            bool canUndo = CanUndo;
+            bool canRedo = CanRedo;
+            string undoTip = UndoToolTip;
+            string redoTip = RedoToolTip;
+
+            if (canUndo != _lastCanUndo)
+            {
+                _lastCanUndo = canUndo;
+                OnPropertyChanged(nameof(CanUndo));
+                UndoCommand.NotifyCanExecuteChanged();
+            }
+
+            if (canRedo != _lastCanRedo)
+            {
+                _lastCanRedo = canRedo;
+                OnPropertyChanged(nameof(CanRedo));
+                RedoCommand.NotifyCanExecuteChanged();
+            }
+
+            if (!string.Equals(undoTip, _lastUndoTip, StringComparison.Ordinal))
+            {
+                _lastUndoTip = undoTip;
+                OnPropertyChanged(nameof(UndoToolTip));
+            }
+
+            if (!string.Equals(redoTip, _lastRedoTip, StringComparison.Ordinal))
+            {
+                _lastRedoTip = redoTip;
+                OnPropertyChanged(nameof(RedoToolTip));
+            }
         }
     }
 }

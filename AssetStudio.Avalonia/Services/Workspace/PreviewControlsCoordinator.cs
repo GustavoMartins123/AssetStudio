@@ -9,6 +9,7 @@ using AssetStudio;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Models;
 using OpenTK.Mathematics;
 
 namespace AssetStudio.Avalonia.Services.Workspace;
@@ -136,6 +137,8 @@ public sealed class PreviewControlsCoordinator : IDisposable
 
     private readonly PreviewControlsHostContext _host;
     private readonly IUiDispatcher _uiDispatcher;
+    private readonly BulkObservableCollection<MeshMaterialPreviewSlot> _materialPreviewSlots = new();
+    private readonly BulkObservableCollection<PreviewCandidateItem> _candidateItems = new();
     private readonly ScopedAsyncGate _candidateSelectionGate = new();
     private readonly ScopedAsyncGate _candidateListGate = new();
     private MeshPreviewBlendShapeSession? _activeBlendShapeSession;
@@ -154,9 +157,9 @@ public sealed class PreviewControlsCoordinator : IDisposable
         _uiDispatcher = uiDispatcher ?? ImmediateUiDispatcher.Instance;
     }
 
-    public ObservableCollection<MeshMaterialPreviewSlot> MaterialPreviewSlots { get; } = new();
+    public ObservableCollection<MeshMaterialPreviewSlot> MaterialPreviewSlots => _materialPreviewSlots;
 
-    public ObservableCollection<PreviewCandidateItem> CandidateItems { get; } = new();
+    public ObservableCollection<PreviewCandidateItem> CandidateItems => _candidateItems;
 
     public CancellationTokenSource? CandidateSelectionCts
     {
@@ -964,7 +967,7 @@ public sealed class PreviewControlsCoordinator : IDisposable
         var meshPreview = _host.GetMeshPreview();
         meshPreview.SetAvailableAnimations(null, null);
         meshPreview.ClearModelGroupContext();
-        runGuardedControlUpdate(() => CandidateItems.Clear());
+        runGuardedControlUpdate(() => _candidateItems.ReplaceAll(Array.Empty<PreviewCandidateItem>()));
     }
 
     public void BuildPreviewCandidates(
@@ -983,13 +986,14 @@ public sealed class PreviewControlsCoordinator : IDisposable
 
         runGuardedControlPopulate(() =>
         {
-            CandidateItems.Clear();
+            var initialItems = new PreviewCandidateItem[initialCount];
             for (var i = 0; i < initialCount; i++)
             {
-                CandidateItems.Add(candidates[i]);
+                initialItems[i] = candidates[i];
             }
 
-            return ResolveAndAlignSelectedCandidateIndex(CandidateItems, selectedCandidate);
+            _candidateItems.ReplaceAll(initialItems);
+            return ResolveAndAlignSelectedCandidateIndex(_candidateItems, selectedCandidate);
         });
 
         var initialSlice = CandidateItems.ToArray();
@@ -1316,7 +1320,7 @@ public sealed class PreviewControlsCoordinator : IDisposable
 
         ClearInteractiveBlendShapes();
         _host.GetMeshPreview().ClearMaterialSlots();
-        runGuardedControlUpdate(() => MaterialPreviewSlots.Clear());
+        runGuardedControlUpdate(() => _materialPreviewSlots.ReplaceAll(Array.Empty<MeshMaterialPreviewSlot>()));
         _host.SetGlMaterialOverrides(null);
     }
 
@@ -1461,11 +1465,7 @@ public sealed class PreviewControlsCoordinator : IDisposable
     {
         ArgumentNullException.ThrowIfNull(slots);
 
-        MaterialPreviewSlots.Clear();
-        for (int i = 0; i < slots.Count; i++)
-        {
-            MaterialPreviewSlots.Add(slots[i]);
-        }
+        _materialPreviewSlots.ReplaceAll(slots);
     }
 
     public void CommitMaterialSlots(Action? onBeforeApplyOverrides = null)
@@ -1581,11 +1581,10 @@ public sealed class PreviewControlsCoordinator : IDisposable
                     var chunk = new PreviewCandidateItem[count];
                     for (var i = 0; i < count; i++)
                     {
-                        var item = candidates[start + i];
-                        CandidateItems.Add(item);
-                        chunk[i] = item;
+                        chunk[i] = candidates[start + i];
                     }
 
+                    _candidateItems.AppendRange(chunk);
                     _host.GetPreviewSession().AppendCandidates(chunk);
                 }, UiDispatchPriority.Background).ConfigureAwait(false);
             }

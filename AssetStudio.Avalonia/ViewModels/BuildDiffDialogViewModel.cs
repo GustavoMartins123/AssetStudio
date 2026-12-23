@@ -7,6 +7,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Analysis;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -51,6 +52,7 @@ namespace AssetStudio.Avalonia.ViewModels
         };
 
         private readonly Func<string, string, PortableSnapshotOptions, CancellationToken, SnapshotBuildComparisonReport> _diffRunner;
+        private readonly BulkObservableCollection<BuildDiffResultRow> _filteredResults = new();
         private readonly AsyncRelayCommand _pickBaselineFolderCommand;
         private readonly AsyncRelayCommand _pickBaselineFileCommand;
         private readonly AsyncRelayCommand _pickTargetFolderCommand;
@@ -88,8 +90,6 @@ namespace AssetStudio.Avalonia.ViewModels
             _baselinePath = initialBaselinePath?.Trim() ?? string.Empty;
             _targetPath = initialTargetPath?.Trim() ?? string.Empty;
 
-            FilteredResults = new ObservableCollection<BuildDiffResultRow>();
-
             _pickBaselineFolderCommand = new AsyncRelayCommand(() => PickBaselineAsync(PickFolderAsync), () => !IsRunning);
             _pickBaselineFileCommand = new AsyncRelayCommand(() => PickBaselineAsync(PickInputFileAsync), () => !IsRunning);
             _pickTargetFolderCommand = new AsyncRelayCommand(() => PickTargetAsync(PickFolderAsync), () => !IsRunning);
@@ -113,7 +113,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<string> ViewModeOptions => ViewModeChoices;
 
-        public ObservableCollection<BuildDiffResultRow> FilteredResults { get; }
+        public ObservableCollection<BuildDiffResultRow> FilteredResults => _filteredResults;
 
         public SnapshotBuildComparisonReport? CurrentReport => _currentReport;
 
@@ -538,19 +538,21 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildFilteredResults()
         {
-            FilteredResults.Clear();
             SelectedResult = null;
 
             if (_currentReport == null)
             {
+                _filteredResults.ReplaceAll(Array.Empty<BuildDiffResultRow>());
                 OnPropertyChanged(nameof(HasNoResults));
                 return;
             }
 
             var needle = _searchText.Trim();
+            List<BuildDiffResultRow> rows;
 
             if (_viewMode == BuildDiffViewMode.Assets)
             {
+                rows = new List<BuildDiffResultRow>(_currentReport.AssetDiffs.Count);
                 foreach (var diff in _currentReport.AssetDiffs)
                 {
                     var unchanged = diff.ChangeKind is SnapshotAssetChangeKind.UnchangedContentVerified
@@ -577,7 +579,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
 
                     var asset = (diff.TargetAsset ?? diff.BaselineAsset)!;
-                    FilteredResults.Add(new BuildDiffResultRow
+                    rows.Add(new BuildDiffResultRow
                     {
                         ChangeBadge = FormatAssetChangeBadge(diff),
                         TypeName = asset.Type.ToString(),
@@ -593,6 +595,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             else
             {
+                rows = new List<BuildDiffResultRow>(_currentReport.FileDiffs.Count);
                 foreach (var diff in _currentReport.FileDiffs)
                 {
                     if (!MatchesFileChangeFilter(diff))
@@ -616,7 +619,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         continue;
                     }
 
-                    FilteredResults.Add(new BuildDiffResultRow
+                    rows.Add(new BuildDiffResultRow
                     {
                         ChangeBadge = FormatChangeBadge(diff.ChangeKind.ToString()),
                         TypeName = fileKind,
@@ -628,6 +631,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
+            _filteredResults.ReplaceAll(rows);
             OnPropertyChanged(nameof(HasNoResults));
         }
 
