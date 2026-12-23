@@ -192,7 +192,8 @@ public sealed class StreamingShaderAndUiCanvasTests
             Assert.Empty(sf.ObjectsDic);
             Assert.Equal(0, am.LruCache.Count);
 
-            // 2. Cached lazy materialization: detaches temporary reader AND registers in LruCache so objects evict cleanly.
+            // Cached lazy materialization: detaches temporary reader AND registers in LruCache so objects evict cleanly under budget.
+            am.LruCache.MaxByteBudget = 64 * 1024;
             for (int i = 0; i < nodeGoPathIds.Count; i++)
             {
                 var obj = UiAndParticleSceneLoader.MaterializeSingleObject(sf, nodeGoPathIds[i]);
@@ -201,8 +202,11 @@ public sealed class StreamingShaderAndUiCanvasTests
                     "Materialized object must detach its temporary cloned FileStream.");
             }
 
-            Assert.True(am.LruCache.Count <= 500, $"Expected LruCache to bound count <= 500, got {am.LruCache.Count}.");
-            Assert.True(sf.Objects.Count <= 500, $"Expected SerializedFile.Objects to evict with LruCache (<= 500), got {sf.Objects.Count}.");
+            Assert.True(am.LruCache.EstimatedBytes <= am.LruCache.MaxByteBudget,
+                $"Expected LruCache to stay within byte budget ({am.LruCache.MaxByteBudget} B), got {am.LruCache.EstimatedBytes} B.");
+            Assert.True(am.LruCache.Count < nodeGoPathIds.Count,
+                $"Expected LruCache to evict materialized GameObjects below {nodeGoPathIds.Count}, got {am.LruCache.Count}.");
+            Assert.Equal(am.LruCache.Count, sf.Objects.Count);
             Assert.Equal(sf.Objects.Count, sf.ObjectsDic.Count);
         }
         finally

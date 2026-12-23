@@ -87,6 +87,7 @@ public sealed partial class PerformanceBaselineProfilingTests
             await MeasurePreviewPipelinesAsync(report, config);
             MeasureThroughputBenchmarks(report, workDir.Root, config);
             MeasureBundleDecompressionBenchmarks(report, workDir.Root, config);
+            MeasureLazyMaterializationBenchmarks(report, workDir.Root, config);
             MeasureGpuBackendsMatrix(report, config);
             MeasureExportAndEditing(report, workDir.Root, config);
             report.SessionTeardown = await MeasureSessionCloseTeardownRetentionAsync(workDir.Root, config);
