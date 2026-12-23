@@ -20,16 +20,112 @@ namespace AssetStudio
 
     public static class SpriteHelper
     {
-        private const int MaxCachedAtlases = 4;
-        private const long MaxCachedBytes = 256L * 1024L * 1024L; // 256 MiB
-        private static readonly SKSamplingOptions ResizeSampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
+        private const int DefaultMaxCachedAtlases = 4;
+        private const long DefaultMaxCachedBytes = 256L * 1024L * 1024L;
+        private const int DefaultMaxCachedThumbnailAtlases = 16;
+        private const long DefaultMaxCachedThumbnailBytes = 32L * 1024L * 1024L;
+        private static readonly TextureThumbnailColorOptions FullResSpriteColorOptions = new(
+            UnpackNormalMap: false,
+            ForceNormalMapUnpack: false,
+            ApplyHdrToneMapping: false,
+            ConvertLinearToSrgb: false,
+            ExpandSingleChannelGrayscale: false,
+            ChannelMask: 0x0F);
+        private static readonly TextureThumbnailColorOptions SplitAlphaMaskColorOptions = new(
+            UnpackNormalMap: false,
+            ForceNormalMapUnpack: false,
+            ApplyHdrToneMapping: false,
+            ConvertLinearToSrgb: false,
+            ExpandSingleChannelGrayscale: false,
+            ChannelMask: 0x0F);
 
         private static readonly object _cacheLock = new object();
         private static readonly Dictionary<AtlasCacheKey, AtlasCacheEntry> _cacheByKey = new Dictionary<AtlasCacheKey, AtlasCacheEntry>();
         private static readonly LinkedList<AtlasCacheEntry> _lruList = new LinkedList<AtlasCacheEntry>();
         private static readonly Dictionary<AtlasCacheKey, InFlightDecode> _inFlight = new Dictionary<AtlasCacheKey, InFlightDecode>();
         private static long _currentCachedBytes;
+        private static int _maxCachedAtlases = DefaultMaxCachedAtlases;
+        private static long _maxCachedBytes = DefaultMaxCachedBytes;
+
+        private static readonly Dictionary<AtlasCacheKey, AtlasCacheEntry> _alphaCacheByKey = new Dictionary<AtlasCacheKey, AtlasCacheEntry>();
+        private static readonly LinkedList<AtlasCacheEntry> _alphaLruList = new LinkedList<AtlasCacheEntry>();
+        private static readonly Dictionary<AtlasCacheKey, InFlightDecode> _alphaInFlight = new Dictionary<AtlasCacheKey, InFlightDecode>();
+        private static long _currentAlphaCachedBytes;
+
+        private static readonly Dictionary<AtlasCacheKey, AtlasCacheEntry> _thumbCacheByKey = new Dictionary<AtlasCacheKey, AtlasCacheEntry>();
+        private static readonly LinkedList<AtlasCacheEntry> _thumbLruList = new LinkedList<AtlasCacheEntry>();
+        private static readonly Dictionary<AtlasCacheKey, InFlightDecode> _thumbInFlight = new Dictionary<AtlasCacheKey, InFlightDecode>();
+        private static long _currentThumbCachedBytes;
+        private static int _maxCachedThumbAtlases = DefaultMaxCachedThumbnailAtlases;
+        private static long _maxCachedThumbBytes = DefaultMaxCachedThumbnailBytes;
+
+        private static readonly Dictionary<AtlasCacheKey, AtlasCacheEntry> _thumbAlphaCacheByKey = new Dictionary<AtlasCacheKey, AtlasCacheEntry>();
+        private static readonly LinkedList<AtlasCacheEntry> _thumbAlphaLruList = new LinkedList<AtlasCacheEntry>();
+        private static readonly Dictionary<AtlasCacheKey, InFlightDecode> _thumbAlphaInFlight = new Dictionary<AtlasCacheKey, InFlightDecode>();
+        private static long _currentThumbAlphaCachedBytes;
+
         private static long _cacheGeneration;
+        private static long _accessSequence;
+
+        public static void ConfigureAtlasCacheBudget(int maxCachedAtlases, long maxCachedBytes)
+        {
+            List<AtlasCacheEntry>? toDispose = null;
+            lock (_cacheLock)
+            {
+                _maxCachedAtlases = Math.Max(0, maxCachedAtlases);
+                _maxCachedBytes = Math.Max(0L, maxCachedBytes);
+                EvictCombinedOverflowLocked(isThumbnailPool: false, _maxCachedAtlases, _maxCachedBytes, ref toDispose);
+            }
+            DisposeEntries(toDispose);
+        }
+
+        public static void ConfigureThumbnailAtlasCacheBudget(int maxCachedAtlases, long maxCachedBytes)
+        {
+            List<AtlasCacheEntry>? toDispose = null;
+            lock (_cacheLock)
+            {
+                _maxCachedThumbAtlases = Math.Max(0, maxCachedAtlases);
+                _maxCachedThumbBytes = Math.Max(0L, maxCachedBytes);
+                EvictCombinedOverflowLocked(isThumbnailPool: true, _maxCachedThumbAtlases, _maxCachedThumbBytes, ref toDispose);
+            }
+            DisposeEntries(toDispose);
+        }
+
+        public static void InvalidateTexture(Texture2D? texture)
+        {
+            if (texture == null)
+            {
+                return;
+            }
+
+            List<AtlasCacheEntry>? toDispose = null;
+            lock (_cacheLock)
+            {
+                RemoveMatchingTextureLocked(_cacheByKey, _lruList, ref _currentCachedBytes, texture, ref toDispose);
+                RemoveMatchingTextureLocked(_alphaCacheByKey, _alphaLruList, ref _currentAlphaCachedBytes, texture, ref toDispose);
+                RemoveMatchingTextureLocked(_thumbCacheByKey, _thumbLruList, ref _currentThumbCachedBytes, texture, ref toDispose);
+                RemoveMatchingTextureLocked(_thumbAlphaCacheByKey, _thumbAlphaLruList, ref _currentThumbAlphaCachedBytes, texture, ref toDispose);
+            }
+            DisposeEntries(toDispose);
+        }
+
+        public static void InvalidateSerializedFile(SerializedFile? file)
+        {
+            if (file == null)
+            {
+                return;
+            }
+
+            List<AtlasCacheEntry>? toDispose = null;
+            lock (_cacheLock)
+            {
+                RemoveMatchingFileLocked(_cacheByKey, _lruList, ref _currentCachedBytes, file, ref toDispose);
+                RemoveMatchingFileLocked(_alphaCacheByKey, _alphaLruList, ref _currentAlphaCachedBytes, file, ref toDispose);
+                RemoveMatchingFileLocked(_thumbCacheByKey, _thumbLruList, ref _currentThumbCachedBytes, file, ref toDispose);
+                RemoveMatchingFileLocked(_thumbAlphaCacheByKey, _thumbAlphaLruList, ref _currentThumbAlphaCachedBytes, file, ref toDispose);
+            }
+            DisposeEntries(toDispose);
+        }
 
         public static void ClearAtlasCache()
         {
@@ -37,10 +133,10 @@ namespace AssetStudio
             lock (_cacheLock)
             {
                 _cacheGeneration++;
-                while (_lruList.First != null)
-                {
-                    RemoveEntryLocked(_lruList.First.Value, ref toDispose);
-                }
+                ClearPoolLocked(_cacheByKey, _lruList, ref _currentCachedBytes, ref toDispose);
+                ClearPoolLocked(_alphaCacheByKey, _alphaLruList, ref _currentAlphaCachedBytes, ref toDispose);
+                ClearPoolLocked(_thumbCacheByKey, _thumbLruList, ref _currentThumbCachedBytes, ref toDispose);
+                ClearPoolLocked(_thumbAlphaCacheByKey, _thumbAlphaLruList, ref _currentThumbAlphaCachedBytes, ref toDispose);
             }
             DisposeEntries(toDispose);
         }
@@ -52,9 +148,299 @@ namespace AssetStudio
 
         public static SKBitmap? GetImage(this Sprite m_Sprite, SpriteExtractionOptions? options)
         {
-            if (m_Sprite == null)
+            if (!TryResolveSpriteData(
+                m_Sprite,
+                out var texture,
+                out var alphaTexture,
+                out var textureRect,
+                out var textureRectOffset,
+                out float downscaleMultiplier,
+                out var settingsRaw))
             {
                 return null;
+            }
+
+            return CutImageCore(
+                m_Sprite,
+                texture!,
+                alphaTexture,
+                textureRect,
+                textureRectOffset,
+                downscaleMultiplier,
+                settingsRaw,
+                options);
+        }
+
+        public static SKBitmap? GetThumbnailImage(
+            this Sprite sprite,
+            int maxSide,
+            TextureThumbnailColorOptions colorOptions = default,
+            CancellationToken cancellationToken = default)
+        {
+            return GetThumbnailImage(sprite, maxSide, colorOptions, out _, cancellationToken);
+        }
+
+        public static SKBitmap? GetThumbnailImage(
+            this Sprite sprite,
+            int maxSide,
+            TextureThumbnailColorOptions colorOptions,
+            out TextureThumbnailDecodeInfo decodeInfo,
+            CancellationToken cancellationToken = default)
+        {
+            decodeInfo = default;
+            if (sprite == null)
+            {
+                return null;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!TryResolveSpriteData(
+                sprite,
+                out var texture,
+                out var alphaTexture,
+                out var textureRect,
+                out var textureRectOffset,
+                out float downscaleMultiplier,
+                out var settingsRaw)
+                || texture == null
+                || textureRect == null
+                || texture.m_Width <= 0
+                || texture.m_Height <= 0
+                || !float.IsFinite(textureRect.width)
+                || !float.IsFinite(textureRect.height)
+                || textureRect.width <= 0f
+                || textureRect.height <= 0f)
+            {
+                return null;
+            }
+
+            int clampedMaxSide = Math.Max(1, maxSide);
+            var effectiveOptions = Texture2DExtensions.NormalizeColorOptions(colorOptions);
+
+            int effBaseW = texture.m_Width;
+            int effBaseH = texture.m_Height;
+            if (float.IsFinite(downscaleMultiplier) && downscaleMultiplier > 0f && downscaleMultiplier != 1f)
+            {
+                double scaledW = texture.m_Width / (double)downscaleMultiplier;
+                double scaledH = texture.m_Height / (double)downscaleMultiplier;
+                if (!double.IsFinite(scaledW) || !double.IsFinite(scaledH)
+                    || scaledW < 1d || scaledH < 1d
+                    || scaledW > int.MaxValue || scaledH > int.MaxValue)
+                {
+                    return null;
+                }
+
+                effBaseW = (int)scaledW;
+                effBaseH = (int)scaledH;
+            }
+
+            bool isTight = settingsRaw != null && settingsRaw.packingMode == SpritePackingMode.Tight;
+            int totalMipCount = Texture2DExtensions.ComputeEffectiveMipCount(texture);
+            int selectedMip = 0;
+            bool canUseFastPath = !isTight && Texture2DExtensions.CanUseDeterministicMipFastPath(texture, out totalMipCount);
+            if (!canUseFastPath)
+            {
+                totalMipCount = Texture2DExtensions.ComputeEffectiveMipCount(texture);
+            }
+            else
+            {
+                for (int level = 1; level < totalMipCount; level++)
+                {
+                    int mipW = SwitchTextureDeswizzler.ComputeMipDimension(texture.m_Width, level);
+                    int mipH = SwitchTextureDeswizzler.ComputeMipDimension(texture.m_Height, level);
+                    double scaleX = (double)mipW / effBaseW;
+                    double scaleY = (double)mipH / effBaseH;
+                    double scaledRectW = textureRect.width * scaleX;
+                    double scaledRectH = textureRect.height * scaleY;
+                    if (scaledRectW < 1d || scaledRectH < 1d || Math.Max(scaledRectW, scaledRectH) < clampedMaxSide)
+                    {
+                        break;
+                    }
+
+                    if (!Texture2DConverter.CreateForMipLevel(texture, level).CanDecode())
+                    {
+                        break;
+                    }
+
+                    selectedMip = level;
+                }
+            }
+
+            bool hasSplitAlpha = alphaTexture != null && !ReferenceEquals(alphaTexture, texture);
+            bool deferChannelMask = hasSplitAlpha && (effectiveOptions.ChannelMask & 0x0F) != 0x0F;
+            var atlasColorOptions = deferChannelMask
+                ? effectiveOptions with { ChannelMask = 0x0F }
+                : effectiveOptions;
+
+            SKBitmap? spriteImage = null;
+            SKRectI rect;
+            int atlasWidth;
+            int atlasHeight;
+            bool usedMipFastPath = false;
+            double mipScaleX;
+            double mipScaleY;
+            Vector2 scaledOffset;
+
+            using (var atlasLease = AcquireAtlasLease(
+                texture,
+                targetWidth: 0,
+                targetHeight: 0,
+                mipLevel: selectedMip,
+                colorOptions: atlasColorOptions,
+                isThumbnailPool: true,
+                isAlphaMask: false,
+                cancellationToken: cancellationToken))
+            {
+                AtlasLease activeLease = atlasLease;
+                bool disposeFallbackLease = false;
+                try
+                {
+                    if (activeLease.Entry == null && selectedMip > 0)
+                    {
+                        selectedMip = 0;
+                        activeLease = AcquireAtlasLease(
+                            texture,
+                            targetWidth: 0,
+                            targetHeight: 0,
+                            mipLevel: 0,
+                            colorOptions: atlasColorOptions,
+                            isThumbnailPool: true,
+                            isAlphaMask: false,
+                            cancellationToken: cancellationToken);
+                        disposeFallbackLease = true;
+                    }
+
+                    if (activeLease.Entry == null)
+                    {
+                        return null;
+                    }
+
+                    usedMipFastPath = selectedMip > 0;
+                    atlasWidth = activeLease.Entry.Image.Width;
+                    atlasHeight = activeLease.Entry.Image.Height;
+                    mipScaleX = (double)atlasWidth / effBaseW;
+                    mipScaleY = (double)atlasHeight / effBaseH;
+
+                    scaledOffset = new Vector2(
+                        (float)(textureRectOffset.X * mipScaleX),
+                        (float)(textureRectOffset.Y * mipScaleY));
+
+                    spriteImage = CropSpriteRegion(
+                        activeLease.Entry,
+                        (float)(textureRect.x * mipScaleX),
+                        (float)(textureRect.y * mipScaleY),
+                        (float)(textureRect.width * mipScaleX),
+                        (float)(textureRect.height * mipScaleY),
+                        out rect);
+                    if (spriteImage == null)
+                    {
+                        return null;
+                    }
+                }
+                finally
+                {
+                    if (disposeFallbackLease)
+                    {
+                        activeLease.Dispose();
+                    }
+                }
+            }
+
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (hasSplitAlpha)
+                {
+                    ApplyAlphaTexture(
+                        spriteImage,
+                        alphaTexture!,
+                        atlasWidth,
+                        atlasHeight,
+                        rect,
+                        isThumbnailPool: true,
+                        cancellationToken: cancellationToken);
+                }
+
+                if (deferChannelMask)
+                {
+                    Texture2DExtensions.ApplyChannelMaskToBitmap(spriteImage, effectiveOptions.ChannelMask);
+                }
+
+                ApplyPackingRotation(spriteImage, ref spriteImage, settingsRaw);
+
+                if (isTight && sprite.m_RD != null)
+                {
+                    try
+                    {
+                        ApplyTightPolygonMask(spriteImage, sprite, scaledOffset, mipScaleX, mipScaleY);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Failed to apply Tight packing mode for Sprite {sprite.m_Name}, falling back to Rectangle packing mode: {ex.Message}");
+                    }
+                }
+
+                spriteImage.FlipVerticalInPlace();
+
+                cancellationToken.ThrowIfCancellationRequested();
+                bool hasAlpha = Texture2DExtensions.HasNonOpaqueAlpha(spriteImage);
+
+                if (Math.Max(spriteImage.Width, spriteImage.Height) > clampedMaxSide)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    double scale = Math.Min((double)clampedMaxSide / spriteImage.Width, (double)clampedMaxSide / spriteImage.Height);
+                    int targetW = Math.Max(1, (int)Math.Round(spriteImage.Width * scale));
+                    int targetH = Math.Max(1, (int)Math.Round(spriteImage.Height * scale));
+                    var resized = Texture2DExtensions.ResizeBitmapHighQuality(spriteImage, targetW, targetH, hasAlpha);
+                    if (resized != null)
+                    {
+                        spriteImage.Dispose();
+                        spriteImage = resized;
+                    }
+                }
+
+                decodeInfo = new TextureThumbnailDecodeInfo(
+                    SourceWidth: Math.Max(1, (int)Math.Round(textureRect.width)),
+                    SourceHeight: Math.Max(1, (int)Math.Round(textureRect.height)),
+                    DecodedWidth: spriteImage.Width,
+                    DecodedHeight: spriteImage.Height,
+                    SelectedMipLevel: selectedMip,
+                    TotalMipCount: totalMipCount,
+                    UsedMipFastPath: usedMipFastPath,
+                    HasAlpha: hasAlpha,
+                    ColorSpace: texture.m_ColorSpace);
+
+                var result = spriteImage;
+                spriteImage = null;
+                return result;
+            }
+            finally
+            {
+                spriteImage?.Dispose();
+            }
+        }
+
+        private static bool TryResolveSpriteData(
+            Sprite? m_Sprite,
+            out Texture2D? texture,
+            out Texture2D? alphaTexture,
+            out Rectf? textureRect,
+            out Vector2 textureRectOffset,
+            out float downscaleMultiplier,
+            out SpriteSettings? settingsRaw)
+        {
+            texture = null;
+            alphaTexture = null;
+            textureRect = null;
+            textureRectOffset = default;
+            downscaleMultiplier = 0f;
+            settingsRaw = null;
+
+            if (m_Sprite == null)
+            {
+                return false;
             }
 
             if (m_Sprite.m_SpriteAtlas != null && m_Sprite.m_SpriteAtlas.TryGet(out var m_SpriteAtlas))
@@ -65,40 +451,62 @@ namespace AssetStudio
                     && spriteAtlasData.texture != null
                     && spriteAtlasData.texture.TryGet(out var m_Texture2D))
                 {
-                    Texture2D? alphaTexture = ResolveAlphaTexture(
+                    texture = m_Texture2D;
+                    alphaTexture = ResolveAlphaTexture(
                         spriteAtlasData.alphaTexture,
                         spriteAtlasData.secondaryTextures,
                         m_Sprite.m_RD?.secondaryTextures);
-                    return CutImageCore(
-                        m_Sprite,
-                        m_Texture2D,
-                        alphaTexture,
-                        spriteAtlasData.textureRect,
-                        spriteAtlasData.textureRectOffset,
-                        spriteAtlasData.downscaleMultiplier,
-                        spriteAtlasData.settingsRaw,
-                        options);
+                    textureRect = spriteAtlasData.textureRect;
+                    textureRectOffset = spriteAtlasData.textureRectOffset;
+                    downscaleMultiplier = spriteAtlasData.downscaleMultiplier;
+                    settingsRaw = spriteAtlasData.settingsRaw;
+                    return true;
                 }
             }
 
             if (m_Sprite.m_RD != null && m_Sprite.m_RD.texture != null && m_Sprite.m_RD.texture.TryGet(out var directTexture))
             {
-                Texture2D? alphaTexture = ResolveAlphaTexture(
+                texture = directTexture;
+                alphaTexture = ResolveAlphaTexture(
                     m_Sprite.m_RD.alphaTexture,
                     m_Sprite.m_RD.secondaryTextures,
                     fallbackSecondaryTextures: null);
-                return CutImageCore(
-                    m_Sprite,
-                    directTexture,
-                    alphaTexture,
-                    m_Sprite.m_RD.textureRect,
-                    m_Sprite.m_RD.textureRectOffset,
-                    m_Sprite.m_RD.downscaleMultiplier,
-                    m_Sprite.m_RD.settingsRaw,
-                    options);
+                textureRect = m_Sprite.m_RD.textureRect;
+                textureRectOffset = m_Sprite.m_RD.textureRectOffset;
+                downscaleMultiplier = m_Sprite.m_RD.downscaleMultiplier;
+                settingsRaw = m_Sprite.m_RD.settingsRaw;
+                return true;
             }
 
-            return null;
+            return false;
+        }
+
+        private static void ApplyPackingRotation(SKBitmap current, ref SKBitmap target, SpriteSettings? settingsRaw)
+        {
+            if (settingsRaw == null || settingsRaw.packed != 1)
+            {
+                return;
+            }
+
+            switch (settingsRaw.packingRotation)
+            {
+                case SpritePackingRotation.FlipHorizontal:
+                    FlipHorizontalInPlace(current);
+                    break;
+                case SpritePackingRotation.FlipVertical:
+                    current.FlipVerticalInPlace();
+                    break;
+                case SpritePackingRotation.Rotate180:
+                    Rotate180InPlace(current);
+                    break;
+                case SpritePackingRotation.Rotate90:
+                {
+                    var rotated = Rotate270Clockwise(current);
+                    current.Dispose();
+                    target = rotated;
+                    break;
+                }
+            }
         }
 
         internal static bool IsSecondaryAlphaTextureName(string? name)
@@ -220,7 +628,15 @@ namespace AssetStudio
             SKRectI rect;
             int atlasWidth;
             int atlasHeight;
-            using (var atlasLease = AcquireAtlasLease(m_Texture2D, targetWidth, targetHeight))
+            using (var atlasLease = AcquireAtlasLease(
+                m_Texture2D,
+                targetWidth,
+                targetHeight,
+                mipLevel: 0,
+                colorOptions: FullResSpriteColorOptions,
+                isThumbnailPool: false,
+                isAlphaMask: false,
+                cancellationToken: CancellationToken.None))
             {
                 if (atlasLease.Entry == null)
                 {
@@ -240,39 +656,24 @@ namespace AssetStudio
             {
                 if (applyAlphaMask && alphaTexture != null && !ReferenceEquals(alphaTexture, m_Texture2D))
                 {
-                    ApplyAlphaTexture(spriteImage, alphaTexture, atlasWidth, atlasHeight, rect);
+                    ApplyAlphaTexture(
+                        spriteImage,
+                        alphaTexture,
+                        atlasWidth,
+                        atlasHeight,
+                        rect,
+                        isThumbnailPool: false,
+                        cancellationToken: CancellationToken.None);
                 }
 
-                if (settingsRaw != null && settingsRaw.packed == 1)
-                {
-                    //RotateAndFlip
-                    switch (settingsRaw.packingRotation)
-                    {
-                        case SpritePackingRotation.FlipHorizontal:
-                            FlipHorizontalInPlace(spriteImage);
-                            break;
-                        case SpritePackingRotation.FlipVertical:
-                            spriteImage.FlipVerticalInPlace();
-                            break;
-                        case SpritePackingRotation.Rotate180:
-                            Rotate180InPlace(spriteImage);
-                            break;
-                        case SpritePackingRotation.Rotate90:
-                        {
-                            var rotated = Rotate270Clockwise(spriteImage);
-                            spriteImage.Dispose();
-                            spriteImage = rotated;
-                            break;
-                        }
-                    }
-                }
+                ApplyPackingRotation(spriteImage, ref spriteImage, settingsRaw);
 
                 //Tight
                 if (settingsRaw != null && settingsRaw.packingMode == SpritePackingMode.Tight && m_Sprite.m_RD != null)
                 {
                     try
                     {
-                        ApplyTightPolygonMask(spriteImage, m_Sprite, textureRectOffset);
+                        ApplyTightPolygonMask(spriteImage, m_Sprite, textureRectOffset, 1.0, 1.0);
                     }
                     catch (Exception ex)
                     {
@@ -285,7 +686,7 @@ namespace AssetStudio
 
                 if (preserveOriginalRect)
                 {
-                    var padded = PadToOriginalRect(spriteImage, m_Sprite, textureRectOffset);
+                    var padded = PadToOriginalRect(spriteImage, m_Sprite, textureRectOffset, 1.0, 1.0);
                     if (!ReferenceEquals(padded, spriteImage))
                     {
                         spriteImage.Dispose();
@@ -307,7 +708,12 @@ namespace AssetStudio
             }
         }
 
-        private static void ApplyTightPolygonMask(SKBitmap spriteImage, Sprite m_Sprite, Vector2 textureRectOffset)
+        private static void ApplyTightPolygonMask(
+            SKBitmap spriteImage,
+            Sprite m_Sprite,
+            Vector2 textureRectOffset,
+            double scaleX,
+            double scaleY)
         {
             if (spriteImage.Width <= 0 || spriteImage.Height <= 0 || m_Sprite.m_Rect == null)
             {
@@ -326,8 +732,10 @@ namespace AssetStudio
                 return;
             }
 
-            float rectW = float.IsFinite(m_Sprite.m_Rect.width) ? m_Sprite.m_Rect.width : spriteImage.Width;
-            float rectH = float.IsFinite(m_Sprite.m_Rect.height) ? m_Sprite.m_Rect.height : spriteImage.Height;
+            float sx = float.IsFinite((float)scaleX) && scaleX > 0d ? (float)scaleX : 1f;
+            float sy = float.IsFinite((float)scaleY) && scaleY > 0d ? (float)scaleY : 1f;
+            float rectW = (float.IsFinite(m_Sprite.m_Rect.width) ? m_Sprite.m_Rect.width : spriteImage.Width / sx) * sx;
+            float rectH = (float.IsFinite(m_Sprite.m_Rect.height) ? m_Sprite.m_Rect.height : spriteImage.Height / sy) * sy;
             float pivotX = float.IsFinite(m_Sprite.m_Pivot.X) ? m_Sprite.m_Pivot.X : 0.5f;
             float pivotY = float.IsFinite(m_Sprite.m_Pivot.Y) ? m_Sprite.m_Pivot.Y : 0.5f;
             float texOffX = float.IsFinite(textureRectOffset.X) ? textureRectOffset.X : 0f;
@@ -366,8 +774,8 @@ namespace AssetStudio
                     bool allFinite = true;
                     for (int i = 0; i < triangle.Length; i++)
                     {
-                        float vx = triangle[i].X * scale + offsetX;
-                        float vy = triangle[i].Y * scale + offsetY;
+                        float vx = triangle[i].X * scale * sx + offsetX;
+                        float vy = triangle[i].Y * scale * sy + offsetY;
                         if (!float.IsFinite(vx) || !float.IsFinite(vy))
                         {
                             allFinite = false;
@@ -381,10 +789,10 @@ namespace AssetStudio
                     }
 
                     path.Rewind();
-                    path.MoveTo(triangle[0].X * scale + offsetX, triangle[0].Y * scale + offsetY);
+                    path.MoveTo(triangle[0].X * scale * sx + offsetX, triangle[0].Y * scale * sy + offsetY);
                     for (int i = 1; i < triangle.Length; i++)
                     {
-                        path.LineTo(triangle[i].X * scale + offsetX, triangle[i].Y * scale + offsetY);
+                        path.LineTo(triangle[i].X * scale * sx + offsetX, triangle[i].Y * scale * sy + offsetY);
                     }
                     path.Close();
                     canvas.DrawPath(path, paint);
@@ -428,7 +836,12 @@ namespace AssetStudio
             GC.KeepAlive(spriteImage);
         }
 
-        private static SKBitmap PadToOriginalRect(SKBitmap spriteImage, Sprite sprite, Vector2 textureRectOffset)
+        private static SKBitmap PadToOriginalRect(
+            SKBitmap spriteImage,
+            Sprite sprite,
+            Vector2 textureRectOffset,
+            double scaleX,
+            double scaleY)
         {
             if (sprite.m_Rect == null
                 || !float.IsFinite(sprite.m_Rect.width)
@@ -439,8 +852,10 @@ namespace AssetStudio
                 return spriteImage;
             }
 
-            double ceilW = Math.Ceiling(sprite.m_Rect.width);
-            double ceilH = Math.Ceiling(sprite.m_Rect.height);
+            double sx = double.IsFinite(scaleX) && scaleX > 0d ? scaleX : 1d;
+            double sy = double.IsFinite(scaleY) && scaleY > 0d ? scaleY : 1d;
+            double ceilW = Math.Ceiling(sprite.m_Rect.width * sx);
+            double ceilH = Math.Ceiling(sprite.m_Rect.height * sy);
             if (!double.IsFinite(ceilW) || !double.IsFinite(ceilH)
                 || ceilW < 1d || ceilH < 1d
                 || ceilW > int.MaxValue || ceilH > int.MaxValue)
@@ -740,13 +1155,23 @@ namespace AssetStudio
 
         private static SKBitmap? CropSpriteRegion(AtlasCacheEntry entry, Rectf textureRect, out SKRectI rect)
         {
-            if (textureRect == null
-                || !float.IsFinite(textureRect.x)
-                || !float.IsFinite(textureRect.y)
-                || !float.IsFinite(textureRect.width)
-                || !float.IsFinite(textureRect.height)
-                || textureRect.width <= 0f
-                || textureRect.height <= 0f)
+            if (textureRect == null)
+            {
+                rect = default;
+                return null;
+            }
+
+            return CropSpriteRegion(entry, textureRect.x, textureRect.y, textureRect.width, textureRect.height, out rect);
+        }
+
+        private static SKBitmap? CropSpriteRegion(AtlasCacheEntry entry, float srcX, float srcY, float srcWidth, float srcHeight, out SKRectI rect)
+        {
+            if (!float.IsFinite(srcX)
+                || !float.IsFinite(srcY)
+                || !float.IsFinite(srcWidth)
+                || !float.IsFinite(srcHeight)
+                || srcWidth <= 0f
+                || srcHeight <= 0f)
             {
                 rect = default;
                 return null;
@@ -761,10 +1186,10 @@ namespace AssetStudio
                     return null;
                 }
 
-                double xFloor = Math.Floor(textureRect.x);
-                double yFloor = Math.Floor(textureRect.y);
-                double rightCeil = Math.Ceiling((double)textureRect.x + textureRect.width);
-                double bottomCeil = Math.Ceiling((double)textureRect.y + textureRect.height);
+                double xFloor = Math.Floor(srcX);
+                double yFloor = Math.Floor(srcY);
+                double rightCeil = Math.Ceiling((double)srcX + srcWidth);
+                double bottomCeil = Math.Ceiling((double)srcY + srcHeight);
 
                 if (!double.IsFinite(xFloor) || !double.IsFinite(yFloor) || !double.IsFinite(rightCeil) || !double.IsFinite(bottomCeil))
                 {
@@ -813,171 +1238,384 @@ namespace AssetStudio
             }
         }
 
-        private static AtlasLease AcquireAtlasLease(Texture2D m_Texture2D, int targetWidth, int targetHeight)
+        private static int PackColorMode(TextureThumbnailColorOptions options)
         {
+            int mask = options.ChannelMask & 0x0F;
+            return (options.ApplyHdrToneMapping ? 1 : 0)
+                | (options.ConvertLinearToSrgb ? 2 : 0)
+                | (options.ExpandSingleChannelGrayscale ? 4 : 0)
+                | (options.ForceNormalMapUnpack ? 8 : 0)
+                | (mask << 4);
+        }
+
+        private static AtlasLease AcquireAtlasLease(
+            Texture2D m_Texture2D,
+            int targetWidth,
+            int targetHeight,
+            int mipLevel,
+            TextureThumbnailColorOptions colorOptions,
+            bool isThumbnailPool,
+            bool isAlphaMask,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            bool matchByFile = isThumbnailPool && m_Texture2D.assetsFile != null;
+            int scopeIdentity = matchByFile
+                ? RuntimeHelpers.GetHashCode(m_Texture2D.assetsFile!)
+                : RuntimeHelpers.GetHashCode(m_Texture2D);
+
             var key = new AtlasCacheKey(
                 m_Texture2D.assetsFile?.fullName,
                 m_Texture2D.m_PathID,
-                RuntimeHelpers.GetHashCode(m_Texture2D),
+                scopeIdentity,
+                m_Texture2D.m_Width,
+                m_Texture2D.m_Height,
+                m_Texture2D.m_TextureFormat,
+                mipLevel,
+                colorOptions.UnpackNormalMap,
+                PackColorMode(colorOptions),
                 targetWidth,
                 targetHeight);
 
-            AtlasCacheEntry? cachedHit = null;
-            InFlightDecode? flightToWait = null;
-            InFlightDecode? flightToLead = null;
-            long capturedGeneration = 0;
-            bool bypassInFlight = false;
-            List<AtlasCacheEntry>? toDispose = null;
-
-            lock (_cacheLock)
+            Dictionary<AtlasCacheKey, AtlasCacheEntry> cacheByKey;
+            LinkedList<AtlasCacheEntry> lruList;
+            Dictionary<AtlasCacheKey, InFlightDecode> inFlight;
+            if (isThumbnailPool)
             {
-                PruneDeadEntriesLocked(ref toDispose);
-
-                if (_cacheByKey.TryGetValue(key, out var cached))
+                if (isAlphaMask)
                 {
-                    if (cached.Matches(m_Texture2D))
-                    {
-                        if (cached.LruNode != null && cached.LruNode != _lruList.First)
-                        {
-                            _lruList.Remove(cached.LruNode);
-                            _lruList.AddFirst(cached.LruNode);
-                        }
-                        cached.AddRef();
-                        cachedHit = cached;
-                    }
-                    else
-                    {
-                        RemoveEntryLocked(cached, ref toDispose);
-                    }
+                    cacheByKey = _thumbAlphaCacheByKey;
+                    lruList = _thumbAlphaLruList;
+                    inFlight = _thumbAlphaInFlight;
                 }
-
-                if (cachedHit == null)
+                else
                 {
-                    if (_inFlight.TryGetValue(key, out var existingFlight))
+                    cacheByKey = _thumbCacheByKey;
+                    lruList = _thumbLruList;
+                    inFlight = _thumbInFlight;
+                }
+            }
+            else if (isAlphaMask)
+            {
+                cacheByKey = _alphaCacheByKey;
+                lruList = _alphaLruList;
+                inFlight = _alphaInFlight;
+            }
+            else
+            {
+                cacheByKey = _cacheByKey;
+                lruList = _lruList;
+                inFlight = _inFlight;
+            }
+
+            while (true)
+            {
+                AtlasCacheEntry? cachedHit = null;
+                InFlightDecode? flightToWait = null;
+                InFlightDecode? flightToLead = null;
+                long capturedGeneration = 0;
+                bool bypassInFlight = false;
+                List<AtlasCacheEntry>? toDispose = null;
+
+                lock (_cacheLock)
+                {
+                    ref long currentBytes = ref GetPoolBytesRefLocked(isThumbnailPool, isAlphaMask);
+                    PruneDeadEntriesLocked(cacheByKey, lruList, ref currentBytes, ref toDispose);
+
+                    if (cacheByKey.TryGetValue(key, out var cached))
                     {
-                        if (existingFlight.Matches(m_Texture2D))
+                        if (cached.Matches(m_Texture2D, matchByFile))
                         {
-                            existingFlight.WaiterCount++;
-                            flightToWait = existingFlight;
+                            if (cached.LruNode != null && cached.LruNode != lruList.First)
+                            {
+                                lruList.Remove(cached.LruNode);
+                                lruList.AddFirst(cached.LruNode);
+                            }
+                            cached.LastAccessSequence = ++_accessSequence;
+                            cached.AddRef();
+                            cachedHit = cached;
                         }
                         else
                         {
-                            // Extremely rare identity-hash collision with another live Texture2D currently decoding.
-                            bypassInFlight = true;
+                            RemoveEntryLocked(cacheByKey, lruList, ref currentBytes, cached, ref toDispose);
                         }
                     }
-                    else
+
+                    if (cachedHit == null)
                     {
-                        flightToLead = new InFlightDecode(m_Texture2D);
-                        _inFlight[key] = flightToLead;
-                        capturedGeneration = _cacheGeneration;
+                        if (inFlight.TryGetValue(key, out var existingFlight))
+                        {
+                            if (existingFlight.Matches(m_Texture2D, matchByFile))
+                            {
+                                existingFlight.PendingWaiters++;
+                                flightToWait = existingFlight;
+                            }
+                            else
+                            {
+                                bypassInFlight = true;
+                            }
+                        }
+                        else
+                        {
+                            flightToLead = new InFlightDecode(m_Texture2D, matchByFile);
+                            inFlight[key] = flightToLead;
+                            capturedGeneration = _cacheGeneration;
+                        }
                     }
                 }
-            }
 
-            DisposeEntries(toDispose);
+                DisposeEntries(toDispose);
 
-            if (cachedHit != null)
-            {
-                return new AtlasLease(cachedHit);
-            }
+                if (cachedHit != null)
+                {
+                    return new AtlasLease(cachedHit);
+                }
 
-            if (flightToWait != null)
-            {
-                var awaited = flightToWait.Completion.Task.GetAwaiter().GetResult();
-                return awaited != null ? new AtlasLease(awaited) : default;
-            }
+                if (flightToWait != null)
+                {
+                    AtlasCacheEntry? awaited;
+                    try
+                    {
+                        awaited = flightToWait.Completion.Task.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        AtlasCacheEntry? disposeOnCancel = null;
+                        bool retryBecauseLeaderCancelled;
+                        lock (_cacheLock)
+                        {
+                            if (!flightToWait.IsPublished)
+                            {
+                                flightToWait.PendingWaiters--;
+                                retryBecauseLeaderCancelled = false;
+                            }
+                            else
+                            {
+                                if (flightToWait.PublishedEntry != null && flightToWait.PublishedEntry.Release())
+                                {
+                                    disposeOnCancel = flightToWait.PublishedEntry;
+                                }
+                                retryBecauseLeaderCancelled = flightToWait.LeaderCancelled && !cancellationToken.IsCancellationRequested;
+                            }
+                        }
+                        disposeOnCancel?.DisposeImage();
+                        if (retryBecauseLeaderCancelled)
+                        {
+                            continue;
+                        }
+                        throw;
+                    }
 
-            if (bypassInFlight)
-            {
-                var directImage = DecodeAtlasImage(m_Texture2D, targetWidth, targetHeight);
-                if (directImage == null)
+                    return awaited != null ? new AtlasLease(awaited) : default;
+                }
+
+                if (bypassInFlight)
+                {
+                    var directImage = DecodeAtlasImage(m_Texture2D, targetWidth, targetHeight, mipLevel, colorOptions, isThumbnailPool, cancellationToken);
+                    if (directImage == null)
+                    {
+                        return default;
+                    }
+
+                    var directEntry = new AtlasCacheEntry(key, m_Texture2D, matchByFile, directImage, (long)directImage.Width * directImage.Height * 4L);
+                    directEntry.InitializeRefCount(1);
+                    return new AtlasLease(directEntry);
+                }
+
+                if (flightToLead == null)
                 {
                     return default;
                 }
 
-                var directEntry = new AtlasCacheEntry(key, m_Texture2D, directImage, (long)directImage.Width * directImage.Height * 4L);
-                directEntry.InitializeRefCount(1);
-                return new AtlasLease(directEntry);
-            }
-
-            if (flightToLead == null)
-            {
-                return default;
-            }
-
-            AtlasCacheEntry? decodedEntry = null;
-            Exception? decodeException = null;
-            try
-            {
-                var decoded = DecodeAtlasImage(m_Texture2D, targetWidth, targetHeight);
-                if (decoded != null)
+                AtlasCacheEntry? decodedEntry = null;
+                Exception? decodeException = null;
+                try
                 {
-                    long estimatedBytes = (long)decoded.Width * decoded.Height * 4L;
-                    decodedEntry = new AtlasCacheEntry(key, m_Texture2D, decoded, estimatedBytes);
-                }
-            }
-            catch (Exception ex)
-            {
-                decodeException = ex;
-                throw;
-            }
-            finally
-            {
-                List<AtlasCacheEntry>? evictedToDispose = null;
-                lock (_cacheLock)
-                {
-                    if (_inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, flightToLead))
+                    var decoded = DecodeAtlasImage(m_Texture2D, targetWidth, targetHeight, mipLevel, colorOptions, isThumbnailPool, cancellationToken);
+                    if (decoded != null)
                     {
-                        _inFlight.Remove(key);
+                        long estimatedBytes = (long)decoded.Width * decoded.Height * 4L;
+                        decodedEntry = new AtlasCacheEntry(key, m_Texture2D, matchByFile, decoded, estimatedBytes);
                     }
-
-                    if (decodedEntry != null && decodeException == null)
+                }
+                catch (Exception ex)
+                {
+                    decodeException = ex;
+                    throw;
+                }
+                finally
+                {
+                    List<AtlasCacheEntry>? evictedToDispose = null;
+                    AtlasCacheEntry? orphanToDispose = null;
+                    bool leaderCancelled = decodeException is OperationCanceledException;
+                    lock (_cacheLock)
                     {
-                        // Reserve 1 lease for the leader plus 1 lease for every waiter that joined while in-flight.
-                        decodedEntry.InitializeRefCount(flightToLead.WaiterCount);
-
-                        if (capturedGeneration == _cacheGeneration && decodedEntry.EstimatedBytes <= MaxCachedBytes)
+                        if (inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, flightToLead))
                         {
-                            if (_cacheByKey.TryGetValue(key, out var existing))
+                            inFlight.Remove(key);
+                        }
+
+                        flightToLead.IsPublished = true;
+                        flightToLead.LeaderCancelled = leaderCancelled;
+                        flightToLead.PublishedEntry = decodeException == null ? decodedEntry : null;
+
+                        if (decodedEntry != null && decodeException == null)
+                        {
+                            int initialRefs = flightToLead.PendingWaiters;
+                            decodedEntry.InitializeRefCount(initialRefs);
+
+                            int maxCount = isThumbnailPool ? _maxCachedThumbAtlases : _maxCachedAtlases;
+                            long configuredMaxBytes = isThumbnailPool ? _maxCachedThumbBytes : _maxCachedBytes;
+                            long effectiveMaxBytes = GetEffectiveByteBudgetLocked(configuredMaxBytes);
+
+                            if (capturedGeneration == _cacheGeneration && maxCount > 0 && decodedEntry.EstimatedBytes <= effectiveMaxBytes)
                             {
-                                RemoveEntryLocked(existing, ref evictedToDispose);
+                                ref long currentBytes = ref GetPoolBytesRefLocked(isThumbnailPool, isAlphaMask);
+                                if (cacheByKey.TryGetValue(key, out var existing))
+                                {
+                                    RemoveEntryLocked(cacheByKey, lruList, ref currentBytes, existing, ref evictedToDispose);
+                                }
+
+                                decodedEntry.AddRef();
+                                decodedEntry.LastAccessSequence = ++_accessSequence;
+                                decodedEntry.LruNode = lruList.AddFirst(decodedEntry);
+                                cacheByKey[key] = decodedEntry;
+                                currentBytes += decodedEntry.EstimatedBytes;
+
+                                EvictCombinedOverflowLocked(isThumbnailPool, maxCount, configuredMaxBytes, ref evictedToDispose);
                             }
-
-                            // Cache membership holds +1 reference until evicted or cleared.
-                            decodedEntry.AddRef();
-                            decodedEntry.LruNode = _lruList.AddFirst(decodedEntry);
-                            _cacheByKey[key] = decodedEntry;
-                            _currentCachedBytes += decodedEntry.EstimatedBytes;
-
-                            EvictOverflowLocked(ref evictedToDispose);
+                            else if (initialRefs == 0)
+                            {
+                                orphanToDispose = decodedEntry;
+                            }
                         }
                     }
+
+                    if (leaderCancelled)
+                    {
+                        var cancelToken = cancellationToken.IsCancellationRequested
+                            ? cancellationToken
+                            : ((OperationCanceledException)decodeException!).CancellationToken;
+                        flightToLead.Completion.TrySetCanceled(cancelToken);
+                    }
+                    else if (decodeException != null)
+                    {
+                        flightToLead.Completion.TrySetException(decodeException);
+                        _ = flightToLead.Completion.Task.ContinueWith(
+                            static t => _ = t.Exception,
+                            CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                    }
+                    else
+                    {
+                        flightToLead.Completion.TrySetResult(decodedEntry);
+                    }
+
+                    orphanToDispose?.DisposeImage();
+                    DisposeEntries(evictedToDispose);
                 }
 
-                if (decodeException != null)
-                {
-                    flightToLead.Completion.TrySetException(decodeException);
-                    _ = flightToLead.Completion.Task.ContinueWith(
-                        static t => _ = t.Exception,
-                        CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default);
-                }
-                else
-                {
-                    flightToLead.Completion.TrySetResult(decodedEntry);
-                }
-
-                DisposeEntries(evictedToDispose);
+                return decodedEntry != null ? new AtlasLease(decodedEntry) : default;
             }
-
-            return decodedEntry != null ? new AtlasLease(decodedEntry) : default;
         }
 
-        private static SKBitmap? DecodeAtlasImage(Texture2D m_Texture2D, int targetWidth, int targetHeight)
+        private static ref long GetPoolBytesRefLocked(bool isThumbnailPool, bool isAlphaMask)
         {
-            var originalImage = m_Texture2D.ConvertToImage(false);
+            if (isThumbnailPool)
+            {
+                if (isAlphaMask)
+                {
+                    return ref _currentThumbAlphaCachedBytes;
+                }
+
+                return ref _currentThumbCachedBytes;
+            }
+
+            if (isAlphaMask)
+            {
+                return ref _currentAlphaCachedBytes;
+            }
+
+            return ref _currentCachedBytes;
+        }
+
+        private static long GetEffectiveByteBudgetLocked(long configuredMaxBytes)
+        {
+            if (configuredMaxBytes <= 0)
+            {
+                return 0;
+            }
+
+            var memInfo = GC.GetGCMemoryInfo();
+            if (memInfo.HighMemoryLoadThresholdBytes <= 0)
+            {
+                return configuredMaxBytes;
+            }
+
+            double loadRatio = (double)memInfo.MemoryLoadBytes / memInfo.HighMemoryLoadThresholdBytes;
+            if (loadRatio >= 0.95)
+            {
+                return Math.Max(1L, configuredMaxBytes / 4);
+            }
+
+            if (loadRatio >= 0.90)
+            {
+                return Math.Max(1L, configuredMaxBytes / 2);
+            }
+
+            return configuredMaxBytes;
+        }
+
+        private static SKBitmap? DecodeAtlasImage(
+            Texture2D m_Texture2D,
+            int targetWidth,
+            int targetHeight,
+            int mipLevel,
+            TextureThumbnailColorOptions colorOptions,
+            bool isThumbnailPool,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            SKBitmap? originalImage;
+            if (isThumbnailPool)
+            {
+                int effectiveMip = mipLevel;
+                if (effectiveMip == 0 && targetWidth > 0 && targetHeight > 0)
+                {
+                    effectiveMip = Texture2DExtensions.SelectOptimalMipLevel(
+                        m_Texture2D,
+                        Math.Max(targetWidth, targetHeight),
+                        out _,
+                        out _);
+                }
+
+                originalImage = Texture2DExtensions.DecodeMipBitmapForThumbnail(
+                    m_Texture2D,
+                    effectiveMip,
+                    colorOptions,
+                    cancellationToken,
+                    out _);
+                if (originalImage == null && effectiveMip > 0)
+                {
+                    originalImage = Texture2DExtensions.DecodeMipBitmapForThumbnail(
+                        m_Texture2D,
+                        mipLevel: 0,
+                        colorOptions,
+                        cancellationToken,
+                        out _);
+                }
+            }
+            else
+            {
+                originalImage = m_Texture2D.ConvertToImage(
+                    flip: false,
+                    unpackNormalMap: colorOptions.UnpackNormalMap,
+                    forceNormalMapUnpack: colorOptions.ForceNormalMapUnpack);
+            }
+
             if (originalImage == null)
             {
                 return null;
@@ -987,8 +1625,9 @@ namespace AssetStudio
             {
                 try
                 {
-                    var resizedInfo = new SKImageInfo(targetWidth, targetHeight, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-                    var resized = originalImage.Resize(resizedInfo, ResizeSampling);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    bool hasAlpha = Texture2DExtensions.HasNonOpaqueAlpha(originalImage);
+                    var resized = Texture2DExtensions.ResizeBitmapHighQuality(originalImage, targetWidth, targetHeight, hasAlpha);
                     originalImage.Dispose();
                     return resized;
                 }
@@ -1002,47 +1641,147 @@ namespace AssetStudio
             return originalImage;
         }
 
-        private static void PruneDeadEntriesLocked(ref List<AtlasCacheEntry>? toDispose)
+        private static void ClearPoolLocked(
+            Dictionary<AtlasCacheKey, AtlasCacheEntry> cacheByKey,
+            LinkedList<AtlasCacheEntry> lruList,
+            ref long currentBytes,
+            ref List<AtlasCacheEntry>? toDispose)
         {
-            var node = _lruList.First;
+            while (lruList.First != null)
+            {
+                RemoveEntryLocked(cacheByKey, lruList, ref currentBytes, lruList.First.Value, ref toDispose);
+            }
+        }
+
+        private static void PruneDeadEntriesLocked(
+            Dictionary<AtlasCacheKey, AtlasCacheEntry> cacheByKey,
+            LinkedList<AtlasCacheEntry> lruList,
+            ref long currentBytes,
+            ref List<AtlasCacheEntry>? toDispose)
+        {
+            var node = lruList.First;
             while (node != null)
             {
                 var next = node.Next;
-                if (!node.Value.IsTextureAlive)
+                if (!node.Value.IsOwnerAlive)
                 {
-                    RemoveEntryLocked(node.Value, ref toDispose);
+                    RemoveEntryLocked(cacheByKey, lruList, ref currentBytes, node.Value, ref toDispose);
                 }
                 node = next;
             }
         }
 
-        private static void EvictOverflowLocked(ref List<AtlasCacheEntry>? toDispose)
+        private static void RemoveMatchingTextureLocked(
+            Dictionary<AtlasCacheKey, AtlasCacheEntry> cacheByKey,
+            LinkedList<AtlasCacheEntry> lruList,
+            ref long currentBytes,
+            Texture2D texture,
+            ref List<AtlasCacheEntry>? toDispose)
         {
-            while (_lruList.Count > MaxCachedAtlases || _currentCachedBytes > MaxCachedBytes)
+            var node = lruList.First;
+            while (node != null)
             {
-                var lru = _lruList.Last;
-                if (lru == null)
+                var next = node.Next;
+                var entry = node.Value;
+                bool isDirectMatch = entry.TextureRef.TryGetTarget(out var target) && ReferenceEquals(target, texture);
+                bool isFileScopedMatch = entry.FileRef != null
+                    && texture.assetsFile != null
+                    && entry.Key.PathId == texture.m_PathID
+                    && entry.FileRef.TryGetTarget(out var entryFile)
+                    && ReferenceEquals(entryFile, texture.assetsFile);
+                if (isDirectMatch || isFileScopedMatch)
                 {
-                    break;
+                    RemoveEntryLocked(cacheByKey, lruList, ref currentBytes, entry, ref toDispose);
                 }
-                RemoveEntryLocked(lru.Value, ref toDispose);
+                node = next;
             }
         }
 
-        private static void RemoveEntryLocked(AtlasCacheEntry entry, ref List<AtlasCacheEntry>? toDispose)
+        private static void RemoveMatchingFileLocked(
+            Dictionary<AtlasCacheKey, AtlasCacheEntry> cacheByKey,
+            LinkedList<AtlasCacheEntry> lruList,
+            ref long currentBytes,
+            SerializedFile file,
+            ref List<AtlasCacheEntry>? toDispose)
+        {
+            var node = lruList.First;
+            while (node != null)
+            {
+                var next = node.Next;
+                var entry = node.Value;
+                bool matchesFileRef = entry.FileRef != null
+                    && entry.FileRef.TryGetTarget(out var entryFile)
+                    && ReferenceEquals(entryFile, file);
+                bool matchesTextureFile = entry.TextureRef.TryGetTarget(out var tex)
+                    && ReferenceEquals(tex.assetsFile, file);
+                if (matchesFileRef || matchesTextureFile)
+                {
+                    RemoveEntryLocked(cacheByKey, lruList, ref currentBytes, entry, ref toDispose);
+                }
+                node = next;
+            }
+        }
+
+        private static void EvictCombinedOverflowLocked(
+            bool isThumbnailPool,
+            int maxCount,
+            long maxBytes,
+            ref List<AtlasCacheEntry>? toDispose)
+        {
+            var colorCache = isThumbnailPool ? _thumbCacheByKey : _cacheByKey;
+            var colorLru = isThumbnailPool ? _thumbLruList : _lruList;
+            var alphaCache = isThumbnailPool ? _thumbAlphaCacheByKey : _alphaCacheByKey;
+            var alphaLru = isThumbnailPool ? _thumbAlphaLruList : _alphaLruList;
+            ref long colorBytes = ref _currentCachedBytes;
+            ref long alphaBytes = ref _currentAlphaCachedBytes;
+            if (isThumbnailPool)
+            {
+                colorBytes = ref _currentThumbCachedBytes;
+                alphaBytes = ref _currentThumbAlphaCachedBytes;
+            }
+
+            long effectiveMaxBytes = GetEffectiveByteBudgetLocked(maxBytes);
+            while (colorLru.Count + alphaLru.Count > maxCount || colorBytes + alphaBytes > effectiveMaxBytes)
+            {
+                var colorTail = colorLru.Last;
+                var alphaTail = alphaLru.Last;
+                if (colorTail == null && alphaTail == null)
+                {
+                    break;
+                }
+
+                bool evictAlpha = colorTail == null
+                    || (alphaTail != null && alphaTail.Value.LastAccessSequence < colorTail.Value.LastAccessSequence);
+                if (evictAlpha)
+                {
+                    RemoveEntryLocked(alphaCache, alphaLru, ref alphaBytes, alphaTail!.Value, ref toDispose);
+                }
+                else
+                {
+                    RemoveEntryLocked(colorCache, colorLru, ref colorBytes, colorTail!.Value, ref toDispose);
+                }
+            }
+        }
+
+        private static void RemoveEntryLocked(
+            Dictionary<AtlasCacheKey, AtlasCacheEntry> cacheByKey,
+            LinkedList<AtlasCacheEntry> lruList,
+            ref long currentBytes,
+            AtlasCacheEntry entry,
+            ref List<AtlasCacheEntry>? toDispose)
         {
             if (entry.LruNode == null)
             {
                 return;
             }
 
-            _lruList.Remove(entry.LruNode);
+            lruList.Remove(entry.LruNode);
             entry.LruNode = null;
-            if (_cacheByKey.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
+            if (cacheByKey.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
             {
-                _cacheByKey.Remove(entry.Key);
+                cacheByKey.Remove(entry.Key);
             }
-            _currentCachedBytes = Math.Max(0L, _currentCachedBytes - entry.EstimatedBytes);
+            currentBytes = Math.Max(0L, currentBytes - entry.EstimatedBytes);
 
             if (entry.Release())
             {
@@ -1068,15 +1807,38 @@ namespace AssetStudio
         {
             public readonly string FileKey;
             public readonly long PathId;
-            public readonly int IdentityHash;
+            public readonly int ScopeIdentity;
+            public readonly int Width;
+            public readonly int Height;
+            public readonly TextureFormat Format;
+            public readonly int MipLevel;
+            public readonly bool UnpackNormalMap;
+            public readonly int ColorMode;
             public readonly int TargetWidth;
             public readonly int TargetHeight;
 
-            public AtlasCacheKey(string? fileKey, long pathId, int identityHash, int targetWidth, int targetHeight)
+            public AtlasCacheKey(
+                string? fileKey,
+                long pathId,
+                int scopeIdentity,
+                int width,
+                int height,
+                TextureFormat format,
+                int mipLevel,
+                bool unpackNormalMap,
+                int colorMode,
+                int targetWidth,
+                int targetHeight)
             {
                 FileKey = fileKey ?? string.Empty;
                 PathId = pathId;
-                IdentityHash = identityHash;
+                ScopeIdentity = scopeIdentity;
+                Width = width;
+                Height = height;
+                Format = format;
+                MipLevel = mipLevel;
+                UnpackNormalMap = unpackNormalMap;
+                ColorMode = colorMode;
                 TargetWidth = targetWidth;
                 TargetHeight = targetHeight;
             }
@@ -1084,7 +1846,13 @@ namespace AssetStudio
             public bool Equals(AtlasCacheKey other)
             {
                 return PathId == other.PathId
-                    && IdentityHash == other.IdentityHash
+                    && ScopeIdentity == other.ScopeIdentity
+                    && Width == other.Width
+                    && Height == other.Height
+                    && Format == other.Format
+                    && MipLevel == other.MipLevel
+                    && UnpackNormalMap == other.UnpackNormalMap
+                    && ColorMode == other.ColorMode
                     && TargetWidth == other.TargetWidth
                     && TargetHeight == other.TargetHeight
                     && string.Equals(FileKey, other.FileKey, StringComparison.Ordinal);
@@ -1092,32 +1860,59 @@ namespace AssetStudio
 
             public override bool Equals(object? obj) => obj is AtlasCacheKey other && Equals(other);
 
-            public override int GetHashCode() => HashCode.Combine(FileKey, PathId, IdentityHash, TargetWidth, TargetHeight);
+            public override int GetHashCode()
+            {
+                var hc = new HashCode();
+                hc.Add(FileKey, StringComparer.Ordinal);
+                hc.Add(PathId);
+                hc.Add(ScopeIdentity);
+                hc.Add(Width);
+                hc.Add(Height);
+                hc.Add(Format);
+                hc.Add(MipLevel);
+                hc.Add(UnpackNormalMap);
+                hc.Add(ColorMode);
+                hc.Add(TargetWidth);
+                hc.Add(TargetHeight);
+                return hc.ToHashCode();
+            }
         }
 
         private sealed class AtlasCacheEntry
         {
             public readonly AtlasCacheKey Key;
             public readonly WeakReference<Texture2D> TextureRef;
+            public readonly WeakReference<SerializedFile>? FileRef;
             public readonly SKBitmap Image;
             public readonly long EstimatedBytes;
             public readonly object SyncRoot = new object();
             public LinkedListNode<AtlasCacheEntry>? LruNode;
+            public long LastAccessSequence;
 
             private int _refCount;
 
-            public AtlasCacheEntry(AtlasCacheKey key, Texture2D texture, SKBitmap image, long estimatedBytes)
+            public AtlasCacheEntry(AtlasCacheKey key, Texture2D texture, bool matchByFile, SKBitmap image, long estimatedBytes)
             {
                 Key = key;
                 TextureRef = new WeakReference<Texture2D>(texture);
+                FileRef = matchByFile && texture.assetsFile != null
+                    ? new WeakReference<SerializedFile>(texture.assetsFile)
+                    : null;
                 Image = image;
                 EstimatedBytes = estimatedBytes;
             }
 
-            public bool IsTextureAlive => TextureRef.TryGetTarget(out _);
+            public bool IsOwnerAlive => FileRef != null
+                ? FileRef.TryGetTarget(out _)
+                : TextureRef.TryGetTarget(out _);
 
-            public bool Matches(Texture2D texture)
+            public bool Matches(Texture2D texture, bool matchByFile)
             {
+                if (matchByFile && FileRef != null)
+                {
+                    return FileRef.TryGetTarget(out var file) && ReferenceEquals(file, texture.assetsFile);
+                }
+
                 return TextureRef.TryGetTarget(out var target) && ReferenceEquals(target, texture);
             }
 
@@ -1145,16 +1940,28 @@ namespace AssetStudio
         private sealed class InFlightDecode
         {
             public readonly WeakReference<Texture2D> TextureRef;
+            public readonly WeakReference<SerializedFile>? FileRef;
             public readonly TaskCompletionSource<AtlasCacheEntry?> Completion = new TaskCompletionSource<AtlasCacheEntry?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            public int WaiterCount = 1;
+            public int PendingWaiters = 1;
+            public bool IsPublished;
+            public bool LeaderCancelled;
+            public AtlasCacheEntry? PublishedEntry;
 
-            public InFlightDecode(Texture2D texture)
+            public InFlightDecode(Texture2D texture, bool matchByFile)
             {
                 TextureRef = new WeakReference<Texture2D>(texture);
+                FileRef = matchByFile && texture.assetsFile != null
+                    ? new WeakReference<SerializedFile>(texture.assetsFile)
+                    : null;
             }
 
-            public bool Matches(Texture2D texture)
+            public bool Matches(Texture2D texture, bool matchByFile)
             {
+                if (matchByFile && FileRef != null)
+                {
+                    return FileRef.TryGetTarget(out var file) && ReferenceEquals(file, texture.assetsFile);
+                }
+
                 return TextureRef.TryGetTarget(out var target) && ReferenceEquals(target, texture);
             }
         }
@@ -1177,21 +1984,70 @@ namespace AssetStudio
             }
         }
 
-        private static void ApplyAlphaTexture(SKBitmap spriteImage, Texture2D alphaTexture, int atlasWidth, int atlasHeight, SKRectI rect)
+        private static int GetSplitAlphaChannelIndex(TextureFormat format)
+        {
+            return format switch
+            {
+                TextureFormat.Alpha8 or
+                TextureFormat.RGBA32 or
+                TextureFormat.ARGB32 or
+                TextureFormat.BGRA32 or
+                TextureFormat.RGBA4444 or
+                TextureFormat.ARGB4444 or
+                TextureFormat.RGBA64 or
+                TextureFormat.RGBAHalf or
+                TextureFormat.RGBAFloat or
+                TextureFormat.ARGBFloat or
+                TextureFormat.DXT3 or
+                TextureFormat.DXT5 or
+                TextureFormat.DXT5Crunched or
+                TextureFormat.BC7 or
+                TextureFormat.ETC2_RGBA1 or
+                TextureFormat.ETC2_RGBA8 or
+                TextureFormat.ETC2_RGBA8Crunched or
+                TextureFormat.ETC_RGBA8_3DS or
+                TextureFormat.ATC_RGBA8 or
+                TextureFormat.PVRTC_RGBA2 or
+                TextureFormat.PVRTC_RGBA4 or
+                TextureFormat.ASTC_RGBA_4x4 or
+                TextureFormat.ASTC_RGBA_5x5 or
+                TextureFormat.ASTC_RGBA_6x6 or
+                TextureFormat.ASTC_RGBA_8x8 or
+                TextureFormat.ASTC_RGBA_10x10 or
+                TextureFormat.ASTC_RGBA_12x12 => 3,
+                _ => 2
+            };
+        }
+
+        private static void ApplyAlphaTexture(
+            SKBitmap spriteImage,
+            Texture2D alphaTexture,
+            int atlasWidth,
+            int atlasHeight,
+            SKRectI rect,
+            bool isThumbnailPool,
+            CancellationToken cancellationToken)
         {
             if (spriteImage.Width <= 0 || spriteImage.Height <= 0 || atlasWidth <= 0 || atlasHeight <= 0)
             {
                 return;
             }
 
-            using var alphaLease = AcquireAtlasLease(alphaTexture, atlasWidth, atlasHeight);
+            using var alphaLease = AcquireAtlasLease(
+                alphaTexture,
+                atlasWidth,
+                atlasHeight,
+                mipLevel: 0,
+                colorOptions: SplitAlphaMaskColorOptions,
+                isThumbnailPool: isThumbnailPool,
+                isAlphaMask: true,
+                cancellationToken: cancellationToken);
             if (alphaLease.Entry == null)
             {
                 return;
             }
 
-            // Alpha8 stores opacity in channel 3 (A in BGRA8888); non-Alpha8 split masks (ETC1/RGB24/R8/RGBA32) store it in channel 2 (R in BGRA8888).
-            int alphaChannelIndex = alphaTexture.m_TextureFormat == TextureFormat.Alpha8 ? 3 : 2;
+            int alphaChannelIndex = GetSplitAlphaChannelIndex(alphaTexture.m_TextureFormat);
             lock (alphaLease.Entry.SyncRoot)
             {
                 var alphaImage = alphaLease.Entry.Image;

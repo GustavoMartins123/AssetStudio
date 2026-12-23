@@ -78,7 +78,7 @@ namespace AssetStudio
                 };
             }
 
-            long mip0Size = Texture2DConverter.GetMinimumDataSize(texture.m_TextureFormat, texture.m_Width, texture.m_Height);
+            long mip0Size = Texture2DConverter.GetMipLevelStorageSize(texture.m_TextureFormat, texture.m_Width, texture.m_Height);
             if (mip0Size <= 0)
             {
                 return new[]
@@ -114,7 +114,7 @@ namespace AssetStudio
             {
                 int mipW = Math.Max(1, texture.m_Width >> level);
                 int mipH = Math.Max(1, texture.m_Height >> level);
-                long levelSize = Texture2DConverter.GetMinimumDataSize(texture.m_TextureFormat, mipW, mipH);
+                long levelSize = Texture2DConverter.GetMipLevelStorageSize(texture.m_TextureFormat, mipW, mipH);
 
                 bool isAvailable = levelSize > 0
                     && offset >= 0
@@ -201,13 +201,19 @@ namespace AssetStudio
             bool unpackNormalMap = true,
             bool forceNormalMapUnpack = false)
         {
-            if (texture == null || mipLevel < 0)
+            if (texture == null || texture.m_Width <= 0 || texture.m_Height <= 0 || mipLevel < 0)
             {
                 return null;
             }
 
-            var mipBytes = ReadMipRawBytes(texture, mipLevel, out var mipInfo);
-            if (mipBytes == null || mipInfo.Width <= 0 || mipInfo.Height <= 0)
+            var chain = ComputeMipChain(texture);
+            if (mipLevel >= chain.Count)
+            {
+                return null;
+            }
+
+            var mipInfo = chain[mipLevel];
+            if (!mipInfo.IsAvailable || mipInfo.Width <= 0 || mipInfo.Height <= 0)
             {
                 return null;
             }
@@ -218,22 +224,37 @@ namespace AssetStudio
                 return null;
             }
 
-            var mipReader = new ResourceReader(mipBytes);
-            var converter = new Texture2DConverter(
-                mipReader,
-                mipInfo.Width,
-                mipInfo.Height,
-                texture.m_TextureFormat,
-                texture.version ?? Array.Empty<int>(),
-                texture.platform,
-                platformBlob: texture.m_PlatformBlob,
-                switchMipLevel: mipLevel,
-                baseWidth: texture.m_Width,
-                baseHeight: texture.m_Height);
-
+            Texture2DConverter converter = Texture2DConverter.CreateForMipLevel(texture, mipLevel);
             if (!converter.CanDecode())
             {
-                return null;
+                var mipBytes = ReadMipRawBytes(texture, mipLevel, out mipInfo);
+                if (mipBytes == null || mipInfo.Width <= 0 || mipInfo.Height <= 0)
+                {
+                    return null;
+                }
+
+                outputSize = (long)mipInfo.Width * mipInfo.Height * 4L;
+                if (outputSize <= 0 || outputSize > int.MaxValue)
+                {
+                    return null;
+                }
+
+                converter = new Texture2DConverter(
+                    new ResourceReader(mipBytes),
+                    mipInfo.Width,
+                    mipInfo.Height,
+                    texture.m_TextureFormat,
+                    texture.version ?? Array.Empty<int>(),
+                    texture.platform,
+                    platformBlob: texture.m_PlatformBlob,
+                    switchMipLevel: mipLevel,
+                    baseWidth: texture.m_Width,
+                    baseHeight: texture.m_Height);
+
+                if (!converter.CanDecode())
+                {
+                    return null;
+                }
             }
 
             SKBitmap? bitmap = null;

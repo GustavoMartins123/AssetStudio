@@ -339,17 +339,36 @@ namespace AssetStudio
                 return false;
             }
 
-            return DecodeTexture2DCore(bytes.AsSpan(), bytes);
+            return DecodeTexture2DCore(bytes.AsSpan(), bytes, applyHdrToneMapping: false);
         }
 
         public bool DecodeTexture2D(Span<byte> bytes)
         {
-            return DecodeTexture2DCore(bytes, backingArray: null);
+            return DecodeTexture2DCore(bytes, backingArray: null, applyHdrToneMapping: false);
         }
 
-        private bool ShouldUseStreamingDecode(long expectedOutputSize, long minDataSize)
+        internal bool DecodeTexture2D(Span<byte> bytes, bool applyHdrToneMapping)
         {
-            return platform != BuildTarget.Switch
+            return DecodeTexture2DCore(bytes, backingArray: null, applyHdrToneMapping);
+        }
+
+        internal static bool IsHdrFloatFormat(TextureFormat format)
+        {
+            return format is TextureFormat.RGBAHalf
+                or TextureFormat.RGBAFloat
+                or TextureFormat.ARGBFloat
+                or TextureFormat.RGFloat
+                or TextureFormat.RGHalf
+                or TextureFormat.RFloat
+                or TextureFormat.RHalf
+                or TextureFormat.RGBFloat
+                or TextureFormat.RGB9e5Float;
+        }
+
+        private bool ShouldUseStreamingDecode(long expectedOutputSize, long minDataSize, bool applyHdrToneMapping)
+        {
+            return !applyHdrToneMapping
+                && platform != BuildTarget.Switch
                 && m_LinearByteOffset == 0
                 && expectedOutputSize >= 16 * 1024 * 1024
                 && minDataSize > 0
@@ -357,13 +376,13 @@ namespace AssetStudio
                 && GetFormatParams(m_TextureFormat, out _);
         }
 
-        private bool DecodeTexture2DCore(Span<byte> bytes, byte[]? backingArray)
+        private bool DecodeTexture2DCore(Span<byte> bytes, byte[]? backingArray, bool applyHdrToneMapping)
         {
             LastSwitchDiagnostic = null;
 
             if (platform == BuildTarget.Switch)
             {
-                return DecodeSwitchTexture2DCore(bytes);
+                return DecodeSwitchTexture2DCore(bytes, applyHdrToneMapping);
             }
 
             if (m_HasInvalidLinearSliceOrMip || reader == null || reader.LongSize <= 0 || reader.LongSize > int.MaxValue || m_Width <= 0 || m_Height <= 0)
@@ -378,7 +397,7 @@ namespace AssetStudio
                 return false;
             }
 
-            if (ShouldUseStreamingDecode(expectedOutputSize, minDataSize))
+            if (ShouldUseStreamingDecode(expectedOutputSize, minDataSize, applyHdrToneMapping))
             {
                 try
                 {
@@ -415,10 +434,14 @@ namespace AssetStudio
                 }
                 Logger.Warning($"Texture data truncated for {m_TextureFormat} {m_Width}x{m_Height}: expected {minDataSize} bytes, got {availableBytes}. Padding with zeros.");
             }
+            long mipStorageSize = GetMipLevelStorageSize(m_TextureFormat, m_Width, m_Height);
+            long targetReadSize = (mipStorageSize > minDataSize && mipStorageSize <= int.MaxValue && availableBytes >= mipStorageSize)
+                ? mipStorageSize
+                : minDataSize;
             var flag = false;
             bool readSegment = m_LinearByteOffset > 0
-                || (!truncated && minDataSize > 0 && reader.LongSize > minDataSize && !ResourceReader.EnableXorInversionHeuristic);
-            int bytesToRead = (readSegment && minDataSize > 0) ? (int)minDataSize : (int)availableBytes;
+                || (!truncated && targetReadSize > 0 && reader.LongSize > targetReadSize && !ResourceReader.EnableXorInversionHeuristic);
+            int bytesToRead = (readSegment && targetReadSize > 0) ? (int)targetReadSize : (int)availableBytes;
             int allocSize = truncated ? (int)minDataSize : bytesToRead;
             if (!reader.TryValidateAvailableRange(m_LinearByteOffset + bytesToRead))
             {
@@ -476,7 +499,7 @@ namespace AssetStudio
                 }
                 else
                 {
-                    flag = DecodeManagedFormat(m_TextureFormat, inputSpan, outputSpan);
+                    flag = DecodeManagedFormat(m_TextureFormat, inputSpan, outputSpan, applyHdrToneMapping);
                 }
             }
             finally
@@ -564,7 +587,7 @@ namespace AssetStudio
             return validation;
         }
 
-        private bool DecodeSwitchTexture2DCore(Span<byte> bytes)
+        private bool DecodeSwitchTexture2DCore(Span<byte> bytes, bool applyHdrToneMapping)
         {
             var precheck = ValidateSwitchForConverter();
             if (precheck.Status != SwitchDeswizzleStatus.Success)
@@ -645,24 +668,56 @@ namespace AssetStudio
                 }
 
                 SwitchTextureDeswizzler.TryGetFormatInfo(m_TextureFormat, out var formatInfo);
-                var linear = SwitchTextureDeswizzler.DeswizzleMipLevelCore(
-                    swizzledBuff.AsSpan(0, requiredBytes),
-                    formatInfo,
-                    precheck.Width,
-                    precheck.Height,
-                    precheck.GobsPerBlock);
-                LastSwitchDiagnostic = precheck with { DeswizzledData = linear };
-
-                ReadOnlySpan<byte> inputSpan = linear;
-                Span<byte> outputSpan = bytes.Slice(0, (int)expectedOutputSize);
-                bool decoded = IsNativeDecodedFormat(m_TextureFormat)
-                    ? DecodeNativeFormat(m_TextureFormat, inputSpan, outputSpan)
-                    : DecodeManagedFormat(m_TextureFormat, inputSpan, outputSpan);
-                if (!decoded)
+                long linearSizeLong = SwitchTextureDeswizzler.ComputeLinearMipByteSize(formatInfo, precheck.Width, precheck.Height);
+                if (linearSizeLong <= 0 || linearSizeLong > int.MaxValue)
                 {
-                    Logger.Warning($"Failed to decode deswizzled Nintendo Switch {m_TextureFormat} {m_Width}x{m_Height} (slice {m_SwitchSliceIndex}, mip {m_SwitchMipLevel}).");
+                    LastSwitchDiagnostic = precheck with
+                    {
+                        Status = SwitchDeswizzleStatus.InvalidDimensions,
+                        Diagnostic = $"Invalid linear mip byte size ({linearSizeLong}) for Nintendo Switch {m_TextureFormat} {m_Width}x{m_Height}."
+                    };
+                    Logger.Warning(LastSwitchDiagnostic.Diagnostic!);
+                    return false;
                 }
-                return decoded;
+
+                int linearSize = (int)linearSizeLong;
+                byte[] linearBuff;
+                try
+                {
+                    linearBuff = BigArrayPool<byte>.Shared.Rent(linearSize);
+                }
+                catch (OutOfMemoryException)
+                {
+                    Logger.Warning($"Out of memory allocating {linearSize} bytes for Nintendo Switch deswizzle buffer.");
+                    return false;
+                }
+
+                try
+                {
+                    SwitchTextureDeswizzler.DeswizzleMipLevelInto(
+                        swizzledBuff.AsSpan(0, requiredBytes),
+                        formatInfo,
+                        precheck.Width,
+                        precheck.Height,
+                        precheck.GobsPerBlock,
+                        linearBuff.AsSpan(0, linearSize));
+                    LastSwitchDiagnostic = precheck;
+
+                    ReadOnlySpan<byte> inputSpan = linearBuff.AsSpan(0, linearSize);
+                    Span<byte> outputSpan = bytes.Slice(0, (int)expectedOutputSize);
+                    bool decoded = IsNativeDecodedFormat(m_TextureFormat)
+                        ? DecodeNativeFormat(m_TextureFormat, inputSpan, outputSpan)
+                        : DecodeManagedFormat(m_TextureFormat, inputSpan, outputSpan, applyHdrToneMapping);
+                    if (!decoded)
+                    {
+                        Logger.Warning($"Failed to decode deswizzled Nintendo Switch {m_TextureFormat} {m_Width}x{m_Height} (slice {m_SwitchSliceIndex}, mip {m_SwitchMipLevel}).");
+                    }
+                    return decoded;
+                }
+                finally
+                {
+                    BigArrayPool<byte>.Shared.Return(linearBuff);
+                }
             }
             finally
             {
@@ -686,6 +741,11 @@ namespace AssetStudio
                 return false;
             }
 
+            if (TextureMipmapService.IsCrunchedFormat(format))
+            {
+                return mipLevel == 0 && sliceIndex == 0;
+            }
+
             int maxMips = ComputeMaxMipLevels(baseWidth, baseHeight);
             int effectiveMipCount = mipCount > 0 ? Math.Min(mipCount, maxMips) : 1;
             if (mipLevel >= effectiveMipCount)
@@ -699,7 +759,7 @@ namespace AssetStudio
             {
                 int w = SwitchTextureDeswizzler.ComputeMipDimension(baseWidth, level);
                 int h = SwitchTextureDeswizzler.ComputeMipDimension(baseHeight, level);
-                long levelSize = GetMinimumDataSize(format, w, h);
+                long levelSize = GetMipLevelStorageSize(format, w, h);
                 if (levelSize <= 0 || sliceSize > long.MaxValue - levelSize)
                 {
                     return false;
@@ -954,7 +1014,7 @@ namespace AssetStudio
             }
         }
 
-        private bool DecodeManagedFormat(TextureFormat format, ReadOnlySpan<byte> buff, Span<byte> bytes)
+        private bool DecodeManagedFormat(TextureFormat format, ReadOnlySpan<byte> buff, Span<byte> bytes, bool applyHdrToneMapping)
         {
             switch (format)
             {
@@ -969,7 +1029,7 @@ namespace AssetStudio
                 case TextureFormat.ARGB32: //test pass
                     return DecodeARGB32(buff, bytes);
                 case TextureFormat.ARGBFloat:
-                    return DecodeARGBFloat(buff, bytes);
+                    return DecodeARGBFloat(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RGB565: //test pass
                     return DecodeRGB565(buff, bytes);
                 case TextureFormat.BGR24:
@@ -981,23 +1041,23 @@ namespace AssetStudio
                 case TextureFormat.BGRA32: //test pass
                     return DecodeBGRA32(buff, bytes);
                 case TextureFormat.RHalf:
-                    return DecodeRHalf(buff, bytes);
+                    return DecodeRHalf(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RGHalf:
-                    return DecodeRGHalf(buff, bytes);
+                    return DecodeRGHalf(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RGBAHalf: //test pass
-                    return DecodeRGBAHalf(buff, bytes);
+                    return DecodeRGBAHalf(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RFloat:
-                    return DecodeRFloat(buff, bytes);
+                    return DecodeRFloat(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RGFloat:
-                    return DecodeRGFloat(buff, bytes);
+                    return DecodeRGFloat(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RGBAFloat:
-                    return DecodeRGBAFloat(buff, bytes);
+                    return DecodeRGBAFloat(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RGBFloat:
-                    return DecodeRGBFloat(buff, bytes);
+                    return DecodeRGBFloat(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.YUY2: //test pass
                     return DecodeYUY2(buff, bytes);
                 case TextureFormat.RGB9e5Float: //test pass
-                    return DecodeRGB9e5Float(buff, bytes);
+                    return DecodeRGB9e5Float(buff, bytes, applyHdrToneMapping);
                 case TextureFormat.RG16: //test pass
                     return DecodeRG16(buff, bytes);
                 case TextureFormat.R8: //test pass
@@ -1329,14 +1389,18 @@ namespace AssetStudio
             return true;
         }
 
-        private bool DecodeARGBFloat(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeARGBFloat(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
-                buff[i] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 12, 4)));
-                buff[i + 1] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 8, 4)));
-                buff[i + 2] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 4, 4)));
-                buff[i + 3] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4, 4)));
+                float b = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 12, 4));
+                float g = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 8, 4));
+                float r = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 4, 4));
+                float a = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4, 4));
+                buff[i] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(b) : FloatToByte(b);
+                buff[i + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
+                buff[i + 3] = FloatToByte(a);
             }
             return true;
         }
@@ -1408,91 +1472,132 @@ namespace AssetStudio
             return true;
         }
 
-        private bool DecodeRHalf(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRHalf(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
+                float r = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i / 2, 2));
                 buff[i] = 0;
                 buff[i + 1] = 0;
-                buff[i + 2] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i / 2, 2)));
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
                 buff[i + 3] = 255;
             }
             return true;
         }
 
-        private bool DecodeRGHalf(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRGHalf(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
+                float r = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i, 2));
+                float g = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i + 2, 2));
                 buff[i] = 0;
-                buff[i + 1] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i + 2, 2)));
-                buff[i + 2] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i, 2)));
+                buff[i + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
                 buff[i + 3] = 255;
             }
             return true;
         }
 
-        private bool DecodeRGBAHalf(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRGBAHalf(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
-                buff[i] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2 + 4, 2)));
-                buff[i + 1] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2 + 2, 2)));
-                buff[i + 2] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2, 2)));
-                buff[i + 3] = FloatToByte((float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2 + 6, 2)));
+                float r = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2, 2));
+                float g = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2 + 2, 2));
+                float b = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2 + 4, 2));
+                float a = (float)BinaryPrimitives.ReadHalfLittleEndian(image_data.Slice(i * 2 + 6, 2));
+                buff[i] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(b) : FloatToByte(b);
+                buff[i + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
+                buff[i + 3] = FloatToByte(a);
             }
             return true;
         }
 
-        private bool DecodeRFloat(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRFloat(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
+                float r = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i, 4));
                 buff[i] = 0;
                 buff[i + 1] = 0;
-                buff[i + 2] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i, 4)));
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
                 buff[i + 3] = 255;
             }
             return true;
         }
 
-        private bool DecodeRGFloat(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRGFloat(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
+                float r = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 2, 4));
+                float g = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 2 + 4, 4));
                 buff[i] = 0;
-                buff[i + 1] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 2 + 4, 4)));
-                buff[i + 2] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 2, 4)));
+                buff[i + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
                 buff[i + 3] = 255;
             }
             return true;
         }
 
-        private bool DecodeRGBAFloat(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRGBAFloat(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
-                buff[i] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 8, 4)));
-                buff[i + 1] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 4, 4)));
-                buff[i + 2] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4, 4)));
-                buff[i + 3] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 12, 4)));
+                float r = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4, 4));
+                float g = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 4, 4));
+                float b = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 8, 4));
+                float a = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(i * 4 + 12, 4));
+                buff[i] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(b) : FloatToByte(b);
+                buff[i + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
+                buff[i + 3] = FloatToByte(a);
             }
             return true;
         }
 
-        private bool DecodeRGBFloat(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRGBFloat(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             var size = m_Width * m_Height;
             for (var i = 0; i < size; i++)
             {
                 var input = i * 12;
                 var output = i * 4;
-                buff[output] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(input + 8, 4)));
-                buff[output + 1] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(input + 4, 4)));
-                buff[output + 2] = FloatToByte(BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(input, 4)));
+                float r = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(input, 4));
+                float g = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(input + 4, 4));
+                float b = BinaryPrimitives.ReadSingleLittleEndian(image_data.Slice(input + 8, 4));
+                buff[output] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(b) : FloatToByte(b);
+                buff[output + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[output + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
                 buff[output + 3] = 255;
             }
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static byte LinearToSrgbByte(float linear)
+        {
+            if (float.IsNaN(linear) || linear <= 0f)
+                return 0;
+            if (float.IsPositiveInfinity(linear) || linear >= 1f)
+                return 255;
+            float srgb = linear <= 0.0031308f
+                ? linear * 12.92f
+                : 1.055f * MathF.Pow(linear, 1f / 2.4f) - 0.055f;
+            return (byte)Math.Clamp((int)MathF.Round(srgb * 255f), 0, 255);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static byte ToneMapHdrToSrgbByte(float value)
+        {
+            if (float.IsNaN(value) || value <= 0f)
+                return 0;
+            if (float.IsPositiveInfinity(value))
+                return 255;
+            float mapped = value / (1f + value);
+            return LinearToSrgbByte(mapped);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1642,10 +1747,17 @@ namespace AssetStudio
             int p = 0;
             int o = 0;
             int halfWidth = m_Width / 2;
+            bool hasTrailingOddPixel = (m_Width & 1) != 0;
             for (int j = 0; j < m_Height; j++)
             {
+                int lastD = 0;
+                int lastE = 0;
                 for (int i = 0; i < halfWidth; ++i)
                 {
+                    if (p + 3 >= image_data.Length || o + 7 >= buff.Length)
+                    {
+                        return false;
+                    }
                     int y0 = image_data[p++];
                     int u0 = image_data[p++];
                     int y1 = image_data[p++];
@@ -1653,6 +1765,8 @@ namespace AssetStudio
                     int c = y0 - 16;
                     int d = u0 - 128;
                     int e = v0 - 128;
+                    lastD = d;
+                    lastE = e;
                     buff[o++] = ClampByte((298 * c + 516 * d + 128) >> 8);            // b
                     buff[o++] = ClampByte((298 * c - 100 * d - 208 * e + 128) >> 8);  // g
                     buff[o++] = ClampByte((298 * c + 409 * e + 128) >> 8);            // r
@@ -1663,11 +1777,26 @@ namespace AssetStudio
                     buff[o++] = ClampByte((298 * c + 409 * e + 128) >> 8);            // r
                     buff[o++] = 255;
                 }
+
+                if (hasTrailingOddPixel)
+                {
+                    if (p + 1 >= image_data.Length || o + 3 >= buff.Length)
+                    {
+                        return false;
+                    }
+                    int y0 = image_data[p++];
+                    p++;
+                    int c = y0 - 16;
+                    buff[o++] = ClampByte((298 * c + 516 * lastD + 128) >> 8);            // b
+                    buff[o++] = ClampByte((298 * c - 100 * lastD - 208 * lastE + 128) >> 8);  // g
+                    buff[o++] = ClampByte((298 * c + 409 * lastE + 128) >> 8);            // r
+                    buff[o++] = 255;
+                }
             }
             return true;
         }
 
-        private bool DecodeRGB9e5Float(ReadOnlySpan<byte> image_data, Span<byte> buff)
+        private bool DecodeRGB9e5Float(ReadOnlySpan<byte> image_data, Span<byte> buff, bool applyHdrToneMapping)
         {
             for (var i = 0; i < outPutSize; i += 4)
             {
@@ -1677,9 +1806,9 @@ namespace AssetStudio
                 var b = ((n >> 18) & 0x1ffu) * scalef;
                 var g = ((n >> 9) & 0x1ffu) * scalef;
                 var r = (n & 0x1ffu) * scalef;
-                buff[i] = FloatToByte(b);
-                buff[i + 1] = FloatToByte(g);
-                buff[i + 2] = FloatToByte(r);
+                buff[i] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(b) : FloatToByte(b);
+                buff[i + 1] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(g) : FloatToByte(g);
+                buff[i + 2] = applyHdrToneMapping ? ToneMapHdrToSrgbByte(r) : FloatToByte(r);
                 buff[i + 3] = 255;
             }
             return true;
@@ -2029,6 +2158,34 @@ namespace AssetStudio
                     return 0;
                 default:
                     return 0;
+            }
+        }
+
+        internal static long GetMipLevelStorageSize(TextureFormat format, int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                return 0;
+            }
+
+            switch (format)
+            {
+                case TextureFormat.PVRTC_RGB2:
+                case TextureFormat.PVRTC_RGBA2:
+                {
+                    long pvrtc2BlocksX = Math.Max(2L, ((long)width + 7) / 8);
+                    long pvrtc2BlocksY = Math.Max(2L, ((long)height + 3) / 4);
+                    return MultiplySaturating(MultiplySaturating(pvrtc2BlocksX, pvrtc2BlocksY), 8);
+                }
+                case TextureFormat.PVRTC_RGB4:
+                case TextureFormat.PVRTC_RGBA4:
+                {
+                    long pvrtc4BlocksX = Math.Max(2L, ((long)width + 3) / 4);
+                    long pvrtc4BlocksY = Math.Max(2L, ((long)height + 3) / 4);
+                    return MultiplySaturating(MultiplySaturating(pvrtc4BlocksX, pvrtc4BlocksY), 8);
+                }
+                default:
+                    return GetMinimumDataSize(format, width, height);
             }
         }
         private struct FormatParam

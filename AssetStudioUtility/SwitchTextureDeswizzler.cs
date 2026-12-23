@@ -1106,6 +1106,53 @@ namespace AssetStudio
             return DeswizzleCore(swizzled, formatInfo, mipWidth, mipHeight, mipGobsPerBlock);
         }
 
+        internal static int DeswizzleMipLevelInto(
+            ReadOnlySpan<byte> swizzled,
+            SwitchTextureFormatInfo formatInfo,
+            int mipWidth,
+            int mipHeight,
+            int mipGobsPerBlock,
+            Span<byte> destination)
+        {
+            int blocksX = DivideRoundUp(mipWidth, formatInfo.BlockWidth);
+            int blocksY = DivideRoundUp(mipHeight, formatInfo.BlockHeight);
+            int linearRowBytes = checked(blocksX * formatInfo.BytesPerBlock);
+            int linearSize = checked(linearRowBytes * blocksY);
+            if (destination.Length < linearSize)
+            {
+                throw new ArgumentException($"Destination buffer ({destination.Length} bytes) is smaller than required linear mip size ({linearSize} bytes).", nameof(destination));
+            }
+
+            int normalizedGobs = NormalizeGobsPerBlock(mipGobsPerBlock);
+            int widthInGobs = DivideRoundUp(linearRowBytes, GobWidthBytes);
+            int blockHeightRows = normalizedGobs * GobHeightRows;
+
+            for (int y = 0; y < blocksY; y++)
+            {
+                long gobY = y / blockHeightRows;
+                int gobInBlock = (y % blockHeightRows) / GobHeightRows;
+                int yInGob = y % GobHeightRows;
+                int yGobOffset = ((yInGob & 6) << 5) | ((yInGob & 1) << 4);
+                long gobRowBase = gobY * widthInGobs;
+                int linearRowOffset = y * linearRowBytes;
+
+                for (int sectorX = 0; sectorX < linearRowBytes; sectorX += SectorWidthBytes)
+                {
+                    int chunkLen = Math.Min(SectorWidthBytes, linearRowBytes - sectorX);
+                    long gobX = sectorX >> 6;
+                    int xInGob = sectorX & (GobWidthBytes - 1);
+                    int xGobOffset = ((xInGob & 32) << 3) | ((xInGob & 16) << 1);
+                    int swizzledOffset = (int)(((gobRowBase + gobX) * normalizedGobs + gobInBlock) * GobSizeBytes)
+                        + xGobOffset
+                        + yGobOffset;
+
+                    swizzled.Slice(swizzledOffset, chunkLen).CopyTo(destination.Slice(linearRowOffset + sectorX, chunkLen));
+                }
+            }
+
+            return linearSize;
+        }
+
         private static byte[] SwizzleCore(
             ReadOnlySpan<byte> linearData,
             SwitchTextureFormatInfo formatInfo,
@@ -1162,35 +1209,9 @@ namespace AssetStudio
             int blocksX = DivideRoundUp(mipWidth, formatInfo.BlockWidth);
             int blocksY = DivideRoundUp(mipHeight, formatInfo.BlockHeight);
             int linearRowBytes = checked(blocksX * formatInfo.BytesPerBlock);
-            var linear = new byte[checked(linearRowBytes * blocksY)];
-
-            int normalizedGobs = NormalizeGobsPerBlock(mipGobsPerBlock);
-            int widthInGobs = DivideRoundUp(linearRowBytes, GobWidthBytes);
-            int blockHeightRows = normalizedGobs * GobHeightRows;
-
-            for (int y = 0; y < blocksY; y++)
-            {
-                long gobY = y / blockHeightRows;
-                int gobInBlock = (y % blockHeightRows) / GobHeightRows;
-                int yInGob = y % GobHeightRows;
-                int yGobOffset = ((yInGob & 6) << 5) | ((yInGob & 1) << 4);
-                long gobRowBase = gobY * widthInGobs;
-                int linearRowOffset = y * linearRowBytes;
-
-                for (int sectorX = 0; sectorX < linearRowBytes; sectorX += SectorWidthBytes)
-                {
-                    int chunkLen = Math.Min(SectorWidthBytes, linearRowBytes - sectorX);
-                    long gobX = sectorX >> 6;
-                    int xInGob = sectorX & (GobWidthBytes - 1);
-                    int xGobOffset = ((xInGob & 32) << 3) | ((xInGob & 16) << 1);
-                    int swizzledOffset = (int)(((gobRowBase + gobX) * normalizedGobs + gobInBlock) * GobSizeBytes)
-                        + xGobOffset
-                        + yGobOffset;
-
-                    swizzled.Slice(swizzledOffset, chunkLen).CopyTo(linear.AsSpan(linearRowOffset + sectorX, chunkLen));
-                }
-            }
-
+            int linearSize = checked(linearRowBytes * blocksY);
+            var linear = new byte[linearSize];
+            DeswizzleMipLevelInto(swizzled, formatInfo, mipWidth, mipHeight, mipGobsPerBlock, linear);
             return linear;
         }
 

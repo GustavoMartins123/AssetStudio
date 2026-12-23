@@ -435,6 +435,23 @@ namespace AssetStudio
             }
         }
 
+        public static byte[]? EncodeFastPng(this SKBitmap? bitmap)
+        {
+            if (bitmap == null || bitmap.Width <= 0 || bitmap.Height <= 0)
+            {
+                return null;
+            }
+
+            using var pixmap = bitmap.PeekPixels();
+            if (pixmap == null)
+            {
+                return null;
+            }
+
+            using var data = pixmap.Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, zLibLevel: 1));
+            return data?.ToArray();
+        }
+
         private static void WritePng(SKBitmap image, Stream stream)
         {
             using var pixmap = image.PeekPixels();
@@ -443,7 +460,6 @@ namespace AssetStudio
                 throw new InvalidOperationException("Failed to access bitmap pixels for PNG encoding.");
             }
 
-            // Use Sub filter + ZLib level 1: standard lossless PNG with ~4-6x faster encoding on large textures.
             using var data = pixmap.Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, zLibLevel: 1));
             if (data == null)
             {
