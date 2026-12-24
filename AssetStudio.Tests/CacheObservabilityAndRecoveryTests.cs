@@ -124,6 +124,7 @@ namespace AssetStudio.Tests
                 File.WriteAllText(Path.Combine(brokenBundleDir, "manifest.json"), "{ invalid json");
                 var orphanTmp = Path.Combine(indexCacheDir, "stale_export.tmp");
                 File.WriteAllBytes(orphanTmp, new byte[64]);
+                File.SetLastWriteTimeUtc(orphanTmp, DateTime.UtcNow.AddHours(-2));
 
                 var recovery = observability.InspectAndRecoverCache();
                 Assert.True(recovery.Success);

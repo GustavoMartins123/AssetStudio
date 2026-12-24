@@ -304,7 +304,6 @@ public sealed class ArchitecturalGovernanceAndLifecycleTests
         "AssetStudio|AssetStudio.CatalogDependencyLoader|<manager>P:AssetsManager",
         "AssetStudio|AssetStudio.CompositeStringKeyTransformProvider/SearchContext|stream:Stream",
         "AssetStudio|AssetStudio.Containers.ChunkedCatalogVfsRegistry/CachedReaderEntry|<Reader>k__BackingField:ChunkedCatalogVfsReader",
-        "AssetStudio|AssetStudio.DecompressedBundleCache/RefCountedSemaphore|Semaphore:SemaphoreSlim",
         "AssetStudio|AssetStudio.Editing.ExternalResourcePatchRequest|<PayloadStream>k__BackingField:Stream",
         "AssetStudio|AssetStudio.Editing.FileEditOperation|_stream:Stream",
         "AssetStudio|AssetStudio.Editing.MeshResourceArchive|_blocks:Stream",
