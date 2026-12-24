@@ -619,6 +619,7 @@ namespace AssetStudio.Tests
             {
                 var (bootstrapCache, projectDir, signature, scanResult, sourcePath) = CreateSampleProject(tempRoot, assetGroupCount: 2);
                 var dbPath = bootstrapCache.GetDbPath(projectDir);
+                Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
 
                 // Manually create a full legacy v11 database with rowid tables and redundant prefix indexes.
                 using (var conn = new SqliteConnection($"Data Source={dbPath}"))

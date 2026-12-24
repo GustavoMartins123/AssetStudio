@@ -609,8 +609,8 @@ namespace AssetStudio.Tests
                     Assert.Throws<EndOfStreamException>(() => new BundleFile(reader, cache));
                 }
 
-                Assert.Empty(Directory.GetFiles(cacheDir, "*.tmp", SearchOption.AllDirectories));
-                Assert.Empty(Directory.GetFiles(cacheDir, ".ready", SearchOption.AllDirectories));
+                Assert.Empty(Directory.Exists(cacheDir) ? Directory.GetFiles(cacheDir, "*.tmp", SearchOption.AllDirectories) : Array.Empty<string>());
+                Assert.Empty(Directory.Exists(cacheDir) ? Directory.GetFiles(cacheDir, ".ready", SearchOption.AllDirectories) : Array.Empty<string>());
                 Assert.Equal(0, cache.GetStats().EntryCount);
 
                 // 2) Corrupt LZ4 payload -> IOException, zero .tmp files, zero committed cache entries
@@ -627,8 +627,8 @@ namespace AssetStudio.Tests
                     Assert.Throws<IOException>(() => new BundleFile(reader, cache));
                 }
 
-                Assert.Empty(Directory.GetFiles(cacheDir, "*.tmp", SearchOption.AllDirectories));
-                Assert.Empty(Directory.GetFiles(cacheDir, ".ready", SearchOption.AllDirectories));
+                Assert.Empty(Directory.Exists(cacheDir) ? Directory.GetFiles(cacheDir, "*.tmp", SearchOption.AllDirectories) : Array.Empty<string>());
+                Assert.Empty(Directory.Exists(cacheDir) ? Directory.GetFiles(cacheDir, ".ready", SearchOption.AllDirectories) : Array.Empty<string>());
                 Assert.Equal(0, cache.GetStats().EntryCount);
 
                 // 3) Cancellation mid-extraction -> OperationCanceledException, zero .tmp leftovers
