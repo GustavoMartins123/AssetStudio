@@ -1911,7 +1911,16 @@ internal sealed class SceneExportCoordinator
                 _host.SaveExportFolder(folderToOpen);
             }
 
-            var stagingDir = Path.Combine(Path.GetTempPath(), $"{stagingPrefix}{Guid.NewGuid():N}");
+            var outputDir = Path.GetDirectoryName(savePackagePath);
+            var preferredStagingRoot = !string.IsNullOrWhiteSpace(outputDir)
+                && !AssetStudio.Storage.StoragePathProtection.IsProtectedPath(outputDir)
+                ? Path.Combine(outputDir, ".assetstudio-staging")
+                : null;
+            var stagingBaseDir = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(
+                requiredBytes: 0,
+                preferredRoot: preferredStagingRoot,
+                subFolder: "UnityPkg");
+            var stagingDir = Path.Combine(stagingBaseDir, $"{stagingPrefix}{Guid.NewGuid():N}");
             return new UnityProjectDestination(
                 ProjectOutputDir: stagingDir,
                 UnityPackageOutputPath: savePackagePath,
@@ -2062,6 +2071,41 @@ internal sealed class SceneExportCoordinator
             if (Directory.Exists(stagingDir))
             {
                 Directory.Delete(stagingDir, recursive: true);
+            }
+
+            string? subFolderDir = Path.GetDirectoryName(stagingDir);
+            if (string.IsNullOrWhiteSpace(subFolderDir)
+                || !string.Equals(Path.GetFileName(subFolderDir), "UnityPkg", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (Directory.Exists(subFolderDir) && !Directory.EnumerateFileSystemEntries(subFolderDir).Any())
+            {
+                Directory.Delete(subFolderDir, recursive: false);
+            }
+
+            string? stagingRoot = Path.GetDirectoryName(subFolderDir);
+            if (string.IsNullOrWhiteSpace(stagingRoot)
+                || !string.Equals(Path.GetFileName(stagingRoot), ".assetstudio-staging", StringComparison.OrdinalIgnoreCase)
+                || !Directory.Exists(stagingRoot))
+            {
+                return;
+            }
+
+            string[] remaining = Directory.GetFileSystemEntries(stagingRoot);
+            if (remaining.Length == 1
+                && string.Equals(
+                    Path.GetFileName(remaining[0]),
+                    AssetStudio.Storage.StoragePathProtection.OwnerMarkerFileName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                File.Delete(remaining[0]);
+                Directory.Delete(stagingRoot, recursive: false);
+            }
+            else if (remaining.Length == 0)
+            {
+                Directory.Delete(stagingRoot, recursive: false);
             }
         }
         catch

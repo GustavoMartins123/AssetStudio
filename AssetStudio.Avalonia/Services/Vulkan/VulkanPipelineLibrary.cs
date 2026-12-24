@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanPipelineState;
 
@@ -33,6 +34,8 @@ internal sealed unsafe class VulkanPipelineLibrary(
     private long _totalGraphicsPipelinesCreated;
     private long _totalComputePipelinesCreated;
     private long _graphicsPipelineCacheHits;
+    private long _trackedModuleBytes;
+    private long _trackedPipelineBytes;
 
     internal long PipelinesCreatedDuringDraw { get; set; }
     internal long ShaderModulesCreated => Interlocked.Read(ref _shaderModulesCreated);
@@ -43,6 +46,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
 
     internal void DisposeSharedPipelines()
     {
+        long releasedPipelineBytes;
         lock (_sharedCacheLock)
         {
             foreach (ulong pipe in _sharedGraphicsPipelines.Values)
@@ -62,11 +66,19 @@ internal sealed unsafe class VulkanPipelineLibrary(
                 }
             }
             _sharedComputePipelines.Clear();
+            releasedPipelineBytes = _trackedPipelineBytes;
+            _trackedPipelineBytes = 0L;
+        }
+
+        if (releasedPipelineBytes > 0L)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: -releasedPipelineBytes);
         }
     }
 
     internal void DisposeSharedShaderModules()
     {
+        long releasedModuleBytes;
         lock (_sharedCacheLock)
         {
             foreach (ulong module in _sharedShaderModules.Values)
@@ -77,6 +89,13 @@ internal sealed unsafe class VulkanPipelineLibrary(
                 }
             }
             _sharedShaderModules.Clear();
+            releasedModuleBytes = _trackedModuleBytes;
+            _trackedModuleBytes = 0L;
+        }
+
+        if (releasedModuleBytes > 0L)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: -releasedModuleBytes);
         }
     }
 
@@ -87,12 +106,19 @@ internal sealed unsafe class VulkanPipelineLibrary(
             if (_sharedShaderModules.TryGetValue(digest, out ulong existing))
             {
                 Interlocked.Increment(ref _shaderModuleCacheHits);
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
                 return existing;
             }
 
+            long start = Stopwatch.GetTimestamp();
             ulong created = context.CreateShaderModule(spirvBytes);
+            double rebuildMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             _sharedShaderModules[digest] = created;
+            _trackedModuleBytes += spirvBytes.Length;
             Interlocked.Increment(ref _shaderModulesCreated);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
+            CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Pipeline, rebuildMs: rebuildMs);
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: spirvBytes.Length);
             return created;
         }
     }
@@ -276,6 +302,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
             {
                 pipeline = existing;
                 cacheHit = true;
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
             }
             else
             {
@@ -300,11 +327,18 @@ internal sealed unsafe class VulkanPipelineLibrary(
                     };
 
                     ulong created = 0;
+                    long compileStart = Stopwatch.GetTimestamp();
                     CheckResult(context.Api.CreateComputePipelines(context.Device, context.PipelineCache, 1, &createInfo, null, &created),
                         "vkCreateComputePipelines");
+                    double compileMs = Stopwatch.GetElapsedTime(compileStart).TotalMilliseconds;
                     context.MarkPipelineCacheDirty();
                     _sharedComputePipelines[computeKey] = created;
+                    const long EstimatedComputePipelineBytes = 4096L;
+                    _trackedPipelineBytes += EstimatedComputePipelineBytes;
                     Interlocked.Increment(ref _totalComputePipelinesCreated);
+                    CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
+                    CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Pipeline, rebuildMs: compileMs);
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: EstimatedComputePipelineBytes);
                     pipeline = created;
                 }
                 finally
@@ -548,6 +582,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
         {
             if (pipeline.SharedCompiledVariants.TryGetValue(variantKey, out ulong existing))
             {
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
                 return existing;
             }
         }
@@ -642,6 +677,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
                     pipeline.SharedCompiledVariants[variantKey] = sharedExisting;
                     Interlocked.Increment(ref _graphicsPipelineCacheHits);
                 }
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
                 return sharedExisting;
             }
 
@@ -738,10 +774,17 @@ internal sealed unsafe class VulkanPipelineLibrary(
                     };
 
                     ulong vkPipe = 0;
+                    long compileStart = Stopwatch.GetTimestamp();
                     CheckResult(context.Api.CreateGraphicsPipelines(context.Device, context.PipelineCache, 1, &gpInfo, null, &vkPipe),
                         "vkCreateGraphicsPipelines");
+                    double compileMs = Stopwatch.GetElapsedTime(compileStart).TotalMilliseconds;
                     context.MarkPipelineCacheDirty();
                     Interlocked.Increment(ref _totalGraphicsPipelinesCreated);
+                    long estimatedGraphicsPipelineBytes = Math.Max(4096L, pipeline.Stages.Count * 4096L);
+                    _trackedPipelineBytes += estimatedGraphicsPipelineBytes;
+                    CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
+                    CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Pipeline, rebuildMs: compileMs);
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: estimatedGraphicsPipelineBytes);
                     if (countAsDrawTimeCompile)
                     {
                         PipelinesCreatedDuringDraw++;

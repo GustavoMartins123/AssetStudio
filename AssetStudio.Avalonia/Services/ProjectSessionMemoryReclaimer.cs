@@ -2,12 +2,15 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Controls;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Storage;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Avalonia.Services;
@@ -375,6 +378,8 @@ public static class ProjectSessionMemoryReclaimer
         TryExecute(static () => BigArrayPool<uint>.TrimLargeBuffers());
         TryExecute(static () => AddressablesCatalogDependencyResolver.ClearCache());
         TryExecute(static () => ShaderPreviewSceneCache.Shared.Clear());
+        TryExecute(static () => ShaderArtifactShareHub.ClearDefaultMemoryCaches());
+        TryExecute(static () => VideoPreviewService.ClearThumbnailCache());
         TryExecute(static () =>
         {
             var stores = SnapshotRegisteredThumbnailStores();
@@ -392,6 +397,107 @@ public static class ProjectSessionMemoryReclaimer
         TryExecute(static () => MaterialEditorPanel.ClearDecodedThumbnailCache());
         TryExecute(static () => ImportHelper.CleanupSessionTempArtifacts());
         TryExecute(static () => SqliteConnection.ClearAllPools());
+        TryExecute(static () => ScheduleSafeOrphanTempCleanup());
+    }
+
+    private static void ScheduleSafeOrphanTempCleanup()
+    {
+        StorageBudgetOptions options = TempStorageRouter.Default.GetCurrentOptions();
+        if (!options.EnableAutomaticCleanup)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var protectedRoots = TempStorageRouter.Default.GetProtectedRoots();
+                var policy = new StorageCleanupPolicy
+                {
+                    StaleTempMinAge = options.StaleTempMinAge,
+                    ExpiredCheckpointMaxAge = options.ExpiredCheckpointMaxAge
+                };
+
+                var candidateRoots = new HashSet<string>(
+                    OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+                void TryAddCandidate(string? raw)
+                {
+                    if (string.IsNullOrWhiteSpace(raw))
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        string normalized = StoragePathProtection.NormalizeFullPath(raw);
+                        if (Directory.Exists(normalized)
+                            && StoragePathProtection.HasValidOwnershipMarker(normalized)
+                            && !StoragePathProtection.IsProtectedPath(normalized, protectedRoots))
+                        {
+                            candidateRoots.Add(normalized);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (options.ConfiguredTempDirectories != null)
+                {
+                    foreach (string dir in options.ConfiguredTempDirectories)
+                    {
+                        TryAddCandidate(dir);
+                    }
+                }
+
+                string? envDirs = Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIRS");
+                if (!string.IsNullOrWhiteSpace(envDirs))
+                {
+                    foreach (string dir in envDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        TryAddCandidate(dir);
+                    }
+                }
+
+                TryAddCandidate(Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIR"));
+
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(localAppData))
+                {
+                    TryAddCandidate(Path.Combine(localAppData, "AssetStudio", "Temp"));
+                }
+
+                TryAddCandidate(Path.Combine(Path.GetTempPath(), "AssetStudio", "Temp"));
+
+                foreach (string root in candidateRoots)
+                {
+                    string videoSubDir = Path.Combine(root, "Video");
+                    if (!Directory.Exists(videoSubDir)
+                        || !StoragePathProtection.HasValidOwnershipMarker(videoSubDir)
+                        || StoragePathProtection.IsProtectedPath(videoSubDir, protectedRoots)
+                        || StoragePathProtection.HasReparsePointInChain(root, videoSubDir))
+                    {
+                        continue;
+                    }
+
+                    StorageCleanupReport report = SafeStorageCleaner.CleanOwnedDirectory(
+                        videoSubDir,
+                        policy,
+                        additionalProtectedRoots: protectedRoots,
+                        isPathActive: VideoPreviewService.IsTempPathActive);
+                    if (report.DeletedFiles > 0 || report.DeletedDirectories > 0)
+                    {
+                        Logger.Debug($"Post-close cleanup removed {report.DeletedFiles} file(s) and {report.DeletedDirectories} dir(s) ({report.ReclaimedBytes} bytes) from '{videoSubDir}'.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Background orphan temp cleanup failed during memory reclaim: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        });
     }
 
     private static void RunAggressiveCompactingGc()

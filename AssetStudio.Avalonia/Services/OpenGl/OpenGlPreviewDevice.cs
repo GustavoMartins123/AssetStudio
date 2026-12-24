@@ -174,9 +174,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             zeroUavBytes,
             _zeroFallbackTextureBytes);
         long cachedProgramBytes = _pipelines.CachedProgramBytes;
-        if (cachedProgramBytes > 0L)
+        long unreferencedProgramBytes = cachedProgramBytes - breakdown.PipelineCachesBytes;
+        if (unreferencedProgramBytes > 0L)
         {
-            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, cachedProgramBytes);
+            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, unreferencedProgramBytes);
         }
         return breakdown;
     }

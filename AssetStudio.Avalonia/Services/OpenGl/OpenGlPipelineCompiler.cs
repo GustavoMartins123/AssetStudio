@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
@@ -134,11 +135,13 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         long start = Stopwatch.GetTimestamp();
         if (!_graphicsProgramCache.TryGetValue(cacheKey, out var cached))
         {
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
             cached = BuildAndCacheGraphicsProgram(desc, cacheKey, shareHub, out programBindingsInitialized);
         }
         else
         {
             _programCacheHits++;
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
             shareHub.Telemetry.RecordStage(
                 ShaderPipelineStage.PipelineCreation,
                 Stopwatch.GetTimestamp() - start,
@@ -161,7 +164,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 Translated: cached.Translated,
                 VertexAttributes: attributeBindings,
                 Bindless: cached.Bindless,
-                ProgramBytes: 0L,
+                ProgramBytes: cached.ProgramBytes,
                 SharedProgram: cached.Program));
             return new GpuGraphicsPipelineHandle(id);
         }
@@ -269,7 +272,9 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
                 program = _gl.LinkProgramStages(CollectionsMarshal.AsSpan(compiledShaders), retrievableBinary: _useProgramBinaryDiskCache);
                 _programsCompiled++;
-                shareHub.Telemetry.RecordStage(ShaderPipelineStage.ShaderCompilation, Stopwatch.GetTimestamp() - compileStart);
+                long compileElapsed = Stopwatch.GetTimestamp() - compileStart;
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Pipeline, rebuildMs: (compileElapsed * 1000.0) / Stopwatch.Frequency);
+                shareHub.Telemetry.RecordStage(ShaderPipelineStage.ShaderCompilation, compileElapsed);
             }
 
             programBindingsInitialized = true;
@@ -287,7 +292,12 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
             var cached = new GlCachedGraphicsProgram(program, translated, bindless, programBytes);
             _graphicsProgramCache.Add(cacheKey, cached);
-            _cachedProgramBytes = OpenGlMemoryMath.SaturatingAdd(_cachedProgramBytes, Math.Max(0L, programBytes));
+            long addedBytes = Math.Max(0L, programBytes);
+            _cachedProgramBytes = OpenGlMemoryMath.SaturatingAdd(_cachedProgramBytes, addedBytes);
+            if (addedBytes > 0L)
+            {
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: addedBytes);
+            }
             shareHub.Telemetry.RecordStage(
                 ShaderPipelineStage.PipelineCreation,
                 Stopwatch.GetTimestamp() - pipelineStart,
@@ -422,6 +432,7 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         if (pipeline.LastVariant is { } last && Matches(last, outputs))
         {
             _programCacheHits++;
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
             shareHub.Telemetry.RecordStage(
                 ShaderPipelineStage.PipelineCreation,
                 Stopwatch.GetTimestamp() - start,
@@ -444,12 +455,15 @@ internal sealed unsafe class OpenGlPipelineCompiler(
         {
             pipeline.LastVariant = cached;
             _programCacheHits++;
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Pipeline);
             shareHub.Telemetry.RecordStage(
                 ShaderPipelineStage.PipelineCreation,
                 Stopwatch.GetTimestamp() - start,
                 cacheHit: true);
             return cached;
         }
+
+        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Pipeline);
 
         var translated = DxbcToGlslTranslator.TranslateCompute(
             new DxbcComputeTranslationRequest(pipeline.Desc.Kernel.Stage.Bytecode, _profile, uavFormats),
@@ -502,7 +516,9 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 Span<uint> stages = stackalloc uint[] { shader };
                 program = _gl.LinkProgramStages(stages, retrievableBinary: _useProgramBinaryDiskCache);
                 _programsCompiled++;
-                shareHub.Telemetry.RecordStage(ShaderPipelineStage.ShaderCompilation, Stopwatch.GetTimestamp() - compileStart);
+                long compileElapsed = Stopwatch.GetTimestamp() - compileStart;
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Pipeline, rebuildMs: (compileElapsed * 1000.0) / Stopwatch.Frequency);
+                shareHub.Telemetry.RecordStage(ShaderPipelineStage.ShaderCompilation, compileElapsed);
             }
 
             programBindingsInitialized = true;
@@ -522,10 +538,15 @@ internal sealed unsafe class OpenGlPipelineCompiler(
                 Program: 0u,
                 Translated: translated,
                 OutputFormats: uavFormats,
-                ProgramBytes: 0L,
+                ProgramBytes: programBytes,
                 SharedProgram: program);
             _computeProgramCache.Add(variantKey, compiled);
-            _cachedProgramBytes = OpenGlMemoryMath.SaturatingAdd(_cachedProgramBytes, Math.Max(0L, programBytes));
+            long addedBytes = Math.Max(0L, programBytes);
+            _cachedProgramBytes = OpenGlMemoryMath.SaturatingAdd(_cachedProgramBytes, addedBytes);
+            if (addedBytes > 0L)
+            {
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: addedBytes);
+            }
             pipeline.LastVariant = compiled;
             shareHub.Telemetry.RecordStage(
                 ShaderPipelineStage.PipelineCreation,
@@ -571,9 +592,14 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
     internal void ClearWithoutContext()
     {
+        long previousBytes = _cachedProgramBytes;
         _graphicsProgramCache.Clear();
         _computeProgramCache.Clear();
         _cachedProgramBytes = 0L;
+        if (previousBytes > 0L)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Pipeline, deltaBytes: -previousBytes);
+        }
     }
 
     private ShaderContentDigest ComputeProgramBinaryDiskKey(ShaderContentDigest programKeyDigest)

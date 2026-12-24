@@ -2026,10 +2026,10 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             public static StagedTempFileLease Create(byte[] bytes, string extension)
             {
-                string path = BuildTempPath(extension);
+                string path = BuildTempPath(extension, requiredBytes: bytes?.LongLength ?? 0L);
                 try
                 {
-                    File.WriteAllBytes(path, bytes);
+                    File.WriteAllBytes(path, bytes!);
                     return new StagedTempFileLease(path);
                 }
                 catch
@@ -2041,15 +2041,19 @@ namespace AssetStudio.Avalonia.Services.Preview.Providers
 
             public static StagedTempFileLease CreateEmpty(string extension)
             {
-                return new StagedTempFileLease(BuildTempPath(extension));
+                return new StagedTempFileLease(BuildTempPath(extension, requiredBytes: 0L));
             }
 
-            private static string BuildTempPath(string extension)
+            private static string BuildTempPath(string extension, long requiredBytes)
             {
                 string safeExt = string.IsNullOrWhiteSpace(extension)
                     ? ".bin"
                     : (extension.StartsWith('.') ? extension : "." + extension);
-                return MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio-mw-", safeExt);
+                string tempDir = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(
+                    requiredBytes: requiredBytes,
+                    subFolder: "ExternalMiddleware",
+                    requireFreeSpace: requiredBytes > 0L);
+                return MediaTempFiles.CreateUniquePath(tempDir, "assetstudio-mw-", safeExt);
             }
 
             public void Dispose()

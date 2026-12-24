@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Caching;
 
@@ -114,7 +115,7 @@ internal interface IShaderArtifactShareHub
 /// Central hub sharing named single-flight shader artifact caches, disk-backed SPIR-V
 /// translations, persistent blobs, and pipeline telemetry across backends.
 /// </summary>
-internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposable
+internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, ICacheParticipant, IDisposable
 {
     internal const string DefaultDxilReflectorVersion = "dxil-reflect-v1";
     private const string DxbcActiveTimeSlotName = "dxbc.active_time";
@@ -124,13 +125,20 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposa
         LazyThreadSafetyMode.ExecutionAndPublication);
 
     private readonly ConcurrentDictionary<string, CacheSlot> _namedCaches = new(StringComparer.Ordinal);
+    private IDisposable? _registryHandle;
 
     internal static ShaderArtifactShareHub Default => DefaultLazy.Value;
 
     internal ShaderArtifactShareHub(
         ShaderDiskCacheOptions? options = null,
-        long spirVTranslationBudgetBytes = 0)
+        long? spirVTranslationBudgetBytes = null)
     {
+        long resolvedBudget = spirVTranslationBudgetBytes ?? 0L;
+        if (resolvedBudget < 0L)
+        {
+            throw new ArgumentOutOfRangeException(nameof(spirVTranslationBudgetBytes), "Byte budget cannot be negative.");
+        }
+
         var resolved = options ?? new ShaderDiskCacheOptions();
         CodeFingerprint = ShaderCacheCodeFingerprint.Resolve(resolved.CodeFingerprintOverride);
         Telemetry = new ShaderPipelineTelemetryRecorder();
@@ -139,8 +147,13 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposa
             onInvalidation: Telemetry.RecordDiskInvalidation,
             onCorruption: Telemetry.RecordDiskCorruption);
 
-        SpirVTranslations = new SingleFlightCache<ShaderTranslationCacheKey, ImmutableArray<byte>>(spirVTranslationBudgetBytes);
+        SpirVTranslations = new SingleFlightCache<ShaderTranslationCacheKey, ImmutableArray<byte>>(resolvedBudget);
+        _registryHandle = CacheCoordinatorRegistry.Default.Register(this);
     }
+
+    public string Name => "ShaderArtifactShareHub";
+    public CacheCategory Category => CacheCategory.Shader;
+    public CacheStorageTier Tier => CacheStorageTier.Memory;
 
     internal PersistentShaderDiskCache DiskCache { get; }
 
@@ -156,10 +169,18 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposa
 
     internal static ShaderArtifactShareHub CreateIsolated(
         ShaderDiskCacheOptions options,
-        long spirVTranslationBudgetBytes = 0)
+        long? spirVTranslationBudgetBytes = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         return new ShaderArtifactShareHub(options, spirVTranslationBudgetBytes);
+    }
+
+    internal static void ClearDefaultMemoryCaches()
+    {
+        if (DefaultLazy.IsValueCreated)
+        {
+            DefaultLazy.Value.ClearMemoryCaches();
+        }
     }
 
     internal static void FlushDefault()
@@ -185,7 +206,7 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposa
             _ =>
             {
                 var cache = new SingleFlightCache<TKey, TValue>(maxApproximateBytes);
-                return new CacheSlot(cache, cache.Clear);
+                return new CacheSlot(cache, cache.Clear, cache.TrimToFraction);
             });
 
         if (slot.Cache is SingleFlightCache<TKey, TValue> typed)
@@ -404,7 +425,28 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposa
         }
     }
 
-    public void Dispose() => DiskCache.Dispose();
+    public CacheMetricsSnapshot CaptureMetrics() => default;
+
+    public int InvalidateBySource(string sourceKey) => 0;
+
+    public int InvalidateByProject(string projectKey) => 0;
+
+    public long TrimToFraction(double retainFraction)
+    {
+        long reclaimed = SpirVTranslations.TrimToFraction(retainFraction);
+        foreach (CacheSlot slot in _namedCaches.Values)
+        {
+            reclaimed += slot.Trim(retainFraction);
+        }
+        return reclaimed;
+    }
+
+    public void Dispose()
+    {
+        IDisposable? handle = Interlocked.Exchange(ref _registryHandle, null);
+        handle?.Dispose();
+        DiskCache.Dispose();
+    }
 
     private static bool TryValidateQuietly(byte[] bytes, Func<ReadOnlySpan<byte>, bool> validate)
     {
@@ -446,5 +488,5 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, IDisposa
         }
     }
 
-    private sealed record CacheSlot(object Cache, Action Clear);
+    private sealed record CacheSlot(object Cache, Action Clear, Func<double, long> Trim);
 }

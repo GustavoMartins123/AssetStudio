@@ -12,7 +12,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Caching;
 using AssetStudio.Multimedia;
+using AssetStudio.Storage;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services
@@ -660,6 +662,29 @@ namespace AssetStudio.Avalonia.Services
         /// Begins a new video preview session for <paramref name="assetIdKey"/>, immediately cancelling any in-flight preparation
         /// for a previous session.
         /// </summary>
+        private static void SetEntryInUse(CachedTempEntry entry, bool inUse)
+        {
+            if (entry.IsInUse == inUse)
+            {
+                return;
+            }
+
+            entry.IsInUse = inUse;
+            if (string.IsNullOrEmpty(entry.FilePath))
+            {
+                return;
+            }
+
+            if (inUse)
+            {
+                VideoPreviewService.MarkTempPathActive(entry.FilePath);
+            }
+            else
+            {
+                VideoPreviewService.UnmarkTempPathActive(entry.FilePath);
+            }
+        }
+
         public long BeginSession(string? assetIdKey = null)
         {
             CancellationTokenSource? previousCts = null;
@@ -677,8 +702,9 @@ namespace AssetStudio.Avalonia.Services
 
                 foreach (var entry in _cachedFiles.Values)
                 {
-                    entry.IsInUse = !string.IsNullOrEmpty(assetIdKey)
+                    bool active = !string.IsNullOrEmpty(assetIdKey)
                         && string.Equals(entry.AssetIdKey, assetIdKey, StringComparison.Ordinal);
+                    SetEntryInUse(entry, active);
                 }
             }
 
@@ -785,7 +811,7 @@ namespace AssetStudio.Avalonia.Services
                         if (isValidOnDisk)
                         {
                             currentCached.LastAccessOrder = ++_accessCounter;
-                            currentCached.IsInUse = true;
+                            SetEntryInUse(currentCached, true);
                             return new VideoPreviewPreparedFile(
                                 currentCached.AssetIdKey,
                                 currentCached.FilePath,
@@ -796,6 +822,7 @@ namespace AssetStudio.Avalonia.Services
 
                         if (_cachedFiles.Remove(assetIdKey, out var removedEntry))
                         {
+                            SetEntryInUse(removedEntry, false);
                             _cachedTempBytes = Math.Max(0L, _cachedTempBytes - removedEntry.ByteSize);
                         }
                     }
@@ -1016,6 +1043,7 @@ namespace AssetStudio.Avalonia.Services
                     {
                         if (_cachedFiles.TryGetValue(assetIdKey, out var previousEntry))
                         {
+                            SetEntryInUse(previousEntry, false);
                             _cachedTempBytes = Math.Max(0L, _cachedTempBytes - previousEntry.ByteSize);
                             if (previousEntry.IsOwnedTempFile
                                 && !string.IsNullOrEmpty(previousEntry.FilePath)
@@ -1025,15 +1053,17 @@ namespace AssetStudio.Avalonia.Services
                             }
                         }
 
-                        _cachedFiles[assetIdKey] = new CachedTempEntry
+                        var newEntry = new CachedTempEntry
                         {
                             AssetIdKey = assetIdKey,
                             FilePath = prepared.FilePath,
                             ByteSize = prepared.ByteSize,
                             IsOwnedTempFile = prepared.IsOwnedTempFile,
                             LastAccessOrder = ++_accessCounter,
-                            IsInUse = true
+                            IsInUse = false
                         };
+                        _cachedFiles[assetIdKey] = newEntry;
+                        SetEntryInUse(newEntry, true);
                         _cachedTempBytes += prepared.ByteSize;
                         committedToCache = true;
 
@@ -1133,7 +1163,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 if (!string.IsNullOrEmpty(assetIdKey) && _cachedFiles.TryGetValue(assetIdKey, out var entry))
                 {
-                    entry.IsInUse = false;
+                    SetEntryInUse(entry, false);
                     if (deleteImmediately || _maxCachedTempFiles <= 0 || Volatile.Read(ref _disposed) != 0)
                     {
                         _cachedFiles.Remove(assetIdKey);
@@ -1186,6 +1216,7 @@ namespace AssetStudio.Avalonia.Services
                     pathsToDelete = new List<string>(_cachedFiles.Count);
                     foreach (var entry in _cachedFiles.Values)
                     {
+                        SetEntryInUse(entry, false);
                         if (entry.IsOwnedTempFile && !string.IsNullOrEmpty(entry.FilePath))
                         {
                             pathsToDelete.Add(entry.FilePath);
@@ -1395,6 +1426,7 @@ namespace AssetStudio.Avalonia.Services
                 {
                     if (_disposed || !_entries.TryGetValue(key, out var entry))
                     {
+                        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Video);
                         return false;
                     }
 
@@ -1408,6 +1440,7 @@ namespace AssetStudio.Avalonia.Services
                     entry.Buffer.AsSpan(0, entry.ByteLength).CopyTo(rented.WritableSpan);
                     frame = rented;
                     metadata = entry.Metadata;
+                    CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Video);
                     return true;
                 }
             }
@@ -1439,6 +1472,7 @@ namespace AssetStudio.Avalonia.Services
                                 _lru.Remove(existing.Node);
                             }
                             _cachedBytes = Math.Max(0L, _cachedBytes - existing.ByteLength);
+                            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Video, deltaBytes: -existing.ByteLength);
                             ArrayPool<byte>.Shared.Return(existing.Buffer);
                         }
 
@@ -1449,6 +1483,8 @@ namespace AssetStudio.Avalonia.Services
                             if (_entries.Remove(oldestKey, out var evicted))
                             {
                                 _cachedBytes = Math.Max(0L, _cachedBytes - evicted.ByteLength);
+                                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Video, deltaBytes: -evicted.ByteLength);
+                                CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Video, reclaimedBytes: evicted.ByteLength);
                                 ArrayPool<byte>.Shared.Return(evicted.Buffer);
                             }
                         }
@@ -1466,6 +1502,7 @@ namespace AssetStudio.Avalonia.Services
                             Node = node
                         };
                         _cachedBytes += frame.ByteLength;
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Video, deltaBytes: frame.ByteLength);
                         stored = true;
                     }
                 }
@@ -1482,6 +1519,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 lock (_gate)
                 {
+                    long prevBytes = _cachedBytes;
                     foreach (var entry in _entries.Values)
                     {
                         ArrayPool<byte>.Shared.Return(entry.Buffer);
@@ -1489,6 +1527,10 @@ namespace AssetStudio.Avalonia.Services
                     _entries.Clear();
                     _lru.Clear();
                     _cachedBytes = 0L;
+                    if (prevBytes > 0L)
+                    {
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Video, deltaBytes: -prevBytes);
+                    }
                 }
             }
 
@@ -1531,8 +1573,64 @@ namespace AssetStudio.Avalonia.Services
         private static readonly ConcurrentDictionary<string, byte> LoggedDiagnosticKeys = new(StringComparer.Ordinal);
         private static readonly PlayerFieldAccessors DefaultPlayerAccessors = BuildPlayerAccessors(typeof(FFmpegMediaPlayer));
         private static readonly LoggerFieldAccessors DefaultLoggerAccessors = BuildLoggerAccessors(typeof(PlayerLogger));
+        private static readonly ConcurrentDictionary<string, int> ActiveTempVideoPaths = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         private static readonly VideoFrameBufferPool SharedThumbnailBufferPool = new();
         private static readonly VideoThumbnailCache SharedThumbnailCache = new(DefaultThumbnailCacheMaxBytes);
+
+        internal static void MarkTempPathActive(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+            string key = NormalizeTrackingPath(path);
+            ActiveTempVideoPaths.AddOrUpdate(key, 1, static (_, count) => count + 1);
+        }
+
+        internal static void UnmarkTempPathActive(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+            string key = NormalizeTrackingPath(path);
+            while (ActiveTempVideoPaths.TryGetValue(key, out int current))
+            {
+                if (current <= 1)
+                {
+                    if (ActiveTempVideoPaths.TryRemove(new KeyValuePair<string, int>(key, current)))
+                    {
+                        return;
+                    }
+                }
+                else if (ActiveTempVideoPaths.TryUpdate(key, current - 1, current))
+                {
+                    return;
+                }
+            }
+        }
+
+        internal static bool IsTempPathActive(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+            return ActiveTempVideoPaths.ContainsKey(NormalizeTrackingPath(path));
+        }
+
+        private static string NormalizeTrackingPath(string path)
+        {
+            try
+            {
+                return StoragePathProtection.NormalizeFullPath(path);
+            }
+            catch
+            {
+                return path;
+            }
+        }
 
         private static PlayerFieldAccessors GetPlayerAccessors(Type type)
         {
@@ -1851,13 +1949,39 @@ namespace AssetStudio.Avalonia.Services
 
         public static string GetDefaultTempDirectory()
         {
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrWhiteSpace(localAppData))
+            string videoDir;
+            try
             {
-                return Path.Combine(localAppData, "AssetStudio", "Temp");
+                videoDir = TempStorageRouter.Default.ResolveTempDirectory(subFolder: "Video", requireFreeSpace: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                videoDir = !string.IsNullOrWhiteSpace(localAppData)
+                    ? Path.Combine(localAppData, "AssetStudio", "Temp", "Video")
+                    : Path.Combine(Path.GetTempPath(), "AssetStudio", "Temp", "Video");
             }
 
-            return Path.Combine(Path.GetTempPath(), "AssetStudio", "Temp");
+            TryEnsureOwnedTempMarkerSafe(videoDir);
+            return videoDir;
+        }
+
+        private static void TryEnsureOwnedTempMarkerSafe(string directory)
+        {
+            try
+            {
+                string normalized = StoragePathProtection.NormalizeFullPath(directory);
+                if (!StoragePathProtection.IsFileSystemRoot(normalized)
+                    && !StoragePathProtection.IsProtectedPath(normalized, TempStorageRouter.Default.GetProtectedRoots())
+                    && !StoragePathProtection.HasReparsePointInChain(normalized, normalized))
+                {
+                    StoragePathProtection.WriteOwnershipMarker(normalized, "temp");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            {
+                Logger.Debug($"Skipped video temp ownership marker at '{directory}': {ex.Message}");
+            }
         }
 
         public static string SanitizeExtension(string? extension, string fallback = ".mp4")
@@ -2300,9 +2424,10 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 // Stream-extract with 1 MiB chunks and responsive cancellation.
+                TempStorageRouter.Default.EnsureSpaceOrSpillover(tempDirectory, expectedSize, "Video", out var effectiveTempDir, out _);
                 var safeName = SanitizeFileNamePart(exportBaseName);
                 var prefix = $"{TempVideoFilePrefix}{safeName}_{pathId.ToString(CultureInfo.InvariantCulture)}_";
-                var tempPath = MediaTempFiles.CreateUniquePath(tempDirectory, prefix, ext);
+                var tempPath = MediaTempFiles.CreateUniquePath(effectiveTempDir, prefix, ext);
                 MediaTempFiles.TrackTempPath(tempPath);
 
                 try
@@ -2336,9 +2461,10 @@ namespace AssetStudio.Avalonia.Services
                 return null;
             }
 
+            TempStorageRouter.Default.EnsureSpaceOrSpillover(tempDirectory, rawVideoBytes.LongLength, "Video", out var effectiveRawTempDir, out _);
             var rawSafeName = SanitizeFileNamePart(exportBaseName);
             var rawPrefix = $"{TempVideoFilePrefix}{rawSafeName}_{pathId.ToString(CultureInfo.InvariantCulture)}_";
-            var rawTempPath = MediaTempFiles.CreateUniquePath(tempDirectory, rawPrefix, ext);
+            var rawTempPath = MediaTempFiles.CreateUniquePath(effectiveRawTempDir, rawPrefix, ext);
             MediaTempFiles.TrackTempPath(rawTempPath);
             try
             {
@@ -2750,7 +2876,7 @@ namespace AssetStudio.Avalonia.Services
         public static Task CleanupStaleTempVideoFilesInBackground(string? tempDirectory = null, TimeSpan? minAge = null)
         {
             var dir = !string.IsNullOrWhiteSpace(tempDirectory) ? tempDirectory : GetDefaultTempDirectory();
-            var threshold = minAge ?? TimeSpan.FromMinutes(15);
+            var threshold = minAge ?? TempStorageRouter.Default.GetCurrentOptions().StaleTempMinAge;
 
             return Task.Run(() =>
             {
@@ -2761,26 +2887,52 @@ namespace AssetStudio.Avalonia.Services
                         return;
                     }
 
-                    var cutoffUtc = DateTime.UtcNow - threshold;
-                    foreach (var file in Directory.EnumerateFiles(dir, TempVideoFilePrefix + "*"))
+                    string cleanupRoot = dir;
+                    if (!StoragePathProtection.HasValidOwnershipMarker(cleanupRoot))
                     {
-                        try
+                        string? parent = Path.GetDirectoryName(cleanupRoot);
+                        if (!string.IsNullOrWhiteSpace(parent)
+                            && string.Equals(Path.GetFileName(cleanupRoot), "Video", StringComparison.OrdinalIgnoreCase)
+                            && StoragePathProtection.HasValidOwnershipMarker(parent))
                         {
-                            var info = new FileInfo(file);
-                            if (info.Exists && info.LastWriteTimeUtc < cutoffUtc)
+                            TryEnsureOwnedTempMarkerSafe(cleanupRoot);
+                        }
+                    }
+
+                    var policy = new StorageCleanupPolicy
+                    {
+                        CleanOrphanTempFiles = true,
+                        CleanAbandonedWorkspaces = false,
+                        CleanExpiredCheckpoints = false,
+                        CleanCorruptSidecars = false,
+                        StaleTempMinAge = threshold
+                    };
+
+                    StorageCleanupReport report = SafeStorageCleaner.CleanOwnedDirectory(
+                        cleanupRoot,
+                        policy,
+                        additionalProtectedRoots: TempStorageRouter.Default.GetProtectedRoots(),
+                        isPathActive: IsTempPathActive,
+                        onReclaimedAndInvalid: static (reclaimed, invalid) =>
+                        {
+                            if (reclaimed > 0L)
                             {
-                                MediaTempFiles.TryDeleteNow(file);
+                                CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Video, bytes: reclaimed);
                             }
-                        }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-                        {
-                            Logger.Warning($"Failed to clean up stale video preview temp file: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-                        }
+                            if (invalid > 0L)
+                            {
+                                CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Video, count: invalid);
+                            }
+                        });
+
+                    if (report.DeletedFiles > 0)
+                    {
+                        Logger.Debug($"Video preview cleanup removed {report.DeletedFiles} stale temp file(s) ({report.ReclaimedBytes} bytes) from '{cleanupRoot}'.");
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 {
-                    Logger.Warning($"Failed to enumerate stale video preview temp files: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    Logger.Warning($"Failed to clean stale video preview temp files: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
                 }
             });
         }

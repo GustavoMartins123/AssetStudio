@@ -1,15 +1,17 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Caching;
 
 /// <summary>
 /// Thread-safe single-flight cache that coalesces concurrent computations for identical keys,
-/// never poisons entries on fault or cancellation, and supports optional LRU eviction strictly
-/// by approximate byte budget without rejecting valid large entries.
+/// never poisons entries on fault or cancellation, and supports scan-resistant SLRU eviction
+/// strictly by approximate byte budget without rejecting valid large entries.
 /// </summary>
 internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
 {
@@ -17,11 +19,19 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
     private const int StatePublished = 1;
     private const int StateFaulted = 2;
     private const int StateRemoved = 3;
+    private const int VictimWindowSize = 8;
+    private const double ProbationBudgetRatio = 0.25;
 
     private readonly ConcurrentDictionary<TKey, Entry> _entries;
     private readonly long _maxApproximateBytes;
+    private readonly long _probationBudgetBytes;
+    private readonly long _protectedBudgetBytes;
     private readonly object _evictionLock = new();
+    private readonly LinkedList<Entry> _probation = new();
+    private readonly LinkedList<Entry> _protected = new();
 
+    private long _probationBytes;
+    private long _protectedBytes;
     private long _accessSequence;
     private long _approximateBytes;
     private long _hits;
@@ -38,6 +48,20 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
         }
 
         _maxApproximateBytes = maxApproximateBytes;
+        if (_maxApproximateBytes == 1L)
+        {
+            _probationBudgetBytes = 1L;
+            _protectedBudgetBytes = 0L;
+        }
+        else if (_maxApproximateBytes > 1L)
+        {
+            _probationBudgetBytes = Math.Clamp(
+                (long)Math.Round(_maxApproximateBytes * ProbationBudgetRatio),
+                1L,
+                _maxApproximateBytes - 1L);
+            _protectedBudgetBytes = _maxApproximateBytes - _probationBudgetBytes;
+        }
+
         _entries = comparer != null
             ? new ConcurrentDictionary<TKey, Entry>(comparer)
             : new ConcurrentDictionary<TKey, Entry>();
@@ -56,8 +80,7 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
     {
         if (_entries.TryGetValue(key, out Entry? entry) && Volatile.Read(ref entry.State) == StatePublished)
         {
-            Interlocked.Exchange(ref entry.LastAccessSequence, Interlocked.Increment(ref _accessSequence));
-            Interlocked.Increment(ref _hits);
+            RecordHit(entry);
             value = entry.Lazy.Value;
             return true;
         }
@@ -101,8 +124,7 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
                 int state = Volatile.Read(ref existing.State);
                 if (state == StatePublished)
                 {
-                    Interlocked.Exchange(ref existing.LastAccessSequence, Interlocked.Increment(ref _accessSequence));
-                    Interlocked.Increment(ref _hits);
+                    RecordHit(existing);
                     wasCacheHit = true;
                     wasCoalesced = false;
                     return existing.Lazy.Value;
@@ -154,11 +176,15 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
             }
 
             Interlocked.Increment(ref _misses);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Shader);
+            long buildStart = Stopwatch.GetTimestamp();
             TValue value;
-            bool shouldEvict = false;
             try
             {
                 value = created.Lazy.Value;
+                double rebuildMs = Stopwatch.GetElapsedTime(buildStart).TotalMilliseconds;
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Shader, rebuildMs: rebuildMs);
+
                 if (!Volatile.Read(ref shouldCache))
                 {
                     Interlocked.CompareExchange(ref created.State, StateRemoved, StatePending);
@@ -167,12 +193,32 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
                 else
                 {
                     Interlocked.Exchange(ref created.LastAccessSequence, Interlocked.Increment(ref _accessSequence));
+                    Interlocked.Increment(ref created.AccessCount);
                     if (Interlocked.CompareExchange(ref created.State, StatePublished, StatePending) == StatePending)
                     {
-                        long totalBytes = created.ApproximateBytes > 0L
-                            ? Interlocked.Add(ref _approximateBytes, created.ApproximateBytes)
+                        long entryBytes = created.ApproximateBytes;
+                        long totalBytes = entryBytes > 0L
+                            ? Interlocked.Add(ref _approximateBytes, entryBytes)
                             : Interlocked.Read(ref _approximateBytes);
-                        shouldEvict = _maxApproximateBytes > 0L && totalBytes > _maxApproximateBytes;
+                        if (entryBytes > 0L)
+                        {
+                            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: entryBytes);
+                        }
+
+                        lock (_evictionLock)
+                        {
+                            if (Volatile.Read(ref created.State) == StatePublished && created.SlruNode == null)
+                            {
+                                created.InProtected = false;
+                                created.SlruNode = _probation.AddFirst(created);
+                                _probationBytes += entryBytes;
+                            }
+
+                            if (_maxApproximateBytes > 0L && totalBytes > _maxApproximateBytes)
+                            {
+                                EvictToBudgetLocked(_maxApproximateBytes, created);
+                            }
+                        }
                     }
                 }
             }
@@ -184,14 +230,78 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
                 throw;
             }
 
-            if (shouldEvict)
-            {
-                EvictLeastRecentlyUsed(created);
-            }
-
             wasCacheHit = false;
             wasCoalesced = false;
             return value;
+        }
+    }
+
+    internal long TrimToFraction(double retainFraction)
+    {
+        if (double.IsNaN(retainFraction))
+        {
+            throw new ArgumentOutOfRangeException(nameof(retainFraction), "Retain fraction must not be NaN.");
+        }
+
+        double clamped = Math.Clamp(retainFraction, 0.0, 1.0);
+        if (clamped >= 1.0)
+        {
+            return 0L;
+        }
+
+        if (clamped <= 0.0)
+        {
+            long reclaimed = 0L;
+            foreach (var pair in _entries)
+            {
+                Entry entry = pair.Value;
+                if (RemoveExact(pair.Key, entry))
+                {
+                    lock (_evictionLock)
+                    {
+                        UnlinkEntryLocked(entry);
+                    }
+                    if (Volatile.Read(ref entry.State) == StatePublished)
+                    {
+                        reclaimed += entry.ApproximateBytes;
+                    }
+                    ReleaseAccounting(entry, countAsEviction: false);
+                }
+            }
+            return reclaimed;
+        }
+
+        lock (_evictionLock)
+        {
+            long currentBytes = Math.Max(0L, Interlocked.Read(ref _approximateBytes));
+            long targetBytes = (long)Math.Floor(currentBytes * clamped);
+            int targetCount = (int)Math.Floor((_probation.Count + _protected.Count) * clamped);
+            long reclaimed = 0L;
+
+            while ((_probation.Count + _protected.Count > targetCount || Interlocked.Read(ref _approximateBytes) > targetBytes)
+                   && (_probation.Count > 0 || _protected.Count > 0))
+            {
+                Entry? victim = SelectVictimLocked(_probation, protectedEntry: null)
+                                ?? SelectVictimLocked(_protected, protectedEntry: null);
+                if (victim == null)
+                {
+                    break;
+                }
+
+                long victimBytes = victim.ApproximateBytes;
+                UnlinkEntryLocked(victim);
+                if (RemoveExact(victim.Key, victim))
+                {
+                    ReleaseAccounting(victim, countAsEviction: true);
+                    reclaimed += victimBytes;
+                }
+                else
+                {
+                    ReleaseAccounting(victim, countAsEviction: false);
+                }
+            }
+
+            return reclaimed;
         }
     }
 
@@ -202,46 +312,179 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
             Entry entry = pair.Value;
             if (RemoveExact(pair.Key, entry))
             {
+                lock (_evictionLock)
+                {
+                    UnlinkEntryLocked(entry);
+                }
                 ReleaseAccounting(entry, countAsEviction: false);
             }
         }
     }
 
-    private void EvictLeastRecentlyUsed(Entry protectedEntry)
+    private void RecordHit(Entry entry)
     {
+        Interlocked.Increment(ref _hits);
+        CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Shader);
+        if (Volatile.Read(ref entry.IsProtectedHead) && Volatile.Read(ref entry.State) == StatePublished)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref entry.LastAccessSequence, Interlocked.Increment(ref _accessSequence));
+        int count = Interlocked.Increment(ref entry.AccessCount);
+
         lock (_evictionLock)
         {
-            if (Interlocked.Read(ref _approximateBytes) <= _maxApproximateBytes)
+            if (entry.SlruNode == null || Volatile.Read(ref entry.State) != StatePublished)
             {
                 return;
             }
 
-            var candidates = new List<(Entry Entry, long Sequence)>();
-            foreach (var pair in _entries)
+            bool canProtect = _maxApproximateBytes == 0L || _protectedBudgetBytes > 0L;
+            if (!entry.InProtected)
             {
-                Entry candidate = pair.Value;
-                if (!ReferenceEquals(candidate, protectedEntry) && Volatile.Read(ref candidate.State) == StatePublished)
+                if (canProtect && count >= 2)
                 {
-                    candidates.Add((candidate, Interlocked.Read(ref candidate.LastAccessSequence)));
+                    _probation.Remove(entry.SlruNode);
+                    _probationBytes = Math.Max(0L, _probationBytes - entry.ApproximateBytes);
+                    entry.InProtected = true;
+                    MoveToProtectedHeadLocked(entry, entry.SlruNode);
+                    _protectedBytes += entry.ApproximateBytes;
+                    DemoteProtectedOverflowLocked();
+                }
+                else if (!ReferenceEquals(_probation.First, entry.SlruNode))
+                {
+                    _probation.Remove(entry.SlruNode);
+                    _probation.AddFirst(entry.SlruNode);
                 }
             }
-
-            if (candidates.Count == 0)
+            else
             {
-                return;
-            }
-
-            candidates.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
-
-            for (int i = 0; i < candidates.Count && Interlocked.Read(ref _approximateBytes) > _maxApproximateBytes; i++)
-            {
-                Entry candidate = candidates[i].Entry;
-                if (RemoveExact(candidate.Key, candidate))
-                {
-                    ReleaseAccounting(candidate, countAsEviction: true);
-                }
+                MoveToProtectedHeadLocked(entry, entry.SlruNode);
             }
         }
+    }
+
+    private void MoveToProtectedHeadLocked(Entry entry, LinkedListNode<Entry> node)
+    {
+        if (_protected.First is { } currentHead)
+        {
+            if (ReferenceEquals(currentHead, node))
+            {
+                Volatile.Write(ref entry.IsProtectedHead, true);
+                return;
+            }
+
+            Volatile.Write(ref currentHead.Value.LastAccessSequence, Interlocked.Increment(ref _accessSequence));
+            Volatile.Write(ref currentHead.Value.IsProtectedHead, false);
+        }
+
+        if (node.List != null)
+        {
+            node.List.Remove(node);
+        }
+
+        _protected.AddFirst(node);
+        Volatile.Write(ref entry.IsProtectedHead, true);
+    }
+
+    private void DemoteProtectedOverflowLocked()
+    {
+        if (_maxApproximateBytes <= 0L)
+        {
+            return;
+        }
+
+        while (_protectedBytes > _protectedBudgetBytes && _protected.Last is { } demoteNode)
+        {
+            Entry demoted = demoteNode.Value;
+            _protected.RemoveLast();
+            _protectedBytes = Math.Max(0L, _protectedBytes - demoted.ApproximateBytes);
+            Volatile.Write(ref demoted.IsProtectedHead, false);
+            demoted.InProtected = false;
+            _probation.AddFirst(demoteNode);
+            _probationBytes += demoted.ApproximateBytes;
+        }
+    }
+
+    private void EvictToBudgetLocked(long targetBytes, Entry protectedEntry)
+    {
+        while (Interlocked.Read(ref _approximateBytes) > targetBytes)
+        {
+            Entry? victim = SelectVictimLocked(_probation, protectedEntry)
+                            ?? SelectVictimLocked(_protected, protectedEntry);
+            if (victim == null)
+            {
+                return;
+            }
+
+            UnlinkEntryLocked(victim);
+            if (RemoveExact(victim.Key, victim))
+            {
+                ReleaseAccounting(victim, countAsEviction: true);
+            }
+            else
+            {
+                ReleaseAccounting(victim, countAsEviction: false);
+            }
+        }
+    }
+
+    private static Entry? SelectVictimLocked(LinkedList<Entry> segment, Entry? protectedEntry)
+    {
+        Entry? best = null;
+        double bestScore = double.MaxValue;
+        long bestSeq = long.MaxValue;
+        int inspected = 0;
+
+        for (LinkedListNode<Entry>? node = segment.Last; node != null && inspected < VictimWindowSize; node = node.Previous)
+        {
+            Entry candidate = node.Value;
+            if (ReferenceEquals(candidate, protectedEntry) || Volatile.Read(ref candidate.State) != StatePublished)
+            {
+                continue;
+            }
+
+            double frequency = Math.Max(1, Volatile.Read(ref candidate.AccessCount));
+            double sizeFactor = 1.0 + (Math.Log2(Math.Max(2L, candidate.ApproximateBytes)) * 0.05);
+            double recencyFactor = 1.0 + (inspected * 0.15);
+            double score = (frequency * recencyFactor) / sizeFactor;
+            long seq = Interlocked.Read(ref candidate.LastAccessSequence);
+
+            if (best == null || score < bestScore || (score == bestScore && seq < bestSeq))
+            {
+                best = candidate;
+                bestScore = score;
+                bestSeq = seq;
+            }
+
+            inspected++;
+        }
+
+        return best;
+    }
+
+    private void UnlinkEntryLocked(Entry entry)
+    {
+        LinkedListNode<Entry>? node = entry.SlruNode;
+        if (node == null)
+        {
+            return;
+        }
+
+        if (entry.InProtected)
+        {
+            Volatile.Write(ref entry.IsProtectedHead, false);
+            _protected.Remove(node);
+            _protectedBytes = Math.Max(0L, _protectedBytes - entry.ApproximateBytes);
+        }
+        else
+        {
+            _probation.Remove(node);
+            _probationBytes = Math.Max(0L, _probationBytes - entry.ApproximateBytes);
+        }
+
+        entry.SlruNode = null;
     }
 
     private bool RemoveExact(TKey key, Entry entry) =>
@@ -252,13 +495,16 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
         int previous = Interlocked.Exchange(ref entry.State, StateRemoved);
         if (previous == StatePublished)
         {
-            if (entry.ApproximateBytes > 0L)
+            long entryBytes = entry.ApproximateBytes;
+            if (entryBytes > 0L)
             {
-                Interlocked.Add(ref _approximateBytes, -entry.ApproximateBytes);
+                Interlocked.Add(ref _approximateBytes, -entryBytes);
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: -entryBytes);
             }
             if (countAsEviction)
             {
                 Interlocked.Increment(ref _evictions);
+                CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Shader, reclaimedBytes: entryBytes);
             }
         }
     }
@@ -269,6 +515,10 @@ internal sealed class SingleFlightCache<TKey, TValue> where TKey : notnull
         internal readonly Lazy<TValue> Lazy = lazy;
         internal long ApproximateBytes;
         internal long LastAccessSequence;
+        internal int AccessCount;
         internal int State = StatePending;
+        internal bool InProtected;
+        internal bool IsProtectedHead;
+        internal LinkedListNode<Entry>? SlruNode;
     }
 }

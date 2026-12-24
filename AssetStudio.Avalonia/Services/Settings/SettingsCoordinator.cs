@@ -10,6 +10,7 @@ using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.ProjectStorage;
+using AssetStudio.Storage;
 
 namespace AssetStudio.Avalonia.Services.Settings;
 
@@ -28,25 +29,41 @@ public sealed class SettingsCoordinator
 
     public AppSettings LoadSettings(ProjectLaunchContext? projectContext = null, ProjectManagerStore? store = null)
     {
+        AppSettings loaded;
         try
         {
-            if (projectContext != null)
-            {
-                return projectContext.Store.LoadProjectSettings(projectContext.Project);
-            }
-
-            return ResolveStore(store).LoadGlobalSettings();
+            loaded = projectContext != null
+                ? projectContext.Store.LoadProjectSettings(projectContext.Project)
+                : ResolveStore(store).LoadGlobalSettings();
         }
         catch (Exception ex)
         {
             Logger.Warning($"Failed to load settings, using defaults: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-            return new AppSettings();
+            loaded = new AppSettings();
         }
+
+        ApplyStorageSettings(loaded);
+        return loaded;
     }
 
     public AppSettings EnsureMigratedGlobalSettings(ProjectManagerStore? store = null)
     {
-        return ResolveStore(store).LoadGlobalSettings();
+        AppSettings loaded = ResolveStore(store).LoadGlobalSettings();
+        ApplyStorageSettings(loaded);
+        return loaded;
+    }
+
+    public static void ApplyStorageSettings(AppSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        try
+        {
+            TempStorageRouter.Default.Configure(settings.ToStorageBudgetOptions());
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to apply storage configuration from settings: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
     }
 
     public void SaveSettings(
@@ -75,6 +92,7 @@ public sealed class SettingsCoordinator
                 settings.LastUpdateCheckUtc = latestGlobal.LastUpdateCheckUtc;
                 activeStore.SaveGlobalSettings(settings);
             }
+            ApplyStorageSettings(settings);
         }
         catch (Exception ex)
         {

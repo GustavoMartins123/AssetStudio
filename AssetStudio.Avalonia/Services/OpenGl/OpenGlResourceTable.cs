@@ -147,11 +147,16 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 }
             }
 
+            HashSet<uint>? countedPrograms = null;
             foreach (var pipeline in _graphicsPipelines.Values)
             {
                 if (pipeline.ProgramBytes > 0L)
                 {
-                    breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, pipeline.ProgramBytes);
+                    uint programId = pipeline.EffectiveProgram;
+                    if (programId == 0u || (countedPrograms ??= new HashSet<uint>()).Add(programId))
+                    {
+                        breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, pipeline.ProgramBytes);
+                    }
                 }
             }
 
@@ -161,7 +166,20 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 {
                     if (variant.ProgramBytes > 0L)
                     {
-                        breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, variant.ProgramBytes);
+                        uint programId = variant.EffectiveProgram;
+                        if (programId == 0u || (countedPrograms ??= new HashSet<uint>()).Add(programId))
+                        {
+                            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, variant.ProgramBytes);
+                        }
+                    }
+                }
+
+                if (computePipeline.LastVariant is { ProgramBytes: > 0L } lastVariant)
+                {
+                    uint programId = lastVariant.EffectiveProgram;
+                    if (programId == 0u || (countedPrograms ??= new HashSet<uint>()).Add(programId))
+                    {
+                        breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, lastVariant.ProgramBytes);
                     }
                 }
             }

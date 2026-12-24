@@ -6,6 +6,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
@@ -16,6 +17,7 @@ internal sealed class EphemeralBundleStore : IDisposable
     internal const int StandaloneFileStreamAssetsLruFloor = 3;
 
     internal readonly record struct ResourceRegistration(BinaryReader Reader, string?[] Keys);
+    private readonly record struct FailedDiskFingerprint(bool Exists, long Length, long LastWriteTimeUtcTicks);
 
     internal sealed class CachedBundleEntry : IDisposable
     {
@@ -29,6 +31,8 @@ internal sealed class EphemeralBundleStore : IDisposable
         public bool IsStandaloneFileStreamAssets { get; set; }
         public long EstimatedMemoryBytes { get; set; }
         public long LastAccessTick;
+        public int AccessCount;
+        public bool InProtected;
         public LinkedListNode<CachedBundleEntry>? LruNode { get; set; }
 
         public void Dispose()
@@ -101,9 +105,11 @@ internal sealed class EphemeralBundleStore : IDisposable
     private readonly Dictionary<string, List<CachedBundleEntry>> _bundlesByFileName = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedBundleEntry> _bundlesByDiskPathFast = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedBundleEntry[]> _bundlesByFileNameFast = new(StringComparer.OrdinalIgnoreCase);
-    private readonly LinkedList<CachedBundleEntry> _lruList = new();
+    private readonly LinkedList<CachedBundleEntry> _probationList = new();
+    private readonly LinkedList<CachedBundleEntry> _protectedList = new();
     private readonly Dictionary<string, TaskCompletionSource<object?>> _inFlightOpens = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FailedDiskFingerprint> _failedDiskFingerprints = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _protectedBundlePaths = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _protectedBundleLeafNames = new(StringComparer.OrdinalIgnoreCase);
 
@@ -134,6 +140,7 @@ internal sealed class EphemeralBundleStore : IDisposable
     }
 
     public bool IsDisposed => _disposed;
+    private bool UseSlru => _maxOpenBundles >= 4;
     public int OpenBundleCount => Volatile.Read(ref _openBundleCount);
     public long OpenBundleEstimatedBytes => Volatile.Read(ref _openBundleEstimatedBytes);
     public long OpenByteCapUsedBytes => Volatile.Read(ref _openByteCapUsedBytes);
@@ -262,7 +269,14 @@ internal sealed class EphemeralBundleStore : IDisposable
             lock (_bundleTableLock)
             {
                 int count = 0;
-                for (var node = _lruList.First; node != null; node = node.Next)
+                for (var node = _protectedList.First; node != null; node = node.Next)
+                {
+                    if (node.Value.IsStandaloneFileStreamAssets)
+                    {
+                        count++;
+                    }
+                }
+                for (var node = _probationList.First; node != null; node = node.Next)
                 {
                     if (node.Value.IsStandaloneFileStreamAssets)
                     {
@@ -278,7 +292,37 @@ internal sealed class EphemeralBundleStore : IDisposable
     {
         lock (_bundleTableLock)
         {
-            return _failedDiskPaths.Contains(fullPath);
+            if (!_failedDiskPaths.Contains(fullPath))
+            {
+                return false;
+            }
+
+            if (_failedDiskFingerprints.TryGetValue(fullPath, out var recorded)
+                && CaptureDiskFingerprint(fullPath) != recorded)
+            {
+                _failedDiskPaths.Remove(fullPath);
+                _failedDiskFingerprints.Remove(fullPath);
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    private static FailedDiskFingerprint CaptureDiskFingerprint(string fullPath)
+    {
+        try
+        {
+            var info = new FileInfo(fullPath);
+            if (!info.Exists)
+            {
+                return new FailedDiskFingerprint(false, 0L, 0L);
+            }
+            return new FailedDiskFingerprint(true, info.Length, info.LastWriteTimeUtc.Ticks);
+        }
+        catch
+        {
+            return new FailedDiskFingerprint(false, -1L, -1L);
         }
     }
 
@@ -407,12 +451,21 @@ internal sealed class EphemeralBundleStore : IDisposable
 
                 lock (_bundleTableLock)
                 {
-                    if (_disposed || _lruList.Count == 0)
+                    if (_disposed || (_probationList.Count == 0 && _protectedList.Count == 0))
                     {
                         return 0;
                     }
 
-                    for (var node = _lruList.First; node != null; node = node.Next)
+                    for (var node = _protectedList.First; node != null; node = node.Next)
+                    {
+                        if (node.Value.IsStandaloneFileStreamAssets && !IsProtectedLocked(node.Value))
+                        {
+                            evictedEntries ??= new List<CachedBundleEntry>(4);
+                            evictedEntries.Add(node.Value);
+                        }
+                    }
+
+                    for (var node = _probationList.First; node != null; node = node.Next)
                     {
                         if (node.Value.IsStandaloneFileStreamAssets && !IsProtectedLocked(node.Value))
                         {
@@ -430,15 +483,14 @@ internal sealed class EphemeralBundleStore : IDisposable
                     for (int i = 0; i < releasedStandaloneCount; i++)
                     {
                         var victim = evictedEntries[i];
-                        if (victim.LruNode != null)
-                        {
-                            _lruList.Remove(victim.LruNode);
-                        }
+                        RemoveEntryFromSlruLocked(victim);
                         _bundlesByDiskPath.Remove(victim.FullDiskPath);
                         _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                         UnregisterFileNameMappingsLocked(victim);
                         Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
                         Interlocked.Increment(ref _totalEvictedBundleCount);
+                        CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Scene3D, reclaimedBytes: victim.EstimatedMemoryBytes);
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -victim.EstimatedMemoryBytes);
                     }
 
                     RebuildActiveManagerAfterEvictionLocked(evictedEntries, out oldManagerStreams);
@@ -467,6 +519,7 @@ internal sealed class EphemeralBundleStore : IDisposable
         if (!_disposed && _bundlesByDiskPathFast.TryGetValue(fullPath, out var fastExisting))
         {
             TouchLruLockFree(fastExisting);
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Scene3D);
             return fastExisting;
         }
 
@@ -479,14 +532,26 @@ internal sealed class EphemeralBundleStore : IDisposable
 
             lock (_bundleTableLock)
             {
-                if (_disposed || _failedDiskPaths.Contains(fullPath))
+                if (_disposed)
                 {
                     return null;
+                }
+
+                if (_failedDiskPaths.Contains(fullPath))
+                {
+                    if (!_failedDiskFingerprints.TryGetValue(fullPath, out var recordedFailure)
+                        || CaptureDiskFingerprint(fullPath) == recordedFailure)
+                    {
+                        return null;
+                    }
+                    _failedDiskPaths.Remove(fullPath);
+                    _failedDiskFingerprints.Remove(fullPath);
                 }
 
                 if (_bundlesByDiskPath.TryGetValue(fullPath, out var existing))
                 {
                     TouchLruLocked(existing);
+                    CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Scene3D);
                     return existing;
                 }
 
@@ -505,6 +570,7 @@ internal sealed class EphemeralBundleStore : IDisposable
                 continue;
             }
 
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Scene3D);
             CachedBundleEntry? openedEntry = null;
             bool failed = false;
             try
@@ -535,6 +601,8 @@ internal sealed class EphemeralBundleStore : IDisposable
                             }
                             else if (openedEntry != null && openedEntry.SerializedFiles.Count > 0)
                             {
+                                _failedDiskPaths.Remove(fullPath);
+                                _failedDiskFingerprints.Remove(fullPath);
                                 AttachOpenedEntryLocked(activeManager, openedEntry);
                             }
                             else
@@ -544,6 +612,7 @@ internal sealed class EphemeralBundleStore : IDisposable
                                 if (failed)
                                 {
                                     _failedDiskPaths.Add(fullPath);
+                                    _failedDiskFingerprints[fullPath] = CaptureDiskFingerprint(fullPath);
                                 }
                             }
                         }
@@ -552,6 +621,7 @@ internal sealed class EphemeralBundleStore : IDisposable
                             entryToDispose = openedEntry;
                             openedEntry = null;
                             _failedDiskPaths.Add(fullPath);
+                            _failedDiskFingerprints[fullPath] = CaptureDiskFingerprint(fullPath);
                             throw;
                         }
                         finally
@@ -846,12 +916,15 @@ internal sealed class EphemeralBundleStore : IDisposable
                         entriesToDispose = new List<CachedBundleEntry>(_bundlesByDiskPath.Values);
                     }
 
+                    long releasedBytes = Volatile.Read(ref _openBundleEstimatedBytes);
                     _bundlesByDiskPath.Clear();
                     _bundlesByFileName.Clear();
                     _bundlesByDiskPathFast.Clear();
                     _bundlesByFileNameFast.Clear();
-                    _lruList.Clear();
+                    _probationList.Clear();
+                    _protectedList.Clear();
                     _failedDiskPaths.Clear();
+                    _failedDiskFingerprints.Clear();
                     _protectedBundlePaths.Clear();
                     _protectedBundleLeafNames.Clear();
                     if (_inFlightOpens.Count > 0)
@@ -863,6 +936,10 @@ internal sealed class EphemeralBundleStore : IDisposable
                     Volatile.Write(ref _protectedOpenBundleCount, 0);
                     Volatile.Write(ref _openBundleEstimatedBytes, 0);
                     Volatile.Write(ref _openByteCapUsedBytes, 0);
+                    if (releasedBytes > 0L)
+                    {
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -releasedBytes);
+                    }
                 }
 
                 onDisposingUnderWriteLock?.Invoke();
@@ -1171,14 +1248,36 @@ internal sealed class EphemeralBundleStore : IDisposable
 
         entry.EstimatedMemoryBytes = EstimateBundleEntryMemoryBytes(entry);
         Volatile.Write(ref entry.LastAccessTick, Interlocked.Increment(ref _lruClock));
-        entry.LruNode = _lruList.AddFirst(entry);
+        Volatile.Write(ref entry.AccessCount, 1);
+        entry.InProtected = false;
+        entry.LruNode = _probationList.AddFirst(entry);
         _bundlesByDiskPath[entry.FullDiskPath] = entry;
         _bundlesByDiskPathFast[entry.FullDiskPath] = entry;
         Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
         RecalculateProtectedOpenCountLocked();
         Interlocked.Add(ref _openBundleEstimatedBytes, entry.EstimatedMemoryBytes);
+        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: entry.EstimatedMemoryBytes);
         Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
         Interlocked.Increment(ref _totalBundleOpenCount);
+    }
+
+    private void RemoveEntryFromSlruLocked(CachedBundleEntry entry)
+    {
+        if (entry.LruNode == null)
+        {
+            return;
+        }
+
+        if (entry.InProtected)
+        {
+            _protectedList.Remove(entry.LruNode);
+        }
+        else
+        {
+            _probationList.Remove(entry.LruNode);
+        }
+
+        entry.LruNode = null;
     }
 
     private long ComputeByteCapUsedLocked()
@@ -1188,7 +1287,14 @@ internal sealed class EphemeralBundleStore : IDisposable
         // files do not thrash-evict on consecutive opens.
         int exemptedStandalone = 0;
         long total = 0;
-        for (var node = _lruList.First; node != null; node = node.Next)
+        AccumulateByteCapUsed(_protectedList, ref exemptedStandalone, ref total);
+        AccumulateByteCapUsed(_probationList, ref exemptedStandalone, ref total);
+        return total;
+    }
+
+    private void AccumulateByteCapUsed(LinkedList<CachedBundleEntry> segment, ref int exemptedStandalone, ref long total)
+    {
+        for (var node = segment.First; node != null; node = node.Next)
         {
             var entry = node.Value;
             if (IsProtectedLocked(entry))
@@ -1202,41 +1308,52 @@ internal sealed class EphemeralBundleStore : IDisposable
             }
             total += entry.EstimatedMemoryBytes;
         }
-        return total;
     }
 
     private LinkedListNode<CachedBundleEntry>? FindOldestCountEvictableNodeLocked()
     {
-        for (var node = _lruList.Last; node != null; node = node.Previous)
-        {
-            if (!IsProtectedLocked(node.Value))
-            {
-                return node;
-            }
-        }
-
-        return null;
+        return FindOldestEvictableInSegment(_probationList, exempt: null)
+            ?? FindOldestEvictableInSegment(_protectedList, exempt: null);
     }
 
     private LinkedListNode<CachedBundleEntry>? FindOldestByteEvictableNodeLocked()
     {
         HashSet<CachedBundleEntry>? exempt = null;
-        int exemptedStandalone = 0;
-        for (var node = _lruList.First; node != null && exemptedStandalone < StandaloneFileStreamAssetsLruFloor; node = node.Next)
+        var standaloneCandidates = new List<CachedBundleEntry>();
+        void CollectStandalone(LinkedList<CachedBundleEntry> segment)
         {
-            if (IsProtectedLocked(node.Value))
+            for (var node = segment.First; node != null; node = node.Next)
             {
-                continue;
-            }
-            if (node.Value.IsStandaloneFileStreamAssets)
-            {
-                exempt ??= new HashSet<CachedBundleEntry>(ReferenceEqualityComparer.Instance);
-                exempt.Add(node.Value);
-                exemptedStandalone++;
+                if (!IsProtectedLocked(node.Value) && node.Value.IsStandaloneFileStreamAssets)
+                {
+                    standaloneCandidates.Add(node.Value);
+                }
             }
         }
 
-        for (var node = _lruList.Last; node != null; node = node.Previous)
+        CollectStandalone(_protectedList);
+        CollectStandalone(_probationList);
+        if (standaloneCandidates.Count > 0)
+        {
+            standaloneCandidates.Sort(static (a, b) =>
+                Volatile.Read(ref b.LastAccessTick).CompareTo(Volatile.Read(ref a.LastAccessTick)));
+            int exemptCount = Math.Min(StandaloneFileStreamAssetsLruFloor, standaloneCandidates.Count);
+            exempt = new HashSet<CachedBundleEntry>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < exemptCount; i++)
+            {
+                exempt.Add(standaloneCandidates[i]);
+            }
+        }
+
+        return FindOldestEvictableInSegment(_probationList, exempt)
+            ?? FindOldestEvictableInSegment(_protectedList, exempt);
+    }
+
+    private LinkedListNode<CachedBundleEntry>? FindOldestEvictableInSegment(
+        LinkedList<CachedBundleEntry> segment,
+        HashSet<CachedBundleEntry>? exempt)
+    {
+        for (var node = segment.Last; node != null; node = node.Previous)
         {
             if (!IsProtectedLocked(node.Value) && (exempt == null || !exempt.Contains(node.Value)))
             {
@@ -1337,38 +1454,161 @@ internal sealed class EphemeralBundleStore : IDisposable
 
     private void TouchLruLockFree(CachedBundleEntry entry)
     {
+        Interlocked.Increment(ref entry.AccessCount);
         Volatile.Write(ref entry.LastAccessTick, Interlocked.Increment(ref _lruClock));
     }
 
     private void TouchLruLocked(CachedBundleEntry entry)
     {
         TouchLruLockFree(entry);
-        if (entry.LruNode != null && !ReferenceEquals(_lruList.First, entry.LruNode))
+        if (entry.LruNode == null)
         {
-            _lruList.Remove(entry.LruNode);
-            _lruList.AddFirst(entry.LruNode);
+            return;
+        }
+
+        if (!entry.InProtected && Volatile.Read(ref entry.AccessCount) >= 2 && UseSlru)
+        {
+            _probationList.Remove(entry.LruNode);
+            entry.InProtected = true;
+            _protectedList.AddFirst(entry.LruNode);
+            DemoteProtectedOverflowLocked();
             Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+            return;
+        }
+
+        var list = entry.InProtected ? _protectedList : _probationList;
+        if (!ReferenceEquals(list.First, entry.LruNode))
+        {
+            list.Remove(entry.LruNode);
+            list.AddFirst(entry.LruNode);
+            Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+        }
+    }
+
+    private void DemoteProtectedOverflowLocked()
+    {
+        int protectedTargetCount = _maxOpenBundles <= 1
+            ? 0
+            : Math.Clamp((int)Math.Round(_maxOpenBundles * 0.75), 1, _maxOpenBundles - 1);
+        long protectedTargetBytes = _maxOpenBundleBytes <= 1
+            ? long.MaxValue
+            : Math.Max(1L, (long)Math.Round(_maxOpenBundleBytes * 0.75));
+        long protectedBytes = 0L;
+        int protectedCount = 0;
+
+        for (var node = _protectedList.First; node != null; node = node.Next)
+        {
+            if (IsProtectedLocked(node.Value))
+            {
+                continue;
+            }
+            protectedCount++;
+            protectedBytes += node.Value.EstimatedMemoryBytes;
+        }
+
+        for (var node = _protectedList.Last; node != null && (protectedCount > protectedTargetCount || (protectedCount > 1 && protectedBytes > protectedTargetBytes));)
+        {
+            var previous = node.Previous;
+            var candidate = node.Value;
+            if (!IsProtectedLocked(candidate))
+            {
+                _protectedList.Remove(node);
+                candidate.InProtected = false;
+                node = _probationList.AddFirst(candidate);
+                candidate.LruNode = node;
+                protectedCount--;
+                protectedBytes = Math.Max(0L, protectedBytes - candidate.EstimatedMemoryBytes);
+            }
+            node = previous;
         }
     }
 
     private void SyncLruOrderFromAccessTicksLocked()
     {
-        if (_lruList.Count <= 1)
+        int totalCount = _probationList.Count + _protectedList.Count;
+        if (totalCount <= 1)
         {
             return;
         }
 
-        var ordered = new List<CachedBundleEntry>(_lruList.Count);
-        for (var node = _lruList.First; node != null; node = node.Next)
+        var probation = new List<CachedBundleEntry>(totalCount);
+        var protectedEntries = new List<CachedBundleEntry>(totalCount);
+
+        void Collect(LinkedList<CachedBundleEntry> segment)
         {
-            ordered.Add(node.Value);
+            for (var node = segment.First; node != null; node = node.Next)
+            {
+                var entry = node.Value;
+                if (Volatile.Read(ref entry.AccessCount) >= 2 && UseSlru)
+                {
+                    protectedEntries.Add(entry);
+                }
+                else
+                {
+                    probation.Add(entry);
+                }
+            }
         }
 
-        ordered.Sort(static (a, b) => Volatile.Read(ref b.LastAccessTick).CompareTo(Volatile.Read(ref a.LastAccessTick)));
-        _lruList.Clear();
-        for (int i = 0; i < ordered.Count; i++)
+        Collect(_protectedList);
+        Collect(_probationList);
+
+        static int CompareByAccessDesc(CachedBundleEntry a, CachedBundleEntry b) =>
+            Volatile.Read(ref b.LastAccessTick).CompareTo(Volatile.Read(ref a.LastAccessTick));
+
+        protectedEntries.Sort(CompareByAccessDesc);
+        probation.Sort(CompareByAccessDesc);
+
+        int protectedTargetCount = _maxOpenBundles <= 1
+            ? 0
+            : Math.Clamp((int)Math.Round(_maxOpenBundles * 0.75), 1, _maxOpenBundles - 1);
+        long protectedTargetBytes = _maxOpenBundleBytes <= 1
+            ? long.MaxValue
+            : Math.Max(1L, (long)Math.Round(_maxOpenBundleBytes * 0.75));
+        long protectedBytes = 0L;
+        int keptProtected = 0;
+
+        for (int i = 0; i < protectedEntries.Count; i++)
         {
-            ordered[i].LruNode = _lruList.AddLast(ordered[i]);
+            var entry = protectedEntries[i];
+            if (IsProtectedLocked(entry))
+            {
+                keptProtected++;
+                continue;
+            }
+
+            if (keptProtected < protectedTargetCount && (protectedBytes + entry.EstimatedMemoryBytes <= protectedTargetBytes || keptProtected == 0))
+            {
+                protectedBytes += entry.EstimatedMemoryBytes;
+                keptProtected++;
+            }
+            else
+            {
+                probation.Add(entry);
+                protectedEntries.RemoveAt(i);
+                i--;
+            }
+        }
+
+        if (probation.Count > 1)
+        {
+            probation.Sort(CompareByAccessDesc);
+        }
+
+        _protectedList.Clear();
+        for (int i = 0; i < protectedEntries.Count; i++)
+        {
+            var entry = protectedEntries[i];
+            entry.InProtected = true;
+            entry.LruNode = _protectedList.AddLast(entry);
+        }
+
+        _probationList.Clear();
+        for (int i = 0; i < probation.Count; i++)
+        {
+            var entry = probation[i];
+            entry.InProtected = false;
+            entry.LruNode = _probationList.AddLast(entry);
         }
     }
 
@@ -1416,12 +1656,14 @@ internal sealed class EphemeralBundleStore : IDisposable
                             break;
                         }
                         var victim = victimNode.Value;
-                        _lruList.Remove(victimNode);
+                        RemoveEntryFromSlruLocked(victim);
                         _bundlesByDiskPath.Remove(victim.FullDiskPath);
                         _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                         UnregisterFileNameMappingsLocked(victim);
                         Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
                         Interlocked.Increment(ref _totalEvictedBundleCount);
+                        CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Scene3D, reclaimedBytes: victim.EstimatedMemoryBytes);
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -victim.EstimatedMemoryBytes);
                         evictedEntries ??= new List<CachedBundleEntry>(4);
                         evictedEntries.Add(victim);
                     }
@@ -1436,12 +1678,14 @@ internal sealed class EphemeralBundleStore : IDisposable
                             break;
                         }
                         var victim = victimNode.Value;
-                        _lruList.Remove(victimNode);
+                        RemoveEntryFromSlruLocked(victim);
                         _bundlesByDiskPath.Remove(victim.FullDiskPath);
                         _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                         UnregisterFileNameMappingsLocked(victim);
                         Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
                         Interlocked.Increment(ref _totalEvictedBundleCount);
+                        CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Scene3D, reclaimedBytes: victim.EstimatedMemoryBytes);
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -victim.EstimatedMemoryBytes);
                         evictedEntries ??= new List<CachedBundleEntry>(4);
                         evictedEntries.Add(victim);
                     }
@@ -1470,7 +1714,7 @@ internal sealed class EphemeralBundleStore : IDisposable
     private bool TryIncrementalEvictLocked(List<CachedBundleEntry> evictedEntries)
     {
         var activeManager = _activeManager;
-        if (activeManager == null || _lruList.Count == 0)
+        if (activeManager == null || (_probationList.Count == 0 && _protectedList.Count == 0))
         {
             return false;
         }
@@ -1524,46 +1768,54 @@ internal sealed class EphemeralBundleStore : IDisposable
         // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
         // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
         List<CachedBundleEntry>? wrapperEntries = null;
-        for (var node = _lruList.First; node != null; node = node.Next)
+        void CollectWrappers(LinkedList<CachedBundleEntry> segment)
         {
-            if (node.Value.UsesWrapperManagerResources && !IsProtectedLocked(node.Value))
+            for (var node = segment.First; node != null; node = node.Next)
             {
-                wrapperEntries ??= new List<CachedBundleEntry>();
-                wrapperEntries.Add(node.Value);
+                if (node.Value.UsesWrapperManagerResources && !IsProtectedLocked(node.Value))
+                {
+                    wrapperEntries ??= new List<CachedBundleEntry>();
+                    wrapperEntries.Add(node.Value);
+                }
             }
         }
+        CollectWrappers(_protectedList);
+        CollectWrappers(_probationList);
 
         if (wrapperEntries != null)
         {
             for (int i = 0; i < wrapperEntries.Count; i++)
             {
                 var wrapper = wrapperEntries[i];
-                if (wrapper.LruNode != null)
-                {
-                    _lruList.Remove(wrapper.LruNode);
-                }
+                RemoveEntryFromSlruLocked(wrapper);
                 _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
                 _bundlesByDiskPathFast.TryRemove(wrapper.FullDiskPath, out _);
                 UnregisterFileNameMappingsLocked(wrapper);
                 Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
                 Interlocked.Increment(ref _totalEvictedBundleCount);
+                CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Scene3D, reclaimedBytes: wrapper.EstimatedMemoryBytes);
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -wrapper.EstimatedMemoryBytes);
                 evictedEntries.Add(wrapper);
             }
         }
 
         var oldManager = _activeManager;
         bool hasRetainedProtectedWrapper = false;
-        for (var node = _lruList.First; node != null; node = node.Next)
+        bool HasWrapper(LinkedList<CachedBundleEntry> segment)
         {
-            if (node.Value.UsesWrapperManagerResources)
+            for (var node = segment.First; node != null; node = node.Next)
             {
-                hasRetainedProtectedWrapper = true;
-                break;
+                if (node.Value.UsesWrapperManagerResources)
+                {
+                    return true;
+                }
             }
+            return false;
         }
+        hasRetainedProtectedWrapper = HasWrapper(_protectedList) || HasWrapper(_probationList);
 
         AssetsManager? freshManager = null;
-        if (_lruList.Count == 0)
+        if (_probationList.Count == 0 && _protectedList.Count == 0)
         {
             SetActiveManager(null);
             Volatile.Write(ref _openBundleCount, 0);
@@ -1577,25 +1829,31 @@ internal sealed class EphemeralBundleStore : IDisposable
             long recalculatedBytes = 0;
             lock (freshManager.loadLock)
             {
-                for (var node = _lruList.First; node != null; node = node.Next)
+                void ReattachSegment(LinkedList<CachedBundleEntry> segment)
                 {
-                    var kept = node.Value;
-                    recalculatedBytes += kept.EstimatedMemoryBytes;
-                    for (int i = 0; i < kept.SerializedFiles.Count; i++)
+                    for (var node = segment.First; node != null; node = node.Next)
                     {
-                        var sf = kept.SerializedFiles[i];
-                        sf.ClearMaterializedObjects();
-                        sf.assetsManager = freshManager;
-                        freshManager.assetsFileList.Add(sf);
-                        IndexRelevantObjectsForShaderResolution(freshManager, sf);
-                    }
+                        var kept = node.Value;
+                        recalculatedBytes += kept.EstimatedMemoryBytes;
+                        for (int i = 0; i < kept.SerializedFiles.Count; i++)
+                        {
+                            var sf = kept.SerializedFiles[i];
+                            sf.ClearMaterializedObjects();
+                            sf.assetsManager = freshManager;
+                            freshManager.assetsFileList.Add(sf);
+                            IndexRelevantObjectsForShaderResolution(freshManager, sf);
+                        }
 
-                    for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
-                    {
-                        var reg = kept.ResourceRegistrations[i];
-                        freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+                        for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
+                        {
+                            var reg = kept.ResourceRegistrations[i];
+                            freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+                        }
                     }
                 }
+
+                ReattachSegment(_protectedList);
+                ReattachSegment(_probationList);
             }
 
             SetActiveManager(freshManager);
@@ -1690,25 +1948,30 @@ internal sealed class EphemeralBundleStore : IDisposable
             ? sf.originalPath
             : (sf.fullName ?? string.Empty);
 
-        for (int i = 0; i < objects.Count; i++)
-        {
-            var info = objects[i];
-            if (info == null || !IsShaderResolutionAssetClass(info.classID))
+        ephemeral.ProjectIndex.Arena.ExecuteWriteLocked(
+            (ProjectIndex: ephemeral.ProjectIndex, Objects: objects, SerializedFile: sf, EffectiveOriginalPath: effectiveOriginalPath),
+            static (_, state) =>
             {
-                continue;
-            }
+                for (int i = 0; i < state.Objects.Count; i++)
+                {
+                    var info = state.Objects[i];
+                    if (info == null || !IsShaderResolutionAssetClass(info.classID))
+                    {
+                        continue;
+                    }
 
-            ephemeral.ProjectIndex.AddRecord(
-                serializedFileName: sf.fileName,
-                originalPath: effectiveOriginalPath,
-                pathId: info.m_PathID,
-                name: string.Empty,
-                type: (ClassIDType)info.classID,
-                byteStart: info.byteStart,
-                byteSize: info.byteSize,
-                unityVersion: sf.unityVersion,
-                sourceFile: sf);
-        }
+                    state.ProjectIndex.AddRecord(
+                        serializedFileName: state.SerializedFile.fileName,
+                        originalPath: state.EffectiveOriginalPath,
+                        pathId: info.m_PathID,
+                        name: string.Empty,
+                        type: (ClassIDType)info.classID,
+                        byteStart: info.byteStart,
+                        byteSize: info.byteSize,
+                        unityVersion: state.SerializedFile.unityVersion,
+                        sourceFile: state.SerializedFile);
+                }
+            });
     }
 
     private static bool IsShaderResolutionAssetClass(int classId) => (ClassIDType)classId is

@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Shaders.Textures;
+using AssetStudio.Caching;
 using K4os.Compression.LZ4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -232,16 +233,30 @@ internal sealed class ShaderPreviewSceneCache
         ShaderPreviewTextureDimension.TextureCubeArray
     ];
 
+    private sealed class SlruEntry<T>(T value)
+    {
+        public T Value = value;
+        public int AccessCount;
+        public bool InProtected;
+        public LinkedListNode<SlruEntry<T>>? ListNode;
+    }
+
     private sealed class CacheState
     {
+        private const double ProbationRatio = 0.25;
+
         public readonly object ReaderLock = new();
-        public readonly Dictionary<ReaderCacheKey, LinkedListNode<ReaderEntry>> Readers = new();
-        public readonly LinkedList<ReaderEntry> ReaderLru = new();
+        public readonly Dictionary<ReaderCacheKey, SlruEntry<ReaderEntry>> Readers = new();
+        public readonly LinkedList<SlruEntry<ReaderEntry>> ReaderProbation = new();
+        public readonly LinkedList<SlruEntry<ReaderEntry>> ReaderProtected = new();
         public readonly ConcurrentDictionary<ReaderCacheKey, Lazy<ShaderPreviewReader>> InFlightReaders = new();
         public readonly ConcurrentDictionary<(string FileKey, long PathId), byte> VulkanOnlyShaders = new();
         public readonly int MaxReaderEntries;
         public readonly long MaxReaderBytes;
+        public readonly int ReaderProtectedMaxEntries;
+        public readonly long ReaderProtectedMaxBytes;
         public long ReaderBytes;
+        public long ReaderProtectedBytes;
         public long ReaderClearGeneration;
         public long ReaderHits;
         public long ReaderMisses;
@@ -249,13 +264,17 @@ internal sealed class ShaderPreviewSceneCache
         public long ReaderEvictions;
 
         public readonly object TextureLock = new();
-        public readonly Dictionary<TextureCacheKey, LinkedListNode<TextureEntry>> Textures = new();
-        public readonly LinkedList<TextureEntry> TextureLru = new();
+        public readonly Dictionary<TextureCacheKey, SlruEntry<TextureEntry>> Textures = new();
+        public readonly LinkedList<SlruEntry<TextureEntry>> TextureProbation = new();
+        public readonly LinkedList<SlruEntry<TextureEntry>> TextureProtected = new();
         public readonly Dictionary<TextureCacheKey, WeakReference<ShaderPreviewTexture>> LiveTextures = new();
         public readonly ConcurrentDictionary<TextureCacheKey, Lazy<ShaderPreviewTexture>> InFlightTextures = new();
         public readonly int MaxTextureEntries;
         public readonly long MaxTextureBytes;
+        public readonly int TextureProtectedMaxEntries;
+        public readonly long TextureProtectedMaxBytes;
         public long TextureBytes;
+        public long TextureProtectedBytes;
         public long TextureUncompressedBytes;
         public int CompressedTextureCount;
         public int RawTextureCount;
@@ -272,6 +291,10 @@ internal sealed class ShaderPreviewSceneCache
             MaxTextureEntries = maxTextureEntries;
             MaxTextureBytes = maxTextureBytes;
             MaxReaderBytes = maxReaderBytes;
+            ReaderProtectedMaxEntries = maxReaderEntries < 4 ? 0 : Math.Clamp((int)Math.Round(maxReaderEntries * (1.0 - ProbationRatio)), 1, maxReaderEntries - 1);
+            ReaderProtectedMaxBytes = maxReaderEntries < 4 || maxReaderBytes <= 1 ? 0 : Math.Clamp((long)Math.Round(maxReaderBytes * (1.0 - ProbationRatio)), 1L, maxReaderBytes - 1L);
+            TextureProtectedMaxEntries = maxTextureEntries < 4 ? 0 : Math.Clamp((int)Math.Round(maxTextureEntries * (1.0 - ProbationRatio)), 1, maxTextureEntries - 1);
+            TextureProtectedMaxBytes = maxTextureEntries < 4 || maxTextureBytes <= 1 ? 0 : Math.Clamp((long)Math.Round(maxTextureBytes * (1.0 - ProbationRatio)), 1L, maxTextureBytes - 1L);
             NextLiveTexturePruneCount = Math.Max(256, maxTextureEntries * 2);
         }
     }
@@ -575,6 +598,7 @@ internal sealed class ShaderPreviewSceneCache
         }
 
         Interlocked.Increment(ref _state.ReaderMisses);
+        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Shader);
         return false;
     }
 
@@ -582,18 +606,26 @@ internal sealed class ShaderPreviewSceneCache
     {
         lock (_state.ReaderLock)
         {
-            if (_state.Readers.TryGetValue(key, out var node))
+            if (_state.Readers.TryGetValue(key, out var entry))
             {
-                Promote(_state.ReaderLru, node);
-                reader = node.Value.Reader;
+                long oldBytes = entry.Value.ByteSize;
+                PromoteReaderLocked(entry);
+                reader = entry.Value.Reader;
                 long currentBytes = EstimateReaderMemoryBytes(reader);
-                if (currentBytes != node.Value.ByteSize)
+                if (currentBytes != oldBytes)
                 {
-                    _state.ReaderBytes += currentBytes - node.Value.ByteSize;
-                    node.Value = new ReaderEntry(key, reader, currentBytes);
-                    EvictReadersToBudgetLocked(keepNode: node);
+                    long delta = currentBytes - oldBytes;
+                    _state.ReaderBytes += delta;
+                    if (entry.InProtected)
+                    {
+                        _state.ReaderProtectedBytes += delta;
+                    }
+                    entry.Value = new ReaderEntry(key, reader, currentBytes);
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: delta);
+                    EvictReadersToBudgetLocked(keepNode: entry);
                 }
                 Interlocked.Increment(ref _state.ReaderHits);
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Shader);
                 return true;
             }
         }
@@ -655,6 +687,7 @@ internal sealed class ShaderPreviewSceneCache
         if (isOwner)
         {
             Interlocked.Increment(ref _state.ReaderMisses);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Shader);
         }
         else
         {
@@ -689,10 +722,12 @@ internal sealed class ShaderPreviewSceneCache
         if (TryGetTextureCore(key, requiredDimension: null, expectedSrgb: null, out texture))
         {
             Interlocked.Increment(ref _state.TextureHits);
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Scene3D);
             return true;
         }
 
         Interlocked.Increment(ref _state.TextureMisses);
+        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Scene3D);
         return false;
     }
 
@@ -772,9 +807,9 @@ internal sealed class ShaderPreviewSceneCache
                     if ((!requiredDimension.HasValue || live.Dimension == requiredDimension.Value)
                         && (!expectedSrgb.HasValue || live.Srgb == expectedSrgb.Value))
                     {
-                        if (_state.Textures.TryGetValue(key, out var liveNode))
+                        if (_state.Textures.TryGetValue(key, out var liveEntry))
                         {
-                            Promote(_state.TextureLru, liveNode);
+                            PromoteTextureLocked(liveEntry);
                         }
 
                         texture = live;
@@ -796,7 +831,7 @@ internal sealed class ShaderPreviewSceneCache
                     return false;
                 }
 
-                Promote(_state.TextureLru, node);
+                PromoteTextureLocked(node);
                 entry = node.Value;
                 generation = Volatile.Read(ref _state.TextureClearGeneration);
                 found = true;
@@ -869,6 +904,7 @@ internal sealed class ShaderPreviewSceneCache
         if (TryGetTextureCore(key, requiredDimension, expectedSrgb, out var cached) && cached != null)
         {
             Interlocked.Increment(ref _state.TextureHits);
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Scene3D);
             return cached;
         }
 
@@ -879,6 +915,7 @@ internal sealed class ShaderPreviewSceneCache
         if (isOwner)
         {
             Interlocked.Increment(ref _state.TextureMisses);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Scene3D);
         }
         else
         {
@@ -910,9 +947,16 @@ internal sealed class ShaderPreviewSceneCache
         lock (_state.ReaderLock)
         {
             Interlocked.Increment(ref _state.ReaderClearGeneration);
+            long prevBytes = _state.ReaderBytes;
             _state.Readers.Clear();
-            _state.ReaderLru.Clear();
+            _state.ReaderProbation.Clear();
+            _state.ReaderProtected.Clear();
             _state.ReaderBytes = 0;
+            _state.ReaderProtectedBytes = 0;
+            if (prevBytes > 0L)
+            {
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: -prevBytes);
+            }
         }
         _state.InFlightReaders.Clear();
         _state.VulkanOnlyShaders.Clear();
@@ -920,14 +964,21 @@ internal sealed class ShaderPreviewSceneCache
         lock (_state.TextureLock)
         {
             Interlocked.Increment(ref _state.TextureClearGeneration);
+            long prevBytes = _state.TextureBytes;
             _state.Textures.Clear();
-            _state.TextureLru.Clear();
+            _state.TextureProbation.Clear();
+            _state.TextureProtected.Clear();
             _state.LiveTextures.Clear();
             _state.NextLiveTexturePruneCount = Math.Max(256, _state.MaxTextureEntries * 2);
             _state.TextureBytes = 0;
+            _state.TextureProtectedBytes = 0;
             _state.TextureUncompressedBytes = 0;
             _state.CompressedTextureCount = 0;
             _state.RawTextureCount = 0;
+            if (prevBytes > 0L)
+            {
+                CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -prevBytes);
+            }
         }
         _state.InFlightTextures.Clear();
 
@@ -963,16 +1014,19 @@ internal sealed class ShaderPreviewSceneCache
         {
             int targetCount = clamped <= 0.0 ? 0 : (int)Math.Floor(_state.Readers.Count * clamped);
             long targetBytes = clamped <= 0.0 ? 0L : (long)Math.Floor(Math.Max(0L, _state.ReaderBytes) * clamped);
-            while (_state.ReaderLru.Last is { } oldest
+            while (_state.Readers.Count > 0
                 && (clamped <= 0.0 || _state.Readers.Count > targetCount || _state.ReaderBytes > targetBytes))
             {
-                _state.ReaderLru.RemoveLast();
-                _state.Readers.Remove(oldest.Value.Key);
-                long entryBytes = Math.Max(0L, oldest.Value.ByteSize);
-                _state.ReaderBytes = Math.Max(0L, _state.ReaderBytes - entryBytes);
+                var victim = (_state.ReaderProbation.Last ?? _state.ReaderProtected.Last)?.Value;
+                if (victim == null)
+                {
+                    break;
+                }
+
+                long entryBytes = Math.Max(0L, victim.Value.ByteSize);
+                RemoveReaderEntryLocked(victim, isEviction: true);
                 reclaimedBytes = SaturatingAdd(reclaimedBytes, entryBytes);
                 evictedCount++;
-                Interlocked.Increment(ref _state.ReaderEvictions);
             }
 
             if (clamped <= 0.0)
@@ -982,20 +1036,43 @@ internal sealed class ShaderPreviewSceneCache
             }
         }
 
+        if (clamped <= 0.0)
+        {
+            _state.VulkanOnlyShaders.Clear();
+        }
+        else if (!_state.VulkanOnlyShaders.IsEmpty)
+        {
+            int targetVulkanOnly = (int)Math.Floor(_state.VulkanOnlyShaders.Count * clamped);
+            int toRemove = _state.VulkanOnlyShaders.Count - targetVulkanOnly;
+            if (toRemove > 0)
+            {
+                foreach (var k in _state.VulkanOnlyShaders.Keys)
+                {
+                    if (_state.VulkanOnlyShaders.TryRemove(k, out _) && --toRemove <= 0)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
         lock (_state.TextureLock)
         {
             int targetCount = clamped <= 0.0 ? 0 : (int)Math.Floor(_state.Textures.Count * clamped);
             long targetBytes = clamped <= 0.0 ? 0L : (long)Math.Floor(Math.Max(0L, _state.TextureBytes) * clamped);
-            while (_state.TextureLru.Last is { } oldest
+            while (_state.Textures.Count > 0
                 && (clamped <= 0.0 || _state.Textures.Count > targetCount || _state.TextureBytes > targetBytes))
             {
-                _state.TextureLru.RemoveLast();
-                _state.Textures.Remove(oldest.Value.Key);
-                long entryBytes = Math.Max(0L, oldest.Value.StoredByteSize);
-                RemoveTextureEntryStatsLocked(oldest.Value);
+                var victim = (_state.TextureProbation.Last ?? _state.TextureProtected.Last)?.Value;
+                if (victim == null)
+                {
+                    break;
+                }
+
+                long entryBytes = Math.Max(0L, victim.Value.StoredByteSize);
+                RemoveTextureEntryLocked(victim, isEviction: true);
                 reclaimedBytes = SaturatingAdd(reclaimedBytes, entryBytes);
                 evictedCount++;
-                Interlocked.Increment(ref _state.TextureEvictions);
             }
 
             if (clamped <= 0.0)
@@ -1030,46 +1107,105 @@ internal sealed class ShaderPreviewSceneCache
 
             if (_state.Readers.TryGetValue(key, out var existing))
             {
-                _state.ReaderBytes -= existing.Value.ByteSize;
-                _state.ReaderLru.Remove(existing);
-                _state.Readers.Remove(key);
+                RemoveReaderEntryLocked(existing, isEviction: false);
             }
 
-            var node = new LinkedListNode<ReaderEntry>(new ReaderEntry(key, reader, byteSize));
-            _state.ReaderLru.AddFirst(node);
-            _state.Readers.Add(key, node);
+            var slruEntry = new SlruEntry<ReaderEntry>(new ReaderEntry(key, reader, byteSize))
+            {
+                AccessCount = 1,
+                InProtected = false
+            };
+            slruEntry.ListNode = _state.ReaderProbation.AddFirst(slruEntry);
+            _state.Readers.Add(key, slruEntry);
             _state.ReaderBytes += byteSize;
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: byteSize);
 
-            EvictReadersToBudgetLocked(keepNode: node);
+            EvictReadersToBudgetLocked(keepNode: slruEntry);
         }
     }
 
-    private void EvictReadersToBudgetLocked(LinkedListNode<ReaderEntry>? keepNode)
+    private void EvictReadersToBudgetLocked(SlruEntry<ReaderEntry>? keepNode)
     {
-        while ((_state.Readers.Count > _state.MaxReaderEntries || _state.ReaderBytes > _state.MaxReaderBytes) && _state.ReaderLru.Last is { } oldest)
+        while (_state.Readers.Count > _state.MaxReaderEntries || _state.ReaderBytes > _state.MaxReaderBytes)
         {
-            if (ReferenceEquals(oldest, keepNode) && _state.Readers.Count <= 1)
+            SlruEntry<ReaderEntry>? victim = FindEvictableTail(_state.ReaderProbation, keepNode)
+                ?? FindEvictableTail(_state.ReaderProtected, keepNode);
+            if (victim == null)
             {
                 break;
             }
 
-            if (ReferenceEquals(oldest, keepNode))
+            RemoveReaderEntryLocked(victim, isEviction: true);
+        }
+    }
+
+    private void PromoteReaderLocked(SlruEntry<ReaderEntry> entry)
+    {
+        entry.AccessCount++;
+        if (entry.ListNode == null)
+        {
+            return;
+        }
+
+        if (!entry.InProtected)
+        {
+            if (entry.AccessCount >= 2 && _state.ReaderProtectedMaxEntries > 0 && _state.ReaderProtectedMaxBytes > 0)
             {
-                if (oldest.Previous is { } prior)
+                _state.ReaderProbation.Remove(entry.ListNode);
+                entry.InProtected = true;
+                _state.ReaderProtected.AddFirst(entry.ListNode);
+                _state.ReaderProtectedBytes += entry.Value.ByteSize;
+                while ((_state.ReaderProtected.Count > _state.ReaderProtectedMaxEntries
+                        || _state.ReaderProtectedBytes > _state.ReaderProtectedMaxBytes)
+                       && _state.ReaderProtected.Last is { } demoteNode)
                 {
-                    _state.ReaderLru.Remove(prior);
-                    _state.Readers.Remove(prior.Value.Key);
-                    _state.ReaderBytes -= prior.Value.ByteSize;
-                    Interlocked.Increment(ref _state.ReaderEvictions);
-                    continue;
+                    var demoted = demoteNode.Value;
+                    _state.ReaderProtected.RemoveLast();
+                    _state.ReaderProtectedBytes = Math.Max(0L, _state.ReaderProtectedBytes - demoted.Value.ByteSize);
+                    demoted.InProtected = false;
+                    _state.ReaderProbation.AddFirst(demoteNode);
                 }
-                break;
             }
+            else if (!ReferenceEquals(_state.ReaderProbation.First, entry.ListNode))
+            {
+                _state.ReaderProbation.Remove(entry.ListNode);
+                _state.ReaderProbation.AddFirst(entry.ListNode);
+            }
+        }
+        else if (!ReferenceEquals(_state.ReaderProtected.First, entry.ListNode))
+        {
+            _state.ReaderProtected.Remove(entry.ListNode);
+            _state.ReaderProtected.AddFirst(entry.ListNode);
+        }
+    }
 
-            _state.ReaderLru.RemoveLast();
-            _state.Readers.Remove(oldest.Value.Key);
-            _state.ReaderBytes -= oldest.Value.ByteSize;
+    private void RemoveReaderEntryLocked(SlruEntry<ReaderEntry> entry, bool isEviction)
+    {
+        if (entry.ListNode != null)
+        {
+            if (entry.InProtected)
+            {
+                _state.ReaderProtected.Remove(entry.ListNode);
+                _state.ReaderProtectedBytes = Math.Max(0L, _state.ReaderProtectedBytes - entry.Value.ByteSize);
+            }
+            else
+            {
+                _state.ReaderProbation.Remove(entry.ListNode);
+            }
+            entry.ListNode = null;
+        }
+
+        _state.Readers.Remove(entry.Value.Key);
+        long bytes = Math.Max(0L, entry.Value.ByteSize);
+        _state.ReaderBytes = Math.Max(0L, _state.ReaderBytes - bytes);
+        if (bytes > 0L)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Shader, deltaBytes: -bytes);
+        }
+        if (isEviction)
+        {
             Interlocked.Increment(ref _state.ReaderEvictions);
+            CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Shader, reclaimedBytes: bytes);
         }
     }
 
@@ -1257,24 +1393,113 @@ internal sealed class ShaderPreviewSceneCache
 
             if (_state.Textures.TryGetValue(key, out var existing))
             {
-                RemoveTextureEntryStatsLocked(existing.Value);
-                _state.TextureLru.Remove(existing);
-                _state.Textures.Remove(key);
+                RemoveTextureEntryLocked(existing, isEviction: false);
             }
 
-            var node = new LinkedListNode<TextureEntry>(entry);
-            _state.TextureLru.AddFirst(node);
-            _state.Textures.Add(key, node);
-            AddTextureEntryStatsLocked(entry);
-
-            while ((_state.Textures.Count > _state.MaxTextureEntries || _state.TextureBytes > _state.MaxTextureBytes) && _state.TextureLru.Last is { } oldest)
+            var slruEntry = new SlruEntry<TextureEntry>(entry)
             {
-                _state.TextureLru.RemoveLast();
-                _state.Textures.Remove(oldest.Value.Key);
-                RemoveTextureEntryStatsLocked(oldest.Value);
-                Interlocked.Increment(ref _state.TextureEvictions);
+                AccessCount = 1,
+                InProtected = false
+            };
+            slruEntry.ListNode = _state.TextureProbation.AddFirst(slruEntry);
+            _state.Textures.Add(key, slruEntry);
+            AddTextureEntryStatsLocked(entry);
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: entry.StoredByteSize);
+
+            while (_state.Textures.Count > _state.MaxTextureEntries || _state.TextureBytes > _state.MaxTextureBytes)
+            {
+                SlruEntry<TextureEntry>? victim = FindEvictableTail(_state.TextureProbation, keepNode: slruEntry)
+                    ?? FindEvictableTail(_state.TextureProtected, keepNode: slruEntry);
+                if (victim == null)
+                {
+                    break;
+                }
+
+                RemoveTextureEntryLocked(victim, isEviction: true);
             }
         }
+    }
+
+    private void PromoteTextureLocked(SlruEntry<TextureEntry> entry)
+    {
+        entry.AccessCount++;
+        if (entry.ListNode == null)
+        {
+            return;
+        }
+
+        if (!entry.InProtected)
+        {
+            if (entry.AccessCount >= 2 && _state.TextureProtectedMaxEntries > 0 && _state.TextureProtectedMaxBytes > 0)
+            {
+                _state.TextureProbation.Remove(entry.ListNode);
+                entry.InProtected = true;
+                _state.TextureProtected.AddFirst(entry.ListNode);
+                _state.TextureProtectedBytes += entry.Value.StoredByteSize;
+                while ((_state.TextureProtected.Count > _state.TextureProtectedMaxEntries
+                        || _state.TextureProtectedBytes > _state.TextureProtectedMaxBytes)
+                       && _state.TextureProtected.Last is { } demoteNode)
+                {
+                    var demoted = demoteNode.Value;
+                    _state.TextureProtected.RemoveLast();
+                    _state.TextureProtectedBytes = Math.Max(0L, _state.TextureProtectedBytes - demoted.Value.StoredByteSize);
+                    demoted.InProtected = false;
+                    _state.TextureProbation.AddFirst(demoteNode);
+                }
+            }
+            else if (!ReferenceEquals(_state.TextureProbation.First, entry.ListNode))
+            {
+                _state.TextureProbation.Remove(entry.ListNode);
+                _state.TextureProbation.AddFirst(entry.ListNode);
+            }
+        }
+        else if (!ReferenceEquals(_state.TextureProtected.First, entry.ListNode))
+        {
+            _state.TextureProtected.Remove(entry.ListNode);
+            _state.TextureProtected.AddFirst(entry.ListNode);
+        }
+    }
+
+    private void RemoveTextureEntryLocked(SlruEntry<TextureEntry> entry, bool isEviction)
+    {
+        if (entry.ListNode != null)
+        {
+            if (entry.InProtected)
+            {
+                _state.TextureProtected.Remove(entry.ListNode);
+                _state.TextureProtectedBytes = Math.Max(0L, _state.TextureProtectedBytes - entry.Value.StoredByteSize);
+            }
+            else
+            {
+                _state.TextureProbation.Remove(entry.ListNode);
+            }
+            entry.ListNode = null;
+        }
+
+        _state.Textures.Remove(entry.Value.Key);
+        long bytes = Math.Max(0L, entry.Value.StoredByteSize);
+        RemoveTextureEntryStatsLocked(entry.Value);
+        if (bytes > 0L)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Scene3D, deltaBytes: -bytes);
+        }
+        if (isEviction)
+        {
+            Interlocked.Increment(ref _state.TextureEvictions);
+            CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Scene3D, reclaimedBytes: bytes);
+        }
+    }
+
+    private static SlruEntry<T>? FindEvictableTail<T>(LinkedList<SlruEntry<T>> list, SlruEntry<T>? keepNode)
+    {
+        for (var node = list.Last; node != null; node = node.Previous)
+        {
+            if (!ReferenceEquals(node.Value, keepNode))
+            {
+                return node.Value;
+            }
+        }
+        return null;
     }
 
     private void AddTextureEntryStatsLocked(in TextureEntry entry)
@@ -1302,15 +1527,6 @@ internal sealed class ShaderPreviewSceneCache
         else
         {
             _state.RawTextureCount--;
-        }
-    }
-
-    private static void Promote<T>(LinkedList<T> list, LinkedListNode<T> node)
-    {
-        if (!ReferenceEquals(list.First, node))
-        {
-            list.Remove(node);
-            list.AddFirst(node);
         }
     }
 }

@@ -1,11 +1,14 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using AssetStudio.Caching;
+using AssetStudio.Storage;
 
 namespace AssetStudio.Avalonia.Services.Shaders.Caching;
 
@@ -22,7 +25,11 @@ internal enum ShaderDiskArtifactKind : uint
 internal sealed record ShaderDiskCacheOptions(
     string? CacheDirectory = null,
     bool Enabled = true,
-    string? CodeFingerprintOverride = null);
+    string? CodeFingerprintOverride = null,
+    long MaxCacheBytes = 0,
+    double HighWaterRatio = 0.0,
+    double LowWaterRatio = 0.0,
+    bool EnableCleanup = true);
 
 /// <summary>
 /// Checksummed, invalidation-stamped, atomically written persistent disk cache for translated
@@ -35,29 +42,39 @@ internal sealed class PersistentShaderDiskCache : IDisposable
     private const int EnvelopePrefixBytes = 4 + 4 + 4 + ShaderContentDigest.ByteSize + ShaderContentDigest.ByteSize + 8;
     private const int EnvelopeHeaderBytes = EnvelopePrefixBytes + ShaderContentDigest.ByteSize;
     private const int WriteLockStripes = 16;
-    private const int DefaultWriteQueueCapacity = 1024;
-    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(5);
 
     private readonly string _rootDirectory;
     private readonly bool _enabled;
+    private readonly long _configuredMaxBytes;
+    private readonly double _configuredHighWaterRatio;
+    private readonly double _configuredLowWaterRatio;
+    private readonly bool _enableCleanup;
     private readonly Action? _onInvalidation;
     private readonly Action? _onCorruption;
     private readonly object[] _writeLocks;
     private readonly long[] _writeVersions;
     private readonly object _pendingSeqLock = new();
+    private readonly object _persistedReportLock = new();
     private readonly Dictionary<ArtifactKey, PendingKeyState> _pendingWrites = new();
+    private readonly ConcurrentDictionary<string, byte> _activeTempPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Channel<WriteCommand>? _writeChannel;
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly Task? _writerTask;
+    private readonly Task? _maintenanceTask;
 
     private long _writeSequence;
     private int _disposed;
+    private int _pruning;
+    private long _persistedBytes;
+    private long _reportedPersistedBytes;
     private long _diskHits;
     private long _diskMisses;
     private long _diskWrites;
+    private long _diskEvictions;
+    private long _reclaimedBytes;
     private long _diskInvalidations;
     private long _diskCorruptions;
     private long _diskWriteErrors;
-    private long _diskWriteDrops;
 
     internal PersistentShaderDiskCache(
         ShaderDiskCacheOptions? options = null,
@@ -67,6 +84,10 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         var resolved = options ?? new ShaderDiskCacheOptions();
         _rootDirectory = ResolveCacheDirectory(resolved.CacheDirectory);
         _enabled = resolved.Enabled && !string.IsNullOrWhiteSpace(_rootDirectory);
+        _configuredMaxBytes = resolved.MaxCacheBytes > 0L ? resolved.MaxCacheBytes : 0L;
+        _configuredHighWaterRatio = resolved.HighWaterRatio;
+        _configuredLowWaterRatio = resolved.LowWaterRatio;
+        _enableCleanup = resolved.EnableCleanup;
         _onInvalidation = onInvalidation;
         _onCorruption = onCorruption;
 
@@ -79,26 +100,29 @@ internal sealed class PersistentShaderDiskCache : IDisposable
 
         if (_enabled)
         {
-            _writeChannel = Channel.CreateBounded<WriteCommand>(new BoundedChannelOptions(DefaultWriteQueueCapacity)
+            _writeChannel = Channel.CreateUnbounded<WriteCommand>(new UnboundedChannelOptions
             {
                 SingleReader = true,
                 SingleWriter = false,
-                FullMode = BoundedChannelFullMode.Wait
+                AllowSynchronousContinuations = false
             });
             _writerTask = Task.Run(ProcessWriteQueueAsync);
+            _maintenanceTask = Task.Run(RunStartupMaintenance);
         }
     }
 
     internal string RootDirectory => _rootDirectory;
     internal bool Enabled => _enabled;
 
+    internal long PersistedBytes => Math.Max(0L, Interlocked.Read(ref _persistedBytes));
     internal long DiskHits => Interlocked.Read(ref _diskHits);
     internal long DiskMisses => Interlocked.Read(ref _diskMisses);
     internal long DiskWrites => Interlocked.Read(ref _diskWrites);
+    internal long DiskEvictions => Interlocked.Read(ref _diskEvictions);
+    internal long ReclaimedBytes => Interlocked.Read(ref _reclaimedBytes);
     internal long DiskInvalidations => Interlocked.Read(ref _diskInvalidations);
     internal long DiskCorruptions => Interlocked.Read(ref _diskCorruptions);
     internal long DiskWriteErrors => Interlocked.Read(ref _diskWriteErrors);
-    internal long DiskWriteDrops => Interlocked.Read(ref _diskWriteDrops);
 
     internal static string ResolveCacheDirectory(string? configuredDirectory)
     {
@@ -111,6 +135,12 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         if (!string.IsNullOrWhiteSpace(envDir))
         {
             return envDir;
+        }
+
+        string? primaryCacheRoot = TempStorageRouter.Default.GetCurrentOptions().PrimaryCacheRoot;
+        if (!string.IsNullOrWhiteSpace(primaryCacheRoot))
+        {
+            return Path.Combine(primaryCacheRoot, "ShaderCache");
         }
 
         return Path.Combine(
@@ -220,6 +250,8 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                         else
                         {
                             Interlocked.Increment(ref _diskHits);
+                            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Shader);
+                            TryTouchAccessTimeQuietly(path);
                             payload = data;
                             return true;
                         }
@@ -230,11 +262,13 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         catch (FileNotFoundException)
         {
             Interlocked.Increment(ref _diskMisses);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Shader);
             return false;
         }
         catch (DirectoryNotFoundException)
         {
             Interlocked.Increment(ref _diskMisses);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Shader);
             return false;
         }
         catch (EndOfStreamException)
@@ -245,6 +279,7 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         {
             Logger.Warning($"Shader disk cache read temporarily unavailable for '{path}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             Interlocked.Increment(ref _diskMisses);
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Shader);
             return false;
         }
         catch (Exception ex)
@@ -297,16 +332,6 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                     state = new PendingKeyState(seq, 1);
                 }
                 _pendingWrites[artifactKey] = state;
-            }
-            else
-            {
-                Interlocked.Increment(ref _diskWriteDrops);
-                if (_pendingWrites.TryGetValue(artifactKey, out var state))
-                {
-                    // Advance LatestSequence so any older queued write for this key is skipped as stale.
-                    state.LatestSequence = seq;
-                    _pendingWrites[artifactKey] = state;
-                }
             }
         }
     }
@@ -370,7 +395,18 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         string path = GetArtifactPath(kind, keyDigest);
         lock (_writeLocks[GetStripeIndex(keyDigest)])
         {
-            return TryDeleteFile(path);
+            long existingSize = GetFileLengthSafe(path);
+            if (TryDeleteFile(path))
+            {
+                if (existingSize > 0L)
+                {
+                    AdjustPersistedBytes(-existingSize);
+                    Interlocked.Add(ref _reclaimedBytes, existingSize);
+                    CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Shader, bytes: existingSize);
+                }
+                return true;
+            }
+            return false;
         }
     }
 
@@ -397,32 +433,9 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         }
 
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (_writeChannel.Writer.TryWrite(WriteCommand.ForFlush(tcs)))
-        {
-            return tcs.Task;
-        }
-
-        return FlushWithBackpressureAsync(tcs);
-    }
-
-    private async Task FlushWithBackpressureAsync(TaskCompletionSource tcs)
-    {
-        if (_writeChannel == null || _writerTask == null)
-        {
-            return;
-        }
-
-        try
-        {
-            await _writeChannel.Writer.WriteAsync(WriteCommand.ForFlush(tcs)).ConfigureAwait(false);
-        }
-        catch (ChannelClosedException)
-        {
-            await _writerTask.ConfigureAwait(false);
-            return;
-        }
-
-        await tcs.Task.ConfigureAwait(false);
+        return _writeChannel.Writer.TryWrite(WriteCommand.ForFlush(tcs))
+            ? tcs.Task
+            : _writerTask;
     }
 
     public void Dispose()
@@ -430,6 +443,14 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
+        }
+
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
         }
 
         if (_writeChannel != null)
@@ -441,10 +462,7 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         {
             try
             {
-                if (!_writerTask.Wait(DisposeDrainTimeout))
-                {
-                    Logger.Warning($"Shader disk cache background writer did not finish draining within {DisposeDrainTimeout.TotalSeconds:0.#}s during dispose.");
-                }
+                _writerTask.GetAwaiter().GetResult();
             }
             catch (AggregateException agg)
             {
@@ -455,6 +473,37 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                 Logger.Warning($"Shader disk cache background writer exited with error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
+
+        if (_maintenanceTask != null)
+        {
+            try
+            {
+                _maintenanceTask.GetAwaiter().GetResult();
+            }
+            catch (AggregateException agg) when (agg.Flatten().InnerExceptions.Count > 0 && agg.Flatten().InnerExceptions[0] is OperationCanceledException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Shader disk cache maintenance task exited with error: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
+        }
+
+        long reported;
+        lock (_persistedReportLock)
+        {
+            reported = _reportedPersistedBytes;
+            _reportedPersistedBytes = 0L;
+        }
+        if (reported != 0L)
+        {
+            CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(CacheCategory.Shader, deltaBytes: -reported);
+        }
+
+        _disposeCts.Dispose();
     }
 
     private async Task ProcessWriteQueueAsync()
@@ -532,7 +581,10 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                 Directory.CreateDirectory(directory);
             }
 
+            long previousBytes = GetFileLengthSafe(targetPath);
             tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            _activeTempPaths[tempPath] = 1;
+            long writtenBytes = EnvelopeHeaderBytes + payload.Length;
             using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 stream.Write(header);
@@ -544,9 +596,13 @@ internal sealed class PersistentShaderDiskCache : IDisposable
             }
 
             File.Move(tempPath, targetPath, overwrite: true);
+            string completedTemp = tempPath;
             tempPath = null;
+            _activeTempPaths.TryRemove(completedTemp, out _);
+            AdjustPersistedBytes(writtenBytes - previousBytes);
             Interlocked.Increment(ref _writeVersions[stripe]);
             Interlocked.Increment(ref _diskWrites);
+            PruneToBudgetIfNeeded();
             return true;
         }
         catch (Exception ex)
@@ -555,21 +611,368 @@ internal sealed class PersistentShaderDiskCache : IDisposable
             Logger.Warning($"Failed to write shader disk cache entry '{targetPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             if (!string.IsNullOrEmpty(tempPath))
             {
+                _activeTempPaths.TryRemove(tempPath, out _);
                 TryDeleteFile(tempPath);
             }
             return false;
         }
     }
 
+    internal void PruneToBudgetIfNeeded()
+    {
+        if (!_enabled || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var (highWater, lowWater) = ResolveBudgetWatermarks();
+        if (highWater <= 0L || Interlocked.Read(ref _persistedBytes) <= highWater)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _pruning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            PruneOldestEntriesToTarget(lowWater);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pruning, 0);
+        }
+    }
+
+    private void RunStartupMaintenance()
+    {
+        if (!_enabled || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            TryWriteOwnershipMarkerSafe();
+
+            if (_enableCleanup && Directory.Exists(_rootDirectory) && Volatile.Read(ref _disposed) == 0)
+            {
+                StorageBudgetOptions storageOptions = TempStorageRouter.Default.GetCurrentOptions();
+                var policy = new StorageCleanupPolicy
+                {
+                    CleanOrphanTempFiles = true,
+                    CleanAbandonedWorkspaces = false,
+                    CleanExpiredCheckpoints = false,
+                    CleanCorruptSidecars = false,
+                    StaleTempMinAge = storageOptions.StaleTempMinAge
+                };
+
+                StorageCleanupReport report = SafeStorageCleaner.CleanOwnedDirectory(
+                    _rootDirectory,
+                    policy,
+                    additionalProtectedRoots: TempStorageRouter.Default.GetProtectedRoots(),
+                    isPathActive: path => _activeTempPaths.ContainsKey(path),
+                    onReclaimedAndInvalid: (reclaimed, invalid) =>
+                    {
+                        if (reclaimed > 0L)
+                        {
+                            Interlocked.Add(ref _reclaimedBytes, reclaimed);
+                            CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Shader, bytes: reclaimed);
+                        }
+                        if (invalid > 0L)
+                        {
+                            CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Shader, count: invalid);
+                        }
+                    },
+                    ct: _disposeCts.Token);
+
+                if (report.DeletedFiles > 0)
+                {
+                    Logger.Debug($"Shader disk cache cleaned {report.DeletedFiles} stale temp file(s) ({report.ReclaimedBytes} bytes) from '{_rootDirectory}'.");
+                }
+            }
+
+            if (Volatile.Read(ref _disposed) != 0 || !Directory.Exists(_rootDirectory))
+            {
+                return;
+            }
+
+            long scannedBytes = 0L;
+            foreach (string file in Directory.EnumerateFiles(_rootDirectory, "*.ascache", SearchOption.AllDirectories))
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+                scannedBytes += GetFileLengthSafe(file);
+            }
+
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                long current = Interlocked.Read(ref _persistedBytes);
+                if (scannedBytes > current)
+                {
+                    AdjustPersistedBytes(scannedBytes - current);
+                }
+
+                PruneToBudgetIfNeeded();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Logger.Warning($"Shader disk cache maintenance failed for '{_rootDirectory}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+        }
+    }
+
+    private void PruneOldestEntriesToTarget(long targetBytes)
+    {
+        if (!Directory.Exists(_rootDirectory))
+        {
+            return;
+        }
+
+        var entries = new List<(string Path, long Length, DateTime LastUsedUtc)>();
+        long totalBytes = 0L;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(_rootDirectory, "*.ascache", SearchOption.AllDirectories))
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (!info.Exists)
+                    {
+                        continue;
+                    }
+
+                    DateTime lastUsed = info.LastAccessTimeUtc >= info.LastWriteTimeUtc
+                        ? info.LastAccessTimeUtc
+                        : info.LastWriteTimeUtc;
+                    entries.Add((info.FullName, info.Length, lastUsed));
+                    totalBytes += info.Length;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        if (totalBytes <= targetBytes)
+        {
+            long delta = totalBytes - Interlocked.Read(ref _persistedBytes);
+            if (delta != 0L)
+            {
+                AdjustPersistedBytes(delta);
+            }
+            return;
+        }
+
+        entries.Sort(static (a, b) => a.LastUsedUtc.CompareTo(b.LastUsedUtc));
+
+        for (int i = 0; i < entries.Count && totalBytes > targetBytes; i++)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            var candidate = entries[i];
+            if (_activeTempPaths.ContainsKey(candidate.Path))
+            {
+                continue;
+            }
+
+            int stripe = GetStripeIndexFromArtifactPath(candidate.Path);
+            lock (_writeLocks[stripe])
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                long actualLength = GetFileLengthSafe(candidate.Path);
+                if (actualLength <= 0L)
+                {
+                    continue;
+                }
+
+                if (TryDeleteFile(candidate.Path))
+                {
+                    totalBytes = Math.Max(0L, totalBytes - actualLength);
+                    AdjustPersistedBytes(-actualLength);
+                    Interlocked.Increment(ref _diskEvictions);
+                    Interlocked.Add(ref _reclaimedBytes, actualLength);
+                    CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Shader, reclaimedBytes: actualLength);
+                }
+            }
+        }
+    }
+
+    private static int GetStripeIndexFromArtifactPath(string path)
+    {
+        string name = Path.GetFileNameWithoutExtension(path);
+        if (name.Length >= 2 && byte.TryParse(name.AsSpan(0, 2), System.Globalization.NumberStyles.HexNumber, null, out byte firstByte))
+        {
+            return firstByte & (WriteLockStripes - 1);
+        }
+
+        return 0;
+    }
+
+    private (long HighWater, long LowWater) ResolveBudgetWatermarks()
+    {
+        StorageBudgetOptions storageOptions = TempStorageRouter.Default.GetCurrentOptions();
+        long configuredStorageBytes = storageOptions.ShaderCacheBytes > 0L
+            && storageOptions.ShaderCacheBytes != StorageBudgetOptions.Default.ShaderCacheBytes
+                ? storageOptions.ShaderCacheBytes
+                : 0L;
+        long maxBytes = _configuredMaxBytes > 0L ? _configuredMaxBytes : configuredStorageBytes;
+        if (maxBytes <= 0L)
+        {
+            return (0L, 0L);
+        }
+
+        double highRatio = _configuredHighWaterRatio is > 0.0 and <= 1.0
+            ? _configuredHighWaterRatio
+            : (storageOptions.HighWaterRatio is > 0.0 and <= 1.0 ? storageOptions.HighWaterRatio : 1.0);
+        double lowRatio = _configuredLowWaterRatio is > 0.0 and < 1.0
+            ? _configuredLowWaterRatio
+            : (storageOptions.LowWaterRatio is > 0.0 and < 1.0 ? storageOptions.LowWaterRatio : highRatio);
+        if (lowRatio > highRatio)
+        {
+            lowRatio = highRatio;
+        }
+
+        long highWater = (long)Math.Floor(maxBytes * highRatio);
+        long lowWater = (long)Math.Floor(maxBytes * lowRatio);
+        return (Math.Max(1L, highWater), Math.Max(0L, lowWater));
+    }
+
+    private void TryWriteOwnershipMarkerSafe()
+    {
+        try
+        {
+            string normalized = StoragePathProtection.NormalizeFullPath(_rootDirectory);
+            if (!StoragePathProtection.IsFileSystemRoot(normalized)
+                && !StoragePathProtection.IsProtectedPath(normalized, TempStorageRouter.Default.GetProtectedRoots())
+                && !StoragePathProtection.HasReparsePointInChain(normalized, normalized))
+            {
+                StoragePathProtection.WriteOwnershipMarker(normalized, "shader-cache");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            Logger.Debug($"Skipped shader disk cache ownership marker at '{_rootDirectory}': {ex.Message}");
+        }
+    }
+
+    private void AdjustPersistedBytes(long deltaBytes)
+    {
+        if (deltaBytes == 0L)
+        {
+            return;
+        }
+
+        long effectiveDelta;
+        while (true)
+        {
+            long current = Interlocked.Read(ref _persistedBytes);
+            long target = current + deltaBytes;
+            if (target < 0L)
+            {
+                target = 0L;
+            }
+
+            if (Interlocked.CompareExchange(ref _persistedBytes, target, current) == current)
+            {
+                effectiveDelta = target - current;
+                break;
+            }
+        }
+
+        if (effectiveDelta == 0L)
+        {
+            return;
+        }
+
+        bool report;
+        lock (_persistedReportLock)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _reportedPersistedBytes += effectiveDelta;
+                report = true;
+            }
+            else
+            {
+                report = false;
+            }
+        }
+
+        if (report)
+        {
+            CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(CacheCategory.Shader, deltaBytes: effectiveDelta);
+        }
+    }
+
+    private static long GetFileLengthSafe(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? info.Length : 0L;
+        }
+        catch
+        {
+            return 0L;
+        }
+    }
+
+    private static void TryTouchAccessTimeQuietly(string path)
+    {
+        try
+        {
+            DateTime now = DateTime.UtcNow;
+            if (now - File.GetLastAccessTimeUtc(path) > TimeSpan.FromMinutes(2))
+            {
+                File.SetLastAccessTimeUtc(path, now);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
     private void RecordInvalidationAndDelete(int stripe, long observedVersion, string path)
     {
         Interlocked.Increment(ref _diskInvalidations);
+        CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Shader);
         _onInvalidation?.Invoke();
         lock (_writeLocks[stripe])
         {
             if (Interlocked.Read(ref _writeVersions[stripe]) == observedVersion)
             {
-                TryDeleteFile(path);
+                long existingSize = GetFileLengthSafe(path);
+                if (TryDeleteFile(path) && existingSize > 0L)
+                {
+                    AdjustPersistedBytes(-existingSize);
+                    Interlocked.Add(ref _reclaimedBytes, existingSize);
+                    CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Shader, bytes: existingSize);
+                }
             }
         }
     }
@@ -577,12 +980,19 @@ internal sealed class PersistentShaderDiskCache : IDisposable
     private void RecordCorruptionAndDelete(int stripe, long observedVersion, string path)
     {
         Interlocked.Increment(ref _diskCorruptions);
+        CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Shader);
         _onCorruption?.Invoke();
         lock (_writeLocks[stripe])
         {
             if (Interlocked.Read(ref _writeVersions[stripe]) == observedVersion)
             {
-                TryDeleteFile(path);
+                long existingSize = GetFileLengthSafe(path);
+                if (TryDeleteFile(path) && existingSize > 0L)
+                {
+                    AdjustPersistedBytes(-existingSize);
+                    Interlocked.Add(ref _reclaimedBytes, existingSize);
+                    CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Shader, bytes: existingSize);
+                }
             }
         }
     }

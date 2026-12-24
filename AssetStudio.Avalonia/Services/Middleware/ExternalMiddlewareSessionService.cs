@@ -1176,8 +1176,11 @@ namespace AssetStudio.Avalonia.Services.Middleware
             {
                 if (string.IsNullOrWhiteSpace(_sessionTempDirectory))
                 {
+                    string tempRoot = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(
+                        subFolder: "ExternalMiddleware",
+                        requireFreeSpace: false);
                     _sessionTempDirectory = Path.Combine(
-                        Path.GetTempPath(),
+                        tempRoot,
                         "AssetStudio_ExtMedia_" + Guid.NewGuid().ToString("N"));
                 }
 

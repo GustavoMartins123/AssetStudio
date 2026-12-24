@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Caching;
 using AssetStudio.Editing;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
@@ -1062,7 +1063,16 @@ public sealed class MultiLevelThumbnailStore : IDisposable
     public const long DefaultMaxResidentBytes = ThumbnailResidencyPool.DefaultMaxResidentBytes;
 
     private readonly record struct L1Entry(ThumbnailCacheKey Key, ThumbnailMetadataEntry Metadata, long EstimatedBytes);
-    private readonly record struct L3Entry(ThumbnailCacheKey Key, ThumbnailMetadataEntry Metadata, byte[] CompressedBytes, long EstimatedBytes);
+    private sealed class L3Node(ThumbnailCacheKey key, ThumbnailMetadataEntry metadata, byte[] compressedBytes, long estimatedBytes)
+    {
+        public readonly ThumbnailCacheKey Key = key;
+        public ThumbnailMetadataEntry Metadata = metadata;
+        public byte[] CompressedBytes = compressedBytes;
+        public long EstimatedBytes = estimatedBytes;
+        public int AccessCount = 1;
+        public bool InProtected;
+        public LinkedListNode<L3Node>? ListNode;
+    }
 
     private readonly object _gate = new();
     private readonly bool _ownsResidencyPool;
@@ -1075,12 +1085,15 @@ public sealed class MultiLevelThumbnailStore : IDisposable
     private long _maxL1Bytes;
     private long _l1Bytes;
 
-    private readonly Dictionary<ThumbnailCacheKey, LinkedListNode<L3Entry>> _l3Map = new();
-    private readonly LinkedList<L3Entry> _l3Lru = new();
+    private readonly Dictionary<ThumbnailCacheKey, L3Node> _l3Map = new();
+    private readonly LinkedList<L3Node> _l3Probation = new();
+    private readonly LinkedList<L3Node> _l3Protected = new();
     private readonly Dictionary<string, HashSet<ThumbnailCacheKey>> _l3ByAssetId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<ThumbnailCacheKey>> _l3BySourceFile = new(StringComparer.Ordinal);
     private long _maxL3Bytes;
     private long _l3Bytes;
+    private long _l3ProtectedBytes;
+    private long _reportedResidentBytes;
 
     private readonly Dictionary<string, long> _assetRevisions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _dependentsBySource = new(StringComparer.Ordinal);
@@ -1254,9 +1267,11 @@ public sealed class MultiLevelThumbnailStore : IDisposable
 
             if (_maxL3Bytes > 0L)
             {
+                DemoteL3ProtectedOverflowLocked();
                 TrimL3ToBytesLocked(_maxL3Bytes);
                 _l3LedgerHandle?.UpdateBytes(_l3Bytes);
             }
+            SyncReportedResidentBytesLocked();
         }
 
         ResidencyPool.SetMaxResidentBytes(maxResidentBytes);
@@ -1300,12 +1315,14 @@ public sealed class MultiLevelThumbnailStore : IDisposable
                 _l1Lru.AddFirst(node);
                 metadata = node.Value.Metadata;
                 Interlocked.Increment(ref _l1Hits);
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Thumbnail);
                 return true;
             }
         }
 
         metadata = null;
         Interlocked.Increment(ref _l1Misses);
+        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail);
         return false;
     }
 
@@ -1356,11 +1373,11 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         {
             if (_disposed == 0 && _l3Map.TryGetValue(key, out var node))
             {
-                _l3Lru.Remove(node);
-                _l3Lru.AddFirst(node);
-                metadata = node.Value.Metadata;
-                compressedBytes = node.Value.CompressedBytes;
+                PromoteL3NodeLocked(node);
+                metadata = node.Metadata;
+                compressedBytes = node.CompressedBytes;
                 Interlocked.Increment(ref _l3Hits);
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Thumbnail);
                 return true;
             }
         }
@@ -1368,6 +1385,7 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         metadata = null;
         compressedBytes = null;
         Interlocked.Increment(ref _l3Misses);
+        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail);
         return false;
     }
 
@@ -1781,11 +1799,14 @@ public sealed class MultiLevelThumbnailStore : IDisposable
             _l1Bytes = 0L;
 
             _l3Map.Clear();
-            _l3Lru.Clear();
+            _l3Probation.Clear();
+            _l3Protected.Clear();
             _l3ByAssetId.Clear();
             _l3BySourceFile.Clear();
             _l3Bytes = 0L;
+            _l3ProtectedBytes = 0L;
             _l3LedgerHandle?.UpdateBytes(0L);
+            SyncReportedResidentBytesLocked();
 
             if (resetRevisionsAndDependencies)
             {
@@ -1872,10 +1893,13 @@ public sealed class MultiLevelThumbnailStore : IDisposable
             _l1Bytes = 0L;
 
             _l3Map.Clear();
-            _l3Lru.Clear();
+            _l3Probation.Clear();
+            _l3Protected.Clear();
             _l3ByAssetId.Clear();
             _l3BySourceFile.Clear();
             _l3Bytes = 0L;
+            _l3ProtectedBytes = 0L;
+            SyncReportedResidentBytesLocked();
 
             _assetRevisions.Clear();
             _dependentsBySource.Clear();
@@ -1975,6 +1999,7 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         {
             TrimL1ToBytesLocked(_maxL1Bytes);
         }
+        SyncReportedResidentBytesLocked();
     }
 
     private void PutL3Locked(ThumbnailCacheKey key, ThumbnailMetadataEntry metadata, byte[] compressedBytes)
@@ -1982,18 +2007,28 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         long entryBytes = compressedBytes.LongLength + EstimateMetadataBytes(metadata);
         if (_l3Map.TryGetValue(key, out var existing))
         {
-            long prevBytes = existing.Value.EstimatedBytes;
+            long prevBytes = existing.EstimatedBytes;
             _l3Bytes = prevBytes >= _l3Bytes ? 0L : _l3Bytes - prevBytes;
-            existing.Value = new L3Entry(key, metadata, compressedBytes, entryBytes);
+            if (existing.InProtected)
+            {
+                _l3ProtectedBytes = prevBytes >= _l3ProtectedBytes ? 0L : _l3ProtectedBytes - prevBytes;
+            }
+            existing.Metadata = metadata;
+            existing.CompressedBytes = compressedBytes;
+            existing.EstimatedBytes = entryBytes;
             _l3Bytes = AssetGalleryThumbnailCache.SaturatingAdd(_l3Bytes, entryBytes);
-            _l3Lru.Remove(existing);
-            _l3Lru.AddFirst(existing);
+            if (existing.InProtected)
+            {
+                _l3ProtectedBytes = AssetGalleryThumbnailCache.SaturatingAdd(_l3ProtectedBytes, entryBytes);
+                DemoteL3ProtectedOverflowLocked();
+            }
+            PromoteL3NodeLocked(existing);
         }
         else
         {
-            var node = new LinkedListNode<L3Entry>(new L3Entry(key, metadata, compressedBytes, entryBytes));
-            _l3Lru.AddFirst(node);
-            _l3Map[key] = node;
+            var entry = new L3Node(key, metadata, compressedBytes, entryBytes);
+            entry.ListNode = _l3Probation.AddFirst(entry);
+            _l3Map[key] = entry;
             _l3Bytes = AssetGalleryThumbnailCache.SaturatingAdd(_l3Bytes, entryBytes);
             AddKeyToIndex(_l3ByAssetId, key.AssetUniqueId, key);
             AddKeyToIndex(_l3BySourceFile, key.SourceFileKey, key);
@@ -2005,6 +2040,74 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         }
 
         _l3LedgerHandle?.UpdateBytes(_l3Bytes);
+        SyncReportedResidentBytesLocked();
+    }
+
+    private long ComputeL3ProtectedBudgetBytes() =>
+        _maxL3Bytes <= 0L
+            ? long.MaxValue
+            : (_maxL3Bytes == 1L ? 0L : Math.Clamp((long)Math.Round(_maxL3Bytes * 0.75), 1L, _maxL3Bytes - 1L));
+
+    private void PromoteL3NodeLocked(L3Node node)
+    {
+        node.AccessCount++;
+        if (node.ListNode == null)
+        {
+            return;
+        }
+
+        if (!node.InProtected)
+        {
+            long protectedBudget = ComputeL3ProtectedBudgetBytes();
+            if (node.AccessCount >= 2 && protectedBudget > 0L)
+            {
+                _l3Probation.Remove(node.ListNode);
+                node.InProtected = true;
+                _l3Protected.AddFirst(node.ListNode);
+                _l3ProtectedBytes = AssetGalleryThumbnailCache.SaturatingAdd(_l3ProtectedBytes, node.EstimatedBytes);
+                DemoteL3ProtectedOverflowLocked();
+            }
+            else if (!ReferenceEquals(_l3Probation.First, node.ListNode))
+            {
+                _l3Probation.Remove(node.ListNode);
+                _l3Probation.AddFirst(node.ListNode);
+            }
+        }
+        else if (!ReferenceEquals(_l3Protected.First, node.ListNode))
+        {
+            _l3Protected.Remove(node.ListNode);
+            _l3Protected.AddFirst(node.ListNode);
+        }
+    }
+
+    private void DemoteL3ProtectedOverflowLocked()
+    {
+        long protectedBudget = ComputeL3ProtectedBudgetBytes();
+        if (protectedBudget == long.MaxValue)
+        {
+            return;
+        }
+
+        while (_l3ProtectedBytes > protectedBudget && _l3Protected.Last is { } demoteListNode)
+        {
+            var demoted = demoteListNode.Value;
+            _l3Protected.RemoveLast();
+            long bytes = demoted.EstimatedBytes;
+            _l3ProtectedBytes = bytes >= _l3ProtectedBytes ? 0L : _l3ProtectedBytes - bytes;
+            demoted.InProtected = false;
+            _l3Probation.AddFirst(demoteListNode);
+        }
+    }
+
+    private void SyncReportedResidentBytesLocked()
+    {
+        long current = AssetGalleryThumbnailCache.SaturatingAdd(_l1Bytes, _l3Bytes);
+        long delta = current - _reportedResidentBytes;
+        if (delta != 0L)
+        {
+            _reportedResidentBytes = current;
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Thumbnail, deltaBytes: delta);
+        }
     }
 
     private (int EvictedCount, long ReclaimedBytes) TrimL1ToBytesLocked(long targetBytes)
@@ -2014,11 +2117,14 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         while (_l1Bytes > targetBytes && _l1Lru.Last != null)
         {
             var victim = _l1Lru.Last;
-            reclaimed = AssetGalleryThumbnailCache.SaturatingAdd(reclaimed, victim.Value.EstimatedBytes);
-            RemoveL1NodeLocked(victim);
+            long bytes = victim.Value.EstimatedBytes;
+            reclaimed = AssetGalleryThumbnailCache.SaturatingAdd(reclaimed, bytes);
+            RemoveL1NodeLocked(victim, syncTelemetry: false);
             evicted++;
+            CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Thumbnail, reclaimedBytes: bytes);
         }
 
+        SyncReportedResidentBytesLocked();
         return (evicted, reclaimed);
     }
 
@@ -2026,18 +2132,26 @@ public sealed class MultiLevelThumbnailStore : IDisposable
     {
         int evicted = 0;
         long reclaimed = 0L;
-        while (_l3Bytes > targetBytes && _l3Lru.Last != null)
+        while (_l3Bytes > targetBytes)
         {
-            var victim = _l3Lru.Last;
-            reclaimed = AssetGalleryThumbnailCache.SaturatingAdd(reclaimed, victim.Value.EstimatedBytes);
-            RemoveL3NodeLocked(victim);
+            L3Node? victim = (_l3Probation.Last ?? _l3Protected.Last)?.Value;
+            if (victim == null)
+            {
+                break;
+            }
+
+            long bytes = victim.EstimatedBytes;
+            reclaimed = AssetGalleryThumbnailCache.SaturatingAdd(reclaimed, bytes);
+            RemoveL3NodeLocked(victim, syncTelemetry: false);
             evicted++;
+            CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Thumbnail, reclaimedBytes: bytes);
         }
 
+        SyncReportedResidentBytesLocked();
         return (evicted, reclaimed);
     }
 
-    private void RemoveL1NodeLocked(LinkedListNode<L1Entry> node)
+    private void RemoveL1NodeLocked(LinkedListNode<L1Entry> node, bool syncTelemetry = true)
     {
         var key = node.Value.Key;
         long bytes = node.Value.EstimatedBytes;
@@ -2046,17 +2160,37 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         RemoveKeyFromIndex(_l1ByAssetId, key.AssetUniqueId, key);
         RemoveKeyFromIndex(_l1BySourceFile, key.SourceFileKey, key);
         _l1Bytes = bytes >= _l1Bytes ? 0L : _l1Bytes - bytes;
+        if (syncTelemetry)
+        {
+            SyncReportedResidentBytesLocked();
+        }
     }
 
-    private void RemoveL3NodeLocked(LinkedListNode<L3Entry> node)
+    private void RemoveL3NodeLocked(L3Node node, bool syncTelemetry = true)
     {
-        var key = node.Value.Key;
-        long bytes = node.Value.EstimatedBytes;
-        _l3Lru.Remove(node);
+        var key = node.Key;
+        long bytes = node.EstimatedBytes;
+        if (node.ListNode != null)
+        {
+            if (node.InProtected)
+            {
+                _l3Protected.Remove(node.ListNode);
+                _l3ProtectedBytes = bytes >= _l3ProtectedBytes ? 0L : _l3ProtectedBytes - bytes;
+            }
+            else
+            {
+                _l3Probation.Remove(node.ListNode);
+            }
+            node.ListNode = null;
+        }
         _l3Map.Remove(key);
         RemoveKeyFromIndex(_l3ByAssetId, key.AssetUniqueId, key);
         RemoveKeyFromIndex(_l3BySourceFile, key.SourceFileKey, key);
         _l3Bytes = bytes >= _l3Bytes ? 0L : _l3Bytes - bytes;
+        if (syncTelemetry)
+        {
+            SyncReportedResidentBytesLocked();
+        }
     }
 
     private int RemoveAssetsFromL1Locked(HashSet<string> assetIds)

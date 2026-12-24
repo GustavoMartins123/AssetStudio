@@ -10,7 +10,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Audio;
+using AssetStudio.Caching;
 using AssetStudio.Multimedia;
+using AssetStudio.Storage;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services
@@ -436,13 +438,28 @@ namespace AssetStudio.Avalonia.Services
             if (ShouldTranscodeAudioForPreview(formatExtension, preferTranscode))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var workDir = string.IsNullOrEmpty(tempDirectory) ? Path.GetTempPath() : tempDirectory;
+                long estimatedBytes = sampleData.LongLength * 4L;
+                string workDir;
+                if (string.IsNullOrEmpty(tempDirectory))
+                {
+                    workDir = TempStorageRouter.Default.ResolveTempDirectory(requiredBytes: estimatedBytes, subFolder: "Audio");
+                }
+                else
+                {
+                    TempStorageRouter.Default.EnsureSpaceOrSpillover(tempDirectory, estimatedBytes, "Audio", out workDir, out _);
+                }
+
                 var inputPath = MediaTempFiles.CreateUniquePath(workDir, "assetstudio_audio_in_", formatExtension);
                 var outputPath = MediaTempFiles.CreateUniquePath(workDir, "assetstudio_audio_out_", ".wav");
                 var outputOwnershipTransferred = false;
+                long stagedInputBytes = 0L;
+                long stagedOutputBytes = 0L;
+                CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Audio);
                 try
                 {
                     File.WriteAllBytes(inputPath, sampleData);
+                    stagedInputBytes = sampleData.LongLength;
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Audio, deltaBytes: stagedInputBytes);
                     var succeeded = transcoder != null
                         ? transcoder(inputPath, outputPath, cancellationToken)
                         : FFmpegAudioTranscoder.TryTranscodeToPcmWav(inputPath, outputPath, cancellationToken).Success;
@@ -472,6 +489,8 @@ namespace AssetStudio.Avalonia.Services
                                 return result;
                             }
 
+                            stagedOutputBytes = fileInfo.Length;
+                            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Audio, deltaBytes: stagedOutputBytes);
                             sampleData = File.ReadAllBytes(outputPath);
                         }
                     }
@@ -479,9 +498,19 @@ namespace AssetStudio.Avalonia.Services
                 finally
                 {
                     MediaTempFiles.TryDeleteNow(inputPath);
+                    if (stagedInputBytes > 0L && !File.Exists(inputPath))
+                    {
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Audio, deltaBytes: -stagedInputBytes);
+                        CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Audio, bytes: stagedInputBytes);
+                    }
                     if (!outputOwnershipTransferred)
                     {
                         MediaTempFiles.TryDeleteNow(outputPath);
+                        if (stagedOutputBytes > 0L && !File.Exists(outputPath))
+                        {
+                            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Audio, deltaBytes: -stagedOutputBytes);
+                            CacheCoordinatorRegistry.Default.RecordReclaimedBytes(CacheCategory.Audio, bytes: stagedOutputBytes);
+                        }
                     }
                 }
             }
@@ -816,9 +845,21 @@ namespace AssetStudio.Avalonia.Services
         {
             _factories = (factories ?? throw new ArgumentNullException(nameof(factories))).ToArray();
             _dispatchToUi = dispatchToUi ?? (static action => action());
-            _tempDirectory = string.IsNullOrEmpty(tempDirectory) ? Path.GetTempPath() : tempDirectory;
+            _tempDirectory = string.IsNullOrEmpty(tempDirectory) ? ResolveDefaultAudioTempDirectory() : tempDirectory;
             _log = log;
             _nowTickMsProvider = nowTickMsProvider ?? (static () => Environment.TickCount64);
+        }
+
+        private static string ResolveDefaultAudioTempDirectory()
+        {
+            try
+            {
+                return TempStorageRouter.Default.ResolveTempDirectory(subFolder: "Audio", requireFreeSpace: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return Path.Combine(Path.GetTempPath(), "AssetStudio", "Temp", "Audio");
+            }
         }
 
         /// <summary>
