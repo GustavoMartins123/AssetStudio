@@ -20,9 +20,6 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
     public const int DefaultInteractiveBurstFairnessLimit = 8;
 
     private const int LaneCount = 6;
-    private const double EwmaAlpha = 0.25;
-    private const double InteractiveLatencyPressureThresholdMs = 15.0;
-    private const double BackgroundLatencyPressureThresholdMs = 100.0;
 
     private static readonly GlobalWorkloadCoordinator s_default = new();
 
@@ -108,8 +105,8 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
                     return Math.Max(1, max);
                 }
 
-                double factor = Math.Clamp(1.0 - sat * 0.5, 0.25, 1.0);
-                return Math.Clamp((int)Math.Floor(max * factor), 1, Math.Max(1, max));
+                double factor = Math.Clamp(1.0 - sat, 0.0, 1.0);
+                return Math.Clamp((int)Math.Ceiling(max * factor), 1, Math.Max(1, max));
             }
         }
 
@@ -269,9 +266,9 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
             throw new ArgumentOutOfRangeException(nameof(effectiveCpuCores), effectiveCpuCores.Value, "Effective CPU cores must be positive.");
         }
 
-        if (interactiveBurstFairnessLimit <= 0)
+        if (interactiveBurstFairnessLimit < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(interactiveBurstFairnessLimit), interactiveBurstFairnessLimit, "Fairness limit must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(interactiveBurstFairnessLimit), interactiveBurstFairnessLimit, "Fairness limit cannot be negative.");
         }
 
         if (maxGpuSlots.HasValue && maxGpuSlots.Value <= 0)
@@ -281,7 +278,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
 
         _effectiveCpuCores = effectiveCpuCores ?? DetectEffectiveCpuCores();
         _interactiveBurstFairnessLimit = interactiveBurstFairnessLimit;
-        _maxGpuSlots = maxGpuSlots ?? Math.Clamp(_effectiveCpuCores / 2, 1, 2);
+        _maxGpuSlots = maxGpuSlots ?? _effectiveCpuCores;
         _volumeComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         _volumes = new ConcurrentDictionary<string, VolumeState>(_volumeComparer);
 
@@ -328,7 +325,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
     internal long PushMemoryPressure(double ratio, double parallelismScale)
     {
         double clampedRatio = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.0, 1.0) : 0.0;
-        double clampedScale = double.IsFinite(parallelismScale) ? Math.Clamp(parallelismScale, 0.1, 1.0) : 1.0;
+        double clampedScale = double.IsFinite(parallelismScale) ? Math.Clamp(parallelismScale, 0.0, 1.0) : 1.0;
         long nextVersion;
         lock (_pressureGate)
         {
@@ -513,16 +510,21 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
         string? volumeKey = null,
         int downstreamCapacityHint = 0)
     {
+        string? normalizedVolume = NormalizeVolumeKey(volumeKey);
+        int effectiveLimit = GetEffectiveConcurrency(kind, priority, normalizedVolume, downstreamCapacityHint);
+        int effective = requestedMax > 0 ? Math.Min(effectiveLimit, requestedMax) : effectiveLimit;
+
         if (CurrentNestingDepth > 0)
         {
-            Interlocked.Increment(ref _totalNestedCollapsed);
-            return 1;
-        }
+            int activeWorkers = GetActiveWorkerCountForCapacity(kind, normalizedVolume);
+            int spare = Math.Max(0, effectiveLimit - activeWorkers);
+            if (spare <= 1)
+            {
+                Interlocked.Increment(ref _totalNestedCollapsed);
+                return 1;
+            }
 
-        int effective = GetEffectiveConcurrency(kind, priority, volumeKey, downstreamCapacityHint);
-        if (requestedMax > 0)
-        {
-            effective = Math.Min(effective, requestedMax);
+            effective = Math.Min(effective, spare);
         }
 
         return Math.Max(1, effective);
@@ -871,18 +873,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(body);
         ThrowIfDisposed();
 
-        if (CurrentNestingDepth > 0)
-        {
-            Interlocked.Increment(ref _totalNestedCollapsed);
-            foreach (var item in source)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                await body(item, cancellationToken).ConfigureAwait(false);
-            }
-
-            return;
-        }
-
+        bool isNested = CurrentNestingDepth > 0;
         int dop = GetRecommendedDegreeOfParallelism(
             descriptor.Kind,
             descriptor.Priority,
@@ -892,6 +883,17 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
 
         if (dop <= 1)
         {
+            if (isNested)
+            {
+                foreach (var item in source)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await body(item, cancellationToken).ConfigureAwait(false);
+                }
+
+                return;
+            }
+
             using var lease = await AcquireLeaseAsync(descriptor, cancellationToken).ConfigureAwait(false);
             var previous = PushAsyncNesting(descriptor.Kind);
             try
@@ -918,15 +920,32 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
 
         await Parallel.ForEachAsync(source, options, async (item, ct) =>
         {
-            using var lease = await AcquireLeaseAsync(descriptor, ct).ConfigureAwait(false);
-            var previous = PushAsyncNesting(descriptor.Kind);
+            WorkloadLease? lease = null;
+            AsyncNestingNode? previous = null;
+            bool pushedNesting = false;
             try
             {
+                if (isNested)
+                {
+                    TryAcquireLeaseCore(descriptor, allowReentrantPassThrough: false, out lease);
+                }
+                else
+                {
+                    lease = await AcquireLeaseAsync(descriptor, ct).ConfigureAwait(false);
+                }
+
+                previous = PushAsyncNesting(descriptor.Kind);
+                pushedNesting = true;
                 await body(item, ct).ConfigureAwait(false);
             }
             finally
             {
-                _asyncNesting.Value = previous;
+                if (pushedNesting)
+                {
+                    _asyncNesting.Value = previous;
+                }
+
+                lease?.Dispose();
             }
         }).ConfigureAwait(false);
     }
@@ -947,18 +966,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
             return;
         }
 
-        if (CurrentNestingDepth > 0)
-        {
-            Interlocked.Increment(ref _totalNestedCollapsed);
-            for (int i = fromInclusive; i < toExclusive; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                body(i);
-            }
-
-            return;
-        }
-
+        bool isNested = CurrentNestingDepth > 0;
         int totalItems = toExclusive - fromInclusive;
         int requested = maxDegreeOfParallelism > 0 ? Math.Min(maxDegreeOfParallelism, totalItems) : totalItems;
         int dop = GetRecommendedDegreeOfParallelism(
@@ -968,117 +976,135 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
             descriptor.VolumeKey,
             descriptor.DownstreamCapacityHint);
 
-        using var primaryLease = AcquireLease(descriptor, cancellationToken);
-        if (dop <= 1)
+        WorkloadLease? primaryLease = null;
+        try
         {
-            for (int i = fromInclusive; i < toExclusive; i++)
+            if (isNested)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                body(i);
+                if (!IsInsideLane(descriptor.Kind) && !SharesGlobalCpuBudget(descriptor.Kind))
+                {
+                    TryAcquireLeaseCore(descriptor, allowReentrantPassThrough: false, out primaryLease);
+                }
+            }
+            else
+            {
+                primaryLease = AcquireLease(descriptor, cancellationToken);
             }
 
-            return;
-        }
-
-        var extraLeases = new List<WorkloadLease>(Math.Max(0, dop - 1));
-        for (int i = 1; i < dop; i++)
-        {
-            // Reserve genuine extra slots rather than collapsing against the caller thread's primary lease.
-            if (!TryAcquireLeaseCore(descriptor, allowReentrantPassThrough: false, out var extraLease) || extraLease == null)
+            if (dop <= 1)
             {
-                break;
+                for (int i = fromInclusive; i < toExclusive; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    body(i);
+                }
+
+                return;
             }
 
-            extraLeases.Add(extraLease);
-        }
-
-        if (extraLeases.Count == 0)
-        {
-            for (int i = fromInclusive; i < toExclusive; i++)
+            var extraLeases = new List<WorkloadLease>(Math.Max(0, dop - 1));
+            for (int i = 1; i < dop; i++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                body(i);
+                if (!TryAcquireLeaseCore(descriptor, allowReentrantPassThrough: false, out var extraLease) || extraLease == null)
+                {
+                    break;
+                }
+
+                extraLeases.Add(extraLease);
             }
 
-            return;
-        }
-
-        int nextOffset = -1;
-        Exception? firstError = null;
-        var workerTasks = new Task[extraLeases.Count];
-        int startedCount = 0;
-
-        void RunWorkerLoop(WorkloadLease? workerLease, bool ownsThreadNesting)
-        {
-            CoordinatorNestingToken? threadToken = null;
-            AsyncNestingNode? previousAsync = null;
-            if (ownsThreadNesting)
+            if (extraLeases.Count == 0)
             {
-                threadToken = EnterThreadNesting(descriptor.Kind);
-                previousAsync = PushAsyncNesting(descriptor.Kind);
+                for (int i = fromInclusive; i < toExclusive; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    body(i);
+                }
+
+                return;
+            }
+
+            int nextOffset = -1;
+            Exception? firstError = null;
+            var workerTasks = new Task[extraLeases.Count];
+            int startedCount = 0;
+
+            void RunWorkerLoop(WorkloadLease? workerLease, bool ownsThreadNesting)
+            {
+                CoordinatorNestingToken? threadToken = null;
+                AsyncNestingNode? previousAsync = null;
+                if (ownsThreadNesting)
+                {
+                    threadToken = EnterThreadNesting(descriptor.Kind);
+                    previousAsync = PushAsyncNesting(descriptor.Kind);
+                }
+
+                try
+                {
+                    while (Volatile.Read(ref firstError) == null)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int offset = Interlocked.Increment(ref nextOffset);
+                        if ((uint)offset >= (uint)totalItems)
+                        {
+                            break;
+                        }
+
+                        body(fromInclusive + offset);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref firstError, ex, null);
+                }
+                finally
+                {
+                    if (ownsThreadNesting)
+                    {
+                        _asyncNesting.Value = previousAsync;
+                        if (threadToken != null)
+                        {
+                            Volatile.Write(ref threadToken.Active, 0);
+                        }
+                    }
+
+                    workerLease?.Dispose();
+                }
             }
 
             try
             {
-                while (Volatile.Read(ref firstError) == null)
+                for (int i = 0; i < extraLeases.Count; i++)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    int offset = Interlocked.Increment(ref nextOffset);
-                    if ((uint)offset >= (uint)totalItems)
-                    {
-                        break;
-                    }
-
-                    body(fromInclusive + offset);
+                    var capturedLease = extraLeases[i];
+                    workerTasks[i] = Task.Run(() => RunWorkerLoop(capturedLease, ownsThreadNesting: true), CancellationToken.None);
+                    startedCount++;
                 }
             }
-            catch (Exception ex)
+            catch (Exception startEx)
             {
-                Interlocked.CompareExchange(ref firstError, ex, null);
-            }
-            finally
-            {
-                if (ownsThreadNesting)
+                Interlocked.CompareExchange(ref firstError, startEx, null);
+                for (int j = startedCount; j < extraLeases.Count; j++)
                 {
-                    _asyncNesting.Value = previousAsync;
-                    if (threadToken != null)
-                    {
-                        Volatile.Write(ref threadToken.Active, 0);
-                    }
+                    extraLeases[j].Dispose();
                 }
 
-                workerLease?.Dispose();
-            }
-        }
-
-        try
-        {
-            for (int i = 0; i < extraLeases.Count; i++)
-            {
-                var capturedLease = extraLeases[i];
-                workerTasks[i] = Task.Run(() => RunWorkerLoop(capturedLease, ownsThreadNesting: true), CancellationToken.None);
-                startedCount++;
-            }
-        }
-        catch (Exception startEx)
-        {
-            Interlocked.CompareExchange(ref firstError, startEx, null);
-            for (int j = startedCount; j < extraLeases.Count; j++)
-            {
-                extraLeases[j].Dispose();
+                WaitForStartedWorkers(workerTasks, startedCount);
+                ExceptionDispatchInfo.Capture(startEx).Throw();
             }
 
+            RunWorkerLoop(workerLease: null, ownsThreadNesting: false);
             WaitForStartedWorkers(workerTasks, startedCount);
-            ExceptionDispatchInfo.Capture(startEx).Throw();
+
+            var captured = Volatile.Read(ref firstError);
+            if (captured != null)
+            {
+                ExceptionDispatchInfo.Capture(captured).Throw();
+            }
         }
-
-        RunWorkerLoop(workerLease: null, ownsThreadNesting: false);
-        WaitForStartedWorkers(workerTasks, startedCount);
-
-        var captured = Volatile.Read(ref firstError);
-        if (captured != null)
+        finally
         {
-            ExceptionDispatchInfo.Capture(captured).Throw();
+            primaryLease?.Dispose();
         }
     }
 
@@ -1690,7 +1716,9 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
                 return null;
             }
 
-            if ((hasNormal || hasBackground) && lane.ConsecutiveInteractiveGrants >= _interactiveBurstFairnessLimit)
+            if (_interactiveBurstFairnessLimit > 0
+                && (hasNormal || hasBackground)
+                && lane.ConsecutiveInteractiveGrants >= _interactiveBurstFairnessLimit)
             {
                 return null;
             }
@@ -1709,7 +1737,8 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
             return null;
         }
 
-        bool preferLowerForFairness = hasInteractive
+        bool preferLowerForFairness = _interactiveBurstFairnessLimit > 0
+            && hasInteractive
             && (hasNormal || hasBackground)
             && lane.ConsecutiveInteractiveGrants >= _interactiveBurstFairnessLimit;
 
@@ -1742,7 +1771,8 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
             }
         }
 
-        bool preferBgForFairness = hasNormal
+        bool preferBgForFairness = _interactiveBurstFairnessLimit > 0
+            && hasNormal
             && hasBackground
             && lane.ConsecutiveNormalGrants >= _interactiveBurstFairnessLimit;
 
@@ -1903,10 +1933,14 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
     {
         int limit = ComputeGlobalWorkerLimit(priority);
         bool isInteractive = IsInteractiveWaiter(kind, priority);
-        if (!isInteractive && _effectiveCpuCores > 1 && HasPendingInteractivePressure())
+        if (!isInteractive && _effectiveCpuCores > 1)
         {
-            int reservedHeadroom = Math.Clamp(_effectiveCpuCores / 4, 1, Math.Max(1, _effectiveCpuCores - 1));
-            limit = Math.Max(1, Math.Min(limit, _effectiveCpuCores - reservedHeadroom));
+            int queuedInteractive = GetActiveInteractiveWaiterCount();
+            if (queuedInteractive > 0)
+            {
+                int dynamicReserve = Math.Min(queuedInteractive, _effectiveCpuCores - 1);
+                limit = Math.Max(1, Math.Min(limit, _effectiveCpuCores - dynamicReserve));
+            }
         }
 
         while (true)
@@ -1967,12 +2001,38 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
         DecrementNonNegative(ref _activeGpuSlots);
     }
 
+    private int GetActiveWorkerCountForCapacity(WorkloadKind kind, string? normalizedVolume)
+    {
+        if (kind == WorkloadKind.IoBound)
+        {
+            if (normalizedVolume != null && _volumes.TryGetValue(normalizedVolume, out var volumeState))
+            {
+                return Volatile.Read(ref volumeState.ActiveCount);
+            }
+
+            return Volatile.Read(ref _unprofiledIoActive);
+        }
+
+        if (kind == WorkloadKind.GpuBound)
+        {
+            return Volatile.Read(ref _activeGpuSlots);
+        }
+
+        return Volatile.Read(ref _globalActiveWorkers);
+    }
+
+    private int GetActiveInteractiveWaiterCount()
+    {
+        return Math.Max(0, Volatile.Read(ref _interactiveQueuedWaiters))
+            + Math.Max(0, Volatile.Read(ref _externalInteractiveWaitersHint));
+    }
+
     private int ComputeUnprofiledIoLimit(WorkloadPriority priority)
     {
         PressureState pressure = Volatile.Read(ref _pressureState);
         double scale = priority >= WorkloadPriority.Interactive ? 1.0 : pressure.ParallelismScale;
-        int baseIo = Math.Max(1, _effectiveCpuCores);
-        return Math.Clamp((int)Math.Floor(baseIo * scale), 1, baseIo);
+        int baseIo = Math.Max(_effectiveCpuCores, 8);
+        return Math.Clamp((int)Math.Floor(baseIo * scale + 1e-9), 1, baseIo);
     }
 
     private int ComputeGlobalWorkerLimit(WorkloadPriority priority)
@@ -1982,24 +2042,8 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
             return _effectiveCpuCores;
         }
 
-        PressureState pressure = Volatile.Read(ref _pressureState);
-        double cpuLoad = Volatile.Read(ref _cpuUtilizationRatio);
-        double cpuScale = cpuLoad >= 0.85
-            ? Math.Clamp(1.0 - (cpuLoad - 0.85) * 3.0, 0.35, 1.0)
-            : 1.0;
-
-        double combined = Math.Clamp(pressure.ParallelismScale * cpuScale, 0.25, 1.0);
-        if (priority <= WorkloadPriority.Background)
-        {
-            double interactiveLatency = ReadInteractiveWaitEwmaMs();
-            if (interactiveLatency > InteractiveLatencyPressureThresholdMs)
-            {
-                double latencyScale = Math.Clamp(InteractiveLatencyPressureThresholdMs / interactiveLatency, 0.25, 1.0);
-                combined = Math.Min(combined, latencyScale);
-            }
-        }
-
-        return Math.Clamp((int)Math.Floor(_effectiveCpuCores * combined), 1, _effectiveCpuCores);
+        double scale = Volatile.Read(ref _pressureState).ParallelismScale;
+        return Math.Clamp((int)Math.Floor(_effectiveCpuCores * scale + 1e-9), 1, _effectiveCpuCores);
     }
 
     private int ComputeLaneEffectiveLimit(WorkloadKind kind, WorkloadPriority priority, string? volumeKey)
@@ -2014,13 +2058,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
                 return globalLimit;
 
             case WorkloadKind.MemoryBound:
-            {
-                double memRatio = Volatile.Read(ref _pressureState).Ratio;
-                double scale = memRatio >= 0.70
-                    ? Math.Clamp(1.0 - (memRatio - 0.70) * 2.5, 0.25, 1.0)
-                    : 1.0;
-                return Math.Clamp((int)Math.Floor(globalLimit * scale + 1e-9), 1, globalLimit);
-            }
+                return globalLimit;
 
             case WorkloadKind.GpuBound:
                 return Math.Max(1, Volatile.Read(ref _maxGpuSlots));
@@ -2037,20 +2075,14 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
 
             case WorkloadKind.Background:
             {
-                int reserve = _effectiveCpuCores > 1 ? Math.Clamp(_effectiveCpuCores / 4, 1, _effectiveCpuCores - 1) : 0;
-                int bgBase = Math.Max(1, globalLimit - reserve);
-                if (HasPendingInteractivePressure())
+                int queuedInteractive = GetActiveInteractiveWaiterCount();
+                if (queuedInteractive <= 0)
                 {
-                    bgBase = 1;
+                    return globalLimit;
                 }
 
-                double bgLatency = Volatile.Read(ref _lanes[(int)WorkloadKind.Background].LatencyEwmaMs);
-                if (bgLatency > BackgroundLatencyPressureThresholdMs && bgBase > 1)
-                {
-                    bgBase = Math.Max(1, bgBase / 2);
-                }
-
-                return Math.Max(1, bgBase);
+                int dynamicReserve = Math.Min(queuedInteractive, Math.Max(0, _effectiveCpuCores - 1));
+                return Math.Max(1, globalLimit - dynamicReserve);
             }
 
             default:
@@ -2061,8 +2093,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
     private bool HasPendingInteractivePressure()
     {
         return Volatile.Read(ref _interactiveQueuedWaiters) > 0
-            || Volatile.Read(ref _externalInteractiveWaitersHint) > 0
-            || ReadInteractiveWaitEwmaMs() > InteractiveLatencyPressureThresholdMs;
+            || Volatile.Read(ref _externalInteractiveWaitersHint) > 0;
     }
 
     private WorkloadLease CreateActiveLease(
@@ -2187,7 +2218,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
         {
             long currentBits = Interlocked.Read(ref _interactiveWaitEwmaMsBits);
             double current = BitConverter.Int64BitsToDouble(currentBits);
-            double updated = current <= 0.0 ? sampleMs : current + (sampleMs - current) * EwmaAlpha;
+            double updated = current <= 0.0 ? sampleMs : (current + sampleMs) * 0.5;
             long updatedBits = BitConverter.DoubleToInt64Bits(updated);
             if (Interlocked.CompareExchange(ref _interactiveWaitEwmaMsBits, updatedBits, currentBits) == currentBits)
             {
@@ -2215,7 +2246,7 @@ public sealed class GlobalWorkloadCoordinator : IDisposable
     private static double ClampUnit(double value) => double.IsFinite(value) ? Math.Clamp(value, 0.0, 1.0) : 0.0;
 
     private static double UpdateEwma(double current, double sample) =>
-        current <= 0.0 ? sample : current + (sample - current) * EwmaAlpha;
+        current <= 0.0 ? sample : (current + sample) * 0.5;
 
     private static void UpdatePeak(ref int target, int candidate)
     {

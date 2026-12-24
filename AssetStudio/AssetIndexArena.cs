@@ -771,18 +771,18 @@ namespace AssetStudio
                             break;
                         }
 
-                        if (pathIds != null) pathIds[i] = Volatile.Read(ref snap.PathIds[idx]);
-                        if (byteSizes != null) byteSizes[i] = Volatile.Read(ref snap.ByteSizes[idx]);
-                        if (classIds != null) classIds[i] = Volatile.Read(ref snap.ClassIds[idx]);
-                        if (nameIds != null) nameIds[i] = Volatile.Read(ref snap.NameIds[idx]);
+                        if (pathIds != null) pathIds[i] = snap.PathIds[idx];
+                        if (byteSizes != null) byteSizes[i] = snap.ByteSizes[idx];
+                        if (classIds != null) classIds[i] = snap.ClassIds[idx];
+                        if (nameIds != null) nameIds[i] = snap.NameIds[idx];
                         if (containerDirIds != null)
                         {
-                            containerDirIds[i] = Volatile.Read(ref snap.ContainerDirIds[idx]);
-                            containerLeafIds![i] = Volatile.Read(ref snap.ContainerLeafIds[idx]);
+                            containerDirIds[i] = snap.ContainerDirIds[idx];
+                            containerLeafIds![i] = snap.ContainerLeafIds[idx];
                         }
                         if (originIds != null)
                         {
-                            int oid = Volatile.Read(ref snap.OriginIds[idx]);
+                            int oid = snap.OriginIds[idx];
                             if ((uint)oid >= (uint)snap.Origins.Length)
                             {
                                 fallbackToLock = true;
@@ -2354,6 +2354,10 @@ namespace AssetStudio
                     customUniqueId: null,
                     preserveIndexedRow);
             }
+            public bool ApplyContainer(AssetHandleKey key, AssetContainerPath container)
+            {
+                return _arena.ApplyContainerUnlocked(key, container);
+            }
         }
 
         public void ExecuteWriteLocked<TState>(TState state, Action<ArenaWriteView, TState> action)
@@ -2362,6 +2366,7 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 _writeBatchDepth++;
+                BeginMutationUnlocked(bumpLogicalVersion: false);
                 try
                 {
                     action(new ArenaWriteView(this), state);
@@ -2369,11 +2374,13 @@ namespace AssetStudio
                 finally
                 {
                     _writeBatchDepth--;
-                    if (_writeBatchDepth == 0 && _snapshotDirtyInBatch)
+                    bool shouldPublish = _writeBatchDepth > 0 || _snapshotDirtyInBatch || _seqlockLogicalMutationPending;
+                    if (_writeBatchDepth == 0)
                     {
                         _snapshotDirtyInBatch = false;
-                        PublishReadSnapshotUnlocked();
                     }
+
+                    EndMutationUnlocked(shouldPublish);
                 }
             }
         }
@@ -3290,7 +3297,25 @@ namespace AssetStudio
         internal void PublishBatch(Action publish)
         {
             lock (_syncRoot)
-                publish();
+            {
+                _writeBatchDepth++;
+                BeginMutationUnlocked(bumpLogicalVersion: false);
+                try
+                {
+                    publish();
+                }
+                finally
+                {
+                    _writeBatchDepth--;
+                    bool shouldPublish = _writeBatchDepth > 0 || _snapshotDirtyInBatch || _seqlockLogicalMutationPending;
+                    if (_writeBatchDepth == 0)
+                    {
+                        _snapshotDirtyInBatch = false;
+                    }
+
+                    EndMutationUnlocked(shouldPublish);
+                }
+            }
         }
 
         public void ReserveSourceRows(int count)
@@ -3359,57 +3384,62 @@ namespace AssetStudio
         {
             lock (_syncRoot)
             {
-                if (!_indexByKey.TryGetValue(key, out var index))
+                return ApplyContainerUnlocked(key, container);
+            }
+        }
+
+        private bool ApplyContainerUnlocked(AssetHandleKey key, AssetContainerPath container)
+        {
+            if (!_indexByKey.TryGetValue(key, out var index))
+            {
+                return false;
+            }
+
+            var priority = _containerPriorities != null ? _containerPriorities[index] : (byte)0;
+            if (!container.IsPreferredTo(priority, priority == container.Priority
+                ? _containerPathTable.GetConcatenatedString(
+                    _containerDirIds[index],
+                    _stringPool.GetValidUtf8Span(_containerLeafIds[index]))
+                : null))
+            {
+                return true;
+            }
+
+            SplitAndInternContainerUnlocked(container.Path.AsSpan(), out int dirId, out int leafId);
+            BeginMutationUnlocked();
+            try
+            {
+                Volatile.Write(ref _containerDirIds[index], dirId);
+                Volatile.Write(ref _containerLeafIds[index], leafId);
+                if (container.Priority != 0)
                 {
-                    return false;
+                    (_containerPriorities ??= new byte[_originIds.Length])[index] = container.Priority;
+                }
+                else if (_containerPriorities != null)
+                {
+                    _containerPriorities[index] = 0;
                 }
 
-                var priority = _containerPriorities != null ? _containerPriorities[index] : (byte)0;
-                if (!container.IsPreferredTo(priority, priority == container.Priority
-                    ? _containerPathTable.GetConcatenatedString(
-                        _containerDirIds[index],
-                        _stringPool.GetValidUtf8Span(_containerLeafIds[index]))
-                    : null))
+                if ((ClassIDType)_classIds[index] == ClassIDType.Material)
                 {
-                    return true;
-                }
-
-                SplitAndInternContainerUnlocked(container.Path.AsSpan(), out int dirId, out int leafId);
-                BeginMutationUnlocked();
-                try
-                {
-                    Volatile.Write(ref _containerDirIds[index], dirId);
-                    Volatile.Write(ref _containerLeafIds[index], leafId);
-                    if (container.Priority != 0)
+                    int nameId = _nameIds[index];
+                    if (_stringPool.GetUtf8Length(nameId) == 0
+                        || _stringPool.StartsWithAsciiOrdinal(nameId, "Unnamed_Material_"u8))
                     {
-                        (_containerPriorities ??= new byte[_originIds.Length])[index] = container.Priority;
-                    }
-                    else if (_containerPriorities != null)
-                    {
-                        _containerPriorities[index] = 0;
-                    }
-
-                    if ((ClassIDType)_classIds[index] == ClassIDType.Material)
-                    {
-                        int nameId = _nameIds[index];
-                        if (_stringPool.GetUtf8Length(nameId) == 0
-                            || _stringPool.StartsWithAsciiOrdinal(nameId, "Unnamed_Material_"u8))
+                        ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.Path.AsSpan());
+                        if (!matName.IsEmpty)
                         {
-                            ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.Path.AsSpan());
-                            if (!matName.IsEmpty)
-                            {
-                                Volatile.Write(ref _nameIds[index], _stringPool.GetOrAdd(matName));
-                            }
+                            Volatile.Write(ref _nameIds[index], _stringPool.GetOrAdd(matName));
                         }
                     }
                 }
-                finally
-                {
-                    EndMutationUnlocked();
-                }
-
-                return true;
             }
+            finally
+            {
+                EndMutationUnlocked();
+            }
+
+            return true;
         }
 
         internal AssetContainerOrigin[] GetContainerOrigins(string serializedFileName)
@@ -4545,7 +4575,7 @@ namespace AssetStudio
             }
         }
 
-        private void EndMutationUnlocked()
+        private void EndMutationUnlocked(bool publishSnapshot = true)
         {
             if (--_seqlockDepth == 0)
             {
@@ -4557,7 +4587,10 @@ namespace AssetStudio
 
                 Thread.MemoryBarrier();
                 Interlocked.Increment(ref _seqlockSequence);
-                PublishReadSnapshotUnlocked();
+                if (publishSnapshot)
+                {
+                    PublishReadSnapshotUnlocked();
+                }
             }
         }
 

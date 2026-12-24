@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Caching;
 using AssetStudio.Scheduling;
 
 namespace AssetStudio.Modding
@@ -47,6 +49,7 @@ namespace AssetStudio.Modding
         {
             public CtsLease? ActiveCts;
             public readonly HashSet<string> InFlightUniqueIds = new(StringComparer.Ordinal);
+            public readonly Dictionary<string, long> PreloadedBytesByUid = new(StringComparer.Ordinal);
             public readonly List<WorkerEntry> ActiveWorkers = new();
         }
 
@@ -267,6 +270,15 @@ namespace AssetStudio.Modding
                 preloadedSnapshot = new HashSet<string>(preloadedUniqueIds, StringComparer.Ordinal);
             }
 
+            var projectKey = string.IsNullOrWhiteSpace(assetsManager.ProjectRoot) ? null : assetsManager.ProjectRoot;
+            var currentUid = currentItem.Handle?.UniqueID;
+            if (!string.IsNullOrEmpty(currentUid)
+                && currentItem.Handle?.RealObject != null
+                && preloadedSnapshot.Contains(currentUid))
+            {
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.MaterializedObject, projectKey);
+            }
+
             var (sortedItemsToLoad, toUnload) = ComputePreloadWindowPlan(
                 visibleAssetItems,
                 currentItem,
@@ -320,9 +332,14 @@ namespace AssetStudio.Modding
                 foreach (var uid in idsToUnload)
                 {
                     bool canUnload;
+                    long trackedBytes = 0;
                     lock (preloaderLock)
                     {
                         canUnload = !preloadedUniqueIds.Contains(uid) && !state.InFlightUniqueIds.Contains(uid);
+                        if (canUnload && state.PreloadedBytesByUid.Remove(uid, out var storedBytes))
+                        {
+                            trackedBytes = storedBytes;
+                        }
                     }
 
                     if (!canUnload)
@@ -333,7 +350,28 @@ namespace AssetStudio.Modding
                     var handle = assetsManager.ProjectIndex.GetHandle(uid);
                     if (handle != null)
                     {
+                        long reclaimedBytes = trackedBytes > 0
+                            ? trackedBytes
+                            : (handle.ByteSize > 0 ? handle.ByteSize : 0L);
                         LazyAssetResolutionService.UnloadAsset(handle);
+                        CacheCoordinatorRegistry.Default.RecordEviction(
+                            CacheCategory.MaterializedObject,
+                            projectKey,
+                            reclaimedBytes);
+                        if (trackedBytes > 0)
+                        {
+                            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                                CacheCategory.MaterializedObject,
+                                projectKey,
+                                -trackedBytes);
+                        }
+                    }
+                    else if (trackedBytes > 0)
+                    {
+                        CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                            CacheCategory.MaterializedObject,
+                            projectKey,
+                            -trackedBytes);
                     }
                 }
             }
@@ -394,19 +432,36 @@ namespace AssetStudio.Modding
                                     ct.ThrowIfCancellationRequested();
                                     if (item.Handle!.RealObject == null)
                                     {
+                                        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.MaterializedObject, projectKey);
+                                        long startTicks = Stopwatch.GetTimestamp();
                                         ensureLazyAssetReadyForPreview(item);
                                         assetsManager.ResolveHandle(item.Handle);
+                                        CacheCoordinatorRegistry.Default.RecordRebuild(
+                                            CacheCategory.MaterializedObject,
+                                            projectKey,
+                                            Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds);
                                     }
 
                                     if (!ct.IsCancellationRequested && item.Handle?.RealObject != null)
                                     {
                                         PreprocessPreloadedAssetForPreview(item, ct);
+                                        long itemBytes = item.Handle.ByteSize > 0 ? item.Handle.ByteSize : 0L;
+                                        long addedBytes = 0;
                                         lock (preloaderLock)
                                         {
-                                            if (!ct.IsCancellationRequested)
+                                            if (!ct.IsCancellationRequested && preloadedUniqueIds.Add(uid))
                                             {
-                                                preloadedUniqueIds.Add(uid);
+                                                state.PreloadedBytesByUid[uid] = itemBytes;
+                                                addedBytes = itemBytes;
                                             }
+                                        }
+
+                                        if (addedBytes > 0)
+                                        {
+                                            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                                                CacheCategory.MaterializedObject,
+                                                projectKey,
+                                                addedBytes);
                                         }
                                     }
                                 }, ct),
@@ -475,11 +530,6 @@ namespace AssetStudio.Modding
         private static bool HasPendingInteractivePressure()
         {
             var snapshot = GlobalWorkloadCoordinator.Default.GetTelemetrySnapshot();
-            if (snapshot.InteractiveWaitEwmaMs > 15.0)
-            {
-                return true;
-            }
-
             if (snapshot.Lanes.TryGetValue(WorkloadKind.LatencySensitive, out var latencyLane)
                 && (latencyLane.ActiveCount > 0 || latencyLane.QueuedInteractiveCount > 0))
             {

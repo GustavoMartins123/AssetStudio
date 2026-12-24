@@ -107,9 +107,9 @@ public sealed class PriorityWorkQueue<T> : IDisposable
             throw new ArgumentOutOfRangeException(nameof(capacity), capacity, "Queue capacity cannot be negative.");
         }
 
-        if (interactiveBurstFairnessLimit <= 0)
+        if (interactiveBurstFairnessLimit < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(interactiveBurstFairnessLimit), interactiveBurstFairnessLimit, "Fairness limit must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(interactiveBurstFairnessLimit), interactiveBurstFairnessLimit, "Fairness limit cannot be negative.");
         }
 
         _capacity = capacity;
@@ -486,7 +486,8 @@ public sealed class PriorityWorkQueue<T> : IDisposable
             return false;
         }
 
-        bool preferLower = hasInteractive
+        bool preferLower = _interactiveBurstFairnessLimit > 0
+            && hasInteractive
             && (hasNormal || hasBackground)
             && _consecutiveInteractiveDequeues >= _interactiveBurstFairnessLimit;
 
@@ -516,7 +517,8 @@ public sealed class PriorityWorkQueue<T> : IDisposable
             return true;
         }
 
-        bool preferBg = hasNormal
+        bool preferBg = _interactiveBurstFairnessLimit > 0
+            && hasNormal
             && hasBackground
             && _consecutiveNormalDequeues >= _interactiveBurstFairnessLimit;
 
@@ -620,7 +622,8 @@ public sealed class PriorityWorkQueue<T> : IDisposable
             return null;
         }
 
-        bool preferLower = hasInteractive
+        bool preferLower = _interactiveBurstFairnessLimit > 0
+            && hasInteractive
             && (hasNormal || hasBackground)
             && _consecutiveInteractivePromotions >= _interactiveBurstFairnessLimit;
 
@@ -650,7 +653,8 @@ public sealed class PriorityWorkQueue<T> : IDisposable
             return interactive;
         }
 
-        bool preferBg = hasNormal
+        bool preferBg = _interactiveBurstFairnessLimit > 0
+            && hasNormal
             && hasBackground
             && _consecutiveNormalPromotions >= _interactiveBurstFairnessLimit;
 

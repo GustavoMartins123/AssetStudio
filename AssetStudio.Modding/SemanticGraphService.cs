@@ -124,8 +124,8 @@ namespace AssetStudio.Modding
                 ? maxDegreeOfParallelism
                 : GetSemanticGraphMaxDegreeOfParallelism();
             var coordinated = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
-                WorkloadKind.Background,
-                WorkloadPriority.Background,
+                WorkloadKind.CpuBound,
+                WorkloadPriority.Normal,
                 requested);
             return new ParallelOptions
             {
@@ -2459,8 +2459,8 @@ namespace AssetStudio.Modding
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 parallelOptions.MaxDegreeOfParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
-                    WorkloadKind.Background,
-                    WorkloadPriority.Background,
+                    WorkloadKind.CpuBound,
+                    WorkloadPriority.Normal,
                     GetSemanticGraphMaxDegreeOfParallelism());
                 var batchCount = Math.Min(batchSize, sourcePaths.Count - i);
                 var batch = new string[batchCount];

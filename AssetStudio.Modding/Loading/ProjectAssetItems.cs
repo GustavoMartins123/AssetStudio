@@ -20,7 +20,7 @@ namespace AssetStudio.Modding
             var requested = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_STRUCTURE_THREADS", 0.4);
             var coordinated = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
                 WorkloadKind.CpuBound,
-                WorkloadPriority.Background,
+                WorkloadPriority.Normal,
                 requested);
             return new ParallelOptions
             {
