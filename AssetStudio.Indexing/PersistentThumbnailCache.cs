@@ -151,7 +151,7 @@ namespace AssetStudio.Indexing
         private readonly ConcurrentDictionary<string, long> _pendingTouches = new(StringComparer.Ordinal);
         private readonly Channel<QueueCommand> _writeChannel;
         private readonly CancellationTokenSource _disposeCts = new();
-        private readonly Task _writerTask;
+        private Task? _writerTask;
 
         private SqliteConnection? _writeConnection;
         private bool _initialized;
@@ -204,8 +204,14 @@ namespace AssetStudio.Indexing
                 SingleWriter = false,
                 AllowSynchronousContinuations = false
             });
+        }
 
-            _writerTask = Task.Run(RunWriterLoopAsync);
+        private void EnsureWriterStartedLocked()
+        {
+            if (_writerTask == null && Volatile.Read(ref _disposed) == 0)
+            {
+                _writerTask = Task.Run(RunWriterLoopAsync);
+            }
         }
 
         public string CacheRoot { get; }
@@ -266,15 +272,25 @@ namespace AssetStudio.Indexing
                 if (_writeChannel.Writer.TryWrite(new QueueCommand(pending)))
                 {
                     _nextSeq = nextSeq;
+                    EnsureWriterStartedLocked();
                 }
             }
         }
 
         public async Task FlushAsync(CancellationToken cancellationToken = default)
         {
+            var existingWriter = Volatile.Read(ref _writerTask);
             if (Volatile.Read(ref _disposed) != 0)
             {
-                await (_writerTask.IsCompleted ? Task.CompletedTask : _writerTask.WaitAsync(cancellationToken)).ConfigureAwait(false);
+                if (existingWriter != null && !existingWriter.IsCompleted)
+                {
+                    await existingWriter.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                return;
+            }
+
+            if (existingWriter == null)
+            {
                 return;
             }
 
@@ -333,7 +349,11 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            await (_writerTask.IsCompleted ? Task.CompletedTask : _writerTask.WaitAsync(cancellationToken)).ConfigureAwait(false);
+            existingWriter = Volatile.Read(ref _writerTask);
+            if (existingWriter != null && !existingWriter.IsCompleted)
+            {
+                await existingWriter.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         public bool TryReadMetadata(ThumbnailCacheKey key, out ThumbnailMetadataEntry? metadata)
@@ -667,24 +687,29 @@ namespace AssetStudio.Indexing
                 return;
             }
 
+            Task? writerTask;
+            lock (_enqueueLock)
+            {
+                _writeChannel.Writer.TryComplete();
+                writerTask = _writerTask;
+            }
+
+            if (writerTask != null)
+            {
+                try
+                {
+                    writerTask.GetAwaiter().GetResult();
+                }
+                catch
+                {
+                }
+            }
+
             try
             {
                 _disposeCts.Cancel();
             }
             catch (ObjectDisposedException)
-            {
-            }
-
-            lock (_enqueueLock)
-            {
-                _writeChannel.Writer.TryComplete();
-            }
-
-            try
-            {
-                _writerTask.GetAwaiter().GetResult();
-            }
-            catch
             {
             }
 
@@ -694,7 +719,7 @@ namespace AssetStudio.Indexing
                 try
                 {
                     ClearReadPool();
-                    DisposeWriteConnectionLocked();
+                    DisposeWriteConnectionLocked(checkpointWal: true);
                 }
                 finally
                 {
@@ -1758,12 +1783,26 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private void DisposeWriteConnectionLocked()
+        private void DisposeWriteConnectionLocked(bool checkpointWal = false)
         {
             var conn = _writeConnection;
             _writeConnection = null;
             if (conn != null)
             {
+                if (checkpointWal && _initialized && File.Exists(DatabasePath))
+                {
+                    try
+                    {
+                        using var cmd = conn.CreateCommand();
+                        cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                        cmd.ExecuteNonQuery();
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        Logger.Warning($"Failed to checkpoint thumbnail cache WAL during dispose for '{DatabasePath}': {ex.Message}");
+                    }
+                }
+
                 try
                 {
                     conn.Dispose();

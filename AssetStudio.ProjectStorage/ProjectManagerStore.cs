@@ -154,15 +154,17 @@ public sealed class ProjectManagerStore : IDisposable
 
     private static readonly string[] ImageExtensions = { ".png", ".jpg", ".jpeg", ".ico", ".bmp", ".webp" };
 
-    public static ProjectManagerStore Shared { get; } = new();
+    private static readonly Lazy<ProjectManagerStore> s_shared = new(() => new ProjectManagerStore());
+
+    public static ProjectManagerStore Shared => s_shared.Value;
 
     private readonly string _baseDirectory;
     private readonly string _dbPath;
     private readonly string _iconsDirectory;
     private readonly string _corruptSettingsBackupsDirectory;
     private readonly string _migrationBackupsDirectory;
-    private readonly SQLiteProjectIndexCache _indexCache;
-    private readonly ProjectAnalysisService _analysisService;
+    private readonly Lazy<SQLiteProjectIndexCache> _indexCache;
+    private readonly Lazy<ProjectAnalysisService> _analysisService;
     private readonly object _initLock = new();
     private bool _initialized;
     private int _disposed;
@@ -174,8 +176,8 @@ public sealed class ProjectManagerStore : IDisposable
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "AssetStudio",
                 "ProjectManager"),
-            new SQLiteProjectIndexCache(),
-            ProjectAnalysisService.Shared)
+            indexCacheFactory: static () => new SQLiteProjectIndexCache(),
+            analysisServiceFactory: static () => ProjectAnalysisService.Shared)
     {
     }
 
@@ -183,6 +185,17 @@ public sealed class ProjectManagerStore : IDisposable
         string baseDirectory,
         SQLiteProjectIndexCache? indexCache = null,
         ProjectAnalysisService? analysisService = null)
+        : this(
+            baseDirectory,
+            indexCacheFactory: indexCache != null ? () => indexCache : null,
+            analysisServiceFactory: analysisService != null ? () => analysisService : null)
+    {
+    }
+
+    private ProjectManagerStore(
+        string baseDirectory,
+        Func<SQLiteProjectIndexCache>? indexCacheFactory,
+        Func<ProjectAnalysisService>? analysisServiceFactory)
     {
         if (string.IsNullOrWhiteSpace(baseDirectory))
         {
@@ -190,17 +203,17 @@ public sealed class ProjectManagerStore : IDisposable
         }
 
         _baseDirectory = Path.GetFullPath(baseDirectory);
-        Directory.CreateDirectory(_baseDirectory);
         _iconsDirectory = Path.Combine(_baseDirectory, "Icons");
-        Directory.CreateDirectory(_iconsDirectory);
         _corruptSettingsBackupsDirectory = Path.Combine(_baseDirectory, "CorruptSettingsBackups");
         _migrationBackupsDirectory = Path.Combine(_baseDirectory, "MigrationBackups");
         _dbPath = Path.Combine(_baseDirectory, "projects.db");
-        _indexCache = indexCache ?? new SQLiteProjectIndexCache(Path.Combine(_baseDirectory, "IndexCache"));
-        _analysisService = analysisService ?? new ProjectAnalysisService(Path.Combine(_baseDirectory, "ProjectAnalysis"));
+        _indexCache = new Lazy<SQLiteProjectIndexCache>(
+            indexCacheFactory ?? (() => new SQLiteProjectIndexCache(Path.Combine(_baseDirectory, "IndexCache"))));
+        _analysisService = new Lazy<ProjectAnalysisService>(
+            analysisServiceFactory ?? (() => new ProjectAnalysisService(Path.Combine(_baseDirectory, "ProjectAnalysis"))));
     }
 
-    internal ProjectAnalysisService AnalysisService => _analysisService;
+    internal ProjectAnalysisService AnalysisService => _analysisService.Value;
 
     public SqliteAtomicMigrationResult? LastMigrationResult
     {
@@ -248,32 +261,24 @@ public sealed class ProjectManagerStore : IDisposable
 
     public void PrepareForApplicationShutdown()
     {
-        if (Volatile.Read(ref _disposed) == 0 && (Volatile.Read(ref _initialized) || File.Exists(_dbPath)))
+        if (_indexCache.IsValueCreated)
         {
             try
             {
-                EnsureInitialized();
+                _indexCache.Value.PrepareForShutdown();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Read, filePath: _dbPath);
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
                 Logger.Warning(
-                    $"[{classified.Code}] Failed to ensure ProjectManagerStore initialized during shutdown for '{_dbPath}': {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+                    $"[{classified.Code}] Failed to prepare SQLite index cache for shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
             }
         }
 
-        try
+        if (Volatile.Read(ref _initialized) || File.Exists(_dbPath + "-wal") || File.Exists(_dbPath + "-shm"))
         {
-            _indexCache.PrepareForShutdown();
+            CheckpointWalAndClearPoolForDb(_dbPath, busyTimeoutSeconds: 0);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
-            Logger.Warning(
-                $"[{classified.Code}] Failed to prepare SQLite index cache for shutdown: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
-        }
-
-        CheckpointWalAndClearPoolForDb(_dbPath, busyTimeoutSeconds: 5);
     }
 
     public void Dispose()
@@ -284,15 +289,18 @@ public sealed class ProjectManagerStore : IDisposable
         }
 
         PrepareForApplicationShutdown();
-        try
+        if (_indexCache.IsValueCreated)
         {
-            _indexCache.Dispose();
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
-            Logger.Warning(
-                $"[{classified.Code}] Failed to dispose SQLite index cache: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            try
+            {
+                _indexCache.Value.Dispose();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Write);
+                Logger.Warning(
+                    $"[{classified.Code}] Failed to dispose SQLite index cache: {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}");
+            }
         }
     }
 
@@ -370,6 +378,7 @@ public sealed class ProjectManagerStore : IDisposable
 
     private void InitializeDatabase()
     {
+        Directory.CreateDirectory(_baseDirectory);
         var options = new SqliteAtomicMigrationOptions
         {
             DatabasePath = _dbPath,
@@ -681,12 +690,12 @@ public sealed class ProjectManagerStore : IDisposable
 
     internal ProjectIndexingState? LoadLatestIndexingState(string projectRoot)
     {
-        return _indexCache.LoadLatestIndexingState(projectRoot);
+        return _indexCache.Value.LoadLatestIndexingState(projectRoot);
     }
 
     public ProjectAnalysisReport? LoadCachedProjectAnalysisReport(string projectRoot)
     {
-        return _analysisService.TryLoadCachedReport(projectRoot);
+        return _analysisService.Value.TryLoadCachedReport(projectRoot);
     }
 
     public void SaveProjectAnalysisPreferences(string projectId, bool allowAutoIl2CppDumper, string? il2CppDumperPath)
@@ -909,7 +918,7 @@ public sealed class ProjectManagerStore : IDisposable
 
         try
         {
-            _indexCache.DeleteIndexCache(cleanup.ProjectRoot);
+            _indexCache.Value.DeleteIndexCache(cleanup.ProjectRoot);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -920,7 +929,7 @@ public sealed class ProjectManagerStore : IDisposable
 
         try
         {
-            _analysisService.DeleteProjectAnalysisCache(cleanup.ProjectRoot);
+            _analysisService.Value.DeleteProjectAnalysisCache(cleanup.ProjectRoot);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1167,6 +1176,7 @@ public sealed class ProjectManagerStore : IDisposable
                 return previewPath;
             }
 
+            Directory.CreateDirectory(_iconsDirectory);
             return TryExtractExecutableIconToPng(executablePath, previewPath) ? previewPath : null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1439,6 +1449,7 @@ public sealed class ProjectManagerStore : IDisposable
             return null;
         }
 
+        Directory.CreateDirectory(_iconsDirectory);
         var storedPath = Path.Combine(_iconsDirectory, projectId + ".png");
         if (!TryExtractExecutableIconToPng(executablePath, storedPath))
         {
@@ -1476,6 +1487,7 @@ public sealed class ProjectManagerStore : IDisposable
             extension = ".png";
         }
 
+        Directory.CreateDirectory(_iconsDirectory);
         var storedPath = Path.Combine(_iconsDirectory, projectId + extension.ToLowerInvariant());
         var fullStoredPath = Path.GetFullPath(storedPath);
         var fullSourcePath = Path.GetFullPath(sourcePath);
@@ -1540,6 +1552,11 @@ public sealed class ProjectManagerStore : IDisposable
 
         try
         {
+            if (!Directory.Exists(_iconsDirectory))
+            {
+                return;
+            }
+
             foreach (var path in Directory.EnumerateFiles(_iconsDirectory, projectId + ".*", SearchOption.TopDirectoryOnly))
             {
                 DeleteStoredIcon(path);
@@ -1562,6 +1579,11 @@ public sealed class ProjectManagerStore : IDisposable
 
         try
         {
+            if (!Directory.Exists(_iconsDirectory))
+            {
+                return Array.Empty<string>();
+            }
+
             return Directory.EnumerateFiles(_iconsDirectory, projectId + ".*", SearchOption.TopDirectoryOnly).ToArray();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

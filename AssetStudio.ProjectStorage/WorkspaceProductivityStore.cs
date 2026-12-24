@@ -126,6 +126,7 @@ public sealed class WorkspaceProductivityStore
     private readonly object _ioLock = new();
     private readonly string _storePath;
     private WorkspaceProductivityDocument _document = new();
+    private bool _loaded;
     private long _saveVersion;
     private long _persistedSaveVersion;
 
@@ -134,8 +135,6 @@ public sealed class WorkspaceProductivityStore
         _storePath = string.IsNullOrWhiteSpace(storePath)
             ? DefaultStorePath
             : storePath.Trim();
-
-        LoadCore();
     }
 
     public static string DefaultStorePath => Path.Combine(
@@ -152,7 +151,26 @@ public sealed class WorkspaceProductivityStore
         lock (_syncRoot)
         {
             LoadCore();
+            _loaded = true;
         }
+    }
+
+    public void Flush()
+    {
+        lock (_ioLock)
+        {
+        }
+    }
+
+    private void EnsureLoadedUnsafe()
+    {
+        if (_loaded)
+        {
+            return;
+        }
+
+        LoadCore();
+        _loaded = true;
     }
 
     public bool ToggleBookmark(
@@ -177,6 +195,7 @@ public sealed class WorkspaceProductivityStore
         bool added;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var existingIndex = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
             if (existingIndex >= 0)
             {
@@ -240,6 +259,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             return FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId) >= 0;
         }
     }
@@ -250,6 +270,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             return _document.Bookmarks
                 .Where(b => ProjectKeysEqual(b.ProjectKey, normalizedProject))
                 .OrderByDescending(b => b.CreatedUtc)
@@ -276,6 +297,7 @@ public sealed class WorkspaceProductivityStore
         (WorkspaceProductivityDocument Snapshot, long Version) snapshot;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var index = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
             if (index < 0)
             {
@@ -304,6 +326,7 @@ public sealed class WorkspaceProductivityStore
         (WorkspaceProductivityDocument Snapshot, long Version) snapshot;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var index = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
             if (index < 0)
             {
@@ -324,6 +347,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var bookmark in _document.Bookmarks)
             {
@@ -365,6 +389,7 @@ public sealed class WorkspaceProductivityStore
         RecentAssetEntry result;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             for (var i = _document.RecentAssets.Count - 1; i >= 0; i--)
             {
                 var existing = _document.RecentAssets[i];
@@ -408,6 +433,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var matches = _document.RecentAssets
                 .Where(r => ProjectKeysEqual(r.ProjectKey, normalizedProject))
                 .OrderByDescending(r => r.VisitedUtc)
@@ -427,6 +453,7 @@ public sealed class WorkspaceProductivityStore
         int removed;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             removed = _document.RecentAssets.RemoveAll(r => ProjectKeysEqual(r.ProjectKey, normalizedProject));
             if (removed > 0)
             {
@@ -453,6 +480,7 @@ public sealed class WorkspaceProductivityStore
         SavedFilterQueryEntry result;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var id = string.IsNullOrWhiteSpace(query.Id)
                 ? Guid.NewGuid().ToString("N")
                 : query.Id.Trim();
@@ -517,6 +545,7 @@ public sealed class WorkspaceProductivityStore
         int removed;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             removed = _document.SavedFilterQueries.RemoveAll(
                 q => string.Equals(q.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
             if (removed > 0)
@@ -540,6 +569,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             return _document.SavedFilterQueries
                 .Where(q => string.IsNullOrEmpty(q.ProjectKey)
                     || (!string.IsNullOrEmpty(normalizedProject) && ProjectKeysEqual(q.ProjectKey, normalizedProject)))
@@ -558,6 +588,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var existing = FindProjectLayoutUnsafe(normalizedProject);
             var state = existing != null
                 ? existing.Clone()
@@ -580,6 +611,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var existing = FindProjectLayoutUnsafe(normalizedProject);
             if (existing != null)
             {
@@ -596,6 +628,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var existing = FindProjectLayoutUnsafe(normalizedProject);
             if (existing != null && Enum.IsDefined(existing.ActiveActivity))
             {
@@ -614,6 +647,7 @@ public sealed class WorkspaceProductivityStore
         (WorkspaceProductivityDocument Snapshot, long Version) snapshot;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
             state.ActiveActivity = normalizedActivity;
             state.UpdatedUtc = DateTime.UtcNow;
@@ -642,6 +676,7 @@ public sealed class WorkspaceProductivityStore
         WorkspaceLayoutPreset result;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
             state.SetPreset(normalizedPreset);
             if (setAsActive)
@@ -668,6 +703,7 @@ public sealed class WorkspaceProductivityStore
         WorkspaceLayoutPreset result;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
             state.SetPreset(defaultPreset);
             state.UpdatedUtc = DateTime.UtcNow;
@@ -686,6 +722,7 @@ public sealed class WorkspaceProductivityStore
         (WorkspaceProductivityDocument Snapshot, long Version)? snapshot = null;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var removed = _document.ProjectLayouts.RemoveAll(l => ProjectKeysEqual(l.ProjectKey, normalizedProject));
             if (removed > 0)
             {
@@ -708,6 +745,7 @@ public sealed class WorkspaceProductivityStore
 
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var existing = FindProjectTabsUnsafe(normalizedProject);
             if (existing != null)
             {
@@ -759,6 +797,7 @@ public sealed class WorkspaceProductivityStore
         ProjectWorkspaceTabsState result;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var existingIndex = FindProjectTabsIndexUnsafe(normalized.ProjectKey);
             if (existingIndex >= 0)
             {
@@ -784,6 +823,7 @@ public sealed class WorkspaceProductivityStore
         (WorkspaceProductivityDocument Snapshot, long Version)? snapshot = null;
         lock (_syncRoot)
         {
+            EnsureLoadedUnsafe();
             var removed = _document.ProjectTabs.RemoveAll(t => ProjectKeysEqual(t.ProjectKey, normalizedProject));
             if (removed > 0)
             {

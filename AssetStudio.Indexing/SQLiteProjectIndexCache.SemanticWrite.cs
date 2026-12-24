@@ -3992,6 +3992,7 @@ namespace AssetStudio.Indexing
         internal void EnqueueLazySemanticUpsert(string folderPath, string signature, SemanticAssetRelations? delta)
         {
             if (Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterDraining) != 0
                 || Volatile.Read(ref _bgWriterStopped) != 0
                 || delta == null
                 || !delta.HasRelations
@@ -4005,7 +4006,9 @@ namespace AssetStudio.Indexing
             PendingLazySemanticWrite? pressureFlushWork = null;
             lock (_bgWriteLock)
             {
-                if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
+                if (Volatile.Read(ref _disposed) != 0
+                    || Volatile.Read(ref _bgWriterDraining) != 0
+                    || Volatile.Read(ref _bgWriterStopped) != 0)
                 {
                     return;
                 }
@@ -4073,16 +4076,75 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private bool IsDrainingWithoutDiscard()
+            => Volatile.Read(ref _bgWriterDraining) != 0
+               && Volatile.Read(ref _bgWriterDiscard) == 0;
+
+        private bool ShouldYieldToCallingThreadDrain(bool allowWhenStopping)
+            => !allowWhenStopping
+               && Volatile.Read(ref _bgWriterStopped) != 0
+               && IsDrainingWithoutDiscard();
+
+        private void RequeueForCallingThreadDrain(
+            PendingLazySemanticWrite? semanticWork,
+            PendingPreviewCacheWrite? previewWork)
+        {
+            if (previewWork != null)
+            {
+                lock (_bgWriteLock)
+                {
+                    if (!_pendingPreviewCacheWritesByKey.ContainsKey(previewWork.Key))
+                    {
+                        _pendingPreviewCacheWrites.Enqueue(previewWork);
+                        _pendingPreviewCacheWritesByKey[previewWork.Key] = previewWork;
+                        if (previewWork.PayloadBytes != null)
+                        {
+                            _pendingPreviewQueuedBytes += previewWork.PayloadBytes.LongLength;
+                        }
+                    }
+                    else
+                    {
+                        TryDeleteSpilledTempFile(previewWork.SpilledTempPath);
+                    }
+                }
+            }
+            else if (semanticWork != null)
+            {
+                lock (_bgWriteLock)
+                {
+                    if (!_pendingLazySemanticWritesByKey.TryGetValue(semanticWork.Key, out var newer))
+                    {
+                        _pendingLazySemanticWrites.Enqueue(semanticWork);
+                        _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
+                    }
+                    else
+                    {
+                        var combined = new SemanticAssetRelations();
+                        combined.Merge(semanticWork.Delta);
+                        combined.Merge(newer.Delta);
+                        _pendingLazySemanticWritesByKey[semanticWork.Key] =
+                            new PendingLazySemanticWrite(semanticWork.Key, semanticWork.FolderPath, semanticWork.Signature, combined);
+                    }
+                }
+            }
+        }
+
         internal bool TryUpsertMaterialAndMeshCache(
             string folderPath,
             string signature,
             SemanticAssetRelations? delta,
             bool waitForLock = true,
             CancellationToken cancellationToken = default,
-            bool ensureInitialized = true)
+            bool ensureInitialized = true,
+            bool allowWhenStopping = false)
         {
+            if (ShouldYieldToCallingThreadDrain(allowWhenStopping))
+            {
+                return false;
+            }
+
             if (Volatile.Read(ref _disposed) != 0
-                || Volatile.Read(ref _bgWriterStopped) != 0
+                || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                 || cancellationToken.IsCancellationRequested
                 || delta == null
                 || !delta.HasRelations
@@ -4103,15 +4165,23 @@ namespace AssetStudio.Indexing
             }
 
             if (Volatile.Read(ref _disposed) != 0
-                || Volatile.Read(ref _bgWriterStopped) != 0
+                || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                 || cancellationToken.IsCancellationRequested)
             {
+                if (!allowWhenStopping && IsDrainingWithoutDiscard())
+                {
+                    return false;
+                }
+
                 return true;
             }
             IDisposable? writeLease = null;
             try
             {
-                writeLease = TryAcquireDbWriteLock(dbPath, waitForLock ? Timeout.InfiniteTimeSpan : TimeSpan.Zero);
+                writeLease = TryAcquireDbWriteLockCore(
+                    dbPath,
+                    waitForLock ? Timeout.InfiniteTimeSpan : TimeSpan.Zero,
+                    cancellationToken);
                 if (writeLease == null)
                 {
                     return false;
@@ -4587,18 +4657,22 @@ namespace AssetStudio.Indexing
                     lock (_bgWriteLock)
                     {
                         if (Volatile.Read(ref _disposed) != 0
+                            || Volatile.Read(ref _bgWriterDiscard) != 0
                             || Volatile.Read(ref _bgWriterStopped) != 0
                             || cancellationToken.IsCancellationRequested)
                         {
-                            _pendingLazySemanticWrites.Clear();
-                            _pendingLazySemanticWritesByKey.Clear();
-                            foreach (var pendingPreview in _pendingPreviewCacheWritesByKey.Values)
+                            if (Volatile.Read(ref _bgWriterDiscard) != 0)
                             {
-                                TryDeleteSpilledTempFile(pendingPreview.SpilledTempPath);
+                                _pendingLazySemanticWrites.Clear();
+                                _pendingLazySemanticWritesByKey.Clear();
+                                foreach (var pendingPreview in _pendingPreviewCacheWritesByKey.Values)
+                                {
+                                    TryDeleteSpilledTempFile(pendingPreview.SpilledTempPath);
+                                }
+                                _pendingPreviewCacheWrites.Clear();
+                                _pendingPreviewCacheWritesByKey.Clear();
+                                _pendingPreviewQueuedBytes = 0;
                             }
-                            _pendingPreviewCacheWrites.Clear();
-                            _pendingPreviewCacheWritesByKey.Clear();
-                            _pendingPreviewQueuedBytes = 0;
                             return;
                         }
 
@@ -4637,11 +4711,17 @@ namespace AssetStudio.Indexing
                         }
                     }
 
+                    bool isDraining = Volatile.Read(ref _bgWriterDraining) != 0;
                     if (Volatile.Read(ref _disposed) != 0
+                        || Volatile.Read(ref _bgWriterDiscard) != 0
                         || Volatile.Read(ref _bgWriterStopped) != 0
                         || cancellationToken.IsCancellationRequested)
                     {
-                        if (previewWork != null)
+                        if (IsDrainingWithoutDiscard())
+                        {
+                            RequeueForCallingThreadDrain(semanticWork, previewWork);
+                        }
+                        else if (previewWork != null)
                         {
                             TryDeleteSpilledTempFile(previewWork.SpilledTempPath);
                         }
@@ -4654,40 +4734,89 @@ namespace AssetStudio.Indexing
                             semanticWork.FolderPath,
                             semanticWork.Signature,
                             semanticWork.Delta,
-                            waitForLock: false,
+                            waitForLock: isDraining,
                             cancellationToken: cancellationToken,
-                            ensureInitialized: false);
+                            ensureInitialized: false,
+                            allowWhenStopping: false);
                         if (!completed)
                         {
-                            busyRetries++;
-                            if (busyRetries < maxBusyRetries
-                                && Volatile.Read(ref _disposed) == 0
-                                && Volatile.Read(ref _bgWriterStopped) == 0
-                                && !cancellationToken.IsCancellationRequested)
+                            if (!isDraining)
                             {
-                                lock (_bgWriteLock)
+                                if (IsDrainingWithoutDiscard())
                                 {
-                                    if (Volatile.Read(ref _disposed) == 0
-                                        && Volatile.Read(ref _bgWriterStopped) == 0
-                                        && !cancellationToken.IsCancellationRequested)
+                                    RequeueForCallingThreadDrain(semanticWork, previewWork: null);
+                                    if (Volatile.Read(ref _bgWriterStopped) != 0 || cancellationToken.IsCancellationRequested)
                                     {
-                                        if (!_pendingLazySemanticWritesByKey.TryGetValue(semanticWork.Key, out var newer))
+                                        return;
+                                    }
+
+                                    busyRetries = 0;
+                                    continue;
+                                }
+
+                                busyRetries++;
+                                var requeued = false;
+                                if (busyRetries < maxBusyRetries
+                                    && Volatile.Read(ref _disposed) == 0
+                                    && Volatile.Read(ref _bgWriterStopped) == 0
+                                    && !cancellationToken.IsCancellationRequested)
+                                {
+                                    lock (_bgWriteLock)
+                                    {
+                                        if (Volatile.Read(ref _disposed) == 0
+                                            && Volatile.Read(ref _bgWriterStopped) == 0
+                                            && !cancellationToken.IsCancellationRequested)
                                         {
-                                            _pendingLazySemanticWrites.Enqueue(semanticWork);
-                                            _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
+                                            if (!_pendingLazySemanticWritesByKey.TryGetValue(semanticWork.Key, out var newer))
+                                            {
+                                                _pendingLazySemanticWrites.Enqueue(semanticWork);
+                                                _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
+                                            }
+                                            else
+                                            {
+                                                var combined = new SemanticAssetRelations();
+                                                combined.Merge(semanticWork.Delta);
+                                                combined.Merge(newer.Delta);
+                                                _pendingLazySemanticWritesByKey[semanticWork.Key] =
+                                                    new PendingLazySemanticWrite(semanticWork.Key, semanticWork.FolderPath, semanticWork.Signature, combined);
+                                            }
+                                            requeued = true;
                                         }
-                                        else
-                                        {
-                                            var combined = new SemanticAssetRelations();
-                                            combined.Merge(semanticWork.Delta);
-                                            combined.Merge(newer.Delta);
-                                            _pendingLazySemanticWritesByKey[semanticWork.Key] =
-                                                new PendingLazySemanticWrite(semanticWork.Key, semanticWork.FolderPath, semanticWork.Signature, combined);
-                                        }
+                                    }
+
+                                    if (requeued)
+                                    {
+                                        await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                                        continue;
                                     }
                                 }
 
-                                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                                if (!requeued && IsDrainingWithoutDiscard())
+                                {
+                                    RequeueForCallingThreadDrain(semanticWork, previewWork: null);
+                                    if (Volatile.Read(ref _bgWriterStopped) != 0 || cancellationToken.IsCancellationRequested)
+                                    {
+                                        return;
+                                    }
+
+                                    busyRetries = 0;
+                                    continue;
+                                }
+                            }
+                            else
+                            {
+                                var stoppedOrCanceled = Volatile.Read(ref _bgWriterStopped) != 0 || cancellationToken.IsCancellationRequested;
+                                if (stoppedOrCanceled && IsDrainingWithoutDiscard())
+                                {
+                                    RequeueForCallingThreadDrain(semanticWork, previewWork: null);
+                                    return;
+                                }
+
+                                if (Volatile.Read(ref _disposed) == 0 && !stoppedOrCanceled)
+                                {
+                                    Logger.Warning($"Dropping semantic cache write during shutdown drain after waiting for write lock: {semanticWork.FolderPath}");
+                                }
+                                busyRetries = 0;
                                 continue;
                             }
                         }
@@ -4706,43 +4835,91 @@ namespace AssetStudio.Indexing
                             continue;
                         }
 
-                        var completed = TrySavePreviewCachePayloadNonBlocking(previewWork);
+                        var completed = TrySavePreviewCachePayloadNonBlocking(
+                            previewWork,
+                            waitForLock: isDraining,
+                            cancellationToken: cancellationToken,
+                            allowWhenStopping: false);
                         if (!completed)
                         {
-                            busyRetries++;
-                            var requeued = false;
-                            if (busyRetries < maxBusyRetries
-                                && Volatile.Read(ref _disposed) == 0
-                                && Volatile.Read(ref _bgWriterStopped) == 0
-                                && !cancellationToken.IsCancellationRequested)
+                            if (!isDraining)
                             {
-                                lock (_bgWriteLock)
+                                if (IsDrainingWithoutDiscard())
                                 {
-                                    if (Volatile.Read(ref _disposed) == 0
-                                        && Volatile.Read(ref _bgWriterStopped) == 0
-                                        && !cancellationToken.IsCancellationRequested
-                                        && !_pendingPreviewCacheWritesByKey.ContainsKey(previewWork.Key))
+                                    RequeueForCallingThreadDrain(semanticWork: null, previewWork: previewWork);
+                                    if (Volatile.Read(ref _bgWriterStopped) != 0 || cancellationToken.IsCancellationRequested)
                                     {
-                                        _pendingPreviewCacheWrites.Enqueue(previewWork);
-                                        _pendingPreviewCacheWritesByKey[previewWork.Key] = previewWork;
-                                        if (previewWork.PayloadBytes != null)
+                                        return;
+                                    }
+
+                                    busyRetries = 0;
+                                    continue;
+                                }
+
+                                busyRetries++;
+                                var requeued = false;
+                                if (busyRetries < maxBusyRetries
+                                    && Volatile.Read(ref _disposed) == 0
+                                    && Volatile.Read(ref _bgWriterStopped) == 0
+                                    && !cancellationToken.IsCancellationRequested)
+                                {
+                                    lock (_bgWriteLock)
+                                    {
+                                        if (Volatile.Read(ref _disposed) == 0
+                                            && Volatile.Read(ref _bgWriterStopped) == 0
+                                            && !cancellationToken.IsCancellationRequested
+                                            && !_pendingPreviewCacheWritesByKey.ContainsKey(previewWork.Key))
                                         {
-                                            _pendingPreviewQueuedBytes += previewWork.PayloadBytes.LongLength;
+                                            _pendingPreviewCacheWrites.Enqueue(previewWork);
+                                            _pendingPreviewCacheWritesByKey[previewWork.Key] = previewWork;
+                                            if (previewWork.PayloadBytes != null)
+                                            {
+                                                _pendingPreviewQueuedBytes += previewWork.PayloadBytes.LongLength;
+                                            }
+                                            requeued = true;
                                         }
-                                        requeued = true;
+                                    }
+
+                                    if (requeued)
+                                    {
+                                        await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                                        continue;
                                     }
                                 }
 
-                                if (requeued)
+                                if (!requeued)
                                 {
-                                    await Task.Delay(50, cancellationToken).ConfigureAwait(false);
-                                    continue;
+                                    if (IsDrainingWithoutDiscard())
+                                    {
+                                        RequeueForCallingThreadDrain(semanticWork: null, previewWork: previewWork);
+                                        if (Volatile.Read(ref _bgWriterStopped) != 0 || cancellationToken.IsCancellationRequested)
+                                        {
+                                            return;
+                                        }
+
+                                        busyRetries = 0;
+                                        continue;
+                                    }
+
+                                    TryDeleteSpilledTempFile(previewWork.SpilledTempPath);
                                 }
                             }
-
-                            if (!requeued)
+                            else
                             {
+                                var stoppedOrCanceled = Volatile.Read(ref _bgWriterStopped) != 0 || cancellationToken.IsCancellationRequested;
+                                if (stoppedOrCanceled && IsDrainingWithoutDiscard())
+                                {
+                                    RequeueForCallingThreadDrain(semanticWork: null, previewWork: previewWork);
+                                    return;
+                                }
+
                                 TryDeleteSpilledTempFile(previewWork.SpilledTempPath);
+                                if (Volatile.Read(ref _disposed) == 0 && !stoppedOrCanceled)
+                                {
+                                    Logger.Warning($"Dropping preview cache write during shutdown drain after waiting for write lock: {previewWork.AssetUniqueId}");
+                                }
+                                busyRetries = 0;
+                                continue;
                             }
                         }
                         else
@@ -4772,9 +4949,83 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private void DrainQueuedBackgroundWritesOnCallingThread()
+        {
+            while (Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _bgWriterDiscard) == 0)
+            {
+                PendingLazySemanticWrite? semanticWork = null;
+                PendingPreviewCacheWrite? previewWork = null;
+                lock (_bgWriteLock)
+                {
+                    if (_pendingLazySemanticWrites.Count > 0)
+                    {
+                        var head = _pendingLazySemanticWrites.Dequeue();
+                        if (_pendingLazySemanticWritesByKey.Remove(head.Key, out var latest))
+                        {
+                            semanticWork = latest;
+                        }
+                    }
+                    else if (_pendingPreviewCacheWrites.Count > 0)
+                    {
+                        var head = _pendingPreviewCacheWrites.Dequeue();
+                        if (_pendingPreviewCacheWritesByKey.Remove(head.Key, out var latest))
+                        {
+                            if (latest.PayloadBytes != null)
+                            {
+                                _pendingPreviewQueuedBytes = Math.Max(0L, _pendingPreviewQueuedBytes - latest.PayloadBytes.LongLength);
+                            }
+                            if (_pendingPreviewCacheWritesByKey.Count == 0)
+                            {
+                                _pendingPreviewQueuedBytes = 0;
+                            }
+                            previewWork = latest;
+                        }
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
+
+                if (semanticWork != null)
+                {
+                    _ = TryUpsertMaterialAndMeshCache(
+                        semanticWork.FolderPath,
+                        semanticWork.Signature,
+                        semanticWork.Delta,
+                        waitForLock: true,
+                        cancellationToken: CancellationToken.None,
+                        ensureInitialized: false,
+                        allowWhenStopping: true);
+                }
+                else if (previewWork != null)
+                {
+                    var previewDbPath = GetDbPath(previewWork.FolderPath);
+                    if (!IsDatabaseInitializedTracked(previewDbPath) || !File.Exists(previewDbPath))
+                    {
+                        TryDeleteSpilledTempFile(previewWork.SpilledTempPath);
+                        continue;
+                    }
+
+                    if (!TrySavePreviewCachePayloadNonBlocking(
+                        previewWork,
+                        waitForLock: true,
+                        cancellationToken: CancellationToken.None,
+                        allowWhenStopping: true))
+                    {
+                        TryDeleteSpilledTempFile(previewWork.SpilledTempPath);
+                        if (Volatile.Read(ref _disposed) == 0)
+                        {
+                            Logger.Warning($"Dropping preview cache write during shutdown drain after waiting for write lock: {previewWork.AssetUniqueId}");
+                        }
+                    }
+                }
+            }
+        }
+
         private static readonly object s_boxedZeroInt = 0;
         private static readonly object s_boxedOneInt = 1;
-        private static readonly object[] s_boxedSmallInts = CreateBoxedSmallIntCache();
+        private static readonly Lazy<object[]> s_boxedSmallInts = new(CreateBoxedSmallIntCache);
 
         private static object[] CreateBoxedSmallIntCache()
         {
@@ -4791,8 +5042,9 @@ namespace AssetStudio.Indexing
 
         private static object BoxSmallInt(int value)
         {
+            var cache = s_boxedSmallInts.Value;
             var idx = value + 1;
-            return (uint)idx < (uint)s_boxedSmallInts.Length ? s_boxedSmallInts[idx] : value;
+            return (uint)idx < (uint)cache.Length ? cache[idx] : value;
         }
 
         private static void PopulateTempTextIdTable(

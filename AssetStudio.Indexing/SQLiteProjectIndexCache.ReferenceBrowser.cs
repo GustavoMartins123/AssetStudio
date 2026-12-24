@@ -216,7 +216,7 @@ public partial class SQLiteProjectIndexCache
     private const string CompositeParts = "CompositeAssets e JOIN CompositeAssetParts p ON p.ProjectId=e.ProjectId AND p.CompositeAssetUniqueID=e.CompositeAssetUniqueID";
     private const string ModelParts = "ModelGroups e JOIN ModelGroupMeshes p ON p.ProjectId=e.ProjectId AND p.GroupAssetUniqueID=e.GroupAssetUniqueID";
 
-    private static readonly string[] ReferenceInsertStatements = BuildReferenceInsertStatements();
+    private static readonly Lazy<string[]> ReferenceInsertStatementsLazy = new(BuildReferenceInsertStatements);
 
     private static string[] BuildReferenceInsertStatements()
     {
@@ -288,10 +288,11 @@ public partial class SQLiteProjectIndexCache
             if (cmd.ExecuteScalar() is null)
                 throw new InvalidOperationException($"The selected asset is missing from the project index: {assetUniqueId}");
 
-            for (int i = 0; i < ReferenceInsertStatements.Length; i++)
+            var referenceInsertStatements = ReferenceInsertStatementsLazy.Value;
+            for (int i = 0; i < referenceInsertStatements.Length; i++)
             {
                 token.ThrowIfCancellationRequested();
-                cmd.CommandText = ReferenceInsertStatements[i];
+                cmd.CommandText = referenceInsertStatements[i];
                 cmd.Prepare();
                 cmd.ExecuteNonQuery();
             }

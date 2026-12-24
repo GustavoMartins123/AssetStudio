@@ -1071,12 +1071,21 @@ namespace AssetStudio.Indexing
             return false;
         }
 
-        private bool TrySavePreviewCachePayloadNonBlocking(PendingPreviewCacheWrite item)
+        private bool TrySavePreviewCachePayloadNonBlocking(
+            PendingPreviewCacheWrite item,
+            bool waitForLock = false,
+            CancellationToken cancellationToken = default,
+            bool allowWhenStopping = false)
         {
             if (Volatile.Read(ref _disposed) != 0
-                || Volatile.Read(ref _bgWriterStopped) != 0
+                || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                 || string.IsNullOrWhiteSpace(item.FolderPath))
             {
+                if (ShouldYieldToCallingThreadDrain(allowWhenStopping))
+                {
+                    return false;
+                }
+
                 TryDeleteSpilledTempFile(item.SpilledTempPath);
                 return true;
             }
@@ -1143,8 +1152,10 @@ namespace AssetStudio.Indexing
                     payloadCompression: compression,
                     byteSize: storedBytes.LongLength,
                     uncompressedByteSize: uncompressedByteSize,
-                    lockTimeout: TimeSpan.Zero,
-                    ensureInitialized: false);
+                    lockTimeout: waitForLock ? Timeout.InfiniteTimeSpan : TimeSpan.Zero,
+                    ensureInitialized: false,
+                    cancellationToken: cancellationToken,
+                    allowWhenStopping: allowWhenStopping);
                 if (inlineCompleted)
                 {
                     TryDeleteSpilledTempFile(item.SpilledTempPath);
@@ -1187,10 +1198,15 @@ namespace AssetStudio.Indexing
                 }
 
                 if (Volatile.Read(ref _disposed) != 0
-                    || Volatile.Read(ref _bgWriterStopped) != 0
+                    || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                     || !IsDatabaseInitializedTracked(dbPath)
                     || !File.Exists(dbPath))
                 {
+                    if (ShouldYieldToCallingThreadDrain(allowWhenStopping))
+                    {
+                        return false;
+                    }
+
                     TryDeleteSpilledTempFile(item.SpilledTempPath);
                     return true;
                 }
@@ -1208,10 +1224,12 @@ namespace AssetStudio.Indexing
                     payloadCompression: PreviewPayloadCompressionNone,
                     byteSize: uncompressedByteSize,
                     uncompressedByteSize: uncompressedByteSize,
-                    lockTimeout: TimeSpan.Zero,
+                    lockTimeout: waitForLock ? Timeout.InfiniteTimeSpan : TimeSpan.Zero,
                     ensureInitialized: false,
                     stagedTempPath: tempPath,
-                    allowOverwriteExternalPayload: !isDefaultExternalPath);
+                    allowOverwriteExternalPayload: !isDefaultExternalPath,
+                    cancellationToken: cancellationToken,
+                    allowWhenStopping: allowWhenStopping);
                 if (extCompleted)
                 {
                     TryDeleteSpilledTempFile(item.SpilledTempPath);
@@ -1520,7 +1538,9 @@ namespace AssetStudio.Indexing
             TimeSpan lockTimeout,
             bool ensureInitialized = true,
             string? stagedTempPath = null,
-            bool allowOverwriteExternalPayload = true)
+            bool allowOverwriteExternalPayload = true,
+            CancellationToken cancellationToken = default,
+            bool allowWhenStopping = false)
         {
             var dbPath = GetDbPath(folderPath);
             if (ensureInitialized)
@@ -1528,10 +1548,15 @@ namespace AssetStudio.Indexing
                 EnsureInitialized(folderPath);
             }
             else if (Volatile.Read(ref _disposed) != 0
-                || Volatile.Read(ref _bgWriterStopped) != 0
+                || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                 || !IsDatabaseInitializedTracked(dbPath)
                 || !File.Exists(dbPath))
             {
+                if (ShouldYieldToCallingThreadDrain(allowWhenStopping))
+                {
+                    return false;
+                }
+
                 return true;
             }
 
@@ -1541,7 +1566,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                writeLease = TryAcquireDbWriteLock(dbPath, lockTimeout);
+                writeLease = TryAcquireDbWriteLockCore(dbPath, lockTimeout, cancellationToken);
                 if (writeLease == null)
                 {
                     return false;
@@ -1554,10 +1579,15 @@ namespace AssetStudio.Indexing
                 {
                     if (!ensureInitialized
                         && (Volatile.Read(ref _disposed) != 0
-                            || Volatile.Read(ref _bgWriterStopped) != 0
+                            || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                             || !IsDatabaseInitializedTracked(dbPath)
                             || !File.Exists(dbPath)))
                     {
+                        if (ShouldYieldToCallingThreadDrain(allowWhenStopping))
+                        {
+                            return false;
+                        }
+
                         return true;
                     }
 
@@ -1587,10 +1617,15 @@ namespace AssetStudio.Indexing
                         {
                             if (!ensureInitialized
                                 && (Volatile.Read(ref _disposed) != 0
-                                    || Volatile.Read(ref _bgWriterStopped) != 0
+                                    || (!allowWhenStopping && Volatile.Read(ref _bgWriterStopped) != 0)
                                     || !IsDatabaseInitializedTracked(dbPath)
                                     || !File.Exists(dbPath)))
                             {
+                                if (ShouldYieldToCallingThreadDrain(allowWhenStopping))
+                                {
+                                    return false;
+                                }
+
                                 return true;
                             }
 
