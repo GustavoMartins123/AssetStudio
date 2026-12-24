@@ -160,6 +160,37 @@ namespace AssetStudio.CLI
                 return ExitSuccess;
             }
 
+            if (!CliPerformanceDiagnostics.TryExtractOption(subArgs, stderr, out subArgs, out string? perfReportPath))
+            {
+                return ExitInvalidArguments;
+            }
+
+            if (perfReportPath == null)
+            {
+                return DispatchCommand(command, subArgs, stdout, stderr, cancellationToken);
+            }
+
+            int exitCode = ExitRuntimeError;
+            using (var perfScope = CliPerformanceDiagnostics.BeginScope(perfReportPath))
+            {
+                try
+                {
+                    exitCode = DispatchCommand(command, subArgs, stdout, stderr, cancellationToken);
+                }
+                finally
+                {
+                    if (!perfScope.CompleteAndExport(stderr) && exitCode == ExitSuccess)
+                    {
+                        exitCode = ExitRuntimeError;
+                    }
+                }
+            }
+
+            return exitCode;
+        }
+
+        private static int DispatchCommand(string command, string[] subArgs, TextWriter stdout, TextWriter stderr, CancellationToken cancellationToken)
+        {
             if (CliExternalMiddlewareCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int middlewareExitCode))
             {
                 return middlewareExitCode;
@@ -628,7 +659,9 @@ namespace AssetStudio.CLI
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
-                LoadPath(assetsManager, targetPath, cancellationToken);
+                try
+                {
+                    LoadPath(assetsManager, targetPath, cancellationToken);
 
                 var types = typeFilter.HasValue ? new HashSet<ClassIDType> { typeFilter.Value } : null;
                 if (format == OutputFormat.Ndjson)
@@ -741,6 +774,11 @@ namespace AssetStudio.CLI
                 }
 
                 return ExitSuccess;
+                }
+                finally
+                {
+                    CliPerformanceDiagnostics.CaptureManagerIfActive(assetsManager);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -830,7 +868,9 @@ namespace AssetStudio.CLI
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
-                LoadPath(assetsManager, targetPath, cancellationToken);
+                try
+                {
+                    LoadPath(assetsManager, targetPath, cancellationToken);
 
                 var matches = SelectAssets(assetsManager, null, null, fileFilter, pathId, cancellationToken, includeFullSize: true)
                     .Take(2)
@@ -917,6 +957,11 @@ namespace AssetStudio.CLI
                 }
 
                 return ExitSuccess;
+                }
+                finally
+                {
+                    CliPerformanceDiagnostics.CaptureManagerIfActive(assetsManager);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1147,8 +1192,10 @@ namespace AssetStudio.CLI
                 cancellationToken.ThrowIfCancellationRequested();
 
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
-                LoadPath(assetsManager, targetPath, cancellationToken);
-                var selection = SelectAssets(assetsManager, requestedTypes, nameFilter, serializedFileName, pathId, cancellationToken,
+                try
+                {
+                    LoadPath(assetsManager, targetPath, cancellationToken);
+                    var selection = SelectAssets(assetsManager, requestedTypes, nameFilter, serializedFileName, pathId, cancellationToken,
                     onPresentationError: (handle, error) => RecordFailure(handle, handle.Name, error, partial: false, code: "ReadAssetPresentation"));
                 var items = AssetExportService.OrderConvertedAssetsForExport(selection);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1319,6 +1366,11 @@ namespace AssetStudio.CLI
                 }
 
                 return MapOutcomeToExitCode(outcomeStatus);
+                }
+                finally
+                {
+                    CliPerformanceDiagnostics.CaptureManagerIfActive(assetsManager);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1750,7 +1802,9 @@ namespace AssetStudio.CLI
             {
                 CliModdingCommands.ApplyTypeTreeSchemas(assetsManager, schemaPaths, stderr);
             }
-            return useDecompressionCache ? CliCaching.Attach(assetsManager, targetPath, stderr) : assetsManager;
+            var configured = useDecompressionCache ? CliCaching.Attach(assetsManager, targetPath, stderr) : assetsManager;
+            CliPerformanceDiagnostics.RegisterManagerIfActive(configured);
+            return configured;
         }
 
         internal static void LoadPath(AssetsManager assetsManager, string targetPath, CancellationToken cancellationToken)
@@ -1766,6 +1820,8 @@ namespace AssetStudio.CLI
                 assetsManager.LoadFiles(
                     new[] { targetPath }, cancellationToken, includeCatalogDependenciesWhenLazy: true);
             }
+
+            CliPerformanceDiagnostics.CaptureManagerIfActive(assetsManager);
         }
 
         private static IEnumerable<AssetItem> SelectAssets(
@@ -2055,6 +2111,8 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  {CliCaching.DisableOption}  always decompress from scratch (cache folder override: {CliCaching.CacheDirectoryVariable})");
             writer.WriteLine("External TypeTree schemas: list/inspect/export/export-object can load external schemas for stripped builds;");
             writer.WriteLine($"  {CliModdingCommands.TypeTreeOption} <.tpk|.json|directory>  load external TypeTree schemas (repeatable)");
+            writer.WriteLine("Performance report: any command accepts opt-in diagnostics export (disabled by default);");
+            writer.WriteLine($"  {CliPerformanceDiagnostics.OptionName} <json file>  capture privacy-safe performance metrics and write JSON on completion");
             CliAnalysisCommands.WriteStructuredCommandsUsage(writer);
         }
     }

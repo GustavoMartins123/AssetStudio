@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using AssetStudio.Diagnostics;
+using AssetStudio.Performance;
 
 namespace AssetStudio.UseCases;
 
@@ -27,6 +28,7 @@ public sealed class DiagnosticReportInput
     public IReadOnlyList<AssetDiagnostic>? OperationDiagnostics { get; init; }
     public IReadOnlyList<SanitizedUnreadableFileEntry>? UnreadableFiles { get; init; }
     public IReadOnlyList<SanitizedPluginSummaryEntry>? PluginSummaries { get; init; }
+    public PerformanceRegressionReport? PerformanceMetrics { get; init; }
 }
 
 /// <summary>
@@ -283,8 +285,21 @@ public static class DiagnosticReportUseCases
             OperationDiagnostics = sanitizedOpDiags,
             UnreadableFiles = sanitizedUnreadable,
             PluginSummaries = sanitizedPlugins,
-            SummaryCounts = summaryCounts
+            SummaryCounts = summaryCounts,
+            PerformanceMetrics = input.PerformanceMetrics
         };
+    }
+
+    public static string FormatPlainText(SanitizedDiagnosticReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        string text = report.ToText();
+        if (report.PerformanceMetrics is null)
+        {
+            return text;
+        }
+
+        return text + Environment.NewLine + PerformanceReportExporter.FormatPlainTextSummary(report.PerformanceMetrics);
     }
 
     public static SanitizedDiagnosticReport BuildReportFromLogFile(
@@ -373,7 +388,7 @@ public static class DiagnosticReportUseCases
             Directory.CreateDirectory(directory);
         }
 
-        string rendered = asJson ? report.ToJson(indented: true) : report.ToText();
+        string rendered = asJson ? report.ToJson(indented: true) : FormatPlainText(report);
         byte[] payload = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(rendered);
 
         string tempPath = fullOutputPath + $".{Guid.NewGuid():N}.tmp";
