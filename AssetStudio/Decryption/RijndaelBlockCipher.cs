@@ -10,32 +10,47 @@ namespace AssetStudio
         public const int MaxRounds = 14;
         public const int MaxKeyScheduleWords = MaxStateWords * (MaxRounds + 1);
 
-        private static readonly byte[] SBox = Convert.FromHexString(
-            "637C777BF26B6FC53001672BFED7AB76CA82C97DFA5947F0ADD4A2AF9CA472C0" +
-            "B7FD9326363FF7CC34A5E5F171D8311504C723C31896059A071280E2EB27B275" +
-            "09832C1A1B6E5AA0523BD6B329E32F8453D100ED20FCB15B6ACBBE394A4C58CF" +
-            "D0EFAAFB434D338545F9027F503C9FA851A3408F929D38F5BCB6DA2110FFF3D2" +
-            "CD0C13EC5F974417C4A77E3D645D197360814FDC222A908846EEB814DE5E0BDB" +
-            "E0323A0A4906245CC2D3AC629195E479E7C8376D8DD54EA96C56F4EA657AAE08" +
-            "BA78252E1CA6B4C6E8DD741F4BBD8B8A703EB5664803F60E613557B986C11D9E" +
-            "E1F8981169D98E949B1E87E9CE5528DF8CA1890DBFE6426841992D0FB054BB16");
+        private static class SBoxTable
+        {
+            internal static readonly byte[] SBox = Convert.FromHexString(
+                "637C777BF26B6FC53001672BFED7AB76CA82C97DFA5947F0ADD4A2AF9CA472C0" +
+                "B7FD9326363FF7CC34A5E5F171D8311504C723C31896059A071280E2EB27B275" +
+                "09832C1A1B6E5AA0523BD6B329E32F8453D100ED20FCB15B6ACBBE394A4C58CF" +
+                "D0EFAAFB434D338545F9027F503C9FA851A3408F929D38F5BCB6DA2110FFF3D2" +
+                "CD0C13EC5F974417C4A77E3D645D197360814FDC222A908846EEB814DE5E0BDB" +
+                "E0323A0A4906245CC2D3AC629195E479E7C8376D8DD54EA96C56F4EA657AAE08" +
+                "BA78252E1CA6B4C6E8DD741F4BBD8B8A703EB5664803F60E613557B986C11D9E" +
+                "E1F8981169D98E949B1E87E9CE5528DF8CA1890DBFE6426841992D0FB054BB16");
+        }
 
-        private static readonly byte[] InvSBox = BuildInverseSBox();
-        private static readonly uint[] Te0 = BuildTable(SBox, 2, 1, 1, 3);
-        private static readonly uint[] Te1 = RotateTable(Te0, 8);
-        private static readonly uint[] Te2 = RotateTable(Te0, 16);
-        private static readonly uint[] Te3 = RotateTable(Te0, 24);
-        private static readonly uint[] Td0 = BuildTable(InvSBox, 14, 9, 13, 11);
-        private static readonly uint[] Td1 = RotateTable(Td0, 8);
-        private static readonly uint[] Td2 = RotateTable(Td0, 16);
-        private static readonly uint[] Td3 = RotateTable(Td0, 24);
-        private static readonly uint[] Imc0 = BuildInvMixColumn(14, 9, 13, 11);
-        private static readonly uint[] Imc1 = BuildInvMixColumn(11, 14, 9, 13);
-        private static readonly uint[] Imc2 = BuildInvMixColumn(13, 11, 14, 9);
-        private static readonly uint[] Imc3 = BuildInvMixColumn(9, 13, 11, 14);
-        private static readonly byte[] Mod4 = { 0, 1, 2, 3, 0, 1, 2, 3 };
-        private static readonly byte[] Mod6 = { 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5 };
-        private static readonly byte[] Mod8 = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 };
+        private static class EncryptTables
+        {
+            internal static readonly uint[] Te0 = BuildTable(SBoxTable.SBox, 2, 1, 1, 3);
+            internal static readonly uint[] Te1 = RotateTable(Te0, 8);
+            internal static readonly uint[] Te2 = RotateTable(Te0, 16);
+            internal static readonly uint[] Te3 = RotateTable(Te0, 24);
+        }
+
+        private static class DecryptTables
+        {
+            internal static readonly byte[] InvSBox = BuildInverseSBox();
+            internal static readonly uint[] Td0 = BuildTable(InvSBox, 14, 9, 13, 11);
+            internal static readonly uint[] Td1 = RotateTable(Td0, 8);
+            internal static readonly uint[] Td2 = RotateTable(Td0, 16);
+            internal static readonly uint[] Td3 = RotateTable(Td0, 24);
+        }
+
+        private static class InvMixColumnTables
+        {
+            internal static readonly uint[] Imc0 = BuildInvMixColumn(14, 9, 13, 11);
+            internal static readonly uint[] Imc1 = BuildInvMixColumn(11, 14, 9, 13);
+            internal static readonly uint[] Imc2 = BuildInvMixColumn(13, 11, 14, 9);
+            internal static readonly uint[] Imc3 = BuildInvMixColumn(9, 13, 11, 14);
+        }
+
+        private static ReadOnlySpan<byte> Mod4 => new byte[] { 0, 1, 2, 3, 0, 1, 2, 3 };
+        private static ReadOnlySpan<byte> Mod6 => new byte[] { 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5 };
+        private static ReadOnlySpan<byte> Mod8 => new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 };
 
         private readonly uint[] encryptKeys = new uint[MaxKeyScheduleWords];
         private readonly uint[] decryptKeys = new uint[MaxKeyScheduleWords];
@@ -109,11 +124,11 @@ namespace AssetStudio
             GetEncryptShifts(nb, out int shift1, out int shift2, out int shift3);
             for (int round = 1; round < nr; round++)
             {
-                Mix(s, t, nb, Te0, Te1, Te2, Te3, shift1, shift2, shift3, encryptKeys, round * nb);
+                Mix(s, t, nb, EncryptTables.Te0, EncryptTables.Te1, EncryptTables.Te2, EncryptTables.Te3, shift1, shift2, shift3, encryptKeys, round * nb);
                 Swap(ref s, ref t);
             }
 
-            Substitute(s, t, nb, SBox, shift1, shift2, shift3, encryptKeys, nr * nb);
+            Substitute(s, t, nb, SBoxTable.SBox, shift1, shift2, shift3, encryptKeys, nr * nb);
             StoreState(t.Slice(0, nb), destination);
         }
 
@@ -139,11 +154,11 @@ namespace AssetStudio
             int shift3 = nb - (nb == MaxStateWords ? 4 : 3);
             for (int round = rounds - 1; round >= 1; round--)
             {
-                Mix(s, t, nb, Td0, Td1, Td2, Td3, shift1, shift2, shift3, keys, round * nb);
+                Mix(s, t, nb, DecryptTables.Td0, DecryptTables.Td1, DecryptTables.Td2, DecryptTables.Td3, shift1, shift2, shift3, keys, round * nb);
                 Swap(ref s, ref t);
             }
 
-            Substitute(s, t, nb, InvSBox, shift1, shift2, shift3, keys, 0);
+            Substitute(s, t, nb, DecryptTables.InvSBox, shift1, shift2, shift3, keys, 0);
             return t;
         }
 
@@ -168,7 +183,7 @@ namespace AssetStudio
             ReadOnlySpan<uint> keys,
             int keyBase)
         {
-            byte[] mod = nb == 4 ? Mod4 : nb == 6 ? Mod6 : Mod8;
+            ReadOnlySpan<byte> mod = nb == 4 ? Mod4 : nb == 6 ? Mod6 : Mod8;
             for (int c = 0; c < nb; c++)
             {
                 t[c] = (t0[s[c] & 0xFF]
@@ -190,7 +205,7 @@ namespace AssetStudio
             ReadOnlySpan<uint> keys,
             int keyBase)
         {
-            byte[] mod = nb == 4 ? Mod4 : nb == 6 ? Mod6 : Mod8;
+            ReadOnlySpan<byte> mod = nb == 4 ? Mod4 : nb == 6 ? Mod6 : Mod8;
             for (int c = 0; c < nb; c++)
             {
                 t[c] = (box[s[c] & 0xFF]
@@ -291,14 +306,18 @@ namespace AssetStudio
 
         private static uint SubWord(uint value)
         {
-            return (uint)SBox[value >> 24] << 24
-                | (uint)SBox[(value >> 16) & 0xFF] << 16
-                | (uint)SBox[(value >> 8) & 0xFF] << 8
-                | SBox[value & 0xFF];
+            byte[] sbox = SBoxTable.SBox;
+            return (uint)sbox[value >> 24] << 24
+                | (uint)sbox[(value >> 16) & 0xFF] << 16
+                | (uint)sbox[(value >> 8) & 0xFF] << 8
+                | sbox[value & 0xFF];
         }
 
         private static uint InvMixColumn(uint value)
-            => Imc0[value & 0xFF] ^ Imc1[(value >> 8) & 0xFF] ^ Imc2[(value >> 16) & 0xFF] ^ Imc3[value >> 24];
+            => InvMixColumnTables.Imc0[value & 0xFF]
+                ^ InvMixColumnTables.Imc1[(value >> 8) & 0xFF]
+                ^ InvMixColumnTables.Imc2[(value >> 16) & 0xFF]
+                ^ InvMixColumnTables.Imc3[value >> 24];
 
         private static byte XTime(byte value)
         {
@@ -330,10 +349,11 @@ namespace AssetStudio
 
         private static byte[] BuildInverseSBox()
         {
+            byte[] sbox = SBoxTable.SBox;
             var inverse = new byte[256];
             for (int i = 0; i < 256; i++)
             {
-                inverse[SBox[i]] = (byte)i;
+                inverse[sbox[i]] = (byte)i;
             }
 
             return inverse;

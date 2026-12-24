@@ -8,10 +8,15 @@ namespace AssetStudio.ExternalMiddleware.Criware
 {
     internal static class CriHcaTables
     {
-        public static readonly double[] DequantizerScalingTable = BuildDequantizerScalingTable();
-        public static readonly double[] QuantizerStepSize = BuildQuantizerStepSizeTable();
-        public static readonly double[] IntensityRatioTable = BuildIntensityRatioTable();
-        public static readonly double[] ScaleConversionTable = BuildScaleConversionTable();
+        private static readonly Lazy<double[]> s_dequantizerScalingTable = new(BuildDequantizerScalingTable);
+        private static readonly Lazy<double[]> s_quantizerStepSize = new(BuildQuantizerStepSizeTable);
+        private static readonly Lazy<double[]> s_intensityRatioTable = new(BuildIntensityRatioTable);
+        private static readonly Lazy<double[]> s_scaleConversionTable = new(BuildScaleConversionTable);
+
+        public static double[] DequantizerScalingTable => s_dequantizerScalingTable.Value;
+        public static double[] QuantizerStepSize => s_quantizerStepSize.Value;
+        public static double[] IntensityRatioTable => s_intensityRatioTable.Value;
+        public static double[] ScaleConversionTable => s_scaleConversionTable.Value;
 
         public static readonly byte[] QuantizedSpectrumMaxBits =
         {

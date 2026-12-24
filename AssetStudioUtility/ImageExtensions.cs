@@ -60,6 +60,7 @@ namespace AssetStudio
             }
 
             var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            SkiaGraphicsLifecycle.MarkUsed();
             var bitmap = new SKBitmap(info);
             try
             {
@@ -103,6 +104,7 @@ namespace AssetStudio
             }
 
             var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            SkiaGraphicsLifecycle.MarkUsed();
             var bitmap = new SKBitmap();
             var handle = GCHandle.Alloc(bgraPixels, GCHandleType.Pinned);
             try
@@ -180,6 +182,7 @@ namespace AssetStudio
                 }
 
                 var dstInfo = new SKImageInfo(srcInfo.Width, srcInfo.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                SkiaGraphicsLifecycle.MarkUsed();
                 var bitmap = new SKBitmap(dstInfo);
                 try
                 {
@@ -338,6 +341,7 @@ namespace AssetStudio
             {
                 if (bitmap.ColorType != SKColorType.Bgra8888)
                 {
+                    SkiaGraphicsLifecycle.MarkUsed();
                     converted = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
                     if (!bitmap.CopyTo(converted, SKColorType.Bgra8888))
                     {
@@ -464,6 +468,7 @@ namespace AssetStudio
             {
                 if (image.ColorType != SKColorType.Bgra8888 && image.ColorType != SKColorType.Rgba8888)
                 {
+                    SkiaGraphicsLifecycle.MarkUsed();
                     converted = new SKBitmap(new SKImageInfo(image.Width, image.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
                     if (!image.CopyTo(converted, SKColorType.Bgra8888))
                     {
@@ -570,6 +575,7 @@ namespace AssetStudio
             {
                 if (image.ColorType != SKColorType.Bgra8888)
                 {
+                    SkiaGraphicsLifecycle.MarkUsed();
                     converted = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
                     if (!image.CopyTo(converted, SKColorType.Bgra8888))
                     {
@@ -645,6 +651,7 @@ namespace AssetStudio
             {
                 if (image.ColorType != SKColorType.Bgra8888)
                 {
+                    SkiaGraphicsLifecycle.MarkUsed();
                     converted = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
                     if (!image.CopyTo(converted, SKColorType.Bgra8888))
                     {

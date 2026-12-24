@@ -121,39 +121,44 @@ namespace AssetStudio.BatchExport
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_pending.Count == 0)
-                {
-                    return 0;
-                }
+                return FlushDeltaLocked();
+            }
+        }
 
-                try
-                {
-                    EnsureOpenLocked();
-                    StreamWriter writer = _writer!;
-                    FileStream stream = _stream!;
+        private int FlushDeltaLocked()
+        {
+            if (_pending.Count == 0)
+            {
+                return 0;
+            }
 
-                    int count = _pending.Count;
-                    for (int i = 0; i < count; i++)
+            try
+            {
+                EnsureOpenLocked();
+                StreamWriter writer = _writer!;
+                FileStream stream = _stream!;
+
+                int count = _pending.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var record = new JournalRecord
                     {
-                        var record = new JournalRecord
-                        {
-                            RecordType = EntryRecordType,
-                            Entry = _pending[i]
-                        };
-                        writer.WriteLine(JsonSerializer.Serialize(record, NdjsonOptions));
-                    }
+                        RecordType = EntryRecordType,
+                        Entry = _pending[i]
+                    };
+                    writer.WriteLine(JsonSerializer.Serialize(record, NdjsonOptions));
+                }
 
-                    writer.Flush();
-                    stream.Flush(flushToDisk: true);
-                    _pending.Clear();
-                    Interlocked.Add(ref _flushedEntryCount, count);
-                    return count;
-                }
-                catch
-                {
-                    CloseWriterLocked();
-                    throw;
-                }
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+                _pending.Clear();
+                Interlocked.Add(ref _flushedEntryCount, count);
+                return count;
+            }
+            catch
+            {
+                CloseWriterLocked();
+                throw;
             }
         }
 
@@ -334,9 +339,20 @@ namespace AssetStudio.BatchExport
                     return;
                 }
 
-                _disposed = true;
-                _pending.Clear();
-                CloseWriterLocked();
+                try
+                {
+                    FlushDeltaLocked();
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.Warning($"Failed to flush pending batch export manifest journal entries during dispose: {ex.Message}");
+                }
+                finally
+                {
+                    _disposed = true;
+                    _pending.Clear();
+                    CloseWriterLocked();
+                }
             }
         }
 

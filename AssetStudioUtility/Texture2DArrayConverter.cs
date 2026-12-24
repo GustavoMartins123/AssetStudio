@@ -905,6 +905,7 @@ namespace AssetStudio
 
         private static SKBitmap? DecodeWithConverter(Texture2DConverter converter, int width, int height, int outputSize, bool flip)
         {
+            SkiaGraphicsLifecycle.MarkUsed();
             var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
             var bitmap = new SKBitmap(info);
             try

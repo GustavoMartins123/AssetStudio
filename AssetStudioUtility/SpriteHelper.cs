@@ -750,6 +750,7 @@ namespace AssetStudio
 
             int maskWidth = spriteImage.Width;
             int maskHeight = spriteImage.Height;
+            SkiaGraphicsLifecycle.MarkUsed();
             var maskInfo = new SKImageInfo(maskWidth, maskHeight, SKColorType.Bgra8888, SKAlphaType.Premul);
             using var mask = new SKBitmap(maskInfo);
             int validTriangles = 0;
@@ -881,6 +882,7 @@ namespace AssetStudio
                 return spriteImage;
             }
 
+            SkiaGraphicsLifecycle.MarkUsed();
             var canvasInfo = new SKImageInfo(canvasWidth, canvasHeight, SKColorType.Bgra8888, SKAlphaType.Unpremul);
             var padded = new SKBitmap(canvasInfo);
             try
@@ -1109,6 +1111,7 @@ namespace AssetStudio
         {
             int srcWidth = source.Width;
             int srcHeight = source.Height;
+            SkiaGraphicsLifecycle.MarkUsed();
             var dstInfo = new SKImageInfo(srcHeight, srcWidth, SKColorType.Bgra8888, SKAlphaType.Unpremul);
             var rotated = new SKBitmap(dstInfo);
             try
@@ -1226,6 +1229,7 @@ namespace AssetStudio
                 }
 
                 rect = SKRectI.Create(rectX, rectY, rectWidth, rectHeight);
+                SkiaGraphicsLifecycle.MarkUsed();
                 var info = new SKImageInfo(rectWidth, rectHeight, SKColorType.Bgra8888, SKAlphaType.Unpremul);
                 var spriteImage = new SKBitmap(info);
                 try

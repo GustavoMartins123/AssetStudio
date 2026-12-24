@@ -430,6 +430,7 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
                 return startExResp;
             }
 
+            using var processLease = AssetStudio.Processes.ManagedChildProcessRegistry.Register(process);
             using var timeoutCts = new CancellationTokenSource(timeout);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
             Task<string>? stdoutTask = null;

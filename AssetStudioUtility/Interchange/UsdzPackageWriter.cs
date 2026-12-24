@@ -31,7 +31,7 @@ namespace AssetStudio.Interchange
         private const int AlignmentBytes = 64;
 
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-        private static readonly uint[] Crc32Tables = BuildCrc32SlicingBy8Tables();
+        private static readonly Lazy<uint[]> Crc32Tables = new(BuildCrc32SlicingBy8Tables);
 
         private readonly record struct ZipEntryRecord(
             string EntryName,
@@ -405,7 +405,7 @@ namespace AssetStudio.Interchange
 
         internal static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
         {
-            uint[] tables = Crc32Tables;
+            uint[] tables = Crc32Tables.Value;
             uint c = crc;
             int offset = 0;
             int remaining = data.Length;

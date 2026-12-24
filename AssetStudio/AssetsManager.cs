@@ -271,6 +271,7 @@ namespace AssetStudio
         public Func<int, int, bool>? ConfirmExternalCascadeCallback { get; set; }
         public int LastSkippedExternalDependencyCount { get; private set; }
         public DecompressedBundleCache? DecompressionCache { get; set; }
+        public bool OwnsDecompressionCache { get; set; }
         /// <summary>TypeTrees loaded from extracted TypeTree data archives (Unity 6000.5+ ExtractTypeTree builds).</summary>
         public TypeTreeStore TypeTreeStore { get; private set; } = new TypeTreeStore();
         /// <summary>Project/session-scoped string deduplication table released automatically on Clear/Dispose.</summary>
@@ -821,9 +822,11 @@ namespace AssetStudio
             List<ManualResetEventSlim> eventsToDispose;
             List<BinaryReader> resourceReadersToDispose;
             List<Stream> streamsToDispose;
+            DecompressedBundleCache? ownedDecompressionCache;
 
             lock (loadLock)
             {
+                ownedDecompressionCache = OwnsDecompressionCache ? DecompressionCache : null;
                 LazyLoading = false;
                 ProjectRoot = null;
                 inferredFileProjectRoot = null;
@@ -857,6 +860,7 @@ namespace AssetStudio
             }
 
             ClearDiagnostics();
+            ownedDecompressionCache?.ReleaseInMemoryState();
 
             foreach (var assetsFile in filesToDispose)
             {
@@ -931,6 +935,10 @@ namespace AssetStudio
             }
 
             Clear(resetSharedState);
+            if (OwnsDecompressionCache)
+            {
+                DecompressionCache = null;
+            }
             TypeTreePool.Dispose();
             SessionStrings.Dispose();
 

@@ -35,7 +35,7 @@ namespace AssetStudio
     {
         public const string UserDataDirectoryVariable = "ASSETSTUDIO_DATA_DIR";
 
-        private static readonly JsonSerializerOptions ProfileJsonOptions = new JsonSerializerOptions
+        private static readonly Lazy<JsonSerializerOptions> profileJsonOptionsLazy = new(static () => new JsonSerializerOptions
         {
             WriteIndented = true,
             PropertyNameCaseInsensitive = true,
@@ -43,7 +43,9 @@ namespace AssetStudio
             AllowTrailingCommas = true,
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             Converters = { new JsonStringEnumConverter() }
-        };
+        });
+
+        private static JsonSerializerOptions ProfileJsonOptions => profileJsonOptionsLazy.Value;
 
         // Read lock-free from many loader threads; written only while catalogLock is held.
         private static readonly ConcurrentDictionary<string, (string BundleName, string Hash, string Crc)> metadataMap =
@@ -64,18 +66,21 @@ namespace AssetStudio
         private static readonly List<string> loadedProfileFilePaths = new List<string>();
         private static readonly HashSet<string> loadedProfileFilePathSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<IStreamTransformProvider> customProviders = new List<IStreamTransformProvider>();
-        private static readonly GameVariantAdapterRegistry variantAdapterRegistry = new GameVariantAdapterRegistry();
+        private static readonly object localLoadLock = new object();
+        private static bool baseLocalProfilesLoaded;
+        private static readonly HashSet<string> loadedLocalRoots = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private static readonly Lazy<GameVariantAdapterRegistry> variantAdapterRegistryLazy =
+            new Lazy<GameVariantAdapterRegistry>(static () => new GameVariantAdapterRegistry());
         private static readonly HashSet<string> pluginLoadedVariantAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static string? selectedVariantAdapterId;
         private static readonly HashSet<string> loadedPluginAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, LoadedDecryptionPluginRecord> loadedPluginRecords =
             new Dictionary<string, LoadedDecryptionPluginRecord>(StringComparer.OrdinalIgnoreCase);
         private static long pluginGeneration;
-        private static IStreamTransformProvider[] activePipeline = BuildDefaultPipeline();
+        private static IStreamTransformProvider[]? activePipeline;
 
-        private static readonly byte[] encryptionMagic = Encoding.ASCII.GetBytes("Encryption");
-
-        public static ReadOnlySpan<byte> EncryptionMagicBytes => encryptionMagic;
+        public static ReadOnlySpan<byte> EncryptionMagicBytes => "Encryption"u8;
 
         public static string GetUserDecryptionProfilesDirectory()
             => Path.Combine(GetUserDataDirectory(), "DecryptionProfiles");
@@ -105,9 +110,9 @@ namespace AssetStudio
                 new CompositeStringKeyTransformProvider(),
                 new KnownPlaintextXorTransformProvider()
             };
-            if (variantAdapterRegistry.GetAll().Count > 0)
+            if (variantAdapterRegistryLazy.IsValueCreated && variantAdapterRegistryLazy.Value.GetAll().Count > 0)
             {
-                list.Add(variantAdapterRegistry.CreateStreamTransformProvider(
+                list.Add(variantAdapterRegistryLazy.Value.CreateStreamTransformProvider(
                     providerId: "ModularVariantAdapterRegistry",
                     priority: 150,
                     explicitAdapterIdProvider: () => SelectedVariantAdapterId));
@@ -117,7 +122,27 @@ namespace AssetStudio
             return list.ToArray();
         }
 
-        public static GameVariantAdapterRegistry VariantAdapters => variantAdapterRegistry;
+        private static IStreamTransformProvider[] GetActivePipeline()
+        {
+            var pipeline = Volatile.Read(ref activePipeline);
+            if (pipeline != null)
+            {
+                return pipeline;
+            }
+
+            lock (providerLock)
+            {
+                pipeline = activePipeline;
+                if (pipeline == null)
+                {
+                    pipeline = BuildDefaultPipeline();
+                    Volatile.Write(ref activePipeline, pipeline);
+                }
+                return pipeline;
+            }
+        }
+
+        public static GameVariantAdapterRegistry VariantAdapters => variantAdapterRegistryLazy.Value;
 
         public static string? SelectedVariantAdapterId
         {
@@ -138,16 +163,19 @@ namespace AssetStudio
         }
 
         public static IReadOnlyList<IGameVariantAdapter> GetRegisteredVariantAdapters()
-            => variantAdapterRegistry.GetAll();
+            => variantAdapterRegistryLazy.IsValueCreated
+                ? variantAdapterRegistryLazy.Value.GetAll()
+                : Array.Empty<IGameVariantAdapter>();
 
         public static void RegisterVariantAdapter(IGameVariantAdapter adapter)
         {
             ArgumentNullException.ThrowIfNull(adapter);
             lock (providerLock)
             {
-                variantAdapterRegistry.Unregister(adapter.Id);
-                variantAdapterRegistry.Register(adapter);
-                activePipeline = BuildDefaultPipeline();
+                var registry = variantAdapterRegistryLazy.Value;
+                registry.Unregister(adapter.Id);
+                registry.Register(adapter);
+                Volatile.Write(ref activePipeline, BuildDefaultPipeline());
             }
         }
 
@@ -160,7 +188,8 @@ namespace AssetStudio
 
             lock (providerLock)
             {
-                bool removed = variantAdapterRegistry.Unregister(adapterId);
+                bool removed = variantAdapterRegistryLazy.IsValueCreated
+                    && variantAdapterRegistryLazy.Value.Unregister(adapterId);
                 pluginLoadedVariantAdapterIds.Remove(adapterId);
                 if (removed)
                 {
@@ -168,14 +197,14 @@ namespace AssetStudio
                     {
                         selectedVariantAdapterId = null;
                     }
-                    activePipeline = BuildDefaultPipeline();
+                    Volatile.Write(ref activePipeline, BuildDefaultPipeline());
                 }
                 return removed;
             }
         }
 
         public static IReadOnlyList<IStreamTransformProvider> GetRegisteredProviders()
-            => activePipeline;
+            => GetActivePipeline();
 
         public static IReadOnlyList<IStreamTransformProvider> GetCustomProviders()
         {
@@ -212,7 +241,7 @@ namespace AssetStudio
             {
                 customProviders.RemoveAll(p => string.Equals(p.Id, provider.Id, StringComparison.OrdinalIgnoreCase));
                 customProviders.Add(provider);
-                activePipeline = BuildDefaultPipeline();
+                Volatile.Write(ref activePipeline, BuildDefaultPipeline());
             }
         }
 
@@ -228,7 +257,7 @@ namespace AssetStudio
                 bool removed = customProviders.RemoveAll(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase)) > 0;
                 if (removed)
                 {
-                    activePipeline = BuildDefaultPipeline();
+                    Volatile.Write(ref activePipeline, BuildDefaultPipeline());
                 }
                 return removed;
             }
@@ -846,14 +875,14 @@ namespace AssetStudio
                     if (supersededByReset)
                     {
                         RemoveRecordRegistrationsLocked(record);
-                        activePipeline = BuildDefaultPipeline();
+                        Volatile.Write(ref activePipeline, BuildDefaultPipeline());
                     }
                     else
                     {
                         if (loadedPluginRecords.TryGetValue(fullPath, out displaced))
                         {
                             RemoveRecordRegistrationsLocked(displaced);
-                            activePipeline = BuildDefaultPipeline();
+                            Volatile.Write(ref activePipeline, BuildDefaultPipeline());
                         }
 
                         loadedPluginRecords[fullPath] = record;
@@ -883,7 +912,7 @@ namespace AssetStudio
                     lock (providerLock)
                     {
                         RemoveRecordRegistrationsLocked(record);
-                        activePipeline = BuildDefaultPipeline();
+                        Volatile.Write(ref activePipeline, BuildDefaultPipeline());
                     }
 
                     bool contextWasAttached = record.LoadContext != null;
@@ -932,7 +961,7 @@ namespace AssetStudio
 
                 RemoveRecordRegistrationsLocked(record);
                 loadedPluginAssemblies.Remove(fullPath);
-                activePipeline = BuildDefaultPipeline();
+                Volatile.Write(ref activePipeline, BuildDefaultPipeline());
             }
 
             UnloadPluginRecord(record);
@@ -958,7 +987,7 @@ namespace AssetStudio
                     loadedPluginAssemblies.Remove(recordsToUnload[i].AssemblyPath);
                 }
 
-                activePipeline = BuildDefaultPipeline();
+                Volatile.Write(ref activePipeline, BuildDefaultPipeline());
             }
 
             for (int i = 0; i < recordsToUnload.Length; i++)
@@ -978,10 +1007,11 @@ namespace AssetStudio
             for (int i = 0; i < record.VariantAdapters.Count; i++)
             {
                 IGameVariantAdapter adapter = record.VariantAdapters[i];
-                if (variantAdapterRegistry.TryGetById(adapter.Id, out IGameVariantAdapter? current)
+                if (variantAdapterRegistryLazy.IsValueCreated
+                    && variantAdapterRegistryLazy.Value.TryGetById(adapter.Id, out IGameVariantAdapter? current)
                     && ReferenceEquals(current, adapter))
                 {
-                    variantAdapterRegistry.Unregister(adapter.Id);
+                    variantAdapterRegistryLazy.Value.Unregister(adapter.Id);
                     pluginLoadedVariantAdapterIds.Remove(adapter.Id);
                     if (string.Equals(selectedVariantAdapterId, adapter.Id, StringComparison.OrdinalIgnoreCase))
                     {
@@ -1022,67 +1052,131 @@ namespace AssetStudio
             }
         }
 
-        public static (int ProfilesLoaded, int PluginsLoaded) LoadLocalProfilesAndPlugins(string? projectRoot = null)
+        private static string NormalizeProjectRootKey(string? projectRoot)
         {
-            int profiles = 0;
-            int plugins = 0;
-
-            string appBase = AppContext.BaseDirectory;
-            profiles += LoadProfilesFromFile(Path.Combine(appBase, "decryption_profiles.json"));
-            profiles += LoadProfilesFromDirectory(Path.Combine(appBase, "DecryptionProfiles"));
-            profiles += LoadProfilesFromDirectory(GetUserDecryptionProfilesDirectory());
-            profiles += LoadProfilesFromDirectory(Profiles.ExternalVariantProfileRegistry.GetDefaultProfilesDirectory());
-
-            if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
+            if (string.IsNullOrWhiteSpace(projectRoot))
             {
-                profiles += LoadProfilesFromFile(Path.Combine(projectRoot, "decryption_profiles.json"));
+                return string.Empty;
             }
 
-            plugins += LoadPluginsFromDirectory(GetAppDecryptionPluginsDirectory());
-            plugins += LoadPluginsFromDirectory(GetUserDecryptionPluginsDirectory());
+            string trimmed = projectRoot.Trim();
+            try
+            {
+                return Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed));
+            }
+            catch
+            {
+                return Path.TrimEndingDirectorySeparator(trimmed);
+            }
+        }
 
-            return (profiles, plugins);
+        public static void EnsureLocalProfilesAndPluginsLoaded(string? projectRoot = null)
+        {
+            string rootKey = NormalizeProjectRootKey(projectRoot);
+            lock (localLoadLock)
+            {
+                if (!baseLocalProfilesLoaded)
+                {
+                    string appBase = AppContext.BaseDirectory;
+                    LoadProfilesFromFile(Path.Combine(appBase, "decryption_profiles.json"));
+                    LoadProfilesFromDirectory(Path.Combine(appBase, "DecryptionProfiles"));
+                    LoadProfilesFromDirectory(GetUserDecryptionProfilesDirectory());
+                    LoadProfilesFromDirectory(Profiles.ExternalVariantProfileRegistry.GetDefaultProfilesDirectory());
+                    LoadPluginsFromDirectory(GetAppDecryptionPluginsDirectory());
+                    LoadPluginsFromDirectory(GetUserDecryptionPluginsDirectory());
+                    baseLocalProfilesLoaded = true;
+                    loadedLocalRoots.Add(string.Empty);
+                }
+
+                if (rootKey.Length > 0 && !loadedLocalRoots.Contains(rootKey) && Directory.Exists(rootKey))
+                {
+                    LoadProfilesFromFile(Path.Combine(rootKey, "decryption_profiles.json"));
+                    loadedLocalRoots.Add(rootKey);
+                }
+            }
+        }
+
+        public static (int ProfilesLoaded, int PluginsLoaded) LoadLocalProfilesAndPlugins(string? projectRoot = null)
+        {
+            string rootKey = NormalizeProjectRootKey(projectRoot);
+            lock (localLoadLock)
+            {
+                int profiles = 0;
+                int plugins = 0;
+
+                string appBase = AppContext.BaseDirectory;
+                profiles += LoadProfilesFromFile(Path.Combine(appBase, "decryption_profiles.json"));
+                profiles += LoadProfilesFromDirectory(Path.Combine(appBase, "DecryptionProfiles"));
+                profiles += LoadProfilesFromDirectory(GetUserDecryptionProfilesDirectory());
+                profiles += LoadProfilesFromDirectory(Profiles.ExternalVariantProfileRegistry.GetDefaultProfilesDirectory());
+
+                if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
+                {
+                    profiles += LoadProfilesFromFile(Path.Combine(projectRoot, "decryption_profiles.json"));
+                }
+
+                plugins += LoadPluginsFromDirectory(GetAppDecryptionPluginsDirectory());
+                plugins += LoadPluginsFromDirectory(GetUserDecryptionPluginsDirectory());
+
+                baseLocalProfilesLoaded = true;
+                loadedLocalRoots.Add(string.Empty);
+                if (rootKey.Length > 0)
+                {
+                    loadedLocalRoots.Add(rootKey);
+                }
+
+                return (profiles, plugins);
+            }
         }
 
         public static (int ProfilesLoaded, int PluginsLoaded) ReloadLocalProfilesAndPlugins(string? projectRoot = null)
         {
-            string[] vfsIdsToRemove;
-            string[] bundleIdsToRemove;
-            LoadedDecryptionPluginRecord[] recordsToUnload;
-            lock (providerLock)
+            lock (localLoadLock)
             {
-                pluginGeneration++;
-                registeredProfiles.Clear();
-                Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
-                vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
-                registeredChunkedVfsProfileIds.Clear();
-                bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
-                registeredObfuscatedBundleProfileIds.Clear();
-                loadedProfileFilePaths.Clear();
-                loadedProfileFilePathSet.Clear();
-                recordsToUnload = loadedPluginRecords.Values.ToArray();
-                loadedPluginRecords.Clear();
-                customProviders.Clear();
-                foreach (var adapterId in pluginLoadedVariantAdapterIds)
+                baseLocalProfilesLoaded = false;
+                loadedLocalRoots.Clear();
+
+                string[] vfsIdsToRemove;
+                string[] bundleIdsToRemove;
+                LoadedDecryptionPluginRecord[] recordsToUnload;
+                lock (providerLock)
                 {
-                    variantAdapterRegistry.Unregister(adapterId);
-                    if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                    pluginGeneration++;
+                    registeredProfiles.Clear();
+                    Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
+                    vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
+                    registeredChunkedVfsProfileIds.Clear();
+                    bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
+                    registeredObfuscatedBundleProfileIds.Clear();
+                    loadedProfileFilePaths.Clear();
+                    loadedProfileFilePathSet.Clear();
+                    recordsToUnload = loadedPluginRecords.Values.ToArray();
+                    loadedPluginRecords.Clear();
+                    customProviders.Clear();
+                    if (variantAdapterRegistryLazy.IsValueCreated)
                     {
-                        selectedVariantAdapterId = null;
+                        foreach (var adapterId in pluginLoadedVariantAdapterIds)
+                        {
+                            variantAdapterRegistryLazy.Value.Unregister(adapterId);
+                            if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                selectedVariantAdapterId = null;
+                            }
+                        }
                     }
+                    pluginLoadedVariantAdapterIds.Clear();
+                    loadedPluginAssemblies.Clear();
+                    Volatile.Write(ref activePipeline, null);
                 }
-                pluginLoadedVariantAdapterIds.Clear();
-                loadedPluginAssemblies.Clear();
-                activePipeline = BuildDefaultPipeline();
-            }
 
-            for (int i = 0; i < recordsToUnload.Length; i++)
-            {
-                UnloadPluginRecord(recordsToUnload[i]);
-            }
+                for (int i = 0; i < recordsToUnload.Length; i++)
+                {
+                    UnloadPluginRecord(recordsToUnload[i]);
+                }
 
-            UnregisterLoadedContainerProfiles(vfsIdsToRemove, bundleIdsToRemove);
-            return LoadLocalProfilesAndPlugins(projectRoot);
+                UnregisterLoadedContainerProfiles(vfsIdsToRemove, bundleIdsToRemove);
+                return LoadLocalProfilesAndPlugins(projectRoot);
+            }
         }
 
         private static void UnregisterLoadedContainerProfiles(string[] vfsIds, string[] bundleIds)
@@ -1183,31 +1277,40 @@ namespace AssetStudio
             string[] vfsIdsToRemove;
             string[] bundleIdsToRemove;
             LoadedDecryptionPluginRecord[] recordsToUnload;
-            lock (providerLock)
+            lock (localLoadLock)
             {
-                pluginGeneration++;
-                registeredProfiles.Clear();
-                Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
-                vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
-                registeredChunkedVfsProfileIds.Clear();
-                bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
-                registeredObfuscatedBundleProfileIds.Clear();
-                loadedProfileFilePaths.Clear();
-                loadedProfileFilePathSet.Clear();
-                recordsToUnload = loadedPluginRecords.Values.ToArray();
-                loadedPluginRecords.Clear();
-                customProviders.Clear();
-                foreach (var adapterId in pluginLoadedVariantAdapterIds)
+                baseLocalProfilesLoaded = false;
+                loadedLocalRoots.Clear();
+
+                lock (providerLock)
                 {
-                    variantAdapterRegistry.Unregister(adapterId);
-                    if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                    pluginGeneration++;
+                    registeredProfiles.Clear();
+                    Volatile.Write(ref activeProfilesSnapshot, Array.Empty<DecryptionProfile>());
+                    vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
+                    registeredChunkedVfsProfileIds.Clear();
+                    bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
+                    registeredObfuscatedBundleProfileIds.Clear();
+                    loadedProfileFilePaths.Clear();
+                    loadedProfileFilePathSet.Clear();
+                    recordsToUnload = loadedPluginRecords.Values.ToArray();
+                    loadedPluginRecords.Clear();
+                    customProviders.Clear();
+                    if (variantAdapterRegistryLazy.IsValueCreated)
                     {
-                        selectedVariantAdapterId = null;
+                        foreach (var adapterId in pluginLoadedVariantAdapterIds)
+                        {
+                            variantAdapterRegistryLazy.Value.Unregister(adapterId);
+                            if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                selectedVariantAdapterId = null;
+                            }
+                        }
                     }
+                    pluginLoadedVariantAdapterIds.Clear();
+                    loadedPluginAssemblies.Clear();
+                    Volatile.Write(ref activePipeline, null);
                 }
-                pluginLoadedVariantAdapterIds.Clear();
-                loadedPluginAssemblies.Clear();
-                activePipeline = BuildDefaultPipeline();
             }
 
             for (int i = 0; i < recordsToUnload.Length; i++)
@@ -1299,7 +1402,7 @@ namespace AssetStudio
                 stream.Position = startPos;
             }
 
-            var providers = activePipeline;
+            var providers = GetActivePipeline();
             for (int i = 0; i < providers.Length; i++)
             {
                 var provider = providers[i];
@@ -1633,7 +1736,7 @@ namespace AssetStudio
 
             public Stream? TryTransform(Stream stream, string filePath, ReadOnlySpan<byte> initialHeader)
             {
-                if (!UnityHeaderProbe.MatchesAt(initialHeader, 0, encryptionMagic))
+                if (!UnityHeaderProbe.MatchesAt(initialHeader, 0, "Encryption"u8))
                 {
                     return null;
                 }

@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Buffers.Text;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -220,58 +221,61 @@ namespace AssetStudio.Analysis
         private const int MaxProbeBlocksInfoBytes = 32 * 1024 * 1024;
         private const int MaxSemanticObjectBufferBytes = 16 * 1024 * 1024;
 
-        private static readonly JsonSerializerOptions JsonOptions = new()
+        private static class JsonMetadata
         {
-            WriteIndented = true,
-            PropertyNameCaseInsensitive = false,
-            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
-            Converters = { new JsonStringEnumConverter() }
-        };
+            internal static readonly JsonSerializerOptions JsonOptions = new()
+            {
+                WriteIndented = true,
+                PropertyNameCaseInsensitive = false,
+                DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+                Converters = { new JsonStringEnumConverter() }
+            };
 
-        private static readonly JsonEncodedText PropSchemaVersion = JsonEncodedText.Encode("SchemaVersion");
-        private static readonly JsonEncodedText PropCreatedUtc = JsonEncodedText.Encode("CreatedUtc");
-        private static readonly JsonEncodedText PropEngineVersion = JsonEncodedText.Encode("EngineVersion");
-        private static readonly JsonEncodedText PropReadProfile = JsonEncodedText.Encode("ReadProfile");
-        private static readonly JsonEncodedText PropIncludesContentHashes = JsonEncodedText.Encode("IncludesContentHashes");
-        private static readonly JsonEncodedText PropIncludesResourceFiles = JsonEncodedText.Encode("IncludesResourceFiles");
-        private static readonly JsonEncodedText PropSnapshotId = JsonEncodedText.Encode("SnapshotId");
-        private static readonly JsonEncodedText PropFiles = JsonEncodedText.Encode("Files");
-        private static readonly JsonEncodedText PropAssets = JsonEncodedText.Encode("Assets");
+            internal static readonly JsonEncodedText PropSchemaVersion = JsonEncodedText.Encode("SchemaVersion");
+            internal static readonly JsonEncodedText PropCreatedUtc = JsonEncodedText.Encode("CreatedUtc");
+            internal static readonly JsonEncodedText PropEngineVersion = JsonEncodedText.Encode("EngineVersion");
+            internal static readonly JsonEncodedText PropReadProfile = JsonEncodedText.Encode("ReadProfile");
+            internal static readonly JsonEncodedText PropIncludesContentHashes = JsonEncodedText.Encode("IncludesContentHashes");
+            internal static readonly JsonEncodedText PropIncludesResourceFiles = JsonEncodedText.Encode("IncludesResourceFiles");
+            internal static readonly JsonEncodedText PropSnapshotId = JsonEncodedText.Encode("SnapshotId");
+            internal static readonly JsonEncodedText PropFiles = JsonEncodedText.Encode("Files");
+            internal static readonly JsonEncodedText PropAssets = JsonEncodedText.Encode("Assets");
 
-        private static readonly JsonEncodedText PropRelativePath = JsonEncodedText.Encode("RelativePath");
-        private static readonly JsonEncodedText PropFileSize = JsonEncodedText.Encode("FileSize");
-        private static readonly JsonEncodedText PropFileSha256 = JsonEncodedText.Encode("FileSha256");
-        private static readonly JsonEncodedText PropUnityVersion = JsonEncodedText.Encode("UnityVersion");
-        private static readonly JsonEncodedText PropFormatVersion = JsonEncodedText.Encode("FormatVersion");
-        private static readonly JsonEncodedText PropBundleFormatVersion = JsonEncodedText.Encode("BundleFormatVersion");
-        private static readonly JsonEncodedText PropContainerKind = JsonEncodedText.Encode("ContainerKind");
-        private static readonly JsonEncodedText PropObjectCount = JsonEncodedText.Encode("ObjectCount");
-        private static readonly JsonEncodedText PropHasTypeTrees = JsonEncodedText.Encode("HasTypeTrees");
-        private static readonly JsonEncodedText PropCompressionKind = JsonEncodedText.Encode("CompressionKind");
+            internal static readonly JsonEncodedText PropRelativePath = JsonEncodedText.Encode("RelativePath");
+            internal static readonly JsonEncodedText PropFileSize = JsonEncodedText.Encode("FileSize");
+            internal static readonly JsonEncodedText PropFileSha256 = JsonEncodedText.Encode("FileSha256");
+            internal static readonly JsonEncodedText PropUnityVersion = JsonEncodedText.Encode("UnityVersion");
+            internal static readonly JsonEncodedText PropFormatVersion = JsonEncodedText.Encode("FormatVersion");
+            internal static readonly JsonEncodedText PropBundleFormatVersion = JsonEncodedText.Encode("BundleFormatVersion");
+            internal static readonly JsonEncodedText PropContainerKind = JsonEncodedText.Encode("ContainerKind");
+            internal static readonly JsonEncodedText PropObjectCount = JsonEncodedText.Encode("ObjectCount");
+            internal static readonly JsonEncodedText PropHasTypeTrees = JsonEncodedText.Encode("HasTypeTrees");
+            internal static readonly JsonEncodedText PropCompressionKind = JsonEncodedText.Encode("CompressionKind");
 
-        private static readonly JsonEncodedText PropRelativeFilePath = JsonEncodedText.Encode("RelativeFilePath");
-        private static readonly JsonEncodedText PropSerializedFileName = JsonEncodedText.Encode("SerializedFileName");
-        private static readonly JsonEncodedText PropPathId = JsonEncodedText.Encode("PathId");
-        private static readonly JsonEncodedText PropType = JsonEncodedText.Encode("Type");
-        private static readonly JsonEncodedText PropName = JsonEncodedText.Encode("Name");
-        private static readonly JsonEncodedText PropContainerPath = JsonEncodedText.Encode("ContainerPath");
-        private static readonly JsonEncodedText PropByteSize = JsonEncodedText.Encode("ByteSize");
-        private static readonly JsonEncodedText PropByteStart = JsonEncodedText.Encode("ByteStart");
-        private static readonly JsonEncodedText PropExternalStreamOffset = JsonEncodedText.Encode("ExternalStreamOffset");
-        private static readonly JsonEncodedText PropExternalStreamPath = JsonEncodedText.Encode("ExternalStreamPath");
-        private static readonly JsonEncodedText PropStructuralFingerprint = JsonEncodedText.Encode("StructuralFingerprint");
-        private static readonly JsonEncodedText PropContentHash = JsonEncodedText.Encode("ContentHash");
-        private static readonly JsonEncodedText PropSemanticPayloadHash = JsonEncodedText.Encode("SemanticPayloadHash");
-        private static readonly JsonEncodedText PropExternalResources = JsonEncodedText.Encode("ExternalResources");
+            internal static readonly JsonEncodedText PropRelativeFilePath = JsonEncodedText.Encode("RelativeFilePath");
+            internal static readonly JsonEncodedText PropSerializedFileName = JsonEncodedText.Encode("SerializedFileName");
+            internal static readonly JsonEncodedText PropPathId = JsonEncodedText.Encode("PathId");
+            internal static readonly JsonEncodedText PropType = JsonEncodedText.Encode("Type");
+            internal static readonly JsonEncodedText PropName = JsonEncodedText.Encode("Name");
+            internal static readonly JsonEncodedText PropContainerPath = JsonEncodedText.Encode("ContainerPath");
+            internal static readonly JsonEncodedText PropByteSize = JsonEncodedText.Encode("ByteSize");
+            internal static readonly JsonEncodedText PropByteStart = JsonEncodedText.Encode("ByteStart");
+            internal static readonly JsonEncodedText PropExternalStreamOffset = JsonEncodedText.Encode("ExternalStreamOffset");
+            internal static readonly JsonEncodedText PropExternalStreamPath = JsonEncodedText.Encode("ExternalStreamPath");
+            internal static readonly JsonEncodedText PropStructuralFingerprint = JsonEncodedText.Encode("StructuralFingerprint");
+            internal static readonly JsonEncodedText PropContentHash = JsonEncodedText.Encode("ContentHash");
+            internal static readonly JsonEncodedText PropSemanticPayloadHash = JsonEncodedText.Encode("SemanticPayloadHash");
+            internal static readonly JsonEncodedText PropExternalResources = JsonEncodedText.Encode("ExternalResources");
 
-        private static readonly JsonEncodedText PropOffset = JsonEncodedText.Encode("Offset");
-        private static readonly JsonEncodedText PropSize = JsonEncodedText.Encode("Size");
-        private static readonly JsonEncodedText PropIntervalHashes = JsonEncodedText.Encode("IntervalHashes");
-        private static readonly JsonEncodedText PropSha256 = JsonEncodedText.Encode("Sha256");
+            internal static readonly JsonEncodedText PropOffset = JsonEncodedText.Encode("Offset");
+            internal static readonly JsonEncodedText PropSize = JsonEncodedText.Encode("Size");
+            internal static readonly JsonEncodedText PropIntervalHashes = JsonEncodedText.Encode("IntervalHashes");
+            internal static readonly JsonEncodedText PropSha256 = JsonEncodedText.Encode("Sha256");
 
-        private static readonly Dictionary<ClassIDType, JsonEncodedText> ClassIdJsonNames = BuildClassIdJsonNames();
+            internal static readonly FrozenDictionary<ClassIDType, JsonEncodedText> ClassIdJsonNames = BuildClassIdJsonNames();
+        }
 
-        private static Dictionary<ClassIDType, JsonEncodedText> BuildClassIdJsonNames()
+        private static FrozenDictionary<ClassIDType, JsonEncodedText> BuildClassIdJsonNames()
         {
             var values = Enum.GetValues<ClassIDType>();
             var map = new Dictionary<ClassIDType, JsonEncodedText>(values.Length);
@@ -281,7 +285,7 @@ namespace AssetStudio.Analysis
                 map.TryAdd(value, JsonEncodedText.Encode(value.ToString()));
             }
 
-            return map;
+            return map.ToFrozenDictionary();
         }
 
         public static PortableBuildSnapshot Create(
@@ -1053,15 +1057,15 @@ namespace AssetStudio.Analysis
         {
             using var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented });
             writer.WriteStartObject();
-            writer.WriteNumber(PropSchemaVersion, snapshot.SchemaVersion);
-            writer.WriteString(PropCreatedUtc, snapshot.CreatedUtc);
-            writer.WriteString(PropEngineVersion, snapshot.EngineVersion);
-            writer.WriteString(PropReadProfile, snapshot.ReadProfile);
-            writer.WriteBoolean(PropIncludesContentHashes, snapshot.IncludesContentHashes);
-            writer.WriteBoolean(PropIncludesResourceFiles, snapshot.IncludesResourceFiles);
-            writer.WriteString(PropSnapshotId, snapshot.SnapshotId);
+            writer.WriteNumber(JsonMetadata.PropSchemaVersion, snapshot.SchemaVersion);
+            writer.WriteString(JsonMetadata.PropCreatedUtc, snapshot.CreatedUtc);
+            writer.WriteString(JsonMetadata.PropEngineVersion, snapshot.EngineVersion);
+            writer.WriteString(JsonMetadata.PropReadProfile, snapshot.ReadProfile);
+            writer.WriteBoolean(JsonMetadata.PropIncludesContentHashes, snapshot.IncludesContentHashes);
+            writer.WriteBoolean(JsonMetadata.PropIncludesResourceFiles, snapshot.IncludesResourceFiles);
+            writer.WriteString(JsonMetadata.PropSnapshotId, snapshot.SnapshotId);
 
-            writer.WritePropertyName(PropFiles);
+            writer.WritePropertyName(JsonMetadata.PropFiles);
             writer.WriteStartArray();
             for (int i = 0; i < snapshot.Files.Count; i++)
             {
@@ -1078,7 +1082,7 @@ namespace AssetStudio.Analysis
             }
             writer.WriteEndArray();
 
-            writer.WritePropertyName(PropAssets);
+            writer.WritePropertyName(JsonMetadata.PropAssets);
             writer.WriteStartArray();
             for (int i = 0; i < snapshot.Assets.Count; i++)
             {
@@ -1102,38 +1106,38 @@ namespace AssetStudio.Analysis
         internal static void WriteFileEntryJson(Utf8JsonWriter writer, PortableSnapshotFileEntry file)
         {
             writer.WriteStartObject();
-            writer.WriteString(PropRelativePath, file.RelativePath);
-            writer.WriteNumber(PropFileSize, file.FileSize);
-            writer.WriteString(PropFileSha256, file.FileSha256);
-            writer.WriteString(PropUnityVersion, file.UnityVersion);
-            writer.WriteNumber(PropFormatVersion, file.FormatVersion);
+            writer.WriteString(JsonMetadata.PropRelativePath, file.RelativePath);
+            writer.WriteNumber(JsonMetadata.PropFileSize, file.FileSize);
+            writer.WriteString(JsonMetadata.PropFileSha256, file.FileSha256);
+            writer.WriteString(JsonMetadata.PropUnityVersion, file.UnityVersion);
+            writer.WriteNumber(JsonMetadata.PropFormatVersion, file.FormatVersion);
             if (file.BundleFormatVersion.HasValue)
             {
-                writer.WriteNumber(PropBundleFormatVersion, file.BundleFormatVersion.Value);
+                writer.WriteNumber(JsonMetadata.PropBundleFormatVersion, file.BundleFormatVersion.Value);
             }
             else
             {
-                writer.WriteNull(PropBundleFormatVersion);
+                writer.WriteNull(JsonMetadata.PropBundleFormatVersion);
             }
 
-            writer.WriteString(PropContainerKind, file.ContainerKind);
-            writer.WriteNumber(PropObjectCount, file.ObjectCount);
+            writer.WriteString(JsonMetadata.PropContainerKind, file.ContainerKind);
+            writer.WriteNumber(JsonMetadata.PropObjectCount, file.ObjectCount);
             if (file.HasTypeTrees.HasValue)
             {
-                writer.WriteBoolean(PropHasTypeTrees, file.HasTypeTrees.Value);
+                writer.WriteBoolean(JsonMetadata.PropHasTypeTrees, file.HasTypeTrees.Value);
             }
             else
             {
-                writer.WriteNull(PropHasTypeTrees);
+                writer.WriteNull(JsonMetadata.PropHasTypeTrees);
             }
 
             if (file.CompressionKind != null)
             {
-                writer.WriteString(PropCompressionKind, file.CompressionKind);
+                writer.WriteString(JsonMetadata.PropCompressionKind, file.CompressionKind);
             }
             else
             {
-                writer.WriteNull(PropCompressionKind);
+                writer.WriteNull(JsonMetadata.PropCompressionKind);
             }
 
             writer.WriteEndObject();
@@ -1142,68 +1146,68 @@ namespace AssetStudio.Analysis
         internal static void WriteAssetEntryJson(Utf8JsonWriter writer, PortableSnapshotAssetEntry asset)
         {
             writer.WriteStartObject();
-            writer.WriteString(PropRelativeFilePath, asset.RelativeFilePath);
-            writer.WriteString(PropSerializedFileName, asset.SerializedFileName);
-            writer.WriteNumber(PropPathId, asset.PathId);
-            if (ClassIdJsonNames.TryGetValue(asset.Type, out var typeName))
+            writer.WriteString(JsonMetadata.PropRelativeFilePath, asset.RelativeFilePath);
+            writer.WriteString(JsonMetadata.PropSerializedFileName, asset.SerializedFileName);
+            writer.WriteNumber(JsonMetadata.PropPathId, asset.PathId);
+            if (JsonMetadata.ClassIdJsonNames.TryGetValue(asset.Type, out var typeName))
             {
-                writer.WriteString(PropType, typeName);
+                writer.WriteString(JsonMetadata.PropType, typeName);
             }
             else
             {
-                writer.WriteNumber(PropType, (int)asset.Type);
+                writer.WriteNumber(JsonMetadata.PropType, (int)asset.Type);
             }
 
-            writer.WriteString(PropName, asset.Name);
-            writer.WriteString(PropContainerPath, asset.ContainerPath);
-            writer.WriteNumber(PropByteSize, asset.ByteSize);
+            writer.WriteString(JsonMetadata.PropName, asset.Name);
+            writer.WriteString(JsonMetadata.PropContainerPath, asset.ContainerPath);
+            writer.WriteNumber(JsonMetadata.PropByteSize, asset.ByteSize);
             if (asset.ByteStart.HasValue)
             {
-                writer.WriteNumber(PropByteStart, asset.ByteStart.Value);
+                writer.WriteNumber(JsonMetadata.PropByteStart, asset.ByteStart.Value);
             }
             else
             {
-                writer.WriteNull(PropByteStart);
+                writer.WriteNull(JsonMetadata.PropByteStart);
             }
 
             if (asset.ExternalStreamOffset.HasValue)
             {
-                writer.WriteNumber(PropExternalStreamOffset, asset.ExternalStreamOffset.Value);
+                writer.WriteNumber(JsonMetadata.PropExternalStreamOffset, asset.ExternalStreamOffset.Value);
             }
             else
             {
-                writer.WriteNull(PropExternalStreamOffset);
+                writer.WriteNull(JsonMetadata.PropExternalStreamOffset);
             }
 
             if (asset.ExternalStreamPath != null)
             {
-                writer.WriteString(PropExternalStreamPath, asset.ExternalStreamPath);
+                writer.WriteString(JsonMetadata.PropExternalStreamPath, asset.ExternalStreamPath);
             }
             else
             {
-                writer.WriteNull(PropExternalStreamPath);
+                writer.WriteNull(JsonMetadata.PropExternalStreamPath);
             }
 
-            writer.WriteString(PropStructuralFingerprint, asset.StructuralFingerprint);
+            writer.WriteString(JsonMetadata.PropStructuralFingerprint, asset.StructuralFingerprint);
             if (asset.ContentHash != null)
             {
-                writer.WriteString(PropContentHash, asset.ContentHash);
+                writer.WriteString(JsonMetadata.PropContentHash, asset.ContentHash);
             }
             else
             {
-                writer.WriteNull(PropContentHash);
+                writer.WriteNull(JsonMetadata.PropContentHash);
             }
 
             if (asset.SemanticPayloadHash != null)
             {
-                writer.WriteString(PropSemanticPayloadHash, asset.SemanticPayloadHash);
+                writer.WriteString(JsonMetadata.PropSemanticPayloadHash, asset.SemanticPayloadHash);
             }
             else
             {
-                writer.WriteNull(PropSemanticPayloadHash);
+                writer.WriteNull(JsonMetadata.PropSemanticPayloadHash);
             }
 
-            writer.WritePropertyName(PropExternalResources);
+            writer.WritePropertyName(JsonMetadata.PropExternalResources);
             writer.WriteStartArray();
             var resources = asset.ExternalResources;
             if (resources != null)
@@ -1212,10 +1216,10 @@ namespace AssetStudio.Analysis
                 {
                     var resource = resources[r];
                     writer.WriteStartObject();
-                    writer.WriteString(PropRelativePath, resource.RelativePath);
-                    writer.WriteNumber(PropOffset, resource.Offset);
-                    writer.WriteNumber(PropSize, resource.Size);
-                    writer.WritePropertyName(PropIntervalHashes);
+                    writer.WriteString(JsonMetadata.PropRelativePath, resource.RelativePath);
+                    writer.WriteNumber(JsonMetadata.PropOffset, resource.Offset);
+                    writer.WriteNumber(JsonMetadata.PropSize, resource.Size);
+                    writer.WritePropertyName(JsonMetadata.PropIntervalHashes);
                     writer.WriteStartArray();
                     var intervals = resource.IntervalHashes;
                     if (intervals != null)
@@ -1224,9 +1228,9 @@ namespace AssetStudio.Analysis
                         {
                             var interval = intervals[k];
                             writer.WriteStartObject();
-                            writer.WriteNumber(PropOffset, interval.Offset);
-                            writer.WriteNumber(PropSize, interval.Size);
-                            writer.WriteString(PropSha256, interval.Sha256);
+                            writer.WriteNumber(JsonMetadata.PropOffset, interval.Offset);
+                            writer.WriteNumber(JsonMetadata.PropSize, interval.Size);
+                            writer.WriteString(JsonMetadata.PropSha256, interval.Sha256);
                             writer.WriteEndObject();
                         }
                     }
@@ -1249,7 +1253,7 @@ namespace AssetStudio.Analysis
             PortableBuildSnapshot? snapshot;
             try
             {
-                snapshot = JsonSerializer.Deserialize<PortableBuildSnapshot>(json, JsonOptions);
+                snapshot = JsonSerializer.Deserialize<PortableBuildSnapshot>(json, JsonMetadata.JsonOptions);
             }
             catch (JsonException ex)
             {
@@ -1278,7 +1282,7 @@ namespace AssetStudio.Analysis
             PortableBuildSnapshot? snapshot;
             try
             {
-                snapshot = JsonSerializer.Deserialize<PortableBuildSnapshot>(stream, JsonOptions);
+                snapshot = JsonSerializer.Deserialize<PortableBuildSnapshot>(stream, JsonMetadata.JsonOptions);
             }
             catch (JsonException ex)
             {

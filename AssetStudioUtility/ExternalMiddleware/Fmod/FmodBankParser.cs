@@ -116,36 +116,39 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             4000, 8000, 11000, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000
         };
 
-        private static readonly int[] ImaStepTable = new int[89]
+        private static class AdpcmTables
         {
-            7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
-            19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
-            50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
-            130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
-            337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
-            876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
-            2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
-            5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
-            15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
-        };
+            internal static readonly int[] ImaStepTable = new int[89]
+            {
+                7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+                19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+                50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+                130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+                337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+                876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+                2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+                5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+                15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+            };
 
-        private static readonly int[] ImaIndexTable = new int[16]
-        {
-            -1, -1, -1, -1, 2, 4, 6, 8,
-            -1, -1, -1, -1, 2, 4, 6, 8
-        };
+            internal static readonly int[] ImaIndexTable = new int[16]
+            {
+                -1, -1, -1, -1, 2, 4, 6, 8,
+                -1, -1, -1, -1, 2, 4, 6, 8
+            };
 
-        private static readonly short[,] FadpcmCoefs = new short[8, 2]
-        {
-            { 0, 0 },
-            { 60, 0 },
-            { 122, 60 },
-            { 115, 52 },
-            { 98, 55 },
-            { 0, 0 },
-            { 0, 0 },
-            { 0, 0 }
-        };
+            internal static readonly short[,] FadpcmCoefs = new short[8, 2]
+            {
+                { 0, 0 },
+                { 60, 0 },
+                { 122, 60 },
+                { 115, 52 },
+                { 98, 55 },
+                { 0, 0 },
+                { 0, 0 },
+                { 0, 0 }
+            };
+        }
 
         public static bool HasRiffFevSignature(ReadOnlySpan<byte> header)
         {
@@ -1341,7 +1344,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         internal static int StepImaAdpcmInternal(int nibble, int hist, ref int stepIndex) =>
             StepImaAdpcm(nibble, hist, ref stepIndex);
 
-        internal static short GetFadpcmCoef(int index, int slot) => FadpcmCoefs[index, slot];
+        internal static short GetFadpcmCoef(int index, int slot) => AdpcmTables.FadpcmCoefs[index, slot];
 
         internal static uint ChunkTypeLoopId => Fsb5ChunkLoop;
         internal static uint ChunkTypeVorbisDataId => Fsb5ChunkVorbisData;
@@ -1793,7 +1796,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
         private static int StepImaAdpcm(int nibble, int hist, ref int stepIndex)
         {
-            int step = ImaStepTable[stepIndex];
+            int step = AdpcmTables.ImaStepTable[stepIndex];
             int delta = step >> 3;
             if ((nibble & 1) != 0) delta += step >> 2;
             if ((nibble & 2) != 0) delta += step >> 1;
@@ -1801,7 +1804,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             if ((nibble & 8) != 0) delta = -delta;
 
             int newHist = Math.Clamp(hist + delta, short.MinValue, short.MaxValue);
-            stepIndex = Math.Clamp(stepIndex + ImaIndexTable[nibble & 0x0F], 0, 88);
+            stepIndex = Math.Clamp(stepIndex + AdpcmTables.ImaIndexTable[nibble & 0x0F], 0, 88);
             return newHist;
         }
 
@@ -1894,8 +1897,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                             {
                                 int coefIndex = (int)((num3 >> (j * 4)) & 0xF) % 7;
                                 int scale = (int)((num4 >> (j * 4)) & 0xF);
-                                int coef1 = FadpcmCoefs[coefIndex, 0];
-                                int coef2 = FadpcmCoefs[coefIndex, 1];
+                                int coef1 = AdpcmTables.FadpcmCoefs[coefIndex, 0];
+                                int coef2 = AdpcmTables.FadpcmCoefs[coefIndex, 1];
                                 int shift = 22 - scale;
 
                                 for (int k = 0; k < 4 && sampleInCh < samplesInGroup; k++)
@@ -3821,9 +3824,12 @@ namespace AssetStudio.ExternalMiddleware.Fmod
     /// </summary>
     public static class FmodFsb5Cipher
     {
-        private static readonly byte[] BitReverseTable = BuildBitReverseTable();
+        private static class BitReverseHolder
+        {
+            internal static readonly byte[] Table = BuildBitReverseTable();
+        }
 
-        public static byte BitReverse8(byte value) => BitReverseTable[value];
+        public static byte BitReverse8(byte value) => BitReverseHolder.Table[value];
 
         public static void EncryptInPlace(
             Span<byte> data,
@@ -3844,7 +3850,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             }
 
             int keyIdx = (int)pos;
-            var rev = BitReverseTable;
+            var rev = BitReverseHolder.Table;
 
             if (mode == FmodFsbCipherMode.PlainXor)
             {
@@ -3900,7 +3906,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             }
 
             int keyIdx = (int)pos;
-            var rev = BitReverseTable;
+            var rev = BitReverseHolder.Table;
 
             if (mode == FmodFsbCipherMode.PlainXor)
             {

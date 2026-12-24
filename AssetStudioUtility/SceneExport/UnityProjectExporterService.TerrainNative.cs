@@ -610,6 +610,7 @@ public sealed partial class UnityProjectExporterService
     {
         try
         {
+            SkiaGraphicsLifecycle.MarkUsed();
             using var bitmap = new SKBitmap(side, side, SKColorType.Rgba8888, SKAlphaType.Opaque);
             var pixels = bitmap.GetPixelSpan();
             for (int y = 0; y < side; y++)

@@ -677,6 +677,7 @@ public static class Live2DInteractiveEvaluator
         width = Math.Clamp(width, 64, 4096);
         height = Math.Clamp(height, 64, 4096);
 
+        SkiaGraphicsLifecycle.MarkUsed();
         var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
         var bitmap = new SKBitmap(info);
         using var canvas = new SKCanvas(bitmap);

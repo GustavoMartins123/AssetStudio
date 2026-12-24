@@ -19,8 +19,8 @@ namespace AssetStudio
         private static readonly Lazy<byte[]> s_halfToLinearU8Lut = new(BuildHalfToLinearU8Lut);
         private static readonly Lazy<byte[]> s_halfToReinhardSrgbU8Lut = new(BuildHalfToReinhardSrgbU8Lut);
         private static readonly Lazy<byte[]> s_unpremulLut = new(BuildUnpremulLut);
-        private static readonly float[] s_linearToSrgbFloatLut = BuildLinearToSrgbFloatLut();
-        private static readonly float[] s_rgb9e5ExpTable = BuildRgb9e5ExpTable();
+        private static readonly Lazy<float[]> s_linearToSrgbFloatLut = new(BuildLinearToSrgbFloatLut);
+        private static readonly Lazy<float[]> s_rgb9e5ExpTable = new(BuildRgb9e5ExpTable);
 
         private static readonly Vector128<byte> s_rgb24Mask128 = Vector128.Create(
             (byte)2, 1, 0, 0x80,
@@ -1842,7 +1842,7 @@ namespace AssetStudio
                 if (Avx2.IsSupported && pixelCount >= 8)
                 {
                     var alpha = Vector256.Create(0xFF000000u);
-                    fixed (float* pLut = s_linearToSrgbFloatLut)
+                    fixed (float* pLut = s_linearToSrgbFloatLut.Value)
                     {
                         int limit = pixelCount - 8;
                         for (; i <= limit; i += 8)
@@ -1857,7 +1857,7 @@ namespace AssetStudio
                 if (Vector128.IsHardwareAccelerated && pixelCount - i >= 4)
                 {
                     var alpha = Vector128.Create(0xFF000000u);
-                    ReadOnlySpan<float> lutSpan = s_linearToSrgbFloatLut;
+                    ReadOnlySpan<float> lutSpan = s_linearToSrgbFloatLut.Value;
                     int limit = pixelCount - 4;
                     for (; i <= limit; i += 4)
                     {
@@ -1897,7 +1897,7 @@ namespace AssetStudio
                 if (Avx2.IsSupported && pixelCount >= 4)
                 {
                     var alpha = Vector256.Create(0xFF000000u);
-                    fixed (float* pLut = s_linearToSrgbFloatLut)
+                    fixed (float* pLut = s_linearToSrgbFloatLut.Value)
                     {
                         int limit = pixelCount - 4;
                         for (; i <= limit; i += 4)
@@ -1942,7 +1942,7 @@ namespace AssetStudio
                 Span<byte> rgb24 = stackalloc byte[24];
                 ref byte rgb24Ref = ref MemoryMarshal.GetReference(rgb24);
 
-                fixed (float* pLut = s_linearToSrgbFloatLut)
+                fixed (float* pLut = s_linearToSrgbFloatLut.Value)
                 {
                     int limit = pixelCount - 8;
                     for (; i <= limit; i += 8)
@@ -2080,7 +2080,7 @@ namespace AssetStudio
                 {
                     var permute = isArgb ? s_argbToBgraPermute256 : s_rgbaToBgraPermute256;
                     var alphaLaneMask = isArgb ? s_argbAlphaLaneMask256 : s_rgbaAlphaLaneMask256;
-                    fixed (float* pLut = s_linearToSrgbFloatLut)
+                    fixed (float* pLut = s_linearToSrgbFloatLut.Value)
                     {
                         int limit = pixelCount - 2;
                         for (; i <= limit; i += 2)
@@ -2098,7 +2098,7 @@ namespace AssetStudio
 
                 if (Vector128.IsHardwareAccelerated && i < pixelCount)
                 {
-                    ReadOnlySpan<float> lutSpan = s_linearToSrgbFloatLut;
+                    ReadOnlySpan<float> lutSpan = s_linearToSrgbFloatLut.Value;
                     var alphaLaneMask = isArgb
                         ? Vector128.Create(-1, 0, 0, 0)
                         : Vector128.Create(0, 0, 0, -1);
@@ -2162,7 +2162,7 @@ namespace AssetStudio
                 return;
             }
 
-            ref float expRef = ref MemoryMarshal.GetReference(s_rgb9e5ExpTable.AsSpan());
+            ref float expRef = ref MemoryMarshal.GetReference(s_rgb9e5ExpTable.Value.AsSpan());
             int i = 0;
 
             if (!forceScalar && BitConverter.IsLittleEndian && Avx2.IsSupported && pixelCount >= 8)
@@ -2173,8 +2173,8 @@ namespace AssetStudio
                 var mask5 = Vector256.Create(0x1Fu);
                 var alpha = Vector256.Create(0xFF000000u);
 
-                fixed (float* pExp = s_rgb9e5ExpTable)
-                fixed (float* pLut = s_linearToSrgbFloatLut)
+                fixed (float* pExp = s_rgb9e5ExpTable.Value)
+                fixed (float* pLut = s_linearToSrgbFloatLut.Value)
                 {
                     int limit = pixelCount - 8;
                     for (; i <= limit; i += 8)

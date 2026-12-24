@@ -1770,6 +1770,7 @@ public sealed class UnityEditorRoundtripAutomationService
                 return (false, errors);
             }
 
+            using var processLease = AssetStudio.Processes.ManagedChildProcessRegistry.Register(proc);
             using var cancelReg = cancellationToken.Register(() =>
             {
                 try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
@@ -1998,6 +1999,7 @@ public sealed class UnityEditorRoundtripAutomationService
         };
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to launch Unity Editor process: '{inv.ExecutablePath}'.");
+        using var processLease = AssetStudio.Processes.ManagedChildProcessRegistry.Register(proc);
         using var reg = cancellationToken.Register(() =>
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }

@@ -48,9 +48,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
         private const int HcaVersionV200 = 0x0200;
         private const byte AmbisonicsFlag = 0x80;
 
-        private static readonly double[][] DctSinTables = BuildAllSinTables(MdctBits);
-        private static readonly double[][] DctCosTables = BuildAllCosTables(MdctBits);
-        private static readonly int[] DctShuffleTable = BuildShuffleTable(MdctBits);
+        private static class DctTables
+        {
+            internal static readonly double[][] SinTables = BuildAllSinTables(MdctBits);
+            internal static readonly double[][] CosTables = BuildAllCosTables(MdctBits);
+            internal static readonly int[] ShuffleTable = BuildShuffleTable(MdctBits);
+        }
         private static readonly double ImcdtScale = Math.Sqrt(2.0 / SamplesPerSubframe);
 
         internal enum HcaChannelType : byte
@@ -1420,8 +1423,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
             const int lastIndex = size - 1;
             const int halfSize = size / 2;
 
-            double[] sinTable = DctSinTables[MdctBits];
-            double[] cosTable = DctCosTables[MdctBits];
+            double[] sinTable = DctTables.SinTables[MdctBits];
+            double[] cosTable = DctTables.CosTables[MdctBits];
 
             for (int i = 0; i < halfSize; i++)
             {
@@ -1442,8 +1445,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 int blockHalfSizeBits = blockSizeBits - 1;
                 int blockSize = 1 << blockSizeBits;
                 int blockHalfSize = 1 << blockHalfSizeBits;
-                sinTable = DctSinTables[blockHalfSizeBits];
-                cosTable = DctCosTables[blockHalfSizeBits];
+                sinTable = DctTables.SinTables[blockHalfSizeBits];
+                cosTable = DctTables.CosTables[blockHalfSizeBits];
 
                 for (int block = 0; block < blockCount; block++)
                 {
@@ -1464,7 +1467,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 }
             }
 
-            var shuffle = DctShuffleTable;
+            var shuffle = DctTables.ShuffleTable;
             double scale = ImcdtScale;
             for (int i = 0; i < size; i++)
             {

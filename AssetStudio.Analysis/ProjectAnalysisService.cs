@@ -21,19 +21,21 @@ public sealed class ProjectAnalysisService
     public const string DecryptionHintsFileName = "decryption-hints.json";
     private const string ExternalDumperOutputFolderName = "il2cppdumper";
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    private static readonly Lazy<JsonSerializerOptions> JsonOptionsLazy = new(static () => new JsonSerializerOptions
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
         Converters = { new JsonStringEnumConverter() }
-    };
+    });
+    private static JsonSerializerOptions JsonOptions => JsonOptionsLazy.Value;
 
-    public static ProjectAnalysisService Shared { get; } = new();
+    private static readonly Lazy<ProjectAnalysisService> s_shared = new(static () => new ProjectAnalysisService());
+    public static ProjectAnalysisService Shared => s_shared.Value;
 
     private readonly string _cacheBaseDirectory;
-    private readonly ProjectRuntimeDetector _runtimeDetector;
-    private readonly Il2CppDumperArtifactImporter _dumperImporter;
-    private readonly AddressablesCatalogAnalyzer _addressablesAnalyzer;
+    private readonly Lazy<ProjectRuntimeDetector> _runtimeDetector;
+    private readonly Lazy<Il2CppDumperArtifactImporter> _dumperImporter;
+    private readonly Lazy<AddressablesCatalogAnalyzer> _addressablesAnalyzer;
     private sealed class ProjectLockEntry
     {
         public SemaphoreSlim Semaphore { get; } = new(1, 1);
@@ -70,9 +72,9 @@ public sealed class ProjectAnalysisService
         }
 
         _cacheBaseDirectory = Path.GetFullPath(cacheBaseDirectory);
-        _runtimeDetector = runtimeDetector ?? new ProjectRuntimeDetector();
-        _dumperImporter = dumperImporter ?? new Il2CppDumperArtifactImporter();
-        _addressablesAnalyzer = addressablesAnalyzer ?? new AddressablesCatalogAnalyzer();
+        _runtimeDetector = new Lazy<ProjectRuntimeDetector>(() => runtimeDetector ?? new ProjectRuntimeDetector());
+        _dumperImporter = new Lazy<Il2CppDumperArtifactImporter>(() => dumperImporter ?? new Il2CppDumperArtifactImporter());
+        _addressablesAnalyzer = new Lazy<AddressablesCatalogAnalyzer>(() => addressablesAnalyzer ?? new AddressablesCatalogAnalyzer());
     }
 
     public string CacheBaseDirectory => _cacheBaseDirectory;
@@ -291,7 +293,7 @@ public sealed class ProjectAnalysisService
 
             // Lightweight signature & runtime detection
             var detection = await RunBackgroundWorkAsync(
-                ct => _runtimeDetector.Detect(fullRoot, extraArtifactDirs, ct),
+                ct => _runtimeDetector.Value.Detect(fullRoot, extraArtifactDirs, ct),
                 "ProjectAnalysisService.DetectRuntime",
                 cancellationToken).ConfigureAwait(false);
 
@@ -341,7 +343,7 @@ public sealed class ProjectAnalysisService
                     {
                         externalDumperExecuted = true;
                         detection = await RunBackgroundWorkAsync(
-                            ct => _runtimeDetector.Detect(fullRoot, extraArtifactDirs, ct),
+                            ct => _runtimeDetector.Value.Detect(fullRoot, extraArtifactDirs, ct),
                             "ProjectAnalysisService.RedetectRuntime",
                             cancellationToken).ConfigureAwait(false);
                     }
@@ -355,7 +357,7 @@ public sealed class ProjectAnalysisService
             try
             {
                 scriptIndex = await RunBackgroundWorkAsync(
-                    ct => _dumperImporter.ImportArtifacts(fullRoot, detection.Il2CppDumperArtifactPaths, warnings, ct),
+                    ct => _dumperImporter.Value.ImportArtifacts(fullRoot, detection.Il2CppDumperArtifactPaths, warnings, ct),
                     "ProjectAnalysisService.ImportIl2CppArtifacts",
                     cancellationToken).ConfigureAwait(false);
             }
@@ -380,7 +382,7 @@ public sealed class ProjectAnalysisService
             try
             {
                 (addressablesIndex, decryptionHints) = await RunBackgroundWorkAsync(
-                    ct => _addressablesAnalyzer.AnalyzeCatalogs(fullRoot, detection.AddressablesCatalogPaths, warnings, ct),
+                    ct => _addressablesAnalyzer.Value.AnalyzeCatalogs(fullRoot, detection.AddressablesCatalogPaths, warnings, ct),
                     "ProjectAnalysisService.AnalyzeAddressables",
                     cancellationToken).ConfigureAwait(false);
             }
@@ -570,6 +572,8 @@ public sealed class ProjectAnalysisService
                 warnings.Add("Failed to start external Il2CppDumper process.");
                 return false;
             }
+
+            using var processLease = AssetStudio.Processes.ManagedChildProcessRegistry.Register(process);
 
             try
             {

@@ -18,12 +18,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public const ushort CipherTypeDefault = 1;
         public const ushort CipherTypeKeyed = 56;
 
-        private static readonly ushort[] Crc16Table = BuildCrc16Table(0x8005);
+        private static readonly Lazy<ushort[]> Crc16Table = new(static () => BuildCrc16Table(0x8005));
 
         public static ushort ComputeCrc16(ReadOnlySpan<byte> data)
         {
             ushort crc = 0;
-            var table = Crc16Table;
+            var table = Crc16Table.Value;
             for (int i = 0; i < data.Length; i++)
             {
                 crc = (ushort)((crc << 8) ^ table[(crc >> 8) ^ data[i]]);

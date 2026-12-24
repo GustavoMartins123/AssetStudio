@@ -28,6 +28,7 @@ public static class Texture2DImageLoader
             throw new FileNotFoundException($"Replacement image not found: '{fullPath}'.", fullPath);
         }
 
+        SkiaGraphicsLifecycle.MarkUsed();
         using var stream = File.Open(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var codec = SKCodec.Create(stream)
             ?? throw new InvalidDataException($"Unsupported or invalid replacement image: '{fullPath}'.");

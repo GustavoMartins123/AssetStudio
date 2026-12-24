@@ -1069,6 +1069,7 @@ namespace AssetStudio
             private readonly string mainProcessName;
             private readonly HashSet<int> baseline = new();
             private readonly List<Process> owned = new();
+            private readonly List<IDisposable> registryLeases = new();
             private DateTime? launchUtc;
             private int launchedId;
 
@@ -1134,6 +1135,7 @@ namespace AssetStudio
                     }
                 }
 
+                ReleaseRegistryLeases();
                 foreach (Process stale in owned)
                 {
                     stale.Dispose();
@@ -1141,6 +1143,10 @@ namespace AssetStudio
 
                 owned.Clear();
                 owned.AddRange(current.OrderBy(process => IsAuxiliaryProcess(process) ? 1 : 0));
+                foreach (Process process in owned)
+                {
+                    registryLeases.Add(AssetStudio.Processes.ManagedChildProcessRegistry.Register(process));
+                }
                 return owned.Count == 0 ? Array.Empty<Process>() : owned.ToArray();
             }
 
@@ -1179,7 +1185,17 @@ namespace AssetStudio
                 {
                     try
                     {
-                        process.Kill();
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (NotSupportedException)
+                    {
+                        try
+                        {
+                            process.Kill();
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+                        {
+                        }
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
                     {
@@ -1236,8 +1252,19 @@ namespace AssetStudio
             private bool StartedAfterLaunch(Process process)
                 => launchUtc != null && process.StartTime.ToUniversalTime() >= launchUtc.Value.AddSeconds(-1);
 
+            private void ReleaseRegistryLeases()
+            {
+                foreach (IDisposable lease in registryLeases)
+                {
+                    lease.Dispose();
+                }
+
+                registryLeases.Clear();
+            }
+
             public void Dispose()
             {
+                ReleaseRegistryLeases();
                 foreach (Process process in owned)
                 {
                     process.Dispose();

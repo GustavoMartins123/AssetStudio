@@ -1191,6 +1191,7 @@ namespace AssetStudio
                 var effectiveRough = roughBmp;
                 if (metalBmp != null && roughBmp != null && (roughBmp.Width != width || roughBmp.Height != height))
                 {
+                    SkiaGraphicsLifecycle.MarkUsed();
                     var targetInfo = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
                     resizedRough = roughBmp.Resize(targetInfo, SKSamplingOptions.Default);
                     effectiveRough = resizedRough ?? roughBmp;
@@ -1543,6 +1544,7 @@ namespace AssetStudio
             }
 
             bool topOrigin = (descriptor & 0x20) != 0;
+            SkiaGraphicsLifecycle.MarkUsed();
             var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
             var bitmap = new SKBitmap(info);
             try

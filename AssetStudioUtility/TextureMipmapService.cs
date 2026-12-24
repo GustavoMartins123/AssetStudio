@@ -501,6 +501,7 @@ namespace AssetStudio
             SKBitmap? bitmap = null;
             try
             {
+                SkiaGraphicsLifecycle.MarkUsed();
                 var info = new SKImageInfo(mipInfo.Width, mipInfo.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
                 bitmap = new SKBitmap(info);
                 var dstSpan = bitmap.GetWritablePixelSpan();

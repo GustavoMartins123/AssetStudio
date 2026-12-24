@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 
 namespace AssetStudio.ExternalMiddleware
@@ -69,8 +68,17 @@ namespace AssetStudio.ExternalMiddleware
 
         public static ExternalMiddlewareRegistry CreateEmpty() => new();
 
+        private static readonly (string Name, string FullName)[] BuiltInModuleTypeNames =
+        {
+            ("AuxiliaryDataModule", "AssetStudio.ExternalMiddleware.Auxiliary.AuxiliaryDataModule"),
+            ("CriwareAudioModule", "AssetStudio.ExternalMiddleware.Criware.CriwareAudioModule"),
+            ("FmodAudioModule", "AssetStudio.ExternalMiddleware.Fmod.FmodAudioModule"),
+            ("ExternalVideoModule", "AssetStudio.ExternalMiddleware.Video.ExternalVideoModule"),
+            ("WwiseAudioModule", "AssetStudio.ExternalMiddleware.Wwise.WwiseAudioModule")
+        };
+
         /// <summary>
-        /// Creates a registry populated with all built-in middleware modules discovered in this assembly
+        /// Creates a registry populated with all built-in middleware modules
         /// (such as FMOD, Wwise, and CRIWARE modules) plus any caller-supplied additional modules.
         /// Instantiation failures are isolated so registry creation never throws for a broken module.
         /// </summary>
@@ -79,35 +87,27 @@ namespace AssetStudio.ExternalMiddleware
             ICollection<ExternalDiagnostic>? startupDiagnostics = null)
         {
             var registry = new ExternalMiddlewareRegistry();
+            var assembly = typeof(ExternalMiddlewareRegistry).Assembly;
 
-            Assembly assembly = typeof(ExternalMiddlewareRegistry).Assembly;
-            Type moduleInterface = typeof(IExternalMiddlewareModule);
-
-            Type[] candidateTypes;
-            try
+            for (int i = 0; i < BuiltInModuleTypeNames.Length; i++)
             {
-                candidateTypes = assembly.GetTypes();
-            }
-            catch (ReflectionTypeLoadException rtle)
-            {
-                candidateTypes = rtle.Types.Where(t => t != null).Cast<Type>().ToArray();
-            }
-
-            foreach (Type type in candidateTypes
-                .Where(t => !t.IsAbstract && !t.IsInterface && moduleInterface.IsAssignableFrom(t))
-                .OrderBy(t => t.FullName, StringComparer.Ordinal))
-            {
-                ConstructorInfo? defaultCtor = type.GetConstructor(Type.EmptyTypes);
-                if (defaultCtor == null || !defaultCtor.IsPublic)
-                {
-                    continue;
-                }
-
+                var entry = BuiltInModuleTypeNames[i];
                 try
                 {
-                    if (defaultCtor.Invoke(null) is IExternalMiddlewareModule instance)
+                    var moduleType = assembly.GetType(entry.FullName, throwOnError: false);
+                    if (moduleType == null)
                     {
-                        registry.Register(instance);
+                        startupDiagnostics?.Add(new ExternalDiagnostic(
+                            "EXT_MODULE_INIT_ERROR",
+                            ExternalDiagnosticSeverity.Warning,
+                            $"Failed to locate built-in middleware module '{entry.Name}'.",
+                            entry.FullName));
+                        continue;
+                    }
+
+                    if (Activator.CreateInstance(moduleType) is IExternalMiddlewareModule module)
+                    {
+                        registry.Register(module);
                     }
                 }
                 catch (Exception ex)
@@ -115,8 +115,8 @@ namespace AssetStudio.ExternalMiddleware
                     startupDiagnostics?.Add(new ExternalDiagnostic(
                         "EXT_MODULE_INIT_ERROR",
                         ExternalDiagnosticSeverity.Warning,
-                        $"Failed to initialize built-in middleware module '{type.Name}': {ex.Message}",
-                        type.FullName));
+                        $"Failed to initialize built-in middleware module '{entry.Name}': {ex.Message}",
+                        entry.FullName));
                 }
             }
 

@@ -39,8 +39,12 @@ namespace AssetStudio
 
     public static class Texture2DExtensions
     {
-        private static readonly byte[] s_linearToSrgbLut = BuildLinearToSrgbLut();
-        private static readonly SKSamplingOptions s_thumbnailResizeSampling = new(SKFilterMode.Linear, SKMipmapMode.Linear);
+        private static readonly Lazy<byte[]> s_linearToSrgbLut = new(BuildLinearToSrgbLut);
+
+        private static class SkiaSampling
+        {
+            internal static readonly SKSamplingOptions ThumbnailResize = new(SKFilterMode.Linear, SKMipmapMode.Linear);
+        }
 
         public static SKBitmap? ConvertToImage(this Texture2D m_Texture2D, bool flip)
         {
@@ -74,6 +78,7 @@ namespace AssetStudio
                 try
                 {
                     var info = new SKImageInfo(m_Texture2D.m_Width, m_Texture2D.m_Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                    SkiaGraphicsLifecycle.MarkUsed();
                     bitmap = new SKBitmap(info);
                     var dstSpan = bitmap.GetWritablePixelSpan();
                     int expectedRowBytes = checked(m_Texture2D.m_Width * 4);
@@ -417,6 +422,7 @@ namespace AssetStudio
             try
             {
                 var info = new SKImageInfo(mipW, mipH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                SkiaGraphicsLifecycle.MarkUsed();
                 bitmap = new SKBitmap(info);
                 var dstSpan = bitmap.GetWritablePixelSpan();
                 int expectedRowBytes = checked(mipW * 4);
@@ -526,6 +532,7 @@ namespace AssetStudio
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var info = new SKImageInfo(mipW, mipH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                SkiaGraphicsLifecycle.MarkUsed();
                 bitmap = new SKBitmap(info);
                 var dstPixels = bitmap.GetWritablePixelSpan();
                 int rowBytes = bitmap.RowBytes;
@@ -626,10 +633,11 @@ namespace AssetStudio
                 return null;
             }
 
+            SkiaGraphicsLifecycle.MarkUsed();
             if (!hasAlpha || source.AlphaType == SKAlphaType.Opaque || source.AlphaType == SKAlphaType.Premul)
             {
                 var targetInfo = new SKImageInfo(targetWidth, targetHeight, SKColorType.Bgra8888, source.AlphaType == SKAlphaType.Opaque ? SKAlphaType.Opaque : SKAlphaType.Unpremul);
-                return source.Resize(targetInfo, s_thumbnailResizeSampling);
+                return source.Resize(targetInfo, SkiaSampling.ThumbnailResize);
             }
 
             // Premultiply -> trilinear mipmapped resize -> unpremultiply to avoid dark/dirty halos on transparent edges.
@@ -641,7 +649,7 @@ namespace AssetStudio
                 return null;
             }
 
-            using var premulDst = premulSrc.Resize(premulDstInfo, s_thumbnailResizeSampling);
+            using var premulDst = premulSrc.Resize(premulDstInfo, SkiaSampling.ThumbnailResize);
             if (premulDst == null)
             {
                 return null;
@@ -709,6 +717,7 @@ namespace AssetStudio
             {
                 if (src.ColorType != SKColorType.Bgra8888)
                 {
+                    SkiaGraphicsLifecycle.MarkUsed();
                     converted = new SKBitmap(new SKImageInfo(src.Width, src.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
                     if (!src.CopyTo(converted, SKColorType.Bgra8888))
                     {
@@ -919,7 +928,7 @@ namespace AssetStudio
             var slice = bgra.Slice(0, byteCount);
             if (options.ConvertLinearToSrgb && !alreadyHdrToneMapped && !normalUnpacked)
             {
-                TextureSimdKernels.ApplyLinearToSrgbLut(slice, s_linearToSrgbLut, forceScalar);
+                TextureSimdKernels.ApplyLinearToSrgbLut(slice, s_linearToSrgbLut.Value, forceScalar);
             }
 
             byte mask = (byte)(options.ChannelMask & 0x0F);

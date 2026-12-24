@@ -9,12 +9,34 @@ namespace SevenZip
 	public class CRC
 	{
 		public static readonly uint[] Table;
-		private static readonly uint[] SliceTables;
+
+		private static class SliceTableHolder
+		{
+			internal static readonly uint[] SliceTables = BuildSliceTables();
+
+			private static uint[] BuildSliceTables()
+			{
+				uint[] sliceTables = new uint[8 * 256];
+				Array.Copy(Table, 0, sliceTables, 0, 256);
+
+				for (int t = 1; t < 8; t++)
+				{
+					int prevOffset = (t - 1) * 256;
+					int curOffset = t * 256;
+					for (int i = 0; i < 256; i++)
+					{
+						uint prev = sliceTables[prevOffset + i];
+						sliceTables[curOffset + i] = (prev >> 8) ^ Table[prev & 0xFF];
+					}
+				}
+
+				return sliceTables;
+			}
+		}
 
 		static CRC()
 		{
 			Table = new uint[256];
-			SliceTables = new uint[8 * 256];
 			const uint kPoly = 0xEDB88320;
 			for (uint i = 0; i < 256; i++)
 			{
@@ -25,18 +47,6 @@ namespace SevenZip
 					else
 						r >>= 1;
 				Table[i] = r;
-				SliceTables[i] = r;
-			}
-
-			for (int t = 1; t < 8; t++)
-			{
-				int prevOffset = (t - 1) * 256;
-				int curOffset = t * 256;
-				for (int i = 0; i < 256; i++)
-				{
-					uint prev = SliceTables[prevOffset + i];
-					SliceTables[curOffset + i] = (prev >> 8) ^ Table[prev & 0xFF];
-				}
 			}
 		}
 
@@ -89,7 +99,7 @@ namespace SevenZip
 			ref byte src = ref MemoryMarshal.GetReference(data);
 			nuint offset = 0;
 			nuint length = (nuint)data.Length;
-			ref uint tables = ref MemoryMarshal.GetArrayDataReference(SliceTables);
+			ref uint tables = ref MemoryMarshal.GetArrayDataReference(SliceTableHolder.SliceTables);
 
 			while (length - offset >= 8)
 			{

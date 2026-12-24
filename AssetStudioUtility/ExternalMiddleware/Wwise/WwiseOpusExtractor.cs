@@ -93,7 +93,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             (5, 3, new byte[] { 0, 6, 1, 2, 3, 4, 5, 7 })           // 7.1
         };
 
-        private static readonly uint[] OggCrcTable = BuildOggCrcTable();
+        private static readonly Lazy<uint[]> OggCrcTable = new(BuildOggCrcTable);
 
         public static bool IsOpusFormatTag(ushort formatTag)
         {
@@ -174,9 +174,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public static uint ComputeOggCrc32(ReadOnlySpan<byte> pageBytes)
         {
             uint crc = 0;
+            uint[] table = OggCrcTable.Value;
             for (int i = 0; i < pageBytes.Length; i++)
             {
-                crc = (crc << 8) ^ OggCrcTable[((crc >> 24) ^ pageBytes[i]) & 0xFFu];
+                crc = (crc << 8) ^ table[((crc >> 24) ^ pageBytes[i]) & 0xFFu];
             }
             return crc;
         }

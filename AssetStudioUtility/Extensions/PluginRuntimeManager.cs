@@ -195,7 +195,8 @@ public sealed class PluginRuntimeManager : IDisposable
 
     private readonly object _sync = new();
     private readonly string _configurationPath;
-    private readonly ExternalMiddlewareRegistry _middlewareRegistry;
+    private readonly ExternalMiddlewareRegistry? _suppliedMiddlewareRegistry;
+    private ExternalMiddlewareRegistry? _middlewareRegistry;
     private readonly ExtensionApiVersion _hostApiVersion;
     private readonly IOutOfProcessExtensionRunner? _outOfProcessRunner;
     private readonly bool _includeDefaultDirectories;
@@ -205,8 +206,9 @@ public sealed class PluginRuntimeManager : IDisposable
     private readonly List<PluginInvocationTelemetry> _telemetry = new();
     private PluginInvocationTelemetry? _lastTelemetry;
 
-    private ExtensionRegistry _registry;
-    private PluginHostConfiguration _configuration;
+    private ExtensionRegistry? _registry;
+    private PluginHostConfiguration? _configuration;
+    private bool _initialized;
     private bool _lastRequireIntegrityCheck = true;
     private bool _disposed;
 
@@ -222,7 +224,8 @@ public sealed class PluginRuntimeManager : IDisposable
         _configurationPath = string.IsNullOrWhiteSpace(configurationPath)
             ? GetDefaultConfigurationPath()
             : Path.GetFullPath(configurationPath);
-        _middlewareRegistry = middlewareRegistry ?? ExternalMiddlewareRegistry.CreateDefault();
+        _suppliedMiddlewareRegistry = middlewareRegistry;
+        _middlewareRegistry = middlewareRegistry;
         _hostApiVersion = hostApiVersion ?? ExtensionApiVersion.CurrentApiVersion;
         _outOfProcessRunner = outOfProcessRunner;
         _includeDefaultDirectories = includeDefaultDirectories;
@@ -240,9 +243,6 @@ public sealed class PluginRuntimeManager : IDisposable
         }
 
         Diagnostics = new ExtensionDiagnosticSink();
-        _registry = CreateRegistry();
-        _configuration = LoadConfigurationFromDisk(_configurationPath, Diagnostics);
-        ApplyPinsLocked(_registry, _configuration);
     }
 
     public static string GetAppPluginsDirectory()
@@ -256,7 +256,33 @@ public sealed class PluginRuntimeManager : IDisposable
 
     public string ConfigurationPath => _configurationPath;
     public ExtensionApiVersion HostApiVersion => _hostApiVersion;
-    public ExternalMiddlewareRegistry MiddlewareRegistry => _middlewareRegistry;
+    public ExternalMiddlewareRegistry MiddlewareRegistry
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return EnsureMiddlewareRegistryLocked();
+            }
+        }
+    }
+
+    private ExternalMiddlewareRegistry EnsureMiddlewareRegistryLocked()
+        => _middlewareRegistry ??= _suppliedMiddlewareRegistry ?? ExternalMiddlewareRegistry.CreateDefault();
+
+    private void EnsureInitializedLocked()
+    {
+        ThrowIfDisposed();
+        if (_initialized)
+        {
+            return;
+        }
+
+        _configuration = LoadConfigurationFromDisk(_configurationPath, Diagnostics);
+        _registry = CreateRegistry();
+        ApplyPinsLocked(_registry, _configuration);
+        _initialized = true;
+    }
     public ExtensionDiagnosticSink Diagnostics { get; }
 
     public PluginInvocationTelemetry? LastInvocationTelemetry
@@ -292,8 +318,8 @@ public sealed class PluginRuntimeManager : IDisposable
         {
             lock (_sync)
             {
-                ThrowIfDisposed();
-                return _registry;
+                EnsureInitializedLocked();
+                return _registry!;
             }
         }
     }
@@ -302,8 +328,8 @@ public sealed class PluginRuntimeManager : IDisposable
     {
         lock (_sync)
         {
-            ThrowIfDisposed();
-            return _configuration.Clone();
+            EnsureInitializedLocked();
+            return _configuration!.Clone();
         }
     }
 
@@ -311,7 +337,7 @@ public sealed class PluginRuntimeManager : IDisposable
     {
         lock (_sync)
         {
-            ThrowIfDisposed();
+            EnsureInitializedLocked();
             return CollectDiscoveryRootsLocked();
         }
     }
@@ -326,11 +352,11 @@ public sealed class PluginRuntimeManager : IDisposable
         string normalized = Path.GetFullPath(path.Trim());
         lock (_sync)
         {
-            ThrowIfDisposed();
-            for (int i = 0; i < _configuration.AdditionalPluginDirectories.Count; i++)
+            EnsureInitializedLocked();
+            for (int i = 0; i < _configuration!.AdditionalPluginDirectories.Count; i++)
             {
                 if (string.Equals(
-                    Path.GetFullPath(_configuration.AdditionalPluginDirectories[i]),
+                    Path.GetFullPath(_configuration!.AdditionalPluginDirectories[i]),
                     normalized,
                     SafePathValidator.PathComparison))
                 {
@@ -338,7 +364,7 @@ public sealed class PluginRuntimeManager : IDisposable
                 }
             }
 
-            _configuration.AdditionalPluginDirectories.Add(normalized);
+            _configuration!.AdditionalPluginDirectories.Add(normalized);
             SaveConfigurationLocked();
             return true;
         }
@@ -354,8 +380,8 @@ public sealed class PluginRuntimeManager : IDisposable
         string normalized = Path.GetFullPath(path.Trim());
         lock (_sync)
         {
-            ThrowIfDisposed();
-            int removed = _configuration.AdditionalPluginDirectories.RemoveAll(
+            EnsureInitializedLocked();
+            int removed = _configuration!.AdditionalPluginDirectories.RemoveAll(
                 existing => string.Equals(
                     Path.GetFullPath(existing),
                     normalized,
@@ -384,10 +410,10 @@ public sealed class PluginRuntimeManager : IDisposable
 
         lock (_sync)
         {
-            ThrowIfDisposed();
+            EnsureInitializedLocked();
             string key = FormatPinKey(capabilityKind, formatId);
-            _configuration.CapabilityPins[key] = extensionId.Trim();
-            _registry.PinExtension(capabilityKind, formatId, extensionId.Trim());
+            _configuration!.CapabilityPins[key] = extensionId.Trim();
+            _registry!.PinExtension(capabilityKind, formatId, extensionId.Trim());
             SaveConfigurationLocked();
         }
     }
@@ -401,10 +427,10 @@ public sealed class PluginRuntimeManager : IDisposable
 
         lock (_sync)
         {
-            ThrowIfDisposed();
+            EnsureInitializedLocked();
             string key = FormatPinKey(capabilityKind, formatId);
-            bool removed = _configuration.CapabilityPins.Remove(key);
-            _registry.ClearPin(capabilityKind, formatId);
+            bool removed = _configuration!.CapabilityPins.Remove(key);
+            _registry!.ClearPin(capabilityKind, formatId);
             if (removed)
             {
                 SaveConfigurationLocked();
@@ -456,7 +482,7 @@ public sealed class PluginRuntimeManager : IDisposable
 
         lock (_sync)
         {
-            ThrowIfDisposed();
+            EnsureInitializedLocked();
             if (!_slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot))
             {
                 return new PluginOperationResult(
@@ -541,7 +567,7 @@ public sealed class PluginRuntimeManager : IDisposable
             slot.EffectiveSha256 = effectiveSha256;
             slot.IntegrityRequired = effectiveIntegrityCheck;
 
-            _configuration.DisabledPluginIds.Remove(slot.PluginId);
+            _configuration!.DisabledPluginIds.Remove(slot.PluginId);
 
             if (manifest.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
             {
@@ -564,11 +590,11 @@ public sealed class PluginRuntimeManager : IDisposable
 
             if (grantInProcessConsent && !string.IsNullOrWhiteSpace(effectiveSha256))
             {
-                _configuration.TrustedInProcessConsents[manifest.Id] = effectiveSha256;
+                _configuration!.TrustedInProcessConsents[manifest.Id] = effectiveSha256;
             }
 
             bool hasConsent = PluginAssemblyLoader.HasMatchingInProcessConsent(
-                _configuration.TrustedInProcessConsents,
+                _configuration!.TrustedInProcessConsents,
                 manifest.Id,
                 effectiveSha256);
             slot.HasInProcessConsent = hasConsent;
@@ -594,7 +620,7 @@ public sealed class PluginRuntimeManager : IDisposable
             bool loaded = PluginAssemblyLoader.TryLoadExtensionPackage(
                 manifest,
                 slot.PackageRootDirectory,
-                _configuration.TrustedInProcessConsents,
+                _configuration!.TrustedInProcessConsents,
                 out PluginLoadResult loadResult,
                 _hostApiVersion,
                 effectiveIntegrityCheck);
@@ -651,7 +677,7 @@ public sealed class PluginRuntimeManager : IDisposable
 
         lock (_sync)
         {
-            ThrowIfDisposed();
+            EnsureInitializedLocked();
             if (!_slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot))
             {
                 return new PluginOperationResult(
@@ -679,9 +705,9 @@ public sealed class PluginRuntimeManager : IDisposable
             }
 
             UnloadSlotLocked(slot);
-            _registry.Unregister(slot.PluginId);
+            _registry!.Unregister(slot.PluginId);
             slot.Status = PluginRuntimeStatus.Disabled;
-            _configuration.DisabledPluginIds.Add(slot.PluginId);
+            _configuration!.DisabledPluginIds.Add(slot.PluginId);
             SaveConfigurationLocked();
 
             return new PluginOperationResult(
@@ -1808,7 +1834,7 @@ public sealed class PluginRuntimeManager : IDisposable
             if (string.IsNullOrWhiteSpace(slot.EntryAssemblyPath) || !File.Exists(slot.EntryAssemblyPath))
             {
                 UnloadSlotLocked(slot);
-                _registry.Unregister(slot.PluginId);
+                _registry!.Unregister(slot.PluginId);
                 slot.Status = PluginRuntimeStatus.VerificationFailed;
                 diagnostic = new ExtensionDiagnostic(
                     "EXT_INTEGRITY_FILE_MISSING",
@@ -1825,7 +1851,7 @@ public sealed class PluginRuntimeManager : IDisposable
             if (string.IsNullOrWhiteSpace(currentSha) || !FixedTimeEqualsHex(expectedSha256, currentSha))
             {
                 UnloadSlotLocked(slot);
-                _registry.Unregister(slot.PluginId);
+                _registry!.Unregister(slot.PluginId);
                 slot.Status = PluginRuntimeStatus.VerificationFailed;
                 diagnostic = new ExtensionDiagnostic(
                     "EXT_INTEGRITY_MISMATCH",
@@ -1850,7 +1876,7 @@ public sealed class PluginRuntimeManager : IDisposable
             if (!pkgCheck.IsIntegrityValid)
             {
                 UnloadSlotLocked(slot);
-                _registry.Unregister(slot.PluginId);
+                _registry!.Unregister(slot.PluginId);
                 slot.Status = PluginRuntimeStatus.VerificationFailed;
                 diagnostic = pkgCheck.Diagnostics.FirstOrDefault(static d => d.Severity == ExtensionDiagnosticSeverity.Error)
                     ?? new ExtensionDiagnostic(
@@ -1963,7 +1989,7 @@ public sealed class PluginRuntimeManager : IDisposable
             _disposed = true;
             UnloadAllSlotsLocked();
             _slots.Clear();
-            _registry.Dispose();
+            _registry?.Dispose();
         }
     }
 
@@ -1974,13 +2000,14 @@ public sealed class PluginRuntimeManager : IDisposable
         UnloadAllSlotsLocked();
         _slots.Clear();
 
-        if (reloadConfigFromDisk && File.Exists(_configurationPath))
+        if (!_initialized || (reloadConfigFromDisk && File.Exists(_configurationPath)))
         {
             _configuration = LoadConfigurationFromDisk(_configurationPath, Diagnostics);
         }
 
         _registry = CreateRegistry();
-        ApplyPinsLocked(_registry, _configuration);
+        ApplyPinsLocked(_registry, _configuration!);
+        _initialized = true;
 
         List<string> discoveryRoots = CollectDiscoveryRootsLocked();
         for (int r = 0; r < discoveryRoots.Count; r++)
@@ -2123,7 +2150,7 @@ public sealed class PluginRuntimeManager : IDisposable
         string? effectiveSha256 = resolvedEntryPath is not null ? TryComputeFileSha256(resolvedEntryPath) : null;
         bool hasConsent = manifest.IsolationMode == ExtensionIsolationMode.TrustedInProcess
             && PluginAssemblyLoader.HasMatchingInProcessConsent(
-                _configuration.TrustedInProcessConsents,
+                _configuration!.TrustedInProcessConsents,
                 manifest.Id,
                 effectiveSha256);
 
@@ -2152,7 +2179,7 @@ public sealed class PluginRuntimeManager : IDisposable
             return;
         }
 
-        if (_configuration.DisabledPluginIds.Contains(slotId))
+        if (_configuration!.DisabledPluginIds.Contains(slotId))
         {
             slot.Status = PluginRuntimeStatus.Disabled;
             return;
@@ -2175,7 +2202,7 @@ public sealed class PluginRuntimeManager : IDisposable
         bool loaded = PluginAssemblyLoader.TryLoadExtensionPackage(
             manifest,
             packageDir,
-            _configuration.TrustedInProcessConsents,
+            _configuration!.TrustedInProcessConsents,
             out PluginLoadResult loadResult,
             _hostApiVersion,
             requireIntegrityCheck);
@@ -2287,7 +2314,7 @@ public sealed class PluginRuntimeManager : IDisposable
             for (int i = 0; i < handle.MiddlewareModules.Count; i++)
             {
                 IExternalMiddlewareModule module = handle.MiddlewareModules[i];
-                _middlewareRegistry.Register(module);
+                EnsureMiddlewareRegistryLocked().Register(module);
                 registeredModules.Add(module.ModuleId);
             }
 
@@ -2320,7 +2347,7 @@ public sealed class PluginRuntimeManager : IDisposable
 
             for (int i = 0; i < registeredModules.Count; i++)
             {
-                _middlewareRegistry.Unregister(registeredModules[i]);
+                EnsureMiddlewareRegistryLocked().Unregister(registeredModules[i]);
             }
 
             handle.Unload();
@@ -2351,7 +2378,7 @@ public sealed class PluginRuntimeManager : IDisposable
 
         // If this ID was already registered earlier in the current registry (e.g. disable -> re-enable),
         // rebuild a clean registry snapshot containing all currently active slots without disposing active instances.
-        if (_registry.TryGetEntry(slot.PluginId, out _))
+        if (_registry!.TryGetEntry(slot.PluginId, out _))
         {
             RebuildRegistryFromActiveSlotsLocked();
             return;
@@ -2377,7 +2404,7 @@ public sealed class PluginRuntimeManager : IDisposable
     private void RebuildRegistryFromActiveSlotsLocked()
     {
         ExtensionRegistry rebuilt = CreateRegistry();
-        ApplyPinsLocked(rebuilt, _configuration);
+        ApplyPinsLocked(rebuilt, _configuration!);
 
         foreach (PluginSlot slot in _slots.Values)
         {
@@ -2421,7 +2448,7 @@ public sealed class PluginRuntimeManager : IDisposable
 
         for (int i = 0; i < slot.RegisteredMiddlewareModuleIds.Count; i++)
         {
-            _middlewareRegistry.Unregister(slot.RegisteredMiddlewareModuleIds[i]);
+            EnsureMiddlewareRegistryLocked().Unregister(slot.RegisteredMiddlewareModuleIds[i]);
         }
 
         for (int i = 0; i < slot.BlockCompressionRegistrations.Count; i++)
@@ -2441,7 +2468,7 @@ public sealed class PluginRuntimeManager : IDisposable
         slot.RegisteredVariantAdapterIds.Clear();
         slot.RegisteredMiddlewareModuleIds.Clear();
 
-        _registry.Unregister(slot.PluginId);
+        _registry?.Unregister(slot.PluginId);
 
         if (slot.Origin == PluginOrigin.LegacyDecryptionPlugin && !string.IsNullOrWhiteSpace(slot.EntryAssemblyPath))
         {
@@ -3466,8 +3493,8 @@ public sealed class PluginRuntimeManager : IDisposable
     {
         lock (_sync)
         {
-            ThrowIfDisposed();
-            return _registry;
+            EnsureInitializedLocked();
+            return _registry!;
         }
     }
 
@@ -3485,9 +3512,12 @@ public sealed class PluginRuntimeManager : IDisposable
             AddDistinctRoot(roots, seen, GetUserPluginsDirectory());
         }
 
-        for (int i = 0; i < _configuration.AdditionalPluginDirectories.Count; i++)
+        if (_configuration != null)
         {
-            AddDistinctRoot(roots, seen, _configuration.AdditionalPluginDirectories[i]);
+            for (int i = 0; i < _configuration.AdditionalPluginDirectories.Count; i++)
+            {
+                AddDistinctRoot(roots, seen, _configuration.AdditionalPluginDirectories[i]);
+            }
         }
 
         for (int i = 0; i < _transientPluginDirectories.Count; i++)

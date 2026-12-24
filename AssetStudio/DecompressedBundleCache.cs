@@ -110,10 +110,11 @@ namespace AssetStudio
         private const string ManifestFileName = "manifest.json";
         private const string ReadyMarkerFileName = ".ready";
 
-        private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+        private static readonly Lazy<JsonSerializerOptions> ManifestJsonOptionsLazy = new(static () => new JsonSerializerOptions
         {
             WriteIndented = false
-        };
+        });
+        private static JsonSerializerOptions ManifestJsonOptions => ManifestJsonOptionsLazy.Value;
 
         private static long s_lastUtcTicks;
 
@@ -123,7 +124,7 @@ namespace AssetStudio
         private static readonly StringComparer s_lockKeyComparer = OperatingSystem.IsWindows()
             ? StringComparer.OrdinalIgnoreCase
             : StringComparer.Ordinal;
-        private static readonly SemaphoreSlim[] s_lockStripes = CreateLockStripes();
+        private static readonly Lazy<SemaphoreSlim[]> s_lockStripes = new(CreateLockStripes);
         private readonly object _evictionLock = new();
         private readonly object _manifestCacheTrimLock = new();
         private readonly ConcurrentDictionary<string, long> _lastAccessTicks = new(StringComparer.OrdinalIgnoreCase);
@@ -155,8 +156,6 @@ namespace AssetStudio
                 : Path.GetFullPath(cacheBaseDirectory);
             _maxTotalBytes = maxTotalBytes;
             GameScopePath = string.IsNullOrWhiteSpace(gameScopePath) ? null : NormalizePath(gameScopePath);
-
-            Directory.CreateDirectory(CacheBaseDirectory);
         }
 
         public string CacheBaseDirectory { get; }
@@ -1234,6 +1233,19 @@ namespace AssetStudio
             }
         }
 
+        internal void ReleaseInMemoryState()
+        {
+            _validatedManifestCache.Clear();
+            _lastAccessTicks.Clear();
+            _lastDiskTouchTicks.Clear();
+            lock (_evictionLock)
+            {
+                _entries.Clear();
+                _trackedTotalBytes = 0;
+                _indexInitialized = false;
+            }
+        }
+
         private static SemaphoreSlim[] CreateLockStripes()
         {
             var stripes = new SemaphoreSlim[LockStripeCount];
@@ -1247,14 +1259,14 @@ namespace AssetStudio
 
         private static IDisposable AcquireBundleLock(string lockKey, CancellationToken cancellationToken = default)
         {
-            var semaphore = s_lockStripes[s_lockKeyComparer.GetHashCode(lockKey) & (LockStripeCount - 1)];
+            var semaphore = s_lockStripes.Value[s_lockKeyComparer.GetHashCode(lockKey) & (LockStripeCount - 1)];
             semaphore.Wait(cancellationToken);
             return new BundleLockLease(semaphore);
         }
 
         private static IDisposable? TryAcquireBundleLockImmediate(string lockKey)
         {
-            var semaphore = s_lockStripes[s_lockKeyComparer.GetHashCode(lockKey) & (LockStripeCount - 1)];
+            var semaphore = s_lockStripes.Value[s_lockKeyComparer.GetHashCode(lockKey) & (LockStripeCount - 1)];
             return semaphore.Wait(0) ? new BundleLockLease(semaphore) : null;
         }
 
