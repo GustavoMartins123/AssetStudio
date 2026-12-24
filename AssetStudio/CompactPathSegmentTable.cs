@@ -77,7 +77,213 @@ namespace AssetStudio
         private Dictionary<int, int>? _overflowLengths;
 
         private LexRankIndex? _lexRankIndex;
+        private ReadSnapshot? _cachedReadSnapshot;
         private long _totalLogicalPathBytes;
+
+        internal sealed class ReadSnapshot
+        {
+            public readonly byte[][] Slabs;
+            public readonly int[] SegSlabIndices;
+            public readonly int[] SegOffsets;
+            public readonly int[] SegLengths;
+            public readonly int SegmentCount;
+            public readonly int[] NodeParentIds;
+            public readonly int[] NodeSegmentIds;
+            public readonly uint[] NodeMeta;
+            public readonly int NodeCount;
+            public readonly Dictionary<int, int>? OverflowSource;
+            public readonly int OverflowCount;
+            private readonly Dictionary<int, int>? _overflowLengths;
+
+            internal ReadSnapshot(
+                byte[][] slabs,
+                int[] segSlabIndices,
+                int[] segOffsets,
+                int[] segLengths,
+                int segmentCount,
+                int[] nodeParentIds,
+                int[] nodeSegmentIds,
+                uint[] nodeMeta,
+                int nodeCount,
+                Dictionary<int, int>? overflowLengths)
+            {
+                Slabs = slabs;
+                SegSlabIndices = segSlabIndices;
+                SegOffsets = segOffsets;
+                SegLengths = segLengths;
+                SegmentCount = segmentCount;
+                NodeParentIds = nodeParentIds;
+                NodeSegmentIds = nodeSegmentIds;
+                NodeMeta = nodeMeta;
+                NodeCount = nodeCount;
+                OverflowSource = overflowLengths;
+                OverflowCount = overflowLengths?.Count ?? 0;
+                _overflowLengths = overflowLengths != null && overflowLengths.Count > 0
+                    ? new Dictionary<int, int>(overflowLengths)
+                    : null;
+            }
+
+            internal int GetUtf8Length(int pathNodeId)
+            {
+                if (pathNodeId <= 0 || pathNodeId >= NodeCount)
+                {
+                    return 0;
+                }
+
+                int raw = (int)(NodeMeta[pathNodeId] & LengthMask);
+                if (raw != LengthOverflowSentinel)
+                {
+                    return raw;
+                }
+
+                return _overflowLengths != null && _overflowLengths.TryGetValue(pathNodeId, out int exact)
+                    ? exact
+                    : 0;
+            }
+
+            internal int WritePathUtf8(int pathNodeId, Span<byte> destination)
+            {
+                if (pathNodeId <= 0 || pathNodeId >= NodeCount)
+                {
+                    return 0;
+                }
+
+                int totalLen = GetUtf8Length(pathNodeId);
+                if (totalLen == 0)
+                {
+                    return 0;
+                }
+
+                if (destination.Length < totalLen)
+                {
+                    throw new ArgumentException($"Destination buffer ({destination.Length} B) is smaller than required path length ({totalLen} B).", nameof(destination));
+                }
+
+                int writePos = totalLen;
+                int current = pathNodeId;
+                while (current > 0)
+                {
+                    uint encoded = NodeMeta[current] & SepMask;
+                    byte sep = encoded switch
+                    {
+                        SepSlash => (byte)'/',
+                        SepBackslash => (byte)'\\',
+                        _ => 0
+                    };
+                    if (sep != 0)
+                    {
+                        destination[--writePos] = sep;
+                    }
+
+                    int segId = NodeSegmentIds[current];
+                    if (segId > 0 && segId < SegmentCount)
+                    {
+                        int segLen = SegLengths[segId];
+                        if (segLen > 0)
+                        {
+                            ReadOnlySpan<byte> segBytes = Slabs[SegSlabIndices[segId]].AsSpan(SegOffsets[segId], segLen);
+                            writePos -= segBytes.Length;
+                            segBytes.CopyTo(destination.Slice(writePos, segBytes.Length));
+                        }
+                    }
+
+                    current = NodeParentIds[current];
+                }
+
+                return totalLen;
+            }
+
+            internal string GetPathString(int pathNodeId)
+            {
+                int len = GetUtf8Length(pathNodeId);
+                if (len == 0)
+                {
+                    return string.Empty;
+                }
+
+                byte[]? rented = null;
+                Span<byte> buf = len <= 512
+                    ? stackalloc byte[512]
+                    : (rented = ArrayPool<byte>.Shared.Rent(len));
+                try
+                {
+                    int written = WritePathUtf8(pathNodeId, buf.Slice(0, len));
+                    return Encoding.UTF8.GetString(buf.Slice(0, written));
+                }
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+            }
+
+            internal string GetConcatenatedString(int pathNodeId, ReadOnlySpan<byte> leafUtf8)
+            {
+                int dirLen = GetUtf8Length(pathNodeId);
+                if (dirLen == 0)
+                {
+                    return leafUtf8.IsEmpty ? string.Empty : Encoding.UTF8.GetString(leafUtf8);
+                }
+
+                if (leafUtf8.IsEmpty)
+                {
+                    return GetPathString(pathNodeId);
+                }
+
+                int totalLen = dirLen + leafUtf8.Length;
+                byte[]? rented = null;
+                Span<byte> buf = totalLen <= 512
+                    ? stackalloc byte[512]
+                    : (rented = ArrayPool<byte>.Shared.Rent(totalLen));
+                try
+                {
+                    WritePathUtf8(pathNodeId, buf.Slice(0, dirLen));
+                    leafUtf8.CopyTo(buf.Slice(dirLen, leafUtf8.Length));
+                    return Encoding.UTF8.GetString(buf.Slice(0, totalLen));
+                }
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
+            }
+        }
+
+        internal ReadSnapshot CaptureReadSnapshot()
+        {
+            var cached = _cachedReadSnapshot;
+            if (cached != null
+                && cached.NodeCount == _nodeCount
+                && cached.SegmentCount == _segmentCount
+                && ReferenceEquals(cached.NodeParentIds, _nodeParentIds)
+                && ReferenceEquals(cached.SegOffsets, _segOffsets)
+                && cached.Slabs.Length == _slabs.Count
+                && (_slabs.Count == 0 || ReferenceEquals(cached.Slabs[^1], _slabs[^1]))
+                && (_activeSlabIndex < 0 || _activeSlabIndex >= _slabs.Count || ReferenceEquals(cached.Slabs[_activeSlabIndex], _slabs[_activeSlabIndex]))
+                && ReferenceEquals(cached.OverflowSource, _overflowLengths)
+                && cached.OverflowCount == (_overflowLengths?.Count ?? 0))
+            {
+                return cached;
+            }
+
+            var snapshot = new ReadSnapshot(
+                _slabs.ToArray(),
+                _segSlabIndices,
+                _segOffsets,
+                _segLengths,
+                _segmentCount,
+                _nodeParentIds,
+                _nodeSegmentIds,
+                _nodeMeta,
+                _nodeCount,
+                _overflowLengths);
+            _cachedReadSnapshot = snapshot;
+            return snapshot;
+        }
 
         public CompactPathSegmentTable(
             int initialSegmentCapacity = DefaultInitialSegmentCapacity,
@@ -2233,6 +2439,7 @@ namespace AssetStudio
             _nodeCount = 1;
             _overflowLengths = null;
             Volatile.Write(ref _lexRankIndex, null);
+            _cachedReadSnapshot = null;
             _totalLogicalPathBytes = 0;
         }
 

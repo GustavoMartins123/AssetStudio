@@ -244,11 +244,118 @@ namespace AssetStudio
         private int _count;
         private int _generation;
         private long _mutationVersion;
+        private long _seqlockSequence;
 
         // Lazy secondary indexes (null until queried, invalidated on relevant mutations)
         private int[]? _pathIdBuckets;
         private int[]? _pathIdNext;
         private Dictionary<ClassIDType, int[]>? _indicesByClass;
+
+        private sealed class PathIdIndexSnapshot
+        {
+            public readonly long MutationVersion;
+            public readonly int Count;
+            public readonly int[] Buckets;
+            public readonly int[] Next;
+            public readonly long[] PathIds;
+
+            public PathIdIndexSnapshot(long mutationVersion, int count, int[] buckets, int[] next, long[] pathIds)
+            {
+                MutationVersion = mutationVersion;
+                Count = count;
+                Buckets = buckets;
+                Next = next;
+                PathIds = pathIds;
+            }
+        }
+
+        private sealed class ClassIndexSnapshot
+        {
+            public readonly long MutationVersion;
+            public readonly Dictionary<ClassIDType, int[]> Map;
+
+            public ClassIndexSnapshot(long mutationVersion, Dictionary<ClassIDType, int[]> map)
+            {
+                MutationVersion = mutationVersion;
+                Map = map;
+            }
+        }
+
+        private sealed class ArenaReadSnapshot
+        {
+            public readonly int Count;
+            public readonly int Generation;
+            public readonly long MutationVersion;
+            public readonly long SeqlockSequence;
+            public readonly int OriginCount;
+            public readonly int InternedStringCount;
+            public readonly int UniqueContainerSegmentCount;
+            public readonly int UniqueContainerDirectoryCount;
+            public readonly bool HasPerIndexSourceFileOverrides;
+            public readonly int[] OriginIds;
+            public readonly long[] PathIds;
+            public readonly long[] ByteStarts;
+            public readonly long[] ByteSizes;
+            public readonly int[] ClassIds;
+            public readonly int[] NameIds;
+            public readonly int[] ContainerDirIds;
+            public readonly int[] ContainerLeafIds;
+            public readonly SourceOriginRecord[] Origins;
+            public readonly Utf8StringPool.StringPoolReadSnapshot StringPool;
+            public readonly CompactPathSegmentTable.ReadSnapshot ContainerPaths;
+
+            public ArenaReadSnapshot(
+                int count,
+                int generation,
+                long mutationVersion,
+                long seqlockSequence,
+                int internedStringCount,
+                int uniqueContainerSegmentCount,
+                int uniqueContainerDirectoryCount,
+                bool hasPerIndexSourceFileOverrides,
+                int[] originIds,
+                long[] pathIds,
+                long[] byteStarts,
+                long[] byteSizes,
+                int[] classIds,
+                int[] nameIds,
+                int[] containerDirIds,
+                int[] containerLeafIds,
+                SourceOriginRecord[] origins,
+                Utf8StringPool.StringPoolReadSnapshot stringPool,
+                CompactPathSegmentTable.ReadSnapshot containerPaths)
+            {
+                Count = count;
+                Generation = generation;
+                MutationVersion = mutationVersion;
+                SeqlockSequence = seqlockSequence;
+                OriginCount = origins.Length - 1;
+                InternedStringCount = internedStringCount;
+                UniqueContainerSegmentCount = uniqueContainerSegmentCount;
+                UniqueContainerDirectoryCount = uniqueContainerDirectoryCount;
+                HasPerIndexSourceFileOverrides = hasPerIndexSourceFileOverrides;
+                OriginIds = originIds;
+                PathIds = pathIds;
+                ByteStarts = byteStarts;
+                ByteSizes = byteSizes;
+                ClassIds = classIds;
+                NameIds = nameIds;
+                ContainerDirIds = containerDirIds;
+                ContainerLeafIds = containerLeafIds;
+                Origins = origins;
+                StringPool = stringPool;
+                ContainerPaths = containerPaths;
+            }
+        }
+
+        private ArenaReadSnapshot _publishedSnapshot = null!;
+        private SourceOriginRecord[] _originsSnapshot = null!;
+        private PathIdIndexSnapshot? _publishedPathIdIndex;
+        private ClassIndexSnapshot? _publishedClassIndex;
+        private int _writeBatchDepth;
+        private bool _snapshotDirtyInBatch;
+        private int _seqlockDepth;
+        private bool _seqlockLogicalMutationPending;
 
         private static ulong[]? s_asciiFoldableNonAsciiBitmap;
 
@@ -308,6 +415,8 @@ namespace AssetStudio
             _originIdsByFileName = new Dictionary<string, List<int>>(32, StringComparer.OrdinalIgnoreCase);
 
             _pendingQueue = new int[cap];
+            _originsSnapshot = _origins.ToArray();
+            PublishReadSnapshotUnlocked();
         }
 
         /// <summary>
@@ -344,73 +453,19 @@ namespace AssetStudio
             return normalized;
         }
 
-        public int Count
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _count;
-                }
-            }
-        }
+        public int Count => Volatile.Read(ref _publishedSnapshot).Count;
 
-        public int OriginCount
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _origins.Count - 1;
-                }
-            }
-        }
+        public int OriginCount => Volatile.Read(ref _publishedSnapshot).OriginCount;
 
-        public int InternedStringCount
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _stringPool.Count + _containerPathTable.UniqueSegmentCount;
-                }
-            }
-        }
+        public int InternedStringCount => Volatile.Read(ref _publishedSnapshot).InternedStringCount;
 
-        public int UniqueContainerSegmentCount
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _containerPathTable.UniqueSegmentCount;
-                }
-            }
-        }
+        public int UniqueContainerSegmentCount => Volatile.Read(ref _publishedSnapshot).UniqueContainerSegmentCount;
 
-        public int UniqueContainerDirectoryCount
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _containerPathTable.UniquePathCount;
-                }
-            }
-        }
+        public int UniqueContainerDirectoryCount => Volatile.Read(ref _publishedSnapshot).UniqueContainerDirectoryCount;
 
         public long MutationVersion => Interlocked.Read(ref _mutationVersion);
 
-        public bool HasPerIndexSourceFileOverrides
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _sourceFilesByIndex != null && _sourceFilesByIndex.Count > 0;
-                }
-            }
-        }
+        public bool HasPerIndexSourceFileOverrides => Volatile.Read(ref _publishedSnapshot).HasPerIndexSourceFileOverrides;
 
         public static bool CanNeedleMatchPureAscii(ReadOnlySpan<char> needle)
         {
@@ -493,6 +548,24 @@ namespace AssetStudio
 
         public int[] GetIndicesByPathIdSnapshot(long pathId)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if (snap.Count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            PathIdIndexSnapshot? pathIdIndex = Volatile.Read(ref _publishedPathIdIndex);
+            long s1 = Volatile.Read(ref _seqlockSequence);
+            if ((s1 & 1) == 0
+                && s1 == snap.SeqlockSequence
+                && pathIdIndex != null
+                && pathIdIndex.MutationVersion == snap.MutationVersion
+                && pathIdIndex.Count == snap.Count
+                && pathIdIndex.Buckets.Length > 0)
+            {
+                return LookupPathIdIndices(pathIdIndex.Buckets, pathIdIndex.Next, pathIdIndex.PathIds, pathId);
+            }
+
             lock (_syncRoot)
             {
                 if (_count == 0)
@@ -505,52 +578,70 @@ namespace AssetStudio
                     BuildPathIdIndexUnlocked();
                 }
 
-                int mask = _pathIdBuckets!.Length - 1;
-                int bucket = HashPathId(pathId) & mask;
-                int[] next = _pathIdNext!;
-                long[] pathIds = _pathIds;
-                int firstMatch = -1;
-                int matchCount = 0;
-
-                for (int i = _pathIdBuckets[bucket]; i != -1; i = next[i])
-                {
-                    if (pathIds[i] == pathId)
-                    {
-                        if (matchCount == 0)
-                        {
-                            firstMatch = i;
-                        }
-
-                        matchCount++;
-                    }
-                }
-
-                if (matchCount == 0)
-                {
-                    return Array.Empty<int>();
-                }
-
-                if (matchCount == 1)
-                {
-                    return new[] { firstMatch };
-                }
-
-                int[] result = new int[matchCount];
-                int write = 0;
-                for (int i = firstMatch; i != -1; i = next[i])
-                {
-                    if (pathIds[i] == pathId)
-                    {
-                        result[write++] = i;
-                    }
-                }
-
-                return result;
+                return LookupPathIdIndices(_pathIdBuckets!, _pathIdNext!, _pathIds, pathId);
             }
+        }
+
+        private static int[] LookupPathIdIndices(int[] buckets, int[] next, long[] pathIds, long pathId)
+        {
+            int mask = buckets.Length - 1;
+            int bucket = HashPathId(pathId) & mask;
+            int firstMatch = -1;
+            int matchCount = 0;
+
+            for (int i = buckets[bucket]; i != -1; i = next[i])
+            {
+                if (pathIds[i] == pathId)
+                {
+                    if (matchCount == 0)
+                    {
+                        firstMatch = i;
+                    }
+
+                    matchCount++;
+                }
+            }
+
+            if (matchCount == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            if (matchCount == 1)
+            {
+                return new[] { firstMatch };
+            }
+
+            int[] result = new int[matchCount];
+            int write = 0;
+            for (int i = firstMatch; i != -1; i = next[i])
+            {
+                if (pathIds[i] == pathId)
+                {
+                    result[write++] = i;
+                }
+            }
+
+            return result;
         }
 
         public int[] GetIndicesForClassSnapshot(ClassIDType type)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if (snap.Count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            ClassIndexSnapshot? classIdx = Volatile.Read(ref _publishedClassIndex);
+            long s1 = Volatile.Read(ref _seqlockSequence);
+            if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence && classIdx != null && classIdx.MutationVersion == snap.MutationVersion)
+            {
+                return classIdx.Map.TryGetValue(type, out int[]? bucket) && bucket.Length > 0
+                    ? (int[])bucket.Clone()
+                    : Array.Empty<int>();
+            }
+
             lock (_syncRoot)
             {
                 return GetIndicesForClassUnlocked(type);
@@ -560,6 +651,19 @@ namespace AssetStudio
         public int[] GetIndicesForClassesSnapshot(IReadOnlyCollection<ClassIDType> types)
         {
             ArgumentNullException.ThrowIfNull(types);
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if (snap.Count == 0 || types.Count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            ClassIndexSnapshot? classIdx = Volatile.Read(ref _publishedClassIndex);
+            long s1 = Volatile.Read(ref _seqlockSequence);
+            if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence && classIdx != null && classIdx.MutationVersion == snap.MutationVersion)
+            {
+                return GetIndicesForClassesFromMap(classIdx.Map, types);
+            }
+
             lock (_syncRoot)
             {
                 return GetIndicesForClassesUnlocked(types);
@@ -640,6 +744,94 @@ namespace AssetStudio
             bool needContainerRanks = false,
             bool needOriginIds = false)
         {
+            if (!needFbxFlags && !needNameRanks && !needContainerRanks)
+            {
+                ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+                long s1 = Volatile.Read(ref _seqlockSequence);
+                if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence)
+                {
+                    Thread.MemoryBarrier();
+                    int len = indices.Length;
+                    int count = snap.Count;
+                    long[]? pathIds = needPathIds ? (len == 0 ? Array.Empty<long>() : new long[len]) : null;
+                    long[]? byteSizes = needSizes ? (len == 0 ? Array.Empty<long>() : new long[len]) : null;
+                    int[]? classIds = needTypes ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                    int[]? nameIds = needNameIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                    int[]? containerDirIds = needContainerIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                    int[]? containerLeafIds = needContainerIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                    int[]? originIds = needOriginIds ? (len == 0 ? Array.Empty<int>() : new int[len]) : null;
+                    bool fallbackToLock = false;
+
+                    for (int i = 0; i < len; i++)
+                    {
+                        int idx = indices[i];
+                        if ((uint)idx >= (uint)count)
+                        {
+                            fallbackToLock = true;
+                            break;
+                        }
+
+                        if (pathIds != null) pathIds[i] = Volatile.Read(ref snap.PathIds[idx]);
+                        if (byteSizes != null) byteSizes[i] = Volatile.Read(ref snap.ByteSizes[idx]);
+                        if (classIds != null) classIds[i] = Volatile.Read(ref snap.ClassIds[idx]);
+                        if (nameIds != null) nameIds[i] = Volatile.Read(ref snap.NameIds[idx]);
+                        if (containerDirIds != null)
+                        {
+                            containerDirIds[i] = Volatile.Read(ref snap.ContainerDirIds[idx]);
+                            containerLeafIds![i] = Volatile.Read(ref snap.ContainerLeafIds[idx]);
+                        }
+                        if (originIds != null)
+                        {
+                            int oid = Volatile.Read(ref snap.OriginIds[idx]);
+                            if ((uint)oid >= (uint)snap.Origins.Length)
+                            {
+                                fallbackToLock = true;
+                                break;
+                            }
+                            originIds[i] = oid;
+                        }
+                    }
+
+                    Thread.MemoryBarrier();
+                    if (!fallbackToLock && Volatile.Read(ref _seqlockSequence) == s1)
+                    {
+                        string[]? originFileNames = null;
+                        string[]? originPaths = null;
+                        if (needOriginIds)
+                        {
+                            SourceOriginRecord[] origins = snap.Origins;
+                            int originTotal = origins.Length;
+                            originFileNames = new string[originTotal];
+                            originPaths = new string[originTotal];
+                            for (int o = 0; o < originTotal; o++)
+                            {
+                                SourceOriginRecord rec = origins[o];
+                                originFileNames[o] = rec.SerializedFileName;
+                                originPaths[o] = rec.OriginalPath;
+                            }
+                        }
+
+                        return new ArenaSortSnapshot(
+                            len,
+                            snap.MutationVersion,
+                            pathIds,
+                            byteSizes,
+                            classIds,
+                            null,
+                            nameIds,
+                            null,
+                            containerDirIds,
+                            containerLeafIds,
+                            null,
+                            null,
+                            null,
+                            originIds,
+                            originFileNames,
+                            originPaths);
+                    }
+                }
+            }
+
             lock (_syncRoot)
             {
                 int len = indices.Length;
@@ -718,16 +910,7 @@ namespace AssetStudio
             }
         }
 
-        internal int Generation
-        {
-            get
-            {
-                lock (_syncRoot)
-                {
-                    return _generation;
-                }
-            }
-        }
+        internal int Generation => Volatile.Read(ref _publishedSnapshot).Generation;
 
         public int AddHandle(AssetHandle handle)
         {
@@ -888,6 +1071,40 @@ namespace AssetStudio
         public int CountByClass(ClassIDType classId)
         {
             int target = (int)classId;
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            int count = snap.Count;
+            if (count == 0)
+            {
+                return 0;
+            }
+
+            long s1 = Volatile.Read(ref _seqlockSequence);
+            if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence)
+            {
+                ClassIndexSnapshot? classIdx = Volatile.Read(ref _publishedClassIndex);
+                if (classIdx != null && classIdx.MutationVersion == snap.MutationVersion)
+                {
+                    return classIdx.Map.TryGetValue(classId, out int[]? bucket) ? bucket.Length : 0;
+                }
+
+                Thread.MemoryBarrier();
+                int total = 0;
+                int[] classIds = snap.ClassIds;
+                for (int i = 0; i < count; i++)
+                {
+                    if (Volatile.Read(ref classIds[i]) == target)
+                    {
+                        total++;
+                    }
+                }
+
+                Thread.MemoryBarrier();
+                if (Volatile.Read(ref _seqlockSequence) == s1)
+                {
+                    return total;
+                }
+            }
+
             lock (_syncRoot)
             {
                 if (_indicesByClass != null)
@@ -896,9 +1113,9 @@ namespace AssetStudio
                 }
 
                 int total = 0;
-                int count = _count;
+                int lockedCount = _count;
                 int[] classIds = _classIds;
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < lockedCount; i++)
                 {
                     if (classIds[i] == target)
                     {
@@ -912,6 +1129,44 @@ namespace AssetStudio
 
         public Dictionary<ClassIDType, int> CountAllClasses()
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            int count = snap.Count;
+            if (count == 0)
+            {
+                return new Dictionary<ClassIDType, int>();
+            }
+
+            long s1 = Volatile.Read(ref _seqlockSequence);
+            if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence)
+            {
+                ClassIndexSnapshot? classIdx = Volatile.Read(ref _publishedClassIndex);
+                if (classIdx != null && classIdx.MutationVersion == snap.MutationVersion)
+                {
+                    var indexedCounts = new Dictionary<ClassIDType, int>(classIdx.Map.Count);
+                    foreach (var kvp in classIdx.Map)
+                    {
+                        indexedCounts[kvp.Key] = kvp.Value.Length;
+                    }
+
+                    return indexedCounts;
+                }
+
+                Thread.MemoryBarrier();
+                var counts = new Dictionary<ClassIDType, int>();
+                int[] classIds = snap.ClassIds;
+                for (int i = 0; i < count; i++)
+                {
+                    var type = (ClassIDType)Volatile.Read(ref classIds[i]);
+                    CollectionsMarshal.GetValueRefOrAddDefault(counts, type, out _)++;
+                }
+
+                Thread.MemoryBarrier();
+                if (Volatile.Read(ref _seqlockSequence) == s1)
+                {
+                    return counts;
+                }
+            }
+
             lock (_syncRoot)
             {
                 if (_indicesByClass != null)
@@ -926,9 +1181,9 @@ namespace AssetStudio
                 }
 
                 var counts = new Dictionary<ClassIDType, int>();
-                int count = _count;
+                int lockedCount = _count;
                 int[] classIds = _classIds;
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < lockedCount; i++)
                 {
                     var type = (ClassIDType)classIds[i];
                     CollectionsMarshal.GetValueRefOrAddDefault(counts, type, out _)++;
@@ -1114,6 +1369,12 @@ namespace AssetStudio
 
         public ClassIDType GetType(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                return (ClassIDType)Volatile.Read(ref snap.ClassIds[index]);
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1123,6 +1384,12 @@ namespace AssetStudio
 
         public long GetPathId(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                return Volatile.Read(ref snap.PathIds[index]);
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1132,6 +1399,12 @@ namespace AssetStudio
 
         public long GetByteStart(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                return Volatile.Read(ref snap.ByteStarts[index]);
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1141,6 +1414,12 @@ namespace AssetStudio
 
         public long GetByteSize(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                return Volatile.Read(ref snap.ByteSizes[index]);
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1150,6 +1429,16 @@ namespace AssetStudio
 
         public string GetName(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                int nameId = Volatile.Read(ref snap.NameIds[index]);
+                if ((uint)nameId < (uint)snap.StringPool.Count)
+                {
+                    return snap.StringPool.GetString(nameId);
+                }
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1159,6 +1448,27 @@ namespace AssetStudio
 
         public string GetContainer(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                long s1 = Volatile.Read(ref _seqlockSequence);
+                if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence)
+                {
+                    Thread.MemoryBarrier();
+                    int dirId = Volatile.Read(ref snap.ContainerDirIds[index]);
+                    int leafId = Volatile.Read(ref snap.ContainerLeafIds[index]);
+                    Thread.MemoryBarrier();
+                    if ((uint)dirId < (uint)snap.ContainerPaths.NodeCount
+                        && (uint)leafId < (uint)snap.StringPool.Count
+                        && Volatile.Read(ref _seqlockSequence) == s1)
+                    {
+                        return snap.ContainerPaths.GetConcatenatedString(
+                            dirId,
+                            snap.StringPool.GetValidUtf8Span(leafId));
+                    }
+                }
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1168,44 +1478,26 @@ namespace AssetStudio
             }
         }
 
-        public string GetSerializedFileName(int index)
-        {
-            lock (_syncRoot)
-            {
-                ValidateIndexUnlocked(index);
-                return _origins[_originIds[index]].SerializedFileName;
-            }
-        }
+        public string GetSerializedFileName(int index) => GetOrigin(index).SerializedFileName;
 
-        public string GetOriginalPath(int index)
-        {
-            lock (_syncRoot)
-            {
-                ValidateIndexUnlocked(index);
-                return _origins[_originIds[index]].OriginalPath;
-            }
-        }
+        public string GetOriginalPath(int index) => GetOrigin(index).OriginalPath;
 
-        public string GetSourceHash(int index)
-        {
-            lock (_syncRoot)
-            {
-                ValidateIndexUnlocked(index);
-                return _origins[_originIds[index]].SourceHash;
-            }
-        }
+        public string GetSourceHash(int index) => GetOrigin(index).SourceHash;
 
-        public string GetUnityVersion(int index)
-        {
-            lock (_syncRoot)
-            {
-                ValidateIndexUnlocked(index);
-                return _origins[_originIds[index]].UnityVersion;
-            }
-        }
+        public string GetUnityVersion(int index) => GetOrigin(index).UnityVersion;
 
         public SourceOriginRecord GetOrigin(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                int originId = Volatile.Read(ref snap.OriginIds[index]);
+                if ((uint)originId < (uint)snap.Origins.Length)
+                {
+                    return snap.Origins[originId];
+                }
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -1258,6 +1550,27 @@ namespace AssetStudio
 
         public string GetUniqueId(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                long s1 = Volatile.Read(ref _seqlockSequence);
+                if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence && Volatile.Read(ref _customUniqueIdsByIndex) == null)
+                {
+                    Thread.MemoryBarrier();
+                    int originId = Volatile.Read(ref snap.OriginIds[index]);
+                    long pathId = Volatile.Read(ref snap.PathIds[index]);
+                    bool hasNoCustom = Volatile.Read(ref _customUniqueIdsByIndex) == null;
+                    Thread.MemoryBarrier();
+                    if ((uint)originId < (uint)snap.Origins.Length
+                        && hasNoCustom
+                        && Volatile.Read(ref _seqlockSequence) == s1)
+                    {
+                        SourceOriginRecord origin = snap.Origins[originId];
+                        return string.Concat(origin.UniqueIdPrefix, "#", pathId.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -2048,7 +2361,20 @@ namespace AssetStudio
             ArgumentNullException.ThrowIfNull(action);
             lock (_syncRoot)
             {
-                action(new ArenaWriteView(this), state);
+                _writeBatchDepth++;
+                try
+                {
+                    action(new ArenaWriteView(this), state);
+                }
+                finally
+                {
+                    _writeBatchDepth--;
+                    if (_writeBatchDepth == 0 && _snapshotDirtyInBatch)
+                    {
+                        _snapshotDirtyInBatch = false;
+                        PublishReadSnapshotUnlocked();
+                    }
+                }
             }
         }
 
@@ -2076,57 +2402,65 @@ namespace AssetStudio
 
         private void TrimExcessUnlocked(bool releaseContainerPriorities)
         {
-            if (releaseContainerPriorities)
+            BeginMutationUnlocked(bumpLogicalVersion: false);
+            try
             {
-                _containerPriorities = null;
-            }
-
-            int targetCap = _count == 0 ? DefaultInitialCapacity : _count;
-            if (_originIds.Length > targetCap)
-            {
-                Array.Resize(ref _originIds, targetCap);
-                Array.Resize(ref _pathIds, targetCap);
-                Array.Resize(ref _byteStarts, targetCap);
-                Array.Resize(ref _byteSizes, targetCap);
-                Array.Resize(ref _classIds, targetCap);
-                Array.Resize(ref _nameIds, targetCap);
-                Array.Resize(ref _containerDirIds, targetCap);
-                Array.Resize(ref _containerLeafIds, targetCap);
-                if (_containerPriorities != null)
+                if (releaseContainerPriorities)
                 {
-                    Array.Resize(ref _containerPriorities, targetCap);
+                    _containerPriorities = null;
                 }
-            }
 
-            _origins.TrimExcess();
-            _indexByKey.TrimExcess();
-            _indicesByOriginId.TrimExcess();
-            for (int i = 0; i < _indicesByOriginId.Count; i++)
-            {
-                List<int> list = _indicesByOriginId[i];
-                if (list.Capacity > list.Count && list.Capacity > 4)
+                int targetCap = _count == 0 ? DefaultInitialCapacity : _count;
+                if (_originIds.Length > targetCap)
                 {
-                    list.TrimExcess();
+                    Array.Resize(ref _originIds, targetCap);
+                    Array.Resize(ref _pathIds, targetCap);
+                    Array.Resize(ref _byteStarts, targetCap);
+                    Array.Resize(ref _byteSizes, targetCap);
+                    Array.Resize(ref _classIds, targetCap);
+                    Array.Resize(ref _nameIds, targetCap);
+                    Array.Resize(ref _containerDirIds, targetCap);
+                    Array.Resize(ref _containerLeafIds, targetCap);
+                    if (_containerPriorities != null)
+                    {
+                        Array.Resize(ref _containerPriorities, targetCap);
+                    }
                 }
-            }
 
-            foreach (var list in _originIdsByFileName.Values)
-            {
-                if (list.Capacity > list.Count && list.Capacity > 2)
+                _origins.TrimExcess();
+                _indexByKey.TrimExcess();
+                _indicesByOriginId.TrimExcess();
+                for (int i = 0; i < _indicesByOriginId.Count; i++)
                 {
-                    list.TrimExcess();
+                    List<int> list = _indicesByOriginId[i];
+                    if (list.Capacity > list.Count && list.Capacity > 4)
+                    {
+                        list.TrimExcess();
+                    }
                 }
-            }
 
-            if (_pendingCount == 0 && _pendingQueue.Length > DefaultInitialCapacity)
+                foreach (var list in _originIdsByFileName.Values)
+                {
+                    if (list.Capacity > list.Count && list.Capacity > 2)
+                    {
+                        list.TrimExcess();
+                    }
+                }
+
+                if (_pendingCount == 0 && _pendingQueue.Length > DefaultInitialCapacity)
+                {
+                    _pendingQueue = new int[DefaultInitialCapacity];
+                    _pendingHead = 0;
+                    _pendingTail = 0;
+                }
+
+                _stringPool.TrimExcess();
+                _containerPathTable.TrimExcess();
+            }
+            finally
             {
-                _pendingQueue = new int[DefaultInitialCapacity];
-                _pendingHead = 0;
-                _pendingTail = 0;
+                EndMutationUnlocked();
             }
-
-            _stringPool.TrimExcess();
-            _containerPathTable.TrimExcess();
         }
 
         /// <summary>
@@ -2157,6 +2491,12 @@ namespace AssetStudio
 
         public AssetHandle MaterializeHandle(int index)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index < (uint)snap.Count)
+            {
+                return new AssetHandle(this, index, snap.Generation);
+            }
+
             lock (_syncRoot)
             {
                 ValidateIndexUnlocked(index);
@@ -2166,6 +2506,29 @@ namespace AssetStudio
 
         internal bool TryGetTypeAndOrigin(int index, int generation, out ClassIDType type, out SourceOriginRecord origin)
         {
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if (generation != snap.Generation || (uint)index >= (uint)snap.Count)
+            {
+                type = default;
+                origin = SourceOriginRecord.Empty;
+                return false;
+            }
+
+            long s1 = Volatile.Read(ref _seqlockSequence);
+            if ((s1 & 1) == 0 && s1 == snap.SeqlockSequence)
+            {
+                Thread.MemoryBarrier();
+                int originId = Volatile.Read(ref snap.OriginIds[index]);
+                int classId = Volatile.Read(ref snap.ClassIds[index]);
+                Thread.MemoryBarrier();
+                if ((uint)originId < (uint)snap.Origins.Length && Volatile.Read(ref _seqlockSequence) == s1)
+                {
+                    type = (ClassIDType)classId;
+                    origin = snap.Origins[originId];
+                    return true;
+                }
+            }
+
             lock (_syncRoot)
             {
                 if (generation != _generation || (uint)index >= (uint)_count)
@@ -2183,17 +2546,15 @@ namespace AssetStudio
 
         internal bool TryMaterializeHandle(int index, out AssetHandle? handle)
         {
-            lock (_syncRoot)
+            ArenaReadSnapshot snap = Volatile.Read(ref _publishedSnapshot);
+            if ((uint)index >= (uint)snap.Count)
             {
-                if ((uint)index >= (uint)_count)
-                {
-                    handle = null;
-                    return false;
-                }
-
-                handle = new AssetHandle(this, index, _generation);
-                return true;
+                handle = null;
+                return false;
             }
+
+            handle = new AssetHandle(this, index, snap.Generation);
+            return true;
         }
 
         public int[] GetIndicesForFile(string? fileName)
@@ -2359,54 +2720,64 @@ namespace AssetStudio
         {
             lock (_syncRoot)
             {
-                _count = 0;
-                _generation++;
+                BeginMutationUnlocked();
+                try
+                {
+                    _count = 0;
+                    _generation++;
 
-                _originIds = new int[DefaultInitialCapacity];
-                _pathIds = new long[DefaultInitialCapacity];
-                _byteStarts = new long[DefaultInitialCapacity];
-                _byteSizes = new long[DefaultInitialCapacity];
-                _classIds = new int[DefaultInitialCapacity];
-                _nameIds = new int[DefaultInitialCapacity];
-                _containerDirIds = new int[DefaultInitialCapacity];
-                _containerLeafIds = new int[DefaultInitialCapacity];
-                _containerPriorities = null;
+                    _originIds = new int[DefaultInitialCapacity];
+                    _pathIds = new long[DefaultInitialCapacity];
+                    _byteStarts = new long[DefaultInitialCapacity];
+                    _byteSizes = new long[DefaultInitialCapacity];
+                    _classIds = new int[DefaultInitialCapacity];
+                    _nameIds = new int[DefaultInitialCapacity];
+                    _containerDirIds = new int[DefaultInitialCapacity];
+                    _containerLeafIds = new int[DefaultInitialCapacity];
+                    _containerPriorities = null;
 
-                _origins.Clear();
-                _origins.TrimExcess();
-                _origins.Add(SourceOriginRecord.Empty);
-                _keyOriginIdByPrefix.Clear();
-                _keyOriginIdByPrefix.TrimExcess();
-                _originIdByTuple.Clear();
-                _originIdByTuple.TrimExcess();
-                _lastOrigin = SourceOriginRecord.Empty;
+                    _origins.Clear();
+                    _origins.TrimExcess();
+                    _origins.Add(SourceOriginRecord.Empty);
+                    _keyOriginIdByPrefix.Clear();
+                    _keyOriginIdByPrefix.TrimExcess();
+                    _originIdByTuple.Clear();
+                    _originIdByTuple.TrimExcess();
+                    _lastOrigin = SourceOriginRecord.Empty;
 
-                _stringPool.Clear();
-                _containerPathTable.Clear();
-                _indexByKey.Clear();
-                _indexByKey.TrimExcess();
+                    _stringPool.Clear();
+                    _containerPathTable.Clear();
+                    _indexByKey.Clear();
+                    _indexByKey.TrimExcess();
 
-                _indicesByOriginId.Clear();
-                _indicesByOriginId.TrimExcess();
-                _indicesByOriginId.Add(new List<int>(0));
-                _originIdsByFileName.Clear();
-                _originIdsByFileName.TrimExcess();
+                    _indicesByOriginId.Clear();
+                    _indicesByOriginId.TrimExcess();
+                    _indicesByOriginId.Add(new List<int>(0));
+                    _originIdsByFileName.Clear();
+                    _originIdsByFileName.TrimExcess();
 
-                _pendingQueue = new int[DefaultInitialCapacity];
-                _pendingHead = 0;
-                _pendingTail = 0;
-                _pendingCount = 0;
+                    _pendingQueue = new int[DefaultInitialCapacity];
+                    _pendingHead = 0;
+                    _pendingTail = 0;
+                    _pendingCount = 0;
 
-                _sourceFileByOriginId = null;
-                _sourceFilesByIndex = null;
-                _realObjectsByIndex = null;
-                _tagsByIndex = null;
-                _customUniqueIdsByIndex = null;
-                _indexByCustomUniqueId = null;
-                _pathIdBuckets = null;
-                _pathIdNext = null;
-                _indicesByClass = null;
-                BumpMutationVersionUnlocked();
+                    _sourceFileByOriginId = null;
+                    _sourceFilesByIndex = null;
+                    _realObjectsByIndex = null;
+                    _tagsByIndex = null;
+                    _customUniqueIdsByIndex = null;
+                    _indexByCustomUniqueId = null;
+                    _pathIdBuckets = null;
+                    _pathIdNext = null;
+                    _indicesByClass = null;
+                    Volatile.Write(ref _publishedPathIdIndex, null);
+                    Volatile.Write(ref _publishedClassIndex, null);
+                    _originsSnapshot = _origins.ToArray();
+                }
+                finally
+                {
+                    EndMutationUnlocked();
+                }
             }
         }
 
@@ -2537,8 +2908,15 @@ namespace AssetStudio
                 int newNameId = _stringPool.GetOrAdd((value ?? string.Empty).AsSpan());
                 if (_nameIds[index] != newNameId)
                 {
-                    _nameIds[index] = newNameId;
-                    BumpMutationVersionUnlocked();
+                    BeginMutationUnlocked();
+                    try
+                    {
+                        Volatile.Write(ref _nameIds[index], newNameId);
+                    }
+                    finally
+                    {
+                        EndMutationUnlocked();
+                    }
                 }
             }
         }
@@ -2552,14 +2930,20 @@ namespace AssetStudio
                 bool priorityChanged = _containerPriorities != null && _containerPriorities[index] != 0;
                 if (_containerDirIds[index] != dirId || _containerLeafIds[index] != leafId || priorityChanged)
                 {
-                    _containerDirIds[index] = dirId;
-                    _containerLeafIds[index] = leafId;
-                    if (_containerPriorities != null)
+                    BeginMutationUnlocked();
+                    try
                     {
-                        _containerPriorities[index] = 0;
+                        Volatile.Write(ref _containerDirIds[index], dirId);
+                        Volatile.Write(ref _containerLeafIds[index], leafId);
+                        if (_containerPriorities != null)
+                        {
+                            _containerPriorities[index] = 0;
+                        }
                     }
-
-                    BumpMutationVersionUnlocked();
+                    finally
+                    {
+                        EndMutationUnlocked();
+                    }
                 }
             }
         }
@@ -2572,9 +2956,17 @@ namespace AssetStudio
                 int target = (int)value;
                 if (_classIds[index] != target)
                 {
-                    _classIds[index] = target;
-                    _indicesByClass = null;
-                    BumpMutationVersionUnlocked();
+                    BeginMutationUnlocked();
+                    try
+                    {
+                        Volatile.Write(ref _classIds[index], target);
+                        _indicesByClass = null;
+                        Volatile.Write(ref _publishedClassIndex, null);
+                    }
+                    finally
+                    {
+                        EndMutationUnlocked();
+                    }
                 }
             }
         }
@@ -2587,21 +2979,29 @@ namespace AssetStudio
                 long oldPathId = _pathIds[index];
                 if (oldPathId == value) return;
 
-                SourceOriginRecord origin = _origins[_originIds[index]];
-                if (_customUniqueIdsByIndex == null || !_customUniqueIdsByIndex.ContainsKey(index))
+                BeginMutationUnlocked();
+                try
                 {
-                    var oldKey = new AssetHandleKey(origin.KeyOriginId, oldPathId);
-                    if (_indexByKey.TryGetValue(oldKey, out int existing) && existing == index)
+                    SourceOriginRecord origin = _origins[_originIds[index]];
+                    if (_customUniqueIdsByIndex == null || !_customUniqueIdsByIndex.ContainsKey(index))
                     {
-                        _indexByKey.Remove(oldKey);
+                        var oldKey = new AssetHandleKey(origin.KeyOriginId, oldPathId);
+                        if (_indexByKey.TryGetValue(oldKey, out int existing) && existing == index)
+                        {
+                            _indexByKey.Remove(oldKey);
+                        }
+                        _indexByKey[new AssetHandleKey(origin.KeyOriginId, value)] = index;
                     }
-                    _indexByKey[new AssetHandleKey(origin.KeyOriginId, value)] = index;
-                }
 
-                _pathIds[index] = value;
-                _pathIdBuckets = null;
-                _pathIdNext = null;
-                BumpMutationVersionUnlocked();
+                    Volatile.Write(ref _pathIds[index], value);
+                    _pathIdBuckets = null;
+                    _pathIdNext = null;
+                    Volatile.Write(ref _publishedPathIdIndex, null);
+                }
+                finally
+                {
+                    EndMutationUnlocked();
+                }
             }
         }
 
@@ -2612,8 +3012,15 @@ namespace AssetStudio
                 if ((uint)index >= (uint)_count) return;
                 if (_byteStarts[index] != value)
                 {
-                    _byteStarts[index] = value;
-                    BumpMutationVersionUnlocked();
+                    BeginMutationUnlocked();
+                    try
+                    {
+                        Volatile.Write(ref _byteStarts[index], value);
+                    }
+                    finally
+                    {
+                        EndMutationUnlocked();
+                    }
                 }
             }
         }
@@ -2625,8 +3032,15 @@ namespace AssetStudio
                 if ((uint)index >= (uint)_count) return;
                 if (_byteSizes[index] != value)
                 {
-                    _byteSizes[index] = value;
-                    BumpMutationVersionUnlocked();
+                    BeginMutationUnlocked();
+                    try
+                    {
+                        Volatile.Write(ref _byteSizes[index], value);
+                    }
+                    finally
+                    {
+                        EndMutationUnlocked();
+                    }
                 }
             }
         }
@@ -2652,7 +3066,6 @@ namespace AssetStudio
                     current.UniqueIdPrefix);
 
                 MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
-                BumpMutationVersionUnlocked();
             }
         }
 
@@ -2677,7 +3090,6 @@ namespace AssetStudio
                     current.UniqueIdPrefix);
 
                 MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
-                BumpMutationVersionUnlocked();
             }
         }
 
@@ -2702,7 +3114,6 @@ namespace AssetStudio
                     current.UniqueIdPrefix);
 
                 MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
-                BumpMutationVersionUnlocked();
             }
         }
 
@@ -2711,55 +3122,61 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 if ((uint)index >= (uint)_count) return;
-                string newUid = value ?? string.Empty;
-                if (_customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? oldCustom))
+                BeginMutationUnlocked();
+                try
                 {
-                    _indexByCustomUniqueId?.Remove(oldCustom);
-                    _customUniqueIdsByIndex.Remove(index);
-                }
+                    string newUid = value ?? string.Empty;
+                    if (_customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? oldCustom))
+                    {
+                        _indexByCustomUniqueId?.Remove(oldCustom);
+                        _customUniqueIdsByIndex.Remove(index);
+                    }
 
-                SourceOriginRecord current = _origins[_originIds[index]];
-                var oldKey = new AssetHandleKey(current.KeyOriginId, _pathIds[index]);
-                if (_indexByKey.TryGetValue(oldKey, out int existing) && existing == index)
-                {
-                    _indexByKey.Remove(oldKey);
-                }
+                    SourceOriginRecord current = _origins[_originIds[index]];
+                    var oldKey = new AssetHandleKey(current.KeyOriginId, _pathIds[index]);
+                    if (_indexByKey.TryGetValue(oldKey, out int existing) && existing == index)
+                    {
+                        _indexByKey.Remove(oldKey);
+                    }
 
-                if (AssetHandleKey.TryParseUniqueIdWithPrefix(
-                    newUid.AsSpan(),
-                    out _,
-                    out ReadOnlySpan<char> fileNameSpan,
-                    out ReadOnlySpan<char> hashSpan,
-                    out long parsedPathId,
-                    out bool isCanonicalPathId) && isCanonicalPathId)
-                {
-                    string fn = fileNameSpan.ToString();
-                    string sh = hashSpan.ToString();
-                    SourceOriginRecord updated = GetOrAddOriginUnlocked(
-                        current.SerializedFileName,
-                        current.OriginalPath,
-                        sh,
-                        current.UnityVersion,
-                        fn,
-                        uniqueIdPrefix: null);
+                    if (AssetHandleKey.TryParseUniqueIdWithPrefix(
+                        newUid.AsSpan(),
+                        out _,
+                        out ReadOnlySpan<char> fileNameSpan,
+                        out ReadOnlySpan<char> hashSpan,
+                        out long parsedPathId,
+                        out bool isCanonicalPathId) && isCanonicalPathId)
+                    {
+                        string fn = fileNameSpan.ToString();
+                        string sh = hashSpan.ToString();
+                        SourceOriginRecord updated = GetOrAddOriginUnlocked(
+                            current.SerializedFileName,
+                            current.OriginalPath,
+                            sh,
+                            current.UnityVersion,
+                            fn,
+                            uniqueIdPrefix: null);
 
-                    MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
-                    _indexByKey[new AssetHandleKey(updated.KeyOriginId, parsedPathId)] = index;
-                    if (parsedPathId != _pathIds[index])
+                        MoveIndexOriginUnlocked(index, current.OriginId, updated.OriginId);
+                        _indexByKey[new AssetHandleKey(updated.KeyOriginId, parsedPathId)] = index;
+                        if (parsedPathId != _pathIds[index])
+                        {
+                            (_customUniqueIdsByIndex ??= new Dictionary<int, string>())[index] = newUid;
+                            (_indexByCustomUniqueId ??= new Dictionary<string, int>(StringComparer.Ordinal))[newUid] = index;
+                        }
+                    }
+                    else
                     {
                         (_customUniqueIdsByIndex ??= new Dictionary<int, string>())[index] = newUid;
                         (_indexByCustomUniqueId ??= new Dictionary<string, int>(StringComparer.Ordinal))[newUid] = index;
+                        int syntheticKeyOriginId = GetOrAddKeyOriginIdUnlocked(newUid);
+                        _indexByKey[new AssetHandleKey(syntheticKeyOriginId, _pathIds[index])] = index;
                     }
                 }
-                else
+                finally
                 {
-                    (_customUniqueIdsByIndex ??= new Dictionary<int, string>())[index] = newUid;
-                    (_indexByCustomUniqueId ??= new Dictionary<string, int>(StringComparer.Ordinal))[newUid] = index;
-                    int syntheticKeyOriginId = GetOrAddKeyOriginIdUnlocked(newUid);
-                    _indexByKey[new AssetHandleKey(syntheticKeyOriginId, _pathIds[index])] = index;
+                    EndMutationUnlocked();
                 }
-
-                BumpMutationVersionUnlocked();
             }
         }
 
@@ -2774,15 +3191,20 @@ namespace AssetStudio
 
                 if (ReferenceEquals(value, originFile))
                 {
-                    if (_sourceFilesByIndex != null)
+                    if (_sourceFilesByIndex != null && _sourceFilesByIndex.ContainsKey(index))
                     {
-                        if (_sourceFilesByIndex.Remove(index))
+                        BeginMutationUnlocked();
+                        try
                         {
-                            BumpMutationVersionUnlocked();
+                            _sourceFilesByIndex.Remove(index);
+                            if (_sourceFilesByIndex.Count == 0)
+                            {
+                                _sourceFilesByIndex = null;
+                            }
                         }
-                        if (_sourceFilesByIndex.Count == 0)
+                        finally
                         {
-                            _sourceFilesByIndex = null;
+                            EndMutationUnlocked();
                         }
                     }
                     return;
@@ -2790,23 +3212,35 @@ namespace AssetStudio
 
                 if (value != null || hasOriginFile)
                 {
-                    var map = _sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>();
-                    bool existed = map.TryGetValue(index, out SerializedFile? prev);
-                    map[index] = value;
+                    SerializedFile? prev = null;
+                    bool existed = _sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(index, out prev);
                     if (!existed || !ReferenceEquals(prev, value))
                     {
-                        BumpMutationVersionUnlocked();
+                        BeginMutationUnlocked();
+                        try
+                        {
+                            (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = value;
+                        }
+                        finally
+                        {
+                            EndMutationUnlocked();
+                        }
                     }
                 }
-                else if (_sourceFilesByIndex != null)
+                else if (_sourceFilesByIndex != null && _sourceFilesByIndex.ContainsKey(index))
                 {
-                    if (_sourceFilesByIndex.Remove(index))
+                    BeginMutationUnlocked();
+                    try
                     {
-                        BumpMutationVersionUnlocked();
+                        _sourceFilesByIndex.Remove(index);
+                        if (_sourceFilesByIndex.Count == 0)
+                        {
+                            _sourceFilesByIndex = null;
+                        }
                     }
-                    if (_sourceFilesByIndex.Count == 0)
+                    finally
                     {
-                        _sourceFilesByIndex = null;
+                        EndMutationUnlocked();
                     }
                 }
             }
@@ -2941,32 +3375,39 @@ namespace AssetStudio
                 }
 
                 SplitAndInternContainerUnlocked(container.Path.AsSpan(), out int dirId, out int leafId);
-                _containerDirIds[index] = dirId;
-                _containerLeafIds[index] = leafId;
-                if (container.Priority != 0)
+                BeginMutationUnlocked();
+                try
                 {
-                    (_containerPriorities ??= new byte[_originIds.Length])[index] = container.Priority;
-                }
-                else if (_containerPriorities != null)
-                {
-                    _containerPriorities[index] = 0;
-                }
-
-                if ((ClassIDType)_classIds[index] == ClassIDType.Material)
-                {
-                    int nameId = _nameIds[index];
-                    if (_stringPool.GetUtf8Length(nameId) == 0
-                        || _stringPool.StartsWithAsciiOrdinal(nameId, "Unnamed_Material_"u8))
+                    Volatile.Write(ref _containerDirIds[index], dirId);
+                    Volatile.Write(ref _containerLeafIds[index], leafId);
+                    if (container.Priority != 0)
                     {
-                        ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.Path.AsSpan());
-                        if (!matName.IsEmpty)
+                        (_containerPriorities ??= new byte[_originIds.Length])[index] = container.Priority;
+                    }
+                    else if (_containerPriorities != null)
+                    {
+                        _containerPriorities[index] = 0;
+                    }
+
+                    if ((ClassIDType)_classIds[index] == ClassIDType.Material)
+                    {
+                        int nameId = _nameIds[index];
+                        if (_stringPool.GetUtf8Length(nameId) == 0
+                            || _stringPool.StartsWithAsciiOrdinal(nameId, "Unnamed_Material_"u8))
                         {
-                            _nameIds[index] = _stringPool.GetOrAdd(matName);
+                            ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.Path.AsSpan());
+                            if (!matName.IsEmpty)
+                            {
+                                Volatile.Write(ref _nameIds[index], _stringPool.GetOrAdd(matName));
+                            }
                         }
                     }
                 }
+                finally
+                {
+                    EndMutationUnlocked();
+                }
 
-                BumpMutationVersionUnlocked();
                 return true;
             }
         }
@@ -3110,7 +3551,8 @@ namespace AssetStudio
                         }
                         if (changed)
                         {
-                            BumpMutationVersionUnlocked();
+                            BeginMutationUnlocked();
+                            EndMutationUnlocked();
                         }
                     }
                 }
@@ -3268,7 +3710,8 @@ namespace AssetStudio
 
                 if (sourceFileChanged)
                 {
-                    BumpMutationVersionUnlocked();
+                    BeginMutationUnlocked();
+                    EndMutationUnlocked();
                 }
             }
 
@@ -3746,157 +4189,170 @@ namespace AssetStudio
                 isExisting = true;
             }
 
-            if (isExisting)
+            BeginMutationUnlocked();
+            try
             {
-                int oldOriginId = _originIds[index];
-                if (oldOriginId != origin.OriginId)
+                if (isExisting)
                 {
-                    MoveIndexOriginUnlocked(index, oldOriginId, origin.OriginId);
-                }
-            }
-            else
-            {
-                index = _count++;
-                EnsureRowCapacityUnlocked(_count);
-                _indexByKey[key] = index;
-                _originIds[index] = origin.OriginId;
-                _indicesByOriginId[origin.OriginId].Add(index);
-            }
-
-            bool hadPathIdChange = isExisting && _pathIds[index] != pathId;
-            bool hadClassChange = isExisting && _classIds[index] != (int)type;
-            if (!isExisting || hadPathIdChange)
-            {
-                _pathIdBuckets = null;
-                _pathIdNext = null;
-            }
-            if (!isExisting || hadClassChange)
-            {
-                _indicesByClass = null;
-            }
-
-            _pathIds[index] = pathId;
-            _byteStarts[index] = byteStart;
-            _byteSizes[index] = byteSize;
-            _classIds[index] = (int)type;
-            _nameIds[index] = nameId;
-            _containerDirIds[index] = dirId;
-            _containerLeafIds[index] = leafId;
-            if (_containerPriorities != null)
-            {
-                _containerPriorities[index] = 0;
-            }
-
-            BumpMutationVersionUnlocked();
-
-            if (!string.IsNullOrEmpty(customUniqueId))
-            {
-                (_customUniqueIdsByIndex ??= new Dictionary<int, string>())[index] = customUniqueId;
-                (_indexByCustomUniqueId ??= new Dictionary<string, int>(StringComparer.Ordinal))[customUniqueId] = index;
-            }
-            else if (isExisting && _customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? oldCustom))
-            {
-                _customUniqueIdsByIndex.Remove(index);
-                _indexByCustomUniqueId?.Remove(oldCustom);
-            }
-
-            if (sourceFile != null)
-            {
-                if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(origin.OriginId, out var originSf))
-                {
-                    if (ReferenceEquals(originSf, sourceFile))
+                    int oldOriginId = _originIds[index];
+                    if (oldOriginId != origin.OriginId)
                     {
-                        RemoveSourceFileOverrideUnlocked(index);
-                    }
-                    else
-                    {
-                        (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = sourceFile;
+                        MoveIndexOriginUnlocked(index, oldOriginId, origin.OriginId);
                     }
                 }
                 else
                 {
-                    List<int> originIndices = _indicesByOriginId[origin.OriginId];
-                    if (originIndices.Count == 1)
+                    index = _count;
+                    EnsureRowCapacityUnlocked(index + 1);
+                    _indexByKey[key] = index;
+                    Volatile.Write(ref _originIds[index], origin.OriginId);
+                    _indicesByOriginId[origin.OriginId].Add(index);
+                }
+
+                bool hadPathIdChange = isExisting && _pathIds[index] != pathId;
+                bool hadClassChange = isExisting && _classIds[index] != (int)type;
+                if (!isExisting || hadPathIdChange)
+                {
+                    _pathIdBuckets = null;
+                    _pathIdNext = null;
+                    Volatile.Write(ref _publishedPathIdIndex, null);
+                }
+                if (!isExisting || hadClassChange)
+                {
+                    _indicesByClass = null;
+                    Volatile.Write(ref _publishedClassIndex, null);
+                }
+
+                Volatile.Write(ref _pathIds[index], pathId);
+                Volatile.Write(ref _byteStarts[index], byteStart);
+                Volatile.Write(ref _byteSizes[index], byteSize);
+                Volatile.Write(ref _classIds[index], (int)type);
+                Volatile.Write(ref _nameIds[index], nameId);
+                Volatile.Write(ref _containerDirIds[index], dirId);
+                Volatile.Write(ref _containerLeafIds[index], leafId);
+                if (_containerPriorities != null)
+                {
+                    _containerPriorities[index] = 0;
+                }
+
+                if (!string.IsNullOrEmpty(customUniqueId))
+                {
+                    (_customUniqueIdsByIndex ??= new Dictionary<int, string>())[index] = customUniqueId;
+                    (_indexByCustomUniqueId ??= new Dictionary<string, int>(StringComparer.Ordinal))[customUniqueId] = index;
+                }
+                else if (isExisting && _customUniqueIdsByIndex != null && _customUniqueIdsByIndex.TryGetValue(index, out string? oldCustom))
+                {
+                    _customUniqueIdsByIndex.Remove(index);
+                    _indexByCustomUniqueId?.Remove(oldCustom);
+                }
+
+                if (sourceFile != null)
+                {
+                    if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(origin.OriginId, out var originSf))
                     {
-                        (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[origin.OriginId] = sourceFile;
-                        RemoveSourceFileOverrideUnlocked(index);
+                        if (ReferenceEquals(originSf, sourceFile))
+                        {
+                            RemoveSourceFileOverrideUnlocked(index);
+                        }
+                        else
+                        {
+                            (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = sourceFile;
+                        }
                     }
                     else
                     {
-                        (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = sourceFile;
-                        if (originIndices.Count <= 16)
+                        List<int> originIndices = _indicesByOriginId[origin.OriginId];
+                        if (originIndices.Count == 1)
                         {
-                            int matchingCount = 0;
-                            for (int i = 0; i < originIndices.Count; i++)
+                            (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[origin.OriginId] = sourceFile;
+                            RemoveSourceFileOverrideUnlocked(index);
+                        }
+                        else
+                        {
+                            (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = sourceFile;
+                            if (originIndices.Count <= 16)
                             {
-                                if (_sourceFilesByIndex.TryGetValue(originIndices[i], out var existingSf)
-                                    && ReferenceEquals(existingSf, sourceFile))
-                                {
-                                    matchingCount++;
-                                }
-                            }
-
-                            if (matchingCount * 2 >= originIndices.Count)
-                            {
-                                (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[origin.OriginId] = sourceFile;
+                                int matchingCount = 0;
                                 for (int i = 0; i < originIndices.Count; i++)
                                 {
-                                    int originIdx = originIndices[i];
-                                    if (_sourceFilesByIndex.TryGetValue(originIdx, out var existingSf))
+                                    if (_sourceFilesByIndex.TryGetValue(originIndices[i], out var existingSf)
+                                        && ReferenceEquals(existingSf, sourceFile))
                                     {
-                                        if (ReferenceEquals(existingSf, sourceFile))
-                                        {
-                                            _sourceFilesByIndex.Remove(originIdx);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        _sourceFilesByIndex[originIdx] = null;
+                                        matchingCount++;
                                     }
                                 }
 
-                                if (_sourceFilesByIndex.Count == 0)
+                                if (matchingCount * 2 >= originIndices.Count)
                                 {
-                                    _sourceFilesByIndex = null;
+                                    (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[origin.OriginId] = sourceFile;
+                                    for (int i = 0; i < originIndices.Count; i++)
+                                    {
+                                        int originIdx = originIndices[i];
+                                        if (_sourceFilesByIndex.TryGetValue(originIdx, out var existingSf))
+                                        {
+                                            if (ReferenceEquals(existingSf, sourceFile))
+                                            {
+                                                _sourceFilesByIndex.Remove(originIdx);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            _sourceFilesByIndex[originIdx] = null;
+                                        }
+                                    }
+
+                                    if (_sourceFilesByIndex.Count == 0)
+                                    {
+                                        _sourceFilesByIndex = null;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            else if (_sourceFileByOriginId != null && _sourceFileByOriginId.ContainsKey(origin.OriginId))
-            {
-                (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = null;
-            }
-            else if (isExisting && _sourceFilesByIndex != null)
-            {
-                RemoveSourceFileOverrideUnlocked(index);
-            }
-
-            if (realObject != null)
-            {
-                (_realObjectsByIndex ??= new Dictionary<int, Object>())[index] = realObject;
-            }
-            else if (isExisting && _realObjectsByIndex != null)
-            {
-                _realObjectsByIndex.Remove(index);
-                if (_realObjectsByIndex.Count == 0)
+                else if (_sourceFileByOriginId != null && _sourceFileByOriginId.ContainsKey(origin.OriginId))
                 {
-                    _realObjectsByIndex = null;
+                    (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = null;
+                }
+                else if (isExisting && _sourceFilesByIndex != null)
+                {
+                    RemoveSourceFileOverrideUnlocked(index);
+                }
+
+                if (realObject != null)
+                {
+                    (_realObjectsByIndex ??= new Dictionary<int, Object>())[index] = realObject;
+                }
+                else if (isExisting && _realObjectsByIndex != null)
+                {
+                    _realObjectsByIndex.Remove(index);
+                    if (_realObjectsByIndex.Count == 0)
+                    {
+                        _realObjectsByIndex = null;
+                    }
+                }
+
+                if (tag != null)
+                {
+                    (_tagsByIndex ??= new Dictionary<int, object>())[index] = tag;
+                }
+                else if (isExisting && _tagsByIndex != null)
+                {
+                    _tagsByIndex.Remove(index);
+                    if (_tagsByIndex.Count == 0)
+                    {
+                        _tagsByIndex = null;
+                    }
+                }
+
+                if (!isExisting)
+                {
+                    _count = index + 1;
                 }
             }
-
-            if (tag != null)
+            finally
             {
-                (_tagsByIndex ??= new Dictionary<int, object>())[index] = tag;
-            }
-            else if (isExisting && _tagsByIndex != null)
-            {
-                _tagsByIndex.Remove(index);
-                if (_tagsByIndex.Count == 0)
-                {
-                    _tagsByIndex = null;
-                }
+                EndMutationUnlocked();
             }
 
             EnqueuePendingUnlocked(index);
@@ -3964,26 +4420,34 @@ namespace AssetStudio
                 return;
             }
 
-            SerializedFile? effectiveFile = GetEffectiveSourceFileUnlocked(index, oldOriginId);
-
-            if (oldOriginId > 0 && oldOriginId < _indicesByOriginId.Count)
+            BeginMutationUnlocked();
+            try
             {
-                List<int> oldList = _indicesByOriginId[oldOriginId];
-                oldList.Remove(index);
-                if (oldList.Count == 0 && _sourceFileByOriginId != null)
+                SerializedFile? effectiveFile = GetEffectiveSourceFileUnlocked(index, oldOriginId);
+
+                if (oldOriginId > 0 && oldOriginId < _indicesByOriginId.Count)
                 {
-                    _sourceFileByOriginId.Remove(oldOriginId);
-                    if (_sourceFileByOriginId.Count == 0)
+                    List<int> oldList = _indicesByOriginId[oldOriginId];
+                    oldList.Remove(index);
+                    if (oldList.Count == 0 && _sourceFileByOriginId != null)
                     {
-                        _sourceFileByOriginId = null;
+                        _sourceFileByOriginId.Remove(oldOriginId);
+                        if (_sourceFileByOriginId.Count == 0)
+                        {
+                            _sourceFileByOriginId = null;
+                        }
                     }
                 }
+
+                Volatile.Write(ref _originIds[index], newOriginId);
+                _indicesByOriginId[newOriginId].Add(index);
+
+                ApplySourceFileToMovedIndexUnlocked(index, newOriginId, effectiveFile);
             }
-
-            _originIds[index] = newOriginId;
-            _indicesByOriginId[newOriginId].Add(index);
-
-            ApplySourceFileToMovedIndexUnlocked(index, newOriginId, effectiveFile);
+            finally
+            {
+                EndMutationUnlocked();
+            }
         }
 
         private void MoveAllIndicesOriginUnlocked(int oldOriginId, int newOriginId)
@@ -4003,67 +4467,134 @@ namespace AssetStudio
                 return;
             }
 
-            List<int> newList = _indicesByOriginId[newOriginId];
-            bool newWasEmpty = newList.Count == 0;
-
-            SerializedFile? oldOriginFile = null;
-            bool hasOldOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.Remove(oldOriginId, out oldOriginFile);
-            if (_sourceFileByOriginId != null && _sourceFileByOriginId.Count == 0)
+            BeginMutationUnlocked();
+            try
             {
-                _sourceFileByOriginId = null;
-            }
+                List<int> newList = _indicesByOriginId[newOriginId];
+                bool newWasEmpty = newList.Count == 0;
 
-            SerializedFile? newOriginFile = null;
-            bool hasNewOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(newOriginId, out newOriginFile);
-
-            if (newWasEmpty && !hasNewOriginFile && hasOldOriginFile && oldOriginFile != null)
-            {
-                (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[newOriginId] = oldOriginFile;
-                newOriginFile = oldOriginFile;
-                hasNewOriginFile = true;
-            }
-
-            bool originFilesMatch = ReferenceEquals(oldOriginFile, newOriginFile);
-            newList.EnsureCapacity(newList.Count + oldList.Count);
-            for (int k = 0; k < oldList.Count; k++)
-            {
-                int idx = oldList[k];
-                _originIds[idx] = newOriginId;
-                newList.Add(idx);
-
-                if (!originFilesMatch)
+                SerializedFile? oldOriginFile = null;
+                bool hasOldOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.Remove(oldOriginId, out oldOriginFile);
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.Count == 0)
                 {
-                    SerializedFile? perIdxFile = null;
-                    bool hadPerIdx = _sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(idx, out perIdxFile);
-                    SerializedFile? effectiveFile = hadPerIdx ? perIdxFile : oldOriginFile;
-                    if (ReferenceEquals(effectiveFile, newOriginFile))
+                    _sourceFileByOriginId = null;
+                }
+
+                SerializedFile? newOriginFile = null;
+                bool hasNewOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(newOriginId, out newOriginFile);
+
+                if (newWasEmpty && !hasNewOriginFile && hasOldOriginFile && oldOriginFile != null)
+                {
+                    (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[newOriginId] = oldOriginFile;
+                    newOriginFile = oldOriginFile;
+                    hasNewOriginFile = true;
+                }
+
+                bool originFilesMatch = ReferenceEquals(oldOriginFile, newOriginFile);
+                newList.EnsureCapacity(newList.Count + oldList.Count);
+                for (int k = 0; k < oldList.Count; k++)
+                {
+                    int idx = oldList[k];
+                    Volatile.Write(ref _originIds[idx], newOriginId);
+                    newList.Add(idx);
+
+                    if (!originFilesMatch)
                     {
-                        if (hadPerIdx)
+                        SerializedFile? perIdxFile = null;
+                        bool hadPerIdx = _sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(idx, out perIdxFile);
+                        SerializedFile? effectiveFile = hadPerIdx ? perIdxFile : oldOriginFile;
+                        if (ReferenceEquals(effectiveFile, newOriginFile))
                         {
-                            _sourceFilesByIndex!.Remove(idx);
+                            if (hadPerIdx)
+                            {
+                                _sourceFilesByIndex!.Remove(idx);
+                            }
+                        }
+                        else
+                        {
+                            (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[idx] = effectiveFile;
                         }
                     }
-                    else
-                    {
-                        (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[idx] = effectiveFile;
-                    }
+                }
+
+                oldList.Clear();
+                oldList.TrimExcess();
+
+                if (_sourceFilesByIndex != null && _sourceFilesByIndex.Count == 0)
+                {
+                    _sourceFilesByIndex = null;
                 }
             }
-
-            oldList.Clear();
-            oldList.TrimExcess();
-
-            if (_sourceFilesByIndex != null && _sourceFilesByIndex.Count == 0)
+            finally
             {
-                _sourceFilesByIndex = null;
+                EndMutationUnlocked();
             }
-
-            BumpMutationVersionUnlocked();
         }
 
-        private void BumpMutationVersionUnlocked()
+        private void BeginMutationUnlocked(bool bumpLogicalVersion = true)
         {
-            Interlocked.Increment(ref _mutationVersion);
+            if (_seqlockDepth++ == 0)
+            {
+                Interlocked.Increment(ref _seqlockSequence);
+                Thread.MemoryBarrier();
+            }
+
+            if (bumpLogicalVersion)
+            {
+                _seqlockLogicalMutationPending = true;
+            }
+        }
+
+        private void EndMutationUnlocked()
+        {
+            if (--_seqlockDepth == 0)
+            {
+                if (_seqlockLogicalMutationPending)
+                {
+                    _seqlockLogicalMutationPending = false;
+                    Interlocked.Increment(ref _mutationVersion);
+                }
+
+                Thread.MemoryBarrier();
+                Interlocked.Increment(ref _seqlockSequence);
+                PublishReadSnapshotUnlocked();
+            }
+        }
+
+        private void PublishReadSnapshotUnlocked()
+        {
+            if (_writeBatchDepth > 0)
+            {
+                _snapshotDirtyInBatch = true;
+                return;
+            }
+
+            if (_originsSnapshot.Length != _origins.Count)
+            {
+                _originsSnapshot = _origins.ToArray();
+            }
+
+            var snapshot = new ArenaReadSnapshot(
+                _count,
+                _generation,
+                Interlocked.Read(ref _mutationVersion),
+                Interlocked.Read(ref _seqlockSequence),
+                _stringPool.Count + _containerPathTable.UniqueSegmentCount,
+                _containerPathTable.UniqueSegmentCount,
+                _containerPathTable.UniquePathCount,
+                _sourceFilesByIndex != null && _sourceFilesByIndex.Count > 0,
+                _originIds,
+                _pathIds,
+                _byteStarts,
+                _byteSizes,
+                _classIds,
+                _nameIds,
+                _containerDirIds,
+                _containerLeafIds,
+                _originsSnapshot,
+                _stringPool.CaptureReadSnapshot(),
+                _containerPathTable.CaptureReadSnapshot());
+            Volatile.Write(ref _publishedSnapshot, snapshot);
         }
 
         private void BuildPathIdIndexUnlocked()
@@ -4087,7 +4618,8 @@ namespace AssetStudio
             Array.Fill(buckets, -1);
             int[] next = new int[count];
             int mask = bucketCount - 1;
-            long[] pathIds = _pathIds;
+            long[] pathIds = new long[count];
+            Array.Copy(_pathIds, pathIds, count);
 
             for (int i = count - 1; i >= 0; i--)
             {
@@ -4098,6 +4630,7 @@ namespace AssetStudio
 
             _pathIdBuckets = buckets;
             _pathIdNext = next;
+            Volatile.Write(ref _publishedPathIdIndex, new PathIdIndexSnapshot(Interlocked.Read(ref _mutationVersion), count, buckets, next, pathIds));
         }
 
         private static int HashPathId(long pathId)
@@ -4145,6 +4678,11 @@ namespace AssetStudio
                 BuildClassIndexUnlocked();
             }
 
+            return GetIndicesForClassesFromMap(_indicesByClass!, types);
+        }
+
+        private static int[] GetIndicesForClassesFromMap(Dictionary<ClassIDType, int[]> map, IReadOnlyCollection<ClassIDType> types)
+        {
             HashSet<ClassIDType>? seen = types.Count > 1 ? new HashSet<ClassIDType>(types.Count) : null;
             int total = 0;
             int nonEmptyBuckets = 0;
@@ -4157,7 +4695,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                if (_indicesByClass!.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
+                if (map.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
                 {
                     singleBucket = bucket;
                     total += bucket.Length;
@@ -4179,7 +4717,7 @@ namespace AssetStudio
             int offset = 0;
             foreach (ClassIDType type in seen!)
             {
-                if (_indicesByClass!.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
+                if (map.TryGetValue(type, out int[]? bucket) && bucket.Length > 0)
                 {
                     Array.Copy(bucket, 0, result, offset, bucket.Length);
                     offset += bucket.Length;
@@ -4197,6 +4735,7 @@ namespace AssetStudio
             if (count == 0)
             {
                 _indicesByClass = map;
+                Volatile.Write(ref _publishedClassIndex, new ClassIndexSnapshot(Interlocked.Read(ref _mutationVersion), map));
                 return;
             }
 
@@ -4255,6 +4794,7 @@ namespace AssetStudio
             }
 
             _indicesByClass = map;
+            Volatile.Write(ref _publishedClassIndex, new ClassIndexSnapshot(Interlocked.Read(ref _mutationVersion), map));
         }
 
         private SourceOriginRecord GetOrAddOriginUnlocked(
@@ -4541,6 +5081,62 @@ namespace AssetStudio
             private int[] _buckets;
             private int _count;
             private LexRankIndex? _lexRankIndex;
+            private StringPoolReadSnapshot? _cachedReadSnapshot;
+
+            internal sealed class StringPoolReadSnapshot
+            {
+                public readonly byte[][] Slabs;
+                public readonly int[] SlabIndices;
+                public readonly int[] Offsets;
+                public readonly int[] Lengths;
+                public readonly int Count;
+
+                internal StringPoolReadSnapshot(byte[][] slabs, int[] slabIndices, int[] offsets, int[] lengths, int count)
+                {
+                    Slabs = slabs;
+                    SlabIndices = slabIndices;
+                    Offsets = offsets;
+                    Lengths = lengths;
+                    Count = count;
+                }
+
+                internal ReadOnlySpan<byte> GetValidUtf8Span(int id)
+                {
+                    if (id <= 0 || id >= Count)
+                    {
+                        return ReadOnlySpan<byte>.Empty;
+                    }
+
+                    int len = Lengths[id];
+                    return len <= 0
+                        ? ReadOnlySpan<byte>.Empty
+                        : Slabs[SlabIndices[id]].AsSpan(Offsets[id], len);
+                }
+
+                internal string GetString(int id)
+                {
+                    ReadOnlySpan<byte> bytes = GetValidUtf8Span(id);
+                    return bytes.IsEmpty ? string.Empty : Encoding.UTF8.GetString(bytes);
+                }
+            }
+
+            public StringPoolReadSnapshot CaptureReadSnapshot()
+            {
+                var cached = _cachedReadSnapshot;
+                if (cached != null
+                    && cached.Count == _count
+                    && ReferenceEquals(cached.SlabIndices, _slabIndices)
+                    && cached.Slabs.Length == _slabs.Count
+                    && (_slabs.Count == 0 || ReferenceEquals(cached.Slabs[^1], _slabs[^1]))
+                    && (_activeSlabIndex < 0 || _activeSlabIndex >= _slabs.Count || ReferenceEquals(cached.Slabs[_activeSlabIndex], _slabs[_activeSlabIndex])))
+                {
+                    return cached;
+                }
+
+                var snapshot = new StringPoolReadSnapshot(_slabs.ToArray(), _slabIndices, _offsets, _lengths, _count);
+                _cachedReadSnapshot = snapshot;
+                return snapshot;
+            }
 
             public int Count => _count;
 
@@ -5496,6 +6092,7 @@ namespace AssetStudio
                 _next[0] = -1;
                 _count = 1;
                 Volatile.Write(ref _lexRankIndex, null);
+                _cachedReadSnapshot = null;
             }
 
             public void TrimExcess()
