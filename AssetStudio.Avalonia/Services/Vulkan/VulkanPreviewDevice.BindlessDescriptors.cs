@@ -6,6 +6,39 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
+    private readonly Dictionary<ulong, HashSet<PersistentBindlessSet>> _bindlessSetsByView = new();
+    private readonly Dictionary<ulong, HashSet<PersistentBindlessSet>> _bindlessSetsByBuffer = new();
+    private readonly Dictionary<ulong, HashSet<PersistentBindlessSet>> _bindlessSetsBySampler = new();
+
+    private static void AddSetToIndex(Dictionary<ulong, HashSet<PersistentBindlessSet>> index, ulong handle, PersistentBindlessSet set)
+    {
+        if (handle == 0) return;
+        if (!index.TryGetValue(handle, out var sets))
+        {
+            sets = new HashSet<PersistentBindlessSet>();
+            index[handle] = sets;
+        }
+        sets.Add(set);
+    }
+
+    private static void RemoveSetFromIndex(Dictionary<ulong, HashSet<PersistentBindlessSet>> index, ulong handle, PersistentBindlessSet set)
+    {
+        if (handle == 0 || !index.TryGetValue(handle, out var sets)) return;
+        sets.Remove(set);
+        if (sets.Count == 0)
+        {
+            index.Remove(handle);
+        }
+    }
+
+    private void UnregisterPersistentBindlessSet(PersistentBindlessSet pbs)
+    {
+        pbs.UnregisterAllHandles(
+            view => RemoveSetFromIndex(_bindlessSetsByView, view, pbs),
+            buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, pbs),
+            samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs));
+    }
+
     private ulong ResolvePersistentBindlessSet(
         ulong setLayout,
         MergedDescriptorSet mergedSet,
@@ -17,8 +50,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         List<VkTextureResource> sampledTextures,
         List<VkTextureResource> storageTextures)
     {
-        bool pureBindlessSet = mergedSet.SetIndex >= 1 && (persistent?.HasBuffers != true);
-        ulong trackedGen = pureBindlessSet ? _bindlessBindingGeneration : _bindingGeneration;
+        ulong trackedSetGen = GetSetGeneration(mergedSet.SetIndex);
+        ulong trackedUnpackedBufGen = _unpackedBufferGen;
+        ulong trackedUnpackedTexGen = _unpackedTextureGen;
+        ulong trackedUnpackedSampGen = _unpackedSamplerGen;
 
         if (persistent == null)
         {
@@ -32,15 +67,23 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     break;
                 }
             }
-            persistent = new PersistentBindlessSet(pool, set, totalEntries, usesUpdateAfterBind, hasBuffers);
-            pureBindlessSet = mergedSet.SetIndex >= 1 && !hasBuffers;
-            trackedGen = pureBindlessSet ? _bindlessBindingGeneration : _bindingGeneration;
+            if (hasBuffers)
+            {
+                if ((uint)mergedSet.SetIndex < 64u) _setsWithBufferBindingsMask |= 1UL << mergedSet.SetIndex;
+                else _highSetsHaveBuffers = true;
+            }
+            persistent = new PersistentBindlessSet(pool, set, totalEntries, usesUpdateAfterBind, hasBuffers, mergedSet.SetIndex);
             _descriptorSetsAllocated++;
         }
         else
         {
             _descriptorSetsReused++;
-            if (persistent.ValidatedGeneration == trackedGen &&
+            byte fallbackMask = persistent.UnpackedFallbackMask;
+            bool unpackedMatches = ((fallbackMask & UnpackedFallbackBuffer) == 0 || persistent.ValidatedUnpackedBufferGen == trackedUnpackedBufGen)
+                && ((fallbackMask & UnpackedFallbackTexture) == 0 || persistent.ValidatedUnpackedTextureGen == trackedUnpackedTexGen)
+                && ((fallbackMask & UnpackedFallbackSampler) == 0 || persistent.ValidatedUnpackedSamplerGen == trackedUnpackedSampGen);
+            if (persistent.ValidatedGeneration == trackedSetGen &&
+                unpackedMatches &&
                 (!persistent.HasBuffers || (_batch.IsOpen && persistent.LastUsedInBatchSeq == _batch.Sequence)))
             {
                 var cachedSampled = persistent.CachedSampledTextures;
@@ -60,6 +103,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         int writeCount = 0;
         int flatSlot = 0;
         bool overwrittenPreviouslyBound = false;
+        byte unpackedFallbackMask = 0;
         List<(int Index, PersistentDescriptorSlot Slot)>? pendingSlots = null;
 
         try
@@ -71,6 +115,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 {
                     var binding = mergedSet.Bindings[i];
                     int count = Math.Max(1, binding.DescriptorCount);
+                    if (!binding.Strict && !binding.FromDxbc && mergedSet.SetIndex > 0 && !binding.IsRuntimeArray)
+                    {
+                        unpackedFallbackMask |= binding.DescriptorType switch
+                        {
+                            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER or VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC or VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => UnpackedFallbackBuffer,
+                            VK_DESCRIPTOR_TYPE_SAMPLER => UnpackedFallbackSampler,
+                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => UnpackedFallbackTexture | UnpackedFallbackSampler,
+                            _ => UnpackedFallbackTexture
+                        };
+                    }
 
                     if (binding.IsRuntimeArray &&
                         binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
@@ -91,11 +145,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             boundInArray++;
                             sampledTextures.Add(tex);
                             uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                            ulong sampler = binding.DescriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                                ? ResolveSamplerForCombinedBindless(binding, arr, allowPartial)
-                                : 0UL;
+                            ulong sampler = 0UL;
+                            if (binding.DescriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                            {
+                                sampler = ResolveSamplerForCombinedBindless(binding, arr, allowPartial, isCompute, out bool samplerUsedUnpacked);
+                                if (samplerUsedUnpacked)
+                                {
+                                    unpackedFallbackMask |= UnpackedFallbackSampler;
+                                }
+                            }
 
-                            ref readonly var cur = ref persistent.Slots[flatSlot];
+                            ref readonly var cur = ref persistent.GetSlot(flatSlot);
                             if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
                             {
                                 if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
@@ -125,12 +185,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
                     // Non-runtime bindings sharing the same set as a bindless array
                     for (int arr = 0; arr < count; arr++, flatSlot++)
                     {
-                        ref readonly var cur = ref persistent.Slots[flatSlot];
+                        ref readonly var cur = ref persistent.GetSlot(flatSlot);
                         switch (binding.DescriptorType)
                         {
                             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
                             {
-                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range);
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask);
                                 if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
@@ -152,7 +212,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             }
                             case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
                             {
-                                ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range);
+                                ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range, ref unpackedFallbackMask);
                                 if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
@@ -174,7 +234,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             }
                             case VK_DESCRIPTOR_TYPE_SAMPLER:
                             {
-                                ulong sampler = ResolveSampler(binding, arr);
+                                ulong sampler = ResolveSampler(binding, arr, isCompute, ref unpackedFallbackMask);
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleB != sampler)
                                 {
                                     if (cur.Valid || cur.HadPriorBinding) overwrittenPreviouslyBound = true;
@@ -196,7 +256,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             }
                             case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
                             {
-                                var tex = ResolveSampledTexture(binding, arr);
+                                var tex = ResolveSampledTexture(binding, arr, ref unpackedFallbackMask);
                                 sampledTextures.Add(tex);
                                 uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.Extra != layout)
@@ -220,8 +280,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             }
                             case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
                             {
-                                var tex = ResolveSampledTexture(binding, arr);
-                                ulong sampler = ResolveSamplerForCombined(binding, arr);
+                                var tex = ResolveSampledTexture(binding, arr, ref unpackedFallbackMask);
+                                ulong sampler = ResolveSamplerForCombined(binding, arr, isCompute, ref unpackedFallbackMask);
                                 sampledTextures.Add(tex);
                                 uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.SampledView || cur.HandleB != sampler || cur.Extra != layout)
@@ -245,7 +305,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                             }
                             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
                             {
-                                var tex = ResolveStorageTexture(binding, arr, isCompute);
+                                var tex = ResolveStorageTexture(binding, arr, isCompute, ref unpackedFallbackMask);
                                 storageTextures.Add(tex);
                                 if (!cur.Valid || cur.IsBuffer || cur.HandleA != tex.AttachmentView)
                                 {
@@ -280,7 +340,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                         {
                             FlushPendingCommands();
                         }
-                        _context.WaitForBatchSeqIfInFlight(persistent.LastUsedInBatchSeq);
+                        _context.WaitForBatchSequence(persistent.LastUsedInBatchSeq);
                     }
                     fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
                     {
@@ -292,16 +352,37 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
             if (pendingSlots != null)
             {
+                var target = persistent;
                 for (int p = 0; p < pendingSlots.Count; p++)
                 {
                     var (idx, value) = pendingSlots[p];
-                    persistent.Slots[idx] = value;
+                    target.SetSlot(
+                        idx,
+                        value,
+                        view => RemoveSetFromIndex(_bindlessSetsByView, view, target),
+                        buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, target),
+                        samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, target));
+                    if (value.Valid)
+                    {
+                        if (value.IsBuffer)
+                        {
+                            AddSetToIndex(_bindlessSetsByBuffer, value.HandleA, target);
+                        }
+                        else
+                        {
+                            AddSetToIndex(_bindlessSetsByView, value.HandleA, target);
+                            AddSetToIndex(_bindlessSetsBySampler, value.HandleB, target);
+                        }
+                    }
                 }
             }
         }
         catch
         {
             persistent.ValidatedGeneration = 0;
+            persistent.ValidatedUnpackedBufferGen = 0;
+            persistent.ValidatedUnpackedTextureGen = 0;
+            persistent.ValidatedUnpackedSamplerGen = 0;
             persistent.CachedSampledTextures.Clear();
             persistent.CachedStorageTextures.Clear();
             throw;
@@ -311,7 +392,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
         for (int i = sampledStart; i < sampledTextures.Count; i++) persistent.CachedSampledTextures.Add(sampledTextures[i]);
         persistent.CachedStorageTextures.Clear();
         for (int i = storageStart; i < storageTextures.Count; i++) persistent.CachedStorageTextures.Add(storageTextures[i]);
-        persistent.ValidatedGeneration = trackedGen;
+        if (persistent.HasBuffers) unpackedFallbackMask |= UnpackedFallbackBuffer;
+        persistent.UnpackedFallbackMask = unpackedFallbackMask;
+        persistent.ValidatedGeneration = trackedSetGen;
+        persistent.ValidatedUnpackedBufferGen = trackedUnpackedBufGen;
+        persistent.ValidatedUnpackedTextureGen = trackedUnpackedTexGen;
+        persistent.ValidatedUnpackedSamplerGen = trackedUnpackedSampGen;
         _descriptors.ScratchPersistentBindlessSets.Add(persistent);
         return persistent.Set;
     }
@@ -336,8 +422,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
         return false;
     }
 
-    private ulong ResolveSamplerForCombinedBindless(MergedDescriptorBinding binding, int arrayIndex, bool allowDefaultFallback)
+    private ulong ResolveSamplerForCombinedBindless(
+        MergedDescriptorBinding binding,
+        int arrayIndex,
+        bool allowDefaultFallback,
+        bool isCompute,
+        out bool usedUnpackedFallback)
     {
+        usedUnpackedFallback = false;
         int slot = binding.SourceSlot + arrayIndex;
         int explicitSamplerSlot = binding.AssociatedSamplerSlot >= 0 ? binding.AssociatedSamplerSlot + arrayIndex : slot;
         int packed = PackDescriptorSlot(binding.Set, explicitSamplerSlot);
@@ -349,38 +441,72 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 throw new InvalidOperationException($"Conflicting GpuSamplerHandle resources at set {binding.Set}, slot {explicitSamplerSlot}.");
             result = value;
         }
-        if (result.HasValue) return _resources.GetSampler(result.Value).Sampler;
-        if (allowDefaultFallback && TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, binding.SourceSlot, static h => h.IsValid, out var sharedSampler, allowCrossStageFallback: false))
+        if (result.HasValue)
         {
-            return _resources.GetSampler(sharedSampler).Sampler;
+            var res = _resources.GetSampler(result.Value);
+            if (isCompute) _descriptors.ScratchSamplers.Add(res);
+            return res.Sampler;
         }
-        if (allowDefaultFallback) return _resources.DefaultSampler;
+        if (allowDefaultFallback && TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, binding.SourceSlot, static h => h.IsValid, out var sharedSampler, out bool fallbackUsed, allowCrossStageFallback: false))
+        {
+            if (fallbackUsed && binding.Set > 0) usedUnpackedFallback = true;
+            var res = _resources.GetSampler(sharedSampler);
+            if (isCompute) _descriptors.ScratchSamplers.Add(res);
+            return res.Sampler;
+        }
+        if (allowDefaultFallback)
+        {
+            if (binding.Set > 0) usedUnpackedFallback = true;
+            return _resources.DefaultSampler;
+        }
         throw new InvalidOperationException($"Missing GpuSamplerHandle at bindless set {binding.Set}, slot {explicitSamplerSlot}.");
     }
 
     private void InvalidatePersistentBindlessView(ulong imageView)
     {
-        if (imageView == 0) return;
-        foreach (var gp in _resources.GraphicsPipelines.Values)
+        if (imageView == 0 || !_bindlessSetsByView.Remove(imageView, out var sets))
         {
-            foreach (var pbs in gp.PersistentBindlessSets) pbs?.InvalidateImageView(imageView);
+            return;
         }
-        foreach (var cp in _resources.ComputePipelines.Values)
+        foreach (var pbs in sets)
         {
-            foreach (var pbs in cp.PersistentBindlessSets) pbs?.InvalidateImageView(imageView);
+            pbs.InvalidateImageView(
+                imageView,
+                onViewRemoved: null,
+                onBufferRemoved: buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, pbs),
+                onSamplerRemoved: samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs));
         }
     }
 
     private void InvalidatePersistentBindlessBuffer(ulong buffer)
     {
-        if (buffer == 0) return;
-        foreach (var gp in _resources.GraphicsPipelines.Values)
+        if (buffer == 0 || !_bindlessSetsByBuffer.Remove(buffer, out var sets))
         {
-            foreach (var pbs in gp.PersistentBindlessSets) pbs?.InvalidateBuffer(buffer);
+            return;
         }
-        foreach (var cp in _resources.ComputePipelines.Values)
+        foreach (var pbs in sets)
         {
-            foreach (var pbs in cp.PersistentBindlessSets) pbs?.InvalidateBuffer(buffer);
+            pbs.InvalidateBuffer(
+                buffer,
+                onViewRemoved: view => RemoveSetFromIndex(_bindlessSetsByView, view, pbs),
+                onBufferRemoved: null,
+                onSamplerRemoved: samp => RemoveSetFromIndex(_bindlessSetsBySampler, samp, pbs));
+        }
+    }
+
+    private void InvalidatePersistentBindlessSampler(ulong sampler)
+    {
+        if (sampler == 0 || !_bindlessSetsBySampler.Remove(sampler, out var sets))
+        {
+            return;
+        }
+        foreach (var pbs in sets)
+        {
+            pbs.InvalidateSampler(
+                sampler,
+                onViewRemoved: view => RemoveSetFromIndex(_bindlessSetsByView, view, pbs),
+                onBufferRemoved: buf => RemoveSetFromIndex(_bindlessSetsByBuffer, buf, pbs),
+                onSamplerRemoved: null);
         }
     }
 }

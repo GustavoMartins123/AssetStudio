@@ -68,12 +68,28 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void FlushSharedTextureForFenceConsumer(GpuTextureHandle handle)
     {
-        WaitForCompute();
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
-        if (!_disposed && handle.IsValid && _resources.Textures.TryGetValue(handle.Id, out var tex) && tex.ExportedImage != null)
+        if (_disposed || !handle.IsValid || !_resources.Textures.TryGetValue(handle.Id, out var tex))
         {
-            var exp = tex.ExportedImage;
+            return;
+        }
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
+        MaterializePendingClear(tex);
+        var exp = tex.ExportedImage;
+        bool needBatchFlush = _batch.IsOpen && (tex.LastUsedInBatchSeq == _batch.Sequence || (exp != null && exp.ExternalWaitBatch == _batch.Sequence));
+        if (needBatchFlush)
+        {
+            FlushPendingCommands();
+        }
+        _context.WaitForBatchSequence(tex.LastUsedInBatchSeq);
+        if (exp != null)
+        {
+            if (exp.ExternalWaitBatch != 0)
+            {
+                _context.WaitForCoveringBatchSequence(exp.ExternalWaitBatch);
+            }
             if (exp.RenderFinishedSemaphorePendingWait)
             {
                 EnqueuePresentationWait(exp, exp.RenderFinishedSemaphore);
@@ -87,7 +103,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void EnqueuePresentationWait(VulkanExportedImageResource image, ulong semaphore)
     {
-        _context.EnqueueSemaphoreWait(semaphore);
+        _context.EnqueueSemaphoreWait(semaphore, _batch.Sequence);
         image.ExternalWaitBatch = _batch.Sequence;
     }
 
@@ -129,7 +145,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
             ?? throw new InvalidOperationException("The Vulkan present texture is not exportable.");
         if (exp.CanUseExternalSemaphoreSync && exp.RenderFinishedSemaphorePendingWait)
             throw new InvalidOperationException("The previous Vulkan presentation is still pending.");
-        WaitForCompute();
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence) || AnyPendingClearUsedByCompute())
+        {
+            WaitForCompute();
+        }
         MaterializeAllPendingClears();
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();

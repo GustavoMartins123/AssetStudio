@@ -1,77 +1,237 @@
 using System;
 using System.Collections.Generic;
-using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal readonly record struct PersistentDescriptorSlot(bool Valid, bool IsBuffer, ulong HandleA, ulong HandleB, ulong Extra, bool HadPriorBinding = false);
 
-internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount, bool usesUpdateAfterBind, bool hasBuffers)
+internal sealed class PersistentBindlessSet(ulong pool, ulong set, int slotCount, bool usesUpdateAfterBind, bool hasBuffers, int setIndex = 0)
 {
+    private readonly PersistentDescriptorSlot[] _slots = new PersistentDescriptorSlot[slotCount];
+    private readonly Dictionary<ulong, List<int>> _viewSlots = new();
+    private readonly Dictionary<ulong, List<int>> _bufferSlots = new();
+    private readonly Dictionary<ulong, List<int>> _samplerSlots = new();
+    private readonly List<int> _invalidateScratch = new();
+
     public ulong Pool { get; } = pool;
     public ulong Set { get; } = set;
+    public int SetIndex { get; } = setIndex;
     public bool UsesUpdateAfterBind { get; } = usesUpdateAfterBind;
     public bool HasBuffers { get; } = hasBuffers;
-    public PersistentDescriptorSlot[] Slots { get; } = new PersistentDescriptorSlot[slotCount];
     public ulong LastUsedInBatchSeq { get; set; }
     public ulong ValidatedGeneration { get; set; }
+    public ulong ValidatedUnpackedBufferGen { get; set; }
+    public ulong ValidatedUnpackedTextureGen { get; set; }
+    public ulong ValidatedUnpackedSamplerGen { get; set; }
+    public byte UnpackedFallbackMask { get; set; }
     public List<VkTextureResource> CachedSampledTextures { get; } = new();
     public List<VkTextureResource> CachedStorageTextures { get; } = new();
 
-    public void InvalidateImageView(ulong imageView)
+    internal ref readonly PersistentDescriptorSlot GetSlot(int index) => ref _slots[index];
+
+    internal bool HasImageView(ulong imageView) => _viewSlots.ContainsKey(imageView);
+    internal bool HasBuffer(ulong buffer) => _bufferSlots.ContainsKey(buffer);
+    internal bool HasSampler(ulong sampler) => _samplerSlots.ContainsKey(sampler);
+
+    internal void SetSlot(
+        int index,
+        PersistentDescriptorSlot value,
+        Action<ulong>? onViewRemoved = null,
+        Action<ulong>? onBufferRemoved = null,
+        Action<ulong>? onSamplerRemoved = null)
     {
-        bool changed = false;
-        for (int i = 0; i < Slots.Length; i++)
+        var previous = _slots[index];
+        if (previous.Valid)
         {
-            if (Slots[i].Valid && !Slots[i].IsBuffer && Slots[i].HandleA == imageView)
-            {
-                Slots[i] = new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true);
-                changed = true;
-            }
+            UnindexSlot(previous, index, onViewRemoved, onBufferRemoved, onSamplerRemoved);
         }
-        if (changed)
+        _slots[index] = value;
+        if (value.Valid)
         {
-            ValidatedGeneration = 0;
-            CachedSampledTextures.Clear();
-            CachedStorageTextures.Clear();
+            IndexSlot(value, index);
         }
     }
 
-    public void InvalidateBuffer(ulong buffer)
+    internal void UnregisterAllHandles(
+        Action<ulong> onViewRemoved,
+        Action<ulong> onBufferRemoved,
+        Action<ulong> onSamplerRemoved)
     {
-        bool changed = false;
-        for (int i = 0; i < Slots.Length; i++)
+        foreach (ulong view in _viewSlots.Keys)
         {
-            if (Slots[i].Valid && Slots[i].IsBuffer && Slots[i].HandleA == buffer)
-            {
-                Slots[i] = new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true);
-                changed = true;
-            }
+            onViewRemoved(view);
         }
-        if (changed)
+        foreach (ulong buffer in _bufferSlots.Keys)
         {
-            ValidatedGeneration = 0;
-            CachedSampledTextures.Clear();
-            CachedStorageTextures.Clear();
+            onBufferRemoved(buffer);
+        }
+        foreach (ulong sampler in _samplerSlots.Keys)
+        {
+            onSamplerRemoved(sampler);
+        }
+        _viewSlots.Clear();
+        _bufferSlots.Clear();
+        _samplerSlots.Clear();
+    }
+
+    public void InvalidateImageView(
+        ulong imageView,
+        Action<ulong>? onViewRemoved = null,
+        Action<ulong>? onBufferRemoved = null,
+        Action<ulong>? onSamplerRemoved = null)
+    {
+        if (!_viewSlots.TryGetValue(imageView, out var indices))
+        {
+            return;
+        }
+        _invalidateScratch.Clear();
+        _invalidateScratch.AddRange(indices);
+        for (int i = 0; i < _invalidateScratch.Count; i++)
+        {
+            int slotIdx = _invalidateScratch[i];
+            SetSlot(
+                slotIdx,
+                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true),
+                onViewRemoved,
+                onBufferRemoved,
+                onSamplerRemoved);
+        }
+        _invalidateScratch.Clear();
+        MarkInvalidated();
+    }
+
+    public void InvalidateBuffer(
+        ulong buffer,
+        Action<ulong>? onViewRemoved = null,
+        Action<ulong>? onBufferRemoved = null,
+        Action<ulong>? onSamplerRemoved = null)
+    {
+        if (!_bufferSlots.TryGetValue(buffer, out var indices))
+        {
+            return;
+        }
+        _invalidateScratch.Clear();
+        _invalidateScratch.AddRange(indices);
+        for (int i = 0; i < _invalidateScratch.Count; i++)
+        {
+            int slotIdx = _invalidateScratch[i];
+            SetSlot(
+                slotIdx,
+                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true),
+                onViewRemoved,
+                onBufferRemoved,
+                onSamplerRemoved);
+        }
+        _invalidateScratch.Clear();
+        MarkInvalidated();
+    }
+
+    public void InvalidateSampler(
+        ulong sampler,
+        Action<ulong>? onViewRemoved = null,
+        Action<ulong>? onBufferRemoved = null,
+        Action<ulong>? onSamplerRemoved = null)
+    {
+        if (!_samplerSlots.TryGetValue(sampler, out var indices))
+        {
+            return;
+        }
+        _invalidateScratch.Clear();
+        _invalidateScratch.AddRange(indices);
+        for (int i = 0; i < _invalidateScratch.Count; i++)
+        {
+            int slotIdx = _invalidateScratch[i];
+            SetSlot(
+                slotIdx,
+                new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true),
+                onViewRemoved,
+                onBufferRemoved,
+                onSamplerRemoved);
+        }
+        _invalidateScratch.Clear();
+        MarkInvalidated();
+    }
+
+    private void MarkInvalidated()
+    {
+        ValidatedGeneration = 0;
+        ValidatedUnpackedBufferGen = 0;
+        ValidatedUnpackedTextureGen = 0;
+        ValidatedUnpackedSamplerGen = 0;
+        CachedSampledTextures.Clear();
+        CachedStorageTextures.Clear();
+    }
+
+    private void IndexSlot(PersistentDescriptorSlot slot, int index)
+    {
+        if (slot.IsBuffer)
+        {
+            if (slot.HandleA != 0) AddIndex(_bufferSlots, slot.HandleA, index);
+            return;
+        }
+        if (slot.HandleA != 0) AddIndex(_viewSlots, slot.HandleA, index);
+        if (slot.HandleB != 0) AddIndex(_samplerSlots, slot.HandleB, index);
+    }
+
+    private void UnindexSlot(
+        PersistentDescriptorSlot slot,
+        int index,
+        Action<ulong>? onViewRemoved,
+        Action<ulong>? onBufferRemoved,
+        Action<ulong>? onSamplerRemoved)
+    {
+        if (slot.IsBuffer)
+        {
+            if (slot.HandleA != 0 && RemoveIndex(_bufferSlots, slot.HandleA, index))
+            {
+                onBufferRemoved?.Invoke(slot.HandleA);
+            }
+            return;
+        }
+        if (slot.HandleA != 0 && RemoveIndex(_viewSlots, slot.HandleA, index))
+        {
+            onViewRemoved?.Invoke(slot.HandleA);
+        }
+        if (slot.HandleB != 0 && RemoveIndex(_samplerSlots, slot.HandleB, index))
+        {
+            onSamplerRemoved?.Invoke(slot.HandleB);
         }
     }
 
-    public void InvalidateSampler(ulong sampler)
+    private static void AddIndex(Dictionary<ulong, List<int>> map, ulong key, int slotIndex)
     {
-        bool changed = false;
-        for (int i = 0; i < Slots.Length; i++)
+        if (!map.TryGetValue(key, out var list))
         {
-            if (Slots[i].Valid && !Slots[i].IsBuffer && Slots[i].HandleB == sampler)
+            list = new List<int>(1);
+            map[key] = list;
+        }
+        list.Add(slotIndex);
+    }
+
+    private static bool RemoveIndex(Dictionary<ulong, List<int>> map, ulong key, int slotIndex)
+    {
+        if (!map.TryGetValue(key, out var list))
+        {
+            return false;
+        }
+        int lastIdx = list.Count - 1;
+        for (int i = lastIdx; i >= 0; i--)
+        {
+            if (list[i] == slotIndex)
             {
-                Slots[i] = new PersistentDescriptorSlot(false, false, 0, 0, 0, HadPriorBinding: true);
-                changed = true;
+                if (i != lastIdx)
+                {
+                    list[i] = list[lastIdx];
+                }
+                list.RemoveAt(lastIdx);
+                break;
             }
         }
-        if (changed)
+        if (list.Count == 0)
         {
-            ValidatedGeneration = 0;
-            CachedSampledTextures.Clear();
-            CachedStorageTextures.Clear();
+            map.Remove(key);
+            return true;
         }
+        return false;
     }
 }

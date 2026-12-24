@@ -171,15 +171,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
             // the active (VkBuffer, offset) binding — ZERO FlushPendingCommands, ZERO EndActiveRenderPass, ZERO barrier!
             if (res.MappedPtr != null && (usedInOpenBatch || usedInInFlightBatch))
             {
-                ulong sliceBytes = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
-                    ? res.AllocatedSize
-                    : (ulong)data.Length;
+                ulong rawBytes = (ulong)data.Length;
+                bool preserveFullCapacity = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource;
+                ulong sliceBytes = preserveFullCapacity ? res.AllocatedSize : rawBytes;
                 ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
                 var ringSlice = _uploads.Allocate(sliceBytes, align);
                 data.CopyTo(new Span<byte>(ringSlice.MappedPtr, data.Length));
-                if (res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize)
+                if (res.Kind == PreviewBufferKind.Constant && rawBytes < sliceBytes)
                 {
-                    ClearNativeBytes((byte*)ringSlice.MappedPtr + data.Length, res.AllocatedSize - (ulong)data.Length);
+                    ClearNativeBytes((byte*)ringSlice.MappedPtr + rawBytes, sliceBytes - rawBytes);
                 }
 
                 res.RingActiveSlot = ringSlice.Slot;
@@ -187,11 +187,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 res.RingActiveOffset = ringSlice.Offset;
                 res.RingMappedPtr = ringSlice.MappedPtr;
                 res.RingDataBytes = (long)Math.Min(sliceBytes, (ulong)long.MaxValue);
-                long nextByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+                res.ByteSize = preserveFullCapacity
                     ? (long)Math.Min(res.AllocatedSize, (ulong)long.MaxValue)
                     : data.Length;
-                res.ByteSize = nextByteSize;
-                _bindingGeneration++;
+                MarkBufferSetsDirty();
                 return;
             }
 
@@ -228,7 +227,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 if (res.ByteSize != devNextByteSize)
                 {
                     res.ByteSize = devNextByteSize;
-                    _bindingGeneration++;
+                    MarkBufferSetsDirty();
                 }
                 return;
             }
@@ -253,7 +252,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (hadRing || res.ByteSize != updatedByteSize)
             {
                 res.ByteSize = updatedByteSize;
-                _bindingGeneration++;
+                MarkBufferSetsDirty();
             }
 
             if (res.Mutable &&
@@ -397,8 +396,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.RingMappedPtr = null;
         res.RingDataBytes = 0;
         res.WasMappedDirectly = false;
-        _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        MarkBufferSetsDirty();
     }
 
     private (long ReclaimedBytes, int ReleasedCount) TrimIdleDynamicBufferResources(bool aggressive, bool allowShrinkReallocation)
@@ -519,8 +517,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         res.RingMappedPtr = null;
         res.RingDataBytes = 0;
         res.WasMappedDirectly = false;
-        _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        MarkBufferSetsDirty();
     }
 
     private static void ClearNativeBytes(void* destination, ulong byteCount)
@@ -634,13 +631,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             if (inUse || res.RingActiveBuffer != 0)
             {
-                // A discard writes the base allocation even when compute was reading an upload slice.
+                // Do not drop an active upload-ring slice while pending async compute is still reading it.
+                if (res.RingActiveBuffer != 0 && res.IsReadByCompute(res.RingActiveBuffer, pendingCompute))
+                {
+                    WaitForCompute();
+                }
                 res.RingActiveSlot = -1;
                 res.RingActiveBuffer = 0;
                 res.RingActiveOffset = 0;
                 res.RingMappedPtr = null;
                 res.RingDataBytes = 0;
-                _bindingGeneration++;
+                MarkBufferSetsDirty();
             }
         }
         return (nint)res.MappedPtr;
@@ -742,7 +743,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (value.ComputeBuffer == handle) _boundStructuredBuffers.Remove(key);
         InvalidatePersistentBindlessBuffer(res.Buffer);
         _retirement.RetireBuffer(res.Buffer, res.Allocation, res.LastUsedInBatchSeq);
-        _bindingGeneration++;
+        MarkBufferSetsDirty();
     }
 
     public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride)
@@ -841,8 +842,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         InvalidatePersistentBindlessBuffer(append.CounterBuffer);
         InvalidatePersistentBindlessBuffer(append.DataBuffer);
-        _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        MarkBufferSetsDirty();
 
         // The counter and data store are recorded and consumed as a pair. Both belong
         // to the same fence, including the initial vkCmdFillBuffer before the first draw.
@@ -852,12 +852,18 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     internal byte[] ReadComputeBuffer(GpuComputeBufferHandle handle)
     {
-        WaitForCompute();
         var res = _resources.GetComputeBuffer(handle);
+        if (res.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         if (res.MappedPtr != null)
         {
-            FlushPendingCommands();
-            _context.WaitAllInFlightSubmits();
+            if (_batch.IsOpen && res.LastUsedInBatchSeq == _batch.Sequence)
+            {
+                FlushPendingCommands();
+            }
+            _context.WaitForBatchSequence(res.LastUsedInBatchSeq);
             var direct = new byte[res.ByteSize];
             new ReadOnlySpan<byte>(res.MappedPtr, res.ByteSize).CopyTo(direct);
             return direct;
@@ -937,7 +943,6 @@ internal sealed unsafe partial class VulkanPreviewDevice
         }
 
         RetireBufferBackings(resource);
-        _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        MarkBufferSetsDirty();
     }
 }

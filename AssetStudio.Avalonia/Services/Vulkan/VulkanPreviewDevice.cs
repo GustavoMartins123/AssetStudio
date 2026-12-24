@@ -82,7 +82,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _batch = new VulkanCommandBatch(_context);
         _compute = new VulkanComputeSubmission(_context);
         _barriers = new VulkanImageBarriers(_dev);
-        _retirement = new VulkanResourceRetirement(_context, _batch);
+        _retirement = new VulkanResourceRetirement(_context, _batch)
+        {
+            OnFreeBindlessSet = UnregisterPersistentBindlessSet
+        };
         _targets = new VulkanRenderTargetCache(_context, _retirement);
         _formats = new VulkanTextureFormats(_caps);
         _uploads = new VulkanUploadRing(_context, _retirement);
@@ -305,21 +308,24 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     var currentSlot = slot;
                     RunCleanup(() => ReleaseReadbackSlot(currentSlot));
                 }
-                foreach (var recorders in _recordersBySlot)
+                foreach (var pool in _recorderPoolsBySlot)
                 {
-                    if (recorders == null) continue;
-                    foreach (var recorder in recorders)
+                    foreach (var recorders in pool.Batches)
                     {
-                        var currentRecorder = recorder;
-                        RunCleanup(currentRecorder.ReleaseAfterDeviceIdle);
+                        foreach (var recorder in recorders)
+                        {
+                            var currentRecorder = recorder;
+                            RunCleanup(currentRecorder.ReleaseAfterDeviceIdle);
+                        }
                     }
+                    pool.Batches.Clear();
                 }
                 RunCleanup(() => _retirement.Drain(forceAll: true));
                 _texturesWithPendingClear.Clear();
                 RunCleanup(_uploads.Release);
-                foreach (var texture in _deferredDestroyTextures)
+                foreach (var entry in _deferredDestroyTextures)
                 {
-                    var currentTexture = texture;
+                    var currentTexture = entry.Texture;
                     RunCleanup(() => _retirement.DestroyTextureResource(currentTexture));
                 }
                 _deferredDestroyTextures.Clear();

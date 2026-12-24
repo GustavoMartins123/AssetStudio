@@ -12,6 +12,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var src = _resources.GetTexture(source);
         var dst = _resources.GetTexture(destination);
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (src.IsUsedByCompute(pendingCompute) || dst.IsUsedByCompute(pendingCompute))
+        {
+            WaitForCompute();
+        }
         MaterializePendingClear(src);
         if (dst.HasPendingColorClear)
         {
@@ -120,6 +125,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var src = _resources.GetTexture(source);
         var dst = _resources.GetTexture(destination);
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (src.IsUsedByCompute(pendingCompute) || dst.IsUsedByCompute(pendingCompute))
+        {
+            WaitForCompute();
+        }
         MaterializePendingClear(src);
         MaterializePendingClear(dst);
         CopyOrBlitImageRegion(src, (uint)sourceMip, (uint)sourceSlice, dst, (uint)destinationMip, (uint)destinationSlice, 1u);
@@ -137,6 +147,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Buffer copy region exceeds buffer bounds.");
         }
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (src.IsUsedByCompute(pendingCompute) || IsBufferUsedByCompute(dst, pendingCompute))
+        {
+            WaitForCompute();
+        }
         // Clear any transient ring redirection on destination buffer so subsequent reads see the GPU-copied base buffer.
         if (dst.RingActiveBuffer != 0)
         {
@@ -145,7 +160,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             dst.RingActiveOffset = 0;
             dst.RingMappedPtr = null;
             dst.RingDataBytes = 0;
-            _bindingGeneration++;
+            MarkBufferSetsDirty();
         }
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
@@ -278,6 +293,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
     {
         var tex = _resources.GetTexture(source);
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         MaterializePendingClear(tex);
         int outputBytes = checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
         if (width <= 0 || height <= 0 || width > tex.Desc.Width || height > tex.Desc.Height)

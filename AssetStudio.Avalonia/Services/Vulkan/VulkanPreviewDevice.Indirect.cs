@@ -84,6 +84,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void RecordIndirectBufferCopyUpload(IndirectBuffer args, ulong dstOffset, ReadOnlySpan<byte> bytes, bool noOverwrite)
     {
+        if (args.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         var stage = _uploads.Allocate((ulong)bytes.Length, 16UL);
         bytes.CopyTo(new Span<byte>(stage.MappedPtr, bytes.Length));
 
@@ -143,7 +147,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (value.IndirectBuffer == handle) _boundStructuredBuffers.Remove(key);
         InvalidatePersistentBindlessBuffer(args.Buffer);
         _retirement.RetireBuffer(args.Buffer, args.Allocation, args.LastUsedInBatchSeq);
-        _bindingGeneration++;
+        MarkBufferSetsDirty();
     }
 
     public void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset) =>

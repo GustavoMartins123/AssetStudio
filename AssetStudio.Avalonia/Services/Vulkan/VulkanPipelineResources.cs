@@ -79,4 +79,16 @@ internal sealed class VkComputePipelineResource(
     public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
     public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
     public ulong Pipeline { get; internal set; } = pipeline;
+    private ulong _computeUseSequence;
+
+    internal void RecordComputeUse(ulong computeSequence)
+    {
+        if (computeSequence != 0)
+        {
+            _computeUseSequence = computeSequence;
+        }
+    }
+
+    internal bool IsUsedByCompute(ulong pendingSequence) =>
+        pendingSequence != 0 && _computeUseSequence == pendingSequence;
 }

@@ -1,18 +1,51 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
-internal readonly record struct BatchDescriptorKey(ulong SetLayout, ulong SignatureHash, int ElementCount);
+internal readonly struct BatchDescriptorKey(ulong setLayout, ulong signatureHash, int elementCount, int arenaOffset)
+{
+    internal readonly ulong SetLayout = setLayout;
+    internal readonly ulong SignatureHash = signatureHash;
+    internal readonly int ElementCount = elementCount;
+    internal readonly int ArenaOffset = arenaOffset;
+}
 
 /// <summary>One primary recording and its transient descriptor identities. Advance only after submission succeeds.</summary>
 internal sealed unsafe class VulkanCommandBatch(VulkanContext context)
 {
+    private readonly BatchDescriptorKeyComparer _descriptorCache = new();
+
     internal nint Command { get; private set; }
     internal bool IsOpen => Command != 0;
     internal ulong Sequence { get; private set; } = 1;
-    internal readonly Dictionary<BatchDescriptorKey, ulong> DescriptorCache = new();
+
+    internal bool TryGetCachedDescriptorSet(ulong setLayout, ulong signatureHash, List<ulong> elements, out ulong set)
+    {
+        var probe = new BatchDescriptorKey(setLayout, signatureHash, elements.Count, arenaOffset: -1);
+        _descriptorCache.ProbeScratch = elements;
+        try
+        {
+            return _descriptorCache.Map.TryGetValue(probe, out set);
+        }
+        finally
+        {
+            _descriptorCache.ProbeScratch = null;
+        }
+    }
+
+    internal void CacheDescriptorSet(ulong setLayout, ulong signatureHash, List<ulong> elements, ulong set)
+    {
+        int offset = _descriptorCache.Arena.Count;
+        if (elements.Count > 0)
+        {
+            _descriptorCache.Arena.AddRange(CollectionsMarshal.AsSpan(elements));
+        }
+        var key = new BatchDescriptorKey(setLayout, signatureHash, elements.Count, offset);
+        _descriptorCache.Map[key] = set;
+    }
 
     internal nint Begin()
     {
@@ -57,6 +90,44 @@ internal sealed unsafe class VulkanCommandBatch(VulkanContext context)
     private void Close()
     {
         Command = 0;
-        DescriptorCache.Clear();
+        _descriptorCache.Map.Clear();
+        _descriptorCache.Arena.Clear();
+    }
+
+    private sealed class BatchDescriptorKeyComparer : IEqualityComparer<BatchDescriptorKey>
+    {
+        internal readonly List<ulong> Arena = new(256);
+        internal readonly Dictionary<BatchDescriptorKey, ulong> Map;
+        internal List<ulong>? ProbeScratch;
+
+        internal BatchDescriptorKeyComparer()
+        {
+            Map = new Dictionary<BatchDescriptorKey, ulong>(this);
+        }
+
+        public bool Equals(BatchDescriptorKey x, BatchDescriptorKey y)
+        {
+            if (x.SetLayout != y.SetLayout ||
+                x.SignatureHash != y.SignatureHash ||
+                x.ElementCount != y.ElementCount)
+            {
+                return false;
+            }
+            if (x.ElementCount == 0)
+            {
+                return true;
+            }
+            ReadOnlySpan<ulong> spanX = ResolveSpan(x);
+            ReadOnlySpan<ulong> spanY = ResolveSpan(y);
+            return spanX.SequenceEqual(spanY);
+        }
+
+        public int GetHashCode(BatchDescriptorKey key) =>
+            HashCode.Combine(key.SetLayout, key.SignatureHash, key.ElementCount);
+
+        private ReadOnlySpan<ulong> ResolveSpan(BatchDescriptorKey key) =>
+            key.ArenaOffset < 0
+                ? CollectionsMarshal.AsSpan(ProbeScratch!).Slice(0, key.ElementCount)
+                : CollectionsMarshal.AsSpan(Arena).Slice(key.ArenaOffset, key.ElementCount);
     }
 }

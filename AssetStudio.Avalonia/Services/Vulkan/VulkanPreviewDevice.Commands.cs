@@ -1,19 +1,15 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
-    private readonly List<VkTextureResource> _deferredDestroyTextures = new();
+    private readonly record struct DeferredDestroyTexture(VkTextureResource Texture, ulong TargetBatchSeq);
+    private readonly List<DeferredDestroyTexture> _deferredDestroyTextures = new();
 
-    private nint EnsureBatchRecording()
-    {
-        if (!_batch.IsOpen) WaitForCompute();
-        return _batch.Begin();
-    }
+    private nint EnsureBatchRecording() => _batch.Begin();
 
     private void EndActiveRenderPass()
     {
@@ -32,6 +28,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
     internal void FlushPendingCommands() => SubmitPendingCommands(waitForCompletion: true);
 
     internal void SubmitOffscreenFrame() => SubmitPendingCommands(waitForCompletion: false);
+
+    internal bool IsBatchOpen => _batch.IsOpen;
+    internal ulong CurrentBatchSequence => _batch.Sequence;
 
     internal long AllocatedMemoryBytes => _disposed ? 0L : _context.AllocatedMemoryBytes;
 
@@ -85,7 +84,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         for (int i = 0; i < _deferredDestroyTextures.Count; i++)
         {
             var dt = _deferredDestroyTextures[i];
-            bool coveredByCurrentUnfencedWait = dt.ExportedImage is { } exp && exp.ExternalWaitBatch == _batch.Sequence;
+            bool coveredByCurrentUnfencedWait = dt.Texture.ExportedImage is { } exp && exp.ExternalWaitBatch == _batch.Sequence;
             if (coveredByCurrentUnfencedWait)
             {
                 _deferredDestroyTextures[write++] = dt;
@@ -95,8 +94,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _retirement.Enqueue(new DeferredDestroyEntry
                 {
                     Kind = DeferredDestroyKind.Texture,
-                    LastUsedBatchSeq = Math.Max(dt.LastUsedInBatchSeq, dt.ExportedImage?.ExternalWaitBatch ?? 0UL),
-                    Texture = dt
+                    LastUsedBatchSeq = Math.Max(dt.TargetBatchSeq, dt.Texture.ExportedImage?.ExternalWaitBatch ?? 0UL),
+                    Texture = dt.Texture
                 });
             }
         }
@@ -220,6 +219,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private void PersistRingBackedBuffersForSlot(int completedSlot)
     {
         ulong pendingCompute = _compute.PendingBufferSequence;
+        bool anyChanged = false;
         foreach (var buf in _resources.Buffers.Values)
         {
             if (buf.RingActiveSlot == completedSlot && buf.RingActiveBuffer != 0)
@@ -232,14 +232,26 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 {
                     ulong copyLen = Math.Min((ulong)buf.RingDataBytes, buf.AllocatedSize);
                     Buffer.MemoryCopy(buf.RingMappedPtr, buf.MappedPtr, buf.AllocatedSize, copyLen);
+                    if (buf.Kind == PreviewBufferKind.Constant && copyLen < buf.AllocatedSize)
+                    {
+                        ClearNativeBytes((byte*)buf.MappedPtr + copyLen, buf.AllocatedSize - copyLen);
+                    }
+                    if (buf.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource)
+                    {
+                        buf.ByteSize = (long)Math.Min(buf.AllocatedSize, (ulong)long.MaxValue);
+                    }
                 }
                 buf.RingActiveSlot = -1;
                 buf.RingActiveBuffer = 0;
                 buf.RingActiveOffset = 0;
                 buf.RingMappedPtr = null;
                 buf.RingDataBytes = 0;
-                _bindingGeneration++;
+                anyChanged = true;
             }
+        }
+        if (anyChanged)
+        {
+            MarkBufferSetsDirty();
         }
     }
 
@@ -285,8 +297,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _retirement.Enqueue(new DeferredDestroyEntry
                 {
                     Kind = DeferredDestroyKind.Texture,
-                    LastUsedBatchSeq = _batch.Sequence,
-                    Texture = dt
+                    LastUsedBatchSeq = Math.Max(_batch.Sequence, dt.TargetBatchSeq),
+                    Texture = dt.Texture
                 });
             }
             _deferredDestroyTextures.Clear();
@@ -300,16 +312,44 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         WaitForCompute();
         FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
         if (_deferredDestroyTextures.Count > 0)
         {
-            _context.WaitQueueIdle();
+            int write = 0;
             for (int i = 0; i < _deferredDestroyTextures.Count; i++)
             {
-                _retirement.DestroyTextureResource(_deferredDestroyTextures[i]);
+                var entry = _deferredDestroyTextures[i];
+                ulong targetSeq = entry.TargetBatchSeq;
+                if (targetSeq != 0)
+                {
+                    _context.WaitForCoveringBatchSequence(targetSeq);
+                }
+                else if (_context.HasPendingUnfencedWait)
+                {
+                    _context.WaitQueueIdle();
+                }
+                bool stillPending = targetSeq != 0
+                    ? _context.IsBatchSeqInFlight(targetSeq) || (_batch.IsOpen && targetSeq == _batch.Sequence)
+                    : _context.HasPendingUnfencedWait;
+                if (!stillPending)
+                {
+                    _retirement.DestroyTextureResource(entry.Texture);
+                }
+                else
+                {
+                    _deferredDestroyTextures[write++] = entry;
+                }
             }
-            _deferredDestroyTextures.Clear();
+            if (write < _deferredDestroyTextures.Count)
+            {
+                _deferredDestroyTextures.RemoveRange(write, _deferredDestroyTextures.Count - write);
+            }
         }
-        _retirement.Drain(forceAll: true);
+        _context.PollCompletedSlots();
+        _retirement.WaitForPendingBatchSequences();
+        _retirement.Drain(forceAll: false);
+        if (_context.HasPendingUnfencedWait)
+        {
+            _context.WaitForCoveringBatchSequence(_context.UnfencedWaitBatchSeq);
+        }
     }
 }

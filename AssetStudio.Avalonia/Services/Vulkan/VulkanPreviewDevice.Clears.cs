@@ -119,8 +119,29 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ExecuteImmediateColorClear(tex, color, arraySlice, mipLevel, clearAllMips);
     }
 
+    private bool AnyPendingClearUsedByCompute()
+    {
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (pendingCompute == 0 || _texturesWithPendingClear.Count == 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < _texturesWithPendingClear.Count; i++)
+        {
+            if (_texturesWithPendingClear[i].IsUsedByCompute(pendingCompute))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void ExecuteImmediateColorClear(VkTextureResource tex, NumericsVector4 color, int arraySlice, int mipLevel, bool clearAllMips)
     {
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         var clearVal = new VkClearColorValue
         {
             Float0 = color.X,
@@ -162,6 +183,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void ClearMsaaColorTarget(VkTextureResource tex, NumericsVector4 color)
     {
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         Span<uint> fmts = [tex.Format.VkFormat];
         ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
             fmts,
@@ -234,6 +259,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void ExecuteImmediateDepthClear(VkTextureResource tex, float value, bool clearStencil)
     {
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         uint aspect = clearStencil ? tex.Format.AspectMask : VK_IMAGE_ASPECT_DEPTH_BIT;
         var clearVal = new VkClearDepthStencilValue { Depth = value, Stencil = 0 };
         var range = new VkImageSubresourceRange
@@ -270,6 +299,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     private void ClearMsaaDepthTarget(VkTextureResource tex, float value)
     {
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
             [],
             tex.Format.VkFormat,
@@ -307,6 +340,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
     private void ClearBackgroundTiles(GpuTextureHandle colorTarget, int size)
     {
         var tex = _resources.GetTexture(colorTarget);
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         MaterializePendingClear(tex);
         const int tiles = 8;
         int clampedWidth = Math.Min(size, tex.Desc.Width);
@@ -390,8 +427,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void ClearComputeOutput(GpuComputeBufferHandle buffer)
     {
-        WaitForCompute();
         var res = _resources.GetComputeBuffer(buffer);
+        if (res.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         if (res.LastUsedInBatchSeq == _batch.Sequence || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq))

@@ -40,6 +40,7 @@ internal sealed class VkTextureResource(
     public Dictionary<int, ulong>? SingleMipViews { get; set; }
     public GpuMemoryCategory? CategoryOverride { get; set; }
     public GpuMemoryCategory Category => CategoryOverride ?? InferCategory(Desc, ExportedImage != null);
+    internal int ComputeStorageBindCount;
     private ulong _computeUseSequence;
 
     internal void RecordDescriptorUse(ulong graphicsSequence, ulong computeSequence)
@@ -77,4 +78,20 @@ internal sealed class VkTextureResource(
     }
 }
 
-internal sealed record VkSamplerResource(ulong Sampler, PreviewSamplerDesc Desc);
+internal sealed class VkSamplerResource(ulong sampler, PreviewSamplerDesc desc)
+{
+    public ulong Sampler { get; } = sampler;
+    public PreviewSamplerDesc Desc { get; } = desc;
+    private ulong _computeUseSequence;
+
+    internal void RecordComputeUse(ulong computeSequence)
+    {
+        if (computeSequence != 0)
+        {
+            _computeUseSequence = computeSequence;
+        }
+    }
+
+    internal bool IsUsedByCompute(ulong pendingSequence) =>
+        pendingSequence != 0 && _computeUseSequence == pendingSequence;
+}

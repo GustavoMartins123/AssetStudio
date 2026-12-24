@@ -593,6 +593,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || tex.ArrayLayers != 1 ||
             (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
             throw new InvalidOperationException("The Vulkan render target has no mip chain.");
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
 
         MaterializePendingClear(tex);
         nint cmd = EnsureBatchRecording();
@@ -628,8 +632,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
         ActiveProfiler?.RecordUpload(pixels.Length);
-        WaitForCompute();
         var tex = _resources.GetTexture(texture);
+        if (tex.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
         if (tex.HasPendingColorClear)
         {
             tex.HasPendingColorClear = false;
@@ -890,6 +897,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _boundComputeOutputMips.Remove(slot);
             }
         }
+        resource.ComputeStorageBindCount = 0;
 
         ulong retireSeq = resource.LastUsedInBatchSeq;
         _targets.InvalidateCachedFramebuffersForView(resource.AttachmentView, retireSeq);
@@ -937,7 +945,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             // A fence-less semaphore wait was submitted after the last fenced batch; defer
             // destruction until the next fenced batch completes (or explicit Flush/Dispose).
-            _deferredDestroyTextures.Add(resource);
+            _deferredDestroyTextures.Add(new DeferredDestroyTexture(resource, Math.Max(resource.LastUsedInBatchSeq, externalWait)));
         }
         else
         {
@@ -948,8 +956,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 Texture = resource
             });
         }
-        _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        MarkAllSetsDirty();
     }
 
     public void DestroyTexture(GpuTextureHandle handle)
@@ -977,14 +984,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
             if (export.ExternalWaitBatch == _batch.Sequence)
             {
-                _deferredDestroyTextures.Add(resource);
+                _deferredDestroyTextures.Add(new DeferredDestroyTexture(resource, Math.Max(retireSeq, export.ExternalWaitBatch)));
             }
             else
             {
                 ulong waitSeq = Math.Max(retireSeq, export.ExternalWaitBatch);
                 if (waitSeq > 0)
                 {
-                    _context.WaitForBatchSeqIfInFlight(waitSeq);
+                    _context.WaitForBatchSequence(waitSeq);
                 }
                 _retirement.DestroyTextureResource(resource);
             }
@@ -998,30 +1005,25 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 Texture = resource
             });
         }
-        _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        MarkAllSetsDirty();
     }
 
     public void DestroySampler(GpuSamplerHandle handle)
     {
-        WaitForCompute();
         if (_disposed || !handle.IsValid || !_resources.Samplers.Remove(handle.Id, out var resource))
         {
             return;
+        }
+        if (resource.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
         }
 
         foreach (var (key, value) in _boundSamplers)
         {
             if (value == handle) _boundSamplers.Remove(key);
         }
-        foreach (var gp in _resources.GraphicsPipelines.Values)
-        {
-            foreach (var pbs in gp.PersistentBindlessSets) pbs?.InvalidateSampler(resource.Sampler);
-        }
-        foreach (var cp in _resources.ComputePipelines.Values)
-        {
-            foreach (var pbs in cp.PersistentBindlessSets) pbs?.InvalidateSampler(resource.Sampler);
-        }
+        InvalidatePersistentBindlessSampler(resource.Sampler);
         if (resource.Sampler != 0)
         {
             _retirement.Enqueue(new DeferredDestroyEntry
@@ -1031,7 +1033,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 Handle = resource.Sampler
             });
         }
-        _bindingGeneration++;
+        MarkAllSetsDirty();
     }
 
     private ulong GetOrCreateSubresourceAttachmentView(VkTextureResource tex, int arraySlice, int mipSlice)

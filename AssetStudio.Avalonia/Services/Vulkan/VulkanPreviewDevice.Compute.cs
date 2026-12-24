@@ -51,7 +51,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 ref _descriptors.ScratchDynamicOffsets,
                 out int dynamicOffsetCount,
                 _descriptors.ScratchSampledTextures,
-                _descriptors.ScratchStorageTextures);
+                _descriptors.ScratchStorageTextures,
+                allowPerSetReuse: false,
+                out _);
 
             for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchSampledTextures[i]);
             for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchStorageTextures[i]);
@@ -122,6 +124,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (asynchronous)
             {
                 ulong computeSequence = _compute.BeginBufferTracking();
+                pipeline.RecordComputeUse(computeSequence);
                 Record(_compute.Begin());
                 CommitResolvedDescriptorUses(graphicsSequence: 0, computeSequence: computeSequence);
                 _compute.Submit();

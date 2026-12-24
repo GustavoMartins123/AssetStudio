@@ -92,7 +92,15 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
     private const int DRM_FORMAT_ABGR8888 = 0x34324241; // R8G8B8A8 in little-endian memory
     private const int DRM_FORMAT_ARGB8888 = 0x34325241; // B8G8R8A8 in little-endian memory
 
+    private sealed class SharedGlFence(nint handle, int refCount)
+    {
+        internal nint Handle = handle;
+        internal int RefCount = refCount;
+    }
+
+    private readonly record struct PendingGlSurfaceRetirement(VulkanGlImportedSurface Surface, SharedGlFence? Fence);
     private readonly Dictionary<long, VulkanGlImportedSurface> _surfaces = new();
+    private readonly List<PendingGlSurfaceRetirement> _retiredSurfaces = new();
     private readonly nint _eglDisplay;
     private readonly byte[][] _deviceUuids;
     private readonly byte[] _driverUuid;
@@ -400,6 +408,8 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             surface = existing;
             return true;
         }
+
+        DrainRetiredSurfaces(waitForAll: false);
 
         if (!TryMapGlInternalFormat(exportInfo.Format, out uint glInternalFormat))
         {
@@ -717,10 +727,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             _glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             _glBindTexture(GL_TEXTURE_2D, 0);
 
-            if (_glFinish != null)
-            {
-                _glFinish();
-            }
+            _glFlush();
 
             long key = exportInfo.GenerationId != 0 ? exportInfo.GenerationId : tex;
             var imported = new VulkanGlImportedSurface(
@@ -772,31 +779,23 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
 
     internal bool EndSample(VulkanGlImportedSurface surface, bool waitForGlCompletion = false)
     {
+        DrainRetiredSurfaces(waitForAll: false);
         if (surface.HasExternalSemaphores && _glSignalSemaphoreEXT != null)
         {
             uint tex = surface.GlTexture;
             uint dstLayout = GL_LAYOUT_COLOR_ATTACHMENT_EXT;
             _glSignalSemaphoreEXT(surface.GlCompleteSemaphore, 0, null, 1, &tex, &dstLayout);
             _glFlush();
-            if (waitForGlCompletion && _glFinish != null)
+            if (waitForGlCompletion)
             {
-                _glFinish();
+                WaitForGlFenceOrFinish();
             }
             return true;
         }
 
         if (waitForGlCompletion)
         {
-            if (_glFenceSync == null || _glClientWaitSync == null || _glDeleteSync == null)
-                throw new NotSupportedException("The OpenGL viewport requires sync objects.");
-            nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            if (sync == 0) throw new InvalidOperationException("OpenGL could not fence the viewport draw.");
-            uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
-            _glDeleteSync(sync);
-            if (status == GL_TIMEOUT_EXPIRED)
-                throw new TimeoutException("The OpenGL viewport did not finish drawing the shared texture.");
-            if (status is not (GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED))
-                throw new InvalidOperationException($"OpenGL viewport synchronization failed (0x{status:X}).");
+            WaitForGlFenceSyncRequired();
             return false;
         }
 
@@ -804,10 +803,113 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
         return false;
     }
 
+    private void WaitForGlFenceOrFinish()
+    {
+        if (_glFenceSync != null && _glClientWaitSync != null && _glDeleteSync != null)
+        {
+            nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (sync != 0)
+            {
+                uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
+                _glDeleteSync(sync);
+                if (status is GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED)
+                {
+                    return;
+                }
+            }
+        }
+        if (_glFinish != null)
+        {
+            _glFinish();
+        }
+    }
+
+    private void WaitForGlFenceSyncRequired()
+    {
+        if (_glFenceSync == null || _glClientWaitSync == null || _glDeleteSync == null)
+            throw new NotSupportedException("The OpenGL viewport requires sync objects.");
+        nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (sync == 0) throw new InvalidOperationException("OpenGL could not fence the viewport draw.");
+        uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
+        _glDeleteSync(sync);
+        if (status == GL_TIMEOUT_EXPIRED)
+            throw new TimeoutException("The OpenGL viewport did not finish drawing the shared texture.");
+        if (status is not (GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED))
+            throw new InvalidOperationException($"OpenGL viewport synchronization failed (0x{status:X}).");
+    }
+
+    private void DrainRetiredSurfaces(bool waitForAll)
+    {
+        if (_retiredSurfaces.Count == 0)
+        {
+            return;
+        }
+        int write = 0;
+        bool fallbackFinished = false;
+        for (int i = 0; i < _retiredSurfaces.Count; i++)
+        {
+            var entry = _retiredSurfaces[i];
+            var fence = entry.Fence;
+            if (fence == null || fence.Handle == 0 || _glClientWaitSync == null || _glDeleteSync == null)
+            {
+                if (waitForAll && !fallbackFinished && _glFinish != null)
+                {
+                    _glFinish();
+                    fallbackFinished = true;
+                }
+                DestroySurfaceResources(entry.Surface);
+                continue;
+            }
+            uint status = waitForAll
+                ? (fallbackFinished ? GL_ALREADY_SIGNALED : _glClientWaitSync(fence.Handle, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL))
+                : _glClientWaitSync(fence.Handle, 0u, 0UL);
+            if (status is not (GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED))
+            {
+                if (!waitForAll)
+                {
+                    _retiredSurfaces[write++] = entry;
+                    continue;
+                }
+                if (!fallbackFinished)
+                {
+                    if (_glFinish == null)
+                    {
+                        Logger.Warning("VulkanGlZeroCopyInterop.DrainRetiredSurfaces could not confirm GPU fence completion and glFinish is unavailable; retaining retired GL surface.");
+                        _retiredSurfaces[write++] = entry;
+                        continue;
+                    }
+                    _glFinish();
+                    fallbackFinished = true;
+                }
+            }
+            if (--fence.RefCount <= 0 && fence.Handle != 0)
+            {
+                _glDeleteSync(fence.Handle);
+                fence.Handle = 0;
+            }
+            DestroySurfaceResources(entry.Surface);
+        }
+        if (write < _retiredSurfaces.Count)
+        {
+            _retiredSurfaces.RemoveRange(write, _retiredSurfaces.Count - write);
+        }
+    }
+
     internal void EvictSurface(long generationId)
     {
+        DrainRetiredSurfaces(waitForAll: false);
         if (_surfaces.Remove(generationId, out var surface))
         {
+            if (_glFenceSync != null && _glClientWaitSync != null && _glDeleteSync != null)
+            {
+                nint fence = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                _glFlush();
+                if (fence != 0)
+                {
+                    _retiredSurfaces.Add(new PendingGlSurfaceRetirement(surface, new SharedGlFence(fence, 1)));
+                    return;
+                }
+            }
             if (_glFinish != null)
             {
                 _glFinish();
@@ -818,6 +920,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
 
     internal void EvictStaleSurfaces(int activeWidth, int activeHeight, long keepGenerationId = 0)
     {
+        DrainRetiredSurfaces(waitForAll: false);
         if (_surfaces.Count == 0)
         {
             return;
@@ -835,6 +938,29 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
 
         if (stale != null)
         {
+            if (_glFenceSync != null && _glClientWaitSync != null && _glDeleteSync != null)
+            {
+                nint fenceHandle = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                _glFlush();
+                if (fenceHandle != 0)
+                {
+                    var sharedFence = new SharedGlFence(fenceHandle, 0);
+                    for (int i = 0; i < stale.Count; i++)
+                    {
+                        if (_surfaces.Remove(stale[i], out var s))
+                        {
+                            sharedFence.RefCount++;
+                            _retiredSurfaces.Add(new PendingGlSurfaceRetirement(s, sharedFence));
+                        }
+                    }
+                    if (sharedFence.RefCount == 0)
+                    {
+                        _glDeleteSync(sharedFence.Handle);
+                        sharedFence.Handle = 0;
+                    }
+                    return;
+                }
+            }
             if (_glFinish != null)
             {
                 _glFinish();
@@ -851,7 +977,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
 
     internal void ReleaseAllSurfaces()
     {
-        if (_surfaces.Count == 0)
+        if (_surfaces.Count == 0 && _retiredSurfaces.Count == 0)
         {
             return;
         }
@@ -860,6 +986,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
         {
             Logger.Warning("VulkanGlZeroCopyInterop.ReleaseAllSurfaces cannot verify its owning OpenGL context; skipping GL deletes to avoid cross-context corruption.");
             _surfaces.Clear();
+            _retiredSurfaces.Clear();
             return;
         }
         nint current = _getCurrentContext();
@@ -867,13 +994,17 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
         {
             Logger.Warning("VulkanGlZeroCopyInterop.ReleaseAllSurfaces called without its owning OpenGL context current; skipping GL deletes to avoid cross-context corruption.");
             _surfaces.Clear();
+            _retiredSurfaces.Clear();
             return;
         }
 
-        if (_glFinish != null)
+        DrainRetiredSurfaces(waitForAll: true);
+        if (_surfaces.Count == 0)
         {
-            _glFinish();
+            return;
         }
+
+        WaitForGlFenceOrFinish();
         foreach (var surf in _surfaces.Values)
         {
             DestroySurfaceResources(surf);

@@ -413,13 +413,28 @@ internal sealed unsafe class VulkanPipelineLibrary(
             : VK_FORMAT_UNDEFINED;
 
         Span<uint> colorFormats = stackalloc uint[8];
+        Span<uint> srgbColorFormats = stackalloc uint[8];
         int colorCount = desc.DepthOnly ? 0 : Math.Min(8, desc.EffectiveColorTargetCount);
+        bool hasDistinctSrgbVariant = false;
+        bool srgbAttachmentsSupported = colorCount > 0;
         for (int i = 0; i < colorCount; i++)
         {
             PreviewTextureFormat fmt = desc.ColorTargetFormats != null && i < desc.ColorTargetFormats.Count
                 ? desc.ColorTargetFormats[i]
                 : PreviewTextureFormat.Rgba8Unorm;
-            colorFormats[i] = formats.ResolveTextureFormat(fmt, srgb: false).VkFormat;
+            uint unormVkFmt = formats.ResolveTextureFormat(fmt, srgb: false).VkFormat;
+            uint srgbVkFmt = formats.ResolveTextureFormat(fmt, srgb: true).VkFormat;
+            colorFormats[i] = unormVkFmt;
+            srgbColorFormats[i] = srgbVkFmt;
+            if (srgbVkFmt != unormVkFmt)
+            {
+                hasDistinctSrgbVariant = true;
+                context.QueryFormatFeatures(srgbVkFmt, out var srgbProps);
+                if ((srgbProps.OptimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0)
+                {
+                    srgbAttachmentsSupported = false;
+                }
+            }
         }
 
         var rpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
@@ -430,6 +445,13 @@ internal sealed unsafe class VulkanPipelineLibrary(
         bool hasDepth = depthFormat != VK_FORMAT_UNDEFINED;
         bool hasStencil = depthFormat is VK_FORMAT_D24_UNORM_S8_UINT or VK_FORMAT_D32_SFLOAT_S8_UINT;
         _ = GetOrCreateCompiledGraphicsPipeline(pipeline, rpKey, renderPass, topology, hasDepth, hasStencil, countAsDrawTimeCompile: false);
+
+        if (hasDistinctSrgbVariant && srgbAttachmentsSupported)
+        {
+            var srgbRpKey = RenderPassKey.Create(srgbColorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
+            ulong srgbRenderPass = targets.GetOrCreateRenderPass(srgbRpKey);
+            _ = GetOrCreateCompiledGraphicsPipeline(pipeline, srgbRpKey, srgbRenderPass, topology, hasDepth, hasStencil, countAsDrawTimeCompile: false);
+        }
     }
 
     internal ulong GetOrCreateCompiledGraphicsPipeline(

@@ -1,13 +1,129 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
-    private ulong _bindingGeneration = 1;
-    private ulong _bindlessBindingGeneration = 1;
+    private const byte UnpackedFallbackBuffer = 1;
+    private const byte UnpackedFallbackTexture = 2;
+    private const byte UnpackedFallbackSampler = 4;
+
+    private readonly ulong[] _setGenerations = CreateInitialSetGenerations();
+    private ulong _highSetGeneration = 1;
+    private ulong _unpackedBufferGen = 1;
+    private ulong _unpackedTextureGen = 1;
+    private ulong _unpackedSamplerGen = 1;
+    private ulong _setsWithBufferBindingsMask = 1UL;
+    private bool _highSetsHaveBuffers;
+
+    private static ulong[] CreateInitialSetGenerations()
+    {
+        var gens = new ulong[64];
+        gens.AsSpan().Fill(1UL);
+        return gens;
+    }
+
+    private ulong GetSetGeneration(int setIndex) =>
+        (uint)setIndex < 64u ? _setGenerations[setIndex] : _highSetGeneration;
+
+    private static int GetSlotSetIndex(int slot) => slot >= 65536 ? slot >> 16 : 0;
+
+    private void BumpUnpackedGeneration(byte kind)
+    {
+        if ((kind & UnpackedFallbackBuffer) != 0) _unpackedBufferGen++;
+        if ((kind & UnpackedFallbackTexture) != 0) _unpackedTextureGen++;
+        if ((kind & UnpackedFallbackSampler) != 0) _unpackedSamplerGen++;
+    }
+
+    private void MarkSetDirty(int setIndex)
+    {
+        if ((uint)setIndex < 64u)
+        {
+            _setGenerations[setIndex]++;
+        }
+        else
+        {
+            _highSetGeneration++;
+        }
+    }
+
+    private void MarkSlotSetDirty(int slot, byte unpackedKind)
+    {
+        if (slot >= 65536)
+        {
+            MarkSetDirty(slot >> 16);
+        }
+        else
+        {
+            MarkSetDirty(0);
+            BumpUnpackedGeneration(unpackedKind);
+        }
+    }
+
+    private void MarkBufferSetIndex(int setIndex)
+    {
+        if ((uint)setIndex < 64u)
+        {
+            _setsWithBufferBindingsMask |= 1UL << setIndex;
+        }
+        else
+        {
+            _highSetsHaveBuffers = true;
+        }
+    }
+
+    private void MarkBufferSlotSetDirty(int slot)
+    {
+        MarkBufferSetIndex(GetSlotSetIndex(slot));
+        MarkSlotSetDirty(slot, UnpackedFallbackBuffer);
+    }
+
+    private void MarkBufferSetsDirty()
+    {
+        ulong mask = _setsWithBufferBindingsMask | 1UL;
+        while (mask != 0UL)
+        {
+            int bit = BitOperations.TrailingZeroCount(mask);
+            _setGenerations[bit]++;
+            mask &= mask - 1UL;
+        }
+        _unpackedBufferGen++;
+        if (_highSetsHaveBuffers)
+        {
+            _highSetGeneration++;
+        }
+    }
+
+    private void MarkAllSetsDirty()
+    {
+        for (int i = 0; i < _setGenerations.Length; i++)
+        {
+            _setGenerations[i]++;
+        }
+        _highSetGeneration++;
+        _unpackedBufferGen++;
+        _unpackedTextureGen++;
+        _unpackedSamplerGen++;
+    }
+
+    private void DecrementComputeStorageBindCount(GpuTextureHandle handle)
+    {
+        if (handle.IsValid && _resources.Textures.TryGetValue(handle.Id, out var tex) && tex.ComputeStorageBindCount > 0)
+        {
+            tex.ComputeStorageBindCount--;
+        }
+    }
+
+    private void IncrementComputeStorageBindCount(GpuTextureHandle handle)
+    {
+        if (handle.IsValid && _resources.Textures.TryGetValue(handle.Id, out var tex))
+        {
+            tex.ComputeStorageBindCount++;
+        }
+    }
 
     // Active pass & binding state
     private PreviewRenderPassDesc _activeRenderPass;
@@ -47,24 +163,19 @@ internal sealed unsafe partial class VulkanPreviewDevice
     public void ClearBindings()
     {
         _boundConstantBuffers.Clear();
-        bool anyBindlessRemoved = false;
-        if (_boundTextures.Count > 0)
-        {
-            foreach (var key in _boundTextures.Keys)
-            {
-                if (key.Slot >= 65536)
-                {
-                    anyBindlessRemoved = true;
-                    break;
-                }
-            }
-            _boundTextures.Clear();
-        }
+        _boundTextures.Clear();
         _boundTextureMips.Clear();
         _boundSamplers.Clear();
         _boundStructuredBuffers.Clear();
         _boundComputeOutputBuffers.Clear();
-        _boundComputeOutputTextures.Clear();
+        if (_boundComputeOutputTextures.Count > 0)
+        {
+            foreach (var handle in _boundComputeOutputTextures.Values)
+            {
+                DecrementComputeStorageBindCount(handle);
+            }
+            _boundComputeOutputTextures.Clear();
+        }
         _boundComputeOutputMips.Clear();
         _boundComputeOutputIndirects.Clear();
         Array.Clear(_boundVertexStreams);
@@ -74,11 +185,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _activeGraphicsPipeline = null;
         _activeComputePipeline = null;
         _activeRenderPass = default;
-        _bindingGeneration++;
-        if (anyBindlessRemoved)
-        {
-            _bindlessBindingGeneration++;
-        }
+        _setsWithBufferBindingsMask = 1UL;
+        _highSetsHaveBuffers = false;
+        MarkAllSetsDirty();
     }
 
     // Render Pass, Geometry & Resource Binding
@@ -87,7 +196,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         if (pass.AppendTarget != _activeRenderPass.AppendTarget)
         {
-            _bindingGeneration++;
+            MarkBufferSetsDirty();
         }
         _activeGraphicsPipeline = _resources.GetGraphicsPipeline(pass.Pipeline);
         _activeComputePipeline = null;
@@ -96,6 +205,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (pass.AppendTarget.IsValid)
         {
             var append = _resources.GetAppendBuffer(pass.AppendTarget);
+            if (append.IsUsedByCompute(_compute.PendingBufferSequence))
+            {
+                WaitForCompute();
+            }
             nint cmd = EnsureBatchRecording();
             EndActiveRenderPass();
             if (append.LastUsedInBatchSeq == _batch.Sequence || _context.IsBatchSeqInFlight(append.LastUsedInBatchSeq))
@@ -201,7 +314,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundConstantBuffers.TryGetValue(key, out var prev) || prev != val)
         {
             _boundConstantBuffers[key] = val;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
@@ -216,7 +329,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundConstantBuffers.TryGetValue(key, out var prev) || prev != val)
         {
             _boundConstantBuffers[key] = val;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
@@ -227,8 +340,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (mipRemoved || !_boundTextures.TryGetValue(key, out var prev) || prev != texture)
         {
             _boundTextures[key] = texture;
-            _bindingGeneration++;
-            if (slot >= 65536) _bindlessBindingGeneration++;
+            MarkSlotSetDirty(slot, UnpackedFallbackTexture);
         }
     }
 
@@ -241,15 +353,15 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             _boundTextures[key] = texture;
             _boundTextureMips[key] = mipLevel;
-            _bindingGeneration++;
-            if (slot >= 65536) _bindlessBindingGeneration++;
+            MarkSlotSetDirty(slot, UnpackedFallbackTexture);
         }
     }
 
     public void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
     {
-        bool changed = false;
-        bool bindlessChanged = false;
+        ulong dirtyMask = 0UL;
+        bool dirtyHigh = false;
+        bool dirtyUnpacked = false;
         for (int i = 0; i < textures.Length; i++)
         {
             int slot = startSlot + i;
@@ -259,12 +371,20 @@ internal sealed unsafe partial class VulkanPreviewDevice
             if (mipRemoved || !_boundTextures.TryGetValue(key, out var prev) || prev != tex)
             {
                 _boundTextures[key] = tex;
-                changed = true;
-                if (slot >= 65536) bindlessChanged = true;
+                if (slot >= 65536)
+                {
+                    int setIdx = slot >> 16;
+                    if ((uint)setIdx < 64u) dirtyMask |= 1UL << setIdx;
+                    else dirtyHigh = true;
+                }
+                else
+                {
+                    dirtyMask |= 1UL;
+                    dirtyUnpacked = true;
+                }
             }
         }
-        if (changed) _bindingGeneration++;
-        if (bindlessChanged) _bindlessBindingGeneration++;
+        ApplyDirtySets(dirtyMask, dirtyHigh, dirtyUnpacked ? UnpackedFallbackTexture : (byte)0);
     }
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
@@ -273,24 +393,59 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundSamplers.TryGetValue(key, out var prev) || prev != sampler)
         {
             _boundSamplers[key] = sampler;
-            _bindingGeneration++;
+            MarkSlotSetDirty(slot, UnpackedFallbackSampler);
         }
     }
 
     public void SetSamplers(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuSamplerHandle> samplers)
     {
-        bool changed = false;
+        ulong dirtyMask = 0UL;
+        bool dirtyHigh = false;
+        bool dirtyUnpacked = false;
         for (int i = 0; i < samplers.Length; i++)
         {
-            var key = (stage, startSlot + i);
+            int slot = startSlot + i;
+            var key = (stage, slot);
             var samp = samplers[i];
             if (!_boundSamplers.TryGetValue(key, out var prev) || prev != samp)
             {
                 _boundSamplers[key] = samp;
-                changed = true;
+                if (slot >= 65536)
+                {
+                    int setIdx = slot >> 16;
+                    if ((uint)setIdx < 64u) dirtyMask |= 1UL << setIdx;
+                    else dirtyHigh = true;
+                }
+                else
+                {
+                    dirtyMask |= 1UL;
+                    dirtyUnpacked = true;
+                }
             }
         }
-        if (changed) _bindingGeneration++;
+        ApplyDirtySets(dirtyMask, dirtyHigh, dirtyUnpacked ? UnpackedFallbackSampler : (byte)0);
+    }
+
+    private void ApplyDirtySets(ulong dirtyMask, bool dirtyHigh, byte dirtyUnpackedKind)
+    {
+        if (dirtyMask != 0UL)
+        {
+            ulong iter = dirtyMask;
+            while (iter != 0UL)
+            {
+                int bit = BitOperations.TrailingZeroCount(iter);
+                _setGenerations[bit]++;
+                iter &= iter - 1UL;
+            }
+        }
+        if (dirtyHigh)
+        {
+            _highSetGeneration++;
+        }
+        if (dirtyUnpackedKind != 0)
+        {
+            BumpUnpackedGeneration(dirtyUnpackedKind);
+        }
     }
 
     public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
@@ -300,7 +455,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
         {
             _boundStructuredBuffers[key] = val;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
@@ -311,7 +466,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
         {
             _boundStructuredBuffers[key] = val;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
@@ -322,7 +477,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
         {
             _boundStructuredBuffers[key] = val;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
@@ -333,7 +488,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (!_boundStructuredBuffers.TryGetValue(key, out var prev) || prev != val)
         {
             _boundStructuredBuffers[key] = val;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
@@ -343,29 +498,47 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (removed || !_boundComputeOutputBuffers.TryGetValue(slot, out var prev) || prev != buffer)
         {
             _boundComputeOutputBuffers[slot] = buffer;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 
     public void SetComputeOutput(int slot, GpuTextureHandle texture)
     {
         bool mipRemoved = _boundComputeOutputMips.Remove(slot);
-        if (mipRemoved || !_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture)
+        bool hadPrev = _boundComputeOutputTextures.TryGetValue(slot, out var prev);
+        if (mipRemoved || !hadPrev || prev != texture)
         {
+            if (hadPrev && prev != texture)
+            {
+                DecrementComputeStorageBindCount(prev);
+            }
+            if (!hadPrev || prev != texture)
+            {
+                IncrementComputeStorageBindCount(texture);
+            }
             _boundComputeOutputTextures[slot] = texture;
-            _bindingGeneration++;
+            MarkSlotSetDirty(slot, UnpackedFallbackTexture);
         }
     }
 
     public void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel)
     {
-        bool texChanged = !_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture;
+        bool hadPrev = _boundComputeOutputTextures.TryGetValue(slot, out var prev);
+        bool texChanged = !hadPrev || prev != texture;
         bool mipChanged = !_boundComputeOutputMips.TryGetValue(slot, out int prevMip) || prevMip != mipLevel;
         if (texChanged || mipChanged)
         {
+            if (hadPrev && texChanged)
+            {
+                DecrementComputeStorageBindCount(prev);
+            }
+            if (texChanged)
+            {
+                IncrementComputeStorageBindCount(texture);
+            }
             _boundComputeOutputTextures[slot] = texture;
             _boundComputeOutputMips[slot] = mipLevel;
-            _bindingGeneration++;
+            MarkSlotSetDirty(slot, UnpackedFallbackTexture);
         }
     }
 
@@ -375,7 +548,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (removed || !_boundComputeOutputIndirects.TryGetValue(slot, out var prev) || prev != argsBuffer)
         {
             _boundComputeOutputIndirects[slot] = argsBuffer;
-            _bindingGeneration++;
+            MarkBufferSlotSetDirty(slot);
         }
     }
 }

@@ -32,6 +32,7 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     private bool _submissionFailed;
     private bool _idleForDisposal;
     private bool _hasPendingUnfencedWait;
+    private ulong _unfencedWaitBatchSeq;
 
     private readonly ulong _pipelineCache;
     private nuint _loadedPipelineCacheSize;

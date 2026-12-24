@@ -153,7 +153,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         if (_resources.DummyStorageTexture != null) AccumulateTexture(_resources.DummyStorageTexture);
         foreach (var texture in _resources.DummyTextures.Values) AccumulateTexture(texture);
         foreach (var texture in _resources.Textures.Values) AccumulateTexture(texture);
-        foreach (var texture in _deferredDestroyTextures) AccumulateTexture(texture);
+        foreach (var entry in _deferredDestroyTextures) AccumulateTexture(entry.Texture);
 
         long staging = _readback.Capacity;
         long readbackSlack = Math.Max(0L, _readback.BackingCapacity - _readback.Capacity);
@@ -248,7 +248,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 PooledTempTextureBytes: _targets.TempPoolBytes,
                 PooledTempTextureCount: _targets.TempPoolCount,
                 DescriptorPoolCount: _disposed ? 0 : _context.DescriptorPoolCount,
-                QueryPoolCount: ActiveProfiler is VulkanFrameProfiler ? 1 : 0);
+                QueryPoolCount: ActiveProfiler is VulkanFrameProfiler vkProfiler ? vkProfiler.PoolCount : 0);
         }
     }
 

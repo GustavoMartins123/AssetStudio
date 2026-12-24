@@ -32,10 +32,39 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
     internal int Pending => _deferredDestroys.Count;
     internal long PendingBytes => (long)Math.Min(_pendingBytes, (ulong)long.MaxValue);
     private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
+    private readonly List<ulong> _waitSequenceScratch = new(VulkanContext.CommandRingSlots);
     private ulong _pendingBytes;
+
+    internal Action<PersistentBindlessSet>? OnFreeBindlessSet { get; set; }
 
     internal int Enqueued { get; private set; }
     internal int Reclaimed { get; private set; }
+
+    internal void WaitForPendingBatchSequences()
+    {
+        if (_deferredDestroys.Count == 0)
+        {
+            return;
+        }
+        _waitSequenceScratch.Clear();
+        for (int i = 0; i < _deferredDestroys.Count; i++)
+        {
+            ulong seq = _deferredDestroys[i].LastUsedBatchSeq;
+            if (seq == 0 || (batch.IsOpen && seq == batch.Sequence) || _waitSequenceScratch.Contains(seq))
+            {
+                continue;
+            }
+            if (context.IsBatchSeqInFlight(seq))
+            {
+                _waitSequenceScratch.Add(seq);
+            }
+        }
+        for (int i = 0; i < _waitSequenceScratch.Count; i++)
+        {
+            context.WaitForBatchSequence(_waitSequenceScratch[i]);
+        }
+        _waitSequenceScratch.Clear();
+    }
 
     internal void RetireBuffer(ulong buffer, VulkanMemoryAllocation allocation, ulong lastUse) =>
         Enqueue(new DeferredDestroyEntry
@@ -135,6 +164,7 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             if (pbs != null)
             {
                 gp.PersistentBindlessSets[i] = null;
+                OnFreeBindlessSet?.Invoke(pbs);
                 context.FreeDescriptorSet(pbs.Pool, pbs.Set);
             }
         }
@@ -252,6 +282,7 @@ internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, Vul
             if (pbs != null)
             {
                 cp.PersistentBindlessSets[i] = null;
+                OnFreeBindlessSet?.Invoke(pbs);
                 context.FreeDescriptorSet(pbs.Pool, pbs.Set);
             }
         }

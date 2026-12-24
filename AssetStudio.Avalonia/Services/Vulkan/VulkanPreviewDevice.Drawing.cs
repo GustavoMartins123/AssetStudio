@@ -7,23 +7,51 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
-    private readonly List<VulkanCommandLane>?[] _recordersBySlot = new List<VulkanCommandLane>?[VulkanContext.CommandRingSlots];
+    private sealed class SlotRecorderPool
+    {
+        internal readonly List<List<VulkanCommandLane>> Batches = new();
+        internal ulong BatchSequence;
+        internal int NextBatchIndex;
+    }
+
+    private readonly SlotRecorderPool[] _recorderPoolsBySlot = CreateRecorderPools();
 
     private bool _inRenderPass;
     private ulong _activeRpHandle;
     private ulong _activeFbHandle;
     private uint _activeFbWidth, _activeFbHeight, _activeFbLayers;
 
-    private ulong _recordersLastUsedBatchSeq;
-
     private readonly VkTextureResource[] _scratchColorTargets = new VkTextureResource[8];
     private readonly ulong[] _scratchAttachmentViews = new ulong[9];
 
+    private static SlotRecorderPool[] CreateRecorderPools()
+    {
+        var pools = new SlotRecorderPool[VulkanContext.CommandRingSlots];
+        for (int i = 0; i < pools.Length; i++)
+        {
+            pools[i] = new SlotRecorderPool();
+        }
+        return pools;
+    }
+
     private List<VulkanCommandLane> GetRecorders(int count)
     {
-        var recorders = _recordersBySlot[_context.PrepareCommandSlot()] ??= new();
+        var pool = _recorderPoolsBySlot[_context.PrepareCommandSlot()];
+        if (pool.BatchSequence != _batch.Sequence)
+        {
+            pool.BatchSequence = _batch.Sequence;
+            pool.NextBatchIndex = 0;
+        }
+        int batchIndex = pool.NextBatchIndex++;
+        if (batchIndex == pool.Batches.Count)
+        {
+            pool.Batches.Add(new List<VulkanCommandLane>(count));
+        }
+        var recorders = pool.Batches[batchIndex];
         while (recorders.Count < count)
+        {
             recorders.Add(new VulkanCommandLane(_context, secondary: true));
+        }
         return recorders;
     }
 
@@ -89,6 +117,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawAppendPoints.");
         var append = _resources.GetAppendBuffer(appendBuffer);
+        if (append.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
+        }
 
         _appendCounterReadback.EnsureCapacity(_context, sizeof(uint), "vkMapMemory(AppendCounter)");
         nint cmd = EnsureBatchRecording();
@@ -291,14 +323,17 @@ internal sealed unsafe partial class VulkanPreviewDevice
             }
         }
 
-        // O(1) fast path: active render pass, identical pipeline, no pending clears, and zero resource binding mutations since previous draw.
-        if (workers == 0 && _inRenderPass && !useLoadOpClearColor && !useLoadOpClearDepth &&
+        bool samePassTarget = _inRenderPass && !useLoadOpClearColor && !useLoadOpClearDepth &&
             _activeRpHandle == renderPass && _activeFbHandle == framebuffer &&
-            _activeFbWidth == fbWidth && _activeFbHeight == fbHeight && _activeFbLayers == fbLayers &&
+            _activeFbWidth == fbWidth && _activeFbHeight == fbHeight && _activeFbLayers == fbLayers;
+
+        // O(1) fast path: active render pass, identical pipeline, no pending clears, and zero mutations on this pipeline's sets.
+        if (workers == 0 && samePassTarget &&
             _passState.ShadowBoundPipeline == vkPipeline &&
             _passState.ShadowDescriptorPipeline == vkPipeline &&
-            _passState.ShadowDescriptorGen == _bindingGeneration)
+            AllPipelineSetsMatchShadow(pipeline))
         {
+            WaitForComputeIfDrawTargetsOrStreamsInUse(colorCount, depthTarget, useVertexBuffer, indexed, indirectArgs, counterResource);
             StampDrawResourcesInActiveBatch();
             _descriptorSetsReused += _passState.ShadowDescriptorSetCount;
             for (int i = 0; i < colorCount; i++) _scratchColorTargets[i].LastUsedInBatchSeq = _batch.Sequence;
@@ -311,12 +346,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return;
         }
 
-        // Flush BEFORE descriptor resolution if secondary command pools from an earlier parallel draw are still live in this batch.
-        if (workers > 0 && _batch.IsOpen && _recordersLastUsedBatchSeq == _batch.Sequence)
-        {
-            FlushPendingCommands();
-        }
-
+        bool allowPerSetReuse = workers == 0 && samePassTarget;
+        ulong unpackedBufferGenBefore = _unpackedBufferGen;
         _descriptors.ClearScratch();
         int dynamicOffsetCount = 0;
         int descriptorSetCount = ResolveAndWriteDescriptorSets(
@@ -333,29 +364,12 @@ internal sealed unsafe partial class VulkanPreviewDevice
             ref _descriptors.ScratchDynamicOffsets,
             out dynamicOffsetCount,
             _descriptors.ScratchSampledTextures,
-            _descriptors.ScratchStorageTextures);
+            _descriptors.ScratchStorageTextures,
+            allowPerSetReuse,
+            out bool reusedAnySet);
 
-        // Materialize pending clears on any sampled/storage input textures before reading them in shaders.
-        for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchSampledTextures[i]);
-        for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchStorageTextures[i]);
-
-        bool needsTransitions = useLoadOpClearColor || useLoadOpClearDepth;
-        if (!needsTransitions)
-        {
-            for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
-            {
-                var st = _descriptors.ScratchSampledTextures[i];
-                uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                if (st.CurrentLayout != targetLayout) { needsTransitions = true; break; }
-            }
-        }
-        if (!needsTransitions)
-        {
-            for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++)
-            {
-                if (_descriptors.ScratchStorageTextures[i].CurrentLayout != VK_IMAGE_LAYOUT_GENERAL) { needsTransitions = true; break; }
-            }
-        }
+        bool needsTransitions = useLoadOpClearColor || useLoadOpClearDepth ||
+            HasDescriptorTextureTransitionOrClear(_descriptors.ScratchSampledTextures, _descriptors.ScratchStorageTextures);
         if (!needsTransitions)
         {
             for (int i = 0; i < colorCount; i++)
@@ -368,12 +382,53 @@ internal sealed unsafe partial class VulkanPreviewDevice
             needsTransitions = true;
         }
 
+        // If a dirty set introduced a layout transition that breaks the active render pass,
+        // or dropped a cross-frame ring slice used by a reused set, re-resolve without per-set skipping.
+        bool bufferGenInvalidatedReusedSet = false;
+        if (reusedAnySet && _unpackedBufferGen != unpackedBufferGenBefore)
+        {
+            for (int i = 0; i < descriptorSetCount; i++)
+            {
+                if ((_descriptors.ScratchSetUnpackedFallbackMask[i] & UnpackedFallbackBuffer) != 0)
+                {
+                    bufferGenInvalidatedReusedSet = true;
+                    break;
+                }
+            }
+        }
+        if (reusedAnySet && (needsTransitions || bufferGenInvalidatedReusedSet))
+        {
+            _descriptors.ClearScratch();
+            descriptorSetCount = ResolveAndWriteDescriptorSets(
+                pipeline.SetLayouts,
+                pipeline.SetsByIndex,
+                pipeline.EntriesPerSet,
+                pipeline.RequiredCountsPerSet,
+                pipeline.SetUsesUpdateAfterBind,
+                pipeline.SetHasRuntimeArray,
+                pipeline.PersistentBindlessSets,
+                isCompute: false,
+                asyncComputeSets: null,
+                ref _descriptors.ScratchDescriptorSets,
+                ref _descriptors.ScratchDynamicOffsets,
+                out dynamicOffsetCount,
+                _descriptors.ScratchSampledTextures,
+                _descriptors.ScratchStorageTextures,
+                allowPerSetReuse: false,
+                out _);
+        }
+
+        // Synchronize against pending async compute only when this draw actually references a resource in flight on compute.
+        WaitForComputeIfDrawResourcesInUse(colorCount, depthTarget, useVertexBuffer, indexed, indirectArgs, counterResource);
+
+        // Materialize pending clears on any sampled/storage input textures before reading them in shaders.
+        for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchSampledTextures[i]);
+        for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++) MaterializePendingClear(_descriptors.ScratchStorageTextures[i]);
+
         nint cmd = EnsureBatchRecording();
         CommitResolvedDescriptorUses(_batch.Sequence, computeSequence: 0);
         StampDrawResourcesInActiveBatch();
-        bool canCoalesce = workers == 0 && _inRenderPass && !needsTransitions &&
-                           _activeRpHandle == renderPass && _activeFbHandle == framebuffer &&
-                           _activeFbWidth == fbWidth && _activeFbHeight == fbHeight && _activeFbLayers == fbLayers;
+        bool canCoalesce = workers == 0 && _inRenderPass && samePassTarget && !needsTransitions;
 
         if (!canCoalesce)
         {
@@ -504,23 +559,207 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _descriptors.ScratchDynamicOffsets, dynamicOffsetCount, useVertexBuffer, indexed,
                 count, instanceCount, startIndex, baseVertex, startInstance, indirectBuffer, indirectOffset, counter, counterOffset,
                 individual: false, useShadowState: true);
+            CacheResolvedSetStates(pipeline, descriptorSetCount);
             _passState.ShadowDescriptorPipeline = vkPipeline;
-            _passState.ShadowDescriptorGen = _bindingGeneration;
         }
         else
         {
-            ulong[] parallelSets = descriptorSetCount > 0 ? _descriptors.ScratchDescriptorSets.AsSpan(0, descriptorSetCount).ToArray() : [];
-            uint[] parallelDynOffsets = dynamicOffsetCount > 0 ? _descriptors.ScratchDynamicOffsets.AsSpan(0, dynamicOffsetCount).ToArray() : [];
-            RecordParallel(cmd, workers, pipeline, vkPipeline, viewport, scissor, parallelSets, parallelDynOffsets,
+            RecordParallel(cmd, workers, pipeline, vkPipeline, viewport, scissor,
+                _descriptors.ScratchDescriptorSets, descriptorSetCount,
+                _descriptors.ScratchDynamicOffsets, dynamicOffsetCount,
                 renderPass, framebuffer, count, indirectBuffer, indirectOffset);
             _dev.CmdEndRenderPass(cmd);
-            _recordersLastUsedBatchSeq = _batch.Sequence;
         }
     }
 
+    private bool AllPipelineSetsMatchShadow(VkGraphicsPipelineResource pipeline)
+    {
+        int setCount = pipeline.SetLayouts.Length;
+        if (_passState.ShadowDescriptorSetCount != setCount)
+        {
+            return false;
+        }
+        for (int i = 0; i < setCount; i++)
+        {
+            if (!_passState.CanReuseSetState(i, pipeline.SetLayouts[i], GetSetGeneration(i),
+                _unpackedBufferGen, _unpackedTextureGen, _unpackedSamplerGen, _batch.Sequence))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void CacheResolvedSetStates(VkGraphicsPipelineResource pipeline, int descriptorSetCount)
+    {
+        for (int i = 0; i < descriptorSetCount; i++)
+        {
+            _passState.CacheSetState(
+                i,
+                pipeline.SetLayouts[i],
+                _descriptors.ScratchDescriptorSets[i],
+                GetSetGeneration(i),
+                _unpackedBufferGen,
+                _unpackedTextureGen,
+                _unpackedSamplerGen,
+                _descriptors.ScratchSetUnpackedFallbackMask[i],
+                _batch.Sequence,
+                _descriptors.ScratchSetDynamicOffsetStarts[i],
+                _descriptors.ScratchSetDynamicOffsetCounts[i]);
+        }
+        _passState.TrimSetStateCount(descriptorSetCount);
+    }
+
+    private static bool HasDescriptorTextureTransitionOrClear(List<VkTextureResource> sampled, List<VkTextureResource> storage)
+    {
+        for (int i = 0; i < sampled.Count; i++)
+        {
+            var st = sampled[i];
+            if (st.HasPendingColorClear || st.HasPendingDepthClear)
+            {
+                return true;
+            }
+            uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (st.CurrentLayout != targetLayout)
+            {
+                return true;
+            }
+        }
+        for (int i = 0; i < storage.Count; i++)
+        {
+            var st = storage[i];
+            if (st.HasPendingColorClear || st.HasPendingDepthClear || st.CurrentLayout != VK_IMAGE_LAYOUT_GENERAL)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void WaitForComputeIfDrawTargetsOrStreamsInUse(
+        int colorCount,
+        VkTextureResource? depthTarget,
+        bool useVertexBuffer,
+        bool indexed,
+        IndirectBuffer? indirectArgs,
+        VkComputeBufferResource? counterResource)
+    {
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (pendingCompute == 0)
+        {
+            return;
+        }
+        if (indirectArgs != null && indirectArgs.IsUsedByCompute(pendingCompute) ||
+            counterResource != null && counterResource.IsUsedByCompute(pendingCompute))
+        {
+            WaitForCompute();
+            return;
+        }
+        if (_activeRenderPass.AppendTarget.IsValid &&
+            _resources.AppendBuffers.TryGetValue(_activeRenderPass.AppendTarget.Id, out var append) &&
+            append.IsUsedByCompute(pendingCompute))
+        {
+            WaitForCompute();
+            return;
+        }
+        for (int i = 0; i < colorCount; i++)
+        {
+            if (_scratchColorTargets[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        if (depthTarget != null && depthTarget.IsUsedByCompute(pendingCompute))
+        {
+            WaitForCompute();
+            return;
+        }
+        if (useVertexBuffer)
+        {
+            for (int i = 0; i < _boundVertexStreamCount; i++)
+            {
+                if (_boundVertexStreams[i].Buffer is { } vb && IsBufferUsedByCompute(vb, pendingCompute))
+                {
+                    WaitForCompute();
+                    return;
+                }
+            }
+        }
+        if (indexed && _boundIndexBuffer != null && IsBufferUsedByCompute(_boundIndexBuffer, pendingCompute))
+        {
+            WaitForCompute();
+        }
+    }
+
+    private void WaitForComputeIfDrawResourcesInUse(
+        int colorCount,
+        VkTextureResource? depthTarget,
+        bool useVertexBuffer,
+        bool indexed,
+        IndirectBuffer? indirectArgs,
+        VkComputeBufferResource? counterResource)
+    {
+        ulong pendingCompute = _compute.PendingBufferSequence;
+        if (pendingCompute == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < _descriptors.ScratchSampledTextures.Count; i++)
+        {
+            if (_descriptors.ScratchSampledTextures[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchStorageTextures.Count; i++)
+        {
+            if (_descriptors.ScratchStorageTextures[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchComputeBuffers.Count; i++)
+        {
+            if (_descriptors.ScratchComputeBuffers[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchAppendBuffers.Count; i++)
+        {
+            if (_descriptors.ScratchAppendBuffers[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchIndirectBuffers.Count; i++)
+        {
+            if (_descriptors.ScratchIndirectBuffers[i].IsUsedByCompute(pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        for (int i = 0; i < _descriptors.ScratchBuffers.Count; i++)
+        {
+            var (buf, backing) = _descriptors.ScratchBuffers[i];
+            if (buf.IsReadByCompute(backing, pendingCompute))
+            {
+                WaitForCompute();
+                return;
+            }
+        }
+        WaitForComputeIfDrawTargetsOrStreamsInUse(colorCount, depthTarget, useVertexBuffer, indexed, indirectArgs, counterResource);
+    }
+
     private void RecordParallel(nint primary, int workers, VkGraphicsPipelineResource pipeline, ulong vkPipeline,
-        VkViewport viewport, VkRect2D scissor, ulong[] descriptorSets, uint[] dynamicOffsets, ulong renderPass, ulong framebuffer,
-        int count, ulong indirectBuffer, ulong indirectOffset)
+        VkViewport viewport, VkRect2D scissor, ulong[] descriptorSets, int descriptorSetCount, uint[] dynamicOffsets, int dynamicOffsetCount,
+        ulong renderPass, ulong framebuffer, int count, ulong indirectBuffer, ulong indirectOffset)
     {
         var recorders = GetRecorders(workers);
         // Each pool has one writer. Replay in slice order even when workers finish out of order.
@@ -530,8 +769,8 @@ internal sealed unsafe partial class VulkanPreviewDevice
             int end = (int)((long)count * (i + 1) / workers);
             var lane = recorders[i];
             lane.Begin(renderPass, framebuffer);
-            RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSets.Length,
-                dynamicOffsets, dynamicOffsets.Length, true, true,
+            RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSetCount,
+                dynamicOffsets, dynamicOffsetCount, true, true,
                 end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0,
                 individual: true, useShadowState: false);
             lane.End();
@@ -582,11 +821,14 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         if (descriptorSetCount > 0)
         {
-            bool bindDescriptors = !useShadowState ||
-                _passState.ShadowDescriptorPipelineLayout != pipeline.PipelineLayout ||
-                !_passState.MatchesDescriptorSets(descriptorSets.AsSpan(0, descriptorSetCount)) ||
-                !_passState.MatchesDynamicOffsets(dynamicOffsets.AsSpan(0, dynamicOffsetCount));
-            if (bindDescriptors)
+            if (useShadowState &&
+                ReferenceEquals(descriptorSets, _passState.ShadowDescriptorSets) &&
+                ReferenceEquals(dynamicOffsets, _passState.ShadowDynamicOffsets) &&
+                _passState.ShadowDescriptorPipelineLayout == pipeline.PipelineLayout)
+            {
+                // Fast path: identical pipeline, layout, descriptor sets, and dynamic offsets are already bound on cmd.
+            }
+            else if (!useShadowState || _passState.ShadowDescriptorPipelineLayout != pipeline.PipelineLayout)
             {
                 fixed (ulong* pSets = descriptorSets)
                 fixed (uint* pDyn = dynamicOffsets)
@@ -597,6 +839,49 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 if (useShadowState)
                 {
                     _passState.ShadowDescriptorPipelineLayout = pipeline.PipelineLayout;
+                    _passState.TrimSetStateCount(0);
+                    _passState.CacheDescriptorSets(descriptorSets.AsSpan(0, descriptorSetCount));
+                    _passState.CacheDynamicOffsets(dynamicOffsets.AsSpan(0, dynamicOffsetCount));
+                }
+            }
+            else
+            {
+                int firstDiff = descriptorSetCount;
+                int lastDiff = -1;
+                int commonCount = Math.Min(descriptorSetCount, _passState.ShadowDescriptorSetCount);
+                for (int i = 0; i < descriptorSetCount; i++)
+                {
+                    bool setChanged = i >= commonCount || _passState.ShadowDescriptorSets[i] != descriptorSets[i];
+                    if (!setChanged)
+                    {
+                        int curDynStart = _descriptors.ScratchSetDynamicOffsetStarts[i];
+                        int curDynCount = _descriptors.ScratchSetDynamicOffsetCounts[i];
+                        int prevDynStart = i < _passState.ShadowSetStateCount ? _passState.ShadowSetDynamicOffsetStarts[i] : 0;
+                        int prevDynCount = i < _passState.ShadowSetStateCount ? _passState.ShadowSetDynamicOffsetCounts[i] : 0;
+                        if (curDynCount != prevDynCount ||
+                            (curDynCount > 0 && !dynamicOffsets.AsSpan(curDynStart, curDynCount).SequenceEqual(_passState.ShadowDynamicOffsets.AsSpan(prevDynStart, prevDynCount))))
+                        {
+                            setChanged = true;
+                        }
+                    }
+                    if (setChanged)
+                    {
+                        if (i < firstDiff) firstDiff = i;
+                        lastDiff = i;
+                    }
+                }
+                if (firstDiff <= lastDiff)
+                {
+                    int rangeCount = lastDiff - firstDiff + 1;
+                    int dynStart = _descriptors.ScratchSetDynamicOffsetStarts[firstDiff];
+                    int dynEnd = _descriptors.ScratchSetDynamicOffsetStarts[lastDiff] + _descriptors.ScratchSetDynamicOffsetCounts[lastDiff];
+                    int dynCount = dynEnd - dynStart;
+                    fixed (ulong* pSets = descriptorSets)
+                    fixed (uint* pDyn = dynamicOffsets)
+                    {
+                        _dev.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.PipelineLayout,
+                            (uint)firstDiff, (uint)rangeCount, pSets + firstDiff, (uint)dynCount, dynCount > 0 ? pDyn + dynStart : null);
+                    }
                     _passState.CacheDescriptorSets(descriptorSets.AsSpan(0, descriptorSetCount));
                     _passState.CacheDynamicOffsets(dynamicOffsets.AsSpan(0, dynamicOffsetCount));
                 }

@@ -22,8 +22,27 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
     private readonly VulkanContext _context;
     private readonly ulong _timestampMask;
     private readonly double _millisecondsPerTick;
-    private ulong _pool;
+    private readonly ulong[] _pools = new ulong[VulkanContext.CommandRingSlots];
+    private readonly bool[] _slotPending = new bool[VulkanContext.CommandRingSlots];
+    private readonly ulong[] _slotBatchSeq = new ulong[VulkanContext.CommandRingSlots];
+    private readonly double[] _lastValidMilliseconds = new double[TimestampCount];
+    private int _activeSlot = -1;
+    private bool _hasLastValid;
     private bool _pending;
+    private bool _disposed;
+
+    internal int PoolCount
+    {
+        get
+        {
+            int count = 0;
+            for (int i = 0; i < _pools.Length; i++)
+            {
+                if (_pools[i] != 0) count++;
+            }
+            return count;
+        }
+    }
 
     internal VulkanFrameProfiler(VulkanPreviewDevice device) : base(device)
     {
@@ -44,21 +63,48 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
             QueryType = VK_QUERY_TYPE_TIMESTAMP,
             QueryCount = TimestampCount
         };
-        ulong pool;
-        CheckResult(_context.Api.CreateQueryPool(_context.Device, &info, null, &pool), "vkCreateQueryPool");
-        _pool = pool;
+        try
+        {
+            for (int i = 0; i < _pools.Length; i++)
+            {
+                ulong pool;
+                CheckResult(_context.Api.CreateQueryPool(_context.Device, &info, null, &pool), "vkCreateQueryPool");
+                _pools[i] = pool;
+            }
+        }
+        catch
+        {
+            ReleasePools();
+            throw;
+        }
     }
 
     protected override void WriteTimestamp(int index)
     {
-        ObjectDisposedException.ThrowIf(_pool == 0, this);
+        ObjectDisposedException.ThrowIf(_disposed, this);
         nint cmd = _device.GetTimestampCommandBuffer();
         if (index == 0)
         {
-            _context.Api.CmdResetQueryPool(cmd, _pool, 0, TimestampCount);
+            int slot = _context.ActiveCommandSlot;
+            if (_slotPending[slot])
+            {
+                _ = TryReadSlot(slot, _lastValidMilliseconds, out bool readOk);
+                if (readOk)
+                {
+                    _hasLastValid = true;
+                }
+            }
+            _context.Api.CmdResetQueryPool(cmd, _pools[slot], 0, TimestampCount);
+            _activeSlot = slot;
+            _slotPending[slot] = true;
+            _slotBatchSeq[slot] = _device.CurrentBatchSequence;
             _pending = true;
         }
-        _context.Api.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _pool, (uint)index);
+        if ((uint)_activeSlot >= (uint)_pools.Length || _pools[_activeSlot] == 0)
+        {
+            throw new InvalidOperationException("GPU timestamp query pool slot is not active.");
+        }
+        _context.Api.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _pools[_activeSlot], (uint)index);
     }
 
     protected override void ReadTimestamps(Span<double> milliseconds)
@@ -67,56 +113,135 @@ internal sealed unsafe class VulkanFrameProfiler : GpuFrameProfiler
         {
             throw new ArgumentException($"Destination span ({milliseconds.Length}) must hold at least {TimestampCount} timestamps.", nameof(milliseconds));
         }
-        // ReadPixelsInto has already waited for the fence of the final transfer.
-        ulong* ticks = stackalloc ulong[TimestampCount];
-        CheckResult(_context.Api.GetQueryPoolResults(_context.Device, _pool, 0, TimestampCount,
-            TimestampCount * sizeof(ulong), ticks, sizeof(ulong), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults");
+        if ((uint)_activeSlot < (uint)_pools.Length && _pools[_activeSlot] != 0)
+        {
+            if (TryReadSlot(_activeSlot, milliseconds, out _))
+            {
+                milliseconds[..TimestampCount].CopyTo(_lastValidMilliseconds);
+                _hasLastValid = true;
+                _pending = false;
+                return;
+            }
+        }
+
+        // Poll older slots non-blockingly so CPU submission never stalls waiting for the current frame's query pool.
+        for (int i = 0; i < _pools.Length; i++)
+        {
+            if (i == _activeSlot || !_slotPending[i] || _pools[i] == 0)
+            {
+                continue;
+            }
+            if (TryReadSlot(i, _lastValidMilliseconds, out _))
+            {
+                _hasLastValid = true;
+            }
+        }
+
+        if (_hasLastValid)
+        {
+            _lastValidMilliseconds.AsSpan(0, TimestampCount).CopyTo(milliseconds);
+        }
+        else
+        {
+            milliseconds[..TimestampCount].Clear();
+        }
         _pending = false;
+    }
+
+    private bool TryReadSlot(int slot, Span<double> destination, out bool ready)
+    {
+        ulong* ticks = stackalloc ulong[TimestampCount];
+        int result = _context.Api.GetQueryPoolResults(_context.Device, _pools[slot], 0, TimestampCount,
+            TimestampCount * sizeof(ulong), ticks, sizeof(ulong), VK_QUERY_RESULT_64_BIT);
+        if (result == VK_NOT_READY)
+        {
+            ready = false;
+            return false;
+        }
+        CheckResult(result, "vkGetQueryPoolResults");
+        _slotPending[slot] = false;
         for (int i = 0; i < TimestampCount; i++)
         {
             ulong elapsed = unchecked(ticks[i] - ticks[0]) & _timestampMask;
-            milliseconds[i] = elapsed * _millisecondsPerTick;
+            destination[i] = elapsed * _millisecondsPerTick;
         }
+        ready = true;
+        return true;
     }
 
     public override void Cancel()
     {
         if (!_pending) return;
-        if (_device.IsDisposed)
-        {
-            _pending = false;
-            return;
-        }
-        _device.Flush();
         _pending = false;
+        _activeSlot = -1;
     }
 
     internal void ReleaseBeforeDeviceDispose()
     {
-        ulong pool = _pool;
-        if (pool == 0) return;
-        _pool = 0;
+        if (_disposed) return;
+        _disposed = true;
         _pending = false;
-        _context.Api.DestroyQueryPool(_context.Device, pool, null);
+        _activeSlot = -1;
+        Array.Clear(_slotPending);
+        Array.Clear(_slotBatchSeq);
+        ReleasePools();
     }
 
     public override void Dispose()
     {
-        ulong pool = _pool;
-        if (pool == 0) return;
-        _pool = 0;
+        if (_disposed) return;
+        _disposed = true;
         try
         {
             if (!_device.IsDisposed)
             {
-                Cancel();
+                bool needOpenFlush = false;
+                for (int i = 0; i < _pools.Length; i++)
+                {
+                    if (_slotPending[i] && _device.IsBatchOpen && _slotBatchSeq[i] == _device.CurrentBatchSequence)
+                    {
+                        needOpenFlush = true;
+                        break;
+                    }
+                }
+                if (needOpenFlush)
+                {
+                    _device.FlushPendingCommands();
+                }
+                for (int i = 0; i < _pools.Length; i++)
+                {
+                    if (_slotPending[i] && _slotBatchSeq[i] != 0)
+                    {
+                        _context.WaitForBatchSequence(_slotBatchSeq[i]);
+                    }
+                }
             }
         }
         finally
         {
             _pending = false;
+            _activeSlot = -1;
+            Array.Clear(_slotPending);
+            Array.Clear(_slotBatchSeq);
             if (!_device.IsDisposed)
             {
+                ReleasePools();
+            }
+            else
+            {
+                Array.Clear(_pools);
+            }
+        }
+    }
+
+    private void ReleasePools()
+    {
+        for (int i = 0; i < _pools.Length; i++)
+        {
+            ulong pool = _pools[i];
+            if (pool != 0)
+            {
+                _pools[i] = 0;
                 _context.Api.DestroyQueryPool(_context.Device, pool, null);
             }
         }

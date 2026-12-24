@@ -6,6 +6,28 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanContext
 {
+    internal ulong UnfencedWaitBatchSeq
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _unfencedWaitBatchSeq;
+            }
+        }
+    }
+
+    internal bool HasPendingUnfencedWait
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _hasPendingUnfencedWait;
+            }
+        }
+    }
+
     internal bool IsBatchSeqInFlight(ulong batchSeq)
     {
         if (batchSeq == 0)
@@ -22,18 +44,70 @@ internal sealed unsafe partial class VulkanContext
         return false;
     }
 
-    internal void WaitForBatchSeqIfInFlight(ulong batchSeq)
+    internal void WaitForBatchSeqIfInFlight(ulong batchSeq) => WaitForBatchSequence(batchSeq);
+
+    internal void WaitForBatchSequence(ulong sequence)
     {
-        if (batchSeq == 0)
+        if (sequence == 0)
         {
             return;
         }
         for (int i = 0; i < CommandRingSlots; i++)
         {
-            if (_slotInFlight[i] && _slotBatchSeq[i] == batchSeq)
+            if (_slotInFlight[i] && _slotBatchSeq[i] == sequence)
             {
                 WaitSlotFenceIfInFlight(i);
+                return;
             }
+        }
+    }
+
+    internal void WaitForCoveringBatchSequence(ulong sequence)
+    {
+        if (sequence == 0)
+        {
+            if (HasPendingUnfencedWait)
+            {
+                WaitQueueIdle();
+            }
+            return;
+        }
+
+        int bestSlot = -1;
+        ulong bestSeq = ulong.MaxValue;
+        for (int i = 0; i < CommandRingSlots; i++)
+        {
+            if (!_slotInFlight[i])
+            {
+                continue;
+            }
+            ulong slotSeq = _slotBatchSeq[i];
+            if (slotSeq == sequence)
+            {
+                WaitSlotFenceIfInFlight(i);
+                return;
+            }
+            if (slotSeq > sequence && slotSeq < bestSeq)
+            {
+                bestSeq = slotSeq;
+                bestSlot = i;
+            }
+        }
+
+        if (bestSlot >= 0)
+        {
+            WaitSlotFenceIfInFlight(bestSlot);
+            return;
+        }
+
+        bool needQueueWait;
+        lock (_sync)
+        {
+            needQueueWait = _hasPendingUnfencedWait && (_unfencedWaitBatchSeq == 0 || _unfencedWaitBatchSeq >= sequence);
+        }
+        if (needQueueWait)
+        {
+            WaitQueueIdle();
         }
     }
 
@@ -62,6 +136,7 @@ internal sealed unsafe partial class VulkanContext
             lock (_sync)
             {
                 _hasPendingUnfencedWait = false;
+                _unfencedWaitBatchSeq = 0;
             }
         }
     }
@@ -73,6 +148,23 @@ internal sealed unsafe partial class VulkanContext
             return;
         }
         WaitForSubmitFence(slot);
+    }
+
+    private void CompleteSlot(int slot)
+    {
+        ulong completedSeq = _slotBatchSeq[slot];
+        _slotInFlight[slot] = false;
+        _slotBatchSeq[slot] = 0;
+        lock (_sync)
+        {
+            if (_hasPendingUnfencedWait && _unfencedWaitBatchSeq != 0 && completedSeq >= _unfencedWaitBatchSeq)
+            {
+                _hasPendingUnfencedWait = false;
+                _unfencedWaitBatchSeq = 0;
+            }
+        }
+        _pools.ResetTransientDescriptorPoolsForSlot(slot);
+        OnSlotCompleted?.Invoke(slot, completedSeq);
     }
 
     private void WaitForSubmitFence(int slot)
@@ -87,11 +179,7 @@ internal sealed unsafe partial class VulkanContext
         }
         CheckSubmissionResult(result, "vkWaitForFences");
         _gpuWaitCount++;
-        ulong completedSeq = _slotBatchSeq[slot];
-        _slotInFlight[slot] = false;
-        _slotBatchSeq[slot] = 0;
-        _pools.ResetTransientDescriptorPoolsForSlot(slot);
-        OnSlotCompleted?.Invoke(slot, completedSeq);
+        CompleteSlot(slot);
     }
 
     internal int PrepareCommandSlot()
@@ -149,11 +237,7 @@ internal sealed unsafe partial class VulkanContext
             return false;
         }
         CheckSubmissionResult(result, "vkWaitForFences(async readback)");
-        ulong completedSeq = _slotBatchSeq[slot];
-        _slotInFlight[slot] = false;
-        _slotBatchSeq[slot] = 0;
-        _pools.ResetTransientDescriptorPoolsForSlot(slot);
-        OnSlotCompleted?.Invoke(slot, completedSeq);
+        CompleteSlot(slot);
         return true;
     }
 
@@ -169,7 +253,7 @@ internal sealed unsafe partial class VulkanContext
     }
 
     // Consume a binary semaphore without recording a new frame or waiting on the host.
-    internal void EnqueueSemaphoreWait(ulong semaphore)
+    internal void EnqueueSemaphoreWait(ulong semaphore, ulong batchSeq = 0)
     {
         uint stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         var submit = new VkSubmitInfo
@@ -187,6 +271,10 @@ internal sealed unsafe partial class VulkanContext
         lock (_sync)
         {
             _hasPendingUnfencedWait = true;
+            if (batchSeq != 0 && batchSeq > _unfencedWaitBatchSeq)
+            {
+                _unfencedWaitBatchSeq = batchSeq;
+            }
         }
         _submissionCount++;
     }
@@ -238,6 +326,7 @@ internal sealed unsafe partial class VulkanContext
         CheckResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
         _submissionCount++;
 
+        _slotBatchSeq[slot] = batchSeq;
         if (waitForFence)
         {
             WaitForSubmitFence(slot);
@@ -245,7 +334,6 @@ internal sealed unsafe partial class VulkanContext
         else
         {
             _slotInFlight[slot] = true;
-            _slotBatchSeq[slot] = batchSeq;
             _activeCommandSlot = (slot + 1) % CommandRingSlots;
         }
     }

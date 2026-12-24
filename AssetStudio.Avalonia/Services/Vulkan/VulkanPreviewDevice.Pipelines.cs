@@ -63,10 +63,13 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
     public void DestroyComputePipeline(GpuComputePipelineHandle handle)
     {
-        WaitForCompute();
         if (_disposed || !handle.IsValid || !_resources.ComputePipelines.Remove(handle.Id, out var cp))
         {
             return;
+        }
+        if (cp.IsUsedByCompute(_compute.PendingBufferSequence))
+        {
+            WaitForCompute();
         }
 
         if (ReferenceEquals(_activeComputePipeline, cp))

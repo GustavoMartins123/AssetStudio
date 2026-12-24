@@ -74,7 +74,10 @@ internal sealed unsafe partial class VulkanPreviewDevice
         _batch.Advance();
         if (_deferredDestroyTextures.Count != 0)
         {
-            slot.TemporaryTextures!.AddRange(_deferredDestroyTextures);
+            for (int i = 0; i < _deferredDestroyTextures.Count; i++)
+            {
+                slot.TemporaryTextures!.Add(_deferredDestroyTextures[i].Texture);
+            }
             _deferredDestroyTextures.Clear();
         }
         ticket = new VulkanReadbackTicket(slot, index, slot.Batch, bytes);
