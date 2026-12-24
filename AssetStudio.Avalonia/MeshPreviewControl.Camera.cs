@@ -885,7 +885,7 @@ namespace AssetStudio.Avalonia
         internal bool IsContinuousNavigationActive =>
             sceneFlyLoopActive
             && !IsScene3DRenderingPaused
-            && (pressedFlyKeys.Count > 0 || (IsWalkModeActive && sceneWalkController.IsPhysicsActive));
+            && (pressedFlyKeys.Count > 0 || (IsWalkModeActive && (sceneWalkController.IsPhysicsActive || walkTeleportPending || IsWalkColliderPreparationPending)));
 
         internal int GetNavigationFrameDelayMs()
         {
@@ -894,8 +894,18 @@ namespace AssetStudio.Avalonia
                 return -1;
             }
 
-            if (pressedFlyKeys.Count > 0 || (IsWalkModeActive && sceneWalkController.IsPhysicsActive))
+            if (pressedFlyKeys.Count > 0 || (IsWalkModeActive && (walkTeleportPending || IsWalkColliderPreparationPending)))
             {
+                return 0;
+            }
+
+            if (IsWalkModeActive && sceneWalkController.IsPhysicsActive)
+            {
+                int retryDelayMs = _walkJobs.GetRetryDelayMs();
+                if (retryDelayMs > 0 && sceneWalkController.IsGravityGated)
+                {
+                    return retryDelayMs;
+                }
                 return 0;
             }
 
@@ -1140,7 +1150,7 @@ namespace AssetStudio.Avalonia
                 walkJumpPending = false;
 
                 bool hasInput = walkFwd != 0f || walkRight != 0f || jumpPressed || jumpHeld;
-                if (!hasInput && !sceneWalkController.IsPhysicsActive)
+                if (!hasInput && !sceneWalkController.IsPhysicsActive && !walkTeleportPending && !IsWalkColliderPreparationPending)
                 {
                     sceneWalkController.ClearIdleMotionInput();
                     bool needsIdleAnimLoop = HasActiveWalkIdleAvatarLoop;

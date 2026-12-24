@@ -130,6 +130,9 @@ public sealed class Scene3DWalkCharacterAnimator
     private const float MaxFootTiltRadians = 35f * (MathF.PI / 180f);
     private const float PlantFullClearance = 0.055f;
     private const float PlantZeroClearance = 0.22f;
+    private const float IkTransitionHoldSeconds = 0.22f;
+    private const float IkTransitionWeightRate = 7.0f;
+    private const float IkTransitionBlendRate = 6.5f;
     public const float MaxTurnLeanRadians = 8.0f * (MathF.PI / 180f);
 
     private readonly Scene3DWalkCharacterAsset _asset;
@@ -219,6 +222,17 @@ public sealed class Scene3DWalkCharacterAnimator
     private float _smoothedRightFootOffsetY;
     private Vector3 _smoothedLeftNormal = Vector3.UnitY;
     private Vector3 _smoothedRightNormal = Vector3.UnitY;
+    private bool _hasAppliedIkOnce;
+    private bool _hadValidLeftHit;
+    private bool _hadValidRightHit;
+    private float _lastValidLeftOffsetY;
+    private float _lastValidRightOffsetY;
+    private Vector3 _lastValidLeftNormal = Vector3.UnitY;
+    private Vector3 _lastValidRightNormal = Vector3.UnitY;
+    private readonly WeakReference<Scene3DColliderIndex?> _lastIkColliderRef = new(null);
+    private int _lastIkBubbleVersion;
+    private int _lastIkColliderCount;
+    private float _ikTransitionHoldTimer;
     private WalkFootIkTelemetry _lastIkTelemetry;
     private float _smoothedTurnLeanRadians;
 
@@ -331,6 +345,17 @@ public sealed class Scene3DWalkCharacterAnimator
         _smoothedRightFootOffsetY = 0f;
         _smoothedLeftNormal = Vector3.UnitY;
         _smoothedRightNormal = Vector3.UnitY;
+        _hasAppliedIkOnce = false;
+        _hadValidLeftHit = false;
+        _hadValidRightHit = false;
+        _lastValidLeftOffsetY = 0f;
+        _lastValidRightOffsetY = 0f;
+        _lastValidLeftNormal = Vector3.UnitY;
+        _lastValidRightNormal = Vector3.UnitY;
+        _lastIkColliderRef.SetTarget(null);
+        _lastIkBubbleVersion = 0;
+        _lastIkColliderCount = 0;
+        _ikTransitionHoldTimer = 0f;
         _lastIkTelemetry = default;
         _smoothedTurnLeanRadians = 0f;
         _hasBuiltHierarchyOnce = false;
@@ -455,7 +480,7 @@ public sealed class Scene3DWalkCharacterAnimator
             float speedScale = Math.Clamp(motion.HorizontalSpeed / CalibratedWalkSpeed, 0f, 1f);
             targetLean = Math.Clamp(motion.TurnAngularVelocity * 0.045f * speedScale, -MaxTurnLeanRadians, MaxTurnLeanRadians);
         }
-        float leanT = dt > 0f ? (1f - MathF.Exp(-dt * 10.0f)) : 1f;
+        float leanT = dt > 0f ? (1f - MathF.Exp(-dt * 10.0f)) : (_hasBuiltHierarchyOnce ? 0f : 1f);
         _smoothedTurnLeanRadians = Math.Clamp(_smoothedTurnLeanRadians + (targetLean - _smoothedTurnLeanRadians) * leanT, -MaxTurnLeanRadians, MaxTurnLeanRadians);
         if (MathF.Abs(_smoothedTurnLeanRadians) < 1e-4f && MathF.Abs(targetLean) < 1e-4f)
         {
@@ -1030,6 +1055,16 @@ public sealed class Scene3DWalkCharacterAnimator
             position.X,            position.Y,            position.Z,            1f);
     }
 
+    public void NotifyColliderTransition()
+    {
+        if (_hasAppliedIkOnce)
+        {
+            _ikTransitionHoldTimer = IkTransitionHoldSeconds;
+        }
+        _footProbeCacheValid = false;
+        _cachedProbeColliderRef.SetTarget(null);
+    }
+
     private void ApplyAnalyticalFootIk(
         float dt,
         in WalkCharacterMotionInput motion,
@@ -1038,11 +1073,44 @@ public sealed class Scene3DWalkCharacterAnimator
     {
         var rig = _asset.HumanoidRig;
 
-        // Smoothly fade overall Foot IK in when grounded and out when airborne
-        bool allowIk = motion.IsGrounded && !motion.IsOnTooSteepSlope && colliderIndex is { HasAnyColliders: true };
-        float targetBlend = allowIk ? 1f : 0f;
-        float blendRate = allowIk ? 14f : 22f;
-        float blendT = dt > 0f ? (1f - MathF.Exp(-dt * blendRate)) : 1f;
+        int currentBubbleVersion = colliderIndex?.VisualMeshBubbleVersion ?? 0;
+        int currentColliderCount = colliderIndex?.TotalEffectiveColliderCount ?? 0;
+        bool colliderChanged = false;
+        if (_hasAppliedIkOnce)
+        {
+            bool sameIndexRef = _lastIkColliderRef.TryGetTarget(out var prevIndex)
+                && ReferenceEquals(prevIndex, colliderIndex);
+            if (!sameIndexRef
+                || currentBubbleVersion != _lastIkBubbleVersion
+                || currentColliderCount != _lastIkColliderCount)
+            {
+                colliderChanged = true;
+                _ikTransitionHoldTimer = IkTransitionHoldSeconds;
+                _footProbeCacheValid = false;
+                _cachedProbeColliderRef.SetTarget(null);
+            }
+        }
+        _lastIkColliderRef.SetTarget(colliderIndex);
+        _lastIkBubbleVersion = currentBubbleVersion;
+        _lastIkColliderCount = currentColliderCount;
+
+        if (_ikTransitionHoldTimer > 0f && dt > 0f)
+        {
+            _ikTransitionHoldTimer = MathF.Max(0f, _ikTransitionHoldTimer - dt);
+        }
+
+        bool inTransition = _ikTransitionHoldTimer > 0f || colliderChanged;
+        bool hasColliders = colliderIndex is { HasAnyColliders: true };
+        bool allowIk = motion.IsGrounded && !motion.IsOnTooSteepSlope && hasColliders;
+        bool holdDuringSwap = motion.IsGrounded && !motion.IsOnTooSteepSlope && !hasColliders && inTransition && _hasAppliedIkOnce;
+
+        float targetBlend = (allowIk || holdDuringSwap) ? 1f : 0f;
+        float blendRate = inTransition
+            ? IkTransitionWeightRate
+            : (allowIk ? 14f : 22f);
+        float blendT = dt > 0f
+            ? (1f - MathF.Exp(-dt * blendRate))
+            : (_hasAppliedIkOnce ? 0f : 1f);
         _groundedIkBlend += (targetBlend - _groundedIkBlend) * blendT;
         if (_groundedIkBlend < 0.002f)
         {
@@ -1052,7 +1120,10 @@ public sealed class Scene3DWalkCharacterAnimator
             _smoothedRightFootOffsetY = 0f;
             _smoothedLeftNormal = Vector3.UnitY;
             _smoothedRightNormal = Vector3.UnitY;
+            _hadValidLeftHit = false;
+            _hadValidRightHit = false;
             _lastIkTelemetry = default;
+            _hasAppliedIkOnce = true;
             return;
         }
 
@@ -1064,7 +1135,10 @@ public sealed class Scene3DWalkCharacterAnimator
 
         float normScale = _asset.NormalizationScale > 1e-4f ? _asset.NormalizationScale : 1f;
         float cosSlope = float.IsFinite(motion.SlopeLimitCos) ? Math.Clamp(motion.SlopeLimitCos, 0.25f, 0.99f) : 0.5735f;
-        float smoothT = dt > 0f ? (1f - MathF.Exp(-dt * 18f)) : 1f;
+        float offsetRate = inTransition ? IkTransitionBlendRate : 18f;
+        float smoothT = dt > 0f
+            ? (1f - MathF.Exp(-dt * offsetRate))
+            : (_hasAppliedIkOnce ? 0f : 1f);
 
         // Compute stride-aware per-foot plant weights from animated foot clearance above ground
         Vector3 lAnkleAnim = _worldMats[rig.LeftFootJoint].Translation;
@@ -1172,10 +1246,50 @@ public sealed class Scene3DWalkCharacterAnimator
             }
         }
 
-        float targetLeftY = lHit ? rawLeftOffsetY : 0f;
-        float targetRightY = rHit ? rawRightOffsetY : 0f;
-        Vector3 targetLeftN = lHit ? rawLeftNormalLocal : Vector3.UnitY;
-        Vector3 targetRightN = rHit ? rawRightNormalLocal : Vector3.UnitY;
+        bool effectiveLeftHit = lHit;
+        bool effectiveRightHit = rHit;
+        float targetLeftY = 0f;
+        float targetRightY = 0f;
+        Vector3 targetLeftN = Vector3.UnitY;
+        Vector3 targetRightN = Vector3.UnitY;
+
+        if (lHit)
+        {
+            _hadValidLeftHit = true;
+            _lastValidLeftOffsetY = rawLeftOffsetY;
+            _lastValidLeftNormal = rawLeftNormalLocal;
+            targetLeftY = rawLeftOffsetY;
+            targetLeftN = rawLeftNormalLocal;
+        }
+        else if (inTransition && motion.IsGrounded && !motion.IsOnTooSteepSlope && _hadValidLeftHit)
+        {
+            effectiveLeftHit = true;
+            targetLeftY = _lastValidLeftOffsetY;
+            targetLeftN = _lastValidLeftNormal;
+        }
+        else
+        {
+            _hadValidLeftHit = false;
+        }
+
+        if (rHit)
+        {
+            _hadValidRightHit = true;
+            _lastValidRightOffsetY = rawRightOffsetY;
+            _lastValidRightNormal = rawRightNormalLocal;
+            targetRightY = rawRightOffsetY;
+            targetRightN = rawRightNormalLocal;
+        }
+        else if (inTransition && motion.IsGrounded && !motion.IsOnTooSteepSlope && _hadValidRightHit)
+        {
+            effectiveRightHit = true;
+            targetRightY = _lastValidRightOffsetY;
+            targetRightN = _lastValidRightNormal;
+        }
+        else
+        {
+            _hadValidRightHit = false;
+        }
 
         _smoothedLeftFootOffsetY += (targetLeftY - _smoothedLeftFootOffsetY) * smoothT;
         _smoothedRightFootOffsetY += (targetRightY - _smoothedRightFootOffsetY) * smoothT;
@@ -1184,15 +1298,15 @@ public sealed class Scene3DWalkCharacterAnimator
 
         // Pelvis vertical drop: lower hips to the lower planted foot so neither leg hyperextends on stairs or slopes
         float desiredPelvisY = 0f;
-        if (lHit && rHit)
+        if (effectiveLeftHit && effectiveRightHit)
         {
             desiredPelvisY = MathF.Min(_smoothedLeftFootOffsetY, _smoothedRightFootOffsetY);
         }
-        else if (lHit)
+        else if (effectiveLeftHit)
         {
             desiredPelvisY = _smoothedLeftFootOffsetY;
         }
-        else if (rHit)
+        else if (effectiveRightHit)
         {
             desiredPelvisY = _smoothedRightFootOffsetY;
         }
@@ -1207,7 +1321,7 @@ public sealed class Scene3DWalkCharacterAnimator
         }
 
         // Solve analytical two-bone IK for each leg independently
-        if (lPlant > 0.005f && lHit)
+        if (lPlant > 0.005f && effectiveLeftHit)
         {
             SolveTwoBoneLegIk(
                 rig.LeftThighJoint,
@@ -1221,7 +1335,7 @@ public sealed class Scene3DWalkCharacterAnimator
             _prevIkModifiedLeftLeg = true;
         }
 
-        if (rPlant > 0.005f && rHit)
+        if (rPlant > 0.005f && effectiveRightHit)
         {
             SolveTwoBoneLegIk(
                 rig.RightThighJoint,
@@ -1235,14 +1349,15 @@ public sealed class Scene3DWalkCharacterAnimator
             _prevIkModifiedRightLeg = true;
         }
 
+        _hasAppliedIkOnce = true;
         _lastIkTelemetry = new WalkFootIkTelemetry(
             _smoothedPelvisOffsetY,
             _smoothedLeftFootOffsetY,
             _smoothedRightFootOffsetY,
             lPlant,
             rPlant,
-            lHit,
-            rHit,
+            effectiveLeftHit,
+            effectiveRightHit,
             _smoothedLeftNormal,
             _smoothedRightNormal);
     }

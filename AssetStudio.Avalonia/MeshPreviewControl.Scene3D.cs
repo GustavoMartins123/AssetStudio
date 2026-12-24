@@ -177,6 +177,33 @@ namespace AssetStudio.Avalonia
         private bool walkStatusLastMouseLookPaused;
         private int walkStatusLastColliderCount = -1;
         private int walkStatusLastVisualBubbleCount = -1;
+        private WalkCollisionResidencyState walkStatusLastResidencyState;
+        private bool walkStatusLastTeleportPending;
+        private bool walkStatusLastGravityGated;
+        private bool walkStatusLastBoundaryClamped;
+        private bool walkTeleportPending;
+        private System.Numerics.Vector3 walkTeleportTargetFeet;
+        private System.Numerics.Vector3 walkTeleportTargetMin;
+        private System.Numerics.Vector3 walkTeleportTargetMax;
+        private System.Numerics.Vector3 walkTeleportBubbleCenter;
+        private float walkTeleportBubbleRadius;
+        private Scene3DPreviewSnapshot? walkTeleportSnapshot;
+        private readonly object walkLiveFeetLock = new();
+        private System.Numerics.Vector3 walkPublishedLiveFeet;
+        private readonly HashSet<Scene3DRegionKey> protectedWalkRegionKeys = new();
+        private readonly HashSet<string> protectedWalkBundlePaths = new(StringComparer.OrdinalIgnoreCase);
+        private bool lastPublishedWalkProtectionActive;
+        private int lastPublishedWalkRegionCount = -1;
+        private int lastPublishedWalkRegionHash;
+        private Scene3DPreviewSnapshot? lastPublishedWalkSnapshot;
+        private sealed class CachedWalkSpatialIndex(Scene3DPreviewSnapshot snapshot, Scene3DSpatialIndex index)
+        {
+            public readonly Scene3DPreviewSnapshot Snapshot = snapshot;
+            public readonly Scene3DSpatialIndex Index = index;
+        }
+        private CachedWalkSpatialIndex? cachedWalkSpatialIndex;
+        private int walkSpatialIndexBuildInFlight;
+        internal event Action<AssetStudio.Models.WalkCollisionEnvelope, IReadOnlyCollection<Scene3DRegionKey>, IReadOnlyCollection<string>>? WalkCollisionEnvelopeChanged;
         private Scene3DSpatialOverlayBuffer? sceneSpatialOverlayBuffer;
         private Scene3DSpatialOverlayFlags sceneSpatialOverlayBuiltFlags;
         private Scene3DPreviewSnapshot? sceneSpatialOverlayBuiltSnapshot;
@@ -198,15 +225,23 @@ namespace AssetStudio.Avalonia
             public Scene3DLazyResolveScope(
                 Func<Scene3DUniqueMesh, Mesh?>? resolveMesh,
                 Func<string, long, TerrainData?>? resolveTerrainData,
-                IDisposable? ownedScope = null)
+                IDisposable? ownedScope = null,
+                Func<string, string?, long, TerrainData?>? resolveTerrainDataWithPath = null)
             {
                 ResolveMesh = resolveMesh;
                 ResolveTerrainData = resolveTerrainData;
+                if (resolveTerrainDataWithPath == null
+                    && ownedScope is AssetStudio.Avalonia.Services.Scene3D.Scene3DScopedLazyResolveSession scopedSession)
+                {
+                    resolveTerrainDataWithPath = scopedSession.ResolveTerrainData;
+                }
+                ResolveTerrainDataWithPath = resolveTerrainDataWithPath;
                 _ownedScope = ownedScope;
             }
 
             public Func<Scene3DUniqueMesh, Mesh?>? ResolveMesh { get; }
             public Func<string, long, TerrainData?>? ResolveTerrainData { get; }
+            public Func<string, string?, long, TerrainData?>? ResolveTerrainDataWithPath { get; }
 
             public void Dispose()
             {
@@ -218,6 +253,7 @@ namespace AssetStudio.Avalonia
         }
 
         internal Func<string, long, TerrainData?>? Scene3DResolveTerrainData { get; set; }
+        internal Func<string, string?, long, TerrainData?>? Scene3DResolveTerrainDataWithPath { get; set; }
         internal Func<Scene3DUniqueMesh, Mesh?>? Scene3DResolveMeshForDebug { get; set; }
         internal Func<System.Threading.CancellationToken, Scene3DLazyResolveScope>? Scene3DBeginLazyResolveScope { get; set; }
 
@@ -267,6 +303,23 @@ namespace AssetStudio.Avalonia
         internal Scene3DWalkController WalkController => sceneWalkController;
         internal Scene3DColliderIndex? ActiveSceneColliderIndex => sceneColliderIndex;
         internal Scene3DSpatialOverlayBuffer? ActiveSpatialOverlayBuffer => sceneSpatialOverlayBuffer;
+        internal bool IsWalkTeleportPending => walkTeleportPending;
+        internal AssetStudio.Models.WalkCollisionEnvelope CurrentWalkCollisionEnvelope
+        {
+            get
+            {
+                if (!IsWalkModeActive)
+                {
+                    return default;
+                }
+
+                sceneWalkController.BubbleLoadTimeEmaSeconds = _walkJobs.BubbleLoadTimeEmaSeconds;
+                return sceneWalkController.ComputeCollisionEnvelope(isActive: true);
+            }
+        }
+
+        internal IReadOnlyCollection<Scene3DRegionKey> ProtectedWalkRegionKeys => protectedWalkRegionKeys;
+        internal IReadOnlyCollection<string> ProtectedWalkBundlePaths => protectedWalkBundlePaths;
         public Scene3DMeshDebugMode Scene3DMeshDebugMode => _scene3DMeshDebugMode;
         private float SceneAspect => Bounds.Width > 0 && Bounds.Height > 0 ? (float)(Bounds.Width / Bounds.Height) : 1f;
         internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
@@ -837,16 +890,136 @@ namespace AssetStudio.Avalonia
             SceneShaderLiveUpdateRequested?.Invoke();
         }
 
+        private void PublishLiveWalkFeetForBackground(System.Numerics.Vector3 feet)
+        {
+            lock (walkLiveFeetLock)
+            {
+                walkPublishedLiveFeet = feet;
+            }
+        }
+
+        private System.Numerics.Vector3 ReadPublishedLiveWalkFeet()
+        {
+            lock (walkLiveFeetLock)
+            {
+                return walkPublishedLiveFeet;
+            }
+        }
+
         public bool TeleportWalkAvatarToItem(Scene3DRenderItem item)
         {
             var vm = activeSceneViewModel;
-            if (item == null || !IsWalkModeActive || vm == null)
+            var snapshot = activeSceneSnapshot;
+            if (item == null || !IsWalkModeActive || vm == null || snapshot == null)
             {
                 return false;
             }
 
-            EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
             var filter = GetActiveWalkColliderFilter();
+            var itemCenter = (item.WorldMin + item.WorldMax) * 0.5f;
+            if (!float.IsFinite(itemCenter.X) || !float.IsFinite(itemCenter.Y) || !float.IsFinite(itemCenter.Z))
+            {
+                return false;
+            }
+            float margin = MathF.Max(sceneWalkController.Config.SafeRadius() * 4f, 4.0f);
+            bool needVisualBubble = vm.UseVisualMeshColliders && !vm.HasAllLayersHidden;
+            bool indexReady = sceneColliderIndex != null
+                && !sceneColliderIndex.IsDisposed
+                && ReferenceEquals(sceneColliderIndexSnapshot, snapshot);
+
+            var estimatedTargetFeet = sceneWalkController.ComputeSafeTeleportFeetPosition(
+                item.WorldMin,
+                item.WorldMax,
+                sceneWalkController.FeetPosition,
+                indexReady ? sceneColliderIndex : null,
+                filter,
+                out _);
+            if (!float.IsFinite(estimatedTargetFeet.X) || !float.IsFinite(estimatedTargetFeet.Y) || !float.IsFinite(estimatedTargetFeet.Z))
+            {
+                estimatedTargetFeet = itemCenter;
+            }
+
+            bool destinationResident = indexReady
+                && (!needVisualBubble
+                    || (sceneColliderIndex!.IsPositionInsideVisualMeshBubbleMargin(itemCenter, margin)
+                        && sceneColliderIndex.IsPositionInsideVisualMeshBubbleMargin(estimatedTargetFeet, margin)));
+
+            if (!destinationResident && ShouldUseAsyncWalkColliderBuild(allowAsync: true))
+            {
+                // Non-blocking async teleport: cancel stale work, cover both item center and exterior targetFeet, then snap atomically.
+                _walkJobs.CancelAllForTeleport();
+                walkTeleportPending = true;
+                walkTeleportSnapshot = snapshot;
+                walkTeleportTargetMin = item.WorldMin;
+                walkTeleportTargetMax = item.WorldMax;
+                walkTeleportTargetFeet = estimatedTargetFeet;
+                PublishLiveWalkFeetForBackground(estimatedTargetFeet);
+
+                sceneWalkController.BubbleLoadTimeEmaSeconds = _walkJobs.BubbleLoadTimeEmaSeconds;
+                float baseRadius = sceneWalkController.ComputeRecommendedBubbleRadius(Scene3DColliderIndex.DefaultVisualMeshBubbleRadius);
+                var bubbleCenter = (itemCenter + estimatedTargetFeet) * 0.5f;
+                float halfSpan = System.Numerics.Vector3.Distance(itemCenter, estimatedTargetFeet) * 0.5f;
+                float bubbleRadius = MathF.Max(baseRadius, halfSpan + margin * 2f + 16f);
+                walkTeleportBubbleCenter = bubbleCenter;
+                walkTeleportBubbleRadius = bubbleRadius;
+                var envPad = new System.Numerics.Vector3(bubbleRadius, MathF.Max(bubbleRadius, 96f), bubbleRadius);
+                var envMin = System.Numerics.Vector3.Min(item.WorldMin, bubbleCenter - envPad);
+                var envMax = System.Numerics.Vector3.Max(item.WorldMax, bubbleCenter + envPad);
+                var liveOverrides = CaptureLiveTransformOverridesSnapshot();
+                var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+
+                if (!indexReady)
+                {
+                    bool skipNative = vm.UseVisualMeshColliders && (ResolveEffectiveSpatialOverlayFlags(vm) & Scene3DSpatialOverlayFlags.Colliders) == 0;
+                    bool wantFallback = !vm.UseVisualMeshColliders && vm.WalkUseVisualMeshFallback;
+                    _walkJobs.StartIndex(
+                        CaptureWalkOccluders(),
+                        CaptureWalkResolver(),
+                        PostWalkIndexReady,
+                        snapshot,
+                        wantFallback,
+                        skipNative,
+                        wantInitialVisualBubble: needVisualBubble,
+                        initialBubbleCenter: bubbleCenter,
+                        vm.ShowInactiveObjects,
+                        vm.VisibleLayerMask,
+                        bubbleRadius: bubbleRadius,
+                        envelopeBoundsMin: envMin,
+                        envelopeBoundsMax: envMax,
+                        cullingAccelerator: accelerator,
+                        liveTransformOverrides: liveOverrides,
+                        forceRetry: true);
+                }
+                else if (needVisualBubble)
+                {
+                    _walkJobs.StartBubble(
+                        CaptureWalkOccluders(),
+                        CaptureWalkResolver(),
+                        PostWalkBubbleReady,
+                        sceneColliderIndex!,
+                        snapshot,
+                        bubbleCenter,
+                        vm.ShowInactiveObjects,
+                        vm.VisibleLayerMask,
+                        invalidatesGround: true,
+                        bubbleRadius: bubbleRadius,
+                        envelopeBoundsMin: envMin,
+                        envelopeBoundsMax: envMax,
+                        cullingAccelerator: accelerator,
+                        liveTransformOverrides: liveOverrides,
+                        getLiveFeetPosition: ReadPublishedLiveWalkFeet,
+                        staleDistanceTolerance: bubbleRadius,
+                        forceSupersede: true);
+                }
+
+                UpdateWalkStatusReadout(vm);
+                EnsureSceneFlyTimerRunning();
+                return true;
+            }
+
+            walkTeleportPending = false;
+            walkTeleportSnapshot = null;
+            EnsureWalkColliderIndexIfNeeded(snapshot, vm, allowAsync: false);
             var targetFeet = sceneWalkController.ComputeSafeTeleportFeetPosition(
                 item.WorldMin,
                 item.WorldMax,
@@ -856,12 +1029,92 @@ namespace AssetStudio.Avalonia
                 out float facingYawRadians);
 
             sceneWalkController.Teleport(targetFeet, yawRadians: facingYawRadians, pitchRadians: -0.18f);
-            UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, centerOverride: targetFeet, allowAsync: true);
-            sceneWalkController.InvalidateGroundSupport();
+            PublishLiveWalkFeetForBackground(targetFeet);
+            UpdateWalkVisualMeshBubbleIfNeeded(snapshot, vm, centerOverride: targetFeet, allowAsync: true);
+            sceneWalkController.ReconcileAfterColliderSwap(sceneColliderIndex, filter);
+            sceneWalkCharacterAnimator?.NotifyColliderTransition();
             UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
             sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
             vm.UpdateCameraReadout(eye);
             UpdateWalkStatusReadout(vm);
+            PublishWalkCollisionProtection(snapshot, force: true);
+            EnsureSceneFlyTimerRunning();
+            InvalidateSceneOcclusionCuller();
+            RefreshScene3DShaderCameraNow();
+            MarkSceneShaderDirty();
+            RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
+            return true;
+        }
+
+        private bool TryCompletePendingWalkTeleport(Scene3DPreviewViewModel vm)
+        {
+            if (!walkTeleportPending)
+            {
+                return false;
+            }
+
+            var snapshot = activeSceneSnapshot;
+            if (!IsWalkModeActive || snapshot == null || !ReferenceEquals(walkTeleportSnapshot, snapshot))
+            {
+                walkTeleportPending = false;
+                walkTeleportSnapshot = null;
+                PublishLiveWalkFeetForBackground(sceneWalkController.FeetPosition);
+                return false;
+            }
+
+            bool needVisualBubble = vm.UseVisualMeshColliders && !vm.HasAllLayersHidden;
+            var index = sceneColliderIndex;
+            bool indexReady = index != null && !index.IsDisposed && ReferenceEquals(sceneColliderIndexSnapshot, snapshot);
+
+            if ((!indexReady && _walkJobs.IndexState == WalkCollisionResidencyState.Failed)
+                || (indexReady && needVisualBubble && _walkJobs.BubbleState == WalkCollisionResidencyState.Failed))
+            {
+                string? err = _walkJobs.LastBubbleError ?? _walkJobs.LastIndexError;
+                Logger.Warning($"Async Walk teleport aborted because destination collision failed to load: {err ?? "unknown error"}");
+                walkTeleportPending = false;
+                walkTeleportSnapshot = null;
+                PublishLiveWalkFeetForBackground(sceneWalkController.FeetPosition);
+                UpdateWalkStatusReadout(vm);
+                return false;
+            }
+
+            if (!indexReady)
+            {
+                return false;
+            }
+
+            var itemCenter = (walkTeleportTargetMin + walkTeleportTargetMax) * 0.5f;
+            if (needVisualBubble)
+            {
+                float margin = MathF.Max(sceneWalkController.Config.SafeRadius() * 4f, 4.0f);
+                if (!index!.IsPositionInsideVisualMeshBubbleMargin(walkTeleportTargetFeet, margin)
+                    || !index.IsPositionInsideVisualMeshBubbleMargin(itemCenter, margin))
+                {
+                    return false;
+                }
+            }
+
+            walkTeleportPending = false;
+            walkTeleportSnapshot = null;
+            var filter = GetActiveWalkColliderFilter();
+            var targetFeet = sceneWalkController.ComputeSafeTeleportFeetPosition(
+                walkTeleportTargetMin,
+                walkTeleportTargetMax,
+                sceneWalkController.FeetPosition,
+                index,
+                filter,
+                out float facingYawRadians);
+
+            sceneWalkController.Teleport(targetFeet, yawRadians: facingYawRadians, pitchRadians: -0.18f);
+            PublishLiveWalkFeetForBackground(targetFeet);
+            sceneWalkController.ReconcileAfterColliderSwap(index, filter);
+            sceneWalkCharacterAnimator?.NotifyColliderTransition();
+            UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
+            sceneWalkController.ComputeCameraPose(index, filter, out var eye, out _, out _);
+            vm.UpdateCameraReadout(eye);
+            UpdateWalkStatusReadout(vm);
+            PublishWalkCollisionProtection(snapshot, force: true);
             EnsureSceneFlyTimerRunning();
             InvalidateSceneOcclusionCuller();
             RefreshScene3DShaderCameraNow();
@@ -1747,8 +2000,10 @@ namespace AssetStudio.Avalonia
                 {
                     var filter = GetActiveWalkColliderFilter();
                     sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
-                    UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel);
+                    PublishLiveWalkFeetForBackground(sceneWalkController.FeetPosition);
+                    UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel, allowAsync: true, allowAsyncInitialBuild: true);
                     sceneWalkController.InvalidateGroundSupport();
+                    PublishWalkCollisionProtection(activeSceneSnapshot, force: true);
                     EnsureSceneFlyTimerRunning();
                 }
                 RefreshScene3DShaderCameraNow();
@@ -2783,10 +3038,276 @@ namespace AssetStudio.Avalonia
             };
         }
 
+        private Scene3DLiveTransformOverride[] CaptureLiveTransformOverridesSnapshot()
+        {
+            lock (scene3DUploadLock)
+            {
+                return EffectiveSceneTransformOverridesLocked();
+            }
+        }
+
+        private WalkCollisionResidencyState GetEffectiveWalkResidencyState(Scene3DPreviewViewModel vm)
+        {
+            if (_walkJobs.IndexState == WalkCollisionResidencyState.Failed && (sceneColliderIndex == null || sceneColliderIndex.IsDisposed))
+            {
+                return WalkCollisionResidencyState.Failed;
+            }
+            if (vm.UseVisualMeshColliders && !vm.HasAllLayersHidden && _walkJobs.BubbleState == WalkCollisionResidencyState.Failed)
+            {
+                return WalkCollisionResidencyState.Failed;
+            }
+            if (walkTeleportPending || _walkJobs.IndexPending)
+            {
+                return WalkCollisionResidencyState.Loading;
+            }
+            if (vm.UseVisualMeshColliders && !vm.HasAllLayersHidden)
+            {
+                if (_walkJobs.BubblePending)
+                {
+                    return WalkCollisionResidencyState.Loading;
+                }
+                if (sceneColliderIndex is { HasVisualMeshProximityBubble: true })
+                {
+                    return sceneColliderIndex.HasFailedTerrainInBubble
+                        ? WalkCollisionResidencyState.Failed
+                        : WalkCollisionResidencyState.Resident;
+                }
+                return WalkCollisionResidencyState.Unloaded;
+            }
+            return sceneColliderIndex != null && !sceneColliderIndex.IsDisposed
+                ? WalkCollisionResidencyState.Resident
+                : WalkCollisionResidencyState.Unloaded;
+        }
+
+        private WalkResidencyConstraint EvaluateWalkResidencyConstraint(Scene3DPreviewViewModel vm)
+        {
+            if (walkTeleportPending)
+            {
+                return new WalkResidencyConstraint(gateGravity: true, holdHorizontalMovement: true);
+            }
+
+            var index = sceneColliderIndex;
+            var snapshot = activeSceneSnapshot;
+            bool indexMatchesSnapshot = index != null
+                && !index.IsDisposed
+                && ReferenceEquals(sceneColliderIndexSnapshot, snapshot);
+
+            if (!indexMatchesSnapshot)
+            {
+                return new WalkResidencyConstraint(gateGravity: true, holdHorizontalMovement: true);
+            }
+
+            bool needVisualBubble = vm.UseVisualMeshColliders && !vm.HasAllLayersHidden;
+            float safeMargin = MathF.Max(sceneWalkController.Config.SafeRadius() * 4f, 4.0f);
+
+            if (needVisualBubble)
+            {
+                if (!index!.HasVisualMeshProximityBubble || !index.TryGetVisualMeshBubbleBounds(out var bMin, out var bMax))
+                {
+                    return new WalkResidencyConstraint(gateGravity: true, holdHorizontalMovement: true);
+                }
+
+                float innerMargin = MathF.Min(safeMargin, MathF.Max(0.5f, MathF.Min(bMax.X - bMin.X, bMax.Z - bMin.Z) * 0.25f));
+                bool insideInterior = index.IsPositionInsideVisualMeshBubbleMargin(sceneWalkController.FeetPosition, innerMargin);
+                bool bubbleTransitioning = _walkJobs.BubblePending || _walkJobs.BubbleState == WalkCollisionResidencyState.Failed;
+                if (!insideInterior)
+                {
+                    return new WalkResidencyConstraint(
+                        gateGravity: true,
+                        holdHorizontalMovement: false,
+                        clampToResidentBounds: true,
+                        residentBoundsMin: bMin,
+                        residentBoundsMax: bMax,
+                        boundaryMargin: MathF.Max(sceneWalkController.Config.SafeRadius() * 2f, 0.75f));
+                }
+
+                float clampMargin = bubbleTransitioning
+                    ? innerMargin
+                    : MathF.Max(sceneWalkController.Config.SafeRadius() * 2f, 0.75f);
+                return new WalkResidencyConstraint(
+                    gateGravity: _walkJobs.IndexPending,
+                    holdHorizontalMovement: false,
+                    clampToResidentBounds: true,
+                    residentBoundsMin: bMin,
+                    residentBoundsMax: bMax,
+                    boundaryMargin: clampMargin);
+            }
+
+            if (_walkJobs.IndexPending)
+            {
+                return new WalkResidencyConstraint(gateGravity: true, holdHorizontalMovement: false);
+            }
+
+            if (_walkJobs.IndexState == WalkCollisionResidencyState.Failed && !index!.HasAnyColliders)
+            {
+                return new WalkResidencyConstraint(gateGravity: true, holdHorizontalMovement: false);
+            }
+
+            return WalkResidencyConstraint.Unrestricted;
+        }
+
+        private void PublishWalkCollisionProtection(Scene3DPreviewSnapshot? snapshot, bool force = false)
+        {
+            if (!IsWalkModeActive || snapshot == null)
+            {
+                if (snapshot == null)
+                {
+                    System.Threading.Volatile.Write(ref cachedWalkSpatialIndex, null);
+                }
+                if (lastPublishedWalkProtectionActive || force)
+                {
+                    lastPublishedWalkProtectionActive = false;
+                    lastPublishedWalkRegionCount = 0;
+                    lastPublishedWalkRegionHash = 0;
+                    lastPublishedWalkSnapshot = null;
+                    protectedWalkRegionKeys.Clear();
+                    protectedWalkBundlePaths.Clear();
+                    WalkCollisionEnvelopeChanged?.Invoke(default, protectedWalkRegionKeys, protectedWalkBundlePaths);
+                }
+                return;
+            }
+
+            sceneWalkController.BubbleLoadTimeEmaSeconds = _walkJobs.BubbleLoadTimeEmaSeconds;
+            var env = sceneWalkController.ComputeCollisionEnvelope(isActive: true);
+            var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            var cachedSpatial = System.Threading.Volatile.Read(ref cachedWalkSpatialIndex);
+            Scene3DSpatialIndex? spatialIndex = cachedSpatial != null && ReferenceEquals(cachedSpatial.Snapshot, snapshot)
+                ? cachedSpatial.Index
+                : null;
+            if (spatialIndex == null)
+            {
+                ScheduleWalkSpatialIndexBuild(snapshot, accelerator);
+            }
+
+            var nextRegions = new HashSet<Scene3DRegionKey>();
+            if (spatialIndex != null)
+            {
+                spatialIndex.CollectRegionKeysInBounds(env.BoundsMin, env.BoundsMax, nextRegions);
+                spatialIndex.CollectRegionKeysInSweptEnvelope(env.Origin, env.Velocity, env.LookAheadSeconds, env.CoreRadius, nextRegions);
+
+                if (walkTeleportPending)
+                {
+                    float tpRadius = MathF.Max(env.CoreRadius, Scene3DColliderIndex.DefaultVisualMeshBubbleRadius);
+                    var tpMin = walkTeleportTargetFeet - new System.Numerics.Vector3(tpRadius);
+                    var tpMax = walkTeleportTargetFeet + new System.Numerics.Vector3(tpRadius);
+                    spatialIndex.CollectRegionKeysInBounds(tpMin, tpMax, nextRegions);
+                }
+            }
+
+            int regionHash = 0;
+            foreach (var rk in nextRegions)
+            {
+                regionHash = unchecked(regionHash + HashCode.Combine(rk.X, rk.Z));
+            }
+
+            if (spatialIndex != null
+                && !force
+                && lastPublishedWalkProtectionActive
+                && ReferenceEquals(lastPublishedWalkSnapshot, snapshot)
+                && lastPublishedWalkRegionCount == nextRegions.Count
+                && lastPublishedWalkRegionHash == regionHash)
+            {
+                return;
+            }
+
+            protectedWalkRegionKeys.Clear();
+            foreach (var rk in nextRegions)
+            {
+                protectedWalkRegionKeys.Add(rk);
+            }
+
+            protectedWalkBundlePaths.Clear();
+            if (spatialIndex != null)
+            {
+                var items = snapshot.Items;
+                var uniqueMeshes = snapshot.UniqueMeshes;
+                var queriedItems = new List<int>(128);
+                spatialIndex.QueryBox(env.BoundsMin, env.BoundsMax, queriedItems);
+                for (int i = 0; i < queriedItems.Count; i++)
+                {
+                    int idx = queriedItems[i];
+                    if ((uint)idx >= (uint)items.Count) continue;
+                    var item = items[idx];
+                    if (item == null || item.MeshIndex < 0 || (uint)item.MeshIndex >= (uint)uniqueMeshes.Count) continue;
+                    var um = uniqueMeshes[item.MeshIndex];
+                    if (!string.IsNullOrWhiteSpace(um.MeshOriginalPath))
+                    {
+                        protectedWalkBundlePaths.Add(um.MeshOriginalPath);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(um.MeshSourceFileName))
+                    {
+                        protectedWalkBundlePaths.Add(um.MeshSourceFileName);
+                    }
+                }
+            }
+
+            var terrainColliders = snapshot.TerrainColliders;
+            for (int t = 0; t < terrainColliders.Count; t++)
+            {
+                var tc = terrainColliders[t];
+                if (tc == null || !tc.IsEnabled) continue;
+                if (tc.WorldMax.X < env.BoundsMin.X || tc.WorldMin.X > env.BoundsMax.X
+                    || tc.WorldMax.Y < env.BoundsMin.Y || tc.WorldMin.Y > env.BoundsMax.Y
+                    || tc.WorldMax.Z < env.BoundsMin.Z || tc.WorldMin.Z > env.BoundsMax.Z)
+                    continue;
+                if (!string.IsNullOrWhiteSpace(tc.TerrainDataOriginalPath))
+                {
+                    protectedWalkBundlePaths.Add(tc.TerrainDataOriginalPath);
+                }
+                else if (!string.IsNullOrWhiteSpace(tc.TerrainDataSourceFileName))
+                {
+                    protectedWalkBundlePaths.Add(tc.TerrainDataSourceFileName);
+                }
+            }
+
+            lastPublishedWalkProtectionActive = true;
+            lastPublishedWalkRegionCount = protectedWalkRegionKeys.Count;
+            lastPublishedWalkRegionHash = regionHash;
+            lastPublishedWalkSnapshot = snapshot;
+            WalkCollisionEnvelopeChanged?.Invoke(env, protectedWalkRegionKeys, protectedWalkBundlePaths);
+        }
+
+        private void ScheduleWalkSpatialIndexBuild(Scene3DPreviewSnapshot snapshot, Scene3DCullingAccelerator accelerator)
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref walkSpatialIndexBuildInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var built = accelerator.GetOrBuildSpatialIndex();
+                    if (ReferenceEquals(activeSceneSnapshot, snapshot))
+                    {
+                        System.Threading.Volatile.Write(ref cachedWalkSpatialIndex, new CachedWalkSpatialIndex(snapshot, built));
+                    }
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref walkSpatialIndexBuildInFlight, 0);
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(activeSceneSnapshot, snapshot) && IsWalkModeActive)
+                    {
+                        PublishWalkCollisionProtection(snapshot, force: true);
+                    }
+                }, DispatcherPriority.Background);
+            });
+        }
+
         internal bool IsWalkColliderPreparationPending
         {
             get
             {
+                if (walkTeleportPending)
+                {
+                    return true;
+                }
+
                 if (_walkJobs == null)
                 {
                     return false;
@@ -2798,10 +3319,18 @@ namespace AssetStudio.Avalonia
                 }
 
                 var vm = activeSceneViewModel;
-                if (vm is { CanUseWalkMode: true, IsWalkModeEnabled: true, UseVisualMeshColliders: true, HasAllLayersHidden: false }
-                    && sceneColliderIndex is not { HasVisualMeshProximityBubble: true })
+                if (vm is { CanUseWalkMode: true, IsWalkModeEnabled: true, UseVisualMeshColliders: true, HasAllLayersHidden: false })
                 {
-                    return _walkJobs.BubblePending;
+                    if (sceneColliderIndex is not { HasVisualMeshProximityBubble: true })
+                    {
+                        return _walkJobs.BubblePending;
+                    }
+
+                    float safeMargin = MathF.Max(sceneWalkController.Config.SafeRadius() * 4f, 4.0f);
+                    if (!sceneColliderIndex.IsPositionInsideVisualMeshBubbleMargin(sceneWalkController.FeetPosition, safeMargin))
+                    {
+                        return _walkJobs.BubblePending;
+                    }
                 }
 
                 return false;
@@ -2842,20 +3371,22 @@ namespace AssetStudio.Avalonia
             }
 
             _walkJobs.CancelBubble();
-            if (sceneColliderIndex != null)
-            {
-                sceneColliderIndex.Dispose();
-            }
-
+            var previousIndex = sceneColliderIndex;
             sceneColliderIndex = prepared;
             sceneColliderIndexSnapshot = preparedSnapshot;
             sceneColliderIndexUsedVisualFallback = preparedFallback;
             sceneColliderIndexSkippedNativeColliders = preparedSkipNative;
             sceneSpatialOverlayDirty = true;
+            previousIndex?.Dispose();
             if (walkActive)
             {
-                sceneWalkController.InvalidateGroundSupport();
-                UpdateWalkStatusReadout(vm!);
+                sceneWalkCharacterAnimator?.NotifyColliderTransition();
+                if (!TryCompletePendingWalkTeleport(vm!))
+                {
+                    sceneWalkController.ReconcileAfterColliderSwap(prepared, GetActiveWalkColliderFilter());
+                    UpdateWalkStatusReadout(vm!);
+                }
+                PublishWalkCollisionProtection(preparedSnapshot, force: true);
             }
             return true;
         }
@@ -2884,6 +3415,11 @@ namespace AssetStudio.Avalonia
                     RequestOpenGlFrameIfNeeded();
                 }
             }
+            else if (vm != null && IsWalkModeActive)
+            {
+                UpdateWalkStatusReadout(vm);
+                EnsureSceneFlyTimerRunning();
+            }
         }
 
         private IReadOnlyDictionary<int, Scene3DOccluderMesh>? CaptureWalkOccluders()
@@ -2891,10 +3427,31 @@ namespace AssetStudio.Avalonia
 
         private Func<System.Threading.CancellationToken, Scene3DLazyResolveScope> CaptureWalkResolver()
         {
-            if (Scene3DBeginLazyResolveScope is { } factory) return factory;
+            var fallbackTerrainWithPath = Scene3DResolveTerrainDataWithPath;
+            if (Scene3DBeginLazyResolveScope is { } factory)
+            {
+                if (fallbackTerrainWithPath == null)
+                {
+                    return factory;
+                }
+
+                return token =>
+                {
+                    var scope = factory(token);
+                    if (scope.ResolveTerrainDataWithPath != null)
+                    {
+                        return scope;
+                    }
+                    return new Scene3DLazyResolveScope(
+                        scope.ResolveMesh,
+                        scope.ResolveTerrainData,
+                        ownedScope: scope,
+                        resolveTerrainDataWithPath: fallbackTerrainWithPath);
+                };
+            }
             var mesh = Scene3DResolveMeshForDebug;
             var terrain = Scene3DResolveTerrainData;
-            return _ => new Scene3DLazyResolveScope(mesh, terrain);
+            return _ => new Scene3DLazyResolveScope(mesh, terrain, ownedScope: null, resolveTerrainDataWithPath: fallbackTerrainWithPath);
         }
 
         private void PostWalkIndexReady()
@@ -2968,7 +3525,8 @@ namespace AssetStudio.Avalonia
                     return;
                 }
 
-                if (sceneColliderIndex != null)
+                // Keep the previous index active while rebuilding for the same snapshot so collision never drops to null.
+                if (sceneColliderIndex != null && !ReferenceEquals(sceneColliderIndexSnapshot, snapshot))
                 {
                     _walkJobs.CancelBubble();
                     sceneColliderIndex.Dispose();
@@ -2979,7 +3537,12 @@ namespace AssetStudio.Avalonia
                 }
 
                 bool wantInitialBubble = walkActive && vm.UseVisualMeshColliders && !vm.HasAllLayersHidden;
-                var bubbleCenter = initialBubbleCenter ?? sceneWalkController.FeetPosition;
+                var bubbleCenter = initialBubbleCenter ?? (walkTeleportPending ? walkTeleportTargetFeet : sceneWalkController.FeetPosition);
+                sceneWalkController.BubbleLoadTimeEmaSeconds = _walkJobs.BubbleLoadTimeEmaSeconds;
+                var env = sceneWalkController.ComputeCollisionEnvelope(isActive: walkActive);
+                float bubbleRadius = sceneWalkController.ComputeRecommendedBubbleRadius(Scene3DColliderIndex.DefaultVisualMeshBubbleRadius);
+                var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+                var liveOverrides = CaptureLiveTransformOverridesSnapshot();
                 _walkJobs.StartIndex(CaptureWalkOccluders(), CaptureWalkResolver(), PostWalkIndexReady,
                     snapshot,
                     wantFullFallback,
@@ -2987,7 +3550,14 @@ namespace AssetStudio.Avalonia
                     wantInitialBubble,
                     bubbleCenter,
                     vm.ShowInactiveObjects,
-                    vm.VisibleLayerMask);
+                    vm.VisibleLayerMask,
+                    bubbleRadius: bubbleRadius,
+                    envelopeBoundsMin: env.BoundsMin,
+                    envelopeBoundsMax: env.BoundsMax,
+                    lookAheadVelocity: env.Velocity,
+                    lookAheadSeconds: env.LookAheadSeconds,
+                    cullingAccelerator: accelerator,
+                    liveTransformOverrides: liveOverrides);
                 return;
             }
 
@@ -3006,25 +3576,38 @@ namespace AssetStudio.Avalonia
                 occluderMeshes: occMap,
                 resolveTerrainData: resolveScope.ResolveTerrainData,
                 skipNativeColliders: skipNativeColliders,
-                resolveMesh: resolveScope.ResolveMesh);
+                resolveMesh: resolveScope.ResolveMesh,
+                liveTransformOverrides: CaptureLiveTransformOverridesSnapshot(),
+                resolveTerrainDataWithPath: resolveScope.ResolveTerrainDataWithPath);
             sceneColliderIndexSnapshot = snapshot;
             sceneColliderIndexUsedVisualFallback = wantFullFallback;
             sceneColliderIndexSkippedNativeColliders = skipNativeColliders;
             sceneSpatialOverlayDirty = true;
             if (walkActive)
             {
-                sceneWalkController.InvalidateGroundSupport();
+                sceneWalkCharacterAnimator?.NotifyColliderTransition();
+                sceneWalkController.ReconcileAfterColliderSwap(sceneColliderIndex, GetActiveWalkColliderFilter());
             }
         }
 
         private Scene3DLazyResolveScope BeginScene3DLazyResolveScopeOrFallback(System.Threading.CancellationToken cancellationToken)
         {
             var factory = Scene3DBeginLazyResolveScope;
+            var fallbackTerrainWithPath = Scene3DResolveTerrainDataWithPath;
             if (factory != null)
             {
-                return factory(cancellationToken);
+                var scope = factory(cancellationToken);
+                if (scope.ResolveTerrainDataWithPath != null || fallbackTerrainWithPath == null)
+                {
+                    return scope;
+                }
+                return new Scene3DLazyResolveScope(
+                    scope.ResolveMesh,
+                    scope.ResolveTerrainData,
+                    ownedScope: scope,
+                    resolveTerrainDataWithPath: fallbackTerrainWithPath);
             }
-            return new Scene3DLazyResolveScope(Scene3DResolveMeshForDebug, Scene3DResolveTerrainData);
+            return new Scene3DLazyResolveScope(Scene3DResolveMeshForDebug, Scene3DResolveTerrainData, ownedScope: null, resolveTerrainDataWithPath: fallbackTerrainWithPath);
         }
 
         private bool TryApplyPendingVisualMeshBubbleOnUiThread(Scene3DPreviewViewModel? vm)
@@ -3066,12 +3649,16 @@ namespace AssetStudio.Avalonia
                 return false;
             }
 
-            if (invalidatesGround)
+            sceneWalkCharacterAnimator?.NotifyColliderTransition();
+            if (!TryCompletePendingWalkTeleport(vm!))
             {
-                sceneWalkController.InvalidateGroundSupport();
+                if (invalidatesGround || activeIndex.VisualMeshBubbleColliderCount > 0)
+                {
+                    sceneWalkController.ReconcileAfterColliderSwap(activeIndex, GetActiveWalkColliderFilter());
+                }
+                UpdateWalkStatusReadout(vm!);
             }
-
-            UpdateWalkStatusReadout(vm!);
+            PublishWalkCollisionProtection(activeSceneSnapshot, force: true);
             return true;
         }
 
@@ -3087,6 +3674,11 @@ namespace AssetStudio.Avalonia
             {
                 EnsureSceneFlyTimerRunning();
                 RequestOpenGlFrameIfNeeded();
+            }
+            else if (vm != null && IsWalkModeActive)
+            {
+                UpdateWalkStatusReadout(vm);
+                EnsureSceneFlyTimerRunning();
             }
         }
 
@@ -3116,6 +3708,7 @@ namespace AssetStudio.Avalonia
                 if (index.HasVisualMeshProximityBubble)
                 {
                     index.ClearVisualMeshProximityBubble();
+                    sceneWalkCharacterAnimator?.NotifyColliderTransition();
                     sceneWalkController.InvalidateGroundSupport();
                     if (vm.CanUseWalkMode && vm.IsWalkModeEnabled)
                     {
@@ -3131,48 +3724,101 @@ namespace AssetStudio.Avalonia
                 if (index.HasVisualMeshProximityBubble)
                 {
                     index.ClearVisualMeshProximityBubble();
+                    sceneWalkCharacterAnimator?.NotifyColliderTransition();
                     sceneWalkController.InvalidateGroundSupport();
                     EnsureSceneFlyTimerRunning();
                 }
                 return;
             }
 
-            var bubbleCenter = centerOverride ?? sceneWalkController.FeetPosition;
-
-            // Fast 0 B/tick steady-state check while avatar remains within 16 m of current 48 m bubble center.
-            if (!index.NeedsVisualMeshBubbleUpdate(
-                    snapshot,
-                    bubbleCenter,
-                    Scene3DColliderIndex.DefaultVisualMeshBubbleRecenterThreshold,
-                    vm.ShowInactiveObjects,
-                    vm.VisibleLayerMask))
+            if (walkTeleportPending)
             {
-                return;
-            }
-
-            // During active Walk Mode, stream both initial and recentered 48 m bubbles on a single-flight
-            // background worker so scene switches and 60 FPS navigation never hitch the UI thread.
-            bool useAsyncInitial = allowAsyncInitialBuild && ShouldUseAsyncWalkColliderBuild(allowAsync);
-            bool useAsyncRecenter = allowAsync && centerOverride == null && index.HasVisualMeshProximityBubble;
-            if (useAsyncInitial || useAsyncRecenter)
-            {
-                if (_walkJobs == null || _walkJobs.IsBuildingBubble || scene3DSuspendedByHiddenTab || _suspendedForHiddenTab)
+                if (TryCompletePendingWalkTeleport(vm) || !walkTeleportPending)
                 {
                     return;
                 }
 
-                var targetCenter = bubbleCenter;
-                if (useAsyncRecenter && !useAsyncInitial)
+                if (_walkJobs != null && (_walkJobs.BubblePending || _walkJobs.IndexPending))
                 {
-                    var horizVel = sceneWalkController.Velocity;
-                    horizVel.Y = 0f;
-                    float horizSpeedSq = horizVel.LengthSquared();
-                    if (horizSpeedSq > 0.25f)
-                    {
-                        float horizSpeed = MathF.Sqrt(horizSpeedSq);
-                        float leadDist = MathF.Min(horizSpeed * 0.75f, 6.0f);
-                        targetCenter += horizVel * (leadDist / horizSpeed);
-                    }
+                    return;
+                }
+
+                float tpMargin = MathF.Max(sceneWalkController.Config.SafeRadius() * 4f, 4.0f);
+                var tpItemCenter = (walkTeleportTargetMin + walkTeleportTargetMax) * 0.5f;
+                if (index.IsPositionInsideVisualMeshBubbleMargin(walkTeleportTargetFeet, tpMargin)
+                    && index.IsPositionInsideVisualMeshBubbleMargin(tpItemCenter, tpMargin))
+                {
+                    return;
+                }
+            }
+
+            var bubbleCenter = walkTeleportPending
+                ? walkTeleportBubbleCenter
+                : (centerOverride ?? sceneWalkController.FeetPosition);
+            sceneWalkController.BubbleLoadTimeEmaSeconds = _walkJobs?.BubbleLoadTimeEmaSeconds ?? 0.15f;
+            var env = sceneWalkController.ComputeCollisionEnvelope(isActive: true);
+            float bubbleRadius = sceneWalkController.ComputeRecommendedBubbleRadius(Scene3DColliderIndex.DefaultVisualMeshBubbleRadius);
+            if (walkTeleportPending)
+            {
+                bubbleRadius = MathF.Max(bubbleRadius, walkTeleportBubbleRadius);
+            }
+            float recenterThresh = MathF.Min(
+                Scene3DColliderIndex.DefaultVisualMeshBubbleRecenterThreshold,
+                MathF.Max(4f, bubbleRadius * 0.30f));
+            float interiorMargin = MathF.Max(env.CoreRadius, bubbleRadius * 0.35f);
+
+            bool needsUpdate = walkTeleportPending
+                || index.NeedsVisualMeshBubbleUpdate(
+                    snapshot,
+                    bubbleCenter,
+                    recenterThresh,
+                    vm.ShowInactiveObjects,
+                    vm.VisibleLayerMask)
+                || !index.IsPositionInsideVisualMeshBubbleMargin(bubbleCenter, MathF.Min(interiorMargin, bubbleRadius * 0.45f))
+                || (index.HasVisualMeshProximityBubble && index.VisualMeshBubbleRadius < bubbleRadius * 0.85f)
+                || (index.HasFailedTerrainInBubble && (_walkJobs?.CanRetryBubbleNow ?? true));
+
+            if (!needsUpdate)
+            {
+                return;
+            }
+
+            var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            var liveOverrides = CaptureLiveTransformOverridesSnapshot();
+
+            // Uncapped velocity- and direction-aware look-ahead target derived from rolling bubble load time EMA.
+            var horizVel = new System.Numerics.Vector3(env.Velocity.X, 0f, env.Velocity.Z);
+            float horizSpeed = horizVel.Length();
+            float leadDist = horizSpeed * env.LookAheadSeconds;
+            var targetCenter = walkTeleportPending || centerOverride.HasValue || horizSpeed <= 0.25f
+                ? bubbleCenter
+                : bubbleCenter + horizVel * (leadDist / horizSpeed);
+            System.Numerics.Vector3 envMin;
+            System.Numerics.Vector3 envMax;
+            if (walkTeleportPending)
+            {
+                var tpEnvPad = new System.Numerics.Vector3(bubbleRadius, MathF.Max(bubbleRadius, 96f), bubbleRadius);
+                envMin = System.Numerics.Vector3.Min(walkTeleportTargetMin, bubbleCenter - tpEnvPad);
+                envMax = System.Numerics.Vector3.Max(walkTeleportTargetMax, bubbleCenter + tpEnvPad);
+            }
+            else
+            {
+                envMin = env.BoundsMin;
+                envMax = env.BoundsMax;
+            }
+            System.Numerics.Vector3? lookAheadVelocity = walkTeleportPending ? null : env.Velocity;
+            float lookAheadSeconds = walkTeleportPending ? 0f : env.LookAheadSeconds;
+            float staleTol = walkTeleportPending
+                ? MathF.Max(bubbleRadius, env.CoreRadius + leadDist)
+                : MathF.Max(bubbleRadius * 0.65f, env.CoreRadius + leadDist);
+
+            bool useAsyncInitial = allowAsyncInitialBuild && ShouldUseAsyncWalkColliderBuild(allowAsync);
+            bool useAsyncRecenter = allowAsync && (index.HasVisualMeshProximityBubble || walkTeleportPending);
+            if (useAsyncInitial || useAsyncRecenter)
+            {
+                if (_walkJobs == null || scene3DSuspendedByHiddenTab || _suspendedForHiddenTab)
+                {
+                    return;
                 }
 
                 _walkJobs.StartBubble(CaptureWalkOccluders(), CaptureWalkResolver(), PostWalkBubbleReady,
@@ -3181,7 +3827,16 @@ namespace AssetStudio.Avalonia
                     targetCenter,
                     vm.ShowInactiveObjects,
                     vm.VisibleLayerMask,
-                    invalidatesGround: !index.HasVisualMeshProximityBubble);
+                    invalidatesGround: !index.HasVisualMeshProximityBubble,
+                    bubbleRadius: bubbleRadius,
+                    envelopeBoundsMin: envMin,
+                    envelopeBoundsMax: envMax,
+                    lookAheadVelocity: lookAheadVelocity,
+                    lookAheadSeconds: lookAheadSeconds,
+                    cullingAccelerator: accelerator,
+                    liveTransformOverrides: liveOverrides,
+                    getLiveFeetPosition: ReadPublishedLiveWalkFeet,
+                    staleDistanceTolerance: staleTol);
                 return;
             }
 
@@ -3195,16 +3850,25 @@ namespace AssetStudio.Avalonia
             using var resolveScope = BeginScene3DLazyResolveScopeOrFallback(System.Threading.CancellationToken.None);
             if (index.UpdateVisualMeshProximityBubble(
                     snapshot,
-                    bubbleCenter,
-                    Scene3DColliderIndex.DefaultVisualMeshBubbleRadius,
-                    Scene3DColliderIndex.DefaultVisualMeshBubbleRecenterThreshold,
+                    targetCenter,
+                    bubbleRadius,
+                    recenterThresh,
                     occMap,
                     resolveMesh: resolveScope.ResolveMesh,
                     includeInactive: vm.ShowInactiveObjects,
                     layerMask: vm.VisibleLayerMask,
-                    resolveTerrainData: resolveScope.ResolveTerrainData))
+                    resolveTerrainData: resolveScope.ResolveTerrainData,
+                    envelopeBoundsMin: envMin,
+                    envelopeBoundsMax: envMax,
+                    lookAheadVelocity: lookAheadVelocity,
+                    lookAheadSeconds: lookAheadSeconds,
+                    cullingAccelerator: accelerator,
+                    liveTransformOverrides: liveOverrides,
+                    resolveTerrainDataWithPath: resolveScope.ResolveTerrainDataWithPath))
             {
-                sceneWalkController.InvalidateGroundSupport();
+                sceneWalkCharacterAnimator?.NotifyColliderTransition();
+                sceneWalkController.ReconcileAfterColliderSwap(index, GetActiveWalkColliderFilter());
+                PublishWalkCollisionProtection(snapshot, force: true);
                 EnsureSceneFlyTimerRunning();
             }
         }
@@ -3226,9 +3890,12 @@ namespace AssetStudio.Avalonia
         private void ReleaseWalkAndOverlayCpuResources(bool preserveWalkCharacter = false)
         {
             walkModeWasActive = false;
+            walkTeleportPending = false;
+            walkTeleportSnapshot = null;
             walkStatusInitialized = false;
             walkStatusLastColliderCount = -1;
             walkStatusLastVisualBubbleCount = -1;
+            PublishWalkCollisionProtection(snapshot: null, force: true);
             ReleaseWalkMouseLookLock(pauseHover: false);
             if (!preserveWalkCharacter)
             {
@@ -3300,10 +3967,12 @@ namespace AssetStudio.Avalonia
                 }
                 var filter = GetActiveWalkColliderFilter();
                 sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
+                PublishLiveWalkFeetForBackground(sceneWalkController.FeetPosition);
                 sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
                 UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
                 vm.UpdateCameraReadout(eye);
                 UpdateWalkStatusReadout(vm);
+                PublishWalkCollisionProtection(activeSceneSnapshot, force: true);
                 // Always start physics loop on Walk Mode entry so gravity and ground-support settle
                 // take effect immediately without requiring WASD input!
                 EnsureSceneFlyTimerRunning();
@@ -3435,18 +4104,18 @@ namespace AssetStudio.Avalonia
             }
 
             EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm, allowAsync: true);
-            UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: true, allowAsyncInitialBuild: true);
-            var filter = GetActiveWalkColliderFilter();
-            if (IsWalkColliderPreparationPending)
+            if (walkTeleportPending)
             {
-                // Pause walk gravity while initial colliders / visual-mesh bubble are building off the UI thread.
-                sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var pendingEye, out _, out _);
-                vm.UpdateCameraReadout(pendingEye);
-                UpdateWalkStatusReadout(vm);
-                return;
+                TryCompletePendingWalkTeleport(vm);
             }
+            UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: true, allowAsyncInitialBuild: true);
+
+            var filter = GetActiveWalkColliderFilter();
+            var residency = EvaluateWalkResidencyConstraint(vm);
             var input = new WalkInputState(fwd, right, jumpPressed, jumpHeld, sprintHeld, slowHeld);
-            sceneWalkController.Step(sceneColliderIndex, in input, dt, filter);
+            sceneWalkController.Step(sceneColliderIndex, in input, dt, filter, in residency);
+            PublishLiveWalkFeetForBackground(walkTeleportPending ? walkTeleportTargetFeet : sceneWalkController.FeetPosition);
+            PublishWalkCollisionProtection(activeSceneSnapshot);
             UpdateWalkCharacterAnimationAndFootIk(dt, notify: false);
             sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
             vm.UpdateCameraReadout(eye);
@@ -3473,6 +4142,10 @@ namespace AssetStudio.Avalonia
             bool isThird = sceneWalkController.IsThirdPerson;
             bool mouseLocked = walkMouseLookLocked;
             bool mousePaused = walkMouseLookPausedByEsc;
+            var residencyState = GetEffectiveWalkResidencyState(vm);
+            bool teleportPending = walkTeleportPending;
+            bool gravityGated = sceneWalkController.IsGravityGated;
+            bool boundaryClamped = sceneWalkController.IsClampedByResidentBoundary;
             if (walkStatusInitialized
                 && walkStatusLastThirdPerson == isThird
                 && walkStatusLastGrounded == grounded
@@ -3481,7 +4154,11 @@ namespace AssetStudio.Avalonia
                 && walkStatusLastMouseLookLocked == mouseLocked
                 && walkStatusLastMouseLookPaused == mousePaused
                 && walkStatusLastColliderCount == colCount
-                && walkStatusLastVisualBubbleCount == visCount)
+                && walkStatusLastVisualBubbleCount == visCount
+                && walkStatusLastResidencyState == residencyState
+                && walkStatusLastTeleportPending == teleportPending
+                && walkStatusLastGravityGated == gravityGated
+                && walkStatusLastBoundaryClamped == boundaryClamped)
             {
                 return;
             }
@@ -3495,18 +4172,34 @@ namespace AssetStudio.Avalonia
             walkStatusLastMouseLookPaused = mousePaused;
             walkStatusLastColliderCount = colCount;
             walkStatusLastVisualBubbleCount = visCount;
-            string ground = grounded ? "Grounded" : (steep ? "Sliding" : "Air");
+            walkStatusLastResidencyState = residencyState;
+            walkStatusLastTeleportPending = teleportPending;
+            walkStatusLastGravityGated = gravityGated;
+            walkStatusLastBoundaryClamped = boundaryClamped;
+            string ground = teleportPending
+                ? "Teleporting"
+                : (gravityGated
+                    ? "Held"
+                    : (grounded ? "Grounded" : (steep ? "Sliding" : "Air")));
             string persp = isThird ? "3rd" : "1st";
             string colLabel = visualOnly
                 ? $"{visCount} vis meshes (only)"
                 : $"{colCount} colliders";
+            string stateSuffix = residencyState switch
+            {
+                WalkCollisionResidencyState.Loading => " · Loading collision",
+                WalkCollisionResidencyState.Failed => !string.IsNullOrWhiteSpace(_walkJobs.LastBubbleError ?? _walkJobs.LastIndexError)
+                    ? $" · Collision failed ({_walkJobs.LastBubbleError ?? _walkJobs.LastIndexError})"
+                    : " · Collision retry pending",
+                _ => boundaryClamped ? " · Boundary held" : string.Empty
+            };
             string lookLabel = mouseLocked
                 ? "360° Look (Esc)"
                 : (mousePaused ? "Cursor Free (Click=Look)" : "Mouse Look (Click=360°)");
             string customErr = vm.WalkAvatarMode == Scene3DWalkAvatarMode.CustomGlb && !string.IsNullOrEmpty(vm.CustomWalkAvatarError)
                 ? $" · Custom avatar failed ({vm.CustomWalkAvatarError})"
                 : string.Empty;
-            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colLabel} · {lookLabel}{customErr}");
+            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colLabel} · {lookLabel}{stateSuffix}{customErr}");
         }
 
         private void EnsureSceneOverlayLinesShaderReady()

@@ -462,8 +462,39 @@ public sealed class ProceduralCapsuleAvatarDescriptor : IAvatarVisualDescriptor
 }
 
 /// <summary>
+/// Per-tick residency gating and horizontal boundary constraints supplied by streaming collision.
+/// </summary>
+public readonly struct WalkResidencyConstraint
+{
+    public static WalkResidencyConstraint Unrestricted => default;
+
+    public readonly bool GateGravity;
+    public readonly bool HoldHorizontalMovement;
+    public readonly bool ClampToResidentBounds;
+    public readonly Vector3 ResidentBoundsMin;
+    public readonly Vector3 ResidentBoundsMax;
+    public readonly float BoundaryMargin;
+
+    public WalkResidencyConstraint(
+        bool gateGravity,
+        bool holdHorizontalMovement = false,
+        bool clampToResidentBounds = false,
+        Vector3 residentBoundsMin = default,
+        Vector3 residentBoundsMax = default,
+        float boundaryMargin = 0f)
+    {
+        GateGravity = gateGravity;
+        HoldHorizontalMovement = holdHorizontalMovement;
+        ClampToResidentBounds = clampToResidentBounds;
+        ResidentBoundsMin = residentBoundsMin;
+        ResidentBoundsMax = residentBoundsMax;
+        BoundaryMargin = boundaryMargin;
+    }
+}
+
+/// <summary>
 /// High-fluidity, zero-allocation-per-tick avatar capsule walk controller supporting:
-/// - Substepped capsule collision resolution against all 5 Unity collider types (Box, Sphere, Capsule, Mesh, Terrain)
+/// - Velocity-adaptive substepped capsule collision resolution against all 5 Unity collider types (Box, Sphere, Capsule, Mesh, Terrain)
 /// - Gravity, ground detection/snap, downhill ground stick, coyote time, jump buffer, slope limit clamping
 /// - Iterative wall-slide (up to 4 planes) eliminating corner-snagging
 /// - Smooth stair step-up up to <see cref="WalkAvatarConfig.StepOffset"/>
@@ -475,7 +506,9 @@ public sealed class Scene3DWalkController
     public const float MaxPitchRadians = FreeFlyCameraState.MaxPitchRadians;
     private const int ContactBufferCapacity = 64;
     private const int MaxDepenetrationIterations = 4;
-    private const int MaxSubstepsPerFrame = 16;
+    private const float DefaultBubbleLoadTimeEmaSeconds = 0.15f;
+    private const float DefaultEnvelopeBaseFloorRadius = 8.0f;
+    private const float DefaultEnvelopeSafetyMargin = 4.0f;
 
     private WalkAvatarConfig _config = WalkAvatarConfig.Default;
     private IAvatarVisualDescriptor _avatarVisual;
@@ -584,6 +617,9 @@ public sealed class Scene3DWalkController
         }
     }
     public bool IsGrounded { get; private set; }
+    public bool IsGravityGated { get; private set; }
+    public bool IsClampedByResidentBoundary { get; private set; }
+    public float BubbleLoadTimeEmaSeconds { get; set; } = DefaultBubbleLoadTimeEmaSeconds;
     public bool IsSteppingUp { get; private set; }
     public bool IsOnTooSteepSlope { get; private set; }
     public Vector3 GroundNormal { get; private set; } = Vector3.UnitY;
@@ -632,6 +668,7 @@ public sealed class Scene3DWalkController
     }
 
     public bool IsPhysicsActive => !IsGrounded
+        || IsGravityGated
         || IsOnTooSteepSlope
         || _needsPhysicsSettle
         || HasMoveIntent
@@ -645,6 +682,181 @@ public sealed class Scene3DWalkController
         || _jumpBufferTimer > 0f
         || (IsThirdPerson && _cameraPivotYInitialized && MathF.Abs(ComputeRawThirdPersonPivotY() - _smoothedCameraPivotY) > 1e-3f)
         || (IsThirdPerson && _springArmInitialized && MathF.Abs(_lastTargetSpringArmDistance - _currentSpringArmDistance) > 1e-3f);
+
+    /// <summary>
+    /// Computes the avatar's velocity- and direction-aware protected collision envelope with uncapped
+    /// horizontal look-ahead and dynamic vertical reach derived from rolling bubble load time EMA.
+    /// </summary>
+    public WalkCollisionEnvelope ComputeCollisionEnvelope(
+        bool isActive = true,
+        float baseFloorRadius = DefaultEnvelopeBaseFloorRadius,
+        float safetyMargin = DefaultEnvelopeSafetyMargin)
+    {
+        float radius = _config.SafeRadius();
+        float height = _config.SafeHeight();
+        float safeBaseFloor = float.IsFinite(baseFloorRadius) && baseFloorRadius > 0f
+            ? baseFloorRadius
+            : DefaultEnvelopeBaseFloorRadius;
+        float coreRadius = MathF.Max(radius * 4f, MathF.Max(safeBaseFloor, height * 2.5f));
+        float safeMargin = float.IsFinite(safetyMargin) && safetyMargin >= 0f
+            ? safetyMargin
+            : DefaultEnvelopeSafetyMargin;
+        float loadEma = float.IsFinite(BubbleLoadTimeEmaSeconds) && BubbleLoadTimeEmaSeconds > 0.02f
+            ? BubbleLoadTimeEmaSeconds
+            : DefaultBubbleLoadTimeEmaSeconds;
+
+        var horizVel = new Vector3(
+            float.IsFinite(Velocity.X) ? Velocity.X : 0f,
+            0f,
+            float.IsFinite(Velocity.Z) ? Velocity.Z : 0f);
+        if (_desiredHorizVelXZ.LengthSquared() > horizVel.LengthSquared()
+            && float.IsFinite(_desiredHorizVelXZ.X)
+            && float.IsFinite(_desiredHorizVelXZ.Z))
+        {
+            horizVel = new Vector3(_desiredHorizVelXZ.X, 0f, _desiredHorizVelXZ.Z);
+        }
+
+        float vy = float.IsFinite(Velocity.Y) ? Velocity.Y : 0f;
+        var vel = new Vector3(horizVel.X, vy, horizVel.Z);
+        var origin = _feetPosition;
+        if (!float.IsFinite(origin.X) || !float.IsFinite(origin.Y) || !float.IsFinite(origin.Z))
+        {
+            origin = Vector3.Zero;
+        }
+
+        float horizSpeed = horizVel.Length();
+        float horizLookAhead = horizSpeed * loadEma + safeMargin;
+        float minX = origin.X - coreRadius;
+        float maxX = origin.X + coreRadius;
+        float minZ = origin.Z - coreRadius;
+        float maxZ = origin.Z + coreRadius;
+
+        if (horizSpeed > 1e-4f)
+        {
+            var dirXZ = horizVel / horizSpeed;
+            float tipX = origin.X + dirXZ.X * horizLookAhead;
+            float tipZ = origin.Z + dirXZ.Z * horizLookAhead;
+            minX = MathF.Min(minX, tipX - coreRadius);
+            maxX = MathF.Max(maxX, tipX + coreRadius);
+            minZ = MathF.Min(minZ, tipZ - coreRadius);
+            maxZ = MathF.Max(maxZ, tipZ + coreRadius);
+        }
+
+        float vertMargin = MathF.Max(height * 2f, safeMargin);
+        float vertReachUp = MathF.Max(0f, vy) * loadEma + height + vertMargin;
+        float vertReachDown = MathF.Max(0f, -vy) * loadEma + height + vertMargin;
+        float minY = MathF.Min(origin.Y - coreRadius, origin.Y - vertReachDown);
+        float maxY = MathF.Max(origin.Y + coreRadius, origin.Y + vertReachUp);
+
+        return new WalkCollisionEnvelope(
+            origin,
+            vel,
+            coreRadius,
+            loadEma,
+            new Vector3(minX, minY, minZ),
+            new Vector3(maxX, maxY, maxZ),
+            isActive);
+    }
+
+    public float ComputeRecommendedBubbleRadius(
+        float baseBubbleRadius = Scene3DColliderIndex.DefaultVisualMeshBubbleRadius,
+        float safetyMargin = DefaultEnvelopeSafetyMargin)
+    {
+        var env = ComputeCollisionEnvelope(isActive: true, baseFloorRadius: DefaultEnvelopeBaseFloorRadius, safetyMargin: safetyMargin);
+        float horizSpeed = new Vector2(env.Velocity.X, env.Velocity.Z).Length();
+        float horizLookAhead = horizSpeed * env.LookAheadSeconds + MathF.Max(0f, safetyMargin);
+        float safeBase = float.IsFinite(baseBubbleRadius) && baseBubbleRadius >= 4f
+            ? baseBubbleRadius
+            : Scene3DColliderIndex.DefaultVisualMeshBubbleRadius;
+        return MathF.Max(safeBase, env.CoreRadius + horizLookAhead);
+    }
+
+    /// <summary>
+    /// Re-verifies ground support and gently resolves any overlap after an atomic collider/bubble swap
+    /// without kicking the avatar backward into solid geometry.
+    /// </summary>
+    public void ReconcileAfterColliderSwap(Scene3DColliderIndex? index, ColliderQueryFilter filter)
+    {
+        if (index == null || !index.HasAnyColliders)
+        {
+            IsGrounded = false;
+            LastGroundColliderIndex = -1;
+            _needsPhysicsSettle = true;
+            InvalidateCameraPoseCache();
+            return;
+        }
+
+        float radius = _config.SafeRadius();
+        float height = _config.SafeHeight();
+        float stepOffset = _config.SafeStepOffset();
+        var preSwapFeet = FeetPosition;
+        var prevVel = Velocity;
+        var prevHorizDir = new Vector3(prevVel.X, 0f, prevVel.Z);
+        float prevHorizLenSq = prevHorizDir.LengthSquared();
+
+        _insidePhysicsStep = true;
+        try
+        {
+            DepenetrateAtCurrentPosition(index, filter, out bool foundGround, out var groundN, out int groundIdx, out var groundShape);
+
+            var delta = FeetPosition - preSwapFeet;
+            float maxSafeHoriz = MathF.Max(radius * 1.15f, 0.45f);
+            float maxSafeVert = MathF.Max(height * 1.25f, radius * 4.0f);
+            if (!float.IsFinite(FeetPosition.X) || !float.IsFinite(FeetPosition.Y) || !float.IsFinite(FeetPosition.Z)
+                || (delta.X * delta.X + delta.Z * delta.Z) > maxSafeHoriz * maxSafeHoriz
+                || MathF.Abs(delta.Y) > maxSafeVert)
+            {
+                FeetPosition = preSwapFeet;
+                foundGround = false;
+            }
+            else if (prevHorizLenSq > 0.04f)
+            {
+                // Avoid kicking the avatar sharply backward along its current motion vector on pop-in overlap.
+                var horizDelta = new Vector3(delta.X, 0f, delta.Z);
+                var unitDir = prevHorizDir / MathF.Sqrt(prevHorizLenSq);
+                float backProj = Vector3.Dot(horizDelta, unitDir);
+                if (backProj < -radius * 0.5f && delta.Y <= stepOffset + 0.05f)
+                {
+                    FeetPosition = new Vector3(
+                        preSwapFeet.X + (horizDelta.X - unitDir.X * backProj),
+                        FeetPosition.Y,
+                        preSwapFeet.Z + (horizDelta.Z - unitDir.Z * backProj));
+                }
+            }
+
+            float liftedY = FeetPosition.Y - preSwapFeet.Y;
+            if (liftedY > 0.01f && liftedY <= stepOffset)
+            {
+                _smoothedStepOffsetY = Math.Clamp(_smoothedStepOffsetY + liftedY, 0f, stepOffset);
+            }
+
+            if (foundGround || CheckGroundSupport(index, filter, out groundN, out groundIdx, out groundShape))
+            {
+                IsGrounded = true;
+                GroundNormal = groundN;
+                LastGroundColliderIndex = groundIdx;
+                LastGroundShapeType = groundShape;
+                _coyoteTimer = _config.CoyoteTimeSeconds;
+                if (Velocity.Y < 0f)
+                {
+                    Velocity = new Vector3(Velocity.X, 0f, Velocity.Z);
+                }
+            }
+            else
+            {
+                IsGrounded = false;
+                LastGroundColliderIndex = -1;
+            }
+        }
+        finally
+        {
+            _insidePhysicsStep = false;
+        }
+
+        _needsPhysicsSettle = true;
+        UpdateGroundHeightProbe(index, filter);
+        InvalidateCameraPoseCache();
+    }
 
     /// <summary>
     /// Clears transient movement intent, sprint/jump flags, residual turn rate, and sub-threshold velocity
@@ -1392,6 +1604,18 @@ public sealed class Scene3DWalkController
         in WalkInputState input,
         float dtSeconds,
         ColliderQueryFilter filter)
+        => Step(index, in input, dtSeconds, filter, WalkResidencyConstraint.Unrestricted);
+
+    /// <summary>
+    /// Advances the avatar capsule physics by <paramref name="dtSeconds"/> honoring residency gravity gating
+    /// and resident-cell horizontal boundary clamping with zero heap allocations.
+    /// </summary>
+    public void Step(
+        Scene3DColliderIndex? index,
+        in WalkInputState input,
+        float dtSeconds,
+        ColliderQueryFilter filter,
+        in WalkResidencyConstraint residency)
     {
         RotateLook(input.DeltaYawRadians, input.DeltaPitchRadians);
 
@@ -1401,6 +1625,8 @@ public sealed class Scene3DWalkController
         }
 
         InvalidateCameraPoseCache();
+        IsGravityGated = residency.GateGravity;
+        IsClampedByResidentBoundary = false;
 
         float dt = Math.Clamp(dtSeconds, 1e-5f, 0.05f);
         float radius = _config.SafeRadius();
@@ -1408,12 +1634,13 @@ public sealed class Scene3DWalkController
         float stepOffset = _config.SafeStepOffset();
         float cosSlopeLimit = _config.SafeCosSlopeLimit();
         float walkSpeed = _config.SafeWalkSpeed();
+        float sprintMult = float.IsFinite(_config.SprintMultiplier) ? Math.Clamp(_config.SprintMultiplier, 1f, 20f) : 2.0f;
         float speedMult = input.SprintHeld
-            ? MathF.Max(1f, _config.SprintMultiplier)
+            ? sprintMult
             : (input.SlowHeld ? Math.Clamp(_config.SlowMultiplier, 0.1f, 1f) : 1f);
         float moveSpeed = walkSpeed * speedMult;
 
-        if (input.JumpPressed)
+        if (input.JumpPressed && !residency.GateGravity)
         {
             _jumpBufferTimer = MathF.Max(0f, _config.JumpBufferSeconds);
         }
@@ -1536,9 +1763,45 @@ public sealed class Scene3DWalkController
             _desiredHorizVelXZ = smoothHorizVel;
         }
 
-        // Fast no-collider fallback (empty world): pure ballistic movement without floor
+        if (residency.HoldHorizontalMovement)
+        {
+            smoothHorizVel = Vector3.Zero;
+            _desiredHorizVelXZ = Vector3.Zero;
+        }
+
+        // Fast no-collider fallback: gate gravity safely when residency is pending/failed,
+        // otherwise use pure ballistic movement for empty scenes.
         if (index == null || !index.HasAnyColliders)
         {
+            if (residency.GateGravity)
+            {
+                float heldVy = 0f;
+                Vector3 nextHoriz = residency.HoldHorizontalMovement ? Vector3.Zero : smoothHorizVel;
+                var candidateFeet = _feetPosition + new Vector3(nextHoriz.X * dt, 0f, nextHoriz.Z * dt);
+                if (residency.ClampToResidentBounds)
+                {
+                    candidateFeet = ClampFeetToResidentBounds(_feetPosition, candidateFeet, in residency, ref nextHoriz, out bool clamped);
+                    if (clamped)
+                    {
+                        _desiredHorizVelXZ = new Vector3(
+                            nextHoriz.X == 0f ? 0f : _desiredHorizVelXZ.X,
+                            0f,
+                            nextHoriz.Z == 0f ? 0f : _desiredHorizVelXZ.Z);
+                    }
+                    IsClampedByResidentBoundary = clamped;
+                }
+                _feetPosition = candidateFeet;
+                Velocity = new Vector3(nextHoriz.X, heldVy, nextHoriz.Z);
+                IsSteppingUp = false;
+                IsOnTooSteepSlope = false;
+                _steepSlideVelXZ = Vector3.Zero;
+                _needsPhysicsSettle = true;
+                UpdateGroundHeightProbe(null, filter);
+                UpdateThirdPersonCameraPivotSmoothing(dt);
+                UpdateSpringArmSmoothing(null, filter, dt, height);
+                return;
+            }
+
             if (_jumpBufferTimer > 0f)
             {
                 Velocity = new Vector3(smoothHorizVel.X, _config.JumpSpeed, smoothHorizVel.Z);
@@ -1564,16 +1827,28 @@ public sealed class Scene3DWalkController
             return;
         }
 
-        // Adaptive substepping: prevents tunneling through thin walls/floors even at high sprint/fall speeds
+        // Velocity-adaptive substepping derived directly from displacement / (radius * 0.5)
+        // in double precision so extreme finite configs cannot overflow to 1 substep or freeze the thread.
         float maxSubDt = float.IsFinite(_config.MaxSubstepDt) && _config.MaxSubstepDt > 1e-4f
             ? _config.MaxSubstepDt
             : (1f / 120f);
-        float maxStepDisp = MathF.Max(0.05f, radius * 0.40f);
-        float peakHorizSpeed = MathF.Max(smoothHorizVel.Length(), _steepSlideVelXZ.Length());
-        float peakSpeed = MathF.Max(peakHorizSpeed, MathF.Abs(Velocity.Y) + MathF.Abs(_config.Gravity) * dt);
-        int stepsByTime = (int)MathF.Ceiling(dt / maxSubDt);
-        int stepsBySpeed = peakSpeed > 1e-4f ? (int)MathF.Ceiling((peakSpeed * dt) / maxStepDisp) : 1;
-        int substeps = Math.Clamp(Math.Max(stepsByTime, stepsBySpeed), 1, MaxSubstepsPerFrame);
+        double maxStepDisp = Math.Max(0.05d, radius * 0.5d);
+        double peakHorizSpeed = Math.Max(
+            float.IsFinite(smoothHorizVel.X) && float.IsFinite(smoothHorizVel.Z) ? (double)smoothHorizVel.Length() : 0d,
+            float.IsFinite(_steepSlideVelXZ.X) && float.IsFinite(_steepSlideVelXZ.Z) ? (double)_steepSlideVelXZ.Length() : 0d);
+        double safeAbsVy = float.IsFinite(Velocity.Y) ? Math.Abs((double)Velocity.Y) : 0d;
+        double safeAbsG = float.IsFinite(_config.Gravity) ? Math.Min(Math.Abs((double)_config.Gravity), 200d) : 18d;
+        double peakVertSpeed = residency.GateGravity
+            ? Math.Max(0d, float.IsFinite(Velocity.Y) ? Velocity.Y : 0d)
+            : safeAbsVy + safeAbsG * dt;
+        double maxDisplacement = Math.Sqrt(peakHorizSpeed * peakHorizSpeed + peakVertSpeed * peakVertSpeed) * dt;
+        double stepsByTimeD = Math.Ceiling(dt / (double)maxSubDt);
+        double stepsBySpeedD = double.IsFinite(maxDisplacement) && maxDisplacement > 1e-4d
+            ? Math.Ceiling(maxDisplacement / maxStepDisp)
+            : 1d;
+        double rawSubsteps = Math.Max(1d, Math.Max(double.IsFinite(stepsByTimeD) ? stepsByTimeD : 1d, stepsBySpeedD));
+        const double maxSafeSubstepsPerFrame = 1024d;
+        int substeps = rawSubsteps > maxSafeSubstepsPerFrame ? (int)maxSafeSubstepsPerFrame : (int)rawSubsteps;
         float subDt = dt / substeps;
 
         IsSteppingUp = false;
@@ -1584,7 +1859,7 @@ public sealed class Scene3DWalkController
         {
             for (int s = 0; s < substeps; s++)
             {
-                StepSingleSubstep(index, smoothHorizVel, input.JumpHeld, subDt, radius, height, stepOffset, cosSlopeLimit, filter, ref frameMoveDispXZ);
+                StepSingleSubstep(index, smoothHorizVel, input.JumpHeld, subDt, radius, height, stepOffset, cosSlopeLimit, filter, in residency, ref frameMoveDispXZ);
             }
         }
         finally
@@ -1765,6 +2040,117 @@ public sealed class Scene3DWalkController
         _cameraPoseCacheValid = true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector3 ClampFeetToResidentBounds(
+        Vector3 previousFeet,
+        Vector3 candidateFeet,
+        in WalkResidencyConstraint residency,
+        ref Vector3 velocityXZ,
+        out bool clamped)
+    {
+        clamped = false;
+        float margin = float.IsFinite(residency.BoundaryMargin) && residency.BoundaryMargin >= 0f
+            ? residency.BoundaryMargin
+            : 0f;
+        float minX = residency.ResidentBoundsMin.X + margin;
+        float maxX = residency.ResidentBoundsMax.X - margin;
+        float minZ = residency.ResidentBoundsMin.Z + margin;
+        float maxZ = residency.ResidentBoundsMax.Z - margin;
+        if (!float.IsFinite(minX) || !float.IsFinite(maxX) || !float.IsFinite(minZ) || !float.IsFinite(maxZ))
+        {
+            return candidateFeet;
+        }
+
+        float x = candidateFeet.X;
+        float z = candidateFeet.Z;
+
+        if (minX > maxX)
+        {
+            if (x != previousFeet.X)
+            {
+                x = previousFeet.X;
+                velocityXZ.X = 0f;
+                clamped = true;
+            }
+        }
+        else if (previousFeet.X < minX)
+        {
+            // Already outside on -X: allow moving back toward the resident bounds, block moving further out.
+            if (x < previousFeet.X)
+            {
+                x = previousFeet.X;
+                if (velocityXZ.X < 0f) velocityXZ.X = 0f;
+                clamped = true;
+            }
+        }
+        else if (previousFeet.X > maxX)
+        {
+            // Already outside on +X: allow moving back toward the resident bounds, block moving further out.
+            if (x > previousFeet.X)
+            {
+                x = previousFeet.X;
+                if (velocityXZ.X > 0f) velocityXZ.X = 0f;
+                clamped = true;
+            }
+        }
+        else if (x < minX)
+        {
+            x = minX;
+            if (velocityXZ.X < 0f) velocityXZ.X = 0f;
+            clamped = true;
+        }
+        else if (x > maxX)
+        {
+            x = maxX;
+            if (velocityXZ.X > 0f) velocityXZ.X = 0f;
+            clamped = true;
+        }
+
+        if (minZ > maxZ)
+        {
+            if (z != previousFeet.Z)
+            {
+                z = previousFeet.Z;
+                velocityXZ.Z = 0f;
+                clamped = true;
+            }
+        }
+        else if (previousFeet.Z < minZ)
+        {
+            // Already outside on -Z: allow moving back toward the resident bounds, block moving further out.
+            if (z < previousFeet.Z)
+            {
+                z = previousFeet.Z;
+                if (velocityXZ.Z < 0f) velocityXZ.Z = 0f;
+                clamped = true;
+            }
+        }
+        else if (previousFeet.Z > maxZ)
+        {
+            // Already outside on +Z: allow moving back toward the resident bounds, block moving further out.
+            if (z > previousFeet.Z)
+            {
+                z = previousFeet.Z;
+                if (velocityXZ.Z > 0f) velocityXZ.Z = 0f;
+                clamped = true;
+            }
+        }
+        else if (z < minZ)
+        {
+            z = minZ;
+            if (velocityXZ.Z < 0f) velocityXZ.Z = 0f;
+            clamped = true;
+        }
+        else if (z > maxZ)
+        {
+            z = maxZ;
+            if (velocityXZ.Z > 0f) velocityXZ.Z = 0f;
+            clamped = true;
+        }
+
+        return new Vector3(x, candidateFeet.Y, z);
+    }
+
     private void StepSingleSubstep(
         Scene3DColliderIndex index,
         Vector3 wishVelXZ,
@@ -1775,6 +2161,7 @@ public sealed class Scene3DWalkController
         float stepOffset,
         float cosSlopeLimit,
         ColliderQueryFilter filter,
+        in WalkResidencyConstraint residency,
         ref Vector3 frameMoveDispXZ)
     {
         bool wasGrounded = IsGrounded;
@@ -1782,7 +2169,7 @@ public sealed class Scene3DWalkController
         bool justJumped = false;
         IsOnTooSteepSlope = false;
 
-        // 1. Initial depenetration if starting overlapping any collider
+        // Initial depenetration if starting overlapping any collider
         DepenetrateAtCurrentPosition(index, filter, out bool initGround, out var initGroundN, out int initGroundIdx, out var initGroundShape);
         if (initGround)
         {
@@ -1794,8 +2181,8 @@ public sealed class Scene3DWalkController
             _coyoteTimer = _config.CoyoteTimeSeconds;
         }
 
-        // 2. Jump check (grounded OR within coyote time)
-        if (_jumpBufferTimer > 0f && (wasGrounded || _coyoteTimer > 0f))
+        // Jump check (grounded OR within coyote time) when residency allows gravity
+        if (!residency.GateGravity && _jumpBufferTimer > 0f && (wasGrounded || _coyoteTimer > 0f))
         {
             Velocity = new Vector3(Velocity.X, _config.JumpSpeed, Velocity.Z);
             IsGrounded = false;
@@ -1887,6 +2274,22 @@ public sealed class Scene3DWalkController
                 }
             }
 
+            if (residency.ClampToResidentBounds)
+            {
+                var velCopy = effectiveHorizVel;
+                var clampedFeet = ClampFeetToResidentBounds(posBeforeHoriz, FeetPosition, in residency, ref velCopy, out bool clamped);
+                if (clamped)
+                {
+                    FeetPosition = clampedFeet;
+                    effectiveHorizVel = velCopy;
+                    _desiredHorizVelXZ = new Vector3(
+                        velCopy.X == 0f ? 0f : _desiredHorizVelXZ.X,
+                        0f,
+                        velCopy.Z == 0f ? 0f : _desiredHorizVelXZ.Z);
+                    IsClampedByResidentBoundary = true;
+                }
+            }
+
             // Accumulate ONLY actual commanded/slide displacement so overlap depenetration never creates reverse or exploding velocity.
             var subMoveXZ = new Vector3(FeetPosition.X - posBeforeHoriz.X, 0f, FeetPosition.Z - posBeforeHoriz.Z);
             float effLenSq = effectiveHorizVel.LengthSquared();
@@ -1909,11 +2312,17 @@ public sealed class Scene3DWalkController
             }
         }
 
-        // 4. Vertical integration (gravity + ceiling/floor collision + true tangential steep-slope gravity slide)
+        // Vertical integration (gated safely when collision residency is unready)
         if (steppedUpThisSubstep)
         {
             Velocity = new Vector3(Velocity.X, 0f, Velocity.Z);
             _coyoteTimer = _config.CoyoteTimeSeconds;
+            return;
+        }
+
+        if (residency.GateGravity)
+        {
+            Velocity = new Vector3(Velocity.X, 0f, Velocity.Z);
             return;
         }
 
@@ -2186,15 +2595,42 @@ public sealed class Scene3DWalkController
             bool hadWallThisBounce = false;
             bool hitCeilingThisBounce = false;
 
-            // Anti-tunnel guard for thin single-plane MeshCollider walls: if the capsule centerline would
-            // cross a non-walkable wall face during this bounce, clamp on the entry side (never behind posBeforeBounce).
+            // Swept capsule volume anti-tunnel guard across feet, knees, chest, head, and lateral rim offsets.
             float clampedMoveLen = moveLen;
             bool antiTunnelHit = false;
             Vector3 antiTunnelNormal = Vector3.Zero;
-            for (int probe = 0; probe < 2; probe++)
+            var moveHoriz = new Vector3(moveDir.X, 0f, moveDir.Z);
+            float moveHorizLenSq = moveHoriz.LengthSquared();
+            var sideXZ = moveHorizLenSq > 1e-8f
+                ? new Vector3(-moveHoriz.Z, 0f, moveHoriz.X) / MathF.Sqrt(moveHorizLenSq)
+                : Vector3.UnitX;
+            float sideOffset = radius * 0.55f;
+            float sideFrontDepth = MathF.Sqrt(MathF.Max(0f, radius * radius - sideOffset * sideOffset));
+
+            float feetProbeY = posBeforeBounce.Y + radius + 0.02f;
+            float kneeProbeY = MathF.Max(feetProbeY + 0.03f, posBeforeBounce.Y + capsuleHeight * 0.35f);
+            float chestProbeY = posBeforeBounce.Y + capsuleHeight * 0.62f;
+            float headProbeY = MathF.Max(chestProbeY, posBeforeBounce.Y + capsuleHeight - radius * 0.6f);
+
+            for (int probe = 0; probe < 6; probe++)
             {
-                float probeY = probe == 0 ? (posBeforeBounce.Y + radius + 0.02f) : (posBeforeBounce.Y + capsuleHeight * 0.55f);
-                var rayOrigin = new Vector3(posBeforeBounce.X, probeY, posBeforeBounce.Z);
+                float probeY;
+                float lat;
+                float frontDepth;
+                switch (probe)
+                {
+                    case 0: probeY = feetProbeY; lat = 0f; frontDepth = radius; break;
+                    case 1: probeY = kneeProbeY; lat = 0f; frontDepth = radius; break;
+                    case 2: probeY = chestProbeY; lat = 0f; frontDepth = radius; break;
+                    case 3: probeY = headProbeY; lat = 0f; frontDepth = radius; break;
+                    case 4: probeY = chestProbeY; lat = sideOffset; frontDepth = sideFrontDepth; break;
+                    default: probeY = chestProbeY; lat = -sideOffset; frontDepth = sideFrontDepth; break;
+                }
+
+                var rayOrigin = new Vector3(
+                    posBeforeBounce.X + sideXZ.X * lat,
+                    probeY,
+                    posBeforeBounce.Z + sideXZ.Z * lat);
                 if (index.Raycast(rayOrigin, moveDir, clampedMoveLen, out var hit, filter)
                     && hit.Distance > 1e-4f
                     && hit.Distance <= clampedMoveLen
@@ -2207,7 +2643,7 @@ public sealed class Scene3DWalkController
                         float denom = -Vector3.Dot(moveDir, hit.Normal);
                         if (denom > 0.15f)
                         {
-                            float tStop = Math.Clamp(hit.Distance - radius / MathF.Max(denom, 0.25f), 0f, clampedMoveLen);
+                            float tStop = Math.Clamp(hit.Distance - frontDepth / MathF.Max(denom, 0.25f), 0f, clampedMoveLen);
                             clampedMoveLen = tStop;
                             antiTunnelHit = true;
                             antiTunnelNormal = hitHorizN / MathF.Sqrt(hitHLenSq);

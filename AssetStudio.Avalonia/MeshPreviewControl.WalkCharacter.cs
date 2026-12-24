@@ -327,7 +327,8 @@ namespace AssetStudio.Avalonia
 
             var motion = sceneWalkController.CreateMotionInput();
             var filter = GetActiveWalkColliderFilter();
-            sceneWalkCharacterAnimator.Update(dt, in motion, sceneColliderIndex, filter);
+            float effectiveDt = (walkTeleportPending || sceneWalkController.IsGravityGated) ? 0f : dt;
+            sceneWalkCharacterAnimator.Update(effectiveDt, in motion, sceneColliderIndex, filter);
             if (notify)
             {
                 NotifyWalkAvatarFrameChanged();
