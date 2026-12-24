@@ -3,12 +3,13 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Caching;
 using AssetStudio.Scheduling;
+using AssetStudio.Storage;
 
 namespace AssetStudio.Analysis;
 
@@ -90,7 +91,17 @@ public sealed class ProjectAnalysisService
         }
 
         var path = Path.Combine(GetProjectCacheDirectory(projectRoot), AnalysisFileName);
-        return TryReadJson<ProjectAnalysisReport>(path);
+        var report = TryReadJson<ProjectAnalysisReport>(path);
+        if (report != null)
+        {
+            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata, projectRoot);
+        }
+        else
+        {
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata, projectRoot);
+        }
+
+        return report;
     }
 
     public ProjectAnalysisResult? TryLoadCachedResult(string projectRoot)
@@ -104,6 +115,7 @@ public sealed class ProjectAnalysisService
         var report = TryReadJson<ProjectAnalysisReport>(Path.Combine(dir, AnalysisFileName));
         if (report == null)
         {
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata, projectRoot);
             return null;
         }
 
@@ -113,9 +125,11 @@ public sealed class ProjectAnalysisService
 
         if (scriptIndex == null || addressables == null || hints == null)
         {
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata, projectRoot);
             return null;
         }
 
+        CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata, projectRoot);
         return new ProjectAnalysisResult
         {
             Report = report,
@@ -135,15 +149,22 @@ public sealed class ProjectAnalysisService
 
         try
         {
-            var baseFull = Path.GetFullPath(_cacheBaseDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-            var targetFull = Path.GetFullPath(GetProjectCacheDirectory(projectRoot));
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var normalizedBase = StoragePathProtection.NormalizeFullPath(_cacheBaseDirectory);
+            var normalizedTarget = StoragePathProtection.NormalizeFullPath(GetProjectCacheDirectory(projectRoot));
+            var protectedRoots = TempStorageRouter.Default.GetProtectedRoots();
 
-            if (targetFull.StartsWith(baseFull, comparison) && Directory.Exists(targetFull))
+            if (!StoragePathProtection.IsStrictlyInsideRoot(normalizedBase, normalizedTarget)
+                || StoragePathProtection.HasReparsePointInChain(normalizedBase, normalizedTarget)
+                || StoragePathProtection.IsProtectedPath(normalizedTarget, protectedRoots)
+                || StoragePathProtection.ContainsProtectedDescendant(normalizedTarget, protectedRoots))
             {
-                Directory.Delete(targetFull, recursive: true);
+                Logger.Warning($"Refused to delete unsafe or protected project analysis cache '{normalizedTarget}'.");
+                return;
+            }
+
+            if (Directory.Exists(normalizedTarget))
+            {
+                Directory.Delete(normalizedTarget, recursive: true);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -718,12 +739,34 @@ public sealed class ProjectAnalysisService
             Directory.CreateDirectory(directory);
         }
 
-        var tempPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var tempPath = targetPath + "." + Environment.ProcessId + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            var json = JsonSerializer.Serialize(value, JsonOptions);
-            File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            long previousBytes = 0;
+            try
+            {
+                if (File.Exists(targetPath))
+                {
+                    previousBytes = new FileInfo(targetPath).Length;
+                }
+            }
+            catch
+            {
+            }
+
+            byte[] utf8 = JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(utf8, 0, utf8.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
             File.Move(tempPath, targetPath, overwrite: true);
+            long delta = utf8.LongLength - previousBytes;
+            if (delta != 0)
+            {
+                CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(CacheCategory.Metadata, deltaBytes: delta);
+            }
         }
         catch
         {

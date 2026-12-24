@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Analysis
 {
@@ -410,6 +411,7 @@ namespace AssetStudio.Analysis
                 var existing = existingNode.Value.Digests;
                 if (existing.HasAttempted(requiredObject))
                 {
+                    CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Snapshot);
                     if (registered != null)
                     {
                         registered.Remove(requiredObject);
@@ -421,6 +423,8 @@ namespace AssetStudio.Analysis
 
                     return existing;
                 }
+
+                CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Snapshot);
 
                 HashSet<(string SerializedFileName, long PathId)> extraTargets;
                 if (registered != null && registered.Count > 0)
@@ -463,6 +467,7 @@ namespace AssetStudio.Analysis
                 requestedSet = new HashSet<(string, long)>(1) { requiredObject };
             }
 
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Snapshot);
             var digests = new ContainerDigests();
             var newNode = new LinkedListNode<DigestCacheEntry>(new DigestCacheEntry(containerPath, digests));
             _digestsLru.AddFirst(newNode);
@@ -498,6 +503,7 @@ namespace AssetStudio.Analysis
                 _digestsLru.RemoveLast();
                 _digestsByPath.Remove(tail.Value.Path);
                 _cachedDigestEntryCount -= tail.Value.Digests.EntryCount;
+                CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Snapshot);
             }
         }
 

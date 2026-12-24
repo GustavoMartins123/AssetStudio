@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -8,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Scripting;
 
@@ -42,6 +44,11 @@ public sealed class Il2CppDumpScriptService
         @"//\s*RVA:\s*0x(?<rva>[0-9A-Fa-f]+)(?:\s+Offset:\s*0x(?<off>[0-9A-Fa-f]+))?(?:\s+VA:\s*0x(?<va>[0-9A-Fa-f]+))?",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly StringComparer s_pathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly StringComparison s_pathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     private sealed class CachedDumpIndex
     {
         public required string FilePath { get; init; }
@@ -50,16 +57,28 @@ public sealed class Il2CppDumpScriptService
         public Dictionary<string, List<Il2CppDumpTypeSpan>> ByFullName { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, List<Il2CppDumpTypeSpan>> BySimpleName { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int TotalTypes { get; set; }
+        public long EstimatedBytes { get; set; }
     }
 
     private readonly object _cacheLock = new();
+    private readonly SingleFlightCoalescer<string, CachedDumpIndex> _indexCoalescer = new(s_pathComparer);
     private CachedDumpIndex? _cachedDumpIndex;
 
     public void ClearCache()
     {
+        long reclaimed = 0;
         lock (_cacheLock)
         {
-            _cachedDumpIndex = null;
+            if (_cachedDumpIndex != null)
+            {
+                reclaimed = _cachedDumpIndex.EstimatedBytes;
+                _cachedDumpIndex = null;
+            }
+        }
+
+        if (reclaimed > 0)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Metadata, deltaBytes: -reclaimed);
         }
     }
 
@@ -572,26 +591,79 @@ public sealed class Il2CppDumpScriptService
 
     private CachedDumpIndex GetOrBuildDumpIndex(string dumpCsPath, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var fullPath = Path.GetFullPath(dumpCsPath);
         var info = new FileInfo(fullPath);
 
         lock (_cacheLock)
         {
             if (_cachedDumpIndex != null
-                && string.Equals(_cachedDumpIndex.FilePath, fullPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(_cachedDumpIndex.FilePath, fullPath, s_pathComparison)
                 && _cachedDumpIndex.FileLength == info.Length
                 && _cachedDumpIndex.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
             {
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
                 return _cachedDumpIndex;
             }
         }
 
-        var built = BuildDumpIndex(fullPath, info.Length, info.LastWriteTimeUtc.Ticks, cancellationToken);
-        lock (_cacheLock)
-        {
-            _cachedDumpIndex = built;
-        }
-        return built;
+        var flightKey = $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+        return _indexCoalescer.Execute(
+            flightKey,
+            _ =>
+            {
+                lock (_cacheLock)
+                {
+                    if (_cachedDumpIndex != null
+                        && string.Equals(_cachedDumpIndex.FilePath, fullPath, s_pathComparison)
+                        && _cachedDumpIndex.FileLength == info.Length
+                        && _cachedDumpIndex.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
+                    {
+                        return _cachedDumpIndex;
+                    }
+                }
+
+                CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata);
+                long startTicks = Stopwatch.GetTimestamp();
+                var built = BuildDumpIndex(fullPath, info.Length, info.LastWriteTimeUtc.Ticks, CancellationToken.None);
+                double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                built.EstimatedBytes = EstimateDumpIndexBytes(built);
+
+                long replacedBytes = 0;
+                bool evicted = false;
+                lock (_cacheLock)
+                {
+                    if (_cachedDumpIndex != null)
+                    {
+                        replacedBytes = _cachedDumpIndex.EstimatedBytes;
+                        evicted = true;
+                    }
+
+                    _cachedDumpIndex = built;
+                }
+
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Metadata, rebuildMs: rebuildMs);
+                if (evicted)
+                {
+                    CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Metadata, reclaimedBytes: replacedBytes);
+                }
+
+                long netDelta = built.EstimatedBytes - replacedBytes;
+                if (netDelta != 0)
+                {
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Metadata, deltaBytes: netDelta);
+                }
+
+                return built;
+            },
+            cancellationToken);
+    }
+
+    private static long EstimateDumpIndexBytes(CachedDumpIndex index)
+    {
+        return (long)index.TotalTypes * 128L
+            + (long)index.ByFullName.Count * 48L
+            + (long)index.BySimpleName.Count * 48L;
     }
 
     private static CachedDumpIndex BuildDumpIndex(

@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Caching;
 using AssetStudio.Indexing.Graph;
 using AssetStudio.Scheduling;
 
@@ -132,13 +133,17 @@ namespace AssetStudio.Analysis
         public const long MaxTextAssetBytes = GlobalSearchQuery.DefaultMaxTextAssetBytes;
         public const int MaxTextAssetsScanned = GlobalSearchQuery.DefaultMaxTextAssetsScanned;
         private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(250);
-        private const int RegexCacheCapacity = 128;
         private const int TypeMaskTableSize = 2048;
 
         private readonly record struct RegexCacheKey(string Pattern, long TimeoutTicks);
         private static readonly PartitionedConcurrentCache<RegexCacheKey, Regex> RegexCache =
-            new(maxTotalCapacity: RegexCacheCapacity, shardCount: 16);
+            new(
+                maxTotalCapacity: 0,
+                shardCount: 16,
+                onEvicted: static _ => CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Metadata));
         private static readonly ConditionalWeakTable<AssetsManager, CachedDependencyGraphEntry> s_dependencyGraphCache = new();
+        private static readonly SingleFlightCoalescer<AssetsManager, CachedDependencyGraphEntry> s_dependencyGraphCoalescer =
+            new(ReferenceEqualityComparer.Instance);
         private static readonly (ClassIDType Type, string Name)[] KnownClassTypes = BuildKnownClassTypes();
 
         private sealed class CachedDependencyGraphEntry
@@ -204,14 +209,36 @@ namespace AssetStudio.Analysis
 
         private static AssetDependencyGraph GetOrBuildCachedDependencyGraph(AssetsManager assetsManager, SerializedFile[] filesSnapshot)
         {
-            if (s_dependencyGraphCache.TryGetValue(assetsManager, out var entry) && entry.IsValidFor(filesSnapshot))
+            while (true)
             {
-                return entry.Graph;
-            }
+                if (s_dependencyGraphCache.TryGetValue(assetsManager, out var entry) && entry.IsValidFor(filesSnapshot))
+                {
+                    CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Reference);
+                    return entry.Graph;
+                }
 
-            var graph = AssetDependencyGraph.Build(filesSnapshot);
-            s_dependencyGraphCache.AddOrUpdate(assetsManager, new CachedDependencyGraphEntry(graph, filesSnapshot));
-            return graph;
+                var builtEntry = s_dependencyGraphCoalescer.Execute(assetsManager, manager =>
+                {
+                    if (s_dependencyGraphCache.TryGetValue(manager, out var cached) && cached.IsValidFor(filesSnapshot))
+                    {
+                        return cached;
+                    }
+
+                    CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Reference);
+                    long startTicks = Stopwatch.GetTimestamp();
+                    var graph = AssetDependencyGraph.Build(filesSnapshot);
+                    double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                    var created = new CachedDependencyGraphEntry(graph, filesSnapshot);
+                    s_dependencyGraphCache.AddOrUpdate(manager, created);
+                    CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Reference, rebuildMs: rebuildMs);
+                    return created;
+                });
+
+                if (builtEntry.IsValidFor(filesSnapshot))
+                {
+                    return builtEntry.Graph;
+                }
+            }
         }
 
         private static CompactEdgeFilter ResolveRelationEdgeFilter(GlobalSearchQuery query)
@@ -264,24 +291,46 @@ namespace AssetStudio.Analysis
         private static Regex CreateSafeRegex(string pattern)
         {
             var key = new RegexCacheKey(pattern, RegexMatchTimeout.Ticks);
-            return RegexCache.GetOrAdd(key, static k =>
+            if (RegexCache.TryGetValue(key, out var existing))
             {
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
+                return existing;
+            }
+
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata);
+            bool compiled = false;
+            double rebuildMs = 0;
+            var resolved = RegexCache.GetOrAdd(key, k =>
+            {
+                long startTicks = Stopwatch.GetTimestamp();
                 var timeout = TimeSpan.FromTicks(k.TimeoutTicks);
+                Regex regex;
                 try
                 {
-                    return new Regex(
+                    regex = new Regex(
                         k.Pattern,
                         RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
                         timeout);
                 }
                 catch (NotSupportedException)
                 {
-                    return new Regex(
+                    regex = new Regex(
                         k.Pattern,
                         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
                         timeout);
                 }
+
+                compiled = true;
+                rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                return regex;
             });
+
+            if (compiled)
+            {
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Metadata, rebuildMs: rebuildMs);
+            }
+
+            return resolved;
         }
 
         public static GlobalSearchResult SearchAssets(

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Modding
 {
@@ -69,15 +70,140 @@ namespace AssetStudio.Modding
             }
         }
 
-        public ConcurrentDictionary<string, string> LazySourcePathBySerializedFile { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public ConcurrentDictionary<string, string> LazySourceFileSearchCache { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public ConcurrentDictionary<string, string> ResolvedSourcePathCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly StringComparer s_pathComparer =
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        private static readonly StringComparison s_pathComparison =
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        public ConcurrentDictionary<string, string> LazySourcePathBySerializedFile { get; } = new(s_pathComparer);
+        public ConcurrentDictionary<string, string> LazySourceFileSearchCache { get; } = new(s_pathComparer);
+        public ConcurrentDictionary<string, string> ResolvedSourcePathCache { get; } = new(s_pathComparer);
 
         public void ClearCaches()
         {
             LazySourcePathBySerializedFile.Clear();
             LazySourceFileSearchCache.Clear();
             ResolvedSourcePathCache.Clear();
+        }
+
+        public int InvalidateSourcePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return 0;
+            }
+
+            int removed = 0;
+            string? fileName = GetSafeFileName(path);
+
+            foreach (var pair in LazySourcePathBySerializedFile)
+            {
+                if (string.Equals(pair.Value, path, s_pathComparison)
+                    || (!string.IsNullOrEmpty(fileName)
+                        && string.Equals(pair.Key, fileName, s_pathComparison)
+                        && (string.IsNullOrEmpty(pair.Value) || string.Equals(pair.Value, path, s_pathComparison))))
+                {
+                    if (LazySourcePathBySerializedFile.TryRemove(pair.Key, out _))
+                    {
+                        removed++;
+                    }
+                }
+            }
+
+            foreach (var pair in LazySourceFileSearchCache)
+            {
+                if (string.Equals(pair.Value, path, s_pathComparison)
+                    || (!string.IsNullOrEmpty(fileName) && string.Equals(pair.Key, fileName, s_pathComparison)))
+                {
+                    if (LazySourceFileSearchCache.TryRemove(pair.Key, out _))
+                    {
+                        removed++;
+                    }
+                }
+            }
+
+            foreach (var pair in ResolvedSourcePathCache)
+            {
+                bool matchesValue = string.Equals(pair.Value, path, s_pathComparison);
+                bool matchesKey = false;
+                int sep = pair.Key.IndexOf('|');
+                if (sep >= 0)
+                {
+                    string serializedKey = pair.Key.Substring(0, sep);
+                    string originalKey = pair.Key.Substring(sep + 1);
+                    if (string.Equals(originalKey, path, s_pathComparison))
+                    {
+                        matchesKey = true;
+                    }
+                    else if (!string.IsNullOrEmpty(fileName)
+                        && (string.Equals(serializedKey, fileName, s_pathComparison)
+                            || string.Equals(GetSafeFileName(originalKey), fileName, s_pathComparison)))
+                    {
+                        matchesKey = string.IsNullOrEmpty(pair.Value);
+                    }
+                }
+
+                if (matchesValue || matchesKey)
+                {
+                    if (ResolvedSourcePathCache.TryRemove(pair.Key, out _))
+                    {
+                        removed++;
+                    }
+                }
+            }
+
+            if (removed > 0)
+            {
+                CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Metadata, count: removed);
+            }
+
+            return removed;
+        }
+
+        public int InvalidateSerializedFile(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return 0;
+            }
+
+            int removed = 0;
+            if (LazySourcePathBySerializedFile.TryRemove(fileName, out _))
+            {
+                removed++;
+            }
+
+            if (LazySourceFileSearchCache.TryRemove(fileName, out _))
+            {
+                removed++;
+            }
+
+            string prefix = fileName + "|";
+            foreach (var pair in ResolvedSourcePathCache)
+            {
+                bool matches = pair.Key.StartsWith(prefix, s_pathComparison);
+                if (!matches && string.IsNullOrEmpty(pair.Value))
+                {
+                    int sep = pair.Key.IndexOf('|');
+                    if (sep >= 0)
+                    {
+                        string originalKey = pair.Key.Substring(sep + 1);
+                        matches = string.Equals(GetSafeFileName(originalKey), fileName, s_pathComparison);
+                    }
+                }
+
+                if (matches && ResolvedSourcePathCache.TryRemove(pair.Key, out _))
+                {
+                    removed++;
+                }
+            }
+
+            if (removed > 0)
+            {
+                CacheCoordinatorRegistry.Default.RecordInvalidEntry(CacheCategory.Metadata, count: removed);
+            }
+
+            return removed;
         }
 
         public void RememberSourcePath(string? sourcePath) =>
@@ -272,6 +398,13 @@ namespace AssetStudio.Modding
                 return null;
             }
 
+            if (lazySourceFileSearchCache.TryGetValue(fileName, out var existing))
+            {
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
+                return string.IsNullOrEmpty(existing) ? null : existing;
+            }
+
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata);
             var enumerate = enumerateFiles ?? (static (root, pattern, recursive) => ImportHelper.GetFilesSafe(root, pattern, recursive));
             var cached = lazySourceFileSearchCache.GetOrAdd(fileName, key =>
             {
@@ -352,9 +485,15 @@ namespace AssetStudio.Modding
             }
 
             var cacheKey = $"{handle.SerializedFileName}|{handle.OriginalPath}";
-            if (resolvedSourcePathCache != null && resolvedSourcePathCache.TryGetValue(cacheKey, out var cachedPath))
+            if (resolvedSourcePathCache != null)
             {
-                return string.IsNullOrEmpty(cachedPath) ? null : cachedPath;
+                if (resolvedSourcePathCache.TryGetValue(cacheKey, out var cachedPath))
+                {
+                    CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
+                    return string.IsNullOrEmpty(cachedPath) ? null : cachedPath;
+                }
+
+                CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata);
             }
 
             var resolved = ResolveLazyHandleSourcePathInternal(

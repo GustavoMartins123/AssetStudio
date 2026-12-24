@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Threading;
+using AssetStudio.Caching;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -16,6 +18,8 @@ namespace AssetStudio.Scripting;
 public sealed class MonoDecompilerService : IDisposable
 {
     private const int MaxCachedAssemblies = 16;
+    private static readonly StringComparer s_pathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     private sealed class CachedAssemblyEntry : IDisposable
     {
@@ -34,7 +38,8 @@ public sealed class MonoDecompilerService : IDisposable
     }
 
     private readonly object _cacheLock = new();
-    private readonly Dictionary<string, CachedAssemblyEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CachedAssemblyEntry> _cache = new(s_pathComparer);
+    private readonly SingleFlightCoalescer<string, CachedAssemblyEntry?> _openCoalescer = new(s_pathComparer);
     private long _accessCounter;
     private bool _disposed;
 
@@ -58,7 +63,7 @@ public sealed class MonoDecompilerService : IDisposable
         var validDirs = searchDirectories
             .Where(static d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d))
             .Select(Path.GetFullPath)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Distinct(s_pathComparer)
             .ToList();
 
         if (validDirs.Count == 0)
@@ -86,7 +91,7 @@ public sealed class MonoDecompilerService : IDisposable
         }
 
         // 2. Fallback scan across remaining managed DLLs if m_AssemblyName was empty or relocated
-        var alreadyTried = new HashSet<string>(candidateDlls, StringComparer.OrdinalIgnoreCase);
+        var alreadyTried = new HashSet<string>(candidateDlls, s_pathComparer);
         var fallbackDlls = EnumerateFallbackAssemblies(validDirs, alreadyTried);
         foreach (var dllPath in fallbackDlls)
         {
@@ -147,7 +152,7 @@ public sealed class MonoDecompilerService : IDisposable
 
         return TryDecompileTypeFromAssembly(
             fullPath,
-            dirs.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            dirs.Distinct(s_pathComparer).ToList(),
             request,
             treatAsDummyDll,
             cancellationToken);
@@ -155,10 +160,12 @@ public sealed class MonoDecompilerService : IDisposable
 
     public void ClearCache()
     {
+        long reclaimed = 0;
         lock (_cacheLock)
         {
             foreach (var entry in _cache.Values)
             {
+                reclaimed += entry.FileLength > 0 ? entry.FileLength : 0L;
                 try
                 {
                     entry.Dispose();
@@ -168,6 +175,11 @@ public sealed class MonoDecompilerService : IDisposable
                 }
             }
             _cache.Clear();
+        }
+
+        if (reclaimed > 0)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Metadata, deltaBytes: -reclaimed);
         }
     }
 
@@ -285,97 +297,145 @@ public sealed class MonoDecompilerService : IDisposable
                 && cached.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
             {
                 cached.LastAccessTick = tick;
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
                 return cached;
             }
         }
 
-        PEFile? peFile = null;
-        try
+        var flightKey = $"{fullPath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{(treatAsDummyDll ? "1" : "0")}";
+        return _openCoalescer.Execute(flightKey, _ =>
         {
-            using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            {
-                peFile = new PEFile(
-                    fullPath,
-                    stream,
-                    PEStreamOptions.PrefetchEntireImage,
-                    MetadataReaderOptions.None);
-            }
-
-            if (!peFile.Reader.HasMetadata)
-            {
-                peFile.Dispose();
-                return null;
-            }
-
-            var resolver = new UniversalAssemblyResolver(
-                mainAssemblyFileName: fullPath,
-                throwOnError: false,
-                targetFramework: null,
-                runtimePack: null,
-                streamOptions: PEStreamOptions.PrefetchEntireImage,
-                metadataOptions: MetadataReaderOptions.None);
-
-            var assemblyDir = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrWhiteSpace(assemblyDir))
-            {
-                resolver.AddSearchDirectory(assemblyDir);
-            }
-
-            foreach (var dir in searchDirectories)
-            {
-                resolver.AddSearchDirectory(dir);
-            }
-
-            var settings = new DecompilerSettings(LanguageVersion.Latest)
-            {
-                ThrowOnAssemblyResolveErrors = false,
-                UseDebugSymbols = false,
-                ShowXmlDocumentation = false
-            };
-
-            var decompiler = new CSharpDecompiler(peFile, resolver, settings);
-            var isDummy = treatAsDummyDll
-                || (!string.IsNullOrWhiteSpace(assemblyDir) && ScriptSourceDiscovery.IsLikelyDummyDllDirectory(assemblyDir))
-                || peFile.AssemblyReferences.Any(r => string.Equals(r.Name, "Il2CppDummyDll", StringComparison.OrdinalIgnoreCase));
-
-            var created = new CachedAssemblyEntry
-            {
-                AssemblyPath = fullPath,
-                FileLength = info.Length,
-                LastWriteTicks = info.LastWriteTimeUtc.Ticks,
-                PeFile = peFile,
-                Decompiler = decompiler,
-                IsDummyAssembly = isDummy,
-                LastAccessTick = tick
-            };
-
+            var currentTick = Interlocked.Increment(ref _accessCounter);
             lock (_cacheLock)
             {
                 if (_disposed)
                 {
-                    created.Dispose();
                     return null;
                 }
 
-                if (_cache.TryGetValue(fullPath, out var existing))
+                if (_cache.TryGetValue(fullPath, out var cached)
+                    && cached.FileLength == info.Length
+                    && cached.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
                 {
-                    existing.Dispose();
+                    cached.LastAccessTick = currentTick;
+                    return cached;
                 }
-
-                _cache[fullPath] = created;
-                EvictIfNeededLocked();
             }
 
-            return created;
-        }
-        catch
-        {
-            peFile?.Dispose();
-            return null;
-        }
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata);
+            long startTicks = Stopwatch.GetTimestamp();
+            PEFile? peFile = null;
+            try
+            {
+                using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    peFile = new PEFile(
+                        fullPath,
+                        stream,
+                        PEStreamOptions.PrefetchEntireImage,
+                        MetadataReaderOptions.None);
+                }
+
+                if (!peFile.Reader.HasMetadata)
+                {
+                    peFile.Dispose();
+                    CacheCoordinatorRegistry.Default.RecordRebuild(
+                        CacheCategory.Metadata,
+                        rebuildMs: Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds);
+                    return null;
+                }
+
+                var resolver = new UniversalAssemblyResolver(
+                    mainAssemblyFileName: fullPath,
+                    throwOnError: false,
+                    targetFramework: null,
+                    runtimePack: null,
+                    streamOptions: PEStreamOptions.PrefetchEntireImage,
+                    metadataOptions: MetadataReaderOptions.None);
+
+                var assemblyDir = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrWhiteSpace(assemblyDir))
+                {
+                    resolver.AddSearchDirectory(assemblyDir);
+                }
+
+                foreach (var dir in searchDirectories)
+                {
+                    resolver.AddSearchDirectory(dir);
+                }
+
+                var settings = new DecompilerSettings(LanguageVersion.Latest)
+                {
+                    ThrowOnAssemblyResolveErrors = false,
+                    UseDebugSymbols = false,
+                    ShowXmlDocumentation = false
+                };
+
+                var decompiler = new CSharpDecompiler(peFile, resolver, settings);
+                var isDummy = treatAsDummyDll
+                    || (!string.IsNullOrWhiteSpace(assemblyDir) && ScriptSourceDiscovery.IsLikelyDummyDllDirectory(assemblyDir))
+                    || peFile.AssemblyReferences.Any(r => string.Equals(r.Name, "Il2CppDummyDll", StringComparison.OrdinalIgnoreCase));
+
+                var created = new CachedAssemblyEntry
+                {
+                    AssemblyPath = fullPath,
+                    FileLength = info.Length,
+                    LastWriteTicks = info.LastWriteTimeUtc.Ticks,
+                    PeFile = peFile,
+                    Decompiler = decompiler,
+                    IsDummyAssembly = isDummy,
+                    LastAccessTick = currentTick
+                };
+
+                long residentDelta = created.FileLength > 0 ? created.FileLength : 0L;
+                long replacedBytes = 0;
+                var evictedList = new List<long>();
+                lock (_cacheLock)
+                {
+                    if (_disposed)
+                    {
+                        created.Dispose();
+                        return null;
+                    }
+
+                    if (_cache.TryGetValue(fullPath, out var existing))
+                    {
+                        replacedBytes = existing.FileLength > 0 ? existing.FileLength : 0L;
+                        existing.Dispose();
+                    }
+
+                    _cache[fullPath] = created;
+                    EvictIfNeededLocked(evictedList);
+                }
+
+                double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Metadata, rebuildMs: rebuildMs);
+                long netDelta = residentDelta - replacedBytes;
+                foreach (var evBytes in evictedList)
+                {
+                    netDelta -= evBytes;
+                    CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Metadata, reclaimedBytes: evBytes);
+                }
+
+                if (netDelta != 0)
+                {
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Metadata, deltaBytes: netDelta);
+                }
+
+                return created;
+            }
+            catch
+            {
+                peFile?.Dispose();
+                CacheCoordinatorRegistry.Default.RecordRebuild(
+                    CacheCategory.Metadata,
+                    rebuildMs: Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds);
+                return null;
+            }
+        });
     }
 
-    private void EvictIfNeededLocked()
+    private void EvictIfNeededLocked(List<long> evictedBytes)
     {
         while (_cache.Count > MaxCachedAssemblies)
         {
@@ -397,6 +457,7 @@ public sealed class MonoDecompilerService : IDisposable
 
             if (_cache.Remove(oldestKey, out var evicted))
             {
+                evictedBytes.Add(evicted.FileLength > 0 ? evicted.FileLength : 0L);
                 try
                 {
                     evicted.Dispose();

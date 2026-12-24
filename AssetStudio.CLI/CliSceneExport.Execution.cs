@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using AssetStudio.BatchExport;
+using AssetStudio.Storage;
 
 namespace AssetStudio.CLI
 {
@@ -342,6 +343,8 @@ namespace AssetStudio.CLI
                 }
 
                 string? stagingDir = null;
+                string? stagingTempRoot = null;
+                string? preferredStagingRoot = null;
                 string projectDir;
                 string? packageOutPath = null;
                 bool buildPackage = isPackageOnly || request.AlsoPackage;
@@ -351,7 +354,13 @@ namespace AssetStudio.CLI
                     packageOutPath = ResolveTargetFilePath(request.OutputPath, scene.SafeName + ".unitypackage", ".unitypackage");
                     string pkgParent = Path.GetDirectoryName(packageOutPath) ?? Path.GetTempPath();
                     Directory.CreateDirectory(pkgParent);
-                    stagingDir = Path.Combine(Path.GetTempPath(), $"AssetStudio_CliUnityPkg_{Guid.NewGuid():N}");
+                    long estimatedBytes = EstimateUnityPackageStagingBytes(scene);
+                    preferredStagingRoot = Path.Combine(pkgParent, ".assetstudio-staging");
+                    stagingTempRoot = TempStorageRouter.Default.ResolveTempDirectory(
+                        requiredBytes: estimatedBytes,
+                        preferredRoot: preferredStagingRoot,
+                        subFolder: "UnityPkg");
+                    stagingDir = Path.Combine(stagingTempRoot, $"AssetStudio_CliUnityPkg_{Environment.ProcessId}_{Guid.NewGuid():N}");
                     Directory.CreateDirectory(stagingDir);
                     projectDir = stagingDir;
                 }
@@ -375,7 +384,11 @@ namespace AssetStudio.CLI
                 }
                 finally
                 {
-                    if (!string.IsNullOrWhiteSpace(stagingDir) && Directory.Exists(stagingDir))
+                    if (!string.IsNullOrWhiteSpace(stagingDir)
+                        && !string.IsNullOrWhiteSpace(stagingTempRoot)
+                        && Directory.Exists(stagingDir)
+                        && StoragePathProtection.IsStrictlyInsideRoot(stagingTempRoot, stagingDir)
+                        && !StoragePathProtection.IsProtectedPath(stagingDir))
                     {
                         try
                         {
@@ -385,7 +398,91 @@ namespace AssetStudio.CLI
                         {
                         }
                     }
+
+                    TryCleanupEmptyOwnedStagingRoot(stagingTempRoot, preferredStagingRoot);
                 }
+            }
+
+            private static void TryCleanupEmptyOwnedStagingRoot(string? tempSubRoot, string? preferredStagingRoot)
+            {
+                if (string.IsNullOrWhiteSpace(tempSubRoot) || string.IsNullOrWhiteSpace(preferredStagingRoot))
+                {
+                    return;
+                }
+
+                try
+                {
+                    string normalizedPreferred = StoragePathProtection.NormalizeFullPath(preferredStagingRoot);
+                    string normalizedSub = StoragePathProtection.NormalizeFullPath(tempSubRoot);
+                    if (!StoragePathProtection.IsStrictlyInsideRoot(normalizedPreferred, normalizedSub)
+                        || StoragePathProtection.IsProtectedPath(normalizedPreferred))
+                    {
+                        return;
+                    }
+
+                    if (Directory.Exists(normalizedSub) && !Directory.EnumerateFileSystemEntries(normalizedSub).Any())
+                    {
+                        Directory.Delete(normalizedSub, recursive: false);
+                    }
+
+                    if (Directory.Exists(normalizedPreferred))
+                    {
+                        var remaining = Directory.EnumerateFileSystemEntries(normalizedPreferred).ToList();
+                        string markerPath = Path.Combine(normalizedPreferred, StoragePathProtection.OwnerMarkerFileName);
+                        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                        if (remaining.Count == 1 && string.Equals(remaining[0], markerPath, cmp))
+                        {
+                            File.Delete(markerPath);
+                            Directory.Delete(normalizedPreferred, recursive: false);
+                        }
+                        else if (remaining.Count == 0)
+                        {
+                            Directory.Delete(normalizedPreferred, recursive: false);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            private static long EstimateUnityPackageStagingBytes(PreparedScene scene)
+            {
+                long total = 0;
+                foreach (var tex in scene.Textures)
+                {
+                    if (tex == null)
+                    {
+                        continue;
+                    }
+
+                    long bytes = Math.Max(0L, tex.byteSize) + Math.Max(0L, (long)(tex.m_StreamData?.size ?? 0));
+                    total = total > long.MaxValue - bytes ? long.MaxValue : total + bytes;
+                }
+
+                foreach (var mat in scene.Materials)
+                {
+                    if (mat == null)
+                    {
+                        continue;
+                    }
+
+                    long bytes = Math.Max(0L, mat.byteSize);
+                    total = total > long.MaxValue - bytes ? long.MaxValue : total + bytes;
+                }
+
+                foreach (var clip in scene.Clips)
+                {
+                    if (clip == null)
+                    {
+                        continue;
+                    }
+
+                    long bytes = Math.Max(0L, clip.byteSize);
+                    total = total > long.MaxValue - bytes ? long.MaxValue : total + bytes;
+                }
+
+                return total;
             }
 
             private UnityProjectExportOptions BuildUnityOptions(PreparedScene scene, SceneExportPlan plan,

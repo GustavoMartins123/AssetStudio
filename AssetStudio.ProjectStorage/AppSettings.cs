@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AssetStudio.Storage;
 
 namespace AssetStudio.ProjectStorage;
 
@@ -52,6 +53,65 @@ public sealed class AppSettings
     public bool IncludePrereleaseUpdates { get; set; } = false;
     public string SkippedUpdateVersion { get; set; } = string.Empty;
     public DateTime? LastUpdateCheckUtc { get; set; }
+    public long DiskCacheBudgetBytes { get; set; } = 0L;
+    public List<string> ConfiguredTempDirectories { get; set; } = new();
+    public string? PrimaryCacheDirectory { get; set; }
+    public bool EnableAutomaticCacheCleanup { get; set; } = true;
+    public bool EnableAutoTempSpillover { get; set; } = true;
+
+    public StorageBudgetOptions ToStorageBudgetOptions()
+    {
+        var defaults = StorageBudgetOptions.Default;
+        long totalBudget = DiskCacheBudgetBytes > 0 ? DiskCacheBudgetBytes : 0L;
+
+        long decompressedBytes = 0L;
+        long indexBytes = 0L;
+        long previewBytes = 0L;
+        long thumbnailBytes = 0L;
+        long shaderBytes = 0L;
+        long tempBytes = 0L;
+        long minFreeSpaceSafetyMarginBytes = 0L;
+
+        if (totalBudget > 0)
+        {
+            decompressedBytes = (long)((decimal)totalBudget * 3m / 8m);
+            indexBytes = (long)((decimal)totalBudget * 3m / 16m);
+            previewBytes = (long)((decimal)totalBudget / 8m);
+            thumbnailBytes = (long)((decimal)totalBudget / 8m);
+            shaderBytes = (long)((decimal)totalBudget / 8m);
+            long allocated = decompressedBytes + indexBytes + previewBytes + thumbnailBytes + shaderBytes;
+            tempBytes = Math.Max(0L, totalBudget - allocated);
+            minFreeSpaceSafetyMarginBytes = defaults.MinFreeSpaceSafetyMarginBytes;
+        }
+
+        var tempDirs = new List<string>();
+        if (ConfiguredTempDirectories != null)
+        {
+            foreach (var dir in ConfiguredTempDirectories)
+            {
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    tempDirs.Add(dir.Trim());
+                }
+            }
+        }
+
+        return defaults with
+        {
+            MaxTotalDiskCacheBytes = totalBudget,
+            DecompressedCacheBytes = decompressedBytes,
+            IndexCacheBytes = indexBytes,
+            PreviewCacheBytes = previewBytes,
+            ThumbnailCacheBytes = thumbnailBytes,
+            ShaderCacheBytes = shaderBytes,
+            TempCacheBytes = tempBytes,
+            MinFreeSpaceSafetyMarginBytes = minFreeSpaceSafetyMarginBytes,
+            PrimaryCacheRoot = string.IsNullOrWhiteSpace(PrimaryCacheDirectory) ? null : PrimaryCacheDirectory.Trim(),
+            ConfiguredTempDirectories = tempDirs.ToArray(),
+            EnableAutomaticCleanup = EnableAutomaticCacheCleanup,
+            EnableAutoTempSpillover = EnableAutoTempSpillover
+        };
+    }
 
     public static AppSettings Load()
     {

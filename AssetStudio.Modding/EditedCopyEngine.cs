@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using AssetStudio.Editing;
+using AssetStudio.Storage;
 
 namespace AssetStudio.Modding;
 
@@ -319,6 +320,49 @@ public static class EditedCopyEngine
             stagingPrefix);
     }
 
+    private static void TryCleanupEmptyOwnedStagingRoot(string? tempSubRoot, string? preferredStagingRoot)
+    {
+        if (string.IsNullOrWhiteSpace(tempSubRoot) || string.IsNullOrWhiteSpace(preferredStagingRoot))
+        {
+            return;
+        }
+
+        try
+        {
+            string normalizedPreferred = StoragePathProtection.NormalizeFullPath(preferredStagingRoot);
+            string normalizedSub = StoragePathProtection.NormalizeFullPath(tempSubRoot);
+            if (!StoragePathProtection.IsStrictlyInsideRoot(normalizedPreferred, normalizedSub)
+                || StoragePathProtection.IsProtectedPath(normalizedPreferred))
+            {
+                return;
+            }
+
+            if (Directory.Exists(normalizedSub) && !Directory.EnumerateFileSystemEntries(normalizedSub).Any())
+            {
+                Directory.Delete(normalizedSub, recursive: false);
+            }
+
+            if (Directory.Exists(normalizedPreferred))
+            {
+                var remaining = Directory.EnumerateFileSystemEntries(normalizedPreferred).ToList();
+                string markerPath = Path.Combine(normalizedPreferred, StoragePathProtection.OwnerMarkerFileName);
+                if (remaining.Count == 1
+                    && string.Equals(remaining[0], markerPath, SafePathValidator.PathComparison))
+                {
+                    File.Delete(markerPath);
+                    Directory.Delete(normalizedPreferred, recursive: false);
+                }
+                else if (remaining.Count == 0)
+                {
+                    Directory.Delete(normalizedPreferred, recursive: false);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
     public static EditedCopyOutcome<T> Execute<T>(
         EditedCopyPlan plan,
         Func<EditedCopyStage, T> edit,
@@ -335,6 +379,8 @@ public static class EditedCopyEngine
         Directory.CreateDirectory(stagingDir);
 
         DirectoryInfo? splitWorkDir = null;
+        string? splitTempRoot = null;
+        string? preferredStagingRoot = null;
         UnitySplitArchive? splitArchive = null;
         bool committed = false;
         T result;
@@ -353,7 +399,14 @@ public static class EditedCopyEngine
                     EditedCopyFiles.CopyExactBackup(partPath, backupPath, cancellationToken);
                 }
 
-                splitWorkDir = Directory.CreateTempSubdirectory("AssetStudioSplitEdit-");
+                long estimatedSplitBytes = splitArchive.Length > 0 ? splitArchive.Length : 0L;
+                preferredStagingRoot = Path.Combine(plan.StagingParent, ".assetstudio-staging");
+                splitTempRoot = TempStorageRouter.Default.ResolveTempDirectory(
+                    requiredBytes: estimatedSplitBytes,
+                    preferredRoot: preferredStagingRoot,
+                    subFolder: "SplitEdit");
+                splitWorkDir = Directory.CreateDirectory(
+                    Path.Combine(splitTempRoot, $"AssetStudioSplitEdit-{Environment.ProcessId}-{Guid.NewGuid():N}"));
                 string assembledName = Path.GetFileName(sourceStem);
                 if (string.IsNullOrWhiteSpace(assembledName))
                 {
@@ -405,7 +458,10 @@ public static class EditedCopyEngine
             {
                 try
                 {
-                    if (splitWorkDir.Exists)
+                    if (splitWorkDir.Exists
+                        && !string.IsNullOrWhiteSpace(splitTempRoot)
+                        && StoragePathProtection.IsStrictlyInsideRoot(splitTempRoot, splitWorkDir.FullName)
+                        && !StoragePathProtection.IsProtectedPath(splitWorkDir.FullName))
                     {
                         splitWorkDir.Delete(recursive: true);
                     }
@@ -414,6 +470,8 @@ public static class EditedCopyEngine
                 {
                 }
             }
+
+            TryCleanupEmptyOwnedStagingRoot(splitTempRoot, preferredStagingRoot);
 
             if (!committed)
             {

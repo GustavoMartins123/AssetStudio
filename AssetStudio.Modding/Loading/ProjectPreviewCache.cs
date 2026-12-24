@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Caching;
 using AssetStudio.Scheduling;
 using static AssetStudio.Modding.ProjectCacheStorage;
 using PreviewImageLimiter = AssetStudio.Modding.ProjectLoadingService.PreviewImageLimiter;
@@ -74,8 +77,129 @@ namespace AssetStudio.Modding
         private static readonly Dictionary<string, PendingTextureEncode> EncodeByKey = new(StringComparer.Ordinal);
         private static readonly Dictionary<string, ProjectEncodeState> ProjectStates = new(ProjectKeyComparer);
         private static readonly List<ProjectEncodeState> DrainingStates = new();
+        private sealed class DecodedThumbnailFlightPayload
+        {
+            public required byte[] Pixels { get; init; }
+            public required int Width { get; init; }
+            public required int Height { get; init; }
+            public required int RowBytes { get; init; }
+            public required SkiaSharp.SKColorType ColorType { get; init; }
+            public required SkiaSharp.SKAlphaType AlphaType { get; init; }
+            public required bool Downscaled { get; init; }
+            public required int SourceWidth { get; init; }
+            public required int SourceHeight { get; init; }
+            public required bool FromCache { get; init; }
+            public bool RequiresDirectDecodeFallback { get; init; }
+
+            public static DecodedThumbnailFlightPayload CreateFallbackMarker(
+                bool downscaled,
+                int sourceWidth,
+                int sourceHeight)
+            {
+                return new DecodedThumbnailFlightPayload
+                {
+                    Pixels = Array.Empty<byte>(),
+                    Width = 0,
+                    Height = 0,
+                    RowBytes = 0,
+                    ColorType = SkiaSharp.SKColorType.Unknown,
+                    AlphaType = SkiaSharp.SKAlphaType.Unknown,
+                    Downscaled = downscaled,
+                    SourceWidth = sourceWidth,
+                    SourceHeight = sourceHeight,
+                    FromCache = false,
+                    RequiresDirectDecodeFallback = true
+                };
+            }
+
+            public static DecodedThumbnailFlightPayload? Capture(
+                SkiaSharp.SKBitmap bitmap,
+                bool fromCache,
+                bool downscaled,
+                int sourceWidth,
+                int sourceHeight)
+            {
+                if (bitmap.Width <= 0 || bitmap.Height <= 0)
+                {
+                    return null;
+                }
+
+                var info = new SkiaSharp.SKImageInfo(bitmap.Width, bitmap.Height, bitmap.ColorType, bitmap.AlphaType);
+                int byteCount = info.BytesSize;
+                int rowBytes = info.RowBytes;
+                if (byteCount <= 0 || rowBytes <= 0)
+                {
+                    return null;
+                }
+
+                using var pixmap = bitmap.PeekPixels();
+                if (pixmap == null)
+                {
+                    return null;
+                }
+
+                var pixels = new byte[byteCount];
+                var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+                bool copied;
+                try
+                {
+                    copied = pixmap.ReadPixels(info, handle.AddrOfPinnedObject(), rowBytes, 0, 0);
+                }
+                finally
+                {
+                    handle.Free();
+                }
+
+                if (!copied)
+                {
+                    return null;
+                }
+
+                return new DecodedThumbnailFlightPayload
+                {
+                    Pixels = pixels,
+                    Width = info.Width,
+                    Height = info.Height,
+                    RowBytes = rowBytes,
+                    ColorType = info.ColorType,
+                    AlphaType = info.AlphaType,
+                    Downscaled = downscaled,
+                    SourceWidth = sourceWidth,
+                    SourceHeight = sourceHeight,
+                    FromCache = fromCache
+                };
+            }
+
+            public TexturePreviewImageResult? ToResult()
+            {
+                var info = new SkiaSharp.SKImageInfo(Width, Height, ColorType, AlphaType);
+                var bitmap = new SkiaSharp.SKBitmap(info);
+                var destPtr = bitmap.GetPixels();
+                if (destPtr == IntPtr.Zero)
+                {
+                    bitmap.Dispose();
+                    return null;
+                }
+
+                if (bitmap.RowBytes == RowBytes)
+                {
+                    Marshal.Copy(Pixels, 0, destPtr, Pixels.Length);
+                }
+                else
+                {
+                    int copyBytesPerRow = Math.Min(RowBytes, bitmap.RowBytes);
+                    for (int y = 0; y < Height; y++)
+                    {
+                        Marshal.Copy(Pixels, y * RowBytes, IntPtr.Add(destPtr, y * bitmap.RowBytes), copyBytesPerRow);
+                    }
+                }
+
+                return new TexturePreviewImageResult(bitmap, FromCache, Downscaled, SourceWidth, SourceHeight);
+            }
+        }
+
+        private static readonly SingleFlightCoalescer<string, DecodedThumbnailFlightPayload?> ThumbnailDecodeCoalescer = new(StringComparer.Ordinal);
         private static readonly int BaseMaxEncodeWorkers = Math.Max(1, Environment.ProcessorCount / 2);
-        private static long PendingEncodedBytes;
         private static int ActiveEncodeWorkers;
 
         private static int GetMaxEncodeWorkers()
@@ -84,16 +208,6 @@ namespace AssetStudio.Modding
                 WorkloadKind.Background,
                 WorkloadPriority.Background,
                 BaseMaxEncodeWorkers);
-        }
-
-        private static long GetPendingByteBudget()
-        {
-            var pressure = GlobalWorkloadCoordinator.Default.GetTelemetrySnapshot().Pressure;
-            var totalAvailable = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-            var baseBudget = totalAvailable > 0
-                ? Math.Max(16L * 1024 * 1024, totalAvailable / 32)
-                : 64L * 1024 * 1024;
-            return Math.Max(1L, (long)(baseBudget * Math.Clamp(pressure.MemoryParallelismScale, 0.1, 1.0)));
         }
 
         private static long EstimateBitmapBytes(SkiaSharp.SKBitmap snapshot)
@@ -169,7 +283,6 @@ namespace AssetStudio.Modding
                         {
                             keysToRemove.Add(kvp.Key);
                             drainedSnapshots.Add(kvp.Value.Snapshot);
-                            PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - kvp.Value.EstimatedBytes);
                             kvp.Value.ProjectState.PendingCount = Math.Max(0, kvp.Value.ProjectState.PendingCount - 1);
                         }
                     }
@@ -255,7 +368,6 @@ namespace AssetStudio.Modding
 
                 EncodeByKey.Clear();
                 EncodeOrder.Clear();
-                PendingEncodedBytes = 0L;
 
                 while (ActiveEncodeWorkers > 0)
                 {
@@ -300,10 +412,8 @@ namespace AssetStudio.Modding
 
             var dedupeKey = string.Concat(projectKey, "\u001f", signature, "\u001f", assetId, "\u001f", cacheKind, "\u001f", algorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", parameters);
             var estimatedBytes = EstimateBitmapBytes(snapshot);
-            var pendingByteBudget = GetPendingByteBudget();
             var maxWorkers = GetMaxEncodeWorkers();
             PendingTextureEncode? replaced = null;
-            List<SkiaSharp.SKBitmap>? evictedSnapshots = null;
             bool startWorker = false;
 
             lock (EncodeQueueLock)
@@ -329,8 +439,8 @@ namespace AssetStudio.Modding
                 if (EncodeByKey.TryGetValue(dedupeKey, out replaced))
                 {
                     replaced.ProjectState.PendingCount = Math.Max(0, replaced.ProjectState.PendingCount - 1);
-                    PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - replaced.EstimatedBytes);
                     EncodeByKey[dedupeKey] = work;
+                    CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Thumbnail, projectKey, replaced.EstimatedBytes);
                 }
                 else
                 {
@@ -339,32 +449,6 @@ namespace AssetStudio.Modding
                 }
 
                 state.PendingCount++;
-                PendingEncodedBytes += estimatedBytes;
-
-                int maxEvictionProbes = EncodeOrder.Count;
-                while (PendingEncodedBytes > pendingByteBudget && EncodeOrder.Count > 1 && maxEvictionProbes-- > 0)
-                {
-                    var oldestKey = EncodeOrder.Dequeue();
-                    if (string.Equals(oldestKey, dedupeKey, StringComparison.Ordinal))
-                    {
-                        EncodeOrder.Enqueue(oldestKey);
-                        continue;
-                    }
-
-                    if (EncodeByKey.Remove(oldestKey, out var evicted))
-                    {
-                        PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - evicted.EstimatedBytes);
-                        evicted.ProjectState.PendingCount = Math.Max(0, evicted.ProjectState.PendingCount - 1);
-                        evictedSnapshots ??= new List<SkiaSharp.SKBitmap>();
-                        evictedSnapshots.Add(evicted.Snapshot);
-                        if (evicted.ProjectState.PendingCount == 0 && evicted.ProjectState.InFlightCount == 0)
-                        {
-                            DrainingStates.Remove(evicted.ProjectState);
-                            DisposeProjectStateCtsIfUnused(evicted.ProjectState);
-                            Monitor.PulseAll(EncodeQueueLock);
-                        }
-                    }
-                }
 
                 if (ActiveEncodeWorkers < maxWorkers)
                 {
@@ -374,19 +458,6 @@ namespace AssetStudio.Modding
             }
 
             replaced?.Snapshot.Dispose();
-            if (evictedSnapshots != null)
-            {
-                for (var i = 0; i < evictedSnapshots.Count; i++)
-                {
-                    try
-                    {
-                        evictedSnapshots[i].Dispose();
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
 
             if (startWorker)
             {
@@ -415,7 +486,6 @@ namespace AssetStudio.Modding
                         var key = EncodeOrder.Dequeue();
                         if (EncodeByKey.Remove(key, out next))
                         {
-                            PendingEncodedBytes = Math.Max(0L, PendingEncodedBytes - next.EstimatedBytes);
                             next.ProjectState.PendingCount = Math.Max(0, next.ProjectState.PendingCount - 1);
                             if (next.ProjectState.Cancelled || next.ProjectState.Cts.IsCancellationRequested)
                             {
@@ -481,6 +551,7 @@ namespace AssetStudio.Modding
                             new WorkloadDescriptor(
                                 WorkloadKind.Background,
                                 WorkloadPriority.Background,
+                                EstimatedMemoryBytes: next.EstimatedBytes,
                                 Source: "ProjectPreviewCache.TextureEncode"),
                             ct).ConfigureAwait(false);
 
@@ -533,6 +604,10 @@ namespace AssetStudio.Modding
                             hash,
                             bytes,
                             payloadPath);
+                        CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                            CacheCategory.Thumbnail,
+                            next.ProjectState.ProjectKey,
+                            bytes.LongLength);
                     }
                 }
                 catch (OperationCanceledException)
@@ -767,6 +842,7 @@ namespace AssetStudio.Modding
                         var cachedImage = ImageExtensions.DecodeBgraUnpremul(bytes);
                         if (cachedImage != null)
                         {
+                            CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Thumbnail, NormalizeProjectKey(folderPath));
                             return new TexturePreviewImageResult(
                                 cachedImage,
                                 fromCache: true,
@@ -782,6 +858,7 @@ namespace AssetStudio.Modding
                 Logger.Warning($"Failed to load cached texture thumbnail by asset id: {ex.Message}");
             }
 
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail, NormalizeProjectKey(folderPath));
             return null;
         }
 
@@ -809,20 +886,25 @@ namespace AssetStudio.Modding
                 && !string.IsNullOrWhiteSpace(folderPath)
                 && Directory.Exists(folderPath);
 
+            var projectKey = string.IsNullOrWhiteSpace(folderPath) ? null : NormalizeProjectKey(folderPath);
+            string? persistentAssetId = null;
+            string? persistentSignature = null;
+            string? persistentParameters = null;
+
             if (canUsePersistentCache)
             {
                 try
                 {
-                    var assetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
-                    var signature = sqliteCache!.GetFolderSignature(currentScanResult!);
-                    var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
+                    persistentAssetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
+                    persistentSignature = sqliteCache!.GetFolderSignature(currentScanResult!);
+                    persistentParameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
                     if (sqliteCache.TryLoadPreviewCacheBytes(
                         folderPath,
-                        signature,
-                        assetId,
+                        persistentSignature,
+                        persistentAssetId,
                         cacheKind,
                         algorithmVersion,
-                        parameters,
+                        persistentParameters,
                         out var bytes,
                         out var entry)
                         && bytes != null
@@ -836,6 +918,7 @@ namespace AssetStudio.Modding
                             var cachedImage = ImageExtensions.DecodeBgraUnpremul(bytes);
                             if (cachedImage != null)
                             {
+                                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Thumbnail, projectKey);
                                 return new TexturePreviewImageResult(
                                     cachedImage,
                                     fromCache: true,
@@ -852,34 +935,107 @@ namespace AssetStudio.Modding
                 }
             }
 
+            string? flightKey = null;
+            if (canUsePersistentCache && persistentAssetId != null && persistentSignature != null && persistentParameters != null)
+            {
+                flightKey = string.Concat(
+                    projectKey ?? string.Empty,
+                    "\u001f",
+                    persistentSignature,
+                    "\u001f",
+                    persistentAssetId,
+                    "\u001f",
+                    cacheKind,
+                    "\u001f",
+                    algorithmVersion.ToString(CultureInfo.InvariantCulture),
+                    "\u001f",
+                    persistentParameters);
+            }
+            else if (texture.assetsFile != null)
+            {
+                var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
+                flightKey = string.Concat(
+                    texture.assetsFile.fullName ?? texture.assetsFile.fileName ?? string.Empty,
+                    "\u001f",
+                    texture.m_PathID.ToString(CultureInfo.InvariantCulture),
+                    "\u001f",
+                    cacheKind,
+                    "\u001f",
+                    algorithmVersion.ToString(CultureInfo.InvariantCulture),
+                    "\u001f",
+                    parameters);
+            }
+
+            if (flightKey != null)
+            {
+                bool fallbackFromNonReadable = false;
+                TexturePreviewImageResult? fallbackDirect = null;
+                var payload = ThumbnailDecodeCoalescer.Execute(flightKey, _ =>
+                {
+                    CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail, projectKey);
+                    long startTicks = Stopwatch.GetTimestamp();
+                    var decoded = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: forceNormalMapUnpack);
+                    double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                    CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Thumbnail, projectKey, rebuildMs);
+                    if (decoded == null)
+                    {
+                        return null;
+                    }
+
+                    var isDownscaled = limitPreviewImage != null && limitPreviewImage(ref decoded, maxDimension);
+                    if (canUsePersistentCache && sqliteCache != null && !string.IsNullOrEmpty(folderPath))
+                    {
+                        var snapshotForCache = decoded.Copy();
+                        if (snapshotForCache != null)
+                        {
+                            EnqueueTextureEncode(
+                                sqliteCache,
+                                folderPath,
+                                persistentSignature ?? sqliteCache.GetFolderSignature(currentScanResult!),
+                                persistentAssetId ?? AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID),
+                                cacheKind,
+                                algorithmVersion,
+                                persistentParameters ?? BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack),
+                                snapshotForCache);
+                        }
+                    }
+
+                    var captured = DecodedThumbnailFlightPayload.Capture(decoded, fromCache: false, isDownscaled, sourceWidth, sourceHeight);
+                    if (captured != null)
+                    {
+                        decoded.Dispose();
+                        return captured;
+                    }
+
+                    fallbackFromNonReadable = true;
+                    fallbackDirect = new TexturePreviewImageResult(decoded, fromCache: false, isDownscaled, sourceWidth, sourceHeight);
+                    return DecodedThumbnailFlightPayload.CreateFallbackMarker(isDownscaled, sourceWidth, sourceHeight);
+                });
+
+                if (fallbackFromNonReadable && fallbackDirect != null)
+                {
+                    return fallbackDirect;
+                }
+
+                if (payload == null || !payload.RequiresDirectDecodeFallback)
+                {
+                    return payload?.ToResult();
+                }
+            }
+
+            CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Thumbnail, projectKey);
+            long directStartTicks = Stopwatch.GetTimestamp();
             var image = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: forceNormalMapUnpack);
+            CacheCoordinatorRegistry.Default.RecordRebuild(
+                CacheCategory.Thumbnail,
+                projectKey,
+                Stopwatch.GetElapsedTime(directStartTicks).TotalMilliseconds);
             if (image == null)
             {
                 return null;
             }
 
             var downscaled = limitPreviewImage != null && limitPreviewImage(ref image, maxDimension);
-            if (canUsePersistentCache)
-            {
-                // Persist PNG thumbnail through a bounded encoder queue so rendering never blocks or floods the ThreadPool.
-                var snapshotForCache = image.Copy();
-                if (snapshotForCache != null)
-                {
-                    var assetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
-                    var signature = sqliteCache!.GetFolderSignature(currentScanResult!);
-                    var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
-                    EnqueueTextureEncode(
-                        sqliteCache,
-                        folderPath,
-                        signature,
-                        assetId,
-                        cacheKind,
-                        algorithmVersion,
-                        parameters,
-                        snapshotForCache);
-                }
-            }
-
             return new TexturePreviewImageResult(image, fromCache: false, downscaled, sourceWidth, sourceHeight);
         }
 

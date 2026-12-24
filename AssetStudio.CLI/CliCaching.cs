@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using AssetStudio.Storage;
 
 namespace AssetStudio.CLI
 {
@@ -8,6 +10,7 @@ namespace AssetStudio.CLI
     {
         public const string DisableOption = "--no-decompression-cache";
         public const string CacheDirectoryVariable = "ASSETSTUDIO_DECOMPRESSION_CACHE_DIR";
+        private const string DiskCacheBudgetMbVariable = "ASSETSTUDIO_DISK_CACHE_BUDGET_MB";
 
         public static string[] RemoveOption(string[] args, out bool enabled)
         {
@@ -35,8 +38,15 @@ namespace AssetStudio.CLI
                 string? scope = Directory.Exists(targetPath)
                     ? targetPath
                     : Path.GetDirectoryName(Path.GetFullPath(targetPath));
+                string? explicitCacheDir = Environment.GetEnvironmentVariable(CacheDirectoryVariable);
+                StorageBudgetOptions storageOptions = TempStorageRouter.Default.GetCurrentOptions();
+                string cacheRoot = !string.IsNullOrWhiteSpace(explicitCacheDir)
+                    ? explicitCacheDir
+                    : TempStorageRouter.Default.ResolveCacheRoot("DecompressedCache");
+                long maxTotalBytes = ResolveDecompressionCacheBudgetBytes(storageOptions);
                 assetsManager.DecompressionCache = new DecompressedBundleCache(
-                    Environment.GetEnvironmentVariable(CacheDirectoryVariable),
+                    cacheRoot,
+                    maxTotalBytes: maxTotalBytes,
                     gameScopePath: scope);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
@@ -45,6 +55,35 @@ namespace AssetStudio.CLI
             }
 
             return assetsManager;
+        }
+
+        private static long ResolveDecompressionCacheBudgetBytes(StorageBudgetOptions options)
+        {
+            StorageBudgetOptions defaults = StorageBudgetOptions.Default;
+            if (options.DecompressedCacheBytes > 0
+                && options.DecompressedCacheBytes != defaults.DecompressedCacheBytes)
+            {
+                return options.DecompressedCacheBytes;
+            }
+
+            if (options.MaxTotalDiskCacheBytes > 0
+                && options.MaxTotalDiskCacheBytes != defaults.MaxTotalDiskCacheBytes)
+            {
+                return Math.Max(1L, (long)((decimal)options.MaxTotalDiskCacheBytes * 3m / 8m));
+            }
+
+            string? envBudgetMb = Environment.GetEnvironmentVariable(DiskCacheBudgetMbVariable);
+            if (!string.IsNullOrWhiteSpace(envBudgetMb)
+                && long.TryParse(envBudgetMb.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long megabytes)
+                && megabytes > 0)
+            {
+                long envBytes = megabytes <= long.MaxValue / (1024L * 1024L)
+                    ? megabytes * 1024L * 1024L
+                    : long.MaxValue;
+                return Math.Max(1L, (long)((decimal)envBytes * 3m / 8m));
+            }
+
+            return DecompressedBundleCache.DefaultMaxTotalBytes;
         }
     }
 }

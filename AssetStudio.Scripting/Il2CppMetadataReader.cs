@@ -1,11 +1,13 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using AssetStudio.Caching;
 
 namespace AssetStudio.Scripting;
 
@@ -297,6 +299,7 @@ public sealed class Il2CppMetadataReader
         public required Dictionary<string, List<int>> BySimpleName { get; init; }
         public required Dictionary<int, int> ByvalTypeToTypeDef { get; init; }
         public long LastAccessTick { get; set; }
+        public long EstimatedBytes { get; set; }
     }
 
     private sealed class CachedFailure
@@ -308,9 +311,13 @@ public sealed class Il2CppMetadataReader
         public long LastAccessTick { get; set; }
     }
 
+    private static readonly StringComparer s_pathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     private readonly object _cacheLock = new();
-    private readonly Dictionary<string, MetadataIndex> _indexCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, CachedFailure> _failureCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MetadataIndex> _indexCache = new(s_pathComparer);
+    private readonly Dictionary<string, CachedFailure> _failureCache = new(s_pathComparer);
+    private readonly SingleFlightCoalescer<string, (MetadataIndex? Index, Il2CppMetadataLoadOutcome Outcome)> _indexCoalescer = new(s_pathComparer);
     private readonly Il2CppBinaryReader _binaryReader;
     private long _accessCounter;
 
@@ -321,11 +328,23 @@ public sealed class Il2CppMetadataReader
 
     public void ClearCache()
     {
+        long reclaimed = 0;
         lock (_cacheLock)
         {
+            foreach (var entry in _indexCache.Values)
+            {
+                reclaimed += entry.EstimatedBytes;
+            }
+
             _indexCache.Clear();
             _failureCache.Clear();
         }
+
+        if (reclaimed > 0)
+        {
+            CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Metadata, deltaBytes: -reclaimed);
+        }
+
         _binaryReader.ClearCache();
     }
 
@@ -828,6 +847,7 @@ public sealed class Il2CppMetadataReader
             ? $"{fullPath}|xor:{Convert.ToHexString(effectiveXorKey)}"
             : fullPath;
 
+        cancellationToken.ThrowIfCancellationRequested();
         var tick = Interlocked.Increment(ref _accessCounter);
         lock (_cacheLock)
         {
@@ -836,6 +856,7 @@ public sealed class Il2CppMetadataReader
                 && cached.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
             {
                 cached.LastAccessTick = tick;
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
                 return (cached, new Il2CppMetadataLoadOutcome
                 {
                     Success = true,
@@ -853,38 +874,121 @@ public sealed class Il2CppMetadataReader
                 && failed.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
             {
                 failed.LastAccessTick = tick;
+                CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Metadata);
                 return (null, failed.Outcome);
             }
         }
 
-        var built = BuildIndex(fullPath, info.Length, info.LastWriteTimeUtc.Ticks, tick, effectiveXorKey, cancellationToken);
-        lock (_cacheLock)
-        {
-            if (built.Index != null)
+        var flightKey = $"{cacheKey}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+        return _indexCoalescer.Execute(
+            flightKey,
+            _ =>
             {
-                _failureCache.Remove(cacheKey);
-                _indexCache[cacheKey] = built.Index;
-                EvictCacheIfNeededLocked();
-            }
-            else
-            {
-                _indexCache.Remove(cacheKey);
-                _failureCache[cacheKey] = new CachedFailure
+                var currentTick = Interlocked.Increment(ref _accessCounter);
+                lock (_cacheLock)
                 {
-                    FilePath = fullPath,
-                    FileLength = info.Length,
-                    LastWriteTicks = info.LastWriteTimeUtc.Ticks,
-                    Outcome = built.Outcome,
-                    LastAccessTick = tick
-                };
-                EvictCacheIfNeededLocked();
-            }
-        }
+                    if (_indexCache.TryGetValue(cacheKey, out var cached)
+                        && cached.FileLength == info.Length
+                        && cached.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
+                    {
+                        cached.LastAccessTick = currentTick;
+                        return (cached, new Il2CppMetadataLoadOutcome
+                        {
+                            Success = true,
+                            MetadataVersion = cached.Version,
+                            TypeCount = cached.Types.Length,
+                            ImageCount = cached.Images.Length,
+                            IsCompactLayout = cached.IsCompactLayout,
+                            DetectedBodyXorKey = cached.BodyXorKey,
+                            DetectedBodyOffsetDelta = cached.BodyOffsetDelta
+                        });
+                    }
 
-        return built;
+                    if (_failureCache.TryGetValue(cacheKey, out var failed)
+                        && failed.FileLength == info.Length
+                        && failed.LastWriteTicks == info.LastWriteTimeUtc.Ticks)
+                    {
+                        failed.LastAccessTick = currentTick;
+                        return (null, failed.Outcome);
+                    }
+                }
+
+                CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Metadata);
+                long startTicks = Stopwatch.GetTimestamp();
+                var built = BuildIndex(fullPath, info.Length, info.LastWriteTimeUtc.Ticks, currentTick, effectiveXorKey, CancellationToken.None);
+                double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Metadata, rebuildMs: rebuildMs);
+
+                long addedBytes = 0;
+                long replacedBytes = 0;
+                var evictedBytesList = new List<long>();
+                int evictedFailures = 0;
+                lock (_cacheLock)
+                {
+                    if (built.Index != null)
+                    {
+                        built.Index.EstimatedBytes = EstimateMetadataIndexBytes(built.Index);
+                        addedBytes = built.Index.EstimatedBytes;
+                        _failureCache.Remove(cacheKey);
+                        if (_indexCache.TryGetValue(cacheKey, out var existing))
+                        {
+                            replacedBytes = existing.EstimatedBytes;
+                        }
+
+                        _indexCache[cacheKey] = built.Index;
+                        EvictCacheIfNeededLocked(evictedBytesList, ref evictedFailures);
+                    }
+                    else
+                    {
+                        if (_indexCache.Remove(cacheKey, out var removed))
+                        {
+                            replacedBytes = removed.EstimatedBytes;
+                        }
+
+                        _failureCache[cacheKey] = new CachedFailure
+                        {
+                            FilePath = fullPath,
+                            FileLength = info.Length,
+                            LastWriteTicks = info.LastWriteTimeUtc.Ticks,
+                            Outcome = built.Outcome,
+                            LastAccessTick = currentTick
+                        };
+                        EvictCacheIfNeededLocked(evictedBytesList, ref evictedFailures);
+                    }
+                }
+
+                long netDelta = addedBytes - replacedBytes;
+                foreach (var evBytes in evictedBytesList)
+                {
+                    netDelta -= evBytes;
+                    CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Metadata, reclaimedBytes: evBytes);
+                }
+
+                for (int i = 0; i < evictedFailures; i++)
+                {
+                    CacheCoordinatorRegistry.Default.RecordEviction(CacheCategory.Metadata);
+                }
+
+                if (netDelta != 0)
+                {
+                    CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(CacheCategory.Metadata, deltaBytes: netDelta);
+                }
+
+                return built;
+            },
+            cancellationToken);
     }
 
-    private void EvictCacheIfNeededLocked()
+    private static long EstimateMetadataIndexBytes(MetadataIndex index)
+    {
+        return (long)index.Types.Length * 64L
+            + (long)index.Images.Length * 64L
+            + (long)index.ByFullName.Count * 48L
+            + (long)index.BySimpleName.Count * 48L
+            + (long)index.ByvalTypeToTypeDef.Count * 16L;
+    }
+
+    private void EvictCacheIfNeededLocked(List<long> evictedBytes, ref int evictedFailures)
     {
         while (_indexCache.Count > MaxCachedFiles)
         {
@@ -903,7 +1007,11 @@ public sealed class Il2CppMetadataReader
             {
                 break;
             }
-            _indexCache.Remove(oldestKey);
+
+            if (_indexCache.Remove(oldestKey, out var removed))
+            {
+                evictedBytes.Add(removed.EstimatedBytes);
+            }
         }
 
         while (_failureCache.Count > MaxCachedFiles * 2)
@@ -923,7 +1031,11 @@ public sealed class Il2CppMetadataReader
             {
                 break;
             }
-            _failureCache.Remove(oldestKey);
+
+            if (_failureCache.Remove(oldestKey))
+            {
+                evictedFailures++;
+            }
         }
     }
 

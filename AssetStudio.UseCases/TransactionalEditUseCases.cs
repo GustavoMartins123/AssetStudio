@@ -11,6 +11,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Editing;
+using AssetStudio.Storage;
 
 namespace AssetStudio.UseCases;
 
@@ -1266,7 +1267,49 @@ public static class TransactionalEditUseCases
         // For standalone SerializedFiles with updated companion .resS/.resource files, stage a
         // temporary isolated verification view so AssetsManager resolves the staged sidecars
         // rather than the untouched live sidecars sitting in the target directory.
-        string verifyDir = Path.Combine(Path.GetTempPath(), "as-tx-verify-" + Guid.NewGuid().ToString("N"));
+        long estimatedVerifyBytes = 0;
+        try
+        {
+            if (File.Exists(ctx.StagedFilePath))
+            {
+                estimatedVerifyBytes += new FileInfo(ctx.StagedFilePath).Length;
+            }
+        }
+        catch
+        {
+        }
+
+        for (int i = 0; i < ctx.AllStagedFiles.Count; i++)
+        {
+            StagedFileEntrySnapshot entry = ctx.AllStagedFiles[i];
+            if (entry.OperationIndex == ctx.OperationIndex || !File.Exists(entry.StagedFilePath))
+            {
+                continue;
+            }
+
+            try
+            {
+                estimatedVerifyBytes += new FileInfo(entry.StagedFilePath).Length;
+            }
+            catch
+            {
+            }
+        }
+
+        string? preferredParent = Path.GetDirectoryName(ctx.StagedFilePath);
+        if (string.IsNullOrWhiteSpace(preferredParent))
+        {
+            preferredParent = Path.GetDirectoryName(preview.SourceFilePath);
+        }
+
+        string? preferredStagingRoot = !string.IsNullOrWhiteSpace(preferredParent)
+            ? Path.Combine(preferredParent, ".assetstudio-staging")
+            : null;
+        string verifyTempRoot = TempStorageRouter.Default.ResolveTempDirectory(
+            requiredBytes: estimatedVerifyBytes,
+            preferredRoot: preferredStagingRoot,
+            subFolder: "TxVerify");
+        string verifyDir = Path.Combine(verifyTempRoot, $"as-tx-verify-{Environment.ProcessId}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(verifyDir);
         try
         {
@@ -1293,9 +1336,41 @@ public static class TransactionalEditUseCases
         {
             try
             {
-                if (Directory.Exists(verifyDir))
+                if (Directory.Exists(verifyDir)
+                    && StoragePathProtection.IsStrictlyInsideRoot(verifyTempRoot, verifyDir)
+                    && !StoragePathProtection.IsProtectedPath(verifyDir))
                 {
                     Directory.Delete(verifyDir, recursive: true);
+                }
+
+                if (!string.IsNullOrWhiteSpace(preferredStagingRoot))
+                {
+                    string normalizedPreferred = StoragePathProtection.NormalizeFullPath(preferredStagingRoot);
+                    string normalizedSub = StoragePathProtection.NormalizeFullPath(verifyTempRoot);
+                    if (StoragePathProtection.IsStrictlyInsideRoot(normalizedPreferred, normalizedSub)
+                        && !StoragePathProtection.IsProtectedPath(normalizedPreferred))
+                    {
+                        if (Directory.Exists(normalizedSub) && !Directory.EnumerateFileSystemEntries(normalizedSub).Any())
+                        {
+                            Directory.Delete(normalizedSub, recursive: false);
+                        }
+
+                        if (Directory.Exists(normalizedPreferred))
+                        {
+                            List<string> remaining = Directory.EnumerateFileSystemEntries(normalizedPreferred).ToList();
+                            string markerPath = Path.Combine(normalizedPreferred, StoragePathProtection.OwnerMarkerFileName);
+                            StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                            if (remaining.Count == 1 && string.Equals(remaining[0], markerPath, cmp))
+                            {
+                                File.Delete(markerPath);
+                                Directory.Delete(normalizedPreferred, recursive: false);
+                            }
+                            else if (remaining.Count == 0)
+                            {
+                                Directory.Delete(normalizedPreferred, recursive: false);
+                            }
+                        }
+                    }
                 }
             }
             catch

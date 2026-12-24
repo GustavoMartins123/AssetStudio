@@ -1,4 +1,5 @@
 using AssetStudio;
+using AssetStudio.Storage;
 using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.Generic;
@@ -1850,12 +1851,30 @@ public sealed class ProjectManagerStore : IDisposable
 
         try
         {
-            var cacheRoot = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AssetStudio",
-                "DecompressedCache");
-            var targetDirectory = Path.Combine(cacheRoot, GetFolderCacheKey(projectRoot));
-            DeleteDirectoryInsideRoot(cacheRoot, targetDirectory);
+            var cacheRoot = DecompressedBundleCache.GetDefaultCacheBaseDirectory();
+            var candidateKeys = new HashSet<string>(StringComparer.Ordinal);
+            var legacyKey = GetFolderCacheKey(projectRoot);
+            if (!string.IsNullOrWhiteSpace(legacyKey))
+            {
+                candidateKeys.Add(legacyKey);
+            }
+
+            var scopeKeyByPlatform = SQLiteProjectIndexCache.GetDecompressedBundleScopeKey(projectRoot, !OperatingSystem.IsWindows());
+            if (!string.IsNullOrWhiteSpace(scopeKeyByPlatform))
+            {
+                candidateKeys.Add(scopeKeyByPlatform);
+            }
+
+            var scopeKeyByIndex = SQLiteProjectIndexCache.GetDecompressedBundleScopeKey(projectRoot, OperatingSystem.IsLinux());
+            if (!string.IsNullOrWhiteSpace(scopeKeyByIndex))
+            {
+                candidateKeys.Add(scopeKeyByIndex);
+            }
+
+            foreach (var key in candidateKeys)
+            {
+                DeleteDirectoryInsideRoot(cacheRoot, Path.Combine(cacheRoot, key));
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1891,14 +1910,29 @@ public sealed class ProjectManagerStore : IDisposable
 
     private static void DeleteDirectoryInsideRoot(string rootDirectory, string targetDirectory)
     {
+        if (string.IsNullOrWhiteSpace(rootDirectory) || string.IsNullOrWhiteSpace(targetDirectory))
+        {
+            return;
+        }
+
         try
         {
-            var root = EnsureTrailingSeparator(Path.GetFullPath(rootDirectory));
-            var target = Path.GetFullPath(targetDirectory);
-            var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-            if (target.StartsWith(root, comparison) && Directory.Exists(target))
+            var normalizedRoot = StoragePathProtection.NormalizeFullPath(rootDirectory);
+            var normalizedTarget = StoragePathProtection.NormalizeFullPath(targetDirectory);
+            var protectedRoots = BuildProtectedStorageRoots();
+
+            if (!StoragePathProtection.IsStrictlyInsideRoot(normalizedRoot, normalizedTarget)
+                || StoragePathProtection.HasReparsePointInChain(normalizedRoot, normalizedTarget)
+                || StoragePathProtection.IsProtectedPath(normalizedTarget, protectedRoots)
+                || StoragePathProtection.ContainsProtectedDescendant(normalizedTarget, protectedRoots))
             {
-                Directory.Delete(target, recursive: true);
+                Logger.Warning($"Refused to delete unsafe or protected directory '{targetDirectory}' relative to '{rootDirectory}'.");
+                return;
+            }
+
+            if (Directory.Exists(normalizedTarget))
+            {
+                Directory.Delete(normalizedTarget, recursive: true);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1909,14 +1943,30 @@ public sealed class ProjectManagerStore : IDisposable
         }
     }
 
-    private static string EnsureTrailingSeparator(string path)
+    private static IReadOnlyList<string> BuildProtectedStorageRoots()
     {
-        if (path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar))
+        var roots = new List<string>(TempStorageRouter.Default.GetProtectedRoots());
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
         {
-            return path;
+            var localAssetStudio = Path.Combine(localAppData, "AssetStudio");
+            roots.Add(Path.Combine(localAssetStudio, "ProjectManager"));
+            roots.Add(Path.Combine(localAssetStudio, "Icons"));
+            roots.Add(Path.Combine(localAssetStudio, "MigrationBackups"));
+            roots.Add(Path.Combine(localAssetStudio, "CorruptSettingsBackups"));
         }
 
-        return path + Path.DirectorySeparatorChar;
+        var roamingAppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(roamingAppData))
+        {
+            var roamingAssetStudio = Path.Combine(roamingAppData, "AssetStudio");
+            roots.Add(Path.Combine(roamingAssetStudio, "ProjectManager"));
+            roots.Add(Path.Combine(roamingAssetStudio, "Icons"));
+            roots.Add(Path.Combine(roamingAssetStudio, "MigrationBackups"));
+            roots.Add(Path.Combine(roamingAssetStudio, "CorruptSettingsBackups"));
+        }
+
+        return roots;
     }
 
     private static string GetFolderCacheKey(string folderPath)

@@ -2,11 +2,13 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Caching;
 using AssetStudio.Indexing;
 using AssetStudio.Indexing.Graph;
 
@@ -549,20 +551,48 @@ namespace AssetStudio.Modding
     public static class AssetReferencesService
     {
         private static readonly ConditionalWeakTable<IReadOnlyList<SerializedFile>, LoadedReferencesCompactIndex> s_loadedIndexCache = new();
+        private static readonly SingleFlightCoalescer<IReadOnlyList<SerializedFile>, LoadedReferencesCompactIndex> s_loadedIndexCoalescer =
+            new(ReferenceEqualityComparer.Instance);
 
         public static LoadedReferencesCompactIndex GetOrBuildCompactIndex(
             IReadOnlyList<SerializedFile> loadedFiles,
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(loadedFiles);
-            if (s_loadedIndexCache.TryGetValue(loadedFiles, out var existing) && existing.IsValidFor(loadedFiles))
-            {
-                return existing;
-            }
+            cancellationToken.ThrowIfCancellationRequested();
 
-            var built = LoadedReferencesCompactIndex.Build(loadedFiles, cancellationToken);
-            s_loadedIndexCache.AddOrUpdate(loadedFiles, built);
-            return built;
+            while (true)
+            {
+                if (s_loadedIndexCache.TryGetValue(loadedFiles, out var existing) && existing.IsValidFor(loadedFiles))
+                {
+                    CacheCoordinatorRegistry.Default.RecordHit(CacheCategory.Reference);
+                    return existing;
+                }
+
+                var built = s_loadedIndexCoalescer.Execute(
+                    loadedFiles,
+                    files =>
+                    {
+                        if (s_loadedIndexCache.TryGetValue(files, out var cached) && cached.IsValidFor(files))
+                        {
+                            return cached;
+                        }
+
+                        CacheCoordinatorRegistry.Default.RecordMiss(CacheCategory.Reference);
+                        long startTicks = Stopwatch.GetTimestamp();
+                        var created = LoadedReferencesCompactIndex.Build(files, CancellationToken.None);
+                        double rebuildMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
+                        s_loadedIndexCache.AddOrUpdate(files, created);
+                        CacheCoordinatorRegistry.Default.RecordRebuild(CacheCategory.Reference, rebuildMs: rebuildMs);
+                        return created;
+                    },
+                    cancellationToken);
+
+                if (built.IsValidFor(loadedFiles))
+                {
+                    return built;
+                }
+            }
         }
 
         public static GraphPageResult<AssetReferenceItem> BuildReferencesPage(
