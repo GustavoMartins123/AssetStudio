@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -22,6 +23,522 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private readonly record struct InstancedBufferBindingPlanKey(
+            ShaderContentDigest BufferLayoutDigest,
+            ShaderPreviewProgramKind StageKind,
+            int UnusedVertexParamOffset,
+            string UnusedVertexParamName,
+            bool IsSrp,
+            bool IsForwardBase,
+            bool IsForwardAdd,
+            bool AllowSoft,
+            RenderPipelineKind PipelineKind,
+            bool HasHeightFogVolumes,
+            ShaderContentDigest DynamicContextDigest);
+
+        private sealed class InstancedArrayPlanTemplate(
+            int baseOffset,
+            int elementStride,
+            int maxInstances,
+            bool fullyOverwritten,
+            InstancedFieldSlot[] dynamicFields)
+        {
+            public int BaseOffset { get; } = baseOffset;
+            public int ElementStride { get; } = elementStride;
+            public int MaxInstances { get; } = maxInstances;
+            public bool FullyOverwritten { get; } = fullyOverwritten;
+            public InstancedFieldSlot[] DynamicFields { get; } = dynamicFields;
+
+            public CompiledInstancedArrayPlan Instantiate() =>
+                new(BaseOffset, ElementStride, MaxInstances, new byte[ElementStride], FullyOverwritten, DynamicFields);
+        }
+
+        private sealed class InstancedBufferBindingPlan(
+            bool rejected,
+            int alignedSize,
+            int maxBatchInstances,
+            bool vertexHasInstancedTransform,
+            bool hasPerInstanceRenderingLayer,
+            bool hasPerInstanceLightmapST,
+            bool hasScalarRenderingLayer,
+            bool hasScalarLightmapST,
+            bool hasScalarUrpLightIndices,
+            bool hasScalarBuiltInVertexLights,
+            InstancedArrayPlanTemplate[]? dynamicArrayTemplates,
+            InstancedArrayPlanTemplate[]? uniformArrayTemplates,
+            PerDrawMatrixSlot[]? matrixSlots,
+            PerDrawVectorSlot[]? vectorSlots,
+            FramePatchSlot[]? framePatchSlots,
+            ShaderPreviewBuffer? unifiedBindBuffer,
+            DrawCallInstanceCountSlot? instanceCountSlot,
+            int staticPrefixEnd,
+            bool needsFrameRefresh,
+            bool needsInverseWorld,
+            bool needsModelView,
+            bool needsItmv)
+        {
+            public static readonly InstancedBufferBindingPlan RejectedPlan = new(
+                rejected: true, 0, int.MaxValue, false, false, false, false, false, false, false,
+                null, null, null, null, null, null, null, 0, false, false, false, false);
+
+            public bool Rejected { get; } = rejected;
+            public int AlignedSize { get; } = alignedSize;
+            public int MaxBatchInstances { get; } = maxBatchInstances;
+            public bool VertexHasInstancedTransform { get; } = vertexHasInstancedTransform;
+            public bool HasPerInstanceRenderingLayer { get; } = hasPerInstanceRenderingLayer;
+            public bool HasPerInstanceLightmapST { get; } = hasPerInstanceLightmapST;
+            public bool HasScalarRenderingLayer { get; } = hasScalarRenderingLayer;
+            public bool HasScalarLightmapST { get; } = hasScalarLightmapST;
+            public bool HasScalarUrpLightIndices { get; } = hasScalarUrpLightIndices;
+            public bool HasScalarBuiltInVertexLights { get; } = hasScalarBuiltInVertexLights;
+            public InstancedArrayPlanTemplate[]? DynamicArrayTemplates { get; } = dynamicArrayTemplates;
+            public InstancedArrayPlanTemplate[]? UniformArrayTemplates { get; } = uniformArrayTemplates;
+            public PerDrawMatrixSlot[]? MatrixSlots { get; } = matrixSlots;
+            public PerDrawVectorSlot[]? VectorSlots { get; } = vectorSlots;
+            public FramePatchSlot[]? FramePatchSlots { get; } = framePatchSlots;
+            public ShaderPreviewBuffer? UnifiedBindBuffer { get; } = unifiedBindBuffer;
+            public DrawCallInstanceCountSlot? InstanceCountSlot { get; } = instanceCountSlot;
+            public int StaticPrefixEnd { get; } = staticPrefixEnd;
+            public bool NeedsFrameRefresh { get; } = needsFrameRefresh;
+            public bool NeedsInverseWorld { get; } = needsInverseWorld;
+            public bool NeedsModelView { get; } = needsModelView;
+            public bool NeedsItmv { get; } = needsItmv;
+        }
+
+        private static readonly SingleFlightCache<InstancedBufferBindingPlanKey, InstancedBufferBindingPlan> SharedInstancedBufferBindingPlans = new();
+
+        private static void PrewarmInstancedStageBuffers(
+            ShaderPreviewStage stage,
+            ShaderPreviewScene scene,
+            ShaderPreviewDraw draw,
+            ShaderPreviewParameter? unusedVertexParameter,
+            bool isSrp,
+            bool isForwardBase,
+            bool isForwardAdd,
+            bool allowSoft,
+            ShaderPreviewProgramKind stageKind,
+            IReadOnlySet<string>? grabTextures)
+        {
+            var buffers = stage.Buffers;
+            for (int i = 0; i < buffers.Length; i++)
+            {
+                var plan = GetOrBuildInstancedBufferBindingPlan(
+                    buffers[i], scene, draw, unusedVertexParameter, isSrp, isForwardBase, isForwardAdd, allowSoft, stageKind, grabTextures);
+                if (plan.Rejected)
+                {
+                    return;
+                }
+            }
+        }
+
+        private static InstancedBufferBindingPlan GetOrBuildInstancedBufferBindingPlan(
+            ShaderPreviewBuffer buffer,
+            ShaderPreviewScene scene,
+            ShaderPreviewDraw draw,
+            ShaderPreviewParameter? unusedVertexParameter,
+            bool isSrp,
+            bool isForwardBase,
+            bool isForwardAdd,
+            bool allowSoft,
+            ShaderPreviewProgramKind stageKind,
+            IReadOnlySet<string>? grabTextures)
+        {
+            var key = new InstancedBufferBindingPlanKey(
+                GetBufferLayoutDigest(buffer),
+                stageKind,
+                unusedVertexParameter?.Offset ?? -1,
+                unusedVertexParameter?.Name ?? string.Empty,
+                isSrp,
+                isForwardBase,
+                isForwardAdd,
+                allowSoft,
+                scene.PipelineKind,
+                scene.HasHeightFogVolumes,
+                ComputeDynamicBufferContextDigest(buffer, scene, draw, grabTextures));
+
+            return SharedInstancedBufferBindingPlans.GetOrAdd(key, _ =>
+                BuildInstancedBufferBindingPlan(buffer, scene, draw, unusedVertexParameter, isSrp, isForwardBase, isForwardAdd, allowSoft, stageKind, grabTextures));
+        }
+
+        private static InstancedBufferBindingPlan BuildInstancedBufferBindingPlan(
+            ShaderPreviewBuffer buffer,
+            ShaderPreviewScene scene,
+            ShaderPreviewDraw draw,
+            ShaderPreviewParameter? unusedVertexParameter,
+            bool isSrp,
+            bool isForwardBase,
+            bool isForwardAdd,
+            bool allowSoft,
+            ShaderPreviewProgramKind stageKind,
+            IReadOnlySet<string>? grabTextures)
+        {
+            int alignedSize = (buffer.Size + 15) & ~15;
+            var rawInstArrays = buffer.InstancedArrays;
+            bool hasRawInstArrays = rawInstArrays is { Length: > 0 };
+
+            if (hasRawInstArrays && alignedSize > CbRingMaxSliceBytes)
+            {
+                return InstancedBufferBindingPlan.RejectedPlan;
+            }
+
+            List<InstancedArrayPlanTemplate>? dynamicArrayTemplates = null;
+            List<InstancedArrayPlanTemplate>? uniformArrayTemplates = null;
+            bool cbNeedsInverseWorld = false;
+            bool cbNeedsModelView = false;
+            bool cbNeedsItmv = false;
+            int cbMaxBatch = int.MaxValue;
+            bool vertexHasInstancedTransform = false;
+            bool hasPerInstanceRenderingLayer = false;
+            bool hasPerInstanceLightmapST = false;
+            bool hasScalarRenderingLayer = false;
+            bool hasScalarLightmapST = false;
+            bool hasScalarUrpLightIndices = false;
+            bool hasScalarBuiltInVertexLights = false;
+
+            if (hasRawInstArrays)
+            {
+                for (int a = 0; a < rawInstArrays.Length; a++)
+                {
+                    var arr = rawInstArrays[a];
+                    if (arr.BaseOffset < 0 || arr.ElementStride <= 0 || arr.MaxInstances < 2 || arr.BaseOffset + arr.ElementStride > alignedSize)
+                    {
+                        return InstancedBufferBindingPlan.RejectedPlan;
+                    }
+
+                    int maxForArr = Math.Min(arr.MaxInstances, (Math.Min(alignedSize, CbRingMaxSliceBytes) - arr.BaseOffset) / arr.ElementStride);
+                    if (maxForArr < 2)
+                    {
+                        return InstancedBufferBindingPlan.RejectedPlan;
+                    }
+                    if (maxForArr < cbMaxBatch) cbMaxBatch = maxForArr;
+
+                    List<InstancedFieldSlot>? fields = null;
+                    int coveredBytes = 0;
+                    bool contiguousCoverage = true;
+                    int expectedNextOffset = 0;
+
+                    for (int m = 0; m < arr.Members.Length; m++)
+                    {
+                        var member = arr.Members[m];
+                        ShaderPreviewService.TryUnwrapInstancedParameterName(member.Name, out string canonical, out _);
+
+                        if (member.IsMatrix)
+                        {
+                            InstancedFieldKind matKind;
+                            switch (canonical)
+                            {
+                                case "_Object2World":
+                                case "unity_ObjectToWorld":
+                                case "unity_MatrixPreviousM":
+                                    matKind = InstancedFieldKind.ObjectToWorld;
+                                    break;
+                                case "_World2Object":
+                                case "unity_WorldToObject":
+                                case "unity_MatrixPreviousMI":
+                                    matKind = InstancedFieldKind.WorldToObject;
+                                    cbNeedsInverseWorld = true;
+                                    break;
+                                case "glstate_matrix_modelview0":
+                                case "unity_MatrixMV":
+                                    matKind = InstancedFieldKind.ModelView;
+                                    cbNeedsModelView = true;
+                                    break;
+                                case "glstate_matrix_mvp":
+                                case "unity_MatrixMVP":
+                                    matKind = InstancedFieldKind.ModelViewProjection;
+                                    cbNeedsModelView = true;
+                                    break;
+                                case "glstate_matrix_invtrans_modelview0":
+                                case "unity_MatrixITMV":
+                                    matKind = InstancedFieldKind.InverseTransposeModelView;
+                                    cbNeedsModelView = true;
+                                    cbNeedsItmv = true;
+                                    break;
+                                default:
+                                    return InstancedBufferBindingPlan.RejectedPlan;
+                            }
+
+                            if (member.ArraySize != 1 || member.Type is not (0 or 3)
+                                || member.Rows is < 1 or > 4 || member.Columns is < 1 or > 4
+                                || (!allowSoft && (member.Rows != 4 || member.Columns != 4))
+                                || member.RelativeOffset < 0 || member.RelativeOffset + member.Rows * 16 > arr.ElementStride)
+                            {
+                                return InstancedBufferBindingPlan.RejectedPlan;
+                            }
+
+                            if (stageKind == ShaderPreviewProgramKind.Vertex)
+                            {
+                                vertexHasInstancedTransform = true;
+                            }
+
+                            fields ??= [];
+                            fields.Add(new InstancedFieldSlot(member.RelativeOffset, (byte)member.Rows, (byte)member.Columns, (byte)member.Type, matKind));
+                            if (member.RelativeOffset == expectedNextOffset && member.Columns == 4)
+                            {
+                                int sz = member.Rows * 16;
+                                coveredBytes += sz;
+                                expectedNextOffset += sz;
+                            }
+                            else
+                            {
+                                contiguousCoverage = false;
+                            }
+                        }
+                        else
+                        {
+                            if (canonical is "unity_LightData" or "unity_LightIndices"
+                                or "unity_4LightPosX0" or "unity_4LightPosY0" or "unity_4LightPosZ0" or "unity_4LightAtten0"
+                                or "unity_LightColor" or "unity_LightColor0" or "unity_LightColor1" or "unity_LightColor2" or "unity_LightColor3"
+                                or "unity_SpecCube0_HDR" or "unity_SpecCube0_BoxMin" or "unity_SpecCube0_BoxMax"
+                                or "unity_SpecCube0_ProbePosition" or "unity_SpecCube0_Rotation" or "unity_SpecCube0_ProbeRotation"
+                                or "unity_SpecCube1_HDR" or "unity_SpecCube1_BoxMin" or "unity_SpecCube1_BoxMax"
+                                or "unity_SpecCube1_ProbePosition" or "unity_SpecCube1_Rotation" or "unity_SpecCube1_ProbeRotation"
+                                or "unity_Lightmap_HDR" or "_MainLightShadowParams"
+                                or HdrpRenderPipelineProvider.DecalLayerMaskFromDecalUniform
+                                or "_WorldSpaceLightPos0" or "_LightColor0")
+                            {
+                                return InstancedBufferBindingPlan.RejectedPlan;
+                            }
+
+                            InstancedFieldKind? vecKind = canonical switch
+                            {
+                                "unity_WorldTransformParams" => InstancedFieldKind.WorldTransformParams,
+                                "unity_RenderingLayer" when isSrp => InstancedFieldKind.RenderingLayer,
+                                "unity_LightmapST" => InstancedFieldKind.LightmapST,
+                                _ => null
+                            };
+
+                            if (vecKind is { } vk)
+                            {
+                                if (member.ArraySize != 1 || member.Rows != 1 || member.Columns is < 1 or > 4
+                                    || member.RelativeOffset < 0 || member.RelativeOffset + member.Columns * 4 > arr.ElementStride)
+                                {
+                                    return InstancedBufferBindingPlan.RejectedPlan;
+                                }
+
+                                if (vk == InstancedFieldKind.RenderingLayer) hasPerInstanceRenderingLayer = true;
+                                else if (vk == InstancedFieldKind.LightmapST) hasPerInstanceLightmapST = true;
+
+                                fields ??= [];
+                                fields.Add(new InstancedFieldSlot(member.RelativeOffset, 1, (byte)member.Columns, (byte)member.Type, vk));
+                                if (member.RelativeOffset == expectedNextOffset && member.Columns == 4)
+                                {
+                                    coveredBytes += 16;
+                                    expectedNextOffset += 16;
+                                }
+                                else
+                                {
+                                    contiguousCoverage = false;
+                                }
+                            }
+                            else
+                            {
+                                contiguousCoverage = false;
+                            }
+                        }
+                    }
+
+                    if (fields is { Count: > 0 })
+                    {
+                        bool fullyOverwritten = contiguousCoverage && coveredBytes == arr.ElementStride;
+                        dynamicArrayTemplates ??= [];
+                        dynamicArrayTemplates.Add(new InstancedArrayPlanTemplate(
+                            arr.BaseOffset, arr.ElementStride, maxForArr, fullyOverwritten, fields.ToArray()));
+                    }
+                    else
+                    {
+                        uniformArrayTemplates ??= [];
+                        uniformArrayTemplates.Add(new InstancedArrayPlanTemplate(
+                            arr.BaseOffset, arr.ElementStride, maxForArr, fullyOverwritten: false, Array.Empty<InstancedFieldSlot>()));
+                    }
+                }
+            }
+
+            List<PerDrawMatrixSlot>? matrixSlots = null;
+            List<PerDrawVectorSlot>? vectorSlots = null;
+            List<FramePatchSlot>? framePatchSlots = null;
+            List<ShaderPreviewParameter>? unpatchedParams = null;
+            DrawCallInstanceCountSlot? instanceCountSlot = null;
+            bool anyPatched = false;
+            bool needsFrameRefresh = false;
+            int staticPrefixEnd = 0;
+
+            var bufferParams = buffer.Parameters;
+            for (int pIdx = 0; pIdx < bufferParams.Length; pIdx++)
+            {
+                var param = bufferParams[pIdx];
+                if (IsSameUnusedVertexParameter(param, unusedVertexParameter))
+                {
+                    continue;
+                }
+
+                if (hasRawInstArrays && IsParamInsideInstancedArrays(param, rawInstArrays))
+                {
+                    if (!IsHandledDynamicInstancedParam(param, dynamicArrayTemplates)
+                        && IsFrameDependentParameter(param, scene, draw, grabTextures))
+                    {
+                        needsFrameRefresh = true;
+                    }
+                    if (anyPatched) unpatchedParams!.Add(param);
+                    continue;
+                }
+
+                int paramEnd = param.Offset + (param.IsMatrix ? param.Rows * 16 * param.ArraySize : 16 * (param.ArraySize - 1) + param.Columns * 4);
+                if (paramEnd > staticPrefixEnd) staticPrefixEnd = Math.Min(alignedSize, paramEnd);
+
+                if (param.Name == "unity_InstanceCount" && !param.IsMatrix && param.ArraySize == 1 && param.Offset >= 0 && param.Offset + 4 <= alignedSize)
+                {
+                    instanceCountSlot = new DrawCallInstanceCountSlot(param.Offset, (byte)param.Type);
+                    if (anyPatched) unpatchedParams!.Add(param);
+                    continue;
+                }
+
+                bool isFramePatched = false;
+                if (TryClassifyPerDrawMatrix(param, alignedSize, allowSoft, isForwardAdd, out var matrixKind))
+                {
+                    if (matrixKind != PerDrawMatrixKind.WorldToLight)
+                    {
+                        return InstancedBufferBindingPlan.RejectedPlan;
+                    }
+                    matrixSlots ??= [];
+                    matrixSlots.Add(new PerDrawMatrixSlot(param.Offset, (byte)param.Rows, (byte)param.Columns, matrixKind));
+                }
+                else if (TryClassifyPerDrawVector(param, alignedSize, isSrp, isForwardBase, isForwardAdd, out var vectorKind))
+                {
+                    vectorSlots ??= [];
+                    vectorSlots.Add(new PerDrawVectorSlot(param.Offset, (byte)param.Columns, param.ArraySize, vectorKind));
+                    switch (vectorKind)
+                    {
+                        case PerDrawVectorKind.RenderingLayer:
+                            hasScalarRenderingLayer = true;
+                            break;
+                        case PerDrawVectorKind.LightmapST:
+                            hasScalarLightmapST = true;
+                            break;
+                        case PerDrawVectorKind.LightData:
+                        case PerDrawVectorKind.LightIndices:
+                            hasScalarUrpLightIndices = true;
+                            break;
+                        case PerDrawVectorKind.BuiltIn4LightPosX0:
+                        case PerDrawVectorKind.BuiltIn4LightPosY0:
+                        case PerDrawVectorKind.BuiltIn4LightPosZ0:
+                        case PerDrawVectorKind.BuiltIn4LightAtten0:
+                        case PerDrawVectorKind.BuiltInLightColorArray:
+                        case PerDrawVectorKind.BuiltInLightColor0:
+                        case PerDrawVectorKind.BuiltInLightColor1:
+                        case PerDrawVectorKind.BuiltInLightColor2:
+                        case PerDrawVectorKind.BuiltInLightColor3:
+                            hasScalarBuiltInVertexLights = true;
+                            break;
+                    }
+                }
+                else
+                {
+                    if (TryClassifyFramePatch(param, alignedSize, scene, out var patchKind))
+                    {
+                        framePatchSlots ??= [];
+                        framePatchSlots.Add(new FramePatchSlot(param, patchKind));
+                        needsFrameRefresh = true;
+                        isFramePatched = true;
+                    }
+                    else if (IsFrameDependentParameter(param, scene, draw, grabTextures))
+                    {
+                        needsFrameRefresh = true;
+                    }
+                }
+
+                if (isFramePatched)
+                {
+                    if (!anyPatched)
+                    {
+                        anyPatched = true;
+                        unpatchedParams = new List<ShaderPreviewParameter>(bufferParams.Length);
+                        for (int prev = 0; prev < pIdx; prev++)
+                        {
+                            if (!IsSameUnusedVertexParameter(bufferParams[prev], unusedVertexParameter))
+                            {
+                                unpatchedParams.Add(bufferParams[prev]);
+                            }
+                        }
+                    }
+                }
+                else if (anyPatched)
+                {
+                    unpatchedParams!.Add(param);
+                }
+            }
+
+            ShaderPreviewBuffer? unifiedBindBuffer = anyPatched
+                ? buffer with { Parameters = unpatchedParams!.Count == 0 ? Array.Empty<ShaderPreviewParameter>() : unpatchedParams.ToArray() }
+                : null;
+
+            return new InstancedBufferBindingPlan(
+                rejected: false,
+                alignedSize,
+                cbMaxBatch,
+                vertexHasInstancedTransform,
+                hasPerInstanceRenderingLayer,
+                hasPerInstanceLightmapST,
+                hasScalarRenderingLayer,
+                hasScalarLightmapST,
+                hasScalarUrpLightIndices,
+                hasScalarBuiltInVertexLights,
+                dynamicArrayTemplates?.ToArray(),
+                uniformArrayTemplates?.ToArray(),
+                matrixSlots?.ToArray(),
+                vectorSlots?.ToArray(),
+                framePatchSlots?.ToArray(),
+                unifiedBindBuffer,
+                instanceCountSlot,
+                staticPrefixEnd,
+                needsFrameRefresh,
+                cbNeedsInverseWorld,
+                cbNeedsModelView,
+                cbNeedsItmv);
+        }
+
+        private static bool IsHandledDynamicInstancedParam(ShaderPreviewParameter param, List<InstancedArrayPlanTemplate>? dynamicArrayTemplates)
+        {
+            if (dynamicArrayTemplates == null)
+            {
+                return false;
+            }
+            for (int a = 0; a < dynamicArrayTemplates.Count; a++)
+            {
+                var plan = dynamicArrayTemplates[a];
+                long start = plan.BaseOffset;
+                long end = start + (long)plan.MaxInstances * plan.ElementStride;
+                if (param.Offset < start || param.Offset >= end)
+                {
+                    continue;
+                }
+                int relOff = (param.Offset - plan.BaseOffset) % plan.ElementStride;
+                var fields = plan.DynamicFields;
+                for (int f = 0; f < fields.Length; f++)
+                {
+                    if (fields[f].RelativeOffset == relOff)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static CompiledInstancedArrayPlan[]? InstantiateArrayPlans(InstancedArrayPlanTemplate[]? templates)
+        {
+            if (templates == null || templates.Length == 0)
+            {
+                return null;
+            }
+            var plans = new CompiledInstancedArrayPlan[templates.Length];
+            for (int i = 0; i < templates.Length; i++)
+            {
+                plans[i] = templates[i].Instantiate();
+            }
+            return plans;
+        }
+
         private CompiledStage CompileInstancedStage(
             ShaderPreviewScene scene,
             ShaderPreviewDraw draw,
@@ -58,319 +575,40 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < stage.Buffers.Length; i++)
             {
                 var buffer = stage.Buffers[i];
-                int alignedSize = (buffer.Size + 15) & ~15;
-                var rawInstArrays = buffer.InstancedArrays;
-                bool hasRawInstArrays = rawInstArrays is { Length: > 0 };
-
-                if (hasRawInstArrays && alignedSize > CbRingMaxSliceBytes)
+                var plan = GetOrBuildInstancedBufferBindingPlan(
+                    buffer, scene, draw, unusedVertexParameter, isSrp, isForwardBase, isForwardAdd, allowSoft, stageKind, grabTextures);
+                if (plan.Rejected)
                 {
                     analysis.Rejected = true;
                     return null!;
                 }
 
-                List<CompiledInstancedArrayPlan>? dynamicArrayPlans = null;
-                List<CompiledInstancedArrayPlan>? uniformArrayPlans = null;
-                bool cbNeedsInverseWorld = false;
-                bool cbNeedsModelView = false;
-                bool cbNeedsItmv = false;
-                int cbMaxBatch = int.MaxValue;
-
-                if (hasRawInstArrays)
+                if (plan.MaxBatchInstances < analysis.MaxBatchInstances)
                 {
-                    for (int a = 0; a < rawInstArrays.Length; a++)
-                    {
-                        var arr = rawInstArrays[a];
-                        if (arr.BaseOffset < 0 || arr.ElementStride <= 0 || arr.MaxInstances < 2 || arr.BaseOffset + arr.ElementStride > alignedSize)
-                        {
-                            analysis.Rejected = true;
-                            return null!;
-                        }
-
-                        int maxForArr = Math.Min(arr.MaxInstances, (Math.Min(alignedSize, CbRingMaxSliceBytes) - arr.BaseOffset) / arr.ElementStride);
-                        if (maxForArr < 2)
-                        {
-                            analysis.Rejected = true;
-                            return null!;
-                        }
-                        if (maxForArr < cbMaxBatch) cbMaxBatch = maxForArr;
-
-                        List<InstancedFieldSlot>? fields = null;
-                        int coveredBytes = 0;
-                        bool contiguousCoverage = true;
-                        int expectedNextOffset = 0;
-
-                        for (int m = 0; m < arr.Members.Length; m++)
-                        {
-                            var member = arr.Members[m];
-                            ShaderPreviewService.TryUnwrapInstancedParameterName(member.Name, out string canonical, out _);
-
-                            if (member.IsMatrix)
-                            {
-                                InstancedFieldKind matKind;
-                                switch (canonical)
-                                {
-                                    case "_Object2World":
-                                    case "unity_ObjectToWorld":
-                                    case "unity_MatrixPreviousM":
-                                        matKind = InstancedFieldKind.ObjectToWorld;
-                                        break;
-                                    case "_World2Object":
-                                    case "unity_WorldToObject":
-                                    case "unity_MatrixPreviousMI":
-                                        matKind = InstancedFieldKind.WorldToObject;
-                                        cbNeedsInverseWorld = true;
-                                        break;
-                                    case "glstate_matrix_modelview0":
-                                    case "unity_MatrixMV":
-                                        matKind = InstancedFieldKind.ModelView;
-                                        cbNeedsModelView = true;
-                                        break;
-                                    case "glstate_matrix_mvp":
-                                    case "unity_MatrixMVP":
-                                        matKind = InstancedFieldKind.ModelViewProjection;
-                                        cbNeedsModelView = true;
-                                        break;
-                                    case "glstate_matrix_invtrans_modelview0":
-                                    case "unity_MatrixITMV":
-                                        matKind = InstancedFieldKind.InverseTransposeModelView;
-                                        cbNeedsModelView = true;
-                                        cbNeedsItmv = true;
-                                        break;
-                                    default:
-                                        analysis.Rejected = true;
-                                        return null!;
-                                }
-
-                                if (member.ArraySize != 1 || member.Type is not (0 or 3)
-                                    || member.Rows is < 1 or > 4 || member.Columns is < 1 or > 4
-                                    || (!allowSoft && (member.Rows != 4 || member.Columns != 4))
-                                    || member.RelativeOffset < 0 || member.RelativeOffset + member.Rows * 16 > arr.ElementStride)
-                                {
-                                    analysis.Rejected = true;
-                                    return null!;
-                                }
-
-                                if (stageKind == ShaderPreviewProgramKind.Vertex)
-                                {
-                                    analysis.VertexHasInstancedTransform = true;
-                                }
-
-                                fields ??= [];
-                                fields.Add(new InstancedFieldSlot(member.RelativeOffset, (byte)member.Rows, (byte)member.Columns, (byte)member.Type, matKind));
-                                if (member.RelativeOffset == expectedNextOffset && member.Columns == 4)
-                                {
-                                    int sz = member.Rows * 16;
-                                    coveredBytes += sz;
-                                    expectedNextOffset += sz;
-                                }
-                                else
-                                {
-                                    contiguousCoverage = false;
-                                }
-                            }
-                            else
-                            {
-                                if (canonical is "unity_LightData" or "unity_LightIndices"
-                                    or "unity_4LightPosX0" or "unity_4LightPosY0" or "unity_4LightPosZ0" or "unity_4LightAtten0"
-                                    or "unity_LightColor" or "unity_LightColor0" or "unity_LightColor1" or "unity_LightColor2" or "unity_LightColor3"
-                                    or "unity_SpecCube0_HDR" or "unity_SpecCube0_BoxMin" or "unity_SpecCube0_BoxMax"
-                                    or "unity_SpecCube0_ProbePosition" or "unity_SpecCube0_Rotation" or "unity_SpecCube0_ProbeRotation"
-                                    or "unity_SpecCube1_HDR" or "unity_SpecCube1_BoxMin" or "unity_SpecCube1_BoxMax"
-                                    or "unity_SpecCube1_ProbePosition" or "unity_SpecCube1_Rotation" or "unity_SpecCube1_ProbeRotation"
-                                    or "unity_Lightmap_HDR" or "_MainLightShadowParams"
-                                    or HdrpRenderPipelineProvider.DecalLayerMaskFromDecalUniform
-                                    or "_WorldSpaceLightPos0" or "_LightColor0")
-                                {
-                                    analysis.Rejected = true;
-                                    return null!;
-                                }
-
-                                InstancedFieldKind? vecKind = canonical switch
-                                {
-                                    "unity_WorldTransformParams" => InstancedFieldKind.WorldTransformParams,
-                                    "unity_RenderingLayer" when isSrp => InstancedFieldKind.RenderingLayer,
-                                    "unity_LightmapST" => InstancedFieldKind.LightmapST,
-                                    _ => null
-                                };
-
-                                if (vecKind is { } vk)
-                                {
-                                    if (member.ArraySize != 1 || member.Rows != 1 || member.Columns is < 1 or > 4
-                                        || member.RelativeOffset < 0 || member.RelativeOffset + member.Columns * 4 > arr.ElementStride)
-                                    {
-                                        analysis.Rejected = true;
-                                        return null!;
-                                    }
-
-                                    if (vk == InstancedFieldKind.RenderingLayer) analysis.HasPerInstanceRenderingLayer = true;
-                                    else if (vk == InstancedFieldKind.LightmapST) analysis.HasPerInstanceLightmapST = true;
-
-                                    fields ??= [];
-                                    fields.Add(new InstancedFieldSlot(member.RelativeOffset, 1, (byte)member.Columns, (byte)member.Type, vk));
-                                    if (member.RelativeOffset == expectedNextOffset && member.Columns == 4)
-                                    {
-                                        coveredBytes += 16;
-                                        expectedNextOffset += 16;
-                                    }
-                                    else
-                                    {
-                                        contiguousCoverage = false;
-                                    }
-                                }
-                                else
-                                {
-                                    contiguousCoverage = false;
-                                }
-                            }
-                        }
-
-                        var template = new byte[arr.ElementStride];
-                        if (fields is { Count: > 0 })
-                        {
-                            bool fullyOverwritten = contiguousCoverage && coveredBytes == arr.ElementStride;
-                            dynamicArrayPlans ??= [];
-                            dynamicArrayPlans.Add(new CompiledInstancedArrayPlan(
-                                arr.BaseOffset, arr.ElementStride, maxForArr, template, fullyOverwritten, fields.ToArray()));
-                        }
-                        else
-                        {
-                            uniformArrayPlans ??= [];
-                            uniformArrayPlans.Add(new CompiledInstancedArrayPlan(
-                                arr.BaseOffset, arr.ElementStride, maxForArr, template, fullyOverwritten: false, Array.Empty<InstancedFieldSlot>()));
-                        }
-                    }
-
-                    if (cbMaxBatch < analysis.MaxBatchInstances)
-                    {
-                        analysis.MaxBatchInstances = cbMaxBatch;
-                    }
+                    analysis.MaxBatchInstances = plan.MaxBatchInstances;
                 }
+                analysis.VertexHasInstancedTransform |= plan.VertexHasInstancedTransform;
+                analysis.HasPerInstanceRenderingLayer |= plan.HasPerInstanceRenderingLayer;
+                analysis.HasPerInstanceLightmapST |= plan.HasPerInstanceLightmapST;
+                analysis.HasScalarRenderingLayer |= plan.HasScalarRenderingLayer;
+                analysis.HasScalarLightmapST |= plan.HasScalarLightmapST;
+                analysis.HasScalarUrpLightIndices |= plan.HasScalarUrpLightIndices;
+                analysis.HasScalarBuiltInVertexLights |= plan.HasScalarBuiltInVertexLights;
 
-                List<PerDrawMatrixSlot>? matrixSlots = null;
-                List<PerDrawVectorSlot>? vectorSlots = null;
-                List<FramePatchSlot>? framePatchSlots = null;
-                List<ShaderPreviewParameter>? unpatchedParams = null;
-                DrawCallInstanceCountSlot? instanceCountSlot = null;
-                bool anyPatched = false;
-                bool needsFrameRefresh = false;
-                int staticPrefixEnd = 0;
-
-                var bufferParams = buffer.Parameters;
-                for (int pIdx = 0; pIdx < bufferParams.Length; pIdx++)
-                {
-                    var param = bufferParams[pIdx];
-                    if (ReferenceEquals(param, unusedVertexParameter))
-                    {
-                        continue;
-                    }
-
-                    if (hasRawInstArrays && IsParamInsideInstancedArrays(param, rawInstArrays))
-                    {
-                        if (!IsHandledDynamicInstancedParam(param, dynamicArrayPlans)
-                            && IsFrameDependentParameter(param, scene, draw, grabTextures))
-                        {
-                            needsFrameRefresh = true;
-                        }
-                        if (anyPatched) unpatchedParams!.Add(param);
-                        continue;
-                    }
-
-                    int paramEnd = param.Offset + (param.IsMatrix ? param.Rows * 16 * param.ArraySize : 16 * (param.ArraySize - 1) + param.Columns * 4);
-                    if (paramEnd > staticPrefixEnd) staticPrefixEnd = Math.Min(alignedSize, paramEnd);
-
-                    if (param.Name == "unity_InstanceCount" && !param.IsMatrix && param.ArraySize == 1 && param.Offset >= 0 && param.Offset + 4 <= alignedSize)
-                    {
-                        instanceCountSlot = new DrawCallInstanceCountSlot(param.Offset, (byte)param.Type);
-                        if (anyPatched) unpatchedParams!.Add(param);
-                        continue;
-                    }
-
-                    bool isFramePatched = false;
-                    if (TryClassifyPerDrawMatrix(param, alignedSize, allowSoft, isForwardAdd, out var matrixKind))
-                    {
-                        if (matrixKind != PerDrawMatrixKind.WorldToLight)
-                        {
-                            // A non-instanced live per-object transform matrix in any stage would read instance 0 for all instances.
-                            analysis.Rejected = true;
-                            return null!;
-                        }
-                        matrixSlots ??= [];
-                        matrixSlots.Add(new PerDrawMatrixSlot(param.Offset, (byte)param.Rows, (byte)param.Columns, matrixKind));
-                    }
-                    else if (TryClassifyPerDrawVector(param, alignedSize, isSrp, isForwardBase, isForwardAdd, out var vectorKind))
-                    {
-                        vectorSlots ??= [];
-                        vectorSlots.Add(new PerDrawVectorSlot(param.Offset, (byte)param.Columns, param.ArraySize, vectorKind));
-                        switch (vectorKind)
-                        {
-                            case PerDrawVectorKind.RenderingLayer:
-                                analysis.HasScalarRenderingLayer = true;
-                                break;
-                            case PerDrawVectorKind.LightmapST:
-                                analysis.HasScalarLightmapST = true;
-                                break;
-                            case PerDrawVectorKind.LightData:
-                            case PerDrawVectorKind.LightIndices:
-                                analysis.HasScalarUrpLightIndices = true;
-                                break;
-                            case PerDrawVectorKind.BuiltIn4LightPosX0:
-                            case PerDrawVectorKind.BuiltIn4LightPosY0:
-                            case PerDrawVectorKind.BuiltIn4LightPosZ0:
-                            case PerDrawVectorKind.BuiltIn4LightAtten0:
-                            case PerDrawVectorKind.BuiltInLightColorArray:
-                            case PerDrawVectorKind.BuiltInLightColor0:
-                            case PerDrawVectorKind.BuiltInLightColor1:
-                            case PerDrawVectorKind.BuiltInLightColor2:
-                            case PerDrawVectorKind.BuiltInLightColor3:
-                                analysis.HasScalarBuiltInVertexLights = true;
-                                break;
-                        }
-                    }
-                    else
-                    {
-                        if (TryClassifyFramePatch(param, alignedSize, scene, out var patchKind))
-                        {
-                            framePatchSlots ??= [];
-                            framePatchSlots.Add(new FramePatchSlot(param, patchKind));
-                            needsFrameRefresh = true;
-                            isFramePatched = true;
-                        }
-                        else if (IsFrameDependentParameter(param, scene, draw, grabTextures))
-                        {
-                            needsFrameRefresh = true;
-                        }
-                    }
-
-                    if (isFramePatched)
-                    {
-                        if (!anyPatched)
-                        {
-                            anyPatched = true;
-                            unpatchedParams = new List<ShaderPreviewParameter>(bufferParams.Length);
-                            for (int prev = 0; prev < pIdx; prev++)
-                            {
-                                if (!ReferenceEquals(bufferParams[prev], unusedVertexParameter))
-                                {
-                                    unpatchedParams.Add(bufferParams[prev]);
-                                }
-                            }
-                        }
-                    }
-                    else if (anyPatched)
-                    {
-                        unpatchedParams!.Add(param);
-                    }
-                }
-
-                ShaderPreviewBuffer? unifiedBindBuffer = anyPatched
-                    ? buffer with { Parameters = unpatchedParams!.Count == 0 ? Array.Empty<ShaderPreviewParameter>() : unpatchedParams.ToArray() }
-                    : null;
-
-                var dynArrs = dynamicArrayPlans?.ToArray();
-                var uniArrs = uniformArrayPlans?.ToArray();
-                var matSlotArr = matrixSlots?.ToArray();
-                var vecSlotArr = vectorSlots?.ToArray();
-                var patchSlotArr = framePatchSlots?.ToArray();
+                int alignedSize = plan.AlignedSize;
+                int cbMaxBatch = plan.MaxBatchInstances;
+                int staticPrefixEnd = plan.StaticPrefixEnd;
+                bool needsFrameRefresh = plan.NeedsFrameRefresh;
+                bool cbNeedsInverseWorld = plan.NeedsInverseWorld;
+                bool cbNeedsModelView = plan.NeedsModelView;
+                bool cbNeedsItmv = plan.NeedsItmv;
+                var unifiedBindBuffer = plan.UnifiedBindBuffer;
+                var instanceCountSlot = plan.InstanceCountSlot;
+                var dynArrs = InstantiateArrayPlans(plan.DynamicArrayTemplates);
+                var uniArrs = InstantiateArrayPlans(plan.UniformArrayTemplates);
+                var matSlotArr = plan.MatrixSlots;
+                var vecSlotArr = plan.VectorSlots;
+                var patchSlotArr = plan.FramePatchSlots;
 
                 CompiledConstantBuffer compiled;
                 if (dynArrs is { Length: > 0 })
@@ -476,8 +714,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         ReplicateUniformInstancedArrays(staticData, uniArrs);
                     }
-                    var gpuBuf = _device.CreateBuffer<byte>(staticData, PreviewBufferKind.Constant, mutable: false);
-                    ownedConstantBuffers.Add(gpuBuf);
+                    var gpuBuf = GetOrCreateSharedStaticConstantBuffer(staticData);
                     compiled = new CompiledConstantBuffer(
                         buffer, buffer.Slot, BufferUpdateFrequency.Static, needsFrameRefresh: false,
                         gpuBuf, null, null, null, null, null, false, false, false,

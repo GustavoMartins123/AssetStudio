@@ -95,12 +95,17 @@ internal sealed class SceneShaderWaveExecution(
         CancellationToken prepToken)
     {
         var items = input.PreparationOrder.Value;
+        var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
+            SceneMaterialVariants.ResolveVariantKeyOptions(input.Snapshot, input.EffectiveFogMode, _state.WorkerBackendKind);
         acc.BuiltMaterialMeshIndex ??= Scene3DShaderWavePlanner.BuildMaterialMeshIndex(
             items,
             input.Snapshot.UniqueMeshes.Count,
             item =>
             {
-                bool ok = input.Variants.TryGetRealMaterialKey(item, input.DeclaredLightmaps, input.Uses2DRenderer, out int key, out _, out _, out _);
+                bool ok = input.Variants.TryGetRealMaterialKey(
+                    item, input.DeclaredLightmaps, input.Uses2DRenderer,
+                    variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                    out int key, out _, out _, out _);
                 return (ok, key);
             },
             input.Snapshot);
@@ -121,6 +126,7 @@ internal sealed class SceneShaderWaveExecution(
             {
                 bool ok = input.Variants.TryGetRealMaterialKey(
                     item, input.DeclaredLightmaps, input.Uses2DRenderer,
+                    variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
                     out int key, out bool isLm, out bool hasDir, out bool hasMask);
                 return (ok, key, isLm, hasDir, hasMask);
             },

@@ -12,6 +12,7 @@ using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
@@ -280,15 +281,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (_vkFallbackMdiVsSpirV == null)
             {
-                var vsProg = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrVs);
+                var vsBytes = SceneRendererBuiltinShaders.FallbackPbrVs;
+                var vsProg = DxbcProgramCache.GetOrParse(ShaderArtifactShareHub.Default, vsBytes, GetShaderContentDigest(vsBytes));
                 _vkFallbackMdiVsSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
                     vsProg, vkDevice.ShaderTargetProfile, bindless: false);
             }
             var fragment = GetPbrFragment(pass);
             if (!_vkFallbackMdiPsSpirV.TryGetValue((pass, bindless), out var psSpirV))
             {
+                var psProg = DxbcProgramCache.GetOrParse(
+                    ShaderArtifactShareHub.Default,
+                    fragment.Bytecode,
+                    GetShaderContentDigest(fragment.Bytecode));
                 psSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
-                    DxbcParser.Parse(fragment.Bytecode), vkDevice.ShaderTargetProfile, bindless);
+                    psProg, vkDevice.ShaderTargetProfile, bindless);
                 _vkFallbackMdiPsSpirV.Add((pass, bindless), psSpirV);
             }
             int runtimeTexCount = 0;

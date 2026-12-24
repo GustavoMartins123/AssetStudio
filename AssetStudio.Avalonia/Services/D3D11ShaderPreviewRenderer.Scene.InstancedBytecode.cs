@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -11,6 +12,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -65,7 +67,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var instDraw = baseDraw with { Pass = instPassDef };
                 var instFrameDraw = instDraw with { Values = effectiveFrameValues };
                 var instProbeDraw = instDraw with { Values = effectiveProbeValues, Matrices = IdentityObjectMatrices };
-                var instGpu = depthOnly ? GetDepthPassMeta(instPassDef) : GetPass(instPassDef, effectiveFormats);
+                var instGpu = depthOnly ? GetDepthPassMeta(instPassDef) : GetPassDeferred(instPassDef, effectiveFormats);
 
                 var analysis = new InstancedPassAnalysis { MaxBatchInstances = int.MaxValue };
                 var iv = CompileInstancedStage(
@@ -150,6 +152,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return expanded;
         }
 
+        private readonly record struct InstancedBytecodeCacheKey(
+            ShaderContentDigest BytecodeDigest,
+            ShaderContentDigest CandidatesDigest);
+
+        private readonly record struct InstancedBufferExpansion(
+            int BufferIndex,
+            int ExpandedSize,
+            int ExpandedMax);
+
+        private sealed class InstancedBytecodePatch(
+            byte[]? patchedBytecode,
+            ImmutableArray<InstancedBufferExpansion> expansions)
+        {
+            public static readonly InstancedBytecodePatch NoChange = new(null, ImmutableArray<InstancedBufferExpansion>.Empty);
+            public byte[]? PatchedBytecode { get; } = patchedBytecode;
+            public ImmutableArray<InstancedBufferExpansion> Expansions { get; } = expansions;
+            public long ApproximateBytes => PatchedBytecode?.Length ?? 0L;
+        }
+
+        private static readonly ConditionalWeakTable<byte[], ContentDigestBox> InstancedBytecodeDigestCache = new();
+
+        private static readonly SingleFlightCache<InstancedBytecodeCacheKey, InstancedBytecodePatch> SharedInstancedBytecodeCache =
+            new(maxApproximateBytes: 32L * 1024 * 1024);
+
+        private static ShaderContentDigest GetOrComputeInstancedBytecodeDigest(byte[] bytecode)
+        {
+            if (InstancedBytecodeDigestCache.TryGetValue(bytecode, out var cached))
+            {
+                return cached.Value;
+            }
+            var computed = ShaderContentDigest.Compute(bytecode);
+            InstancedBytecodeDigestCache.AddOrUpdate(bytecode, new ContentDigestBox(computed));
+            return computed;
+        }
+
         /// <summary>
         /// Unity's D3D11 shader compiler emits dynamic-indexed instanced constant buffers with a small default
         /// array bound (typically UNITY_INSTANCED_ARRAY_SIZE = 2) and expands the DXBC declaration up to the
@@ -167,7 +204,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return stage;
             }
 
-            // Collect single-array tail CBs eligible for safe expansion.
             List<(int BufferIndex, int Slot, int ExpandedMax, int ExpandedSize, int NewVecs)>? candidates = null;
             for (int i = 0; i < buffers.Length; i++)
             {
@@ -227,16 +263,68 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return stage;
             }
 
-            // Validate DXBC container header and locate SHDR/SHEX chunk (SM 4.x / 5.0).
-            if (BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(0, 4)) != 0x43425844u) // "DXBC"
+            ShaderContentDigest bytecodeDigest = GetOrComputeInstancedBytecodeDigest(bytecode);
+            ShaderContentDigest candidatesDigest;
+            using (var builder = ShaderDigestBuilder.Create())
+            {
+                builder.AppendInt32(candidates.Count);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var cand = candidates[i];
+                    builder.AppendInt32(cand.BufferIndex);
+                    builder.AppendInt32(cand.Slot);
+                    builder.AppendInt32(cand.ExpandedMax);
+                    builder.AppendInt32(cand.ExpandedSize);
+                    builder.AppendInt32(cand.NewVecs);
+                }
+                candidatesDigest = builder.Finish();
+            }
+
+            var cacheKey = new InstancedBytecodeCacheKey(bytecodeDigest, candidatesDigest);
+            var patch = SharedInstancedBytecodeCache.GetOrAdd(
+                cacheKey,
+                _ => ComputeInstancedBytecodePatch(bytecode, candidates),
+                static value => value.ApproximateBytes);
+
+            if (patch.Expansions.IsEmpty)
             {
                 return stage;
+            }
+
+            var updatedBuffers = (ShaderPreviewBuffer[])buffers.Clone();
+            var expansions = patch.Expansions;
+            for (int i = 0; i < expansions.Length; i++)
+            {
+                var exp = expansions[i];
+                var oldBuf = buffers[exp.BufferIndex];
+                var oldArr = oldBuf.InstancedArrays[0];
+                updatedBuffers[exp.BufferIndex] = oldBuf with
+                {
+                    Size = exp.ExpandedSize,
+                    InstancedArrays = [oldArr with { MaxInstances = exp.ExpandedMax }]
+                };
+            }
+
+            return stage with
+            {
+                Bytecode = patch.PatchedBytecode ?? bytecode,
+                Buffers = updatedBuffers
+            };
+        }
+
+        private static InstancedBytecodePatch ComputeInstancedBytecodePatch(
+            byte[] bytecode,
+            List<(int BufferIndex, int Slot, int ExpandedMax, int ExpandedSize, int NewVecs)> candidates)
+        {
+            if (BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(0, 4)) != 0x43425844u) // "DXBC"
+            {
+                return InstancedBytecodePatch.NoChange;
             }
             uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(24, 4));
             uint chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(28, 4));
             if (totalSize != (uint)bytecode.Length || chunkCount == 0 || 32L + (long)chunkCount * 4 > bytecode.Length)
             {
-                return stage;
+                return InstancedBytecodePatch.NoChange;
             }
 
             int shaderPayloadOffset = -1;
@@ -246,13 +334,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 uint chunkOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan((int)(32 + c * 4), 4));
                 if ((long)chunkOffset + 8 > bytecode.Length)
                 {
-                    return stage;
+                    return InstancedBytecodePatch.NoChange;
                 }
                 uint fourCc = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan((int)chunkOffset, 4));
                 uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan((int)chunkOffset + 4, 4));
                 if ((long)chunkOffset + 8 + chunkSize > bytecode.Length)
                 {
-                    return stage;
+                    return InstancedBytecodePatch.NoChange;
                 }
                 if (fourCc is 0x52444853u or 0x58454853u) // "SHDR" or "SHEX"
                 {
@@ -264,7 +352,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (shaderPayloadOffset < 0 || shaderPayloadLength < 8)
             {
-                return stage;
+                return InstancedBytecodePatch.NoChange;
             }
 
             uint versionToken = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(shaderPayloadOffset, 4));
@@ -272,13 +360,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             uint minorVersion = versionToken & 0xFu;
             if (majorVersion != 4u && !(majorVersion == 5u && minorVersion == 0u))
             {
-                return stage;
+                return InstancedBytecodePatch.NoChange;
             }
 
             uint tokenCount = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(shaderPayloadOffset + 4, 4));
             if (tokenCount < 2u || (long)tokenCount * 4 > shaderPayloadLength)
             {
-                return stage;
+                return InstancedBytecodePatch.NoChange;
             }
 
             Span<bool> verified = stackalloc bool[candidates.Count];
@@ -293,7 +381,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 uint opToken = BinaryPrimitives.ReadUInt32LittleEndian(bytecode.AsSpan(opByteOffset, 4));
                 uint opcode = opToken & 0x7FFu;
                 int instLen;
-                if (opcode == 53u) // D3D10_SB_OPCODE_CUSTOMDATA (0x35, e.g. dcl_immediateConstantBuffer)
+                if (opcode == 53u) // D3D10_SB_OPCODE_CUSTOMDATA
                 {
                     if (tokenIndex + 1 >= totalTokens)
                     {
@@ -353,10 +441,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (verifiedCount == 0)
             {
-                return stage;
+                return InstancedBytecodePatch.NoChange;
             }
 
-            byte[] patchedBytecode = bytecode;
+            byte[]? patchedBytecode = null;
             if (patches is { Count: > 0 })
             {
                 patchedBytecode = (byte[])bytecode.Clone();
@@ -367,28 +455,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 UrpRenderPipelineProvider.ComputeDxbcChecksum(patchedBytecode, patchedBytecode.AsSpan(4, 16));
             }
 
-            var updatedBuffers = (ShaderPreviewBuffer[])buffers.Clone();
+            var expansions = ImmutableArray.CreateBuilder<InstancedBufferExpansion>(verifiedCount);
             for (int c = 0; c < candidates.Count; c++)
             {
-                if (!verified[c])
+                if (verified[c])
                 {
-                    continue;
+                    var cand = candidates[c];
+                    expansions.Add(new InstancedBufferExpansion(cand.BufferIndex, cand.ExpandedSize, cand.ExpandedMax));
                 }
-                var cand = candidates[c];
-                var oldBuf = buffers[cand.BufferIndex];
-                var oldArr = oldBuf.InstancedArrays[0];
-                updatedBuffers[cand.BufferIndex] = oldBuf with
-                {
-                    Size = cand.ExpandedSize,
-                    InstancedArrays = [oldArr with { MaxInstances = cand.ExpandedMax }]
-                };
             }
 
-            return stage with
-            {
-                Bytecode = patchedBytecode,
-                Buffers = updatedBuffers
-            };
+            return new InstancedBytecodePatch(patchedBytecode, expansions.MoveToImmutable());
         }
 
         private static bool IsParamInsideInstancedArrays(ShaderPreviewParameter param, ShaderPreviewInstancedArray[] arrays)

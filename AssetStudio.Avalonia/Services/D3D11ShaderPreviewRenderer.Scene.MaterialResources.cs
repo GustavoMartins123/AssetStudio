@@ -493,7 +493,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         try
                         {
-                            hdrpDistortionPass = CompileCameraPass(distortionDraw, depthOnly: false, targetFormatsOverride: HdrpDistortionFormats);
+                            hdrpDistortionPass = CompileCameraPass(distortionDraw, depthOnly: false, targetFormatsOverride: HdrpDistortionFormats, deferPipelineCreation: true);
                         }
                         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                         {
@@ -506,7 +506,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         try
                         {
-                            hdrpDecalBufferDepthPass = CompileCameraPass(decalDepthDraw, depthOnly: false, targetFormatsOverride: HdrpDecalPrepassFormats, forceColorWriteMask: true);
+                            hdrpDecalBufferDepthPass = CompileCameraPass(decalDepthDraw, depthOnly: false, targetFormatsOverride: HdrpDecalPrepassFormats, forceColorWriteMask: true, deferPipelineCreation: true);
                         }
                         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                         {
@@ -517,7 +517,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         try
                         {
-                            hdrpDecalEmissivePass = CompileCameraPass(decalEmissiveDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true);
+                            hdrpDecalEmissivePass = CompileCameraPass(decalEmissiveDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true, deferPipelineCreation: true);
                         }
                         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                         {
@@ -534,7 +534,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             var dnFormats = urpDepthNormalsWritesRenderingLayers
                                 ? UrpDepthNormalsWithLayersFormats
                                 : UrpDepthNormalsFormats;
-                            urpDepthNormalsPass = CompileCameraPass(urpDepthNormalsDraw, depthOnly: false, targetFormatsOverride: dnFormats);
+                            urpDepthNormalsPass = CompileCameraPass(urpDepthNormalsDraw, depthOnly: false, targetFormatsOverride: dnFormats, deferPipelineCreation: true);
                         }
                         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                         {
@@ -546,7 +546,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         try
                         {
-                            urpDecalEmissivePass = CompileCameraPass(urpDecalEmissiveDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true);
+                            urpDecalEmissivePass = CompileCameraPass(urpDecalEmissiveDraw, depthOnly: false, targetFormatsOverride: null, clearTargetFormats: true, deferPipelineCreation: true);
                         }
                         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                         {
@@ -554,7 +554,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
-                    CompiledPass CompileCameraPass(ShaderPreviewDraw draw, bool depthOnly, PreviewTextureFormat[]? targetFormatsOverride = null, bool forceColorWriteMask = false, bool clearTargetFormats = false)
+                    CompiledPass CompileCameraPass(ShaderPreviewDraw draw, bool depthOnly, PreviewTextureFormat[]? targetFormatsOverride = null, bool forceColorWriteMask = false, bool clearTargetFormats = false, bool deferPipelineCreation = false)
                     {
                         if ((!isDeferredGBuffer && draw.Output != null) || draw.Inputs?.Count > 0 || draw.ComputeBuffers?.Count > 0 || draw.Geometry != null
                             || draw.Viewport != null || draw.ProceduralVertexCount != 0 || draw.Billboard != null
@@ -586,7 +586,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         if (!depthOnly && _device is OpenGlPreviewDevice gl &&
                             draw.Pass.ShaderName == HdrpTerrainLit.ShaderName)
                             draw = PrepareTerrainLayerTextures(gl, scene, draw, grabTextures, materialTextures);
-                        var gpu = depthOnly ? GetDepthPassMeta(draw.Pass) : GetPass(draw.Pass, effectiveFormats);
+                        var gpu = depthOnly
+                            ? GetDepthPassMeta(draw.Pass)
+                            : deferPipelineCreation
+                                ? GetPassDeferred(draw.Pass, effectiveFormats)
+                                : GetPass(draw.Pass, effectiveFormats);
                         Dictionary<string, NumericsVector4>? ownValuesTarget = null;
                         IReadOnlyDictionary<string, NumericsVector4> effectiveFrameValues = frameValues;
                         IReadOnlyDictionary<string, NumericsVector4> effectiveProbeValues = _probeFrameValuesScratch;
@@ -764,7 +768,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 ProbeTargetSize, ProbeTargetSize, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, sceneLighting: null);
                             var addFrameDraw = rawAddDraw with { Values = frameValues };
                             var addProbeDraw = rawAddDraw with { Values = _probeFrameValuesScratch, Matrices = IdentityObjectMatrices };
-                            var addGpu = GetPass(rawAddDraw.Pass);
+                            var addGpu = GetPassDeferred(rawAddDraw.Pass);
                             var av = CompileStage(scene, rawAddDraw, addProbeDraw, rawAddDraw.Pass.Vertex,
                                 addGpu.UnusedVertexParameter, addGpu.VertexStructuredDecls, isSrp: false, materialTextures, addCbs, isForwardBase: false, isForwardAdd: true, grabTextures: grabTextures,
                                 stageKind: ShaderPreviewProgramKind.Vertex, passDomain: PerFramePassDomain.MainCamera, isLinear: isLinear);
@@ -963,6 +967,189 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             return true;
+        }
+
+        internal void PrecompileMaterialAuxiliaryPipelines(int key) =>
+            _ = PrecompileMaterialAuxiliaryPipelines(key, startStep: 0, shouldYield: null);
+
+        internal int PrecompileMaterialAuxiliaryPipelines(int key, int startStep, Func<bool>? shouldYield)
+        {
+            if (_disposed || !TryGetMaterial(key, out var material))
+            {
+                return -1;
+            }
+
+            var defaultLayout = UsesSplitVertexStreams
+                ? PreviewVertexLayoutKind.SplitCompact64
+                : PreviewVertexLayoutKind.Monolithic240;
+
+            int step = 0;
+            _inBackgroundPrecompile++;
+            try
+            {
+                using (_device.EnterContextScope())
+                {
+                    var passes = material.Passes;
+                    for (int i = 0; i < passes.Length; i++)
+                    {
+                        if (passes[i].InstancedPass is { } instPass)
+                        {
+                            if (!RunStep(() => TryPrecompileColorPass(instPass, material.Transparent, defaultLayout), out int yieldAt))
+                            {
+                                return yieldAt;
+                            }
+                        }
+                    }
+
+                    if (material.ForwardAddPass is { } addPass)
+                    {
+                        if (!RunStep(() => TryPrecompileForwardAddPass(addPass, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                        if (addPass.InstancedPass is { } instAdd)
+                        {
+                            if (!RunStep(() => TryPrecompileForwardAddPass(instAdd, defaultLayout), out int yieldAtInst))
+                            {
+                                return yieldAtInst;
+                            }
+                        }
+                    }
+
+                    if (material.ShadowCasterPass is { } shadowPass)
+                    {
+                        if (!RunStep(() => TryPrecompileDepthOnlyPass(shadowPass, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                        if (shadowPass.InstancedPass is { } instShadow)
+                        {
+                            if (!RunStep(() => TryPrecompileDepthOnlyPass(instShadow, defaultLayout), out int yieldAtInst))
+                            {
+                                return yieldAtInst;
+                            }
+                        }
+                    }
+
+                    if (material.HdrpDepthPass is { } hdrpDepth)
+                    {
+                        if (!RunStep(() => TryPrecompileDepthOnlyPass(hdrpDepth, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                        if (hdrpDepth.InstancedPass is { } instDepth)
+                        {
+                            if (!RunStep(() => TryPrecompileDepthOnlyPass(instDepth, defaultLayout), out int yieldAtInst))
+                            {
+                                return yieldAtInst;
+                            }
+                        }
+                    }
+
+                    if (material.HdrpDecalBufferDepthPass is { } decalDepth)
+                    {
+                        if (!RunStep(() => TryPrecompileColorPass(decalDepth, transparent: false, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.HdrpDecalEmissivePass is { } decalEmissive)
+                    {
+                        // Draw site passes useOverlayTransparentBlend: false.
+                        if (!RunStep(() => TryPrecompileColorPass(decalEmissive, transparent: false, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.HdrpDistortionPass is { } distortion)
+                    {
+                        // Draw site passes useOverlayTransparentBlend: false.
+                        if (!RunStep(() => TryPrecompileColorPass(distortion, transparent: false, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.UrpDepthNormalsPass is { } urpDepthNormals)
+                    {
+                        if (!RunStep(() => TryPrecompileColorPass(urpDepthNormals, transparent: false, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                    if (material.UrpDecalEmissivePass is { } urpDecalEmissive)
+                    {
+                        // Draw site passes useOverlayTransparentBlend: false.
+                        if (!RunStep(() => TryPrecompileColorPass(urpDecalEmissive, transparent: false, defaultLayout), out int yieldAt))
+                        {
+                            return yieldAt;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _inBackgroundPrecompile--;
+            }
+
+            return -1;
+
+            bool RunStep(Action action, out int yieldStep)
+            {
+                int current = step++;
+                if (current < startStep)
+                {
+                    yieldStep = -1;
+                    return true;
+                }
+                if (shouldYield != null && shouldYield())
+                {
+                    yieldStep = current;
+                    return false;
+                }
+                action();
+                yieldStep = -1;
+                return true;
+            }
+
+            void TryPrecompileColorPass(CompiledPass pass, bool transparent, PreviewVertexLayoutKind layout)
+            {
+                try
+                {
+                    if (transparent)
+                    {
+                        _ = GetTransparentPipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
+                    }
+                    else
+                    {
+                        _ = GetOpaquePipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                {
+                }
+            }
+
+            void TryPrecompileForwardAddPass(CompiledPass pass, PreviewVertexLayoutKind layout)
+            {
+                try
+                {
+                    _ = GetForwardAddPipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                {
+                }
+            }
+
+            void TryPrecompileDepthOnlyPass(CompiledPass pass, PreviewVertexLayoutKind layout)
+            {
+                try
+                {
+                    _ = GetDepthOnlyPipeline(pass.Operation.Pass, pass.Gpu, frontCounterClockwise: true, layout);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                {
+                }
+            }
         }
 
         public void RemoveMaterial(int key)

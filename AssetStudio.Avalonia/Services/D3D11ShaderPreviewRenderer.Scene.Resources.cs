@@ -545,17 +545,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _stencilMaterialCount = 0;
                 _linearMaterials = false;
 
-                foreach (var pipeline in _pipelines.Values)
+                List<PipelineCacheKey>? scenePipelineKeys = null;
+                foreach (var (pipeKey, pipeline) in _pipelines)
                 {
+                    if (_deviceLifetimePipelineKeys.Contains(pipeKey))
+                    {
+                        continue;
+                    }
                     if (pipeline.IsValid)
                     {
                         _device.DestroyGraphicsPipeline(pipeline);
                     }
+                    (scenePipelineKeys ??= new List<PipelineCacheKey>()).Add(pipeKey);
                 }
-                _pipelines.Clear();
+                if (scenePipelineKeys != null)
+                {
+                    for (int i = 0; i < scenePipelineKeys.Count; i++)
+                    {
+                        _pipelines.Remove(scenePipelineKeys[i]);
+                    }
+                }
                 _pipelineSortIds.Clear();
                 _nextPipelineSortId = 1;
                 _passes.Clear();
+                _depthPassMeta.Clear();
                 _expandedInstancedStages.Clear();
                 _expandedInstancedPasses.Clear();
                 _opaquePipelines.Clear();
@@ -661,6 +674,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseBuffer(dynCb);
                 }
                 _sharedDynamicPerDrawBuffers.Clear();
+                foreach (var staticCb in _sharedStaticConstantBuffers.Values)
+                {
+                    ReleaseBuffer(staticCb);
+                }
+                _sharedStaticConstantBuffers.Clear();
                 foreach (var sb in _namedStructuredBuffers.Values)
                 {
                     ReleaseBuffer(sb);
@@ -671,11 +689,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseBuffer(sb);
                 }
                 _defaultStructuredBuffers.Clear();
-                foreach (var sampler in _inlineSamplers.Values)
-                {
-                    ReleaseSampler(sampler);
-                }
-                _inlineSamplers.Clear();
 
                 foreach (var gpu in _sharedTextures.Values)
                 {
@@ -784,16 +797,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseSampler(_urpGbufferResolveSampler);
                     foreach (var pipeline in _pipelines.Values)
                         ReleaseGraphicsPipeline(pipeline);
-                    foreach (var pipeline in _opaquePipelines.Values)
-                        ReleaseGraphicsPipeline(pipeline);
-                    foreach (var pipeline in _singlePassHdrpGBufferPipelines.Values)
-                        ReleaseGraphicsPipeline(pipeline);
-                    foreach (var pipeline in _transparentPipelines.Values)
-                        ReleaseGraphicsPipeline(pipeline);
-                    foreach (var pipeline in _depthOnlyPipelines.Values)
-                        ReleaseGraphicsPipeline(pipeline);
-                    foreach (var pipeline in _forwardAddPipelines.Values)
-                        ReleaseGraphicsPipeline(pipeline);
                     ReleaseGraphicsPipeline(_skyPipeline);
                     ReleaseGraphicsPipeline(_skyDepthPipeline);
                     ReleaseGraphicsPipeline(_gbufferResolvePipeline);
@@ -869,6 +872,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         ReleaseBuffer(dynCb);
                     }
+                    foreach (var staticCb in _sharedStaticConstantBuffers.Values)
+                    {
+                        ReleaseBuffer(staticCb);
+                    }
                     foreach (var sb in _namedStructuredBuffers.Values)
                     {
                         ReleaseBuffer(sb);
@@ -920,9 +927,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _sortEntriesA = Array.Empty<DrawSortEntry>();
                 _sortEntriesB = Array.Empty<DrawSortEntry>();
                 _passes.Clear();
+                _depthPassMeta.Clear();
                 _expandedInstancedStages.Clear();
                 _expandedInstancedPasses.Clear();
                 _pipelines.Clear();
+                _deviceLifetimePipelineKeys.Clear();
                 _pipelineSortIds.Clear();
                 _opaquePipelines.Clear();
                 _singlePassHdrpGBufferPipelines.Clear();
@@ -934,6 +943,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _sharedPerDrawBuffers.Clear();
                 _sharedShadowLayerGroups.Clear();
                 _sharedDynamicPerDrawBuffers.Clear();
+                _sharedStaticConstantBuffers.Clear();
                 _sharedFrameValues.Clear();
                 _probeFrameValuesScratch.Clear();
                 _sharedShadowCasterFrameValues.Clear();

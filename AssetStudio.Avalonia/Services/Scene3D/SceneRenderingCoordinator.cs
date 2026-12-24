@@ -1321,6 +1321,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         HashSet<int>? unresolvedIndices = null;
         var environment = request.Snapshot.Environment;
         bool enableFog = _host.EnableSceneFog;
+        var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
+            SceneMaterialVariants.ResolveVariantKeyOptions(
+                request.Snapshot,
+                backendKind: _state.WorkerBackendKind);
 
         for (int i = 0; i < request.Candidates.Count; i++)
         {
@@ -1346,7 +1350,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 materialKey = liveKey;
                 isFallbackPbr = true;
             }
-            else if (drawState.Variants.TryGetRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out int realMatKey, out _, out _, out _))
+            else if (drawState.Variants.TryGetRealMaterialKey(
+                item, drawState.DeclaredLightmaps, request.Uses2DRenderer,
+                variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                out int realMatKey, out _, out _, out _))
             {
                 materialKey = realMatKey;
                 isFallbackPbr = false;
@@ -2500,12 +2507,19 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var items = request.Items;
         int uniqueMeshCount = request.Snapshot.UniqueMeshes.Count;
         bool meshStreamingActive = _host.IsMeshStreamingActive;
+        var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
+            SceneMaterialVariants.ResolveVariantKeyOptions(
+                request.Snapshot,
+                backendKind: _state.WorkerBackendKind);
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i].Item;
             if (item == null || item.IsCollider) continue;
 
-            bool hasKey = _state.Variants.TryGetRealMaterialKey(item, _state.Lightmaps, request.Uses2DRenderer, out int matKey, out _, out _, out _);
+            bool hasKey = _state.Variants.TryGetRealMaterialKey(
+                item, _state.Lightmaps, request.Uses2DRenderer,
+                variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+                out int matKey, out _, out _, out _);
             if (hasKey && !_state.MaterialStates.ContainsKey(matKey))
             {
                 return true;
@@ -2582,9 +2596,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             }
         }
 
-        int effectiveFogMode = request.Snapshot.Environment is { FogEnabled: true, FogMode: > 0 }
-            ? request.Snapshot.Environment.FogMode
-            : 0;
+        int effectiveFogMode = SceneMaterialVariants.ResolveEffectiveFogMode(request.Snapshot);
 
         return new SceneShaderWaveInput(
             Snapshot: request.Snapshot,

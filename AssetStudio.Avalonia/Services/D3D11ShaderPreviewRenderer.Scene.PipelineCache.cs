@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -12,6 +13,7 @@ using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -37,47 +39,224 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PreviewVertexLayoutKind DefaultVertexLayout = PreviewVertexLayoutKind.Monolithic240,
             int PipelineSortId = 0);
 
-        private readonly record struct BytecodeDigest(int Length, ulong H0, ulong H1, ulong H2, ulong H3)
+        private sealed class ContentDigestBox(ShaderContentDigest value)
         {
-            public static BytecodeDigest Compute(byte[]? bytecode)
-            {
-                if (bytecode == null || bytecode.Length == 0)
-                {
-                    return default;
-                }
-
-                Span<byte> digest = stackalloc byte[32];
-                SHA256.TryHashData(bytecode, digest, out _);
-                return new BytecodeDigest(
-                    bytecode.Length,
-                    BinaryPrimitives.ReadUInt64LittleEndian(digest[0..8]),
-                    BinaryPrimitives.ReadUInt64LittleEndian(digest[8..16]),
-                    BinaryPrimitives.ReadUInt64LittleEndian(digest[16..24]),
-                    BinaryPrimitives.ReadUInt64LittleEndian(digest[24..32]));
-            }
+            public readonly ShaderContentDigest Value = value;
         }
 
-        private sealed class BytecodeDigestBox(BytecodeDigest value)
-        {
-            public readonly BytecodeDigest Value = value;
-        }
+        private readonly ConditionalWeakTable<byte[], ContentDigestBox> _bytecodeDigestCache = new();
+        private readonly ConditionalWeakTable<PreviewVertexAttribute[], ContentDigestBox> _vertexAttributesDigestCache = new();
+        private readonly ConditionalWeakTable<ShaderPreviewStage, ContentDigestBox> _stageSpecConstantsDigestCache = new();
 
-        private readonly ConditionalWeakTable<byte[], BytecodeDigestBox> _bytecodeDigestCache = new();
-
-        private BytecodeDigest GetBytecodeDigest(byte[]? bytecode)
+        internal ShaderContentDigest GetShaderContentDigest(byte[]? bytecode)
         {
             if (bytecode == null || bytecode.Length == 0)
             {
-                return default;
+                return ShaderContentDigest.Zero;
             }
             if (_bytecodeDigestCache.TryGetValue(bytecode, out var cached))
             {
                 return cached.Value;
             }
-            var computed = BytecodeDigest.Compute(bytecode);
-            _bytecodeDigestCache.AddOrUpdate(bytecode, new BytecodeDigestBox(computed));
+            var computed = ShaderContentDigest.Compute(bytecode);
+            _bytecodeDigestCache.AddOrUpdate(bytecode, new ContentDigestBox(computed));
             return computed;
         }
+
+        private ShaderContentDigest GetVertexAttributesDigest(IReadOnlyList<PreviewVertexAttribute>? attributes)
+        {
+            if (attributes == null || attributes.Count == 0)
+            {
+                return ShaderContentDigest.Zero;
+            }
+            if (attributes is PreviewVertexAttribute[] array)
+            {
+                if (_vertexAttributesDigestCache.TryGetValue(array, out var cached))
+                {
+                    return cached.Value;
+                }
+                var computed = ComputeVertexAttributesDigest(attributes);
+                _vertexAttributesDigestCache.AddOrUpdate(array, new ContentDigestBox(computed));
+                return computed;
+            }
+            return ComputeVertexAttributesDigest(attributes);
+        }
+
+        private static ShaderContentDigest ComputeVertexAttributesDigest(IReadOnlyList<PreviewVertexAttribute> attributes)
+        {
+            using var builder = ShaderDigestBuilder.Create();
+            builder.AppendInt32(attributes.Count);
+            for (int i = 0; i < attributes.Count; i++)
+            {
+                var attr = attributes[i];
+                builder.AppendUtf8(attr.SemanticName);
+                builder.AppendInt32(attr.SemanticIndex);
+                builder.AppendInt32(attr.ByteOffset);
+                builder.AppendInt32(attr.ComponentCount);
+                builder.AppendInt32((int)attr.Format);
+                builder.AppendInt32(attr.InputSlot);
+            }
+            return builder.Finish();
+        }
+
+        private ShaderContentDigest GetStageSpecializationConstantsDigest(ShaderPreviewStage? stage)
+        {
+            if (stage == null || stage.SpecializationConstants.Length == 0)
+            {
+                return ShaderContentDigest.Zero;
+            }
+            if (_stageSpecConstantsDigestCache.TryGetValue(stage, out var cached))
+            {
+                return cached.Value;
+            }
+            var specs = stage.SpecializationConstants;
+            using var builder = ShaderDigestBuilder.Create();
+            builder.AppendInt32(specs.Length);
+            for (int i = 0; i < specs.Length; i++)
+            {
+                builder.AppendUtf8(specs[i].Name);
+                builder.AppendInt32(specs[i].Slot);
+                builder.AppendUInt32(specs[i].EncodedData);
+            }
+            var computed = builder.Finish();
+            _stageSpecConstantsDigestCache.AddOrUpdate(stage, new ContentDigestBox(computed));
+            return computed;
+        }
+
+        private ShaderContentDigest ComputeSpecializationConstantsDigest(
+            ShaderPreviewStage vertex,
+            ShaderPreviewStage? fragment,
+            ShaderPreviewStage? geometry,
+            ShaderPreviewStage? hull,
+            ShaderPreviewStage? domain,
+            IReadOnlyList<PreviewSpecializationConstantOverride>? overrides)
+        {
+            bool anyStageSpecs = vertex.SpecializationConstants.Length > 0
+                || (fragment != null && fragment.SpecializationConstants.Length > 0)
+                || (geometry != null && geometry.SpecializationConstants.Length > 0)
+                || (hull != null && hull.SpecializationConstants.Length > 0)
+                || (domain != null && domain.SpecializationConstants.Length > 0);
+            if (!anyStageSpecs && (overrides == null || overrides.Count == 0))
+            {
+                return ShaderContentDigest.Zero;
+            }
+
+            using var builder = ShaderDigestBuilder.Create();
+            builder.AppendDigest(GetStageSpecializationConstantsDigest(vertex));
+            builder.AppendDigest(GetStageSpecializationConstantsDigest(fragment));
+            builder.AppendDigest(GetStageSpecializationConstantsDigest(geometry));
+            builder.AppendDigest(GetStageSpecializationConstantsDigest(hull));
+            builder.AppendDigest(GetStageSpecializationConstantsDigest(domain));
+            if (overrides != null && overrides.Count > 0)
+            {
+                builder.AppendInt32(overrides.Count);
+                for (int i = 0; i < overrides.Count; i++)
+                {
+                    var ov = overrides[i];
+                    builder.AppendUInt32(ov.ConstantId);
+                    builder.AppendInt32((int)ov.Type);
+                    builder.AppendUInt64(ov.RawBits);
+                }
+            }
+            else
+            {
+                builder.AppendInt32(0);
+            }
+            return builder.Finish();
+        }
+
+        private readonly struct ColorTargetFormatsKey : IEquatable<ColorTargetFormatsKey>
+        {
+            internal static readonly ColorTargetFormatsKey Empty = new(null, -1);
+
+            private readonly IReadOnlyList<PreviewTextureFormat>? _formats;
+            private readonly int _hash;
+
+            private ColorTargetFormatsKey(IReadOnlyList<PreviewTextureFormat>? formats, int hash)
+            {
+                _formats = formats;
+                _hash = hash;
+            }
+
+            internal static ColorTargetFormatsKey From(IReadOnlyList<PreviewTextureFormat>? formats)
+            {
+                if (formats == null)
+                {
+                    return Empty;
+                }
+                var hash = new HashCode();
+                hash.Add(formats.Count);
+                for (int i = 0; i < formats.Count; i++)
+                {
+                    hash.Add(formats[i]);
+                }
+                return new ColorTargetFormatsKey(formats, hash.ToHashCode());
+            }
+
+            internal ColorTargetFormatsKey ToOwned()
+            {
+                if (_formats == null || _formats.Count == 0)
+                {
+                    return _formats == null ? Empty : new ColorTargetFormatsKey(Array.Empty<PreviewTextureFormat>(), _hash);
+                }
+                var copy = new PreviewTextureFormat[_formats.Count];
+                for (int i = 0; i < copy.Length; i++)
+                {
+                    copy[i] = _formats[i];
+                }
+                return new ColorTargetFormatsKey(copy, _hash);
+            }
+
+            internal PreviewTextureFormat[]? ToArrayCopy()
+            {
+                if (_formats == null)
+                {
+                    return null;
+                }
+                if (_formats.Count == 0)
+                {
+                    return Array.Empty<PreviewTextureFormat>();
+                }
+                var copy = new PreviewTextureFormat[_formats.Count];
+                for (int i = 0; i < copy.Length; i++)
+                {
+                    copy[i] = _formats[i];
+                }
+                return copy;
+            }
+
+            public bool Equals(ColorTargetFormatsKey other)
+            {
+                if (_hash != other._hash)
+                {
+                    return false;
+                }
+                if (ReferenceEquals(_formats, other._formats))
+                {
+                    return true;
+                }
+                if (_formats == null || other._formats == null || _formats.Count != other._formats.Count)
+                {
+                    return false;
+                }
+                for (int i = 0; i < _formats.Count; i++)
+                {
+                    if (_formats[i] != other._formats[i])
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            public override bool Equals(object? obj) => obj is ColorTargetFormatsKey other && Equals(other);
+            public override int GetHashCode() => _hash;
+        }
+
+        private readonly record struct PassCacheKey(
+            LegacyShaderPreviewPass Pass,
+            ColorTargetFormatsKey ColorTargetFormats,
+            PreviewVertexLayoutKind VertexLayout);
 
         private static bool FormatArraysEqual(PreviewTextureFormat[]? a, PreviewTextureFormat[]? b)
         {
@@ -101,57 +280,42 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly record struct PipelineCacheKey(
             ShaderPreviewState State,
-            BytecodeDigest Vertex,
-            BytecodeDigest Fragment,
-            BytecodeDigest Geometry,
-            BytecodeDigest Hull,
-            BytecodeDigest Domain,
+            ShaderContentDigest Vertex,
+            ShaderContentDigest Fragment,
+            ShaderContentDigest Geometry,
+            ShaderContentDigest Hull,
+            ShaderContentDigest Domain,
+            string VertexEntryPoint,
+            string FragmentEntryPoint,
+            string GeometryEntryPoint,
+            string HullEntryPoint,
+            string DomainEntryPoint,
+            ShaderContentDigest VertexAttributesDigest,
+            int VertexStride,
+            bool Multisampled,
+            int OutputArraySize,
+            ShaderContentDigest SpecializationConstantsDigest,
             bool DepthOnly,
             bool FrontCounterClockwise,
-            PreviewTextureFormat[]? ColorTargetFormats,
+            ColorTargetFormatsKey ColorTargetFormats,
+            int ColorTargetCount,
             SharedTextureSlots? SharedFragmentTextures,
             PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240)
         {
-            public bool Equals(PipelineCacheKey other) =>
-                State == other.State
-                && Vertex == other.Vertex
-                && Fragment == other.Fragment
-                && Geometry == other.Geometry
-                && Hull == other.Hull
-                && Domain == other.Domain
-                && DepthOnly == other.DepthOnly
-                && FrontCounterClockwise == other.FrontCounterClockwise
-                && FormatArraysEqual(ColorTargetFormats, other.ColorTargetFormats)
-                && Equals(SharedFragmentTextures, other.SharedFragmentTextures)
-                && VertexLayout == other.VertexLayout;
+            internal PipelineCacheKey ToOwned() =>
+                this with { ColorTargetFormats = ColorTargetFormats.ToOwned() };
+        }
 
-            public override int GetHashCode()
+        private GpuBufferHandle GetOrCreateSharedStaticConstantBuffer(ReadOnlySpan<byte> staticData)
+        {
+            var key = (staticData.Length, ShaderContentDigest.Compute(staticData));
+            if (_sharedStaticConstantBuffers.TryGetValue(key, out var existing))
             {
-                var hash = new HashCode();
-                hash.Add(State);
-                hash.Add(Vertex);
-                hash.Add(Fragment);
-                hash.Add(Geometry);
-                hash.Add(Hull);
-                hash.Add(Domain);
-                hash.Add(DepthOnly);
-                hash.Add(FrontCounterClockwise);
-                if (ColorTargetFormats != null)
-                {
-                    hash.Add(ColorTargetFormats.Length);
-                    for (int i = 0; i < ColorTargetFormats.Length; i++)
-                    {
-                        hash.Add(ColorTargetFormats[i]);
-                    }
-                }
-                else
-                {
-                    hash.Add(-1);
-                }
-                hash.Add(SharedFragmentTextures);
-                hash.Add(VertexLayout);
-                return hash.ToHashCode();
+                return existing;
             }
+            var created = _device.CreateBuffer<byte>(staticData, PreviewBufferKind.Constant, mutable: false);
+            _sharedStaticConstantBuffers.Add(key, created);
+            return created;
         }
 
         private GpuGraphicsPipelineHandle GetOpaquePipeline(
@@ -165,7 +329,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return gpu.Pipeline;
             }
 
-            var key = (pass, frontCounterClockwise, vertexLayout);
+            var formatsKey = ColorTargetFormatsKey.From(gpu.ColorTargetFormats);
+            var key = (pass, formatsKey, frontCounterClockwise, vertexLayout);
             if (_opaquePipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -176,7 +341,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,
                 targetFormats: gpu.ColorTargetFormats,
                 vertexLayout: vertexLayout);
-            _opaquePipelines.Add(key, pipeline);
+            _opaquePipelines.Add((pass, formatsKey.ToOwned(), frontCounterClockwise, vertexLayout), pipeline);
             return pipeline;
         }
 
@@ -186,7 +351,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout)
         {
-            var key = (pass, frontCounterClockwise, vertexLayout);
+            var formatsKey = ColorTargetFormatsKey.From(gpu.ColorTargetFormats);
+            var key = (pass, formatsKey, frontCounterClockwise, vertexLayout);
             if (_singlePassHdrpGBufferPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -202,7 +368,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,
                 targetFormats: gpu.ColorTargetFormats,
                 vertexLayout: vertexLayout);
-            _singlePassHdrpGBufferPipelines.Add(key, pipeline);
+            _singlePassHdrpGBufferPipelines.Add((pass, formatsKey.ToOwned(), frontCounterClockwise, vertexLayout), pipeline);
             return pipeline;
         }
 
@@ -212,7 +378,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout = PreviewVertexLayoutKind.Monolithic240)
         {
-            var key = (pass, frontCounterClockwise, vertexLayout);
+            var formatsKey = ColorTargetFormatsKey.From(gpu.ColorTargetFormats);
+            var key = (pass, formatsKey, frontCounterClockwise, vertexLayout);
             if (_transparentPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -226,7 +393,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,
                     targetFormats: gpu.ColorTargetFormats,
                     vertexLayout: vertexLayout);
-            _transparentPipelines.Add(key, pipeline);
+            _transparentPipelines.Add((pass, formatsKey.ToOwned(), frontCounterClockwise, vertexLayout), pipeline);
             return pipeline;
         }
 
@@ -236,7 +403,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout = PreviewVertexLayoutKind.Monolithic240)
         {
-            var key = (pass, frontCounterClockwise, vertexLayout);
+            var key = (pass, ColorTargetFormatsKey.Empty, frontCounterClockwise, vertexLayout);
             if (_forwardAddPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -265,7 +432,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout = PreviewVertexLayoutKind.Monolithic240)
         {
-            var key = (pass, frontCounterClockwise, vertexLayout);
+            var key = (pass, ColorTargetFormatsKey.Empty, frontCounterClockwise, vertexLayout);
             if (_depthOnlyPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -293,54 +460,73 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var defaultLayout = UsesSplitVertexStreams
                 ? PreviewVertexLayoutKind.SplitCompact64
                 : PreviewVertexLayoutKind.Monolithic240;
-            if (_passes.TryGetValue(pass, out var gpu) && FormatArraysEqual(gpu.ColorTargetFormats, targetFormats) && gpu.Pipeline.IsValid && gpu.DefaultVertexLayout == defaultLayout)
+            var formatsKey = ColorTargetFormatsKey.From(targetFormats);
+            var cacheKey = new PassCacheKey(pass, formatsKey, defaultLayout);
+            if (_passes.TryGetValue(cacheKey, out var gpu) && gpu.Pipeline.IsValid)
             {
                 return gpu;
             }
 
-            var attributes = ShaderPreviewRenderer.ExtractVertexAttributes(pass.Vertex.Bytecode, usesSecondaryUv: true, uiElements: false);
+            var meta = _passes.TryGetValue(cacheKey, out var existingMeta)
+                ? existingMeta
+                : GetDepthPassMeta(pass);
+            var ownedFormats = formatsKey.ToArrayCopy();
             var pipeline = GetOrCreateGraphicsPipeline(
                 pass.Vertex,
                 pass.Fragment,
                 pass.State,
-                attributes,
+                meta.VertexAttributes,
                 depthOnly: false,
                 frontCounterClockwise: true,
                 geometry: pass.Geometry,
                 hull: pass.Hull,
                 domain: pass.Domain,
-                targetFormats: targetFormats,
+                targetFormats: ownedFormats,
                 vertexLayout: defaultLayout);
             if (!_pipelineSortIds.TryGetValue(pipeline.Id, out int sortId))
             {
                 sortId = _nextPipelineSortId++;
                 _pipelineSortIds.Add(pipeline.Id, sortId);
             }
-            var vertexDecls = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Vertex.Bytecode);
-            var fragmentDecls = SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Fragment.Bytecode);
-            var geometryDecls = pass.Geometry != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Geometry.Bytecode) : [];
-            var hullDecls = pass.Hull != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Hull.Bytecode) : [];
-            var domainDecls = pass.Domain != null ? SceneStructuredBufferReflection.ExtractStructuredBufferStrides(pass.Domain.Bytecode) : [];
-            gpu = new SceneGpuPass(
-                pipeline,
-                attributes,
-                ShaderPreviewRenderer.FindUnusedVertexTransform(pass),
-                vertexDecls,
-                fragmentDecls,
-                geometryDecls,
-                hullDecls,
-                domainDecls,
-                targetFormats,
-                CanUseSplitDepth20: ShaderPreviewRenderer.CanUseSplitDepth20(attributes),
-                DefaultVertexLayout: defaultLayout,
-                PipelineSortId: sortId);
-            _passes[pass] = gpu;
+            gpu = meta with
+            {
+                Pipeline = pipeline,
+                ColorTargetFormats = ownedFormats,
+                DefaultVertexLayout = defaultLayout,
+                PipelineSortId = sortId
+            };
+            _passes[new PassCacheKey(pass, ColorTargetFormatsKey.From(ownedFormats), defaultLayout)] = gpu;
+            return gpu;
+        }
+
+        private SceneGpuPass GetPassDeferred(LegacyShaderPreviewPass pass, PreviewTextureFormat[]? targetFormats = null)
+        {
+            var defaultLayout = UsesSplitVertexStreams
+                ? PreviewVertexLayoutKind.SplitCompact64
+                : PreviewVertexLayoutKind.Monolithic240;
+            var formatsKey = ColorTargetFormatsKey.From(targetFormats);
+            var cacheKey = new PassCacheKey(pass, formatsKey, defaultLayout);
+            if (_passes.TryGetValue(cacheKey, out var gpu))
+            {
+                return gpu;
+            }
+
+            var meta = GetDepthPassMeta(pass);
+            var ownedFormats = formatsKey.ToArrayCopy();
+            gpu = meta with
+            {
+                Pipeline = default,
+                ColorTargetFormats = ownedFormats,
+                DefaultVertexLayout = defaultLayout,
+                PipelineSortId = 0
+            };
+            _passes[new PassCacheKey(pass, ColorTargetFormatsKey.From(ownedFormats), defaultLayout)] = gpu;
             return gpu;
         }
 
         private SceneGpuPass GetDepthPassMeta(LegacyShaderPreviewPass pass)
         {
-            if (_passes.TryGetValue(pass, out var gpu))
+            if (_depthPassMeta.TryGetValue(pass, out var gpu))
             {
                 return gpu;
             }
@@ -361,7 +547,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 hullDecls,
                 domainDecls,
                 CanUseSplitDepth20: ShaderPreviewRenderer.CanUseSplitDepth20(attributes));
-            _passes.Add(pass, gpu);
+            _depthPassMeta.Add(pass, gpu);
             return gpu;
         }
 
@@ -381,26 +567,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             var reversedState = AdaptStateForReversedZ(state);
             bool includeFragment = !depthOnly || (keepFragmentForDepthOnly && fragment != null);
-            var key = new PipelineCacheKey(
-                reversedState,
-                GetBytecodeDigest(vertex.Bytecode),
-                includeFragment ? GetBytecodeDigest(fragment?.Bytecode) : default,
-                GetBytecodeDigest(geometry?.Bytecode),
-                GetBytecodeDigest(hull?.Bytecode),
-                GetBytecodeDigest(domain?.Bytecode),
-                depthOnly,
-                frontCounterClockwise,
-                targetFormats,
-                includeFragment ? fragment?.SharedTextures : null,
-                vertexLayout);
-            if (_pipelines.TryGetValue(key, out var cached))
-            {
-                return cached;
-            }
-
-            var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            var effectiveFragment = includeFragment ? fragment : null;
+            var desc = new PreviewGraphicsPipelineDesc(
                 Vertex: vertex,
-                Fragment: includeFragment ? fragment : null,
+                Fragment: effectiveFragment,
                 State: reversedState,
                 VertexAttributes: attributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -410,10 +580,87 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 DepthOnly: depthOnly,
                 ColorTargetCount: depthOnly ? 0 : targetFormats?.Length ?? 1,
                 ColorTargetFormats: targetFormats,
-                ColorTargetBlends: depthOnly ? null : state.ColorTargetBlends,
+                ColorTargetBlends: depthOnly ? null : reversedState.ColorTargetBlends,
                 FrontCounterClockwise: frontCounterClockwise,
-                VertexLayout: vertexLayout));
-            _pipelines.Add(key, pipeline);
+                VertexLayout: vertexLayout);
+            return GetOrCreateGraphicsPipelineCore(desc, isDeviceLifetime: false);
+        }
+
+        private GpuGraphicsPipelineHandle GetOrCreateGraphicsPipelineCore(
+            PreviewGraphicsPipelineDesc desc,
+            bool isDeviceLifetime)
+        {
+            long start = Stopwatch.GetTimestamp();
+            var effectiveFragment = desc.Fragment;
+            var formatsKey = ColorTargetFormatsKey.From(desc.ColorTargetFormats);
+            var effectiveState = desc.DepthOnly
+                ? desc.State
+                : desc.ColorTargetBlends != null && !ReferenceEquals(desc.State.ColorTargetBlends, desc.ColorTargetBlends)
+                    ? desc.State with { ColorTargetBlends = desc.ColorTargetBlends }
+                    : desc.State;
+            var key = new PipelineCacheKey(
+                effectiveState,
+                GetShaderContentDigest(desc.Vertex.Bytecode),
+                GetShaderContentDigest(effectiveFragment?.Bytecode),
+                GetShaderContentDigest(desc.Geometry?.Bytecode),
+                GetShaderContentDigest(desc.Hull?.Bytecode),
+                GetShaderContentDigest(desc.Domain?.Bytecode),
+                desc.Vertex.EntryPoint ?? string.Empty,
+                effectiveFragment?.EntryPoint ?? string.Empty,
+                desc.Geometry?.EntryPoint ?? string.Empty,
+                desc.Hull?.EntryPoint ?? string.Empty,
+                desc.Domain?.EntryPoint ?? string.Empty,
+                GetVertexAttributesDigest(desc.VertexAttributes),
+                desc.VertexStride,
+                desc.Multisampled,
+                desc.OutputArraySize,
+                ComputeSpecializationConstantsDigest(
+                    desc.Vertex,
+                    effectiveFragment,
+                    desc.Geometry,
+                    desc.Hull,
+                    desc.Domain,
+                    desc.SpecializationConstants),
+                desc.DepthOnly,
+                desc.FrontCounterClockwise,
+                formatsKey,
+                desc.EffectiveColorTargetCount,
+                effectiveFragment?.SharedTextures,
+                desc.VertexLayout);
+            if (_pipelines.TryGetValue(key, out var cached))
+            {
+                if (isDeviceLifetime && !_deviceLifetimePipelineKeys.Contains(key))
+                {
+                    _deviceLifetimePipelineKeys.Add(key.ToOwned());
+                }
+                ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                    ShaderPipelineStage.PipelineCreation,
+                    Stopwatch.GetTimestamp() - start,
+                    cacheHit: true);
+                return cached;
+            }
+
+            var telemetry = ShaderArtifactShareHub.Default.Telemetry;
+            telemetry.RecordUiThreadCheck();
+            var pipeline = _device.CreateGraphicsPipeline(desc);
+            var ownedKey = key.ToOwned();
+            _pipelines.Add(ownedKey, pipeline);
+            if (isDeviceLifetime)
+            {
+                _deviceLifetimePipelineKeys.Add(ownedKey);
+            }
+            if (_inBackgroundPrecompile > 0)
+            {
+                telemetry.RecordAsyncCompile();
+            }
+            else if (_inAddMaterialDepth == 0)
+            {
+                telemetry.RecordSyncDrawTimeCompile();
+            }
+            telemetry.RecordStage(
+                ShaderPipelineStage.PipelineCreation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: false);
             return pipeline;
         }
     }

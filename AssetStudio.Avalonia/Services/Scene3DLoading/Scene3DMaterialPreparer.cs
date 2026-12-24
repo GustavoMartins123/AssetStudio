@@ -1,9 +1,12 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
@@ -20,36 +23,64 @@ internal sealed class Scene3DMaterialPreparer
         CancellationToken cancellationToken,
         Scene3DShaderPrepareOptions? options);
 
+    private delegate ShaderPreviewScene AuxiliaryPrepareWithReaderDelegate(
+        ShaderPreviewReader reader,
+        Material material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options);
+
     private readonly record struct AuxiliaryMaterialSpec(
         string DisplayLabel,
         string UnavailableReason,
         string UnsupportedReason,
         bool AllowMainFallback,
-        AuxiliaryPrepareDelegate Prepare);
+        bool ForceLinearSkybox,
+        bool HdrpDecalProjector,
+        bool UrpDecalProjector,
+        AuxiliaryPrepareDelegate Prepare,
+        AuxiliaryPrepareWithReaderDelegate PrepareWithReader);
 
     private static readonly AuxiliaryMaterialSpec SkyboxSpec = new(
         DisplayLabel: "skybox",
         UnavailableReason: "skybox-unavailable",
         UnsupportedReason: "skybox-unsupported",
         AllowMainFallback: false,
+        ForceLinearSkybox: true,
+        HdrpDecalProjector: false,
+        UrpDecalProjector: false,
         Prepare: static (shader, material, loadExt, resolve, cache, ct, opts) =>
-            ShaderPreviewService.PrepareSkyboxForScene3D(shader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts));
+            ShaderPreviewService.PrepareSkyboxForScene3D(shader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts),
+        PrepareWithReader: static (reader, material, loadExt, resolve, cache, ct, opts) =>
+            ShaderPreviewService.PrepareSkyboxForScene3DWithReader(reader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts));
 
     private static readonly AuxiliaryMaterialSpec UrpDecalSpec = new(
         DisplayLabel: "URP DecalProjector",
         UnavailableReason: "urp-decal-projector-unavailable",
         UnsupportedReason: "urp-decal-projector-unsupported",
         AllowMainFallback: true,
+        ForceLinearSkybox: false,
+        HdrpDecalProjector: false,
+        UrpDecalProjector: true,
         Prepare: static (shader, material, loadExt, resolve, cache, ct, opts) =>
-            ShaderPreviewService.PrepareUrpDecalProjectorForScene3D(shader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts));
+            ShaderPreviewService.PrepareUrpDecalProjectorForScene3D(shader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts),
+        PrepareWithReader: static (reader, material, loadExt, resolve, cache, ct, opts) =>
+            ShaderPreviewService.PrepareUrpDecalProjectorForScene3DWithReader(reader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts));
 
     private static readonly AuxiliaryMaterialSpec HdrpDecalSpec = new(
         DisplayLabel: "HDRP DecalProjector",
         UnavailableReason: "decal-projector-unavailable",
         UnsupportedReason: "decal-projector-unsupported",
         AllowMainFallback: true,
+        ForceLinearSkybox: false,
+        HdrpDecalProjector: true,
+        UrpDecalProjector: false,
         Prepare: static (shader, material, loadExt, resolve, cache, ct, opts) =>
-            ShaderPreviewService.PrepareHdrpDecalProjectorForScene3D(shader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts));
+            ShaderPreviewService.PrepareHdrpDecalProjectorForScene3D(shader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts),
+        PrepareWithReader: static (reader, material, loadExt, resolve, cache, ct, opts) =>
+            ShaderPreviewService.PrepareHdrpDecalProjectorForScene3DWithReader(reader, material, loadExt, resolve, ct, cache: cache, sceneOptions: opts));
 
     private readonly AssetsManager _mainAssetsManager;
     private readonly AssetDiskPathResolver _diskPathResolver;
@@ -216,7 +247,24 @@ internal sealed class Scene3DMaterialPreparer
         Scene3DRenderItem item,
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
-        Scene3DShaderPrepareOptions? options)
+        Scene3DShaderPrepareOptions? options) =>
+        PrepareMaterialAlreadyLocked(
+            snapshot,
+            item,
+            cache,
+            cancellationToken,
+            options,
+            parentMaterialCache: null,
+            preparedMaterialCache: null);
+
+    internal PreparedScene3DShaderMaterial? PrepareMaterialAlreadyLocked(
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DRenderItem item,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options,
+        ConcurrentDictionary<(string FileKey, long PathId), Material>? parentMaterialCache,
+        SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache)
     {
         bool materialLocated = false;
         int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
@@ -231,6 +279,8 @@ internal sealed class Scene3DMaterialPreparer
                 cache,
                 cancellationToken,
                 options,
+                parentMaterialCache,
+                preparedMaterialCache,
                 out materialLocated,
                 item.MaterialAssetId);
             if (materialLocated)
@@ -247,6 +297,8 @@ internal sealed class Scene3DMaterialPreparer
                 cache,
                 cancellationToken,
                 options,
+                parentMaterialCache,
+                preparedMaterialCache,
                 out materialLocated);
             if (materialLocated)
             {
@@ -473,12 +525,110 @@ internal sealed class Scene3DMaterialPreparer
             return null;
         }
 
-        var shader = _materializer.ResolvePPtrEphemerally<Shader>(
-            shaderOwnerFile,
-            material.m_Shader,
-            ClassIDType.Shader,
-            cacheInFile: false,
-            cancellationToken);
+        var shaderTargetFile = _preloader.TryResolveShaderTargetFileEphemerally(shaderOwnerFile, material.m_Shader, cancellationToken);
+        if (shaderTargetFile != null)
+        {
+            if (!ShaderPreviewService.UsesShaderPreview(shaderTargetFile.version))
+            {
+                string versionText = shaderTargetFile.version is { Length: > 0 }
+                    ? string.Join(".", shaderTargetFile.version)
+                    : "<unknown>";
+                _outcomes.RecordDiagnostic(
+                    Scene3DShaderOutcomeTracker.BuildMaterialWarningKey(material),
+                    spec.UnsupportedReason,
+                    $"Real shader view: {spec.DisplayLabel} material '{material.m_Name}' uses unsupported Unity {versionText} shaders.");
+                return null;
+            }
+
+            string fileKey = ShaderPreviewSceneCache.BuildSerializedFileKey(shaderTargetFile);
+            if (!string.IsNullOrEmpty(fileKey))
+            {
+                var requestedBackend = ShaderPreviewSceneCache.ResolveRequestedBackend();
+                long shaderPathId = material.m_Shader.m_PathID;
+                var effectiveBackend = cache.ResolveEffectiveBackendForKey(fileKey, shaderPathId, requestedBackend);
+                var readerKey = new ShaderPreviewSceneCache.ReaderCacheKey(fileKey, shaderPathId, effectiveBackend);
+                ShaderPreviewReader? cachedReader = null;
+                bool missingShaderAsset = false;
+                bool loadedVulkanOnly = false;
+                try
+                {
+                    cachedReader = cache.GetOrAddReader(readerKey, () =>
+                    {
+                        var loadedShader = _materializer.MaterializeFromEphemeralFile<Shader>(
+                            shaderTargetFile,
+                            shaderPathId,
+                            cacheInFile: false);
+                        if (loadedShader == null)
+                        {
+                            throw new ShaderAssetNotFoundException();
+                        }
+                        _outcomes.IncrementShaderDiskDecode();
+                        var resolved = ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(loadedShader, effectiveBackend);
+                        if (resolved == ShaderPreviewBackendKind.Vulkan
+                            && loadedShader.platforms != null
+                            && Array.IndexOf(loadedShader.platforms, ShaderCompilerPlatform.D3D11) < 0)
+                        {
+                            loadedVulkanOnly = true;
+                            cache.MarkVulkanOnly(fileKey, shaderPathId);
+                        }
+                        return ShaderPreviewSceneCache.ReadForPreview(loadedShader, resolved);
+                    });
+                }
+                catch (ShaderAssetNotFoundException)
+                {
+                    missingShaderAsset = true;
+                }
+
+                if (missingShaderAsset)
+                {
+                    _outcomes.RecordDiagnostic(
+                        Scene3DShaderOutcomeTracker.BuildMaterialWarningKey(material),
+                        spec.UnsupportedReason,
+                        $"Real shader view: shader of {spec.DisplayLabel} material '{material.m_Name}' could not be resolved.");
+                    return null;
+                }
+
+                if (loadedVulkanOnly && effectiveBackend != ShaderPreviewBackendKind.Vulkan && cachedReader != null)
+                {
+                    cache.TryAddReaderAlias(
+                        new ShaderPreviewSceneCache.ReaderCacheKey(fileKey, shaderPathId, ShaderPreviewBackendKind.Vulkan),
+                        cachedReader);
+                }
+
+                if (cachedReader != null
+                    && ShaderPreviewService.CanPrepareForScene3DWithCachedReader(
+                        cachedReader,
+                        shaderTargetFile.version,
+                        options,
+                        fallbackPipelineHint: null,
+                        forceLinearSkybox: spec.ForceLinearSkybox,
+                        hdrpDecalProjector: spec.HdrpDecalProjector,
+                        urpDecalProjector: spec.UrpDecalProjector))
+                {
+                    _preloader.PreloadMaterialTextureExternalsInEphemeral(material, texEnvOwners, cancellationToken);
+                    material.m_Shader.ResetCache();
+                    return PrepareAuxiliaryMaterialCoreWithReader(
+                        spec,
+                        cachedReader,
+                        shaderTargetFile.version,
+                        material,
+                        loadExternalSources: static (_, _) => { },
+                        resolveAsset: _materializer.ResolveHandleEphemerally,
+                        cache,
+                        cancellationToken,
+                        options);
+                }
+            }
+        }
+
+        var shader = shaderTargetFile != null
+            ? _materializer.MaterializeFromEphemeralFile<Shader>(shaderTargetFile, material.m_Shader.m_PathID, cacheInFile: false)
+            : _materializer.ResolvePPtrEphemerally<Shader>(
+                shaderOwnerFile,
+                material.m_Shader,
+                ClassIDType.Shader,
+                cacheInFile: false,
+                cancellationToken);
         if (shader == null)
         {
             _outcomes.RecordDiagnostic(
@@ -500,6 +650,44 @@ internal sealed class Scene3DMaterialPreparer
             cache,
             cancellationToken,
             options);
+    }
+
+    private ShaderPreviewScene? PrepareAuxiliaryMaterialCoreWithReader(
+        AuxiliaryMaterialSpec spec,
+        ShaderPreviewReader reader,
+        int[] unityVersion,
+        Material material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!ShaderPreviewService.UsesShaderPreview(unityVersion))
+        {
+            string versionText = unityVersion is { Length: > 0 }
+                ? string.Join(".", unityVersion)
+                : "<unknown>";
+            _outcomes.RecordDiagnostic(
+                Scene3DShaderOutcomeTracker.BuildMaterialWarningKey(material),
+                spec.UnsupportedReason,
+                $"Real shader view: {spec.DisplayLabel} material '{material.m_Name}' uses unsupported Unity {versionText} shaders.");
+            return null;
+        }
+
+        try
+        {
+            return spec.PrepareWithReader(reader, material, loadExternalSources, resolveAsset, cache, cancellationToken, options);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            _outcomes.LogWarningOnce(
+                Scene3DShaderOutcomeTracker.BuildMaterialWarningKey(material),
+                spec.UnsupportedReason,
+                $"Real shader view: {spec.DisplayLabel} material '{material.m_Name}' could not be prepared: {ex.Message}");
+            return null;
+        }
     }
 
     private ShaderPreviewScene? PrepareAuxiliaryMaterialCore(
@@ -545,6 +733,8 @@ internal sealed class Scene3DMaterialPreparer
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
         Scene3DShaderPrepareOptions? options,
+        ConcurrentDictionary<(string FileKey, long PathId), Material>? parentMaterialCache,
+        SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache,
         out bool materialLocated,
         string? materialAssetId = null)
     {
@@ -565,7 +755,7 @@ internal sealed class Scene3DMaterialPreparer
             indexedOriginalPath);
         if (mainMaterial != null)
         {
-            if (TryResolveMaterialInMainManagerReadOnly(mainMaterial, cache, cancellationToken, options, out var preparedFromMain))
+            if (TryResolveMaterialInMainManagerReadOnly(mainMaterial, cache, cancellationToken, options, preparedMaterialCache, out var preparedFromMain))
             {
                 materialLocated = true;
                 return preparedFromMain;
@@ -582,7 +772,7 @@ internal sealed class Scene3DMaterialPreparer
         if (ephemeralMaterial != null)
         {
             materialLocated = true;
-            return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken, options);
+            return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken, options, parentMaterialCache, preparedMaterialCache);
         }
 
         // Final fallback for pure in-memory SerializedFiles (no disk path) where partial externals may exist in main.
@@ -602,6 +792,8 @@ internal sealed class Scene3DMaterialPreparer
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
         Scene3DShaderPrepareOptions? options,
+        ConcurrentDictionary<(string FileKey, long PathId), Material>? parentMaterialCache,
+        SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache,
         out bool materialLocated)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -627,6 +819,8 @@ internal sealed class Scene3DMaterialPreparer
                 cache,
                 cancellationToken,
                 options,
+                parentMaterialCache,
+                preparedMaterialCache,
                 out materialLocated,
                 reference.AssetUniqueId);
         }
@@ -655,7 +849,7 @@ internal sealed class Scene3DMaterialPreparer
         }
 
         materialLocated = true;
-        return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken, options);
+        return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken, options, parentMaterialCache, preparedMaterialCache);
     }
 
     private bool TryResolveMaterialInMainManagerReadOnly(
@@ -663,6 +857,7 @@ internal sealed class Scene3DMaterialPreparer
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
         Scene3DShaderPrepareOptions? options,
+        SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache,
         out PreparedScene3DShaderMaterial? result)
     {
         result = null;
@@ -686,14 +881,25 @@ internal sealed class Scene3DMaterialPreparer
             return false;
         }
 
-        result = PrepareMaterialCore(
-            shader,
+        var requestedBackend = ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(shader);
+        string shaderFileKey = ShaderPreviewSceneCache.BuildSerializedFileKey(shader.assetsFile);
+        result = GetOrPrepareSharedMaterial(
+            preparedMaterialCache,
+            shaderFileKey,
+            shader.m_PathID,
+            requestedBackend,
+            shader.version,
             material,
-            loadExternalSources: static (_, _) => { },
-            resolveAsset: _materializer.ResolveHandleReadOnlyFromMain,
-            cache,
-            cancellationToken,
-            options);
+            texEnvOwners: null,
+            options,
+            () => PrepareMaterialCore(
+                shader,
+                material,
+                loadExternalSources: static (_, _) => { },
+                resolveAsset: _materializer.ResolveHandleReadOnlyFromMain,
+                cache,
+                cancellationToken,
+                options));
         return true;
     }
 
@@ -723,7 +929,9 @@ internal sealed class Scene3DMaterialPreparer
         Material material,
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
-        Scene3DShaderPrepareOptions? options)
+        Scene3DShaderPrepareOptions? options,
+        ConcurrentDictionary<(string FileKey, long PathId), Material>? parentMaterialCache,
+        SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (material.assetsFile == null)
@@ -741,6 +949,7 @@ internal sealed class Scene3DMaterialPreparer
                 _materializer,
                 ref shaderOwnerFile,
                 out texEnvOwners,
+                parentMaterialCache,
                 cancellationToken);
         }
 
@@ -752,6 +961,7 @@ internal sealed class Scene3DMaterialPreparer
 
         // Fast path: resolve target SerializedFile + PathID and check/populate ShaderPreviewSceneCache
         // with single-flight deduplication before deserializing a multi-megabyte Shader blob from disk.
+        var requestedBackend = ShaderPreviewSceneCache.ResolveRequestedBackend();
         var shaderTargetFile = _preloader.TryResolveShaderTargetFileEphemerally(shaderOwnerFile, material.m_Shader, cancellationToken);
         if (shaderTargetFile != null && options?.TerrainMesh == null)
         {
@@ -764,23 +974,34 @@ internal sealed class Scene3DMaterialPreparer
             string fileKey = ShaderPreviewSceneCache.BuildSerializedFileKey(shaderTargetFile);
             if (!string.IsNullOrEmpty(fileKey))
             {
-                var readerKey = new ShaderPreviewSceneCache.ReaderCacheKey(fileKey, material.m_Shader.m_PathID);
+                long shaderPathId = material.m_Shader.m_PathID;
+                var effectiveBackend = cache.ResolveEffectiveBackendForKey(fileKey, shaderPathId, requestedBackend);
+                var readerKey = new ShaderPreviewSceneCache.ReaderCacheKey(fileKey, shaderPathId, effectiveBackend);
                 ShaderPreviewReader? cachedReader = null;
                 bool missingShaderAsset = false;
+                bool loadedVulkanOnly = false;
                 try
                 {
                     cachedReader = cache.GetOrAddReader(readerKey, () =>
                     {
                         var loadedShader = _materializer.MaterializeFromEphemeralFile<Shader>(
                             shaderTargetFile,
-                            material.m_Shader.m_PathID,
+                            shaderPathId,
                             cacheInFile: false);
                         if (loadedShader == null)
                         {
                             throw new ShaderAssetNotFoundException();
                         }
                         _outcomes.IncrementShaderDiskDecode();
-                        return ShaderPreviewSceneCache.ReadForPreview(loadedShader);
+                        var resolved = ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(loadedShader, effectiveBackend);
+                        if (resolved == ShaderPreviewBackendKind.Vulkan
+                            && loadedShader.platforms != null
+                            && Array.IndexOf(loadedShader.platforms, ShaderCompilerPlatform.D3D11) < 0)
+                        {
+                            loadedVulkanOnly = true;
+                            cache.MarkVulkanOnly(fileKey, shaderPathId);
+                        }
+                        return ShaderPreviewSceneCache.ReadForPreview(loadedShader, resolved);
                     });
                 }
                 catch (ShaderAssetNotFoundException)
@@ -794,20 +1015,41 @@ internal sealed class Scene3DMaterialPreparer
                     return null;
                 }
 
+                if (loadedVulkanOnly && effectiveBackend != ShaderPreviewBackendKind.Vulkan && cachedReader != null)
+                {
+                    effectiveBackend = ShaderPreviewBackendKind.Vulkan;
+                    cache.TryAddReaderAlias(
+                        new ShaderPreviewSceneCache.ReaderCacheKey(fileKey, shaderPathId, ShaderPreviewBackendKind.Vulkan),
+                        cachedReader);
+                }
+                else
+                {
+                    effectiveBackend = cache.ResolveEffectiveBackendForKey(fileKey, shaderPathId, effectiveBackend);
+                }
+
                 if (cachedReader != null
                     && ShaderPreviewService.CanPrepareForScene3DWithCachedReader(cachedReader, shaderTargetFile.version, options))
                 {
                     _preloader.PreloadMaterialTextureExternalsInEphemeral(material, texEnvOwners, cancellationToken);
                     material.m_Shader.ResetCache();
-                    return PrepareMaterialCoreWithReader(
-                        cachedReader,
+                    return GetOrPrepareSharedMaterial(
+                        preparedMaterialCache,
+                        fileKey,
+                        shaderPathId,
+                        effectiveBackend,
                         shaderTargetFile.version,
                         material,
-                        loadExternalSources: static (_, _) => { },
-                        resolveAsset: _materializer.ResolveHandleEphemerally,
-                        cache,
-                        cancellationToken,
-                        options);
+                        texEnvOwners,
+                        options,
+                        () => PrepareMaterialCoreWithReader(
+                            cachedReader,
+                            shaderTargetFile.version,
+                            material,
+                            loadExternalSources: static (_, _) => { },
+                            resolveAsset: _materializer.ResolveHandleEphemerally,
+                            cache,
+                            cancellationToken,
+                            options));
                 }
             }
         }
@@ -837,14 +1079,24 @@ internal sealed class Scene3DMaterialPreparer
         _preloader.PreloadReferencedExternalsInEphemeral(material, shader, texEnvOwners, cancellationToken);
         material.m_Shader.ResetCache();
 
-        return PrepareMaterialCore(
-            shader,
+        string resolvedShaderFileKey = ShaderPreviewSceneCache.BuildSerializedFileKey(shader.assetsFile);
+        return GetOrPrepareSharedMaterial(
+            preparedMaterialCache,
+            resolvedShaderFileKey,
+            shader.m_PathID,
+            ShaderPreviewSceneCache.ResolveEffectiveReaderBackend(shader, requestedBackend),
+            shader.version,
             material,
-            loadExternalSources: static (_, _) => { },
-            resolveAsset: _materializer.ResolveHandleEphemerally,
-            cache,
-            cancellationToken,
-            options);
+            texEnvOwners,
+            options,
+            () => PrepareMaterialCore(
+                shader,
+                material,
+                loadExternalSources: static (_, _) => { },
+                resolveAsset: _materializer.ResolveHandleEphemerally,
+                cache,
+                cancellationToken,
+                options));
     }
 
     private PreparedScene3DShaderMaterial? PrepareMaterialCore(
@@ -903,6 +1155,365 @@ internal sealed class Scene3DMaterialPreparer
                 isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant),
             cancellationToken);
 
+    private PreparedScene3DShaderMaterial? GetOrPrepareSharedMaterial(
+        SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>? preparedMaterialCache,
+        string shaderFileKey,
+        long shaderPathId,
+        ShaderPreviewBackendKind backend,
+        int[]? unityVersion,
+        Material material,
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners,
+        Scene3DShaderPrepareOptions? options,
+        Func<PreparedScene3DShaderMaterial?> produce)
+    {
+        if (preparedMaterialCache == null
+            || options?.TerrainMesh != null
+            || options?.TerrainLayers != null
+            || string.IsNullOrEmpty(shaderFileKey))
+        {
+            return produce();
+        }
+
+        ShaderContentDigest key = ComputePreparedMaterialDigest(
+            shaderFileKey,
+            shaderPathId,
+            backend,
+            unityVersion,
+            material,
+            texEnvOwners,
+            options);
+        long startTicks = Stopwatch.GetTimestamp();
+        PreparedScene3DShaderMaterial? result = preparedMaterialCache.GetOrAddConditional(
+            key,
+            _ =>
+            {
+                var produced = produce();
+                return (ShouldCache: produced != null, Value: produced);
+            },
+            out bool wasCacheHit,
+            out bool wasCoalesced);
+
+        if (result != null && (wasCacheHit || wasCoalesced))
+        {
+            string? fallbackReason = result.FallbackNotes is { Count: > 0 } notes ? string.Join("; ", notes) : null;
+            _outcomes.RecordShaderOutcome(material.m_Name, result.Scene.ShaderName, result.FallbackKind, fallbackReason);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.MaterialPreparation,
+                Stopwatch.GetTimestamp() - startTicks,
+                cacheHit: wasCacheHit,
+                coalesced: wasCoalesced);
+        }
+
+        return result;
+    }
+
+    private static ShaderContentDigest ComputePreparedMaterialDigest(
+        string shaderFileKey,
+        long shaderPathId,
+        ShaderPreviewBackendKind backend,
+        int[]? unityVersion,
+        Material material,
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners,
+        Scene3DShaderPrepareOptions? options)
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendUtf8(shaderFileKey);
+        builder.AppendInt64(shaderPathId);
+        builder.AppendInt32((int)backend);
+        if (unityVersion != null)
+        {
+            builder.AppendInt32(unityVersion.Length);
+            for (int i = 0; i < unityVersion.Length; i++)
+            {
+                builder.AppendInt32(unityVersion[i]);
+            }
+        }
+        else
+        {
+            builder.AppendInt32(-1);
+        }
+
+        builder.AppendBool(material.m_EnableInstancingVariants);
+        builder.AppendInt32(material.m_CustomRenderQueue);
+        builder.AppendDigest(ShaderContentDigest.ComputeStringsCanonical(material.m_ValidKeywords));
+        builder.AppendDigest(ShaderContentDigest.ComputeStringsCanonical(material.m_InvalidKeywords));
+        builder.AppendDigest(ShaderContentDigest.ComputeStringsCanonical(material.disabledShaderPasses));
+        AppendSortedStringPairs(builder, material.stringTagMap);
+
+        var props = material.m_SavedProperties;
+        if (props != null)
+        {
+            AppendSortedFloats(builder, props.m_Floats);
+            AppendSortedInts(builder, props.m_Ints);
+            AppendSortedColors(builder, props.m_Colors);
+            AppendSortedTexEnvs(builder, props.m_TexEnvs, material.assetsFile, texEnvOwners);
+        }
+        else
+        {
+            builder.AppendByte(0);
+        }
+
+        AppendPrepareOptions(builder, options);
+        return builder.Finish();
+    }
+
+    private static void AppendSortedStringPairs(ShaderDigestBuilder builder, KeyValuePair<string, string>[]? pairs)
+    {
+        if (pairs == null || pairs.Length == 0)
+        {
+            builder.AppendInt32(0);
+            return;
+        }
+
+        var indexed = new (string Key, int Index, string Value)[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            indexed[i] = (pairs[i].Key ?? string.Empty, i, pairs[i].Value ?? string.Empty);
+        }
+        Array.Sort(indexed, static (a, b) =>
+        {
+            int cmp = StringComparer.Ordinal.Compare(a.Key, b.Key);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+        builder.AppendInt32(indexed.Length);
+        for (int i = 0; i < indexed.Length; i++)
+        {
+            builder.AppendUtf8(indexed[i].Key);
+            builder.AppendUtf8(indexed[i].Value);
+        }
+    }
+
+    private static void AppendSortedFloats(ShaderDigestBuilder builder, KeyValuePair<string, float>[]? pairs)
+    {
+        if (pairs == null || pairs.Length == 0)
+        {
+            builder.AppendInt32(0);
+            return;
+        }
+
+        var indexed = new (string Key, int Index, float Value)[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            indexed[i] = (pairs[i].Key ?? string.Empty, i, pairs[i].Value);
+        }
+        Array.Sort(indexed, static (a, b) =>
+        {
+            int cmp = StringComparer.Ordinal.Compare(a.Key, b.Key);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+        builder.AppendInt32(indexed.Length);
+        for (int i = 0; i < indexed.Length; i++)
+        {
+            builder.AppendUtf8(indexed[i].Key);
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(indexed[i].Value));
+        }
+    }
+
+    private static void AppendSortedInts(ShaderDigestBuilder builder, KeyValuePair<string, int>[]? pairs)
+    {
+        if (pairs == null || pairs.Length == 0)
+        {
+            builder.AppendInt32(0);
+            return;
+        }
+
+        var indexed = new (string Key, int Index, int Value)[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            indexed[i] = (pairs[i].Key ?? string.Empty, i, pairs[i].Value);
+        }
+        Array.Sort(indexed, static (a, b) =>
+        {
+            int cmp = StringComparer.Ordinal.Compare(a.Key, b.Key);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+        builder.AppendInt32(indexed.Length);
+        for (int i = 0; i < indexed.Length; i++)
+        {
+            builder.AppendUtf8(indexed[i].Key);
+            builder.AppendInt32(indexed[i].Value);
+        }
+    }
+
+    private static void AppendSortedColors(ShaderDigestBuilder builder, KeyValuePair<string, Color>[]? pairs)
+    {
+        if (pairs == null || pairs.Length == 0)
+        {
+            builder.AppendInt32(0);
+            return;
+        }
+
+        var indexed = new (string Key, int Index, Color Value)[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            indexed[i] = (pairs[i].Key ?? string.Empty, i, pairs[i].Value);
+        }
+        Array.Sort(indexed, static (a, b) =>
+        {
+            int cmp = StringComparer.Ordinal.Compare(a.Key, b.Key);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+        builder.AppendInt32(indexed.Length);
+        for (int i = 0; i < indexed.Length; i++)
+        {
+            var c = indexed[i].Value;
+            builder.AppendUtf8(indexed[i].Key);
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(c.R));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(c.G));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(c.B));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(c.A));
+        }
+    }
+
+    private static void AppendSortedTexEnvs(
+        ShaderDigestBuilder builder,
+        KeyValuePair<string, UnityTexEnv>[]? pairs,
+        SerializedFile? materialFile,
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners)
+    {
+        if (pairs == null || pairs.Length == 0)
+        {
+            builder.AppendInt32(0);
+            return;
+        }
+
+        var indexed = new (string Key, int Index, UnityTexEnv? Value)[pairs.Length];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            indexed[i] = (pairs[i].Key ?? string.Empty, i, pairs[i].Value);
+        }
+        Array.Sort(indexed, static (a, b) =>
+        {
+            int cmp = StringComparer.Ordinal.Compare(a.Key, b.Key);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+        builder.AppendInt32(indexed.Length);
+        for (int i = 0; i < indexed.Length; i++)
+        {
+            var env = indexed[i].Value;
+            builder.AppendUtf8(indexed[i].Key);
+            if (env == null)
+            {
+                builder.AppendBool(false);
+                continue;
+            }
+            builder.AppendBool(true);
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(env.m_Scale.X));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(env.m_Scale.Y));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(env.m_Offset.X));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(env.m_Offset.Y));
+            var texPtr = env.m_Texture;
+            if (texPtr == null || texPtr.IsNull)
+            {
+                builder.AppendBool(false);
+                continue;
+            }
+            builder.AppendBool(true);
+            SerializedFile? ownerFile = texEnvOwners != null && texEnvOwners.TryGetValue(env, out var inheritedOwner)
+                ? inheritedOwner
+                : materialFile;
+            SerializedFile? targetFile = texPtr.TryGetAssetsFile(out var resolvedFile) ? resolvedFile : null;
+            builder.AppendUtf8(ShaderPreviewSceneCache.BuildSerializedFileKey(targetFile ?? ownerFile));
+            builder.AppendInt32(targetFile != null ? 0 : texPtr.m_FileID);
+            builder.AppendInt64(texPtr.m_PathID);
+        }
+    }
+
+    private static void AppendPrepareOptions(ShaderDigestBuilder builder, Scene3DShaderPrepareOptions? options)
+    {
+        if (options == null)
+        {
+            builder.AppendBool(false);
+            return;
+        }
+        builder.AppendBool(true);
+        builder.AppendBool(options.EnableShadows);
+        builder.AppendBool(options.EnableAdditionalLights);
+        builder.AppendBool(options.EnableLightmap);
+        builder.AppendBool(options.EnableDirLightmap);
+        builder.AppendBool(options.EnableShadowmask);
+        builder.AppendInt32(options.FogMode);
+        builder.AppendInt32(options.ScenePipeline.HasValue ? (int)options.ScenePipeline.Value : -1);
+        builder.AppendByte(options.Use2DRenderer.HasValue ? (options.Use2DRenderer.Value ? (byte)2 : (byte)1) : (byte)0);
+        builder.AppendInt32(options.AdditionalLightCount);
+        builder.AppendInt32(options.ReflectionProbeCount);
+        builder.AppendBool(options.HasHeightFogVolumes);
+        builder.AppendBool(options.HasSceneShadowmask);
+
+        if (options.HdrpSettings is { } hdrp)
+        {
+            builder.AppendBool(true);
+            builder.AppendBool(hdrp.LightLayers);
+            builder.AppendBool(hdrp.Decals);
+            builder.AppendInt32(hdrp.DecalBufferCount);
+            builder.AppendBool(hdrp.DecalSurfaceGradient);
+            builder.AppendBool(hdrp.HighPrecisionDecalNormal);
+            builder.AppendBool(hdrp.DecalLayers);
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(hdrp.DecalDrawDistance));
+            builder.AppendInt32(hdrp.DirectionalShadowResolution0);
+            builder.AppendInt32(hdrp.DirectionalShadowResolution1);
+            builder.AppendInt32(hdrp.DirectionalShadowResolution2);
+            builder.AppendInt32(hdrp.DirectionalShadowResolution3);
+            builder.AppendInt32(hdrp.PunctualShadowResolution0);
+            builder.AppendInt32(hdrp.PunctualShadowResolution1);
+            builder.AppendInt32(hdrp.PunctualShadowResolution2);
+            builder.AppendInt32(hdrp.PunctualShadowResolution3);
+            builder.AppendInt32(hdrp.HdrpGeneration);
+            builder.AppendInt32(hdrp.SubsurfaceSampleBudget);
+        }
+        else
+        {
+            builder.AppendBool(false);
+        }
+
+        if (options.UrpSettings is { } urp)
+        {
+            builder.AppendBool(true);
+            builder.AppendInt32(urp.RenderingMode);
+            builder.AppendInt32(urp.DecalTechnique);
+            builder.AppendInt32(urp.DBufferSurfaceData);
+            builder.AppendBool(urp.DecalLayers);
+            builder.AppendInt32(urp.DecalNormalBlend);
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(urp.DecalMaxDrawDistance));
+            builder.AppendBool(urp.SsaoEnabled);
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(urp.SsaoIntensity));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(urp.SsaoRadius));
+            builder.AppendInt32(BitConverter.SingleToInt32Bits(urp.SsaoDirectLightingStrength));
+            builder.AppendBool(urp.ReflectionProbeBlending);
+            builder.AppendBool(urp.ReflectionProbeBoxProjection);
+            builder.AppendBool(urp.ReflectionProbeAtlas);
+        }
+        else
+        {
+            builder.AppendBool(false);
+        }
+
+        if (options.ShaderVectors is { Count: > 0 } vectors)
+        {
+            var sorted = new (string Key, System.Numerics.Vector4 Value)[vectors.Count];
+            int idx = 0;
+            foreach (var kv in vectors)
+            {
+                sorted[idx++] = (kv.Key ?? string.Empty, kv.Value);
+            }
+            Array.Sort(sorted, static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+            builder.AppendInt32(sorted.Length);
+            for (int i = 0; i < sorted.Length; i++)
+            {
+                var v = sorted[i].Value;
+                builder.AppendUtf8(sorted[i].Key);
+                builder.AppendInt32(BitConverter.SingleToInt32Bits(v.X));
+                builder.AppendInt32(BitConverter.SingleToInt32Bits(v.Y));
+                builder.AppendInt32(BitConverter.SingleToInt32Bits(v.Z));
+                builder.AppendInt32(BitConverter.SingleToInt32Bits(v.W));
+            }
+        }
+        else
+        {
+            builder.AppendInt32(0);
+        }
+    }
+
     private PreparedScene3DShaderMaterial? FinalizePreparedMaterialScene(
         Material material,
         string? shaderLabel,
@@ -917,6 +1528,7 @@ internal sealed class Scene3DMaterialPreparer
             return null;
         }
 
+        long startTicks = Stopwatch.GetTimestamp();
         ShaderPreviewScene prepared;
         try
         {
@@ -924,10 +1536,16 @@ internal sealed class Scene3DMaterialPreparer
         }
         catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
         {
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.MaterialPreparation,
+                Stopwatch.GetTimestamp() - startTicks);
             _outcomes.IncrementUnsupportedShader();
             _outcomes.RecordShaderOutcome(material.m_Name, shaderLabel, ShaderPreviewFallbackKind.ApproximatedPbr, ex.Message);
             throw;
         }
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.MaterialPreparation,
+            Stopwatch.GetTimestamp() - startTicks);
 
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {

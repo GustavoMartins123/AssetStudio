@@ -348,6 +348,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         var liveEdited = request.LiveEditedItemIndices;
         bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
         bool hasProbes = probes.Length > 0;
+        var (variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind) =
+            SceneMaterialVariants.ResolveVariantKeyOptions(request.Snapshot, backendKind: _state.WorkerBackendKind);
 
         for (int i = 0; i < items.Count; i++)
         {
@@ -369,7 +371,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             }
 
             if (!TryResolveDrawMaterial(
-                item, isShadowOnly, hasLiveEdited, liveEdited, drawState, denseCache, request.Uses2DRenderer, meshKey,
+                item, isShadowOnly, hasLiveEdited, liveEdited, drawState, denseCache, request.Uses2DRenderer,
+                variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind, meshKey,
                 out int selectedMaterialKey, out bool isFallbackPbr, out byte matFlags))
             {
                 continue;
@@ -445,6 +448,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         Scene3DShaderDrawStateSnapshot drawState,
         Scene3DShaderItemDenseCache denseCache,
         bool uses2DRenderer,
+        int variantFogMode,
+        bool variantEnableShadows,
+        bool variantEnableAdditionalLights,
+        ShaderPreviewBackendKind? variantBackendKind,
         int meshKey,
         out int selectedMaterialKey,
         out bool isFallbackPbr,
@@ -468,7 +475,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             return true;
         }
 
-        if (!TryGetCachedRealMaterialKey(item, drawState.DeclaredLightmaps, uses2DRenderer, drawState.Variants, denseCache, out int realMatKey))
+        if (!TryGetCachedRealMaterialKey(
+            item, drawState.DeclaredLightmaps, uses2DRenderer,
+            variantFogMode, variantEnableShadows, variantEnableAdditionalLights, variantBackendKind,
+            drawState.Variants, denseCache, out int realMatKey))
         {
             return false;
         }
@@ -497,6 +507,10 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         Scene3DRenderItem item,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
         bool uses2DRenderer,
+        int fogMode,
+        bool enableShadows,
+        bool enableAdditionalLights,
+        ShaderPreviewBackendKind? backendKind,
         SceneMaterialVariants variants,
         Scene3DShaderItemDenseCache denseCache,
         out int realMatKey)
@@ -515,12 +529,18 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
                 return false;
             }
 
-            bool resolved = variants.TryGetRealMaterialKey(item, declaredLightmaps, uses2DRenderer, out realMatKey, out _, out _, out _);
+            bool resolved = variants.TryGetRealMaterialKey(
+                item, declaredLightmaps, uses2DRenderer,
+                fogMode, enableShadows, enableAdditionalLights, backendKind,
+                out realMatKey, out _, out _, out _);
             denseCache.SetRealMaterialKey(item.Index, resolved ? realMatKey : -1);
             return resolved;
         }
 
-        return variants.TryGetRealMaterialKey(item, declaredLightmaps, uses2DRenderer, out realMatKey, out _, out _, out _);
+        return variants.TryGetRealMaterialKey(
+            item, declaredLightmaps, uses2DRenderer,
+            fogMode, enableShadows, enableAdditionalLights, backendKind,
+            out realMatKey, out _, out _, out _);
     }
 
     private static Scene3DDualReflectionProbeSelection ResolveDrawReflectionProbes(

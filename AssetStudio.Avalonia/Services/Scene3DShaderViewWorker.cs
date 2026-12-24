@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Scene3D;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
@@ -47,6 +48,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly Queue<UploadWorkItem> _presentLifecycleQueue = new();
     private readonly Queue<UploadWorkItem> _interactiveQueue = new();
     private readonly Queue<UploadWorkItem> _uploadQueue = new();
+    private readonly Queue<UploadWorkItem> _backgroundCompileQueue = new();
     private readonly Func<D3D11ShaderPreviewRenderer.SceneRenderer> _rendererFactory;
     private readonly double _uploadBudgetMs;
     private readonly Thread _thread;
@@ -57,6 +59,9 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private IDisposable? _telemetryLease;
     private VulkanPreviewDevice? _vulkanDevice;
     private VulkanZeroCopyPresentRing? _vulkanPresentRing;
+    private object? _vulkanTargetProfileBox;
+    private object? _openGlTargetProfileBox;
+    private int _activeBackendKindValue = -1;
     private readonly bool _vulkanZeroCopyRequested;
     private readonly bool _d3d11SharedPresentRequested;
     private volatile Scene3DShaderPresentationPath _activePresentationPath;
@@ -65,6 +70,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private CancellationTokenSource? _activeRenderCts;
     private long _workEpoch;
     private long _lastInteractiveInputTimestamp;
+    private int _cacheFlushPending;
+    private int _memoryRecoveryInFlight;
     private volatile bool _lastRenderHasUnconvergedTemporalState;
     private volatile bool _disposed;
 
@@ -77,6 +84,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs, telemetryHub)
     {
         _d3d11SharedPresentRequested = enableSharedPresent;
+        Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.Direct3D11);
         _activePresentationPath = enableSharedPresent
             ? Scene3DShaderPresentationPath.D3D11AngleZeroCopy
             : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
@@ -85,22 +93,30 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal OpenGlOffscreenContext.Viewport? OpenGlViewport { get; }
 
     internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport viewport, GpuMemoryTelemetryHub? telemetryHub = null)
-        : this(() =>
+    {
+        ArgumentNullException.ThrowIfNull(viewport);
+        OpenGlViewport = viewport;
+        _telemetryHub = telemetryHub;
+        _uploadBudgetMs = DefaultUploadBudgetMs;
+        Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.OpenGL);
+        _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
+        _rendererFactory = () =>
         {
             var glDevice = new OpenGlPreviewDevice(viewport);
             try
             {
+                Volatile.Write(ref _openGlTargetProfileBox, glDevice.TargetProfile);
                 return new D3D11ShaderPreviewRenderer.SceneRenderer(glDevice, enableSharedPresent: true);
             }
             catch
             {
+                Volatile.Write(ref _openGlTargetProfileBox, null);
                 try { glDevice.Dispose(); } catch { }
                 throw;
             }
-        }, DefaultUploadBudgetMs, telemetryHub)
-    {
-        OpenGlViewport = viewport;
-        _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
+        };
+        _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D shader view" };
+        _thread.Start();
     }
 
     internal static Scene3DShaderViewWorker CreateForVulkan(
@@ -136,6 +152,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 throw new PlatformNotSupportedException(reason ?? "Vulkan cannot export the viewport texture.");
             }
             Volatile.Write(ref _vulkanDevice, vkDevice);
+            Volatile.Write(ref _vulkanTargetProfileBox, vkDevice.ShaderTargetProfile);
+            Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.Vulkan);
             VulkanZeroCopyPresentRing? ring = null;
             try
             {
@@ -149,6 +167,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             catch
             {
                 Volatile.Write(ref _vulkanPresentRing, null);
+                Volatile.Write(ref _vulkanTargetProfileBox, null);
                 Volatile.Write(ref _vulkanDevice, null);
                 if (ring != null)
                 {
@@ -168,6 +187,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
         };
         _uploadBudgetMs = uploadBudgetMs;
+        Volatile.Write(ref _activeBackendKindValue, (int)ShaderPreviewBackendKind.Vulkan);
         _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D Vulkan shader view" };
         _thread.Start();
     }
@@ -287,6 +307,21 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal Task Completion => _exitCompletion.Task;
 
     internal Scene3DShaderPresentationPath ActivePresentationPath => _activePresentationPath;
+
+    internal ShaderPreviewBackendKind? ActiveBackendKind
+    {
+        get
+        {
+            int raw = Volatile.Read(ref _activeBackendKindValue);
+            return raw >= 0 ? (ShaderPreviewBackendKind)raw : null;
+        }
+    }
+
+    internal VulkanShaderTargetProfile? VulkanTargetProfile =>
+        Volatile.Read(ref _vulkanTargetProfileBox) is VulkanShaderTargetProfile profile ? profile : null;
+
+    internal Services.Dxbc.GlslTargetProfile? OpenGlTargetProfile =>
+        Volatile.Read(ref _openGlTargetProfileBox) is Services.Dxbc.GlslTargetProfile profile ? profile : null;
 
     internal long? DeviceAdapterLuid
     {
@@ -631,6 +666,127 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }, cancellationToken);
     }
 
+    internal void EnqueueBackgroundCompile(
+        Action<D3D11ShaderPreviewRenderer.SceneRenderer> work,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _backgroundCompileQueue.Enqueue(new BackgroundCompileWorkItem(work, cancellationToken, _workEpoch));
+            Monitor.Pulse(_sync);
+        }
+    }
+
+    internal void EnqueuePreemptibleBackgroundCompile(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, int, Func<bool>, int> stepRunner,
+        CancellationToken cancellationToken = default,
+        int startStep = 0)
+    {
+        ArgumentNullException.ThrowIfNull(stepRunner);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            long epoch = _workEpoch;
+            _backgroundCompileQueue.Enqueue(new BackgroundCompileWorkItem(
+                renderer =>
+                {
+                    int nextStep = stepRunner(renderer, startStep, () => ShouldYieldBackgroundCompile(epoch, cancellationToken));
+                    if (nextStep >= 0 && !cancellationToken.IsCancellationRequested)
+                    {
+                        lock (_sync)
+                        {
+                            if (!_disposed && epoch == _workEpoch)
+                            {
+                                _backgroundCompileQueue.Enqueue(new BackgroundCompileWorkItem(
+                                    r => RequeuePreemptible(r, stepRunner, nextStep, epoch, cancellationToken),
+                                    cancellationToken,
+                                    epoch));
+                                Monitor.Pulse(_sync);
+                            }
+                        }
+                    }
+                },
+                cancellationToken,
+                epoch));
+            Monitor.Pulse(_sync);
+        }
+    }
+
+    private void RequeuePreemptible(
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, int, Func<bool>, int> stepRunner,
+        int startStep,
+        long epoch,
+        CancellationToken cancellationToken)
+    {
+        int nextStep = stepRunner(renderer, startStep, () => ShouldYieldBackgroundCompile(epoch, cancellationToken));
+        if (nextStep >= 0 && !cancellationToken.IsCancellationRequested)
+        {
+            lock (_sync)
+            {
+                if (!_disposed && epoch == _workEpoch)
+                {
+                    _backgroundCompileQueue.Enqueue(new BackgroundCompileWorkItem(
+                        r => RequeuePreemptible(r, stepRunner, nextStep, epoch, cancellationToken),
+                        cancellationToken,
+                        epoch));
+                    Monitor.Pulse(_sync);
+                }
+            }
+        }
+    }
+
+    private bool ShouldYieldBackgroundCompile(long epoch, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested || IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp)))
+        {
+            return true;
+        }
+
+        lock (_sync)
+        {
+            return _disposed
+                || epoch != _workEpoch
+                || _presentLifecycleQueue.Count > 0
+                || _interactiveQueue.Count > 0
+                || _pendingRender != null
+                || _pendingEviction != null
+                || _uploadQueue.Count > 0;
+        }
+    }
+
+    internal void RequestDeferredCacheFlush()
+    {
+        Interlocked.Exchange(ref _cacheFlushPending, 1);
+        lock (_sync)
+        {
+            if (!_disposed)
+            {
+                Monitor.Pulse(_sync);
+            }
+        }
+    }
+
     public Task<T> ScheduleRender<T>(
         Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
         CancellationToken cancellationToken = default)
@@ -723,9 +879,9 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         {
             _workEpoch++;
 
-            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0 || _backgroundCompileQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count + _backgroundCompileQueue.Count);
                 while (_interactiveQueue.Count > 0)
                 {
                     canceledUploads.Add(_interactiveQueue.Dequeue());
@@ -733,6 +889,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 while (_uploadQueue.Count > 0)
                 {
                     canceledUploads.Add(_uploadQueue.Dequeue());
+                }
+                while (_backgroundCompileQueue.Count > 0)
+                {
+                    canceledUploads.Add(_backgroundCompileQueue.Dequeue());
                 }
             }
 
@@ -763,9 +923,9 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
             // The compositor may have consumed a binary semaphore already. Its acknowledgement
             // must reach the ring before the worker releases pending slots.
-            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0 || _backgroundCompileQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count + _backgroundCompileQueue.Count);
                 while (_interactiveQueue.Count > 0)
                 {
                     canceledUploads.Add(_interactiveQueue.Dequeue());
@@ -773,6 +933,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 while (_uploadQueue.Count > 0)
                 {
                     canceledUploads.Add(_uploadQueue.Dequeue());
+                }
+                while (_backgroundCompileQueue.Count > 0)
+                {
+                    canceledUploads.Add(_backgroundCompileQueue.Dequeue());
                 }
             }
 
@@ -802,6 +966,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 UploadWorkItem? interactiveItem = null;
                 DistantEvictionRequest? evictionItem = null;
                 UploadWorkItem? uploadItem = null;
+                UploadWorkItem? backgroundCompileItem = null;
+                bool flushCachesNow = false;
 
                 lock (_sync)
                 {
@@ -810,7 +976,9 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         && _interactiveQueue.Count == 0
                         && _pendingRender == null
                         && _pendingEviction == null
-                        && _uploadQueue.Count == 0)
+                        && _uploadQueue.Count == 0
+                        && _backgroundCompileQueue.Count == 0
+                        && Volatile.Read(ref _cacheFlushPending) == 0)
                     {
                         Monitor.Wait(_sync);
                     }
@@ -842,6 +1010,19 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                     {
                         uploadItem = _uploadQueue.Dequeue();
                     }
+                    else if (_backgroundCompileQueue.Count > 0
+                        && !IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp)))
+                    {
+                        backgroundCompileItem = _backgroundCompileQueue.Dequeue();
+                    }
+                    else if (Interlocked.Exchange(ref _cacheFlushPending, 0) != 0)
+                    {
+                        flushCachesNow = true;
+                    }
+                    else if (_backgroundCompileQueue.Count > 0)
+                    {
+                        Monitor.Wait(_sync, 20);
+                    }
                 }
 
                 if (interactiveItem != null)
@@ -865,12 +1046,38 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 {
                     DrainUploadBurst(firstItem: uploadItem);
                 }
+                else if (backgroundCompileItem != null)
+                {
+                    ExecuteUpload(backgroundCompileItem);
+                    bool drainedEmpty;
+                    lock (_sync)
+                    {
+                        drainedEmpty = _backgroundCompileQueue.Count == 0;
+                    }
+                    if (drainedEmpty)
+                    {
+                        Interlocked.Exchange(ref _cacheFlushPending, 1);
+                    }
+                }
+                else if (flushCachesNow)
+                {
+                    SaveVulkanPipelineCacheIfDirty(Volatile.Read(ref _vulkanDevice));
+                    _ = ShaderArtifactShareHub.Default.FlushDiskCacheAsync();
+                }
             }
         }
         finally
         {
             var vulkanRing = Interlocked.Exchange(ref _vulkanPresentRing, null);
             var vulkanDevice = Volatile.Read(ref _vulkanDevice);
+            SaveVulkanPipelineCacheIfDirty(vulkanDevice);
+            try
+            {
+                ShaderArtifactShareHub.Default.FlushDiskCache();
+            }
+            catch
+            {
+            }
             try
             {
                 if (vulkanRing != null)
@@ -921,7 +1128,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     {
         long burstStart = Stopwatch.GetTimestamp();
         UploadWorkItem? current = firstItem;
-        bool startedIdle = firstItem != null;
+        bool executedAny = false;
 
         while (true)
         {
@@ -936,16 +1143,13 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
                     if (_pendingRender != null)
                     {
-                        // Yield immediately to pending interactive renders when called after a render
-                        // or during active interactive walk/camera motion; otherwise honor the upload budget.
-                        if (!startedIdle || IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp))
-                            || ElapsedMilliseconds(burstStart) >= _uploadBudgetMs)
-                        {
-                            return;
-                        }
+                        return;
                     }
-                    else if (IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp))
-                        && ElapsedMilliseconds(burstStart) >= Math.Min(_uploadBudgetMs, InteractiveUploadBudgetMs))
+
+                    double effectiveBudgetMs = IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp))
+                        ? Math.Min(_uploadBudgetMs, InteractiveUploadBudgetMs)
+                        : _uploadBudgetMs;
+                    if (executedAny && ElapsedMilliseconds(burstStart) >= effectiveBudgetMs)
                     {
                         return;
                     }
@@ -955,7 +1159,28 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
 
             ExecuteUpload(current);
+            executedAny = true;
             current = null;
+        }
+    }
+
+    private static void SaveVulkanPipelineCacheIfDirty(VulkanPreviewDevice? vulkanDevice)
+    {
+        if (vulkanDevice == null || !vulkanDevice.IsPipelineCacheDirty)
+        {
+            return;
+        }
+
+        try
+        {
+            using (vulkanDevice.EnterContextScope())
+            {
+                _ = vulkanDevice.TrySavePipelineCacheIfDirty();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logger.Warning($"Vulkan pipeline cache save failed: {ex.Message}");
         }
     }
 
@@ -1128,14 +1353,18 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         var created = _rendererFactory();
         Volatile.Write(ref _renderer, created);
-        var hub = Volatile.Read(ref _telemetryHub);
-        if (hub != null)
+        if (created != null)
         {
-            var nextLease = created.RegisterWithTelemetryHub(hub, BuildTelemetryDeviceId(created));
-            var previous = Interlocked.Exchange(ref _telemetryLease, nextLease);
-            previous?.Dispose();
+            Volatile.Write(ref _activeBackendKindValue, (int)created.BackendKind);
+            var hub = Volatile.Read(ref _telemetryHub);
+            if (hub != null)
+            {
+                var nextLease = created.RegisterWithTelemetryHub(hub, BuildTelemetryDeviceId(created));
+                var previous = Interlocked.Exchange(ref _telemetryLease, nextLease);
+                previous?.Dispose();
+            }
         }
-        return created;
+        return created!;
     }
 
     private sealed class WorkerMemoryRecoveryParticipant : IMemoryRecoveryParticipant
@@ -1201,12 +1430,59 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                     SpilledToDisk: false);
             }
 
+            if (Interlocked.CompareExchange(ref worker._memoryRecoveryInFlight, 1, 0) != 0)
+            {
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            Task<GpuEvictionResult> task;
             try
             {
-                var task = worker.ScheduleInteractiveAsync(
+                task = worker.ScheduleInteractiveAsync(
                     renderer => renderer.EvictInactiveResourcesProgressively(targetBytes, trimLevel.Value),
                     context.CancellationToken);
-                if (!task.Wait(TimeSpan.FromMilliseconds(1500), context.CancellationToken))
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Exchange(ref worker._memoryRecoveryInFlight, 0);
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Interlocked.Exchange(ref worker._memoryRecoveryInFlight, 0);
+                Logger.Warning($"Scene3D worker memory recovery scheduling failed: {ex.Message}");
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            _ = task.ContinueWith(
+                static (completed, state) =>
+                {
+                    var w = (Scene3DShaderViewWorker)state!;
+                    Interlocked.Exchange(ref w._memoryRecoveryInFlight, 0);
+                    if (completed.IsFaulted && completed.Exception != null)
+                    {
+                        var ex = completed.Exception.GetBaseException();
+                        if (ex is not OperationCanceledException)
+                        {
+                            Logger.Warning($"Scene3D worker memory recovery failed: {ex.Message}");
+                        }
+                    }
+                },
+                worker,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            bool isUiOrStaThread = SynchronizationContext.Current != null
+                || (OperatingSystem.IsWindows() && Thread.CurrentThread.GetApartmentState() == ApartmentState.STA);
+            if (isUiOrStaThread)
+            {
+                return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
+            }
+
+            try
+            {
+                if (!task.Wait(TimeSpan.FromMilliseconds(250), context.CancellationToken))
                 {
                     return new MemoryRecoveryResult(0L, 0, SkippedPinnedItems: 0, SpilledToDisk: false);
                 }
@@ -1253,9 +1529,9 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         lock (_sync)
         {
-            if (_presentLifecycleQueue.Count > 0 || _interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
+            if (_presentLifecycleQueue.Count > 0 || _interactiveQueue.Count > 0 || _uploadQueue.Count > 0 || _backgroundCompileQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_presentLifecycleQueue.Count + _interactiveQueue.Count + _uploadQueue.Count);
+                canceledUploads = new List<UploadWorkItem>(_presentLifecycleQueue.Count + _interactiveQueue.Count + _uploadQueue.Count + _backgroundCompileQueue.Count);
                 while (_presentLifecycleQueue.Count > 0)
                 {
                     canceledUploads.Add(_presentLifecycleQueue.Dequeue());
@@ -1267,6 +1543,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 while (_uploadQueue.Count > 0)
                 {
                     canceledUploads.Add(_uploadQueue.Dequeue());
+                }
+                while (_backgroundCompileQueue.Count > 0)
+                {
+                    canceledUploads.Add(_backgroundCompileQueue.Dequeue());
                 }
             }
 
@@ -1337,6 +1617,44 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
 
         public override void Fail(Exception ex) => _completion.TrySetException(ex);
+    }
+
+    private sealed class BackgroundCompileWorkItem(
+        Action<D3D11ShaderPreviewRenderer.SceneRenderer> work,
+        CancellationToken callerToken,
+        long epoch)
+        : UploadWorkItem(callerToken, epoch, cancelableByClearPending: true, requiresRenderer: true)
+    {
+        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer)
+        {
+            if (renderer == null)
+            {
+                return;
+            }
+            try
+            {
+                work(renderer);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger.Warning($"Background shader precompile failed: {ex.Message}");
+            }
+        }
+
+        public override void Cancel()
+        {
+        }
+
+        public override void Fail(Exception ex)
+        {
+            if (ex is not OperationCanceledException)
+            {
+                Logger.Warning($"Background shader precompile failed: {ex.Message}");
+            }
+        }
     }
 
     private sealed class PresentLifecycleWorkItem<T>(

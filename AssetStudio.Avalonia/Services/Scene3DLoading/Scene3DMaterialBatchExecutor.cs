@@ -1,9 +1,11 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
@@ -15,7 +17,9 @@ internal sealed class Scene3DMaterialBatchExecutor
         long GameObjectPathId,
         int Slot,
         string TerrainDataId,
-        int LightmapIndex,
+        bool EnableLightmap,
+        bool EnableDirLightmap,
+        bool EnableShadowmask,
         Scene3DShaderPrepareOptions? EffectiveOptions);
 
     private sealed class MaterialBatchWorkItem
@@ -110,7 +114,9 @@ internal sealed class Scene3DMaterialBatchExecutor
                 item.MaterialPathId == 0 ? item.GameObjectPathId : 0L,
                 item.MaterialPathId == 0 ? slot : 0,
                 item.TerrainDataId ?? string.Empty,
-                item.LightmapIndex,
+                effectiveOptions?.EnableLightmap ?? false,
+                effectiveOptions?.EnableDirLightmap ?? false,
+                effectiveOptions?.EnableShadowmask ?? false,
                 effectiveOptions);
 
             if (dedupMap.TryGetValue(dedupKey, out var existingWork))
@@ -161,8 +167,11 @@ internal sealed class Scene3DMaterialBatchExecutor
 
         int effectiveParallelism = maxDegreeOfParallelism > 0
             ? maxDegreeOfParallelism
-            : Math.Clamp(Environment.ProcessorCount, 1, 8);
+            : Math.Max(1, Environment.ProcessorCount);
         effectiveParallelism = Math.Min(effectiveParallelism, Math.Max(1, totalUniqueItems));
+
+        var parentMaterialCache = new ConcurrentDictionary<(string FileKey, long PathId), Material>();
+        var preparedMaterialCache = new SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>();
 
         // Interleave work items across file groups (round-robin) so distinct files open in parallel
         // via single-flight open gates and distinct shaders decode concurrently without tail stragglers.
@@ -207,7 +216,9 @@ internal sealed class Scene3DMaterialBatchExecutor
                         workItem.RepresentativeItem,
                         cache,
                         cancellationToken,
-                        workItem.EffectiveOptions);
+                        workItem.EffectiveOptions,
+                        parentMaterialCache,
+                        preparedMaterialCache);
                 }
                 catch (OperationCanceledException)
                 {

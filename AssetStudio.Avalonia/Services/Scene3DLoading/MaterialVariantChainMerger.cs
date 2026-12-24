@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using AssetStudio;
@@ -8,13 +9,26 @@ namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
 internal static class MaterialVariantChainMerger
 {
-    private const int MaxVariantParentDepth = 8;
+    public static void MergeMaterialVariantInheritanceEphemeral(
+        Material child,
+        EphemeralObjectMaterializer materializer,
+        ref SerializedFile shaderOwnerFile,
+        out Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners,
+        CancellationToken cancellationToken) =>
+        MergeMaterialVariantInheritanceEphemeral(
+            child,
+            materializer,
+            ref shaderOwnerFile,
+            out texEnvOwners,
+            parentMaterialCache: null,
+            cancellationToken);
 
     public static void MergeMaterialVariantInheritanceEphemeral(
         Material child,
         EphemeralObjectMaterializer materializer,
         ref SerializedFile shaderOwnerFile,
         out Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners,
+        ConcurrentDictionary<(string FileKey, long PathId), Material>? parentMaterialCache,
         CancellationToken cancellationToken)
     {
         texEnvOwners = null;
@@ -24,32 +38,52 @@ internal static class MaterialVariantChainMerger
         }
 
         var chain = new List<Material>(4) { child };
-        var visited = new HashSet<(string FileName, long PathId)>
+        var visited = new HashSet<(string FileKey, long PathId)>
         {
-            (child.assetsFile.fileName ?? string.Empty, child.m_PathID)
+            (ShaderPreviewSceneCache.BuildSerializedFileKey(child.assetsFile), child.m_PathID)
         };
 
         Material cursor = child;
-        for (int depth = 0; depth < MaxVariantParentDepth; depth++)
+        while (cursor.assetsFile != null && cursor.m_Parent != null && !cursor.m_Parent.IsNull)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (cursor.assetsFile == null || cursor.m_Parent == null || cursor.m_Parent.IsNull)
+
+            Material? parent = null;
+            SerializedFile? targetFile = null;
+            bool hasTargetFile = cursor.m_Parent.m_FileID == 0
+                ? (targetFile = cursor.assetsFile) != null
+                : cursor.m_Parent.TryGetAssetsFile(out targetFile) && targetFile != null;
+            if (hasTargetFile && targetFile != null && parentMaterialCache != null && targetFile.reader != null)
             {
-                break;
+                var cacheKey = (ShaderPreviewSceneCache.BuildSerializedFileKey(targetFile), cursor.m_Parent.m_PathID);
+                if (parentMaterialCache.TryGetValue(cacheKey, out var cachedParent)
+                    && ReferenceEquals(cachedParent.assetsFile, targetFile))
+                {
+                    parent = cachedParent;
+                }
             }
 
-            var parent = materializer.ResolvePPtrEphemerally<Material>(
-                cursor.assetsFile,
-                cursor.m_Parent,
-                ClassIDType.Material,
-                cacheInFile: false,
-                cancellationToken);
+            if (parent == null)
+            {
+                parent = materializer.ResolvePPtrEphemerally<Material>(
+                    cursor.assetsFile,
+                    cursor.m_Parent,
+                    ClassIDType.Material,
+                    cacheInFile: false,
+                    cancellationToken);
+                if (parent?.assetsFile != null && parentMaterialCache != null)
+                {
+                    var cacheKey = (ShaderPreviewSceneCache.BuildSerializedFileKey(parent.assetsFile), parent.m_PathID);
+                    parentMaterialCache[cacheKey] = parent;
+                }
+            }
+
             if (parent == null || parent.assetsFile == null)
             {
                 break;
             }
 
-            if (!visited.Add((parent.assetsFile.fileName ?? string.Empty, parent.m_PathID)))
+            if (!visited.Add((ShaderPreviewSceneCache.BuildSerializedFileKey(parent.assetsFile), parent.m_PathID)))
             {
                 break;
             }
@@ -103,7 +137,10 @@ internal static class MaterialVariantChainMerger
             var node = chain[i];
             if (!childHasShader && node.m_Shader != null && !node.m_Shader.IsNull)
             {
-                child.m_Shader = node.m_Shader;
+                // Clone inherited PPtr instances so cached parent Material snapshots stay immutable and thread-safe.
+                child.m_Shader = node.assetsFile != null
+                    ? new PPtr<Shader>(node.m_Shader.m_FileID, node.m_Shader.m_PathID, node.assetsFile)
+                    : node.m_Shader;
                 if (node.assetsFile != null)
                 {
                     shaderOwnerFile = node.assetsFile;
@@ -209,10 +246,16 @@ internal static class MaterialVariantChainMerger
 
                     if (!texEnvs.TryGetValue(kv.Key, out var existingEnv))
                     {
-                        texEnvs[kv.Key] = kv.Value;
+                        var envToStore = i > 0 && kv.Value.m_Texture != null && node.assetsFile != null
+                            ? new UnityTexEnv(
+                                new PPtr<Texture>(kv.Value.m_Texture.m_FileID, kv.Value.m_Texture.m_PathID, node.assetsFile),
+                                kv.Value.m_Scale,
+                                kv.Value.m_Offset)
+                            : kv.Value;
+                        texEnvs[kv.Key] = envToStore;
                         if (node.assetsFile != null)
                         {
-                            owners[kv.Value] = node.assetsFile;
+                            owners[envToStore] = node.assetsFile;
                         }
                     }
                     else if (existingEnv.m_Texture == null || existingEnv.m_Texture.IsNull)
@@ -230,7 +273,11 @@ internal static class MaterialVariantChainMerger
 
                         if (parentHasTexture || transformChanged)
                         {
-                            var mergedTexture = parentHasTexture ? kv.Value.m_Texture : existingEnv.m_Texture;
+                            var mergedTexture = parentHasTexture
+                                ? (node.assetsFile != null
+                                    ? new PPtr<Texture>(kv.Value.m_Texture!.m_FileID, kv.Value.m_Texture.m_PathID, node.assetsFile)
+                                    : kv.Value.m_Texture)
+                                : existingEnv.m_Texture;
                             var mergedEnv = new UnityTexEnv(mergedTexture!, mergedScale, mergedOffset);
                             texEnvs[kv.Key] = mergedEnv;
                             if (parentHasTexture && node.assetsFile != null)

@@ -16,8 +16,8 @@ internal static class Scene3DShaderWavePlanner
     {
         int cores = Math.Max(1, processorCount);
         return isAssetStreamingActive
-            ? (cores <= 1 ? 1 : Math.Clamp(cores / 2, 2, 8))
-            : Math.Clamp(cores, 1, 8);
+            ? (cores <= 1 ? 1 : Math.Max(2, cores / 2))
+            : cores;
     }
 
     public static bool ShouldUpgradeMeshInPrepWave(
@@ -609,6 +609,32 @@ internal static class Scene3DShaderWavePlanner
         return hasDirectional ? Math.Max(0, enabledTotal - 1) : enabledTotal;
     }
 
+    internal static bool HasShadowCastingSceneLight(IReadOnlyList<Scene3DLightInfo>? lights)
+    {
+        if (lights == null || lights.Count == 0)
+        {
+            return true;
+        }
+
+        bool anyEnabled = false;
+        for (int i = 0; i < lights.Count; i++)
+        {
+            var l = lights[i];
+            if (l == null || !l.IsEnabled)
+            {
+                continue;
+            }
+            anyEnabled = true;
+            if (l.ShadowType != 0)
+            {
+                return true;
+            }
+        }
+
+        // When no declared light is enabled, the renderer synthesizes a default directional sun light.
+        return !anyEnabled;
+    }
+
     internal static int CountEnabledReflectionProbes(IReadOnlyList<Scene3DReflectionProbeInfo>? probes)
     {
         if (probes == null || probes.Count == 0)
@@ -651,6 +677,7 @@ internal static class Scene3DShaderWavePlanner
         private readonly int _meshLimit;
         private readonly int _maxMultiSliceGroupsPerWave;
         private readonly int _softSliceBudget;
+        private readonly bool _enableShadows;
         private readonly int _additionalLightCount;
         private readonly int _reflectionProbeCount;
         private readonly HashSet<int> _waveMaterialKeys = new();
@@ -710,6 +737,7 @@ internal static class Scene3DShaderWavePlanner
             _meshLimit = _firstPair ? 1 : Math.Max(1, meshWaveLimit);
             _maxMultiSliceGroupsPerWave = Math.Max(1, Math.Min(Scene3DShaderViewSessionState.MaxMultiSliceSourceMeshesPerWave, _meshLimit));
             _softSliceBudget = Math.Max(_meshLimit, Scene3DShaderViewSessionState.WaveSoftSliceBudget);
+            _enableShadows = HasShadowCastingSceneLight(snapshot.SceneLights);
             _additionalLightCount = CountSceneAdditionalLights(snapshot.SceneLights);
             _reflectionProbeCount = CountEnabledReflectionProbes(snapshot.ReflectionProbes);
 
@@ -934,8 +962,8 @@ internal static class Scene3DShaderWavePlanner
             {
                 _waveMaterialKeys.Add(materialKey);
                 var prepareOptions = new Scene3DShaderPrepareOptions(
-                    EnableShadows: true,
-                    EnableAdditionalLights: true,
+                    EnableShadows: _enableShadows,
+                    EnableAdditionalLights: _additionalLightCount > 0,
                     EnableLightmap: isLightmapped,
                     EnableDirLightmap: hasDirLightmap,
                     EnableShadowmask: hasShadowMask,

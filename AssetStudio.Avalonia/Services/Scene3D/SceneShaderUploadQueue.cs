@@ -10,7 +10,9 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services.Scene3D;
@@ -38,6 +40,8 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
     private readonly SemaphoreSlim _materialUploadBackpressure = new(
         Scene3DShaderViewSessionState.MaxInFlightMaterialBatches,
         Scene3DShaderViewSessionState.MaxInFlightMaterialBatches);
+    private int _stagedMaterialCount;
+    private const int FastFirstFrameMaterialFlushCount = 4;
 
     public SceneShaderUploadQueue(
         Scene3DShaderViewSessionState state,
@@ -61,11 +65,18 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
 
     public void StagePreparedMaterial(Scene3DShaderMaterialPrepWork work, PreparedScene3DShaderMaterial prepared)
     {
+        PrewarmMaterialShaderArtifacts(prepared.Scene, _worker, _prepToken);
+
+        int stagedIndex = Interlocked.Increment(ref _stagedMaterialCount);
+        int flushThreshold = stagedIndex <= FastFirstFrameMaterialFlushCount
+            ? 1
+            : Scene3DShaderViewSessionState.MaterialUploadBatchSize;
+
         List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)>? toFlush = null;
         lock (_matBatchLock)
         {
             _pendingMaterialUploads.Add((work, prepared));
-            if (_pendingMaterialUploads.Count >= Scene3DShaderViewSessionState.MaterialUploadBatchSize)
+            if (_pendingMaterialUploads.Count >= flushThreshold)
             {
                 toFlush = new List<(Scene3DShaderMaterialPrepWork, PreparedScene3DShaderMaterial)>(_pendingMaterialUploads);
                 _pendingMaterialUploads.Clear();
@@ -76,6 +87,204 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
         {
             FlushMaterialBatchWithBackpressure(toFlush);
         }
+    }
+
+    private static void PrewarmMaterialShaderArtifacts(
+        ShaderPreviewScene scene,
+        Scene3DShaderViewWorker worker,
+        CancellationToken prepToken)
+    {
+        prepToken.ThrowIfCancellationRequested();
+        if (scene == null)
+        {
+            return;
+        }
+
+        var backend = worker.ActiveBackendKind;
+        var vkProfile = backend == ShaderPreviewBackendKind.Vulkan ? worker.VulkanTargetProfile : null;
+        var glProfile = backend == ShaderPreviewBackendKind.OpenGL ? worker.OpenGlTargetProfile : null;
+        bool prewarmedAny = false;
+
+        try
+        {
+            if (scene.Operations != null)
+            {
+                for (int i = 0; i < scene.Operations.Count; i++)
+                {
+                    prepToken.ThrowIfCancellationRequested();
+                    if (scene.Operations[i] is ShaderPreviewDraw draw)
+                    {
+                        prewarmedAny |= PrewarmDrawArtifacts(draw, vkProfile, glProfile);
+                    }
+                }
+            }
+
+            if (scene.ShadowCasterDraw is { } shadowDraw)
+            {
+                prepToken.ThrowIfCancellationRequested();
+                prewarmedAny |= PrewarmDrawArtifacts(shadowDraw, vkProfile, glProfile);
+            }
+            if (scene.ForwardAddDraw is { } addDraw)
+            {
+                prepToken.ThrowIfCancellationRequested();
+                prewarmedAny |= PrewarmDrawArtifacts(addDraw, vkProfile, glProfile);
+            }
+            if (scene.HdrpDepthDraw is { } hdrpDepth)
+            {
+                prepToken.ThrowIfCancellationRequested();
+                prewarmedAny |= PrewarmDrawArtifacts(hdrpDepth, vkProfile, glProfile);
+            }
+            if (scene.HdrpDistortionDraw is { } hdrpDist)
+            {
+                prepToken.ThrowIfCancellationRequested();
+                prewarmedAny |= PrewarmDrawArtifacts(hdrpDist, vkProfile, glProfile);
+            }
+            if (scene.UrpDepthNormalsDraw is { } urpDn)
+            {
+                prepToken.ThrowIfCancellationRequested();
+                prewarmedAny |= PrewarmDrawArtifacts(urpDn, vkProfile, glProfile);
+            }
+
+            D3D11ShaderPreviewRenderer.SceneRenderer.PrewarmMaterialBindingPlans(scene, prepToken);
+            if (prewarmedAny)
+            {
+                ShaderArtifactShareHub.Default.Telemetry.RecordAsyncCompile();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _ = ex;
+        }
+    }
+
+    private static bool PrewarmDrawArtifacts(
+        ShaderPreviewDraw draw,
+        VulkanShaderTargetProfile? vkProfile,
+        GlslTargetProfile? glProfile)
+    {
+        bool any = false;
+        any |= PrewarmPassArtifacts(draw.Pass, vkProfile, glProfile, isInstanced: false);
+        if (draw.InstancedPass is { } instPass)
+        {
+            any |= PrewarmPassArtifacts(instPass, vkProfile, glProfile, isInstanced: true);
+        }
+        return any;
+    }
+
+    private static bool PrewarmPassArtifacts(
+        LegacyShaderPreviewPass pass,
+        VulkanShaderTargetProfile? vkProfile,
+        GlslTargetProfile? glProfile,
+        bool isInstanced)
+    {
+        var vertexStage = isInstanced
+            ? D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Vertex)
+            : pass.Vertex;
+        var fragmentStage = isInstanced
+            ? D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Fragment)
+            : pass.Fragment;
+        var geometryStage = pass.Geometry != null
+            ? (isInstanced
+                ? D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(pass.Geometry)
+                : pass.Geometry)
+            : null;
+
+        bool any = false;
+        any |= PrewarmStageArtifacts(vertexStage, ShaderPreviewProgramKind.Vertex, vkProfile);
+        any |= PrewarmStageArtifacts(fragmentStage, ShaderPreviewProgramKind.Pixel, vkProfile);
+        if (geometryStage != null)
+        {
+            any |= PrewarmStageArtifacts(geometryStage, ShaderPreviewProgramKind.Geometry, vkProfile);
+        }
+        if (pass.Hull != null)
+        {
+            any |= PrewarmStageArtifacts(pass.Hull, ShaderPreviewProgramKind.Hull, vkProfile);
+        }
+        if (pass.Domain != null)
+        {
+            any |= PrewarmStageArtifacts(pass.Domain, ShaderPreviewProgramKind.Domain, vkProfile);
+        }
+
+        if (glProfile != null)
+        {
+            try
+            {
+                if (vertexStage.Bytecode.Length > 0 && VulkanShaderFormatDetector.Detect(vertexStage.Bytecode) == PreviewShaderIrFormat.Dxbc)
+                {
+                    _ = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(
+                        vertexStage.Bytecode,
+                        fragmentStage.Bytecode.Length > 0 ? fragmentStage.Bytecode : null,
+                        glProfile,
+                        geometryStage?.Bytecode,
+                        pass.Hull?.Bytecode,
+                        pass.Domain?.Bytecode,
+                        SharedFragmentTextures: fragmentStage.SharedTextures));
+                    any = true;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _ = ex;
+            }
+        }
+
+        return any;
+    }
+
+    private static bool PrewarmStageArtifacts(
+        ShaderPreviewStage stage,
+        ShaderPreviewProgramKind stageKind,
+        VulkanShaderTargetProfile? vkProfile)
+    {
+        var bytecode = stage.Bytecode;
+        if (bytecode == null || bytecode.Length == 0)
+        {
+            return false;
+        }
+
+        var format = VulkanShaderFormatDetector.Detect(bytecode);
+        var hub = ShaderArtifactShareHub.Default;
+        var digest = ShaderContentDigest.Compute(bytecode);
+        try
+        {
+            if (format == PreviewShaderIrFormat.Dxbc)
+            {
+                var program = DxbcProgramCache.GetOrParse(hub, bytecode, digest);
+                if (vkProfile is { } profile)
+                {
+                    _ = VulkanDxbcToSpirVTranslator.Translate(program, profile);
+                }
+                return true;
+            }
+            if (format == PreviewShaderIrFormat.Dxil)
+            {
+                _ = VulkanShaderArtifactCache.GetOrParseDxil(hub, bytecode, allowNonRasterStages: stageKind == ShaderPreviewProgramKind.Compute, digest);
+                return true;
+            }
+            if (format == PreviewShaderIrFormat.SpirV)
+            {
+                _ = VulkanShaderArtifactCache.GetOrValidateSpirV(hub, bytecode, digest);
+                return true;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _ = ex;
+        }
+
+        return false;
     }
 
     public void StagePreparedMesh(Scene3DShaderMeshPrepWork work, PreparedScene3DShaderMesh preparedMesh)
@@ -159,6 +368,9 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
                 }
             }
         }
+
+        _ = ShaderArtifactShareHub.Default.FlushDiskCacheAsync();
+        _worker?.RequestDeferredCacheFlush();
     }
 
     private void RegisterUploadTask(Task uploadTask)
@@ -230,94 +442,123 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
     private Task EnqueueMaterialBatchAsync(
         List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
     {
-        int permitReleased = 0;
-        void ReleasePermitOnce(bool clearBatch)
+        if (batch.Count == 0)
         {
-            if (Interlocked.Exchange(ref permitReleased, 1) == 0)
+            try { _materialUploadBackpressure.Release(); } catch (ObjectDisposedException) { }
+            return Task.CompletedTask;
+        }
+
+        int remaining = batch.Count;
+        void ReleasePermitWhenBatchDone()
+        {
+            if (Interlocked.Decrement(ref remaining) == 0)
             {
-                if (clearBatch) batch.Clear();
+                batch.Clear();
                 try { _materialUploadBackpressure.Release(); } catch (ObjectDisposedException) { }
             }
         }
 
-        Task uploadTask;
-        try
+        var itemTasks = new List<Task>(batch.Count);
+        for (int i = 0; i < batch.Count; i++)
         {
-            uploadTask = _worker.EnqueueUploadAsync(renderer =>
+            var entry = batch[i];
+            int itemDone = 0;
+            void MarkItemDone()
             {
-                try
+                if (Interlocked.Exchange(ref itemDone, 1) == 0)
                 {
-                    UploadMaterialBatchOnWorker(renderer, batch);
+                    ReleasePermitWhenBatchDone();
                 }
-                finally
-                {
-                    batch.Clear();
-                    ReleasePermitOnce(clearBatch: false);
-                }
-            }, _prepToken);
-        }
-        catch
-        {
-            ReleasePermitOnce(clearBatch: true);
-            throw;
-        }
+            }
 
-        if (uploadTask.IsCompleted)
-        {
-            ReleasePermitOnce(clearBatch: true);
-        }
-        else
-        {
-            _ = uploadTask.ContinueWith(
-                static (_, state) => ((Action<bool>)state!)(true),
-                (Action<bool>)ReleasePermitOnce,
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-        }
-
-        return uploadTask;
-    }
-
-    private void UploadMaterialBatchOnWorker(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-        List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
-    {
-        for (int b = 0; b < batch.Count; b++)
-        {
-            EnsureCurrent();
-            if (Volatile.Read(ref _acc.FatalDeviceError) != null) return;
-
-            var (work, prepared) = batch[b];
+            Task singleTask;
             try
             {
-                renderer.AddMaterial(work.MaterialKey, prepared.Scene);
-                _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(
-                    work.MaterialKey, Scene3DShaderAssetState.Ready, prepared.IsAnimated, prepared.RequiresFullMeshAttributes));
-                if (prepared.RequiresFullMeshAttributes)
+                singleTask = _worker.EnqueueUploadAsync(renderer =>
                 {
-                    Volatile.Write(ref _acc.HasMoreAfterWave, 1);
-                }
+                    try
+                    {
+                        UploadMaterialOnWorker(renderer, entry.Work, entry.Prepared);
+                    }
+                    finally
+                    {
+                        MarkItemDone();
+                    }
+                }, _prepToken);
             }
-            catch (OperationCanceledException)
+            catch
             {
+                MarkItemDone();
+                for (int j = i + 1; j < batch.Count; j++)
+                {
+                    ReleasePermitWhenBatchDone();
+                }
+                if (itemTasks.Count > 0)
+                {
+                    _ = Task.WhenAll(itemTasks);
+                }
                 throw;
             }
-            catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
+
+            if (singleTask.IsCompleted)
             {
-                Volatile.Write(ref _acc.FatalDeviceError, ex.Message);
-                _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                return;
+                MarkItemDone();
             }
-            catch (Exception ex)
+            else
             {
-                _logWarning($"mat:{work.MaterialKey}", ex.Message,
-                    $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                var state = ex is Scene3DMaterialTextureException
-                    ? Scene3DShaderAssetState.InvalidTexture
-                    : Scene3DShaderAssetState.Unsupported;
-                _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
+                _ = singleTask.ContinueWith(
+                    static (_, state) => ((Action)state!)(),
+                    (Action)MarkItemDone,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
+            itemTasks.Add(singleTask);
+        }
+
+        return itemTasks.Count == 1 ? itemTasks[0] : Task.WhenAll(itemTasks);
+    }
+
+    private void UploadMaterialOnWorker(
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DShaderMaterialPrepWork work,
+        PreparedScene3DShaderMaterial prepared)
+    {
+        EnsureCurrent();
+        if (Volatile.Read(ref _acc.FatalDeviceError) != null) return;
+
+        try
+        {
+            renderer.AddMaterial(work.MaterialKey, prepared.Scene);
+            _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(
+                work.MaterialKey, Scene3DShaderAssetState.Ready, prepared.IsAnimated, prepared.RequiresFullMeshAttributes));
+            if (prepared.RequiresFullMeshAttributes)
+            {
+                Volatile.Write(ref _acc.HasMoreAfterWave, 1);
+            }
+
+            int matKey = work.MaterialKey;
+            _worker.EnqueuePreemptibleBackgroundCompile(
+                (r, startStep, shouldYield) => r.PrecompileMaterialAuxiliaryPipelines(matKey, startStep, shouldYield),
+                _prepToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
+        {
+            Volatile.Write(ref _acc.FatalDeviceError, ex.Message);
+            _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+        }
+        catch (Exception ex)
+        {
+            _logWarning($"mat:{work.MaterialKey}", ex.Message,
+                $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
+            var state = ex is Scene3DMaterialTextureException
+                ? Scene3DShaderAssetState.InvalidTexture
+                : Scene3DShaderAssetState.Unsupported;
+            _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
         }
     }
 
