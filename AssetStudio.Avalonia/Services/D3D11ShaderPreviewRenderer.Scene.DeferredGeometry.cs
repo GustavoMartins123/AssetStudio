@@ -24,28 +24,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
-        private void DrawDeferredOpaques(SceneFrameContext frame, BitsetReadOnlySet rendered, CancellationToken token)
+        private void DrawDeferredOpaques(
+            SceneFrameContext frame,
+            BitsetReadOnlySet rendered,
+            CancellationToken token,
+            List<Scene3DShaderDraw>? urpDeferredOverride = null,
+            List<Scene3DShaderDraw>? builtinDeferredOverride = null,
+            List<Scene3DShaderDraw>? hdrpDeferredOverride = null)
         {
-            if (_opaqueDeferredScratch.Count > 0)
+            var urpList = urpDeferredOverride ?? _opaqueDeferredScratch;
+            var builtinList = builtinDeferredOverride ?? _builtinDeferredScratch;
+            var hdrpList = hdrpDeferredOverride ?? _hdrpDeferredScratch;
+            if (urpList.Count > 0)
             {
-                DrawAndResolveUrpDeferredOpaques(frame, rendered, token);
+                DrawAndResolveUrpDeferredOpaques(frame, rendered, token, urpList);
             }
-            if (_builtinDeferredScratch.Count > 0)
+            if (builtinList.Count > 0)
             {
-                DrawDeferredGBufferList(_builtinDeferredScratch, frame, rendered, token);
-                ResolveBuiltInGBuffer(frame);
+                DrawDeferredGBufferList(builtinList, frame, rendered, token);
+                ResolveBuiltInGBuffer(frame, builtinList);
             }
-            if (_hdrpDeferredScratch.Count > 0)
+            if (hdrpList.Count > 0)
             {
                 bool prevSsaoReady = frame.HdrpSsaoReady;
                 frame.HdrpSsaoReady = false;
-                DrawDeferredGBufferList(_hdrpDeferredScratch, frame, rendered, token);
+                DrawDeferredGBufferList(hdrpList, frame, rendered, token, isHdrpDeferred: true);
                 frame.HdrpSsaoReady = prevSsaoReady;
                 if (IsHdrpSsaoActive(frame) && !frame.HdrpSsaoReady)
                 {
                     RenderHdrpSsao(frame);
                 }
-                ResolveHdrpGBuffer(frame);
+                ResolveHdrpGBuffer(frame, hdrpList);
             }
         }
 
@@ -69,13 +78,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return (usesOct, !writesBakedGi);
         }
 
-        private void DrawAndResolveUrpDeferredOpaques(SceneFrameContext frame, BitsetReadOnlySet rendered, CancellationToken token)
+        private void DrawAndResolveUrpDeferredOpaques(
+            SceneFrameContext frame,
+            BitsetReadOnlySet rendered,
+            CancellationToken token,
+            List<Scene3DShaderDraw>? urpDeferredOverride = null)
         {
-            var firstKey = ClassifyUrpDeferredMaterial(GetMaterialByKey(_opaqueDeferredScratch[0].MaterialKey));
+            var urpList = urpDeferredOverride ?? _opaqueDeferredScratch;
+            var firstKey = ClassifyUrpDeferredMaterial(GetMaterialByKey(urpList[0].MaterialKey));
             bool mixed = false;
-            for (int i = 1; i < _opaqueDeferredScratch.Count; i++)
+            for (int i = 1; i < urpList.Count; i++)
             {
-                if (ClassifyUrpDeferredMaterial(GetMaterialByKey(_opaqueDeferredScratch[i].MaterialKey)) != firstKey)
+                if (ClassifyUrpDeferredMaterial(GetMaterialByKey(urpList[i].MaterialKey)) != firstKey)
                 {
                     mixed = true;
                     break;
@@ -84,7 +98,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (!mixed)
             {
-                DrawDeferredGBufferList(_opaqueDeferredScratch, frame, rendered, token);
+                DrawDeferredGBufferList(urpList, frame, rendered, token);
                 ResolveUrpGBuffer(frame, firstKey.UsesOctNormals, firstKey.NeedsFallbackIbl);
                 return;
             }
@@ -103,9 +117,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 var targetKey = groups[g];
                 _urpDeferredBatchScratch.Clear();
-                for (int i = 0; i < _opaqueDeferredScratch.Count; i++)
+                for (int i = 0; i < urpList.Count; i++)
                 {
-                    var draw = _opaqueDeferredScratch[i];
+                    var draw = urpList[i];
                     if (ClassifyUrpDeferredMaterial(GetMaterialByKey(draw.MaterialKey)) == targetKey)
                     {
                         _urpDeferredBatchScratch.Add(draw);
@@ -126,9 +140,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             List<Scene3DShaderDraw> deferredOpaques,
             SceneFrameContext frameCtx,
             BitsetReadOnlySet rendered,
-            CancellationToken token)
+            CancellationToken token,
+            bool isHdrpDeferred = false)
         {
-            bool layers = ReferenceEquals(deferredOpaques, _hdrpDeferredScratch) &&
+            bool layers = isHdrpDeferred &&
                 GetMaterialByKey(deferredOpaques[0].MaterialKey).Scene.HdrpSettings is { LightLayers: true };
             EnsureGBufferTargets(frameCtx.Width, frameCtx.Height, layers);
             _device.ClearBindings();

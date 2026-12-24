@@ -29,6 +29,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public Scene3DHdrpExposureMode Mode;
             public Vec3 Eye;
             public Vec3 Forward;
+            public Vec3 LastMainLightDir;
+            public Vec3 LastMainLightColor;
+            public float LastCompensation;
+            public float LastLimitMin;
+            public float LastLimitMax;
+            public float ElapsedAdaptationTime;
             public bool Valid;
         }
 
@@ -332,9 +338,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpExposureLastValue = float.NaN;
             frameCtx.HdrpAutoExposureStateTex = dstState;
 
+            bool lightingChanged = history.Valid
+                && (history.LastMainLightDir != frameCtx.MainLightDirLH
+                    || history.LastMainLightColor != frameCtx.MainLightColorLinear
+                    || history.LastCompensation != exp.Compensation
+                    || history.LastLimitMin != exp.LimitMin
+                    || history.LastLimitMax != exp.LimitMax);
+            if (lightingChanged && !frameCtx.HdrpAutoExposureSnapImmediate)
+            {
+                history.ElapsedAdaptationTime = 0f;
+            }
+
             history.Valid = true;
             history.Mode = exp.Mode;
+            history.ElapsedAdaptationTime = frameCtx.HdrpAutoExposureSnapImmediate
+                ? float.PositiveInfinity
+                : history.ElapsedAdaptationTime + frameCtx.HdrpAutoExposureDeltaTime;
             history.Eye = frameCtx.Eye;
+            history.LastMainLightDir = frameCtx.MainLightDirLH;
+            history.LastMainLightColor = frameCtx.MainLightColorLinear;
+            history.LastCompensation = exp.Compensation;
+            history.LastLimitMin = exp.LimitMin;
+            history.LastLimitMax = exp.LimitMax;
             history.Forward = NormalizeDirectionOrDefault(
                 new Vec3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33),
                 Vec3.UnitZ);

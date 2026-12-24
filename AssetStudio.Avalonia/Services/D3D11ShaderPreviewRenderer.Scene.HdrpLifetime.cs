@@ -116,14 +116,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpDpInitialized = false;
 
             _hdrpDirShadowCached = false;
+            _hdrpDirShadowDynamicHash = 0;
+            _hdrpDirShadowDynamicCount = 0;
             Array.Clear(_hdrpCascadeCache);
             Array.Clear(_hdrpPunctualTileSlots);
             _hdrpShadowCastersScratch.Clear();
+            _hdrpShadowCasterCache = [];
+            _hdrpShadowDirtyIndicesScratch = [];
+            _hdrpShadowDirtyMinsScratch = [];
+            _hdrpShadowDirtyMaxsScratch = [];
             _hdrpShadowLbvhCount = 0;
             _hdrpShadowLbvhHash = 0;
+            ReleaseTexture(_hdrpStaticCascadeShadowAtlas);
+            _hdrpStaticCascadeShadowAtlas = default;
             for (int i = 0; i < _hdrpCascadeCulledIndices.Length; i++)
             {
                 _hdrpCascadeCulledIndices[i].Clear();
+                _hdrpCascadeStaticIndices[i].Clear();
+                _hdrpCascadeDynamicIndices[i].Clear();
             }
             for (int i = 0; i < _hdrpPunctualSphereIndices.Length; i++)
             {
@@ -189,6 +199,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSampler(_hdrpShadowComparisonSampler);
             ReleaseTexture(_hdrpShadowDummyDepth);
             ReleaseTexture(_hdrpCascadeShadowAtlas);
+            ReleaseTexture(_hdrpStaticCascadeShadowAtlas);
             ReleaseTexture(_hdrpPunctualShadowAtlas);
             ReleaseBuffer(_hdrpDirectionalShadowDataBuffer);
             ReleaseBuffer(_hdrpDirectionalShadowDataBuffer104);
@@ -213,6 +224,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseGraphicsPipeline(_hdrpShadowTileClearPipeline);
             _hdrpShadowTileClearPipeline = default;
             _hdrpCascadeShadowAtlas = default;
+            _hdrpStaticCascadeShadowAtlas = default;
             _hdrpCascadeAtlasWidth = 0;
             _hdrpCascadeAtlasHeight = 0;
             _hdrpPunctualShadowAtlas = default;
@@ -229,14 +241,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpShadowDatas240Version = -1;
             _hdrpShadowBaseInitialized = false;
             _hdrpDirShadowCached = false;
+            _hdrpDirShadowDynamicHash = 0;
+            _hdrpDirShadowDynamicCount = 0;
             Array.Clear(_hdrpCascadeCache);
             Array.Clear(_hdrpPunctualTileSlots);
             _hdrpShadowCastersScratch.Clear();
+            _hdrpShadowCasterCache = [];
+            _hdrpShadowDirtyIndicesScratch = [];
+            _hdrpShadowDirtyMinsScratch = [];
+            _hdrpShadowDirtyMaxsScratch = [];
             _hdrpShadowLbvhCount = 0;
             _hdrpShadowLbvhHash = 0;
             for (int i = 0; i < _hdrpCascadeCulledIndices.Length; i++)
             {
                 _hdrpCascadeCulledIndices[i].Clear();
+                _hdrpCascadeStaticIndices[i].Clear();
+                _hdrpCascadeDynamicIndices[i].Clear();
             }
             for (int i = 0; i < _hdrpPunctualSphereIndices.Length; i++)
             {

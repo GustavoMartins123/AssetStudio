@@ -168,7 +168,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly int[] _chunkBatchCounts = new int[CbRingChunkMaxDraws];
         private readonly DrawContext[] _chunkDrawContexts = new DrawContext[CbRingChunkMaxDraws];
         private readonly DrawMatrixCache[] _chunkMatrixCaches = new DrawMatrixCache[CbRingChunkMaxDraws];
-        private readonly DrawMatrixCache[] _instancedBatchMatrixScratch = new DrawMatrixCache[512];
+        private DrawMatrixCache[] _instancedBatchMatrixScratch = new DrawMatrixCache[512];
         private readonly byte[] _instancedCompileScratch = new byte[CbRingMaxSliceBytes];
         private byte[]? _instancedFallbackPackScratch;
         private readonly Dictionary<ShaderPreviewStage, ShaderPreviewStage> _expandedInstancedStages = new(ReferenceEqualityComparer.Instance);
@@ -179,8 +179,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly ShadowCasterCb[] _chunkShadowCbs = new ShadowCasterCb[CbRingChunkMaxDraws];
         private CbRingSlice[] _chunkSlices = new CbRingSlice[CbRingChunkMaxDraws * 4];
         private int _chunkSliceCount;
-        private readonly SharedPerDrawBufferEntry?[] _packSeenShared = new SharedPerDrawBufferEntry?[16];
-        private readonly CbRingSlice[] _packSeenSlices = new CbRingSlice[16];
+        private SharedPerDrawBufferEntry?[] _packSeenShared = new SharedPerDrawBufferEntry?[16];
+        private CbRingSlice[] _packSeenSlices = new CbRingSlice[16];
 
         private readonly Dictionary<LegacyShaderPreviewPass, SceneGpuPass> _passes = new();
         private readonly Dictionary<PipelineCacheKey, GpuGraphicsPipelineHandle> _pipelines = new();
@@ -523,12 +523,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastFrameVolumetricFogUsedCompute = false;
             LastFrameSsrActive = false;
             LastFrameApvActive = false;
+            HasUnconvergedTemporalState = false;
 
             using (BeginFrameResidencyScope())
             {
                 if (!options.UnifiedMode)
                 {
                     InvalidateGpuOcclusionHistory();
+                    InvalidateUnifiedDrawListCache();
                     return RenderLegacyOverlay(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
                 }
 

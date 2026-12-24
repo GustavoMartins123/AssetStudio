@@ -20,7 +20,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private const int GpuCullInitialBatchCapacity = 256;
         private const int GpuCullInitialInstanceCapacity = 1024;
         private const int GpuCullInitialUnityCbPoolBytes = 256 * 1024;
-        private const int GpuCullMaxChunkDraws = 2048;
         private const float GpuCullHiZDepthBias = 1e-4f;
 
         private enum GpuCullBatchKind : byte
@@ -272,6 +271,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int fbObjAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
             int fbBatchAlignedBytes = AlignCbRingSize(FallbackIndirectBatchCb.SizeInBytes);
             bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
+            int chunkIndex = 0;
 
             while (cursor < totalCount)
             {
@@ -290,8 +290,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 int chunkMdiGroupCount = 0;
                 int chunkMdiOutCmds = 0;
 
-                // 1. Collect a chunk of batches fitting inside the CB ring buffer.
-                while (cursor < totalCount && batchCount < GpuCullMaxChunkDraws)
+                // Collect all batches fitting inside the CB ring buffer without a fixed per-chunk draw ceiling.
+                while (cursor < totalCount)
                 {
                     ref readonly var item = ref span[cursor];
                     if ((depthOnly || isBuiltInDepthPrePass) && item.IsFallbackPbr)
@@ -631,7 +631,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             ref readonly var d = ref span[cursor + b];
                             ComputeConservativeDrawAabb(in d, out var minW, out var maxW);
-                            uint instFlags = ResolveGpuCullInstanceFlags(in d, material, depthOnly || isBuiltInDepthPrePass);
+                            ref readonly var dMesh = ref GetMeshByKey(d.MeshKey);
+                            uint instFlags = ResolveGpuCullInstanceFlags(in d, material, in dMesh, depthOnly || isBuiltInDepthPrePass);
                             _cpuCullInstances[instanceCount + b] = new GpuCullInstanceInput
                             {
                                 AabbMin = minW,
@@ -780,7 +781,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // 3. Ensure GPU culling buffers and upload chunk descriptors + initial indirect arguments.
+                // Ensure GPU culling buffers (distinct slice set per chunk so multi-chunk scenes never overwrite in-flight buffers).
+                bool swappedChunkBuffers = chunkIndex > 0;
+                if (swappedChunkBuffers)
+                {
+                    SwapIntoGpuCullChunkSet(chunkIndex - 1);
+                }
+                try
+                {
                 EnsureGpuCullBufferCapacities(
                     instanceCount,
                     batchCount,
@@ -813,18 +821,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int b = 0; b < batchCount; b++)
                 {
                     ref readonly var rec = ref _cpuBatchRecords[b];
-                    uint idxCount = rec.Skipped ? 0u : checked((uint)GetMeshByKey(span[rec.FirstItemIndex].MeshKey).Count);
+                    uint idxCount = 0u;
+                    uint startIdx = 0u;
+                    if (!rec.Skipped)
+                    {
+                        ref readonly var initMesh = ref GetMeshByKey(span[rec.FirstItemIndex].MeshKey);
+                        idxCount = checked((uint)initMesh.Count);
+                        startIdx = checked((uint)ResolveDrawStartIndex(in initMesh));
+                    }
                     int o0 = b * 5;
                     _cpuIndirectInitArgs[o0] = idxCount;
                     _cpuIndirectInitArgs[o0 + 1] = 0u;
-                    _cpuIndirectInitArgs[o0 + 2] = 0u;
+                    _cpuIndirectInitArgs[o0 + 2] = startIdx;
                     _cpuIndirectInitArgs[o0 + 3] = 0u;
                     _cpuIndirectInitArgs[o0 + 4] = 0u;
 
                     int o1 = rescueBaseUInt + o0;
                     _cpuIndirectInitArgs[o1] = idxCount;
                     _cpuIndirectInitArgs[o1 + 1] = 0u;
-                    _cpuIndirectInitArgs[o1 + 2] = 0u;
+                    _cpuIndirectInitArgs[o1 + 2] = startIdx;
                     _cpuIndirectInitArgs[o1 + 3] = 0u;
                     _cpuIndirectInitArgs[o1 + 4] = 0u;
                 }
@@ -952,6 +967,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         token);
                     _frameDirtyDepthSinceHiZ = true;
                 }
+                }
+                finally
+                {
+                    if (swappedChunkBuffers)
+                    {
+                        RestorePrimaryGpuCullChunkSet(chunkIndex - 1);
+                    }
+                }
+                chunkIndex++;
             }
         }
     }

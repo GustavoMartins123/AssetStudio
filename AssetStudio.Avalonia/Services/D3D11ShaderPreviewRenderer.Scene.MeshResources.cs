@@ -174,6 +174,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _denseMeshOccupied[slot] = false;
             _freeMeshSlots.Push(slot);
             _meshCount--;
+            _shadowResourceRevision++;
             return true;
         }
 

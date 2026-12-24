@@ -139,6 +139,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool HasHdrpLitDraws;
             public bool HasHdrpLitLightTiles;
             public bool InstanceByMaterial;
+            public bool MultiplePbrMeshes;
             public bool HdrpLitScreenActive;
             public bool HdrpLitSsr;
             public bool HdrpSubsurfaceActive;

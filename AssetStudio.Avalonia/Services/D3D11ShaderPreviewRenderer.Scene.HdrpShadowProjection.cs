@@ -27,8 +27,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float normalBias,
             float slopeBias,
             int casterCount,
-            ulong allCastersHash,
-            bool anyAnimatedCaster,
             CancellationToken token)
         {
             BuildHdrpLightBasis(lightForwardLH, out var xAxis, out var yAxis, out var zAxis);
@@ -80,8 +78,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var dirToLight = zAxis;
             const float lightNear = 0.5f;
 
-            // 1. Determine per-cascade cache hits and LBVH-cull dirty cascades on CPU.
-            int dirtyCount = 0;
+            // Determine per-cascade static cache hits and LBVH-cull dirty cascades on CPU.
+            const ulong fnvPrime = 1099511628211UL;
+            int staticDirtyCount = 0;
+            bool anyDynamicOverlayNeeded = false;
+            bool anyCascadeHasDynamic = false;
             for (int c = 0; c < cascadeCount; c++)
             {
                 token.ThrowIfCancellationRequested();
@@ -108,32 +109,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpCascadeCyScratch[c] = cy;
                 _hdrpCascadeHalfExtentScratch[c] = halfExtent;
                 _hdrpCascadeTexelSizeScratch[c] = worldTexelSize;
-
-                ref readonly var cached = ref _hdrpCascadeCache[c];
-                bool cascadeHit = !ForceDisableShadowCache
-                    && cached.Valid
-                    && cached.LightForwardLH == lightForwardLH
-                    && cached.TileSize == tileSize
-                    && cached.SlopeBias == slopeBias
-                    && cached.HalfExtent == halfExtent
-                    && cached.Cx == cx
-                    && cached.Cy == cy
-                    && cached.CastersHash == allCastersHash
-                    && cached.CasterCount == casterCount
-                    && (!cached.AnyAnimated || cached.LastTime == frameCtx.Time)
-                    && sphereMinZ >= cached.FarWorldZ
-                    && MathF.Min(MathF.Max(sphereMaxZ, cached.RawCasterMaxZ), maxNearPullback) <= cached.NearWorldZ;
-
-                if (cascadeHit)
-                {
-                    _hdrpCascadeCacheHitScratch[c] = true;
-                    _hdrpCascadeOriginScratch[c] = cached.OriginWS;
-                    _hdrpCascadeOrthoRevScratch[c] = cached.OrthoRev;
-                    continue;
-                }
-
-                _hdrpCascadeCacheHitScratch[c] = false;
-                dirtyCount++;
 
                 float farWorldZ = sphereMinZ - zPad;
                 var culledIndices = _hdrpCascadeCulledIndices[c];
@@ -205,6 +180,75 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
+                var staticIndices = _hdrpCascadeStaticIndices[c];
+                var dynamicIndices = _hdrpCascadeDynamicIndices[c];
+                staticIndices.Clear();
+                dynamicIndices.Clear();
+                ulong staticHash = 14695981039346656037UL;
+                ulong dynamicHash = 14695981039346656037UL;
+                for (int k = 0; k < culledIndices.Count; k++)
+                {
+                    int idx = culledIndices[k];
+                    ulong h = _hdrpShadowCasterCache[idx].Hash;
+                    if (_hdrpCasterBoundsScratch[idx].IsAnimated)
+                    {
+                        dynamicIndices.Add(idx);
+                        dynamicHash = (dynamicHash ^ h) * fnvPrime;
+                    }
+                    else
+                    {
+                        staticIndices.Add(idx);
+                        staticHash = (staticHash ^ h) * fnvPrime;
+                    }
+                }
+                _hdrpCascadeStaticHashScratch[c] = staticHash;
+                _hdrpCascadeDynamicHashScratch[c] = dynamicHash;
+                if (dynamicIndices.Count > 0)
+                {
+                    anyCascadeHasDynamic = true;
+                }
+
+                ref readonly var cached = ref _hdrpCascadeCache[c];
+                bool staticHit = !ForceDisableShadowCache
+                    && cached.Valid
+                    && cached.LightForwardLH == lightForwardLH
+                    && cached.TileSize == tileSize
+                    && cached.SlopeBias == slopeBias
+                    && cached.HalfExtent == halfExtent
+                    && cached.Cx == cx
+                    && cached.Cy == cy
+                    && cached.StaticCastersHash == staticHash
+                    && cached.StaticCasterCount == staticIndices.Count
+                    && sphereMinZ >= cached.FarWorldZ
+                    && MathF.Min(MathF.Max(sphereMaxZ, cached.RawCasterMaxZ), maxNearPullback) <= cached.NearWorldZ;
+
+                if (staticHit && ((dynamicIndices.Count == 0 && cached.DynamicCasterCount == 0)
+                    || (cached.DynamicCasterCount == dynamicIndices.Count
+                        && cached.DynamicCastersHash == dynamicHash
+                        && cached.LastTime == frameCtx.Time)))
+                {
+                    _hdrpCascadeCacheHitScratch[c] = true;
+                    _hdrpCascadeDynamicOnlyScratch[c] = false;
+                    _hdrpCascadeOriginScratch[c] = cached.OriginWS;
+                    _hdrpCascadeOrthoRevScratch[c] = cached.OrthoRev;
+                    continue;
+                }
+
+                if (staticHit && _hdrpStaticCascadeShadowAtlas.IsValid && cached.HasStaticBackup)
+                {
+                    _hdrpCascadeCacheHitScratch[c] = false;
+                    _hdrpCascadeDynamicOnlyScratch[c] = true;
+                    _hdrpCascadeOriginScratch[c] = cached.OriginWS;
+                    _hdrpCascadeOrthoRevScratch[c] = cached.OrthoRev;
+                    _hdrpCascadeLightFarScratch[c] = cached.NearWorldZ - cached.FarWorldZ + lightNear;
+                    anyDynamicOverlayNeeded = true;
+                    continue;
+                }
+
+                _hdrpCascadeCacheHitScratch[c] = false;
+                _hdrpCascadeDynamicOnlyScratch[c] = false;
+                staticDirtyCount++;
+
                 float nearWorldZ = MathF.Min(casterMaxZ + zPad, maxNearPullback);
                 float zSpan = MathF.Max(nearWorldZ - farWorldZ, 2f);
                 float lightFar = lightNear + zSpan;
@@ -220,14 +264,137 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpCascadeOrthoRevScratch[c] = orthoRev;
             }
 
-            // 2. Clear only dirty cascade tiles (or whole atlas when all cascades are dirty) and render casters.
-            if (dirtyCount > 0)
+            // Ensure every cascade is backed up in _hdrpStaticCascadeShadowAtlas before copying it over _hdrpCascadeShadowAtlas.
+            bool needStaticBackup = anyCascadeHasDynamic || anyDynamicOverlayNeeded;
+            bool missingStaticBackup = false;
+            if (needStaticBackup && _hdrpStaticCascadeShadowAtlas.IsValid)
+            {
+                for (int c = 0; c < cascadeCount; c++)
+                {
+                    if ((_hdrpCascadeCacheHitScratch[c] || _hdrpCascadeDynamicOnlyScratch[c]) && !_hdrpCascadeCache[c].HasStaticBackup)
+                    {
+                        missingStaticBackup = true;
+                        break;
+                    }
+                }
+            }
+            if (needStaticBackup && (!_hdrpStaticCascadeShadowAtlas.IsValid || missingStaticBackup))
+            {
+                EnsureHdrpStaticCascadeShadowAtlas();
+                staticDirtyCount = 0;
+                for (int c = 0; c < cascadeCount; c++)
+                {
+                    if (_hdrpCascadeCacheHitScratch[c] || _hdrpCascadeDynamicOnlyScratch[c])
+                    {
+                        if (!missingStaticBackup || !_hdrpCascadeCache[c].HasStaticBackup)
+                        {
+                            _hdrpCascadeCacheHitScratch[c] = false;
+                            _hdrpCascadeDynamicOnlyScratch[c] = false;
+                            var sCenter = new Vec3(sphereCascades[c].X, sphereCascades[c].Y, sphereCascades[c].Z);
+                            float sRadius = MathF.Sqrt(sphereCascades[c].W);
+                            if (!_hdrpCascadeCache[c].Valid)
+                            {
+                                float sphereCenterZ = Vec3.Dot(sCenter + frameCtx.Eye, zAxis);
+                                float zPad = MathF.Max(sRadius * 0.25f, 4f);
+                                float nearWorldZ = sphereCenterZ + sRadius + zPad;
+                                _hdrpCascadeFarZScratch[c] = sphereCenterZ - sRadius - zPad;
+                                _hdrpCascadeNearZScratch[c] = nearWorldZ;
+                                _hdrpCascadeLightFarScratch[c] = lightNear + MathF.Max(nearWorldZ - _hdrpCascadeFarZScratch[c], 2f);
+                                _hdrpCascadeOriginScratch[c] = xAxis * _hdrpCascadeCxScratch[c] + yAxis * _hdrpCascadeCyScratch[c] + zAxis * (nearWorldZ + lightNear);
+                                _hdrpCascadeOrthoRevScratch[c] = ConvertProjectionToReversedZ(Mat4.CreateOrthographic(2f * _hdrpCascadeHalfExtentScratch[c], 2f * _hdrpCascadeHalfExtentScratch[c], lightNear, _hdrpCascadeLightFarScratch[c]));
+                            }
+                            else
+                            {
+                                _hdrpCascadeRawMaxZScratch[c] = _hdrpCascadeCache[c].RawCasterMaxZ;
+                                _hdrpCascadeNearZScratch[c] = _hdrpCascadeCache[c].NearWorldZ;
+                                _hdrpCascadeFarZScratch[c] = _hdrpCascadeCache[c].FarWorldZ;
+                                _hdrpCascadeLightFarScratch[c] = lightNear + MathF.Max(_hdrpCascadeNearZScratch[c] - _hdrpCascadeFarZScratch[c], 2f);
+                            }
+                            staticDirtyCount++;
+                        }
+                        continue;
+                    }
+                    staticDirtyCount++;
+                }
+            }
+
+            // Clear and render static-dirty cascades (into backup atlas when dynamic overlays exist), then overlay dynamic casters.
+            if (staticDirtyCount > 0 || anyDynamicOverlayNeeded)
             {
                 _device.ClearBindings();
-                bool clearWholeAtlas = dirtyCount == cascadeCount;
-                if (clearWholeAtlas)
+                bool useStaticBackup = needStaticBackup && _hdrpStaticCascadeShadowAtlas.IsValid;
+                if (staticDirtyCount > 0)
                 {
-                    _device.ClearDepth(_hdrpCascadeShadowAtlas, 0f, clearStencil: false);
+                    var staticTarget = useStaticBackup ? _hdrpStaticCascadeShadowAtlas : _hdrpCascadeShadowAtlas;
+                    bool clearWholeAtlas = staticDirtyCount == cascadeCount;
+                    if (clearWholeAtlas)
+                    {
+                        _device.ClearDepth(staticTarget, 0f, clearStencil: false);
+                    }
+
+                    for (int c = 0; c < cascadeCount; c++)
+                    {
+                        if (_hdrpCascadeCacheHitScratch[c] || _hdrpCascadeDynamicOnlyScratch[c])
+                        {
+                            continue;
+                        }
+
+                        int col = c & 1;
+                        int row = c >> 1;
+                        int vpX = col * tileSize;
+                        int vpY = row * tileSize;
+
+                        if (!clearWholeAtlas)
+                        {
+                            ClearHdrpShadowAtlasTile(staticTarget, vpX, vpY, tileSize);
+                        }
+
+                        var renderList = useStaticBackup ? _hdrpCascadeStaticIndices[c] : _hdrpCascadeCulledIndices[c];
+                        RenderHdrpShadowTile(
+                            staticTarget,
+                            vpX,
+                            vpY,
+                            tileSize,
+                            in lightViewPureRot,
+                            in _hdrpCascadeOrthoRevScratch[c],
+                            _hdrpCascadeOriginScratch[c],
+                            lightNear,
+                            _hdrpCascadeLightFarScratch[c],
+                            dirToLight,
+                            slopeBias,
+                            frameCtx,
+                            renderList,
+                            token);
+                    }
+                }
+
+                if (useStaticBackup)
+                {
+                    _device.CopySubresource(_hdrpStaticCascadeShadowAtlas, 0, 0, _hdrpCascadeShadowAtlas, 0, 0);
+                    for (int c = 0; c < cascadeCount; c++)
+                    {
+                        if (_hdrpCascadeDynamicIndices[c].Count == 0)
+                        {
+                            continue;
+                        }
+                        int col = c & 1;
+                        int row = c >> 1;
+                        RenderHdrpShadowTile(
+                            _hdrpCascadeShadowAtlas,
+                            col * tileSize,
+                            row * tileSize,
+                            tileSize,
+                            in lightViewPureRot,
+                            in _hdrpCascadeOrthoRevScratch[c],
+                            _hdrpCascadeOriginScratch[c],
+                            lightNear,
+                            _hdrpCascadeLightFarScratch[c],
+                            dirToLight,
+                            slopeBias,
+                            frameCtx,
+                            _hdrpCascadeDynamicIndices[c],
+                            token);
+                    }
                 }
 
                 for (int c = 0; c < cascadeCount; c++)
@@ -236,33 +403,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         continue;
                     }
-
-                    int col = c & 1;
-                    int row = c >> 1;
-                    int vpX = col * tileSize;
-                    int vpY = row * tileSize;
-
-                    if (!clearWholeAtlas)
-                    {
-                        ClearHdrpShadowAtlasTile(_hdrpCascadeShadowAtlas, vpX, vpY, tileSize);
-                    }
-
-                    RenderHdrpShadowTile(
-                        _hdrpCascadeShadowAtlas,
-                        vpX,
-                        vpY,
-                        tileSize,
-                        in lightViewPureRot,
-                        in _hdrpCascadeOrthoRevScratch[c],
-                        _hdrpCascadeOriginScratch[c],
-                        lightNear,
-                        _hdrpCascadeLightFarScratch[c],
-                        dirToLight,
-                        slopeBias,
-                        frameCtx,
-                        _hdrpCascadeCulledIndices[c],
-                        token);
-
+                    bool wasDynamicOnly = _hdrpCascadeDynamicOnlyScratch[c];
                     _hdrpCascadeCache[c] = ForceDisableShadowCache
                         ? default
                         : new HdrpCascadeCacheEntry
@@ -274,14 +415,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             HalfExtent = _hdrpCascadeHalfExtentScratch[c],
                             Cx = _hdrpCascadeCxScratch[c],
                             Cy = _hdrpCascadeCyScratch[c],
-                            RawCasterMaxZ = _hdrpCascadeRawMaxZScratch[c],
-                            NearWorldZ = _hdrpCascadeNearZScratch[c],
-                            FarWorldZ = _hdrpCascadeFarZScratch[c],
+                            RawCasterMaxZ = wasDynamicOnly ? _hdrpCascadeCache[c].RawCasterMaxZ : _hdrpCascadeRawMaxZScratch[c],
+                            NearWorldZ = wasDynamicOnly ? _hdrpCascadeCache[c].NearWorldZ : _hdrpCascadeNearZScratch[c],
+                            FarWorldZ = wasDynamicOnly ? _hdrpCascadeCache[c].FarWorldZ : _hdrpCascadeFarZScratch[c],
                             OriginWS = _hdrpCascadeOriginScratch[c],
                             OrthoRev = _hdrpCascadeOrthoRevScratch[c],
-                            CastersHash = allCastersHash,
-                            CasterCount = casterCount,
-                            AnyAnimated = anyAnimatedCaster,
+                            StaticCastersHash = _hdrpCascadeStaticHashScratch[c],
+                            StaticCasterCount = _hdrpCascadeStaticIndices[c].Count,
+                            DynamicCastersHash = _hdrpCascadeDynamicHashScratch[c],
+                            DynamicCasterCount = _hdrpCascadeDynamicIndices[c].Count,
+                            HasStaticBackup = useStaticBackup,
                             LastTime = frameCtx.Time
                         };
                     LastFrameHdrpShadowCascadeRedraws++;

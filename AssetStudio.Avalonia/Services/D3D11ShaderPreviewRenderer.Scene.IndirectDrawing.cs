@@ -567,33 +567,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (cb.HasInstancedDynamicArrays || cb.InstanceCountSlot.HasValue)
                 {
                     var slice = _cpuUnityCbSlices[unitySliceCursor++];
-                    _device.SetConstantBufferRange(kind, cb.Slot, _cullUnityDefaultCbPool, unityCbByteBase + slice.ByteOffset, slice.ByteSize);
-                    InvalidateBindStateCbSlot(kind, cb.Slot, ref bindState);
+                    SetConstantBufferRangeTracked(ref bindState, trackBindState: true, kind, cb.Slot, _cullUnityDefaultCbPool, unityCbByteBase + slice.ByteOffset, slice.ByteSize);
                 }
                 else if (CanUseCbRingForBuffer(cb))
                 {
                     var slice = _chunkSlices[ringSliceCursor++];
-                    _device.SetConstantBufferRange(kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
-                    InvalidateBindStateCbSlot(kind, cb.Slot, ref bindState);
+                    SetConstantBufferRangeTracked(ref bindState, trackBindState: true, kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
                 }
                 else
                 {
                     UpdateSinglePerDrawBufferCore(cb, kind, ref firstCache, view, projection, rebindSlot: _device.BackendKind == ShaderPreviewBackendKind.OpenGL,
                         frameCtx, ref firstDrawCtx, isLinear, ref bindState, trackBindState: true, drawSeq);
                 }
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void InvalidateBindStateCbSlot(ShaderPreviewProgramKind kind, int slot, ref PassBindState bindState)
-        {
-            if (kind == ShaderPreviewProgramKind.Vertex && (uint)slot < 16u)
-            {
-                bindState.LastVsCbIds[slot] = -1;
-            }
-            else if (kind == ShaderPreviewProgramKind.Pixel && (uint)slot < 16u)
-            {
-                bindState.LastPsCbIds[slot] = -1;
             }
         }
     }

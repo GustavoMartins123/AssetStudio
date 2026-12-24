@@ -383,7 +383,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool allowInstancing = UsesInstancedDrawing && !unifiedTransparentPass;
             var vkDevice = _device as VulkanPreviewDevice;
             bool useVulkanMdi = !unifiedTransparentPass && vkDevice != null && UsesVulkanMdi;
-            bool useVulkanBindless = useVulkanMdi && !frameCtx.InstanceByMaterial && UsesVulkanBindlessMdi;
+            bool useVulkanBindless = useVulkanMdi && !(frameCtx.InstanceByMaterial && !frameCtx.MultiplePbrMeshes) && UsesVulkanBindlessMdi;
             bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
             bool vkBindlessBound = false;
             if (useVulkanBindless)
@@ -442,9 +442,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (item.IsFallbackPbr)
                     {
                         var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
-                        if (useVulkanMdi && !frameCtx.InstanceByMaterial)
+                        ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
+                        bool preferInstancingForBatch = frameCtx.InstanceByMaterial && (!frameCtx.MultiplePbrMeshes || firstMesh.SharedBuffers == null);
+                        if (useVulkanMdi && !preferInstancingForBatch)
                         {
-                            ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
                             var firstLayout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
                             var firstSampler = fbMat.MaterialSampler.IsValid ? fbMat.MaterialSampler : _fallbackLinearWrapSampler;
                             var firstSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;

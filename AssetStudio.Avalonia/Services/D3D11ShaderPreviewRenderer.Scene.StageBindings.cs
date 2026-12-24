@@ -21,10 +21,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        internal readonly record struct BoundCbSlot(int BufferId, int ByteOffset, int ByteSize);
+
         [InlineArray(16)]
         private struct BoundCbSlots
         {
-            private int _element0;
+            private BoundCbSlot _element0;
         }
 
         private enum PerDrawMatrixKind : byte

@@ -107,6 +107,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 UsesStencil = passes.Any(static p => p.Operation.Pass.State.Stencil != null)
                     || (forwardAddPass?.Operation.Pass.State.Stencil != null);
                 SmoothnessEstimate = ResolveMaterialSmoothnessEstimate(scene);
+                DecalMeshDepthBias = scene.Values.GetValueOrDefault("_DecalMeshDepthBias").X;
+                DecalMeshViewBias = scene.Values.GetValueOrDefault("_DecalMeshViewBias").X;
+                DrawOrder = scene.Values.GetValueOrDefault("_DrawOrder").X;
                 RequiresHeightFogController = DetectRequiresHeightFogController(scene, passes);
                 IsUnconfiguredVolumetricFogProxy = DetectUnconfiguredVolumetricFogProxy(scene, passes, transparent, PrimaryCull);
             }
@@ -194,6 +197,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool PrimaryTwoSided { get; }
             public bool UsesStencil { get; }
             public float SmoothnessEstimate { get; }
+            public float DecalMeshDepthBias { get; }
+            public float DecalMeshViewBias { get; }
+            public float DrawOrder { get; }
             public CompiledPass[] Passes { get; }
             public CompiledPass? ShadowCasterPass { get; }
             public Dictionary<string, NumericsVector4>? ShadowCasterFrameValues { get; }
@@ -356,6 +362,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _denseMaterials[slot] = null;
             _freeMaterialSlots.Push(slot);
             _materialCount--;
+            _shadowResourceRevision++;
             return true;
         }
 

@@ -390,25 +390,58 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
             {
-                int id = handle.Id;
+                var binding = new BoundCbSlot(handle.Id, -1, -1);
                 if (kind == ShaderPreviewProgramKind.Vertex && (uint)slot < 16u)
                 {
-                    if (!forceRebind && bindState.LastVsCbIds[slot] == id)
+                    if (!forceRebind && bindState.LastVsCbIds[slot] == binding)
                     {
                         return;
                     }
-                    bindState.LastVsCbIds[slot] = id;
+                    bindState.LastVsCbIds[slot] = binding;
                 }
                 else if (kind == ShaderPreviewProgramKind.Pixel && (uint)slot < 16u)
                 {
-                    if (!forceRebind && bindState.LastPsCbIds[slot] == id)
+                    if (!forceRebind && bindState.LastPsCbIds[slot] == binding)
                     {
                         return;
                     }
-                    bindState.LastPsCbIds[slot] = id;
+                    bindState.LastPsCbIds[slot] = binding;
                 }
             }
             _device.SetConstantBuffer(kind, slot, handle);
+        }
+
+        private void SetConstantBufferRangeTracked(
+            ref PassBindState bindState,
+            bool trackBindState,
+            ShaderPreviewProgramKind kind,
+            int slot,
+            GpuBufferHandle handle,
+            int byteOffset,
+            int byteSize,
+            bool forceRebind = false)
+        {
+            if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
+            {
+                var binding = new BoundCbSlot(handle.Id, byteOffset, byteSize);
+                if (kind == ShaderPreviewProgramKind.Vertex && (uint)slot < 16u)
+                {
+                    if (!forceRebind && bindState.LastVsCbIds[slot] == binding)
+                    {
+                        return;
+                    }
+                    bindState.LastVsCbIds[slot] = binding;
+                }
+                else if (kind == ShaderPreviewProgramKind.Pixel && (uint)slot < 16u)
+                {
+                    if (!forceRebind && bindState.LastPsCbIds[slot] == binding)
+                    {
+                        return;
+                    }
+                    bindState.LastPsCbIds[slot] = binding;
+                }
+            }
+            _device.SetConstantBufferRange(kind, slot, handle, byteOffset, byteSize);
         }
 
         private void PackConstantBufferForFrame(

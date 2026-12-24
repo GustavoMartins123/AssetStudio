@@ -48,13 +48,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 int cap = Math.Max(64, (int)BitOperations.RoundUpToPowerOf2((uint)casterCount));
                 _dirShadowMinsScratch = new NumericsVector3[cap];
                 _dirShadowMaxsScratch = new NumericsVector3[cap];
+                Array.Resize(ref _dirShadowCasterCache, cap);
+                _dirShadowDirtyIndicesScratch = new int[cap];
+                _dirShadowDirtyMinsScratch = new NumericsVector3[cap];
+                _dirShadowDirtyMaxsScratch = new NumericsVector3[cap];
             }
 
-            // Compute per-caster world AABBs, union bounds, and deterministic caster-set hash.
+            // Compute per-caster world AABBs, union bounds, and cached deterministic hashes without re-hashing unchanged matrices.
+            const ulong fnvPrime = 1099511628211UL;
             var castersSpan = CollectionsMarshal.AsSpan(_shadowCastersScratch);
             var castersMin = new NumericsVector3(float.PositiveInfinity);
             var castersMax = new NumericsVector3(float.NegativeInfinity);
             ulong allCastersHash = 14695981039346656037UL;
+            bool structuralChange = _dirShadowLbvhCount != casterCount;
+            int dirtyBoundsCount = 0;
             for (int i = 0; i < casterCount; i++)
             {
                 ref readonly var item = ref castersSpan[i];
@@ -62,12 +69,79 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     rendered.Add(item.ItemIndex);
                 }
-                ComputeDrawWorldAabb(in item, out var minW, out var maxW);
+
+                ulong matRev;
+                bool isAnimated = false;
+                if (item.IsFallbackPbr)
+                {
+                    matRev = GetFallbackMaterialByKey(item.MaterialKey).ShadowRevision;
+                }
+                else
+                {
+                    var mat = GetMaterialByKey(item.MaterialKey);
+                    matRev = mat.ShadowRevision;
+                    isAnimated = mat.Scene.IsAnimated;
+                }
+                ulong meshRev = GetMeshByKey(item.MeshKey).ShadowRevision;
+
+                NumericsVector3 minW;
+                NumericsVector3 maxW;
+                ulong itemHash;
+                if (!structuralChange)
+                {
+                    ref var prev = ref _dirShadowCasterCache[i];
+                    if (prev.ItemIndex == item.ItemIndex
+                        && prev.MaterialKey == item.MaterialKey
+                        && prev.MeshKey == item.MeshKey
+                        && prev.IsFallbackPbr == item.IsFallbackPbr
+                        && prev.MaterialRevision == matRev
+                        && prev.MeshRevision == meshRev
+                        && prev.CastShadows == item.CastShadows
+                        && prev.WorldUnity == item.WorldUnity
+                        && prev.WorldCenterUnity == item.WorldCenterUnity
+                        && prev.WorldBoundsExtentUnity == item.WorldBoundsExtentUnity)
+                    {
+                        minW = prev.MinW;
+                        maxW = prev.MaxW;
+                        itemHash = prev.Hash;
+                        isAnimated = prev.IsAnimated;
+                    }
+                    else
+                    {
+                        if (prev.ItemIndex != item.ItemIndex)
+                        {
+                            structuralChange = true;
+                        }
+                        ComputeDrawWorldAabb(in item, out minW, out maxW);
+                        itemHash = HashShadowCaster(14695981039346656037UL, in item);
+                        if (minW != prev.MinW || maxW != prev.MaxW)
+                        {
+                            _dirShadowDirtyIndicesScratch[dirtyBoundsCount] = i;
+                            _dirShadowDirtyMinsScratch[dirtyBoundsCount] = minW;
+                            _dirShadowDirtyMaxsScratch[dirtyBoundsCount] = maxW;
+                            dirtyBoundsCount++;
+                        }
+                        prev = new CachedShadowCasterState(
+                            item.ItemIndex, matRev, meshRev, item.CastShadows, isAnimated,
+                            item.IsFallbackPbr, item.MaterialKey, item.MeshKey, item.WorldUnity,
+                            item.WorldCenterUnity, item.WorldBoundsExtentUnity, minW, maxW, itemHash);
+                    }
+                }
+                else
+                {
+                    ComputeDrawWorldAabb(in item, out minW, out maxW);
+                    itemHash = HashShadowCaster(14695981039346656037UL, in item);
+                    _dirShadowCasterCache[i] = new CachedShadowCasterState(
+                        item.ItemIndex, matRev, meshRev, item.CastShadows, isAnimated,
+                        item.IsFallbackPbr, item.MaterialKey, item.MeshKey, item.WorldUnity,
+                        item.WorldCenterUnity, item.WorldBoundsExtentUnity, minW, maxW, itemHash);
+                }
+
                 _dirShadowMinsScratch[i] = minW;
                 _dirShadowMaxsScratch[i] = maxW;
                 castersMin = NumericsVector3.Min(castersMin, minW);
                 castersMax = NumericsVector3.Max(castersMax, maxW);
-                allCastersHash = HashShadowCaster(allCastersHash, in item);
+                allCastersHash = (allCastersHash ^ itemHash) * fnvPrime;
             }
 
             if (casterCount == 0 && hasWalkCaster)
@@ -163,7 +237,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 fadeScale,
                 fadeBias);
 
-            // Cull casters intersecting the directional orthographic frustum via flat LBVH (rebuild only on caster-set change).
+            // Cull casters intersecting the directional orthographic frustum via flat LBVH, refitting dirty slots when possible.
             _dirShadowCulledIndices.Clear();
             if (ForceBruteForceShadowCulling)
             {
@@ -174,14 +248,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             else
             {
-                if (_dirShadowLbvhCount != casterCount || _dirShadowLbvhHash != allCastersHash)
+                bool needsRebuild = structuralChange || _dirShadowLbvhCount != casterCount || dirtyBoundsCount > casterCount / 2;
+                if (!needsRebuild && dirtyBoundsCount > 0)
+                {
+                    needsRebuild = !_dirShadowLbvh.RefitDirtySlots(
+                        _dirShadowDirtyIndicesScratch.AsSpan(0, dirtyBoundsCount),
+                        _dirShadowDirtyMinsScratch.AsSpan(0, dirtyBoundsCount),
+                        _dirShadowDirtyMaxsScratch.AsSpan(0, dirtyBoundsCount));
+                }
+                if (needsRebuild)
                 {
                     _dirShadowLbvh.Rebuild(
                         _dirShadowMinsScratch.AsSpan(0, casterCount),
                         _dirShadowMaxsScratch.AsSpan(0, casterCount));
                     _dirShadowLbvhCount = casterCount;
-                    _dirShadowLbvhHash = allCastersHash;
                 }
+                _dirShadowLbvhHash = allCastersHash;
 
                 // Pad XY conservatively for normal-bias vertex offsets so zero border casters are ever missed.
                 float xyPad = MathF.Max(texelWorldSize * 4f, 0.25f);
@@ -203,96 +285,201 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            int culledCount = _dirShadowCulledIndices.Count;
-            ulong culledHash = 14695981039346656037UL;
-            bool anyAnimatedCulled = false;
+            _dirShadowStaticCulledIndices.Clear();
+            _dirShadowDynamicCulledIndices.Clear();
+            ulong staticCulledHash = 14695981039346656037UL;
+            ulong dynamicCulledHash = 14695981039346656037UL;
             var culledSpan = CollectionsMarshal.AsSpan(_dirShadowCulledIndices);
-            for (int i = 0; i < culledCount; i++)
+            for (int i = 0; i < culledSpan.Length; i++)
             {
-                ref readonly var item = ref castersSpan[culledSpan[i]];
-                culledHash = HashShadowCaster(culledHash, in item);
-                if (!item.IsFallbackPbr && TryGetMaterial(item.MaterialKey, out var mat) && mat.Scene.IsAnimated)
+                int slot = culledSpan[i];
+                ref readonly var cachedCaster = ref _dirShadowCasterCache[slot];
+                if (cachedCaster.IsAnimated)
                 {
-                    anyAnimatedCulled = true;
+                    _dirShadowDynamicCulledIndices.Add(slot);
+                    dynamicCulledHash = (dynamicCulledHash ^ cachedCaster.Hash) * fnvPrime;
+                }
+                else
+                {
+                    _dirShadowStaticCulledIndices.Add(slot);
+                    staticCulledHash = (staticCulledHash ^ cachedCaster.Hash) * fnvPrime;
                 }
             }
 
+            bool hasDynamicCasters = _dirShadowDynamicCulledIndices.Count > 0;
             var cacheKey = new DirectionalShadowCacheKey(
                 lightView,
                 lightOrthoRev,
                 urpBiasVec,
                 builtInBiasVec,
                 frameCtx.MainLightDirLH,
-                culledHash,
-                culledCount);
-            if (!ForceDisableShadowCache
+                staticCulledHash,
+                _dirShadowStaticCulledIndices.Count);
+            bool staticCacheHit = !ForceDisableShadowCache
                 && _dirShadowCached
-                && _dirShadowCacheKey == cacheKey
-                && (!anyAnimatedCulled || _dirShadowLastTime == frameCtx.Time))
-            {
-                LastFrameDirShadowCacheHit = true;
-                if (hasWalkCaster)
-                {
-                    ulong walkKey = ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec);
-                    if (!_staticShadowMapValid && !_shadowMapContainsWalkAvatar)
-                    {
-                        EnsureStaticShadowMap();
-                        _device.CopySubresource(_shadowMap, 0, 0, _staticShadowMap, 0, 0);
-                        _staticShadowMapValid = true;
-                    }
+                && _dirShadowCacheKey == cacheKey;
 
-                    if (_staticShadowMapValid && (!_shadowMapContainsWalkAvatar || walkKey != _lastWalkAvatarShadowKey))
+            if (staticCacheHit)
+            {
+                bool dynamicUnchanged = !hasDynamicCasters
+                    || (_dirShadowDynamicHash == dynamicCulledHash && _dirShadowLastTime == frameCtx.Time);
+                if (dynamicUnchanged)
+                {
+                    bool walkNeedsUpdate = false;
+                    ulong walkKey = hasWalkCaster ? ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec) : 0UL;
+                    if (hasWalkCaster)
+                    {
+                        if (!_staticShadowMapValid && !_shadowMapContainsWalkAvatar && !_shadowMapContainsDynamic)
+                        {
+                            EnsureStaticShadowMap();
+                            _device.CopySubresource(_shadowMap, 0, 0, _staticShadowMap, 0, 0);
+                            _staticShadowMapValid = true;
+                        }
+                        walkNeedsUpdate = _staticShadowMapValid && (!_shadowMapContainsWalkAvatar || walkKey != _lastWalkAvatarShadowKey);
+                    }
+                    if (!hasWalkCaster && _shadowMapContainsWalkAvatar && _staticShadowMapValid)
                     {
                         _device.CopySubresource(_staticShadowMap, 0, 0, _shadowMap, 0, 0);
-                        DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
-                        _shadowMapContainsWalkAvatar = true;
-                        _lastWalkAvatarShadowKey = walkKey;
+                        if (hasDynamicCasters)
+                        {
+                            DrawDirectionalShadowCasters(frameCtx, lightView, lightOrthoRev, urpBiasVec, _dirShadowDynamicCulledIndices, token);
+                            _shadowMapContainsDynamic = true;
+                        }
+                        else
+                        {
+                            _shadowMapContainsDynamic = false;
+                        }
+                        _shadowMapContainsWalkAvatar = false;
+                        _lastWalkAvatarShadowKey = 0;
+                        _device.ClearBindings();
+                        LastFrameDirShadowCacheHit = true;
+                        return;
+                    }
+                    if (!walkNeedsUpdate && !(hasDynamicCasters != _shadowMapContainsDynamic && _staticShadowMapValid))
+                    {
+                        LastFrameDirShadowCacheHit = true;
+                        return;
+                    }
+                    if (_staticShadowMapValid)
+                    {
+                        _device.CopySubresource(_staticShadowMap, 0, 0, _shadowMap, 0, 0);
+                        if (hasDynamicCasters)
+                        {
+                            DrawDirectionalShadowCasters(frameCtx, lightView, lightOrthoRev, urpBiasVec, _dirShadowDynamicCulledIndices, token);
+                            _shadowMapContainsDynamic = true;
+                        }
+                        else
+                        {
+                            _shadowMapContainsDynamic = false;
+                        }
+                        if (hasWalkCaster)
+                        {
+                            DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
+                            _shadowMapContainsWalkAvatar = true;
+                            _lastWalkAvatarShadowKey = walkKey;
+                        }
+                        else
+                        {
+                            _shadowMapContainsWalkAvatar = false;
+                            _lastWalkAvatarShadowKey = 0;
+                        }
+                        _device.ClearBindings();
+                        LastFrameDirShadowCacheHit = true;
+                        return;
                     }
                 }
-                else if (_shadowMapContainsWalkAvatar && _staticShadowMapValid)
+                else if (_staticShadowMapValid)
                 {
                     _device.CopySubresource(_staticShadowMap, 0, 0, _shadowMap, 0, 0);
-                    _shadowMapContainsWalkAvatar = false;
-                    _lastWalkAvatarShadowKey = 0;
+                    if (hasDynamicCasters)
+                    {
+                        DrawDirectionalShadowCasters(frameCtx, lightView, lightOrthoRev, urpBiasVec, _dirShadowDynamicCulledIndices, token);
+                    }
+                    if (hasWalkCaster)
+                    {
+                        DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
+                        _shadowMapContainsWalkAvatar = true;
+                        _lastWalkAvatarShadowKey = ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec);
+                    }
+                    else
+                    {
+                        _shadowMapContainsWalkAvatar = false;
+                        _lastWalkAvatarShadowKey = 0;
+                    }
+                    _shadowMapContainsDynamic = hasDynamicCasters;
+                    _dirShadowDynamicHash = dynamicCulledHash;
+                    _dirShadowLastTime = frameCtx.Time;
+                    _device.ClearBindings();
+                    LastFrameDirShadowCacheHit = true;
+                    return;
                 }
-                return;
             }
 
             _device.ClearBindings();
             _device.ClearDepth(_shadowMap, 0f, clearStencil: false);
 
-            if (culledCount > 0)
+            if (_dirShadowStaticCulledIndices.Count > 0)
             {
-                if (EnsureCbRingBuffer())
-                {
-                    DrawDirectionalShadowCastersRingBuffered(frameCtx, lightView, lightOrthoRev, urpBiasVec, token);
-                }
-                else
-                {
-                    DrawDirectionalShadowCastersLegacy(frameCtx, lightView, lightOrthoRev, urpBiasVec, token);
-                }
+                DrawDirectionalShadowCasters(frameCtx, lightView, lightOrthoRev, urpBiasVec, _dirShadowStaticCulledIndices, token);
             }
 
-            if (hasWalkCaster)
+            if (hasDynamicCasters || hasWalkCaster)
             {
                 EnsureStaticShadowMap();
                 _device.CopySubresource(_shadowMap, 0, 0, _staticShadowMap, 0, 0);
                 _staticShadowMapValid = true;
-                DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
-                _shadowMapContainsWalkAvatar = true;
-                _lastWalkAvatarShadowKey = ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec);
+                if (hasDynamicCasters)
+                {
+                    DrawDirectionalShadowCasters(frameCtx, lightView, lightOrthoRev, urpBiasVec, _dirShadowDynamicCulledIndices, token);
+                }
+                if (hasWalkCaster)
+                {
+                    DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
+                    _shadowMapContainsWalkAvatar = true;
+                    _lastWalkAvatarShadowKey = ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec);
+                }
+                else
+                {
+                    _shadowMapContainsWalkAvatar = false;
+                    _lastWalkAvatarShadowKey = 0;
+                }
+                _shadowMapContainsDynamic = hasDynamicCasters;
             }
             else
             {
                 _staticShadowMapValid = false;
+                _shadowMapContainsDynamic = false;
                 _shadowMapContainsWalkAvatar = false;
                 _lastWalkAvatarShadowKey = 0;
             }
 
             _device.ClearBindings();
             _dirShadowCacheKey = cacheKey;
+            _dirShadowDynamicHash = dynamicCulledHash;
             _dirShadowCached = true;
             _dirShadowLastTime = frameCtx.Time;
+        }
+
+        private void DrawDirectionalShadowCasters(
+            SceneFrameContext frameCtx,
+            NumericsMatrix4x4 lightView,
+            NumericsMatrix4x4 lightOrthoRev,
+            NumericsVector4 urpBiasVec,
+            List<int> culledIndices,
+            CancellationToken token)
+        {
+            if (culledIndices.Count == 0)
+            {
+                return;
+            }
+            if (EnsureCbRingBuffer())
+            {
+                DrawDirectionalShadowCastersRingBuffered(frameCtx, lightView, lightOrthoRev, urpBiasVec, culledIndices, token);
+            }
+            else
+            {
+                DrawDirectionalShadowCastersLegacy(frameCtx, lightView, lightOrthoRev, urpBiasVec, culledIndices, token);
+            }
         }
 
         private void EnsureStaticShadowMap()

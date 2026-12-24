@@ -18,6 +18,218 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private struct GpuCullChunkBufferSet
+        {
+            public GpuBufferHandle CullInstancesBuffer;
+            public int CullInstancesCapacity;
+            public int CullInstancesPeak;
+            public int CullInstancesUndersized;
+            public GpuBufferHandle CullBatchesBuffer;
+            public int CullBatchesCapacity;
+            public int CullBatchesPeak;
+            public int CullBatchesUndersized;
+            public GpuIndirectBufferHandle CullIndirectArgsBuffer;
+            public int CullIndirectBatchCapacity;
+            public int CullIndirectPeak;
+            public int CullIndirectUndersized;
+            public GpuComputeBufferHandle CullVisibilityStateBuffer;
+            public int CullVisibilityCapacity;
+            public int CullVisibilityPeak;
+            public int CullVisibilityUndersized;
+            public GpuComputeBufferHandle CullVisibleIndicesBuffer;
+            public int CullVisibleIndicesCapacity;
+            public int CullVisibleIndicesPeak;
+            public int CullVisibleIndicesUndersized;
+            public GpuBufferHandle CullFallbackInstancesBuffer;
+            public int CullFallbackInstancesCapacity;
+            public int CullFallbackInstancesPeak;
+            public int CullFallbackInstancesUndersized;
+            public GpuBufferHandle CullUnitySrcCbBuffer;
+            public GpuComputeBufferHandle CullUnityCompactedCbUav;
+            public GpuBufferHandle CullUnityDefaultCbPool;
+            public int CullUnityCbPoolByteCapacity;
+            public int CullUnityCbPoolPeakBytes;
+            public int CullUnityCbPoolUndersized;
+            public GpuBufferHandle CullUnityTasksBuffer;
+            public int CullUnityTasksCapacity;
+            public int CullUnityTasksPeak;
+            public int CullUnityTasksUndersized;
+            public GpuBufferHandle CullUnityArrayTasksBuffer;
+            public int CullUnityArrayTasksCapacity;
+            public int CullUnityArrayTasksPeak;
+            public int CullUnityArrayTasksUndersized;
+            public GpuBufferHandle VkGpuCullMdiTemplateBuffer;
+            public int VkGpuCullMdiTemplateCapacity;
+            public GpuIndirectBufferHandle VkGpuCullMdiOutBuffer;
+            public int VkGpuCullMdiOutCapacity;
+            public GpuComputeBufferHandle VkGpuCullMdiCountsBuffer;
+            public int VkGpuCullMdiCountsCapacity;
+        }
+
+        private GpuCullChunkBufferSet _primaryGpuCullChunkSet;
+        private GpuCullChunkBufferSet[] _extraGpuCullChunkSets = Array.Empty<GpuCullChunkBufferSet>();
+        private int _extraGpuCullChunkSetCount;
+
+        private GpuCullChunkBufferSet CaptureCurrentGpuCullChunkSet() => new()
+        {
+            CullInstancesBuffer = _cullInstancesBuffer,
+            CullInstancesCapacity = _cullInstancesCapacity,
+            CullInstancesPeak = _cullInstancesPeak,
+            CullInstancesUndersized = _cullInstancesUndersized,
+            CullBatchesBuffer = _cullBatchesBuffer,
+            CullBatchesCapacity = _cullBatchesCapacity,
+            CullBatchesPeak = _cullBatchesPeak,
+            CullBatchesUndersized = _cullBatchesUndersized,
+            CullIndirectArgsBuffer = _cullIndirectArgsBuffer,
+            CullIndirectBatchCapacity = _cullIndirectBatchCapacity,
+            CullIndirectPeak = _cullIndirectPeak,
+            CullIndirectUndersized = _cullIndirectUndersized,
+            CullVisibilityStateBuffer = _cullVisibilityStateBuffer,
+            CullVisibilityCapacity = _cullVisibilityCapacity,
+            CullVisibilityPeak = _cullVisibilityPeak,
+            CullVisibilityUndersized = _cullVisibilityUndersized,
+            CullVisibleIndicesBuffer = _cullVisibleIndicesBuffer,
+            CullVisibleIndicesCapacity = _cullVisibleIndicesCapacity,
+            CullVisibleIndicesPeak = _cullVisibleIndicesPeak,
+            CullVisibleIndicesUndersized = _cullVisibleIndicesUndersized,
+            CullFallbackInstancesBuffer = _cullFallbackInstancesBuffer,
+            CullFallbackInstancesCapacity = _cullFallbackInstancesCapacity,
+            CullFallbackInstancesPeak = _cullFallbackInstancesPeak,
+            CullFallbackInstancesUndersized = _cullFallbackInstancesUndersized,
+            CullUnitySrcCbBuffer = _cullUnitySrcCbBuffer,
+            CullUnityCompactedCbUav = _cullUnityCompactedCbUav,
+            CullUnityDefaultCbPool = _cullUnityDefaultCbPool,
+            CullUnityCbPoolByteCapacity = _cullUnityCbPoolByteCapacity,
+            CullUnityCbPoolPeakBytes = _cullUnityCbPoolPeakBytes,
+            CullUnityCbPoolUndersized = _cullUnityCbPoolUndersized,
+            CullUnityTasksBuffer = _cullUnityTasksBuffer,
+            CullUnityTasksCapacity = _cullUnityTasksCapacity,
+            CullUnityTasksPeak = _cullUnityTasksPeak,
+            CullUnityTasksUndersized = _cullUnityTasksUndersized,
+            CullUnityArrayTasksBuffer = _cullUnityArrayTasksBuffer,
+            CullUnityArrayTasksCapacity = _cullUnityArrayTasksCapacity,
+            CullUnityArrayTasksPeak = _cullUnityArrayTasksPeak,
+            CullUnityArrayTasksUndersized = _cullUnityArrayTasksUndersized,
+            VkGpuCullMdiTemplateBuffer = _vkGpuCullMdiTemplateBuffer,
+            VkGpuCullMdiTemplateCapacity = _vkGpuCullMdiTemplateCapacity,
+            VkGpuCullMdiOutBuffer = _vkGpuCullMdiOutBuffer,
+            VkGpuCullMdiOutCapacity = _vkGpuCullMdiOutCapacity,
+            VkGpuCullMdiCountsBuffer = _vkGpuCullMdiCountsBuffer,
+            VkGpuCullMdiCountsCapacity = _vkGpuCullMdiCountsCapacity
+        };
+
+        private void ApplyGpuCullChunkSet(in GpuCullChunkBufferSet set)
+        {
+            _cullInstancesBuffer = set.CullInstancesBuffer;
+            _cullInstancesCapacity = set.CullInstancesCapacity;
+            _cullInstancesPeak = set.CullInstancesPeak;
+            _cullInstancesUndersized = set.CullInstancesUndersized;
+            _cullBatchesBuffer = set.CullBatchesBuffer;
+            _cullBatchesCapacity = set.CullBatchesCapacity;
+            _cullBatchesPeak = set.CullBatchesPeak;
+            _cullBatchesUndersized = set.CullBatchesUndersized;
+            _cullIndirectArgsBuffer = set.CullIndirectArgsBuffer;
+            _cullIndirectBatchCapacity = set.CullIndirectBatchCapacity;
+            _cullIndirectPeak = set.CullIndirectPeak;
+            _cullIndirectUndersized = set.CullIndirectUndersized;
+            _cullVisibilityStateBuffer = set.CullVisibilityStateBuffer;
+            _cullVisibilityCapacity = set.CullVisibilityCapacity;
+            _cullVisibilityPeak = set.CullVisibilityPeak;
+            _cullVisibilityUndersized = set.CullVisibilityUndersized;
+            _cullVisibleIndicesBuffer = set.CullVisibleIndicesBuffer;
+            _cullVisibleIndicesCapacity = set.CullVisibleIndicesCapacity;
+            _cullVisibleIndicesPeak = set.CullVisibleIndicesPeak;
+            _cullVisibleIndicesUndersized = set.CullVisibleIndicesUndersized;
+            _cullFallbackInstancesBuffer = set.CullFallbackInstancesBuffer;
+            _cullFallbackInstancesCapacity = set.CullFallbackInstancesCapacity;
+            _cullFallbackInstancesPeak = set.CullFallbackInstancesPeak;
+            _cullFallbackInstancesUndersized = set.CullFallbackInstancesUndersized;
+            _cullUnitySrcCbBuffer = set.CullUnitySrcCbBuffer;
+            _cullUnityCompactedCbUav = set.CullUnityCompactedCbUav;
+            _cullUnityDefaultCbPool = set.CullUnityDefaultCbPool;
+            _cullUnityCbPoolByteCapacity = set.CullUnityCbPoolByteCapacity;
+            _cullUnityCbPoolPeakBytes = set.CullUnityCbPoolPeakBytes;
+            _cullUnityCbPoolUndersized = set.CullUnityCbPoolUndersized;
+            _cullUnityTasksBuffer = set.CullUnityTasksBuffer;
+            _cullUnityTasksCapacity = set.CullUnityTasksCapacity;
+            _cullUnityTasksPeak = set.CullUnityTasksPeak;
+            _cullUnityTasksUndersized = set.CullUnityTasksUndersized;
+            _cullUnityArrayTasksBuffer = set.CullUnityArrayTasksBuffer;
+            _cullUnityArrayTasksCapacity = set.CullUnityArrayTasksCapacity;
+            _cullUnityArrayTasksPeak = set.CullUnityArrayTasksPeak;
+            _cullUnityArrayTasksUndersized = set.CullUnityArrayTasksUndersized;
+            _vkGpuCullMdiTemplateBuffer = set.VkGpuCullMdiTemplateBuffer;
+            _vkGpuCullMdiTemplateCapacity = set.VkGpuCullMdiTemplateCapacity;
+            _vkGpuCullMdiOutBuffer = set.VkGpuCullMdiOutBuffer;
+            _vkGpuCullMdiOutCapacity = set.VkGpuCullMdiOutCapacity;
+            _vkGpuCullMdiCountsBuffer = set.VkGpuCullMdiCountsBuffer;
+            _vkGpuCullMdiCountsCapacity = set.VkGpuCullMdiCountsCapacity;
+        }
+
+        private void SwapIntoGpuCullChunkSet(int extraIndex)
+        {
+            _primaryGpuCullChunkSet = CaptureCurrentGpuCullChunkSet();
+            if (extraIndex >= _extraGpuCullChunkSets.Length)
+            {
+                Array.Resize(ref _extraGpuCullChunkSets, GrowCapacity(_extraGpuCullChunkSets.Length, extraIndex + 1, 4));
+            }
+            if (extraIndex >= _extraGpuCullChunkSetCount)
+            {
+                _extraGpuCullChunkSetCount = extraIndex + 1;
+            }
+            ApplyGpuCullChunkSet(in _extraGpuCullChunkSets[extraIndex]);
+        }
+
+        private void RestorePrimaryGpuCullChunkSet(int extraIndex)
+        {
+            _extraGpuCullChunkSets[extraIndex] = CaptureCurrentGpuCullChunkSet();
+            ApplyGpuCullChunkSet(in _primaryGpuCullChunkSet);
+            _primaryGpuCullChunkSet = default;
+        }
+
+        private static long EstimateChunkSetBytes(in GpuCullChunkBufferSet set)
+        {
+            long total = 0L;
+            total += (long)set.CullInstancesCapacity * GpuCullInstanceInput.SizeInBytes;
+            total += (long)set.CullVisibilityCapacity * sizeof(uint);
+            total += (long)set.CullBatchesCapacity * GpuCullBatchDesc.SizeInBytes;
+            total += (long)set.CullIndirectBatchCapacity * 2L * 20L;
+            total += (long)set.CullVisibleIndicesCapacity * sizeof(uint);
+            total += (long)set.CullFallbackInstancesCapacity * FallbackInstanceData.SizeInBytes;
+            total += (long)set.CullUnityCbPoolByteCapacity * 5L;
+            total += (long)set.CullUnityTasksCapacity * UnityCbCompactTask.SizeInBytes;
+            total += (long)set.CullUnityArrayTasksCapacity * UnityCbArrayTask.SizeInBytes;
+            total += (long)set.VkGpuCullMdiTemplateCapacity * 5L * sizeof(uint);
+            total += (long)set.VkGpuCullMdiOutCapacity * 2L * 20L;
+            total += (long)set.VkGpuCullMdiCountsCapacity * 2L * sizeof(uint);
+            return total;
+        }
+
+        private void ReleaseExtraGpuCullChunkSets()
+        {
+            for (int i = 0; i < _extraGpuCullChunkSetCount; i++)
+            {
+                ref var set = ref _extraGpuCullChunkSets[i];
+                ReleaseBuffer(set.CullInstancesBuffer);
+                ReleaseBuffer(set.CullBatchesBuffer);
+                if (set.CullIndirectArgsBuffer.IsValid) _device.DestroyIndirectArgumentsBuffer(set.CullIndirectArgsBuffer);
+                if (set.CullVisibilityStateBuffer.IsValid) _device.DestroyComputeBuffer(set.CullVisibilityStateBuffer);
+                if (set.CullVisibleIndicesBuffer.IsValid) _device.DestroyComputeBuffer(set.CullVisibleIndicesBuffer);
+                ReleaseBuffer(set.CullFallbackInstancesBuffer);
+                ReleaseBuffer(set.CullUnitySrcCbBuffer);
+                if (set.CullUnityCompactedCbUav.IsValid) _device.DestroyComputeBuffer(set.CullUnityCompactedCbUav);
+                ReleaseBuffer(set.CullUnityDefaultCbPool);
+                ReleaseBuffer(set.CullUnityTasksBuffer);
+                ReleaseBuffer(set.CullUnityArrayTasksBuffer);
+                ReleaseBuffer(set.VkGpuCullMdiTemplateBuffer);
+                if (set.VkGpuCullMdiOutBuffer.IsValid) _device.DestroyIndirectArgumentsBuffer(set.VkGpuCullMdiOutBuffer);
+                if (set.VkGpuCullMdiCountsBuffer.IsValid) _device.DestroyComputeBuffer(set.VkGpuCullMdiCountsBuffer);
+                set = default;
+            }
+            _extraGpuCullChunkSetCount = 0;
+            _primaryGpuCullChunkSet = default;
+        }
+
         private int _cullInstancesPeak;
         private int _cullInstancesUndersized;
         private int _cullVisibilityPeak;
@@ -436,6 +648,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             total += (long)_vkGpuCullMdiTemplateCapacity * 5L * sizeof(uint);
             total += (long)_vkGpuCullMdiOutCapacity * 2L * 20L;
             total += (long)_vkGpuCullMdiCountsCapacity * 2L * sizeof(uint);
+            for (int i = 0; i < _extraGpuCullChunkSetCount; i++)
+            {
+                total += EstimateChunkSetBytes(in _extraGpuCullChunkSets[i]);
+            }
             if (_hiZMip0Width > 0 && _hiZMip0Height > 0 && _hiZMipCount > 0)
             {
                 long hizBytes = PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
@@ -480,6 +696,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Math.Max(0, _cullUnityTasksPeak),
                     Math.Max(0, _cullUnityArrayTasksPeak),
                     forceShrinkIfOversized: true);
+                if (_extraGpuCullChunkSetCount > 0)
+                {
+                    ReleaseExtraGpuCullChunkSets();
+                }
                 long afterBytes = EstimateGpuCullBufferBytes();
                 long reclaimed = Math.Max(0L, beforeBytes - afterBytes);
                 return new GpuMemoryTrimResult(reclaimed, ReleasedResources: reclaimed > 0L ? 1 : 0, ReclaimedSlabs: 0, DrainedRetiredResources: 0, TrimmedDriverMemory: false);
@@ -611,6 +831,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _cullUnityArrayTasksBuffer = default;
             _cullUnityArrayTasksCapacity = 0;
             ResetCullHysteresisCounters();
+            ReleaseExtraGpuCullChunkSets();
 
             _cpuCullInstances = Array.Empty<GpuCullInstanceInput>();
             _cpuCullBatches = Array.Empty<GpuCullBatchDesc>();
@@ -627,6 +848,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DisposeGpuCullingResources()
         {
+            ReleaseExtraGpuCullChunkSets();
             ReleaseBuffer(_hiZBuildCb);
             ReleaseBuffer(_gpuCullCb);
             ReleaseBuffer(_unityCbCompactCb);

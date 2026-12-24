@@ -57,6 +57,48 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private sealed class BytecodeDigestBox(BytecodeDigest value)
+        {
+            public readonly BytecodeDigest Value = value;
+        }
+
+        private readonly ConditionalWeakTable<byte[], BytecodeDigestBox> _bytecodeDigestCache = new();
+
+        private BytecodeDigest GetBytecodeDigest(byte[]? bytecode)
+        {
+            if (bytecode == null || bytecode.Length == 0)
+            {
+                return default;
+            }
+            if (_bytecodeDigestCache.TryGetValue(bytecode, out var cached))
+            {
+                return cached.Value;
+            }
+            var computed = BytecodeDigest.Compute(bytecode);
+            _bytecodeDigestCache.AddOrUpdate(bytecode, new BytecodeDigestBox(computed));
+            return computed;
+        }
+
+        private static bool FormatArraysEqual(PreviewTextureFormat[]? a, PreviewTextureFormat[]? b)
+        {
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+            if (a == null || b == null || a.Length != b.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i] != b[i])
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private readonly record struct PipelineCacheKey(
             ShaderPreviewState State,
             BytecodeDigest Vertex,
@@ -68,7 +110,49 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool FrontCounterClockwise,
             PreviewTextureFormat[]? ColorTargetFormats,
             SharedTextureSlots? SharedFragmentTextures,
-            PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240);
+            PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240)
+        {
+            public bool Equals(PipelineCacheKey other) =>
+                State == other.State
+                && Vertex == other.Vertex
+                && Fragment == other.Fragment
+                && Geometry == other.Geometry
+                && Hull == other.Hull
+                && Domain == other.Domain
+                && DepthOnly == other.DepthOnly
+                && FrontCounterClockwise == other.FrontCounterClockwise
+                && FormatArraysEqual(ColorTargetFormats, other.ColorTargetFormats)
+                && Equals(SharedFragmentTextures, other.SharedFragmentTextures)
+                && VertexLayout == other.VertexLayout;
+
+            public override int GetHashCode()
+            {
+                var hash = new HashCode();
+                hash.Add(State);
+                hash.Add(Vertex);
+                hash.Add(Fragment);
+                hash.Add(Geometry);
+                hash.Add(Hull);
+                hash.Add(Domain);
+                hash.Add(DepthOnly);
+                hash.Add(FrontCounterClockwise);
+                if (ColorTargetFormats != null)
+                {
+                    hash.Add(ColorTargetFormats.Length);
+                    for (int i = 0; i < ColorTargetFormats.Length; i++)
+                    {
+                        hash.Add(ColorTargetFormats[i]);
+                    }
+                }
+                else
+                {
+                    hash.Add(-1);
+                }
+                hash.Add(SharedFragmentTextures);
+                hash.Add(VertexLayout);
+                return hash.ToHashCode();
+            }
+        }
 
         private GpuGraphicsPipelineHandle GetOpaquePipeline(
             LegacyShaderPreviewPass pass,
@@ -209,7 +293,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var defaultLayout = UsesSplitVertexStreams
                 ? PreviewVertexLayoutKind.SplitCompact64
                 : PreviewVertexLayoutKind.Monolithic240;
-            if (_passes.TryGetValue(pass, out var gpu) && gpu.ColorTargetFormats == targetFormats && gpu.Pipeline.IsValid && gpu.DefaultVertexLayout == defaultLayout)
+            if (_passes.TryGetValue(pass, out var gpu) && FormatArraysEqual(gpu.ColorTargetFormats, targetFormats) && gpu.Pipeline.IsValid && gpu.DefaultVertexLayout == defaultLayout)
             {
                 return gpu;
             }
@@ -299,11 +383,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool includeFragment = !depthOnly || (keepFragmentForDepthOnly && fragment != null);
             var key = new PipelineCacheKey(
                 reversedState,
-                BytecodeDigest.Compute(vertex.Bytecode),
-                includeFragment ? BytecodeDigest.Compute(fragment?.Bytecode) : default,
-                BytecodeDigest.Compute(geometry?.Bytecode),
-                BytecodeDigest.Compute(hull?.Bytecode),
-                BytecodeDigest.Compute(domain?.Bytecode),
+                GetBytecodeDigest(vertex.Bytecode),
+                includeFragment ? GetBytecodeDigest(fragment?.Bytecode) : default,
+                GetBytecodeDigest(geometry?.Bytecode),
+                GetBytecodeDigest(hull?.Bytecode),
+                GetBytecodeDigest(domain?.Bytecode),
                 depthOnly,
                 frontCounterClockwise,
                 targetFormats,

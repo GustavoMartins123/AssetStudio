@@ -362,9 +362,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private uint ResolveGpuCullInstanceFlags(in Scene3DShaderDraw draw, SceneMaterial? material, bool depthOnly)
+        private uint ResolveGpuCullInstanceFlags(in Scene3DShaderDraw draw, SceneMaterial? material, in SceneMesh mesh, bool depthOnly)
         {
-            if (draw.HeightFog != null)
+            if (draw.HeightFog != null || mesh.IsMutableVertexStreams)
             {
                 return GpuCullInstanceInput.FlagForceVisible;
             }
@@ -372,7 +372,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return 0u;
             }
-            if (material.Scene.Geometry == ShaderPreviewGeometry.Particles)
+            if (material.Scene.IsAnimated || material.Scene.Geometry == ShaderPreviewGeometry.Particles)
             {
                 return GpuCullInstanceInput.FlagForceVisible;
             }

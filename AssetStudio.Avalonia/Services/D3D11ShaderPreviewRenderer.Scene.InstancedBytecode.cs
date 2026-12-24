@@ -67,12 +67,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var instProbeDraw = instDraw with { Values = effectiveProbeValues, Matrices = IdentityObjectMatrices };
                 var instGpu = depthOnly ? GetDepthPassMeta(instPassDef) : GetPass(instPassDef, effectiveFormats);
 
-                var analysis = new InstancedPassAnalysis { MaxBatchInstances = 511 };
+                var analysis = new InstancedPassAnalysis { MaxBatchInstances = int.MaxValue };
                 var iv = CompileInstancedStage(
                     scene, instDraw, instProbeDraw, instPassDef.Vertex, instGpu.UnusedVertexParameter,
                     instGpu.VertexStructuredDecls, isSrp, materialTextures, instCbs, isForwardBase, isForwardAdd,
                     grabTextures, ShaderPreviewProgramKind.Vertex, passDomain, isLinear, ref analysis);
-                if (analysis.Rejected || !analysis.VertexHasInstancedTransform || analysis.MaxBatchInstances < 2)
+                if (analysis.Rejected || !analysis.VertexHasInstancedTransform || analysis.MaxBatchInstances < 2 || analysis.MaxBatchInstances == int.MaxValue)
                 {
                     foreach (var cb in instCbs) ReleaseBuffer(cb);
                     return null;
@@ -205,7 +205,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     continue;
                 }
 
-                int expandedMax = Math.Min(511, (CbRingMaxSliceBytes - arr.BaseOffset) / arr.ElementStride);
+                int expandedMax = (CbRingMaxSliceBytes - arr.BaseOffset) / arr.ElementStride;
                 if (expandedMax <= arr.MaxInstances)
                 {
                     continue;

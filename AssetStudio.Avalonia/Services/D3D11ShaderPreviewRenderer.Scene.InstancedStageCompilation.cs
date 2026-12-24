@@ -73,7 +73,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool cbNeedsInverseWorld = false;
                 bool cbNeedsModelView = false;
                 bool cbNeedsItmv = false;
-                int cbMaxBatch = 511;
+                int cbMaxBatch = int.MaxValue;
 
                 if (hasRawInstArrays)
                 {
@@ -86,7 +86,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             return null!;
                         }
 
-                        int maxForArr = Math.Min(511, Math.Min(arr.MaxInstances, (Math.Min(alignedSize, CbRingMaxSliceBytes) - arr.BaseOffset) / arr.ElementStride));
+                        int maxForArr = Math.Min(arr.MaxInstances, (Math.Min(alignedSize, CbRingMaxSliceBytes) - arr.BaseOffset) / arr.ElementStride);
                         if (maxForArr < 2)
                         {
                             analysis.Rejected = true;

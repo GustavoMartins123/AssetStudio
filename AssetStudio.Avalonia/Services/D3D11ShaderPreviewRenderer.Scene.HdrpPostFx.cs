@@ -223,12 +223,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _advPostFxLdrScratch = default;
             _advPostFxLdrWidth = 0;
             _advPostFxLdrHeight = 0;
-            ReleaseTexture(_planarReflColor);
-            ReleaseTexture(_planarReflDepth);
-            _planarReflColor = default;
-            _planarReflDepth = default;
-            _planarReflSize = 0;
-            _planarHasMips = false;
+            ReleasePlanarReflectionTargets();
             ReleaseTexture(_volumetricFogFroxel3D);
             _volumetricFogFroxel3D = default;
         }
@@ -402,13 +397,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _advSsrCb = default;
             _advSsrInitialized = false;
 
-            ReleaseTexture(_planarReflColor);
-            ReleaseTexture(_planarReflDepth);
+            ReleasePlanarReflectionTargets();
             ReleaseBuffer(_advPlanarCompositeCb);
-            _planarReflColor = default;
-            _planarReflDepth = default;
-            _planarReflSize = 0;
-            _planarHasMips = false;
             ReleaseGraphicsPipeline(_planarDepthPipeline);
             ReleaseGraphicsPipeline(_advPlanarCompositePipeline);
             _planarDepthPipeline = default;
@@ -416,6 +406,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _advPlanarCompositeCb = default;
             _advPlanarInitialized = false;
             _planarDrawsScratch.Clear();
+            _planarUrpDeferredScratch.Clear();
+            _planarBuiltinDeferredScratch.Clear();
+            _planarHdrpDeferredScratch.Clear();
+            _planarGammaScratch.Clear();
             _planarTransparentScratch.Clear();
             _planarRenderedScratch.Reset();
 

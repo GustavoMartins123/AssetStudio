@@ -1,7 +1,9 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -29,6 +31,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Dictionary<(bool DoubleSided, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _pickPipelines = new();
         private GpuTextureHandle _pickColorTarget;
         private GpuTextureHandle _pickDepthTarget;
+        private GpuTextureHandle _pickPackedTarget;
+        private GpuGraphicsPipelineHandle _pickResolvePipeline;
+        private GpuSamplerHandle _pickPointSampler;
         private bool _pickTargetsAllocated;
 
         /// <summary>
@@ -203,32 +208,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 _device.ClearBindings();
-                byte[] rgba = _device.ReadPixels(_pickColorTarget, 1, 1, PreviewTextureFormat.Rgba8Unorm);
-                if (rgba.Length < 4)
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: _pickPackedTarget,
+                    DepthTarget: default,
+                    Pipeline: _pickResolvePipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: 2,
+                    ViewportHeight: 1));
+                _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _pickColorTarget);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _pickDepthTarget);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _pickPointSampler);
+                _device.DrawVertices(3);
+                _device.ClearBindings();
+
+                byte[] packed = _device.ReadPixels(_pickPackedTarget, 2, 1, PreviewTextureFormat.Rgba8Unorm);
+                if (packed.Length < 8)
                 {
                     return null;
                 }
 
-                uint hitId = rgba[0] | ((uint)rgba[1] << 8) | ((uint)rgba[2] << 16);
+                uint hitId = packed[0] | ((uint)packed[1] << 8) | ((uint)packed[2] << 16);
                 if (hitId == 0 || hitId > (uint)candidateCount)
                 {
                     return null;
                 }
 
                 int hitCandidateIndex = (int)hitId - 1;
-                float revZ = 0f;
-                try
-                {
-                    byte[] depthBytes = _device.ReadPixels(_pickDepthTarget, 1, 1, PreviewTextureFormat.Depth32Float);
-                    if (depthBytes.Length >= 4)
-                    {
-                        revZ = BitConverter.ToSingle(depthBytes, 0);
-                    }
-                }
-                catch
-                {
-                    revZ = 0f;
-                }
+                float revZ = BinaryPrimitives.ReadSingleLittleEndian(packed.AsSpan(4, 4));
 
                 NumericsVector3 worldHitRh = rayOriginRh;
                 float distance = 0f;
@@ -276,13 +284,109 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Width: 1,
                 Height: 1,
                 Format: PreviewTextureFormat.Rgba8Unorm,
-                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
             _pickDepthTarget = _device.CreateTexture(new PreviewTextureDesc(
                 Width: 1,
                 Height: 1,
                 Format: PreviewTextureFormat.Depth32Float,
-                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource));
+                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource));
+            _pickPackedTarget = _device.CreateTexture(new PreviewTextureDesc(
+                Width: 2,
+                Height: 1,
+                Format: PreviewTextureFormat.Rgba8Unorm,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            if (!_pickPointSampler.IsValid)
+            {
+                _pickPointSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
+            }
+            if (!_pickResolvePipeline.IsValid)
+            {
+                _pickResolvePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                    Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                    Fragment: SceneRendererBuiltinShaders.CreateStage(BuildPickResolvePsDxbc()),
+                    State: new ShaderPreviewState
+                    {
+                        Cull = ShaderPreviewCull.Off,
+                        ZTest = ShaderPreviewDepth.Always,
+                        ZWrite = false,
+                        Blend = false
+                    },
+                    VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                    VertexStride: 0,
+                    ColorTargetFormats: [PreviewTextureFormat.Rgba8Unorm]));
+            }
             _pickTargetsAllocated = true;
+        }
+
+        private static byte[] BuildPickResolvePsDxbc()
+        {
+            // Pixel 0 receives the 1x1 RGBA8 object ID; pixel 1 packs the 32-bit IEEE-754 depth bits into RGBA8.
+            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 3)]);
+            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+            uint halfF = BitConverter.SingleToUInt32Bits(0.5f);
+            uint inv255F = BitConverter.SingleToUInt32Bits(1f / 255f);
+
+            uint[] psWords =
+            [
+                ((uint)ShaderPreviewProgramKind.Pixel << 16) | 0x0040u, 0u,
+                // dcl_sampler s0, mode_default
+                (3u << 24) | 90u, (1u << 20) | (6u << 12), 0u,
+                // dcl_resource_texture2d (float,float,float,float) t0, t1
+                (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 0u, 0x5555u,
+                (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 1u, 0x5555u,
+                // dcl_input_ps linear v1.xy
+                (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
+                // dcl_output o0.xyzw
+                (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
+                // dcl_temps 4
+                (2u << 24) | 104u, 4u,
+                // sample r0.xyzw, v1.xyxx, t0.xyzw, s0
+                (9u << 24) | 69u, EncodeDst(0, 0xF), 0u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 0u, (1u << 20) | (6u << 12), 0u,
+                // sample r1.xyzw, v1.xyxx, t1.xyzw, s0
+                (9u << 24) | 69u, EncodeDst(0, 0xF), 1u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 1u, (1u << 20) | (6u << 12), 0u,
+                // ushr r2.{x,y,z,w}, r1.x, l({0,8,16,24}u)
+                (7u << 24) | 85u, EncodeDst(0, 0x1), 2u, EncodeSelect1(0, 0), 1u, (1u << 0) | (4u << 12), 0u,
+                (7u << 24) | 85u, EncodeDst(0, 0x2), 2u, EncodeSelect1(0, 0), 1u, (1u << 0) | (4u << 12), 8u,
+                (7u << 24) | 85u, EncodeDst(0, 0x4), 2u, EncodeSelect1(0, 0), 1u, (1u << 0) | (4u << 12), 16u,
+                (7u << 24) | 85u, EncodeDst(0, 0x8), 2u, EncodeSelect1(0, 0), 1u, (1u << 0) | (4u << 12), 24u,
+                // and r2.{x,y,z,w}, r2.{x,y,z,w}, l(255u)
+                (7u << 24) | 1u, EncodeDst(0, 0x1), 2u, EncodeSelect1(0, 0), 2u, (1u << 0) | (4u << 12), 255u,
+                (7u << 24) | 1u, EncodeDst(0, 0x2), 2u, EncodeSelect1(0, 1), 2u, (1u << 0) | (4u << 12), 255u,
+                (7u << 24) | 1u, EncodeDst(0, 0x4), 2u, EncodeSelect1(0, 2), 2u, (1u << 0) | (4u << 12), 255u,
+                (7u << 24) | 1u, EncodeDst(0, 0x8), 2u, EncodeSelect1(0, 3), 2u, (1u << 0) | (4u << 12), 255u,
+                // utof r2.{x,y,z,w}, r2.{x,y,z,w}
+                (5u << 24) | 86u, EncodeDst(0, 0x1), 2u, EncodeSelect1(0, 0), 2u,
+                (5u << 24) | 86u, EncodeDst(0, 0x2), 2u, EncodeSelect1(0, 1), 2u,
+                (5u << 24) | 86u, EncodeDst(0, 0x4), 2u, EncodeSelect1(0, 2), 2u,
+                (5u << 24) | 86u, EncodeDst(0, 0x8), 2u, EncodeSelect1(0, 3), 2u,
+                // mul r2.{x,y,z,w}, r2.{x,y,z,w}, l(1/255)
+                (7u << 24) | 56u, EncodeDst(0, 0x1), 2u, EncodeSelect1(0, 0), 2u, (1u << 0) | (4u << 12), inv255F,
+                (7u << 24) | 56u, EncodeDst(0, 0x2), 2u, EncodeSelect1(0, 1), 2u, (1u << 0) | (4u << 12), inv255F,
+                (7u << 24) | 56u, EncodeDst(0, 0x4), 2u, EncodeSelect1(0, 2), 2u, (1u << 0) | (4u << 12), inv255F,
+                (7u << 24) | 56u, EncodeDst(0, 0x8), 2u, EncodeSelect1(0, 3), 2u, (1u << 0) | (4u << 12), inv255F,
+                // lt r3.x, v1.x, l(0.5)
+                (7u << 24) | 49u, EncodeDst(0, 0x1), 3u, EncodeSelect1(1, 0), 1u, (1u << 0) | (4u << 12), halfF,
+                // movc o0.xyzw, r3.xxxx, r0.xyzw, r2.xyzw
+                (9u << 24) | 55u, EncodeDst(2, 0xF), 0u, EncodeSrc(0, 0x00), 3u, EncodeSrc(0, 0xE4), 0u, EncodeSrc(0, 0xE4), 2u,
+                // ret
+                (1u << 24) | 62u
+            ];
+            psWords[1] = (uint)psWords.Length;
+            var shdr = new byte[psWords.Length * 4];
+            for (int i = 0; i < psWords.Length; i++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(shdr.AsSpan(i * 4), psWords[i]);
+            }
+            return PackSkyDxbc([("ISGN", psIsgn), ("OSGN", psOsgn), ("SHDR", shdr)]);
+
+            static uint EncodeDst(uint regType, uint writeMask) =>
+                (1u << 20) | (regType << 12) | (writeMask << 4) | 2u;
+
+            static uint EncodeSrc(uint regType, uint swizzle) =>
+                (1u << 20) | (regType << 12) | (swizzle << 4) | (1u << 2) | 2u;
+
+            static uint EncodeSelect1(uint regType, uint comp) =>
+                (1u << 20) | (regType << 12) | (comp << 4) | (2u << 2) | 2u;
         }
 
         private GpuGraphicsPipelineHandle GetPickPipeline(
@@ -325,6 +429,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _pickColorTarget = default;
             ReleaseTexture(_pickDepthTarget);
             _pickDepthTarget = default;
+            ReleaseTexture(_pickPackedTarget);
+            _pickPackedTarget = default;
             _pickTargetsAllocated = false;
         }
 
@@ -335,6 +441,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ReleaseGraphicsPipeline(pipeline);
             }
             _pickPipelines.Clear();
+            ReleaseGraphicsPipeline(_pickResolvePipeline);
+            _pickResolvePipeline = default;
+            ReleaseSampler(_pickPointSampler);
+            _pickPointSampler = default;
             ReleasePickTargets();
         }
     }

@@ -46,14 +46,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     _fallbackFrameRingValidSeq = _renderCallSeq;
                 }
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
-                bindState.LastVsCbIds[SceneFrameCb.Slot] = -1;
-                bindState.LastPsCbIds[SceneFrameCb.Slot] = -1;
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
                 return;
             }
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
+            SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
         }
 
         private unsafe void UpdateFallbackSpecCubeHdrIfChanged(NumericsVector4 scaledSpecCubeHdr, ref PassBindState bindState)
@@ -78,10 +76,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _cbRingOffset = writeOffset;
                 }
                 _fallbackFrameRingValidSeq = _renderCallSeq;
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
-                bindState.LastVsCbIds[SceneFrameCb.Slot] = -1;
-                bindState.LastPsCbIds[SceneFrameCb.Slot] = -1;
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
                 return;
             }
             _device.UpdateBuffer(_fallbackFrameCb, MemoryMarshal.CreateReadOnlySpan(ref _cachedFallbackFrameCb, 1));
@@ -130,8 +126,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _cbRingOffset = startOffset + alignedLen;
                         }
                         LastFrameCbRingSliceCount++;
-                        _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 4, _cbRingBuffer, startOffset, alignedLen);
-                        bindState.LastPsCbIds[4] = -1;
+                        SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _cbRingBuffer, startOffset, alignedLen);
                     }
                     else
                     {
@@ -139,14 +134,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
                         Span<HdrpProbeVolume> volumes = [first.Volume, secondVol];
                         _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, volumes);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+                        SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
                     }
                 }
                 else
                 {
                     if (!_hdrpProbeBlendCb.IsValid)
                         _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
                 }
             }
             bindState.LastSpecCubeImage = image;

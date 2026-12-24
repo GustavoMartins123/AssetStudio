@@ -19,21 +19,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _planarReflDepth;
         private int _planarReflSize;
         private bool _planarHasMips;
+        private GpuTextureHandle _planarGbuffer0, _planarGbuffer1, _planarGbuffer2, _planarGbuffer3, _planarHdrpLightLayer;
+        private int _planarGbufferSize;
+        private GpuTextureHandle _planarGammaTarget;
+        private int _planarGammaSize;
         private GpuGraphicsPipelineHandle _planarDepthPipeline;
         private GpuGraphicsPipelineHandle _advPlanarCompositePipeline;
         private GpuBufferHandle _advPlanarCompositeCb;
         private bool _advPlanarInitialized;
         private readonly List<Scene3DShaderDraw> _planarDrawsScratch = new();
+        private readonly List<Scene3DShaderDraw> _planarUrpDeferredScratch = new();
+        private readonly List<Scene3DShaderDraw> _planarBuiltinDeferredScratch = new();
+        private readonly List<Scene3DShaderDraw> _planarHdrpDeferredScratch = new();
+        private readonly List<Scene3DShaderDraw> _planarGammaScratch = new();
         private readonly List<Scene3DShaderDraw> _planarTransparentScratch = new();
         private readonly BitsetReadOnlySet _planarRenderedScratch = new();
-
-        // --- 5A. Planar Reflection Probe Pass + Composite ---
 
         private bool _planarReflHasStencil;
 
         private void EnsurePlanarReflectionResources(int resolution, bool rough)
         {
-            int size = Math.Clamp(resolution, 64, 1024);
+            int maxDim = ShaderPreviewService.MaxDrawTargetSize * 2;
+            int size = Math.Clamp(resolution, 64, maxDim);
             bool needStencil = NeedsD3D11DepthStencil();
             if (!_planarReflColor.IsValid || _planarReflSize != size || (rough && !_planarHasMips))
             {
@@ -59,6 +66,53 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.TagTextureCategory(_planarReflDepth, GpuMemoryCategory.ReflectionResources);
                 _planarReflSize = size;
                 _planarReflHasStencil = needStencil;
+            }
+        }
+
+        private void ReleasePlanarReflectionTargets()
+        {
+            ReleaseTexture(_planarReflColor);
+            ReleaseTexture(_planarReflDepth);
+            ReleaseTexture(_planarGbuffer0);
+            ReleaseTexture(_planarGbuffer1);
+            ReleaseTexture(_planarGbuffer2);
+            ReleaseTexture(_planarGbuffer3);
+            ReleaseTexture(_planarHdrpLightLayer);
+            ReleaseTexture(_planarGammaTarget);
+            _planarReflColor = default;
+            _planarReflDepth = default;
+            _planarReflSize = 0;
+            _planarHasMips = false;
+            _planarReflHasStencil = false;
+            _planarGbuffer0 = default;
+            _planarGbuffer1 = default;
+            _planarGbuffer2 = default;
+            _planarGbuffer3 = default;
+            _planarHdrpLightLayer = default;
+            _planarGbufferSize = 0;
+            _planarGammaTarget = default;
+            _planarGammaSize = 0;
+        }
+
+        private void GatherPlanarDraws(
+            List<Scene3DShaderDraw> source,
+            List<Scene3DShaderDraw> dest,
+            in ScenePlanarReflectionCamera mirrorCam,
+            SceneFrameContext frameCtx,
+            Scene3DPlanarReflectionProbe probe,
+            ref bool filterPlanar)
+        {
+            dest.Clear();
+            for (int i = 0; i < source.Count; i++)
+            {
+                var d = source[i];
+                ComputeDrawWorldAabb(in d, out var low, out var high);
+                if (!filterPlanar && frameCtx.HasHdrpLitDraws)
+                    filterPlanar = IsRoughPlanarReceiver(in d, low, high, probe);
+                if (mirrorCam.ShouldIncludeBounds(low, high))
+                {
+                    dest.Add(d);
+                }
             }
         }
 
@@ -92,34 +146,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var invVpRefl = mirrorCam.ReflectedInvViewProj;
             var eyeRefl = mirrorCam.ReflectedEye;
 
-            // Filter draws that extend onto the positive (reflective) side of the mirror plane (opaque + transparent).
+            // Filter draws that extend onto the positive (reflective) side of the mirror plane across all pipelines.
             bool filterPlanar = false;
-            _planarDrawsScratch.Clear();
-            for (int i = 0; i < _opaqueLinearScratch.Count; i++)
-            {
-                var d = _opaqueLinearScratch[i];
-                ComputeDrawWorldAabb(in d, out var low, out var high);
-                if (!filterPlanar && frameCtx.HasHdrpLitDraws)
-                    filterPlanar = IsRoughPlanarReceiver(in d, low, high, probe);
-                if (mirrorCam.ShouldIncludeBounds(low, high))
-                {
-                    _planarDrawsScratch.Add(d);
-                }
-            }
-            _planarTransparentScratch.Clear();
-            for (int i = 0; i < _transparentScratch.Count; i++)
-            {
-                var d = _transparentScratch[i];
-                ComputeDrawWorldAabb(in d, out var low, out var high);
-                if (!filterPlanar && frameCtx.HasHdrpLitDraws)
-                    filterPlanar = IsRoughPlanarReceiver(in d, low, high, probe);
-                if (mirrorCam.ShouldIncludeBounds(low, high))
-                {
-                    _planarTransparentScratch.Add(d);
-                }
-            }
+            GatherPlanarDraws(_opaqueLinearScratch, _planarDrawsScratch, in mirrorCam, frameCtx, probe, ref filterPlanar);
+            GatherPlanarDraws(_opaqueDeferredScratch, _planarUrpDeferredScratch, in mirrorCam, frameCtx, probe, ref filterPlanar);
+            GatherPlanarDraws(_builtinDeferredScratch, _planarBuiltinDeferredScratch, in mirrorCam, frameCtx, probe, ref filterPlanar);
+            GatherPlanarDraws(_hdrpDeferredScratch, _planarHdrpDeferredScratch, in mirrorCam, frameCtx, probe, ref filterPlanar);
+            GatherPlanarDraws(_opaqueGammaScratch, _planarGammaScratch, in mirrorCam, frameCtx, probe, ref filterPlanar);
+            GatherPlanarDraws(_transparentScratch, _planarTransparentScratch, in mirrorCam, frameCtx, probe, ref filterPlanar);
 
             EnsurePlanarReflectionResources(probe.Resolution, filterPlanar);
+            bool anyDeferredInPlanar = _planarUrpDeferredScratch.Count > 0
+                || _planarBuiltinDeferredScratch.Count > 0
+                || _planarHdrpDeferredScratch.Count > 0;
+            bool anyGammaInPlanar = _planarGammaScratch.Count > 0;
+
             var savedFrameId = frameCtx.FrameId;
             var savedWidth = frameCtx.Width;
             var savedHeight = frameCtx.Height;
@@ -128,7 +169,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var savedVp = frameCtx.ViewProj;
             var savedInvVp = frameCtx.InvViewProj;
             var savedEye = frameCtx.Eye;
+            var savedTarget = _target;
             var savedDepth = _depthTexture;
+            var savedHdrpSsaoReady = frameCtx.HdrpSsaoReady;
+            var savedUrpSsaoReady = frameCtx.UrpSsaoReady;
+            var savedG0 = _gbuffer0;
+            var savedG1 = _gbuffer1;
+            var savedG2 = _gbuffer2;
+            var savedG3 = _gbuffer3;
+            var savedLightLayer = _hdrpLightLayerTarget;
+            var savedGWidth = _gbufferWidth;
+            var savedGHeight = _gbufferHeight;
+            var savedGammaTarget = _builtinGammaTarget;
+            var savedGammaWidth = _builtinGammaWidth;
+            var savedGammaHeight = _builtinGammaHeight;
             bool anyFallbackInPlanar = false;
             for (int i = 0; i < _planarDrawsScratch.Count; i++)
             {
@@ -144,6 +198,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             try
             {
+                _target = _planarReflColor;
                 _depthTexture = _planarReflDepth;
                 frameCtx.FrameId = ++_frameId;
                 frameCtx.Width = _planarReflSize;
@@ -153,6 +208,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.ViewProj = vpRefl;
                 frameCtx.InvViewProj = invVpRefl;
                 frameCtx.Eye = eyeRefl;
+                frameCtx.HdrpSsaoReady = false;
+                frameCtx.UrpSsaoReady = false;
 
                 _device.ClearBindings();
                 _device.ClearDepth(_planarReflDepth, 0f, clearStencil: _planarReflHasStencil);
@@ -167,6 +224,74 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (_planarDrawsScratch.Count > 0)
                 {
                     DrawUnifiedList(_planarReflColor, _planarDrawsScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: false, token);
+                }
+
+                if (anyDeferredInPlanar)
+                {
+                    if (_planarGbufferSize != _planarReflSize)
+                    {
+                        ReleaseTexture(_planarGbuffer0);
+                        ReleaseTexture(_planarGbuffer1);
+                        ReleaseTexture(_planarGbuffer2);
+                        ReleaseTexture(_planarGbuffer3);
+                        ReleaseTexture(_planarHdrpLightLayer);
+                        _planarGbuffer0 = default;
+                        _planarGbuffer1 = default;
+                        _planarGbuffer2 = default;
+                        _planarGbuffer3 = default;
+                        _planarHdrpLightLayer = default;
+                        _planarGbufferSize = _planarReflSize;
+                    }
+                    _gbuffer0 = _planarGbuffer0;
+                    _gbuffer1 = _planarGbuffer1;
+                    _gbuffer2 = _planarGbuffer2;
+                    _gbuffer3 = _planarGbuffer3;
+                    _hdrpLightLayerTarget = _planarHdrpLightLayer;
+                    _gbufferExtraTargets[0] = _gbuffer2;
+                    _gbufferExtraTargets[1] = _gbuffer3;
+                    _hdrpGBufferExtra[0] = _gbuffer2;
+                    _hdrpGBufferExtra[1] = _gbuffer3;
+                    _hdrpGBufferExtra[2] = _hdrpLightLayerTarget;
+                    _gbufferWidth = _planarGbuffer0.IsValid ? _planarGbufferSize : 0;
+                    _gbufferHeight = _planarGbuffer0.IsValid ? _planarGbufferSize : 0;
+                    try
+                    {
+                        DrawDeferredOpaques(frameCtx, _planarRenderedScratch, token,
+                            _planarUrpDeferredScratch, _planarBuiltinDeferredScratch, _planarHdrpDeferredScratch);
+                    }
+                    finally
+                    {
+                        _planarGbuffer0 = _gbuffer0;
+                        _planarGbuffer1 = _gbuffer1;
+                        _planarGbuffer2 = _gbuffer2;
+                        _planarGbuffer3 = _gbuffer3;
+                        _planarHdrpLightLayer = _hdrpLightLayerTarget;
+                    }
+                }
+
+                if (anyGammaInPlanar)
+                {
+                    if (_planarGammaSize != _planarReflSize)
+                    {
+                        ReleaseTexture(_planarGammaTarget);
+                        _planarGammaTarget = default;
+                        _planarGammaSize = _planarReflSize;
+                    }
+                    _builtinGammaTarget = _planarGammaTarget;
+                    _builtinGammaWidth = _planarGammaTarget.IsValid ? _planarGammaSize : 0;
+                    _builtinGammaHeight = _planarGammaTarget.IsValid ? _planarGammaSize : 0;
+                    try
+                    {
+                        EnsureBuiltinGammaTarget(_planarReflSize, _planarReflSize);
+                        _device.ClearBindings();
+                        _device.ClearColor(_builtinGammaTarget, Vec4.Zero);
+                        DrawUnifiedList(_builtinGammaTarget, _planarGammaScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: false, token);
+                        ExecuteBuiltinGammaMergePass(_planarReflColor, _planarReflSize, _planarReflSize);
+                    }
+                    finally
+                    {
+                        _planarGammaTarget = _builtinGammaTarget;
+                    }
                 }
 
                 // Draw reflected skybox into uncovered pixels with Reversed-Z depth test.
@@ -197,7 +322,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             finally
             {
+                _target = savedTarget;
                 _depthTexture = savedDepth;
+                _gbuffer0 = savedG0;
+                _gbuffer1 = savedG1;
+                _gbuffer2 = savedG2;
+                _gbuffer3 = savedG3;
+                _hdrpLightLayerTarget = savedLightLayer;
+                _gbufferExtraTargets[0] = savedG2;
+                _gbufferExtraTargets[1] = savedG3;
+                _hdrpGBufferExtra[0] = savedG2;
+                _hdrpGBufferExtra[1] = savedG3;
+                _hdrpGBufferExtra[2] = savedLightLayer;
+                _gbufferWidth = savedGWidth;
+                _gbufferHeight = savedGHeight;
+                _builtinGammaTarget = savedGammaTarget;
+                _builtinGammaWidth = savedGammaWidth;
+                _builtinGammaHeight = savedGammaHeight;
                 frameCtx.FrameId = savedFrameId;
                 frameCtx.Width = savedWidth;
                 frameCtx.Height = savedHeight;
@@ -206,6 +347,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.ViewProj = savedVp;
                 frameCtx.InvViewProj = savedInvVp;
                 frameCtx.Eye = savedEye;
+                frameCtx.HdrpSsaoReady = savedHdrpSsaoReady;
+                frameCtx.UrpSsaoReady = savedUrpSsaoReady;
             }
 
             frameCtx.ActivePlanarProbe = probe;

@@ -99,8 +99,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 secondarySampler: shadowCmp);
         }
 
-        private void ResolveBuiltInGBuffer(SceneFrameContext frame)
+        private void ResolveBuiltInGBuffer(SceneFrameContext frame, List<Scene3DShaderDraw>? builtinDeferredOverride = null)
         {
+            var builtinList = builtinDeferredOverride ?? _builtinDeferredScratch;
             EnsureSceneDeferredResolveResources();
             if (!_builtinGbufferResolvePipeline.IsValid)
             {
@@ -108,7 +109,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _builtinGbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default, default], PreviewBufferKind.Constant, mutable: true);
             }
             bool targetIsLinear = frame.Options.UnifiedMode || _linearTargets;
-            bool firstIsGamma = _builtinDeferredScratch.Count > 0 && !GetMaterialByKey(_builtinDeferredScratch[0].MaterialKey).IsLinear;
+            bool firstIsGamma = builtinList.Count > 0 && !GetMaterialByKey(builtinList[0].MaterialKey).IsLinear;
             bool convertGammaToLinear = targetIsLinear && firstIsGamma;
             var lightColor = targetIsLinear ? frame.MainLightColorLinear : frame.MainLightColorGamma;
             var ambient = targetIsLinear ? frame.AmbientEquatorLinear : ToSrgbVector(frame.AmbientEquatorLinear);
@@ -134,8 +135,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return _hdrpFgdLutImage;
         }
 
-        private void ResolveHdrpGBuffer(SceneFrameContext frame)
+        private void ResolveHdrpGBuffer(SceneFrameContext frame, List<Scene3DShaderDraw>? hdrpDeferredOverride = null)
         {
+            var hdrpList = hdrpDeferredOverride ?? _hdrpDeferredScratch;
             var lightColor = frame.MainLightColorLinear;
             if (frame.SceneLighting is { UseSceneLights: true } lighting)
             {
@@ -148,7 +150,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frame.SceneLighting?.MainLightInfo?.Hdrp?.AngularDiameter ?? Scene3DHdrpLight.DefaultAngularDiameter));
             cb[1] = new(lightColor, 1);
             HdrpDeferredLighting.WriteCamera(cb, frame.View, frame.RenderProjection, frame.Width, frame.Height);
-            bool layers = GetMaterialByKey(_hdrpDeferredScratch[0].MaterialKey).Scene.HdrpSettings is { LightLayers: true };
+            bool layers = GetMaterialByKey(hdrpList[0].MaterialKey).Scene.HdrpSettings is { LightLayers: true };
             int hdrpGen = ResolveHdrpGeneration(frame);
             if (!_hdrpResolvePipeline.IsValid)
                 _hdrpResolvePipeline = CreateDeferredResolvePipeline(HdrpDeferredLighting.SceneFragment.Value);

@@ -77,8 +77,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float NormalBias,
             float SlopeBias,
             EvaluatedHdrpShadowSettings Settings,
-            ulong CasterHash,
-            int CasterCount);
+            ulong StaticCasterHash,
+            int StaticCasterCount);
 
         private struct HdrpPunctualTileSlot
         {
@@ -112,9 +112,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float FarWorldZ;
             public Vec3 OriginWS;
             public Mat4 OrthoRev;
-            public ulong CastersHash;
-            public int CasterCount;
-            public bool AnyAnimated;
+            public ulong StaticCastersHash;
+            public int StaticCasterCount;
+            public ulong DynamicCastersHash;
+            public int DynamicCasterCount;
+            public bool HasStaticBackup;
             public float LastTime;
         }
 
@@ -132,14 +134,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private HdrpCasterBounds[] _hdrpCasterBoundsScratch = [];
         private Vec3[] _hdrpShadowMinsScratch = [];
         private Vec3[] _hdrpShadowMaxsScratch = [];
+        private CachedShadowCasterState[] _hdrpShadowCasterCache = [];
+        private int[] _hdrpShadowDirtyIndicesScratch = [];
+        private Vec3[] _hdrpShadowDirtyMinsScratch = [];
+        private Vec3[] _hdrpShadowDirtyMaxsScratch = [];
         private readonly Scene3DFlatLbvh _hdrpShadowLbvh = new();
         private int _hdrpShadowLbvhCount;
         private ulong _hdrpShadowLbvhHash;
         private readonly List<int>[] _hdrpCascadeCulledIndices = [new(), new(), new(), new()];
+        private readonly List<int>[] _hdrpCascadeStaticIndices = [new(), new(), new(), new()];
+        private readonly List<int>[] _hdrpCascadeDynamicIndices = [new(), new(), new(), new()];
         private readonly List<int>[] _hdrpPunctualSphereIndices = CreatePunctualIndexLists();
         private readonly List<int> _hdrpPunctualFaceIndices = new();
         private readonly HdrpCascadeCacheEntry[] _hdrpCascadeCache = new HdrpCascadeCacheEntry[4];
         private readonly bool[] _hdrpCascadeCacheHitScratch = new bool[4];
+        private readonly bool[] _hdrpCascadeDynamicOnlyScratch = new bool[4];
+        private readonly ulong[] _hdrpCascadeStaticHashScratch = new ulong[4];
+        private readonly ulong[] _hdrpCascadeDynamicHashScratch = new ulong[4];
         private readonly float[] _hdrpCascadeCxScratch = new float[4];
         private readonly float[] _hdrpCascadeCyScratch = new float[4];
         private readonly float[] _hdrpCascadeHalfExtentScratch = new float[4];
@@ -170,6 +181,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _hdrpShadowDummyDepth;
         private GpuGraphicsPipelineHandle _hdrpShadowTileClearPipeline;
         private GpuTextureHandle _hdrpCascadeShadowAtlas;
+        private GpuTextureHandle _hdrpStaticCascadeShadowAtlas;
         private int _hdrpCascadeAtlasWidth;
         private int _hdrpCascadeAtlasHeight;
         private GpuTextureHandle _hdrpPunctualShadowAtlas;
@@ -243,7 +255,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private HdrpDirectionalShadowCacheKey _hdrpDirShadowCacheKey;
         private bool _hdrpDirShadowCached;
         private float _hdrpDirShadowLastTime;
-        private bool _hdrpDirShadowHasAnimatedCasters;
+        private ulong _hdrpDirShadowDynamicHash;
+        private int _hdrpDirShadowDynamicCount;
 
         private void EnsureHdrpShadowBaseResources()
         {
@@ -310,6 +323,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             ReleaseTexture(_hdrpCascadeShadowAtlas);
+            ReleaseTexture(_hdrpStaticCascadeShadowAtlas);
+            _hdrpStaticCascadeShadowAtlas = default;
             _hdrpCascadeShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
@@ -321,6 +336,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpCascadeAtlasHeight = height;
             _hdrpDirShadowCached = false;
             Array.Clear(_hdrpCascadeCache);
+        }
+
+        private void EnsureHdrpStaticCascadeShadowAtlas()
+        {
+            if (_hdrpStaticCascadeShadowAtlas.IsValid)
+            {
+                return;
+            }
+            _hdrpStaticCascadeShadowAtlas = _device.CreateTexture(new PreviewTextureDesc(
+                Width: _hdrpCascadeAtlasWidth,
+                Height: _hdrpCascadeAtlasHeight,
+                Format: PreviewTextureFormat.Depth32Float,
+                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                IncludeStencil: false));
+            _device.TagTextureCategory(_hdrpStaticCascadeShadowAtlas, GpuMemoryCategory.ShadowMaps);
         }
 
         private void EnsureHdrpPunctualShadowAtlas()

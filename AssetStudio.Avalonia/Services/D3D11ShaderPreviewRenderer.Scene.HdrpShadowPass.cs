@@ -42,18 +42,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             EnsureHdrpShadowBaseResources();
 
-            // Precompute world AABBs and a deterministic transform hash across all HDRP shadow casters once per frame.
+            // Precompute world AABBs and cached deterministic hashes across all HDRP shadow casters once per frame.
             int casterCount = _hdrpShadowCastersScratch.Count;
             if (_hdrpCasterBoundsScratch.Length < casterCount)
             {
-                int cap = checked((int)BitOperations.RoundUpToPowerOf2((uint)casterCount));
+                int cap = Math.Max(64, checked((int)BitOperations.RoundUpToPowerOf2((uint)casterCount)));
                 _hdrpCasterBoundsScratch = new HdrpCasterBounds[cap];
                 _hdrpShadowMinsScratch = new Vec3[cap];
                 _hdrpShadowMaxsScratch = new Vec3[cap];
+                Array.Resize(ref _hdrpShadowCasterCache, cap);
+                _hdrpShadowDirtyIndicesScratch = new int[cap];
+                _hdrpShadowDirtyMinsScratch = new Vec3[cap];
+                _hdrpShadowDirtyMaxsScratch = new Vec3[cap];
             }
 
+            const ulong fnvPrime = 1099511628211UL;
             ulong allCastersHash = 14695981039346656037UL;
-            bool anyAnimatedCaster = false;
+            ulong allStaticCastersHash = 14695981039346656037UL;
+            ulong allDynamicCastersHash = 14695981039346656037UL;
+            int allStaticCasterCount = 0;
+            int allDynamicCasterCount = 0;
+            bool structuralChange = _hdrpShadowLbvhCount != casterCount;
+            int dirtyBoundsCount = 0;
             for (int i = 0; i < casterCount; i++)
             {
                 var item = _hdrpShadowCastersScratch[i];
@@ -61,21 +71,102 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     rendered.Add(item.ItemIndex);
                 }
-                ComputeDrawWorldAabb(in item, out var minW, out var maxW);
+
+                ulong matRev = 0UL;
+                bool animated = false;
+                if (TryGetMaterial(item.MaterialKey, out var mat))
+                {
+                    matRev = mat.ShadowRevision;
+                    animated = mat.Scene.IsAnimated;
+                }
+                ulong meshRev = GetMeshByKey(item.MeshKey).ShadowRevision;
+
+                Vec3 minW;
+                Vec3 maxW;
+                ulong itemHash;
+                if (!structuralChange)
+                {
+                    ref var prev = ref _hdrpShadowCasterCache[i];
+                    if (prev.ItemIndex == item.ItemIndex
+                        && prev.MaterialKey == item.MaterialKey
+                        && prev.MeshKey == item.MeshKey
+                        && prev.IsFallbackPbr == item.IsFallbackPbr
+                        && prev.MaterialRevision == matRev
+                        && prev.MeshRevision == meshRev
+                        && prev.CastShadows == item.CastShadows
+                        && prev.WorldUnity == item.WorldUnity
+                        && prev.WorldCenterUnity == item.WorldCenterUnity
+                        && prev.WorldBoundsExtentUnity == item.WorldBoundsExtentUnity)
+                    {
+                        minW = prev.MinW;
+                        maxW = prev.MaxW;
+                        itemHash = prev.Hash;
+                        animated = prev.IsAnimated;
+                    }
+                    else
+                    {
+                        if (prev.ItemIndex != item.ItemIndex)
+                        {
+                            structuralChange = true;
+                        }
+                        ComputeDrawWorldAabb(in item, out minW, out maxW);
+                        itemHash = HashShadowCaster(14695981039346656037UL, in item);
+                        if (minW != prev.MinW || maxW != prev.MaxW)
+                        {
+                            _hdrpShadowDirtyIndicesScratch[dirtyBoundsCount] = i;
+                            _hdrpShadowDirtyMinsScratch[dirtyBoundsCount] = minW;
+                            _hdrpShadowDirtyMaxsScratch[dirtyBoundsCount] = maxW;
+                            dirtyBoundsCount++;
+                        }
+                        prev = new CachedShadowCasterState(
+                            item.ItemIndex, matRev, meshRev, item.CastShadows, animated,
+                            item.IsFallbackPbr, item.MaterialKey, item.MeshKey, item.WorldUnity,
+                            item.WorldCenterUnity, item.WorldBoundsExtentUnity, minW, maxW, itemHash);
+                    }
+                }
+                else
+                {
+                    ComputeDrawWorldAabb(in item, out minW, out maxW);
+                    itemHash = HashShadowCaster(14695981039346656037UL, in item);
+                    _hdrpShadowCasterCache[i] = new CachedShadowCasterState(
+                        item.ItemIndex, matRev, meshRev, item.CastShadows, animated,
+                        item.IsFallbackPbr, item.MaterialKey, item.MeshKey, item.WorldUnity,
+                        item.WorldCenterUnity, item.WorldBoundsExtentUnity, minW, maxW, itemHash);
+                }
+
                 var center = 0.5f * (minW + maxW);
                 var extent = 0.5f * (maxW - minW);
-                bool animated = TryGetMaterial(item.MaterialKey, out var mat) && mat.Scene.IsAnimated;
-                anyAnimatedCaster |= animated;
                 _hdrpCasterBoundsScratch[i] = new HdrpCasterBounds(minW, maxW, center, extent, animated);
                 _hdrpShadowMinsScratch[i] = minW;
                 _hdrpShadowMaxsScratch[i] = maxW;
-                allCastersHash = HashShadowCaster(allCastersHash, in item);
+                allCastersHash = (allCastersHash ^ itemHash) * fnvPrime;
+                if (animated)
+                {
+                    allDynamicCasterCount++;
+                    allDynamicCastersHash = (allDynamicCastersHash ^ itemHash) * fnvPrime;
+                }
+                else
+                {
+                    allStaticCasterCount++;
+                    allStaticCastersHash = (allStaticCastersHash ^ itemHash) * fnvPrime;
+                }
             }
 
-            if (!ForceBruteForceShadowCulling && (_hdrpShadowLbvhCount != casterCount || _hdrpShadowLbvhHash != allCastersHash))
+            if (!ForceBruteForceShadowCulling)
             {
-                _hdrpShadowLbvh.Rebuild(_hdrpShadowMinsScratch.AsSpan(0, casterCount), _hdrpShadowMaxsScratch.AsSpan(0, casterCount));
-                _hdrpShadowLbvhCount = casterCount;
+                bool needsRebuild = structuralChange || _hdrpShadowLbvhCount != casterCount || dirtyBoundsCount > casterCount / 2;
+                if (!needsRebuild && dirtyBoundsCount > 0)
+                {
+                    needsRebuild = !_hdrpShadowLbvh.RefitDirtySlots(
+                        _hdrpShadowDirtyIndicesScratch.AsSpan(0, dirtyBoundsCount),
+                        _hdrpShadowDirtyMinsScratch.AsSpan(0, dirtyBoundsCount),
+                        _hdrpShadowDirtyMaxsScratch.AsSpan(0, dirtyBoundsCount));
+                }
+                if (needsRebuild)
+                {
+                    _hdrpShadowLbvh.Rebuild(_hdrpShadowMinsScratch.AsSpan(0, casterCount), _hdrpShadowMaxsScratch.AsSpan(0, casterCount));
+                    _hdrpShadowLbvhCount = casterCount;
+                }
                 _hdrpShadowLbvhHash = allCastersHash;
             }
 
@@ -115,7 +206,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         CascadeShadowBorder2: 0.2f,
                         CascadeShadowBorder3: 0.2f);
                 int cascadeCount = Math.Clamp(shadowSettings.CascadeShadowSplitCount, 1, 4);
-                int tileSize = Math.Clamp(hd is { ShadowResolution: > 0 } hdRes ? hdRes.ShadowResolution : 1024, 256, 1024);
+                int maxTileDim = ShaderPreviewService.MaxDrawTargetSize;
+                int requestedTileSize = hd is { ShadowResolution: > 0 } hdRes ? hdRes.ShadowResolution : 1024;
+                int tileSize = Math.Clamp(requestedTileSize, 256, maxTileDim);
+                if (tileSize > 1024)
+                {
+                    var memBudget = _device.QueryMemoryBudget();
+                    if (memBudget.BudgetQuerySupported && memBudget.LocalBudgetBytes > 0)
+                    {
+                        long atlasDim = cascadeCount > 1 ? tileSize * 2L : tileSize;
+                        long estimatedBytes = atlasDim * atlasDim * 4L;
+                        if (estimatedBytes * 8L > memBudget.LocalBudgetBytes)
+                        {
+                            tileSize = 1024;
+                        }
+                    }
+                }
                 int atlasW = cascadeCount > 1 ? tileSize * 2 : tileSize;
                 int atlasH = cascadeCount > 1 ? tileSize * 2 : tileSize;
                 float slopeBias = hd is { } hdSlope ? Math.Clamp(hdSlope.SlopeBias, 0f, 4f) : 0.5f;
@@ -139,13 +245,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     normalBias,
                     slopeBias,
                     shadowSettings,
-                    allCastersHash,
-                    casterCount);
+                    allStaticCastersHash,
+                    allStaticCasterCount);
 
                 bool dirCacheHit = !ForceDisableShadowCache
                     && _hdrpDirShadowCached
                     && _hdrpDirShadowCacheKey == dirCacheKey
-                    && (!_hdrpDirShadowHasAnimatedCasters || _hdrpDirShadowLastTime == frameCtx.Time);
+                    && ((allDynamicCasterCount == 0 && _hdrpDirShadowDynamicCount == 0)
+                        || (_hdrpDirShadowDynamicCount == allDynamicCasterCount
+                            && _hdrpDirShadowDynamicHash == allDynamicCastersHash
+                            && _hdrpDirShadowLastTime == frameCtx.Time));
 
                 if (dirCacheHit)
                 {
@@ -164,13 +273,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         normalBias,
                         slopeBias,
                         casterCount,
-                        allCastersHash,
-                        anyAnimatedCaster,
                         token);
                     _hdrpDirShadowCacheKey = dirCacheKey;
                     _hdrpDirShadowCached = !ForceDisableShadowCache;
                     _hdrpDirShadowLastTime = frameCtx.Time;
-                    _hdrpDirShadowHasAnimatedCasters = anyAnimatedCaster;
+                    _hdrpDirShadowDynamicHash = allDynamicCastersHash;
+                    _hdrpDirShadowDynamicCount = allDynamicCasterCount;
                 }
 
                 totalShadowSlots = cascadeCount;
@@ -294,8 +402,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         for (int sIdx = 0; sIdx < sphereList.Count; sIdx++)
                         {
                             int c = sphereList[sIdx];
-                            var item = _hdrpShadowCastersScratch[c];
-                            localHash = HashShadowCaster(localHash, in item);
+                            localHash = (localHash ^ _hdrpShadowCasterCache[c].Hash) * fnvPrime;
                             localAnimated |= _hdrpCasterBoundsScratch[c].IsAnimated;
                         }
 

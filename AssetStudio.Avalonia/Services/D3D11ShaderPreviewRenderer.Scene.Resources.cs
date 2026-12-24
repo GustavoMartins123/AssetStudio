@@ -191,16 +191,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         remaining = Math.Max(0L, targetBytes - reclaimedBytes);
                     }
 
-                    if (remaining > 0L && (_planarReflColor.IsValid || _planarReflDepth.IsValid))
+                    if (remaining > 0L && (_planarReflColor.IsValid || _planarReflDepth.IsValid || _planarGbuffer0.IsValid || _planarGammaTarget.IsValid))
                     {
                         long planarBytes = EstimatePlanarReflectionTargetBytes();
-                        ReleaseTexture(_planarReflColor);
-                        ReleaseTexture(_planarReflDepth);
-                        _planarReflColor = default;
-                        _planarReflDepth = default;
-                        _planarReflSize = 0;
-                        _planarHasMips = false;
-                        _planarReflHasStencil = false;
+                        ReleasePlanarReflectionTargets();
                         reclaimedBytes = SaturatingAddLong(reclaimedBytes, planarBytes);
                         evictedCount++;
                         remaining = Math.Max(0L, targetBytes - reclaimedBytes);
@@ -340,6 +334,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                     IncludeStencil: _planarReflHasStencil));
             }
+            if (_planarGbuffer0.IsValid && _planarGbufferSize > 0)
+            {
+                var usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource;
+                for (int i = 0; i < SceneGBufferFormats.Length; i++)
+                {
+                    total += PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(_planarGbufferSize, _planarGbufferSize, SceneGBufferFormats[i], usage));
+                }
+                if (_planarHdrpLightLayer.IsValid)
+                {
+                    total += PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(_planarGbufferSize, _planarGbufferSize, PreviewTextureFormat.Rgba8Unorm, usage));
+                }
+            }
+            if (_planarGammaTarget.IsValid && _planarGammaSize > 0)
+            {
+                total += PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                    _planarGammaSize, _planarGammaSize, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            }
             return total;
         }
 
@@ -446,6 +457,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _residentTextureStubs.Clear();
+            InvalidateUnifiedDrawListCache();
 
             using (_device.EnterContextScope())
             {
@@ -601,7 +613,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         ReleaseBuffer(variant.GpuBuffer);
                     }
-                    ReleaseBuffer(slGroup.FallbackGpuBuffer);
                 }
                 _sharedShadowLayerGroups.Clear();
                 foreach (var dynCb in _sharedDynamicPerDrawBuffers.Values)
@@ -811,7 +822,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             ReleaseBuffer(variant.GpuBuffer);
                         }
-                        ReleaseBuffer(slGroup.FallbackGpuBuffer);
                     }
                     foreach (var dynCb in _sharedDynamicPerDrawBuffers.Values)
                     {

@@ -474,12 +474,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private sealed class SharedShadowLayerBufferGroup(byte[] baseData, byte[] scratchData)
         {
-            public const int MaxCachedVariants = 16;
             public byte[] BaseData { get; } = baseData;
             public byte[] ScratchData { get; } = scratchData;
             public long BaseLastUpdatedFrameId;
             public Dictionary<(byte ShadowState, uint LayerMask), SharedShadowLayerVariant> Variants { get; } = new();
-            public GpuBufferHandle FallbackGpuBuffer;
         }
 
         private sealed class SharedFrameValuesEntry(

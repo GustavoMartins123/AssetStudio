@@ -197,6 +197,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool isMirrored,
             ReadOnlySpan<int> indexMap = default)
         {
+            if (_instancedBatchMatrixScratch.Length < instanceCount)
+            {
+                EnsureArrayCapacity(ref _instancedBatchMatrixScratch, instanceCount, 512);
+            }
             for (int i = 0; i < instanceCount; i++)
             {
                 int itemIdx = indexMap.IsEmpty ? startIndex + i : indexMap[startIndex + i];
@@ -450,18 +454,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (CanUseCbRingForInstancedBuffer(cb))
                 {
                     var slice = _chunkSlices[sliceCursor++];
-                    _device.SetConstantBufferRange(kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
-                    if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
-                    {
-                        if (kind == ShaderPreviewProgramKind.Vertex && (uint)cb.Slot < 16u)
-                        {
-                            bindState.LastVsCbIds[cb.Slot] = -1;
-                        }
-                        else if (kind == ShaderPreviewProgramKind.Pixel && (uint)cb.Slot < 16u)
-                        {
-                            bindState.LastPsCbIds[cb.Slot] = -1;
-                        }
-                    }
+                    SetConstantBufferRangeTracked(ref bindState, trackBindState, kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
                     continue;
                 }
 
@@ -494,7 +487,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (cb.HasInstancedBatchUpdates)
                 {
                     int len = cb.HasInstancedDynamicArrays ? cb.InstancedAlignedSize : cb.BaseData!.Length;
-                    _instancedFallbackPackScratch ??= new byte[CbRingMaxSliceBytes];
+                    if (_instancedFallbackPackScratch == null || _instancedFallbackPackScratch.Length < len)
+                    {
+                        _instancedFallbackPackScratch = new byte[Math.Max(CbRingMaxSliceBytes, len)];
+                    }
                     var dest = _instancedFallbackPackScratch.AsSpan(0, len);
                     PackInstancedBufferInto(dest, cb, items, startIndex, instanceCount, isMirrored,
                         view, projection, frameCtx, ref firstDrawCtx, isLinear, indexMap);

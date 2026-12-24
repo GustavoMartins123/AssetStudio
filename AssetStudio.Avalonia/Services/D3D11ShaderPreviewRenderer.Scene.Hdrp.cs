@@ -230,8 +230,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var passState = mat.Passes[0].Operation.Pass.State;
                 // Only the stock, unbiased DBufferMesh pass guarantees original vertex bounds and standard depth occlusion.
                 if (scene.ShaderName != "HDRP/Decal" ||
-                    scene.Values.GetValueOrDefault("_DecalMeshDepthBias").X != 0f ||
-                    scene.Values.GetValueOrDefault("_DecalMeshViewBias").X != 0f ||
+                    mat.DecalMeshDepthBias != 0f ||
+                    mat.DecalMeshViewBias != 0f ||
                     passState.ZTest is not (ShaderPreviewDepth.LEqual or ShaderPreviewDepth.Less) ||
                     !passState.ZClip ||
                     passState.OffsetFactor != 0f ||
@@ -346,8 +346,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private int CompareDecals(Scene3DShaderDraw a, Scene3DShaderDraw b)
         {
-            float orderA = GetMaterialByKey(a.MaterialKey).Scene.Values.GetValueOrDefault("_DrawOrder").X;
-            float orderB = GetMaterialByKey(b.MaterialKey).Scene.Values.GetValueOrDefault("_DrawOrder").X;
+            float orderA = GetMaterialByKey(a.MaterialKey).DrawOrder;
+            float orderB = GetMaterialByKey(b.MaterialKey).DrawOrder;
             int order = orderA.CompareTo(orderB);
             return order != 0 ? order : a.ItemIndex.CompareTo(b.ItemIndex);
         }

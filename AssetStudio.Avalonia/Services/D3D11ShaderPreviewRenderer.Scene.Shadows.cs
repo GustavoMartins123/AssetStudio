@@ -34,6 +34,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ulong CulledCasterHash,
             int CulledCasterCount);
 
+        private readonly record struct CachedShadowCasterState(
+            int ItemIndex,
+            ulong MaterialRevision,
+            ulong MeshRevision,
+            byte CastShadows,
+            bool IsAnimated,
+            bool IsFallbackPbr,
+            int MaterialKey,
+            int MeshKey,
+            NumericsMatrix4x4 WorldUnity,
+            NumericsVector3 WorldCenterUnity,
+            NumericsVector3 WorldBoundsExtentUnity,
+            NumericsVector3 MinW,
+            NumericsVector3 MaxW,
+            ulong Hash);
+
         private readonly List<Scene3DShaderDraw> _shadowCastersScratch = new();
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ShaderPreviewCull Cull, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _realShadowCasterPipelines = new();
         private readonly Dictionary<(bool AlphaClip, ShaderPreviewCull Cull, bool FrontCcw, PreviewVertexLayoutKind Layout, bool CameraDepth), GpuGraphicsPipelineHandle> _fallbackShadowCasterPipelines = new();
@@ -41,12 +57,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Scene3DFlatLbvh _dirShadowLbvh = new();
         private NumericsVector3[] _dirShadowMinsScratch = Array.Empty<NumericsVector3>();
         private NumericsVector3[] _dirShadowMaxsScratch = Array.Empty<NumericsVector3>();
+        private CachedShadowCasterState[] _dirShadowCasterCache = Array.Empty<CachedShadowCasterState>();
+        private int[] _dirShadowDirtyIndicesScratch = Array.Empty<int>();
+        private NumericsVector3[] _dirShadowDirtyMinsScratch = Array.Empty<NumericsVector3>();
+        private NumericsVector3[] _dirShadowDirtyMaxsScratch = Array.Empty<NumericsVector3>();
         private readonly List<int> _dirShadowCulledIndices = new();
+        private readonly List<int> _dirShadowStaticCulledIndices = new();
+        private readonly List<int> _dirShadowDynamicCulledIndices = new();
         private ulong _dirShadowLbvhHash;
         private int _dirShadowLbvhCount;
         private DirectionalShadowCacheKey _dirShadowCacheKey;
+        private ulong _dirShadowDynamicHash;
         private bool _dirShadowCached;
         private float _dirShadowLastTime;
+        private bool _shadowMapContainsDynamic;
         internal int LastFrameDirShadowDrawCount { get; private set; }
         internal bool LastFrameDirShadowCacheHit { get; private set; }
 
@@ -562,14 +586,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _screenSpaceShadowWidth = 0;
             _screenSpaceShadowHeight = 0;
             _staticShadowMapValid = false;
+            _shadowMapContainsDynamic = false;
             _shadowMapContainsWalkAvatar = false;
             _lastWalkAvatarShadowKey = 0;
             _shadowCastersScratch.Clear();
             _dirShadowCulledIndices.Clear();
+            _dirShadowStaticCulledIndices.Clear();
+            _dirShadowDynamicCulledIndices.Clear();
             _dirShadowMinsScratch = Array.Empty<NumericsVector3>();
             _dirShadowMaxsScratch = Array.Empty<NumericsVector3>();
+            _dirShadowCasterCache = Array.Empty<CachedShadowCasterState>();
+            _dirShadowDirtyIndicesScratch = Array.Empty<int>();
+            _dirShadowDirtyMinsScratch = Array.Empty<NumericsVector3>();
+            _dirShadowDirtyMaxsScratch = Array.Empty<NumericsVector3>();
             _dirShadowLbvhCount = 0;
             _dirShadowLbvhHash = 0;
+            _dirShadowDynamicHash = 0;
             _dirShadowCached = false;
             foreach (var pipeline in _realShadowCasterPipelines.Values)
             {
@@ -597,6 +629,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _shadowMap = default;
             _staticShadowMap = default;
             _staticShadowMapValid = false;
+            _shadowMapContainsDynamic = false;
             _shadowMapContainsWalkAvatar = false;
             _lastWalkAvatarShadowKey = 0;
             _shadowComparisonSampler = default;
@@ -614,10 +647,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _screenSpaceShadowPipeline = default;
             _shadowCastersScratch.Clear();
             _dirShadowCulledIndices.Clear();
+            _dirShadowStaticCulledIndices.Clear();
+            _dirShadowDynamicCulledIndices.Clear();
             _dirShadowMinsScratch = Array.Empty<NumericsVector3>();
             _dirShadowMaxsScratch = Array.Empty<NumericsVector3>();
+            _dirShadowCasterCache = Array.Empty<CachedShadowCasterState>();
+            _dirShadowDirtyIndicesScratch = Array.Empty<int>();
+            _dirShadowDirtyMinsScratch = Array.Empty<NumericsVector3>();
+            _dirShadowDirtyMaxsScratch = Array.Empty<NumericsVector3>();
             _dirShadowLbvhCount = 0;
             _dirShadowLbvhHash = 0;
+            _dirShadowDynamicHash = 0;
             _dirShadowCached = false;
             foreach (var pipeline in _realShadowCasterPipelines.Values)
             {

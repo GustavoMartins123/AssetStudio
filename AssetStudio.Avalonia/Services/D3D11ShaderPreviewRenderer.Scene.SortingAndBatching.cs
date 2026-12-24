@@ -156,8 +156,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return firstLayout != PreviewVertexLayoutKind.SplitExtended240 || first.Stream2 == candidate.Stream2;
         }
 
-        private ulong BuildOpaqueSortKey(in Scene3DShaderDraw draw, bool isShadowPass, bool instanceByMaterial)
+        private ulong BuildOpaqueSortKey(in Scene3DShaderDraw draw, bool isShadowPass, bool instanceByMaterial, out bool saturated)
         {
+            saturated = false;
             ulong isFallback = draw.IsFallbackPbr ? 1UL : 0UL;
             ulong frontCcw = IsMirroredTransform(draw.WorldUnity) ? 1UL : 0UL;
             ulong twoSided;
@@ -177,7 +178,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var layout = hasMesh
                         ? ResolveMeshVertexLayout(in sortMesh, depthOrShadowPass: false, canUseSplitDepth20: false)
                         : PreviewVertexLayoutKind.Monolithic240;
-                    pipelineId = ((fb.Transparent ? 2UL : 0UL) | twoSided | ((ulong)(uint)layout << 2)) & 0xFFFUL;
+                    ulong rawPipeId = (fb.Transparent ? 2UL : 0UL) | twoSided | ((ulong)(uint)layout << 2);
+                    if (rawPipeId >= 0xFFFUL)
+                    {
+                        pipelineId = 0xFFFUL;
+                        saturated = true;
+                    }
+                    else
+                    {
+                        pipelineId = rawPipeId;
+                    }
                     uint primaryVbId = layout == PreviewVertexLayoutKind.Monolithic240
                         ? (uint)sortMesh.MonolithicVertices.Id
                         : (uint)sortMesh.Stream0.Id;
@@ -185,7 +195,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     uint samplerId = (uint)(fb.MaterialSampler.IsValid ? fb.MaterialSampler.Id : _fallbackLinearWrapSampler.Id);
                     uint geoHash = (primaryVbId * 2654435761u) ^ (ibId * 2246822519u) ^ (sortMesh.IsIndex16 ? 0x9E3779B9u : 0u) ^ (samplerId * 3266489917u);
                     ulong geoGroup = (ulong)(geoHash ^ (geoHash >> 16)) & 0xFFFFFUL;
-                    ulong probeBits = (ulong)(uint)(draw.ReflectionProbeIndex + 1) & 0x1FUL;
+                    uint rawProbe = unchecked((uint)(draw.ReflectionProbeIndex + 1));
+                    ulong probeBits;
+                    if (rawProbe >= 0x1FUL)
+                    {
+                        probeBits = 0x1FUL;
+                        saturated = true;
+                    }
+                    else
+                    {
+                        probeBits = rawProbe;
+                    }
                     ulong fbLogDepth = (ulong)(FloatToSortableUInt(draw.ViewDepth) >> 18) & 0x3FFFUL;
                     return (1UL << 63)
                         | (frontCcw << 62)
@@ -197,7 +217,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 pipelineId = (fb.Transparent ? 2UL : 0UL) | twoSided;
-                materialSlot = (ulong)(uint)fb.DenseSlot & 0x1FFFUL;
+                uint rawFbMatSlot = unchecked((uint)fb.DenseSlot);
+                if (rawFbMatSlot >= 0x1FFFUL)
+                {
+                    materialSlot = 0x1FFFUL;
+                    saturated = true;
+                }
+                else
+                {
+                    materialSlot = rawFbMatSlot;
+                }
             }
             else
             {
@@ -206,8 +235,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ? (draw.CastShadows == Renderer.ShadowCastingModeTwoSided
                         || (mat.ShadowCasterPass?.Operation.Pass.State.Cull ?? mat.PrimaryCull) == ShaderPreviewCull.Off)
                     : mat.PrimaryTwoSided) ? 1UL : 0UL;
-                pipelineId = (ulong)(uint)mat.PrimaryPipelineSortId & 0xFFFUL;
-                materialSlot = (ulong)(uint)mat.DenseSlot & 0x1FFFUL;
+                uint rawPipeId = unchecked((uint)mat.PrimaryPipelineSortId);
+                if (rawPipeId >= 0xFFFUL)
+                {
+                    pipelineId = 0xFFFUL;
+                    saturated = true;
+                }
+                else
+                {
+                    pipelineId = rawPipeId;
+                }
+                uint rawMatSlot = unchecked((uint)mat.DenseSlot);
+                if (rawMatSlot >= 0x1FFFUL)
+                {
+                    materialSlot = 0x1FFFUL;
+                    saturated = true;
+                }
+                else
+                {
+                    materialSlot = rawMatSlot;
+                }
             }
 
             ulong envKey = 0UL;
@@ -215,13 +262,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 bool useLm = draw.IsFallbackPbr || GetMaterialByKey(draw.MaterialKey).UsesPerDrawLightmap;
                 bool useProbe = draw.IsFallbackPbr || GetMaterialByKey(draw.MaterialKey).UsesPerDrawSpecCube;
-                ulong lmBits = useLm ? ((ulong)(uint)(draw.LightmapIndex + 1) & 0x1FUL) : 0UL;
-                ulong probeBits = useProbe ? ((ulong)(uint)(draw.ReflectionProbeIndex + 1) & 0x1FUL) : 0UL;
+                ulong lmBits = 0UL;
+                if (useLm)
+                {
+                    uint rawLm = unchecked((uint)(draw.LightmapIndex + 1));
+                    if (rawLm >= 0x1FUL)
+                    {
+                        lmBits = 0x1FUL;
+                        saturated = true;
+                    }
+                    else
+                    {
+                        lmBits = rawLm;
+                    }
+                }
+                ulong probeBits = 0UL;
+                if (useProbe)
+                {
+                    uint rawProbe = unchecked((uint)(draw.ReflectionProbeIndex + 1));
+                    if (rawProbe >= 0x1FUL)
+                    {
+                        probeBits = 0x1FUL;
+                        saturated = true;
+                    }
+                    else
+                    {
+                        probeBits = rawProbe;
+                    }
+                }
                 envKey = (lmBits << 5) | probeBits;
             }
 
             ulong meshSlot;
-            if (!isShadowPass && !instanceByMaterial && draw.IsFallbackPbr && UsesVulkanMdi && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
+            if (!isShadowPass && draw.IsFallbackPbr && UsesVulkanMdi && !instanceByMaterial && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
             {
                 var layout = ResolveMeshVertexLayout(in mdiSortMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
                 uint primaryVbId = layout == PreviewVertexLayoutKind.Monolithic240
@@ -231,9 +304,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 uint geoHash = (primaryVbId * 2654435761u) ^ (ibId * 2246822519u) ^ ((uint)layout * 3266489917u) ^ (mdiSortMesh.IsIndex16 ? 0x9E3779B9u : 0u);
                 meshSlot = (ulong)(geoHash ^ (geoHash >> 16)) & 0xFFFUL;
             }
+            else if (TryGetMeshSlot(draw.MeshKey, out int mSlot))
+            {
+                uint rawMesh = unchecked((uint)mSlot);
+                if (rawMesh >= 0xFFFUL)
+                {
+                    meshSlot = 0xFFFUL;
+                    saturated = true;
+                }
+                else
+                {
+                    meshSlot = rawMesh;
+                }
+            }
             else
             {
-                meshSlot = TryGetMeshSlot(draw.MeshKey, out int mSlot) ? ((ulong)(uint)mSlot & 0xFFFUL) : 0UL;
+                meshSlot = 0UL;
             }
             ulong logDepth = (ulong)(FloatToSortableUInt(draw.ViewDepth) >> 18) & 0x3FFFUL;
 
@@ -245,6 +331,118 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 | (envKey << 26)
                 | (meshSlot << 14)
                 | logDepth;
+        }
+
+        private int CompareOpaqueDrawsExact(in Scene3DShaderDraw a, in Scene3DShaderDraw b, bool isShadowPass, bool instanceByMaterial)
+        {
+            int cmp = a.IsFallbackPbr.CompareTo(b.IsFallbackPbr);
+            if (cmp != 0) return cmp;
+            cmp = IsMirroredTransform(a.WorldUnity).CompareTo(IsMirroredTransform(b.WorldUnity));
+            if (cmp != 0) return cmp;
+
+            if (a.IsFallbackPbr)
+            {
+                var fbA = GetFallbackMaterialByKey(a.MaterialKey);
+                var fbB = GetFallbackMaterialByKey(b.MaterialKey);
+                bool twoA = isShadowPass ? (a.CastShadows == Renderer.ShadowCastingModeTwoSided || fbA.DoubleSided) : fbA.DoubleSided;
+                bool twoB = isShadowPass ? (b.CastShadows == Renderer.ShadowCastingModeTwoSided || fbB.DoubleSided) : fbB.DoubleSided;
+                cmp = twoA.CompareTo(twoB);
+                if (cmp != 0) return cmp;
+                if (!isShadowPass && UsesVulkanBindlessMdi && !instanceByMaterial)
+                {
+                    cmp = a.ReflectionProbeIndex.CompareTo(b.ReflectionProbeIndex);
+                    if (cmp != 0) return cmp;
+                }
+                else
+                {
+                    cmp = fbA.DenseSlot.CompareTo(fbB.DenseSlot);
+                    if (cmp != 0) return cmp;
+                }
+            }
+            else
+            {
+                var matA = GetMaterialByKey(a.MaterialKey);
+                var matB = GetMaterialByKey(b.MaterialKey);
+                bool twoA = isShadowPass ? (a.CastShadows == Renderer.ShadowCastingModeTwoSided || (matA.ShadowCasterPass?.Operation.Pass.State.Cull ?? matA.PrimaryCull) == ShaderPreviewCull.Off) : matA.PrimaryTwoSided;
+                bool twoB = isShadowPass ? (b.CastShadows == Renderer.ShadowCastingModeTwoSided || (matB.ShadowCasterPass?.Operation.Pass.State.Cull ?? matB.PrimaryCull) == ShaderPreviewCull.Off) : matB.PrimaryTwoSided;
+                cmp = twoA.CompareTo(twoB);
+                if (cmp != 0) return cmp;
+                cmp = matA.PrimaryPipelineSortId.CompareTo(matB.PrimaryPipelineSortId);
+                if (cmp != 0) return cmp;
+                cmp = matA.DenseSlot.CompareTo(matB.DenseSlot);
+                if (cmp != 0) return cmp;
+            }
+
+            if (!isShadowPass)
+            {
+                cmp = a.LightmapIndex.CompareTo(b.LightmapIndex);
+                if (cmp != 0) return cmp;
+                cmp = a.ReflectionProbeIndex.CompareTo(b.ReflectionProbeIndex);
+                if (cmp != 0) return cmp;
+            }
+
+            int slotA = TryGetMeshSlot(a.MeshKey, out int sA) ? sA : -1;
+            int slotB = TryGetMeshSlot(b.MeshKey, out int sB) ? sB : -1;
+            cmp = slotA.CompareTo(slotB);
+            if (cmp != 0) return cmp;
+            cmp = FloatToSortableUInt(a.ViewDepth).CompareTo(FloatToSortableUInt(b.ViewDepth));
+            return cmp != 0 ? cmp : a.ItemIndex.CompareTo(b.ItemIndex);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsOpaqueSortKeySaturated(ulong key, bool isShadowPass)
+        {
+            if (((key >> 49) & 0xFFFUL) == 0xFFFUL)
+            {
+                return true;
+            }
+            if ((key & (1UL << 63)) != 0 && !isShadowPass && ((key >> 24) & 0x1FUL) == 0x1FUL)
+            {
+                return true;
+            }
+            if (((key >> 36) & 0x1FFFUL) == 0x1FFFUL)
+            {
+                return true;
+            }
+            if (!isShadowPass && (((key >> 31) & 0x1FUL) == 0x1FUL || ((key >> 26) & 0x1FUL) == 0x1FUL))
+            {
+                return true;
+            }
+            return ((key >> 14) & 0xFFFUL) == 0xFFFUL;
+        }
+
+        private readonly struct OpaqueDrawExactComparer(
+            SceneRenderer renderer,
+            List<Scene3DShaderDraw> list,
+            bool isShadowPass,
+            bool instanceByMaterial) : IComparer<DrawSortEntry>
+        {
+            public int Compare(DrawSortEntry a, DrawSortEntry b)
+            {
+                var span = CollectionsMarshal.AsSpan(list);
+                return renderer.CompareOpaqueDrawsExact(in span[a.Index], in span[b.Index], isShadowPass, instanceByMaterial);
+            }
+        }
+
+        private void ResolveSaturatedOpaqueRuns(List<Scene3DShaderDraw> list, Span<DrawSortEntry> entries, bool isShadowPass, bool instanceByMaterial)
+        {
+            int runStart = 0;
+            while (runStart < entries.Length)
+            {
+                ulong key = entries[runStart].Key;
+                int runEnd = runStart + 1;
+                while (runEnd < entries.Length && entries[runEnd].Key == key)
+                {
+                    runEnd++;
+                }
+                int runLen = runEnd - runStart;
+                if (runLen > 1 && IsOpaqueSortKeySaturated(key, isShadowPass))
+                {
+                    var sub = entries.Slice(runStart, runLen);
+                    sub.Sort(new OpaqueDrawExactComparer(this, list, isShadowPass, instanceByMaterial));
+                }
+                runStart = runEnd;
+            }
         }
 
         private void SortOpaqueDrawsRadix(List<Scene3DShaderDraw> list, bool isShadowPass = false, bool instanceByMaterial = false)
@@ -264,20 +462,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var span = CollectionsMarshal.AsSpan(list);
             var entries = _sortEntriesA.AsSpan(0, count);
-            ulong previous = BuildOpaqueSortKey(in span[0], isShadowPass, instanceByMaterial);
+            bool anySaturated = false;
+            ulong previous = BuildOpaqueSortKey(in span[0], isShadowPass, instanceByMaterial, out bool firstSat);
+            anySaturated |= firstSat;
             entries[0] = new DrawSortEntry(previous, 0);
             ulong varyingBits = 0;
             bool ordered = true;
             for (int i = 1; i < count; i++)
             {
-                ulong key = BuildOpaqueSortKey(in span[i], isShadowPass, instanceByMaterial);
+                ulong key = BuildOpaqueSortKey(in span[i], isShadowPass, instanceByMaterial, out bool sat);
+                anySaturated |= sat;
                 ordered &= key >= previous;
                 varyingBits |= key ^ previous;
                 entries[i] = new DrawSortEntry(key, i);
                 previous = key;
             }
-            if (ordered) return;
-            RadixSortDrawKeys(entries, _sortEntriesB.AsSpan(0, count), varyingBits);
+            if (!ordered)
+            {
+                RadixSortDrawKeys(entries, _sortEntriesB.AsSpan(0, count), varyingBits);
+            }
+            if (anySaturated)
+            {
+                ResolveSaturatedOpaqueRuns(list, entries, isShadowPass, instanceByMaterial);
+            }
+            else if (ordered)
+            {
+                return;
+            }
 
             ApplyDrawOrder(span, entries);
         }
@@ -730,7 +941,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return false;
             }
-            int limit = 511;
+            int limit = int.MaxValue;
             for (int i = 0; i < material.Passes.Length; i++)
             {
                 var inst = material.Passes[i].InstancedPass;
@@ -743,8 +954,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     limit = inst.MaxBatchInstances;
                 }
             }
+            if (limit == int.MaxValue || limit < 2)
+            {
+                return false;
+            }
             maxBatchInstances = limit;
-            return limit >= 2;
+            return true;
         }
 
         private bool CanBatchAllMaterialPasses(
@@ -1009,12 +1224,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     AppendChunkSlice(slice);
                     _gpuProfiler?.RecordUpload(rawLen);
                     LastFrameCbRingSliceCount++;
-                    if (seenSharedCount < _packSeenShared.Length)
+                    if (seenSharedCount >= _packSeenShared.Length)
                     {
-                        _packSeenShared[seenSharedCount] = sharedPerDraw;
-                        _packSeenSlices[seenSharedCount] = slice;
-                        seenSharedCount++;
+                        int newCap = _packSeenShared.Length * 2;
+                        Array.Resize(ref _packSeenShared, newCap);
+                        Array.Resize(ref _packSeenSlices, newCap);
                     }
+                    _packSeenShared[seenSharedCount] = sharedPerDraw;
+                    _packSeenSlices[seenSharedCount] = slice;
+                    seenSharedCount++;
                     continue;
                 }
 
@@ -1117,18 +1335,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (CanUseCbRingForBuffer(cb))
                 {
                     var slice = _chunkSlices[sliceCursor++];
-                    _device.SetConstantBufferRange(kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
-                    if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
-                    {
-                        if (kind == ShaderPreviewProgramKind.Vertex && (uint)cb.Slot < 16u)
-                        {
-                            bindState.LastVsCbIds[cb.Slot] = -1;
-                        }
-                        else if (kind == ShaderPreviewProgramKind.Pixel && (uint)cb.Slot < 16u)
-                        {
-                            bindState.LastPsCbIds[cb.Slot] = -1;
-                        }
-                    }
+                    SetConstantBufferRangeTracked(ref bindState, trackBindState, kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
                     continue;
                 }
 

@@ -22,6 +22,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsMatrix4x4 lightView,
             NumericsMatrix4x4 lightOrthoRev,
             NumericsVector4 urpBiasVec,
+            List<int> culledIndices,
             CancellationToken token)
         {
             var bindState = default(PassBindState);
@@ -29,7 +30,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool allowInstancing = UsesInstancedDrawing;
             GpuTextureHandle lastFallbackAlphaTex = default;
             var castersSpan = CollectionsMarshal.AsSpan(_shadowCastersScratch);
-            var culledSpan = CollectionsMarshal.AsSpan(_dirShadowCulledIndices);
+            var culledSpan = CollectionsMarshal.AsSpan(culledIndices);
 
             for (int idx = 0; idx < culledSpan.Length; idx++)
             {
@@ -96,6 +97,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                             ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
                                     }
                                     bindState.LastMaterialPass = instShadowPass;
+                                    bindState.InvalidateConstantBuffers();
                                 }
 
                                 PopulateInstancedBatchMatrixCaches(castersSpan, idx, batchCount, isMirrored, indexMap: culledSpan);
@@ -191,6 +193,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
                             }
                             bindState.LastMaterialPass = shadowPass;
+                            bindState.InvalidateConstantBuffers();
                         }
 
                         var matrixCache = new DrawMatrixCache
@@ -274,6 +277,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsMatrix4x4 lightView,
             NumericsMatrix4x4 lightOrthoRev,
             NumericsVector4 urpBiasVec,
+            List<int> culledIndices,
             CancellationToken token)
         {
             var bindState = default(PassBindState);
@@ -282,7 +286,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuTextureHandle lastFallbackAlphaTex = default;
             int shadowCbAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<ShadowCasterCb>());
             var castersSpan = CollectionsMarshal.AsSpan(_shadowCastersScratch);
-            var culledSpan = CollectionsMarshal.AsSpan(_dirShadowCulledIndices);
+            var culledSpan = CollectionsMarshal.AsSpan(culledIndices);
             int total = culledSpan.Length;
             int cursor = 0;
 
@@ -536,6 +540,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in _chunkDrawContexts[k], skipRingPerDrawBind: true);
                             }
                             bindState.LastMaterialPass = shadowPass;
+                            bindState.InvalidateConstantBuffers();
                         }
 
                         long drawSeq = ++_drawSeq;
@@ -709,10 +714,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (ringSlice.ByteSize > 0)
             {
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _cbRingBuffer, ringSlice.ByteOffset, ringSlice.ByteSize);
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _cbRingBuffer, ringSlice.ByteOffset, ringSlice.ByteSize);
                 if (alphaClip)
                 {
-                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _cbRingBuffer, ringSlice.ByteOffset, ringSlice.ByteSize);
+                    SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _cbRingBuffer, ringSlice.ByteOffset, ringSlice.ByteSize);
                 }
             }
             else
@@ -727,10 +732,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
                 };
                 _device.UpdateBuffer(_fallbackShadowCasterCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
+                SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
                 if (alphaClip)
                 {
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
+                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
                 }
             }
 
@@ -787,11 +792,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (cbSlice.ByteSize > 0 && instSlice.ByteSize > 0)
             {
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _cbRingBuffer, cbSlice.ByteOffset, cbSlice.ByteSize);
-                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, ShadowCasterInstanceCb.Slot, _cbRingBuffer, instSlice.ByteOffset, instSlice.ByteSize);
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _cbRingBuffer, cbSlice.ByteOffset, cbSlice.ByteSize);
+                SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, ShadowCasterInstanceCb.Slot, _cbRingBuffer, instSlice.ByteOffset, instSlice.ByteSize);
                 if (alphaClip)
                 {
-                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _cbRingBuffer, cbSlice.ByteOffset, cbSlice.ByteSize);
+                    SetConstantBufferRangeTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _cbRingBuffer, cbSlice.ByteOffset, cbSlice.ByteSize);
                 }
             }
             else
@@ -806,10 +811,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
                 };
                 _device.UpdateBuffer(_fallbackShadowCasterCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
+                SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
                 if (alphaClip)
                 {
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
+                    SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
                 }
 
                 if (!_fallbackShadowInstanceCb.IsValid)
@@ -823,7 +828,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     scratch[i] = castersSpan[indexMap[startCursor + i]].WorldUnity;
                 }
                 _device.UpdateBuffer<NumericsMatrix4x4>(_fallbackShadowInstanceCb, scratch.AsSpan(0, instanceCount));
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterInstanceCb.Slot, _fallbackShadowInstanceCb);
+                SetConstantBufferTracked(ref bindState, trackBindState: true, ShaderPreviewProgramKind.Vertex, ShadowCasterInstanceCb.Slot, _fallbackShadowInstanceCb);
             }
 
             if (alphaClip && lastFallbackAlphaTex != alphaTex.Image)

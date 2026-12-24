@@ -359,11 +359,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 int newCap = GrowCapacity(_vkMdiDrawCapacity, desiredMinCap, 1024 * VulkanMdiArenaRingMultiplier);
                 ReleaseBuffer(_vkMdiDrawDataBuffer);
-                _vkMdiDrawDataBuffer = _device.CreateBuffer(
-                    new byte[checked(newCap * FallbackMdiDrawData.SizeInBytes)],
-                    PreviewBufferKind.StructuredShaderResource,
-                    mutable: true,
-                    structureStride: FallbackMdiDrawData.SizeInBytes);
+                int byteCount = checked(newCap * FallbackMdiDrawData.SizeInBytes);
+                byte[] zeros = BigArrayPool<byte>.Shared.Rent(byteCount);
+                try
+                {
+                    zeros.AsSpan(0, byteCount).Clear();
+                    _vkMdiDrawDataBuffer = _device.CreateBuffer(
+                        zeros.AsSpan(0, byteCount),
+                        PreviewBufferKind.StructuredShaderResource,
+                        mutable: true,
+                        structureStride: FallbackMdiDrawData.SizeInBytes);
+                }
+                finally
+                {
+                    BigArrayPool<byte>.Shared.Return(zeros);
+                }
                 _vkMdiDrawCapacity = newCap;
                 _vkMdiDrawCursor = 0;
             }

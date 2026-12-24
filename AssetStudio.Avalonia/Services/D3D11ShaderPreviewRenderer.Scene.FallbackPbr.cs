@@ -193,6 +193,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _denseFallbackMaterials[slot] = null;
             _freeFallbackSlots.Push(slot);
             _fallbackMaterialCount--;
+            _shadowResourceRevision++;
         }
 
         public bool HasFallbackSceneTexture(int textureIndex, bool srgb) =>

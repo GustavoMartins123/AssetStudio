@@ -123,7 +123,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     boundHandle = variant.GpuBuffer;
                 }
-                else if (slGroup.Variants.Count < SharedShadowLayerBufferGroup.MaxCachedVariants)
+                else
                 {
                     var slDest = slGroup.ScratchData.AsSpan();
                     slGroup.BaseData.AsSpan().CopyTo(slDest);
@@ -142,28 +142,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     };
                     slGroup.Variants.Add(variantKey, created);
                     boundHandle = gpuBuf;
-                    uploaded = true;
-                }
-                else
-                {
-                    var slDest = slGroup.ScratchData.AsSpan();
-                    slGroup.BaseData.AsSpan().CopyTo(slDest);
-                    if (cb.PerDrawVectors is { Length: > 0 } slVectors)
-                    {
-                        for (int s = 0; s < slVectors.Length; s++)
-                        {
-                            PatchPerDrawVector(slDest, in slVectors[s], in cache, frameCtx, ref drawCtx, isLinear);
-                        }
-                    }
-                    if (!slGroup.FallbackGpuBuffer.IsValid)
-                    {
-                        slGroup.FallbackGpuBuffer = _device.CreateBuffer<byte>(slDest, PreviewBufferKind.Constant, mutable: true);
-                    }
-                    else
-                    {
-                        _device.UpdateBuffer<byte>(slGroup.FallbackGpuBuffer, slDest);
-                    }
-                    boundHandle = slGroup.FallbackGpuBuffer;
                     uploaded = true;
                 }
 

@@ -737,6 +737,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal ScreenSpaceReflectionSceneInputs LastSsrSceneInputs { get; private set; }
         internal int LastVolumetricLocalLightCount { get; private set; }
         internal bool LastVolumetricUsedTemporalHistory { get; private set; }
+        internal bool HasUnconvergedTemporalState { get; private set; }
         internal Scene3DComputeExecutionTelemetry LastComputeExecutionTelemetry => _computeDispatchCoordinator?.LastTelemetry ?? default;
         internal Vulkan.VulkanAsyncComputeSubmissionPlan? LastVulkanComputeSubmissionPlan => _vulkanComputeSubmissionPlan;
 
@@ -852,9 +853,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && Vec3.DistanceSquared(prevCam.CurrentEye, frameCtx.Eye) < 1e-6f
                 && prevCam.CurrentView == frameCtx.View;
 
-            var jitterPx = _enableCameraTaaJitter
-                ? taa.AdvanceFrame(frameCtx.Width, frameCtx.Height, forceCut, cameraStatic)
-                : Vec2.Zero;
+            bool taaConvergedStatic = !forceCut
+                && _enableCameraTaaJitter
+                && cameraStatic
+                && taa.HasHistory
+                && taa.Width == Math.Max(1, frameCtx.Width)
+                && taa.Height == Math.Max(1, frameCtx.Height)
+                && taa.ConvergedFrames >= Math.Max(1, taa.SampleCount);
+            var jitterPx = !_enableCameraTaaJitter
+                ? Vec2.Zero
+                : taaConvergedStatic
+                    ? taa.CurrentJitterPixels
+                    : taa.AdvanceFrame(frameCtx.Width, frameCtx.Height, forceCut, cameraStatic);
             var jitteredProj = _enableCameraTaaJitter
                 ? taa.ApplyJitterToProjection(in frameCtx.RenderProjection)
                 : frameCtx.RenderProjection;
@@ -1343,8 +1353,55 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return graph.ResolveTexture(handle);
         }
 
+        private void UpdateHasUnconvergedTemporalState(SceneFrameContext frameCtx)
+        {
+            if (_enableCameraTaaJitter)
+            {
+                var cam = _motionTracker.ActiveCamera;
+                if (_cameraTaaStates.TryGetValue(cam.CameraId, out var taa)
+                    && taa.HasHistory
+                    && taa.ConvergedFrames < Math.Max(1, taa.SampleCount))
+                {
+                    HasUnconvergedTemporalState = true;
+                    return;
+                }
+            }
+
+            if (frameCtx.HdrpAutoExposureActive
+                && !frameCtx.HdrpAutoExposureSnapImmediate
+                && frameCtx.HdrpAutoExposureDeltaTime > 0f
+                && frameCtx.HdrpVolumeState.Exposure.AdaptationMode != 0
+                && _activeExposureHistory is { Valid: true } expHistory)
+            {
+                var exp = frameCtx.HdrpVolumeState.Exposure;
+                float minSpeed = MathF.Max(0.05f, MathF.Min(
+                    MathF.Max(0f, exp.AdaptationSpeedDarkToLight),
+                    MathF.Max(0f, exp.AdaptationSpeedLightToDark)));
+                if (MathF.Exp(-minSpeed * expHistory.ElapsedAdaptationTime) > 1e-3f)
+                {
+                    HasUnconvergedTemporalState = true;
+                    return;
+                }
+            }
+
+            if (LastFrameVolumetricFogActive && !frameCtx.IsHdrpScene && !LastVolumetricUsedTemporalHistory)
+            {
+                HasUnconvergedTemporalState = true;
+                return;
+            }
+
+            if (LastFrameSsrActive && !LastSsrSceneInputs.HasTemporalHistory)
+            {
+                HasUnconvergedTemporalState = true;
+                return;
+            }
+
+            HasUnconvergedTemporalState = false;
+        }
+
         private void DisposeTemporalAndEffectsResources()
         {
+            HasUnconvergedTemporalState = false;
             _computeDispatchCoordinator?.EnsureAsyncComputeSynchronized();
             _computeDispatchCoordinator = null;
             _vulkanComputeSubmissionPlan = null;
