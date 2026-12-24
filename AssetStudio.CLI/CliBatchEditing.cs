@@ -277,6 +277,7 @@ internal static class CliBatchEditing
         }
 
         var items = new List<ParsedBatchItem>();
+        var audioLayoutCache = new AssetEditUseCases.AudioTargetLayoutCache();
         int index = 0;
         foreach (var opEl in opsEl.EnumerateArray())
         {
@@ -341,7 +342,7 @@ internal static class CliBatchEditing
 
                 case "audio":
                 case "audioclip":
-                    items.Add(new ParsedBatchItem(ParseAudioOperation(opEl, baseDir, targetContainerPath, entry, pathId, index), assetName, null));
+                    items.Add(new ParsedBatchItem(ParseAudioOperation(opEl, baseDir, targetContainerPath, entry, pathId, index, audioLayoutCache), assetName, null));
                     break;
 
                 case "animation":
@@ -579,7 +580,8 @@ internal static class CliBatchEditing
         string targetContainerPath,
         string? entry,
         long pathId,
-        int index)
+        int index,
+        AssetEditUseCases.AudioTargetLayoutCache audioLayoutCache)
     {
         if (!TryGetNonEmptyString(opEl, "file", out string? fileRel))
         {
@@ -598,7 +600,8 @@ internal static class CliBatchEditing
             entry,
             pathId,
             audioPath,
-            streamed);
+            streamed,
+            audioLayoutCache);
         return new BatchAudioClipEdit(entry, pathId, spec);
     }
 

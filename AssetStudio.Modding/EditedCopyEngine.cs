@@ -115,6 +115,7 @@ public sealed class EditedCopyStage
     public UnityFsCompressionMode Compression => EffectiveCompression;
     public UnityFsCompressionMode EffectiveCompression { get; set; }
     public string? ReEncryptedProfileId { get; set; }
+    public UnityFsRepackResult? LastRepackResult { get; private set; }
 
     public void RecordRepackResult(UnityFsRepackResult? repackResult)
     {
@@ -123,6 +124,7 @@ public sealed class EditedCopyStage
             return;
         }
 
+        LastRepackResult = repackResult;
         EffectiveCompression = repackResult.CompressionMode;
         if (!string.IsNullOrWhiteSpace(repackResult.ReEncryptedProfileId))
         {
@@ -478,11 +480,22 @@ public static class EditedCopyEngine
         }
 
         string stagedCatalog = Path.Combine(stage.StagingDirectory, Path.GetFileName(Path.GetFullPath(target.CatalogPath)));
+        var repack = stage.LastRepackResult;
         return AddressablesCatalogUpdater.UpdateCatalogForBundle(
             target.CatalogPath,
             stage.StagedEdited,
             stagedCatalog,
-            bundleNameMatch: target.CatalogBundleName);
+            new AddressablesCatalogUpdateOptions
+            {
+                BundleNameMatch = target.CatalogBundleName,
+                ExplicitCrc32 = repack?.UncompressedPayloadCrc32,
+                ExplicitBundleSize = repack?.CompressedFileSize,
+                UpdateBundleHash = false,
+                UpdateSidecarHash = true,
+                CreateSidecarHashIfMissing = false,
+                OverwriteOutput = false,
+                CreateBackup = true
+            });
     }
 }
 

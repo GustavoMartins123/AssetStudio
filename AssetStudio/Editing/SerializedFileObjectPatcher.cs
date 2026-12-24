@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -67,6 +68,66 @@ public sealed record SerializedFilePatchResult(
     int VerifiedUnaffectedObjectCount,
     string EditedObjectSha256,
     string OutputFileSha256);
+
+public sealed record SerializedFileMultiObjectPatchItem(
+    long PathId,
+    ClassIDType ExpectedClassId,
+    Func<Stream> OpenReplacementStream);
+
+public readonly struct SerializedFileMultiObjectContext
+{
+    internal SerializedFileMultiObjectContext(
+        string sourcePath,
+        Stream fileStream,
+        SerializedFile serializedFile,
+        long dataOffset,
+        IReadOnlyList<ObjectInfo> objects,
+        Dictionary<long, long> offsetFields)
+    {
+        SourcePath = sourcePath;
+        FileStream = fileStream;
+        SerializedFile = serializedFile;
+        DataOffset = dataOffset;
+        Objects = objects;
+        OffsetFields = offsetFields;
+    }
+
+    public string SourcePath { get; }
+    public Stream FileStream { get; }
+    public SerializedFile SerializedFile { get; }
+    public long DataOffset { get; }
+    public IReadOnlyList<ObjectInfo> Objects { get; }
+    internal Dictionary<long, long> OffsetFields { get; }
+
+    public byte[] ReadObjectBytes(long pathId)
+    {
+        if (!SerializedFile.ObjectInfoDic.TryGetValue(pathId, out var info))
+        {
+            throw new InvalidDataException($"PathID {pathId} was not found in the serialized file.");
+        }
+        return ReadObjectBytes(info);
+    }
+
+    public byte[] ReadObjectBytes(ObjectInfo info)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        int size = checked((int)info.byteSize);
+        byte[] bytes = new byte[size];
+        FileStream.Position = info.byteStart;
+        FileStream.ReadExactly(bytes);
+        return bytes;
+    }
+}
+
+public sealed record SerializedFileMultiObjectPatchResult(
+    string OutputPath,
+    long OriginalFileSize,
+    long PatchedFileSize,
+    int VerifiedObjectCount,
+    int VerifiedUnaffectedObjectCount,
+    int EditedObjectCount,
+    string OutputFileSha256,
+    IReadOnlyDictionary<long, string> EditedObjectSha256s);
 
 public sealed record UnaffectedObjectsVerificationResult(
     bool Passed,
@@ -334,6 +395,408 @@ public static partial class SerializedFileObjectPatcher
         }
     }
 
+    public static SerializedFileMultiObjectPatchResult PatchMultipleObjectsFile(
+        string sourcePath,
+        string outputPath,
+        IReadOnlyList<SerializedFileMultiObjectPatchItem> patches,
+        Action<SerializedFileMultiObjectContext>? verifyEditedObjects = null,
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default,
+        bool allowBigEndian = false)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            throw new ArgumentException("Source path is required.", nameof(sourcePath));
+        }
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            throw new ArgumentException("Output path is required.", nameof(outputPath));
+        }
+        ArgumentNullException.ThrowIfNull(patches);
+        if (patches.Count == 0)
+        {
+            throw new ArgumentException("At least one object patch is required.", nameof(patches));
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string fullSource = Path.GetFullPath(sourcePath);
+        string fullOutput = Path.GetFullPath(outputPath);
+        if (!File.Exists(fullSource))
+        {
+            throw new FileNotFoundException($"Serialized file not found: '{fullSource}'.", fullSource);
+        }
+        if (string.Equals(fullSource, fullOutput, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            throw new IOException("The edited copy must have a different path from its source.");
+        }
+        if (!overwriteOutput && File.Exists(fullOutput))
+        {
+            throw new IOException($"Output file already exists: '{fullOutput}'.");
+        }
+
+        string parentDir = Path.GetDirectoryName(fullOutput)
+            ?? throw new ArgumentException($"Invalid output path: '{fullOutput}'.", nameof(outputPath));
+        Directory.CreateDirectory(parentDir);
+
+        string runId = Guid.NewGuid().ToString("N");
+        string tempOutputPath = $"{fullOutput}.{runId}.tmp";
+        List<string>? tempReplacementPaths = null;
+
+        try
+        {
+            long originalFileSize;
+            long patchedFileSize;
+            IReadOnlyList<ObjectInfo> beforeObjects;
+            var editedPathIds = new HashSet<long>(patches.Count);
+            var editedObjectShas = new Dictionary<long, string>(patches.Count);
+            var expectedSpans = new Dictionary<long, (long Start, uint Size)>(patches.Count);
+            string? inlineOutputFileSha = null;
+
+            var stagedInputs = new List<(SerializedFileMultiObjectPatchItem Item, ObjectInfo Target, Stream Stream, long Length, bool OwnsTemp, Splice Plan)>(patches.Count);
+            try
+            {
+                using (var initial = OpenAndValidateFileMulti(fullSource, allowBigEndian))
+                {
+                    var file = initial.SerializedFile;
+                    var profile = UnityFormatProfile.FromSerializedFile(file);
+                    beforeObjects = file.m_Objects;
+                    originalFileSize = initial.Stream.Length;
+
+                    long dataRegionEnd = profile.MetadataAtEnd ? file.OriginalMetadataStartOffset : originalFileSize;
+                    int alignment = ResolveObjectAlignment(profile, file.header.m_DataOffset, beforeObjects);
+
+                    var seenIds = new HashSet<long>(patches.Count);
+                    var resolvedItems = new List<(SerializedFileMultiObjectPatchItem Item, ObjectInfo Target)>(patches.Count);
+                    for (int i = 0; i < patches.Count; i++)
+                    {
+                        var item = patches[i] ?? throw new ArgumentException($"Patch at index {i} cannot be null.", nameof(patches));
+                        if (item.OpenReplacementStream == null)
+                        {
+                            throw new ArgumentException($"Patch at index {i} has a null stream factory.", nameof(patches));
+                        }
+                        if (!seenIds.Add(item.PathId))
+                        {
+                            throw new ArgumentException($"Duplicate patch targeting PathID {item.PathId}.", nameof(patches));
+                        }
+                        if (!file.ObjectInfoDic.TryGetValue(item.PathId, out var target))
+                        {
+                            throw new InvalidDataException($"PathID {item.PathId} was not found in the serialized file.");
+                        }
+                        if (item.ExpectedClassId != ClassIDType.UnknownType && target.classID != (int)item.ExpectedClassId)
+                        {
+                            throw new InvalidDataException($"PathID {item.PathId} has class {(ClassIDType)target.classID}, expected {item.ExpectedClassId}.");
+                        }
+                        resolvedItems.Add((item, target));
+                        editedPathIds.Add(item.PathId);
+                    }
+
+                    resolvedItems.Sort(static (a, b) => a.Target.byteStart.CompareTo(b.Target.byteStart));
+
+                    for (int i = 0; i < resolvedItems.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var (item, target) = resolvedItems[i];
+                        Stream repStream = item.OpenReplacementStream()
+                            ?? throw new InvalidDataException($"Replacement object stream for PathID {item.PathId} cannot be null.");
+                        if (!repStream.CanRead)
+                        {
+                            repStream.Dispose();
+                            throw new InvalidDataException($"Replacement object stream for PathID {item.PathId} must be readable.");
+                        }
+
+                        long repLen;
+                        bool ownsTemp = false;
+                        Stream effectiveStream;
+                        if (repStream.CanSeek)
+                        {
+                            repStream.Position = 0;
+                            repLen = repStream.Length;
+                            effectiveStream = repStream;
+                        }
+                        else
+                        {
+                            tempReplacementPaths ??= new List<string>();
+                            string stagedPath = $"{fullOutput}.{runId}.{i}.obj.tmp";
+                            tempReplacementPaths.Add(stagedPath);
+                            using (repStream)
+                            using (var repFs = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamingBufferSize, FileOptions.SequentialScan))
+                            {
+                                repLen = StreamCopyHelper.CopyPooled(repStream, repFs, cancellationToken);
+                            }
+                            effectiveStream = new FileStream(stagedPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan);
+                            ownsTemp = true;
+                        }
+
+                        if (repLen <= 0)
+                        {
+                            effectiveStream.Dispose();
+                            throw new InvalidDataException($"Replacement object payload for PathID {item.PathId} cannot be empty.");
+                        }
+                        if (repLen > uint.MaxValue)
+                        {
+                            effectiveStream.Dispose();
+                            throw new NotSupportedException($"Replacement object payload ({repLen} bytes) exceeds Unity 32-bit object byteSize limit.");
+                        }
+
+                        uint patchedSize = checked((uint)repLen);
+                        var splice = PlanSpliceForAlignment(initial.Stream, dataRegionEnd, alignment, originalFileSize, target, patchedSize);
+                        stagedInputs.Add((item, target, effectiveStream, repLen, ownsTemp, splice));
+                    }
+
+                    long totalShift = 0;
+                    var prefixShifts = new (long Tail, long CumulativeShift)[stagedInputs.Count];
+                    for (int i = 0; i < stagedInputs.Count; i++)
+                    {
+                        totalShift = checked(totalShift + stagedInputs[i].Plan.Shift);
+                        prefixShifts[i] = (stagedInputs[i].Plan.Tail, totalShift);
+                    }
+
+                    patchedFileSize = checked(originalFileSize + totalShift);
+                    if (patchedFileSize < 0 || patchedFileSize > profile.MaxRepresentableFileSize)
+                    {
+                        throw new OverflowException(
+                            $"Patched serialized file size ({patchedFileSize} bytes) exceeds maximum representable m_FileSize ({profile.MaxRepresentableFileSize} bytes) for format {(uint)profile.Format}.");
+                    }
+
+                    var patchedByPathId = new Dictionary<long, (long ShiftBefore, uint NewSize)>(stagedInputs.Count);
+                    long runningShift = 0;
+                    for (int i = 0; i < stagedInputs.Count; i++)
+                    {
+                        var entry = stagedInputs[i];
+                        long newStart = checked(entry.Target.byteStart + runningShift);
+                        long relStart = checked(newStart - file.header.m_DataOffset);
+                        if (relStart < 0 || relStart > profile.MaxRepresentableObjectOffset)
+                        {
+                            throw new OverflowException(
+                                $"Patched object offset ({relStart}) for PathID {entry.Target.m_PathID} exceeds maximum representable byteStart ({profile.MaxRepresentableObjectOffset}) for format {(uint)profile.Format}.");
+                        }
+                        patchedByPathId[entry.Target.m_PathID] = (runningShift, checked((uint)entry.Length));
+                        expectedSpans[entry.Target.m_PathID] = (newStart, checked((uint)entry.Length));
+                        runningShift = checked(runningShift + entry.Plan.Shift);
+                    }
+
+                    long dataOffset = file.header.m_DataOffset;
+                    var shifts = new long[beforeObjects.Count];
+                    for (int i = 0; i < beforeObjects.Count; i++)
+                    {
+                        var info = beforeObjects[i];
+                        long objShift = patchedByPathId.TryGetValue(info.m_PathID, out var patchedEntry)
+                            ? patchedEntry.ShiftBefore
+                            : LookupShift(prefixShifts, info.byteStart);
+                        shifts[i] = objShift;
+                        if (objShift != 0)
+                        {
+                            long relOffset = checked(info.byteStart - dataOffset + objShift);
+                            if (relOffset < 0 || relOffset > profile.MaxRepresentableObjectOffset)
+                            {
+                                throw new OverflowException(
+                                    $"Shifted object offset ({relOffset}) for PathID {info.m_PathID} exceeds maximum representable byteStart ({profile.MaxRepresentableObjectOffset}) for format {(uint)profile.Format}.");
+                            }
+                        }
+                    }
+
+                    const long MaxInMemoryMetadataBufferBytes = 32L * 1024 * 1024;
+                    bool canPatchHeaderMetaInline = !profile.MetadataAtEnd
+                        && dataOffset > 0
+                        && dataOffset <= MaxInMemoryMetadataBufferBytes
+                        && dataOffset <= stagedInputs[0].Target.byteStart;
+
+                    using (var tempFs = new FileStream(
+                        tempOutputPath,
+                        FileMode.CreateNew,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        StreamingBufferSize,
+                        FileOptions.SequentialScan))
+                    using (var outputHasher = canPatchHeaderMetaInline ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null)
+                    using (var objHasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                    {
+                        Span<byte> zeroPad = stackalloc byte[8];
+                        zeroPad.Clear();
+
+                        long readCursor;
+                        if (canPatchHeaderMetaInline)
+                        {
+                            byte[] metaBytes = new byte[checked((int)dataOffset)];
+                            initial.Stream.Position = 0;
+                            initial.Stream.ReadExactly(metaBytes);
+                            using (var metaStream = new WritableMemoryStream(metaBytes))
+                            {
+                                PatchMetadataMultiple(
+                                    metaStream,
+                                    profile,
+                                    beforeObjects,
+                                    initial.OffsetFields,
+                                    patchedByPathId,
+                                    shifts,
+                                    dataOffset,
+                                    patchedFileSize,
+                                    totalShift,
+                                    cancellationToken);
+                            }
+
+                            tempFs.Write(metaBytes, 0, metaBytes.Length);
+                            outputHasher!.AppendData(metaBytes, 0, metaBytes.Length);
+                            readCursor = dataOffset;
+                        }
+                        else
+                        {
+                            readCursor = 0;
+                        }
+
+                        for (int i = 0; i < stagedInputs.Count; i++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var entry = stagedInputs[i];
+                            long gapLen = entry.Target.byteStart - readCursor;
+                            if (gapLen > 0)
+                            {
+                                initial.Stream.Position = readCursor;
+                                StreamCopyHelper.CopyExactPooled(initial.Stream, tempFs, gapLen, outputHasher, cancellationToken);
+                            }
+
+                            entry.Stream.Position = 0;
+                            long writtenBytes = CopyWithDualHash(entry.Stream, tempFs, entry.Length, objHasher, outputHasher, cancellationToken);
+                            if (writtenBytes != entry.Length)
+                            {
+                                throw new InvalidDataException($"Replacement object length mismatch for PathID {entry.Target.m_PathID}: expected {entry.Length}, wrote {writtenBytes}.");
+                            }
+                            editedObjectShas[entry.Target.m_PathID] = Convert.ToHexStringLower(objHasher.GetHashAndReset());
+
+                            if (entry.Plan.Padding != 0)
+                            {
+                                ReadOnlySpan<byte> padSpan = zeroPad[..entry.Plan.Padding];
+                                tempFs.Write(padSpan);
+                                outputHasher?.AppendData(padSpan);
+                            }
+
+                            readCursor = entry.Plan.Tail;
+                        }
+
+                        long tailLen = originalFileSize - readCursor;
+                        if (tailLen > 0)
+                        {
+                            initial.Stream.Position = readCursor;
+                            StreamCopyHelper.CopyExactPooled(initial.Stream, tempFs, tailLen, outputHasher, cancellationToken);
+                        }
+
+                        if (!canPatchHeaderMetaInline)
+                        {
+                            PatchMetadataMultiple(
+                                tempFs,
+                                profile,
+                                beforeObjects,
+                                initial.OffsetFields,
+                                patchedByPathId,
+                                shifts,
+                                dataOffset,
+                                patchedFileSize,
+                                totalShift,
+                                cancellationToken);
+                        }
+                        else
+                        {
+                            inlineOutputFileSha = Convert.ToHexStringLower(outputHasher!.GetHashAndReset());
+                        }
+
+                        tempFs.Flush(flushToDisk: true);
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < stagedInputs.Count; i++)
+                {
+                    stagedInputs[i].Stream.Dispose();
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            string outputFileSha;
+            int verifiedObjectCount;
+            int verifiedUnaffectedCount;
+            using (var verified = OpenAndValidateFileMulti(tempOutputPath, allowBigEndian))
+            {
+                if (verified.Stream.Length != patchedFileSize)
+                {
+                    throw new InvalidDataException($"Patched serialized file size mismatch: expected {patchedFileSize}, found {verified.Stream.Length}.");
+                }
+                if (verified.SerializedFile.m_Objects.Count != beforeObjects.Count)
+                {
+                    throw new InvalidDataException("Object count changed during verification.");
+                }
+
+                var afterByPathId = verified.SerializedFile.ObjectInfoDic;
+                foreach (var (pid, expectedSpan) in expectedSpans)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!afterByPathId.TryGetValue(pid, out var afterInfo)
+                        || afterInfo.byteStart != expectedSpan.Start
+                        || afterInfo.byteSize != expectedSpan.Size)
+                    {
+                        throw new InvalidDataException($"Edited object PathID {pid} bounds failed verification.");
+                    }
+
+                    string actualSha = ExternalResourceStreamPatcher.ComputeRangeSha256(
+                        verified.Stream,
+                        afterInfo.byteStart,
+                        afterInfo.byteSize,
+                        cancellationToken);
+                    if (!string.Equals(actualSha, editedObjectShas[pid], StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException($"Edited object PathID {pid} bytes failed exact streaming verification.");
+                    }
+                }
+
+                using (var origFs = new FileStream(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan))
+                {
+                    VerifyUnaffectedObjectsStreamCore(origFs, beforeObjects, verified.Stream, verified.SerializedFile.m_Objects, editedPathIds, cancellationToken);
+                }
+
+                if (verifyEditedObjects != null)
+                {
+                    var verifyCtx = new SerializedFileMultiObjectContext(
+                        tempOutputPath,
+                        verified.Stream,
+                        verified.SerializedFile,
+                        verified.SerializedFile.header.m_DataOffset,
+                        verified.SerializedFile.m_Objects,
+                        verified.OffsetFields);
+                    verifyEditedObjects(verifyCtx);
+                }
+
+                verifiedObjectCount = verified.SerializedFile.m_Objects.Count;
+                verifiedUnaffectedCount = verifiedObjectCount - editedPathIds.Count;
+                outputFileSha = inlineOutputFileSha
+                    ?? ExternalResourceStreamPatcher.ComputeRangeSha256(verified.Stream, 0, verified.Stream.Length, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(tempOutputPath, fullOutput, overwrite: overwriteOutput);
+
+            return new SerializedFileMultiObjectPatchResult(
+                OutputPath: fullOutput,
+                OriginalFileSize: originalFileSize,
+                PatchedFileSize: patchedFileSize,
+                VerifiedObjectCount: verifiedObjectCount,
+                VerifiedUnaffectedObjectCount: verifiedUnaffectedCount,
+                EditedObjectCount: editedPathIds.Count,
+                OutputFileSha256: outputFileSha,
+                EditedObjectSha256s: editedObjectShas);
+        }
+        finally
+        {
+            TryDeleteQuietly(tempOutputPath);
+            if (tempReplacementPaths != null)
+            {
+                for (int i = 0; i < tempReplacementPaths.Count; i++)
+                {
+                    TryDeleteQuietly(tempReplacementPaths[i]);
+                }
+            }
+        }
+    }
+
     public static UnaffectedObjectsVerificationResult VerifyUnaffectedObjectsIdentical(
         string originalFilePath,
         string patchedFilePath,
@@ -556,6 +1019,188 @@ public static partial class SerializedFileObjectPatcher
         }
     }
 
+    private static OpenedFileMultiScope OpenAndValidateFileMulti(string fullPath, bool allowBigEndian)
+    {
+        var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan);
+        var manager = new AssetsManager();
+        FileReader? reader = null;
+        try
+        {
+            ValidateStreamSerializedHeader(fs, allowBigEndian);
+            reader = FileReader.OpenPlain(fullPath, fs);
+            var fields = new Dictionary<long, long>();
+            var file = new SerializedFile(reader, manager, requireKnownFormat: true, fields);
+            ValidateSerializedFileStructure(file, reader, fs.Length);
+            return new OpenedFileMultiScope(manager, fs, reader, file, fields);
+        }
+        catch
+        {
+            reader?.Dispose();
+            fs.Dispose();
+            manager.Clear(resetSharedState: false);
+            throw;
+        }
+    }
+
+    private static Splice PlanSpliceForAlignment(
+        Stream original,
+        long dataRegionEnd,
+        int alignment,
+        long originalFileSize,
+        ObjectInfo target,
+        uint replacementLength)
+    {
+        long end = checked(target.byteStart + target.byteSize);
+        long newEnd = checked(target.byteStart + replacementLength);
+        if (end == dataRegionEnd || alignment <= 1)
+        {
+            long shift = checked(newEnd - end);
+            return new Splice(end, newEnd, checked(originalFileSize + shift), 0);
+        }
+
+        long tail = Align64(end, alignment);
+        long newTail = Align64(newEnd, alignment);
+        int gapLen = (int)Math.Min(tail - end, dataRegionEnd - end);
+        Span<byte> gap = stackalloc byte[gapLen];
+        original.Position = end;
+        original.ReadExactly(gap);
+        if (tail > dataRegionEnd || gap.ContainsAnyExcept((byte)0))
+        {
+            tail = end;
+            long mask = alignment - 1L;
+            newTail = checked(newEnd + ((end - newEnd) & mask));
+        }
+
+        return new Splice(tail, newTail, checked(originalFileSize + (newTail - tail)), checked((int)(newTail - newEnd)));
+    }
+
+    private static long LookupShift((long Tail, long CumulativeShift)[] prefixShifts, long byteStart)
+    {
+        int lo = 0;
+        int hi = prefixShifts.Length - 1;
+        int matched = -1;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (prefixShifts[mid].Tail <= byteStart)
+            {
+                matched = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+        return matched >= 0 ? prefixShifts[matched].CumulativeShift : 0L;
+    }
+
+    private static long CopyWithDualHash(
+        Stream source,
+        Stream destination,
+        long expectedLength,
+        IncrementalHash objectHasher,
+        IncrementalHash? outputHasher,
+        CancellationToken cancellationToken)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
+        try
+        {
+            long totalWritten = 0;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int read = source.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                {
+                    return totalWritten;
+                }
+                ReadOnlySpan<byte> span = buffer.AsSpan(0, read);
+                destination.Write(span);
+                objectHasher.AppendData(span);
+                outputHasher?.AppendData(span);
+                totalWritten += read;
+                if (totalWritten > expectedLength)
+                {
+                    throw new InvalidDataException($"Replacement object stream exceeded expected length {expectedLength}.");
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static void PatchMetadataMultiple(
+        Stream output,
+        UnityFormatProfile profile,
+        IReadOnlyList<ObjectInfo> objects,
+        Dictionary<long, long> offsetFields,
+        Dictionary<long, (long ShiftBefore, uint NewSize)> patchedByPathId,
+        long[] shifts,
+        long dataOffset,
+        long patchedFileSize,
+        long totalShift,
+        CancellationToken cancellationToken)
+    {
+        Span<byte> field = stackalloc byte[sizeof(long)];
+        output.Position = profile.FileSizeHeaderOffset;
+        if (profile.Uses64BitHeaderSizes)
+        {
+            BinaryPrimitives.WriteInt64BigEndian(field, patchedFileSize);
+            output.Write(field);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(field, checked((uint)patchedFileSize));
+            output.Write(field[..sizeof(uint)]);
+        }
+
+        long metadataFieldShift = profile.MetadataAtEnd ? totalShift : 0L;
+        bool bigEndian = profile.IsBigEndian;
+
+        for (int i = 0; i < objects.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var info = objects[i];
+            long shift = shifts[i];
+            bool isPatched = patchedByPathId.TryGetValue(info.m_PathID, out var patchedEntry);
+            if (shift == 0 && !isPatched)
+            {
+                continue;
+            }
+
+            long fieldPos = checked(offsetFields[info.m_PathID] + metadataFieldShift);
+            if (shift != 0)
+            {
+                long offset = checked(info.byteStart - dataOffset + shift);
+                output.Position = fieldPos;
+                if (profile.Uses64BitObjectOffsets)
+                {
+                    if (bigEndian) BinaryPrimitives.WriteInt64BigEndian(field, offset);
+                    else BinaryPrimitives.WriteInt64LittleEndian(field, offset);
+                    output.Write(field);
+                }
+                else
+                {
+                    uint offset32 = checked((uint)offset);
+                    if (bigEndian) BinaryPrimitives.WriteUInt32BigEndian(field, offset32);
+                    else BinaryPrimitives.WriteUInt32LittleEndian(field, offset32);
+                    output.Write(field[..sizeof(uint)]);
+                }
+            }
+
+            if (isPatched)
+            {
+                output.Position = checked(fieldPos + profile.ObjectOffsetFieldSize);
+                if (bigEndian) BinaryPrimitives.WriteUInt32BigEndian(field, patchedEntry.NewSize);
+                else BinaryPrimitives.WriteUInt32LittleEndian(field, patchedEntry.NewSize);
+                output.Write(field[..sizeof(uint)]);
+            }
+        }
+    }
+
     private static OpenedFileHeaderScope OpenAndValidateFileHeaderOnly(string fullPath)
     {
         var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan);
@@ -664,33 +1309,63 @@ public static partial class SerializedFileObjectPatcher
         IReadOnlySet<long> editedPathIds,
         CancellationToken cancellationToken = default)
     {
-        byte[] origBuf = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
-        byte[] patchBuf = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
-        try
+        int unaffectedCount = 0;
+        for (int i = 0; i < beforeObjects.Count; i++)
         {
-            for (int i = 0; i < beforeObjects.Count; i++)
+            var before = beforeObjects[i];
+            var after = afterObjects[i];
+            if (before.m_PathID != after.m_PathID || before.typeID != after.typeID || before.classID != after.classID)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var before = beforeObjects[i];
-                var after = afterObjects[i];
-                if (before.m_PathID != after.m_PathID || before.typeID != after.typeID || before.classID != after.classID)
-                {
-                    throw new InvalidDataException("Object table identity changed during verification.");
-                }
-
-                if (editedPathIds.Contains(before.m_PathID))
-                {
-                    continue;
-                }
-
+                throw new InvalidDataException("Object table identity changed during verification.");
+            }
+            if (!editedPathIds.Contains(before.m_PathID))
+            {
                 if (before.byteSize != after.byteSize)
                 {
                     throw new InvalidDataException($"Unaffected object PathID {before.m_PathID} size changed during verification ({before.byteSize} -> {after.byteSize}).");
                 }
+                unaffectedCount++;
+            }
+        }
 
-                originalStream.Position = before.byteStart;
-                patchedStream.Position = after.byteStart;
-                long remaining = before.byteSize;
+        if (unaffectedCount == 0)
+        {
+            return;
+        }
+
+        var checkRanges = new (long OrigStart, long PatchedStart, uint Size, long PathId)[unaffectedCount];
+        int writeIdx = 0;
+        for (int i = 0; i < beforeObjects.Count; i++)
+        {
+            var before = beforeObjects[i];
+            if (editedPathIds.Contains(before.m_PathID))
+            {
+                continue;
+            }
+            var after = afterObjects[i];
+            checkRanges[writeIdx++] = (before.byteStart, after.byteStart, before.byteSize, before.m_PathID);
+        }
+
+        Array.Sort(checkRanges, static (a, b) => a.OrigStart.CompareTo(b.OrigStart));
+
+        byte[] origBuf = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
+        byte[] patchBuf = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
+        try
+        {
+            for (int i = 0; i < checkRanges.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var range = checkRanges[i];
+                if (originalStream.Position != range.OrigStart)
+                {
+                    originalStream.Position = range.OrigStart;
+                }
+                if (patchedStream.Position != range.PatchedStart)
+                {
+                    patchedStream.Position = range.PatchedStart;
+                }
+
+                long remaining = range.Size;
                 while (remaining > 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -699,7 +1374,7 @@ public static partial class SerializedFileObjectPatcher
                     patchedStream.ReadExactly(patchBuf, 0, toRead);
                     if (!origBuf.AsSpan(0, toRead).SequenceEqual(patchBuf.AsSpan(0, toRead)))
                     {
-                        throw new InvalidDataException($"Unaffected object PathID {before.m_PathID} changed during verification.");
+                        throw new InvalidDataException($"Unaffected object PathID {range.PathId} changed during verification.");
                     }
                     remaining -= toRead;
                 }
@@ -769,6 +1444,37 @@ public static partial class SerializedFileObjectPatcher
 
         public FileStream Stream { get; }
         public SerializedFileStreamObjectContext Context { get; }
+
+        public void Dispose()
+        {
+            _reader.Dispose();
+            Stream.Dispose();
+            _manager.Clear(resetSharedState: false);
+        }
+    }
+
+    private sealed class OpenedFileMultiScope : IDisposable
+    {
+        private readonly AssetsManager _manager;
+        private readonly FileReader _reader;
+
+        public OpenedFileMultiScope(
+            AssetsManager manager,
+            FileStream stream,
+            FileReader reader,
+            SerializedFile serializedFile,
+            Dictionary<long, long> offsetFields)
+        {
+            _manager = manager;
+            Stream = stream;
+            _reader = reader;
+            SerializedFile = serializedFile;
+            OffsetFields = offsetFields;
+        }
+
+        public FileStream Stream { get; }
+        public SerializedFile SerializedFile { get; }
+        public Dictionary<long, long> OffsetFields { get; }
 
         public void Dispose()
         {

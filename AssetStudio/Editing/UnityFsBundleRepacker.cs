@@ -377,10 +377,35 @@ public static partial class UnityFsBundleRepacker
         int chunkSize,
         bool allowEmptyMutations,
         out string verifiedContainerTempPath,
+        CancellationToken cancellationToken) =>
+        RepackPlainBundleToVerifiedTempStreamingCore(
+            bundle,
+            mutations,
+            outputPath,
+            compression,
+            chunkSize,
+            allowEmptyMutations,
+            out verifiedContainerTempPath,
+            out _,
+            out _,
+            cancellationToken);
+
+    private static UnityFsRepackResult RepackPlainBundleToVerifiedTempStreamingCore(
+        BundleFile bundle,
+        IReadOnlyList<UnityFsStreamEntryMutation> mutations,
+        string outputPath,
+        UnityFsCompressionMode compression,
+        int chunkSize,
+        bool allowEmptyMutations,
+        out string verifiedContainerTempPath,
+        out List<PlannedNode> verifiedNodes,
+        out Dictionary<string, string> verifiedNodeSha256,
         CancellationToken cancellationToken)
     {
         if (bundle.IsLegacyWebOrRawBundle)
         {
+            verifiedNodes = new List<PlannedNode>();
+            verifiedNodeSha256 = new Dictionary<string, string>(StringComparer.Ordinal);
             return LegacyBundleRepacker.RepackPlainBundleToVerifiedTempStreaming(
                 bundle,
                 mutations,
@@ -392,6 +417,8 @@ public static partial class UnityFsBundleRepacker
         }
 
         verifiedContainerTempPath = string.Empty;
+        verifiedNodes = new List<PlannedNode>();
+        verifiedNodeSha256 = new Dictionary<string, string>(StringComparer.Ordinal);
         cancellationToken.ThrowIfCancellationRequested();
         ValidateCompressionAndChunkSize(compression, chunkSize);
         var layout = bundle.EditLayout ?? throw new InvalidOperationException("UnityFS layout was not captured for editing.");
@@ -593,6 +620,8 @@ public static partial class UnityFsBundleRepacker
                 cancellationToken);
 
             verifiedContainerTempPath = containerTempPath;
+            verifiedNodes = finalNodeList;
+            verifiedNodeSha256 = expectedNodeSha256;
             return new UnityFsRepackResult(
                 OutputPath: outputPath,
                 CompressionMode: compression,
@@ -869,6 +898,7 @@ public static partial class UnityFsBundleRepacker
             List<PlannedNode> expectedNodes;
             Dictionary<string, string> expectedNodeSha;
             string expectedSignature;
+            bool capturedInlineHashes = false;
             using (var decFs = new FileStream(decryptedTempPath, StorageVolumeProfiler.CreateReadFileStreamOptions(decryptedTempPath, FileAccessPattern.Sequential)))
             using (var decReader = FileReader.OpenPlain(sourcePath, decFs))
             {
@@ -886,15 +916,37 @@ public static partial class UnityFsBundleRepacker
                 }
 
                 UnityFsCompressionMode effectiveCompression = compression ?? BundleRepackDispatcher.ResolveDefaultCompression(bundle);
-                plainResult = BundleRepackDispatcher.RepackOpenedBundleToVerifiedTempStreaming(
-                    bundle,
-                    mutations ?? Array.Empty<UnityFsStreamEntryMutation>(),
-                    repackedPlainTempPath,
-                    effectiveCompression,
-                    chunkSize,
-                    allowEmptyMutations: allowEmptyMutations,
-                    out string stagedPlainTemp,
-                    cancellationToken);
+                var effectiveMutations = mutations ?? Array.Empty<UnityFsStreamEntryMutation>();
+                string stagedPlainTemp;
+                if (bundle.IsLegacyWebOrRawBundle)
+                {
+                    expectedNodes = new List<PlannedNode>();
+                    expectedNodeSha = new Dictionary<string, string>(StringComparer.Ordinal);
+                    plainResult = LegacyBundleRepacker.RepackPlainBundleToVerifiedTempStreaming(
+                        bundle,
+                        effectiveMutations,
+                        repackedPlainTempPath,
+                        effectiveCompression,
+                        allowEmptyMutations,
+                        out stagedPlainTemp,
+                        cancellationToken);
+                }
+                else
+                {
+                    ValidateCompressionAndChunkSize(effectiveCompression, chunkSize);
+                    plainResult = RepackPlainBundleToVerifiedTempStreamingCore(
+                        bundle,
+                        effectiveMutations,
+                        repackedPlainTempPath,
+                        effectiveCompression,
+                        chunkSize,
+                        allowEmptyMutations,
+                        out stagedPlainTemp,
+                        out expectedNodes,
+                        out expectedNodeSha,
+                        cancellationToken);
+                    capturedInlineHashes = true;
+                }
                 try
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -906,7 +958,10 @@ public static partial class UnityFsBundleRepacker
                 }
             }
 
-            CaptureBundleNodeHashes(repackedPlainTempPath, out expectedNodes, out expectedNodeSha, cancellationToken);
+            if (!capturedInlineHashes)
+            {
+                CaptureBundleNodeHashes(repackedPlainTempPath, out expectedNodes, out expectedNodeSha, cancellationToken);
+            }
 
             string encTempPath = $"{outputPath}.{runId}.enc.tmp";
             long encryptedFileSize;

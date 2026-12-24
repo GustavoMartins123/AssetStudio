@@ -169,45 +169,93 @@ internal sealed record StagedMeshSidecar(string EntryPath, string? StagedFilePat
 
 internal sealed class MeshStreamingResourceArchive
 {
+    private readonly Dictionary<string, BundleFile.Node> _allNodesByPath = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, BundleFile.Node> _resourceNodesByPath = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BundleFile.Node> _resources = new(StringComparer.Ordinal);
     private readonly HashSet<string> _serializedEntries = new(StringComparer.Ordinal);
-    private readonly IReadOnlyDictionary<string, string>? _stagedFiles;
+    private readonly Dictionary<string, bool> _bundleNodeHasResS = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Path, bool HasResS)> _stagedSiblingScanCache = new(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, string>? _stagedFiles;
 
     internal Stream BlocksStream { get; }
     internal readonly Dictionary<string, BundleFile.Node> SiblingNodes = new(StringComparer.Ordinal);
     internal readonly Dictionary<string, string> StagedSiblings = new(StringComparer.Ordinal);
     internal readonly List<StagedMeshSidecar> Relocations = new();
 
-    internal MeshStreamingResourceArchive(BundleFile bundle, string entry,
+    internal MeshStreamingResourceArchive(BundleFile bundle, string? entry,
         IReadOnlyDictionary<string, string>? workingEntryFiles = null,
         IReadOnlySet<string>? removedResources = null)
     {
         BlocksStream = bundle.BlocksStream ?? throw new InvalidDataException("UnityFS block stream is unavailable.");
-        _stagedFiles = workingEntryFiles;
+
         foreach (var node in bundle.DirectoryNodes)
         {
-            bool isSerialized = UnityFsEditEntries.IsSerializedNode(bundle, node);
-            if (isSerialized) _serializedEntries.Add(node.path);
-            if (node.path == entry) continue;
-            if (!isSerialized)
+            _allNodesByPath[node.path] = node;
+            if (UnityFsEditEntries.IsSerializedNode(bundle, node))
             {
-                if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
-                    && (removedResources == null || !removedResources.Contains(node.path)))
-                    _resources.Add(node.path, node);
+                _serializedEntries.Add(node.path);
+            }
+            else if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
+            {
+                _resourceNodesByPath.Add(node.path, node);
+            }
+        }
+
+        RefreshState(entry, workingEntryFiles, removedResources);
+    }
+
+    internal void RefreshState(
+        string? currentEntry,
+        IReadOnlyDictionary<string, string>? workingEntryFiles,
+        IReadOnlySet<string>? removedResources)
+    {
+        _stagedFiles = workingEntryFiles;
+        _resources.Clear();
+        foreach (var (path, node) in _resourceNodesByPath)
+        {
+            if (removedResources == null || !removedResources.Contains(path))
+            {
+                _resources.Add(path, node);
+            }
+        }
+
+        SiblingNodes.Clear();
+        StagedSiblings.Clear();
+
+        foreach (string entryPath in _serializedEntries)
+        {
+            if (entryPath == currentEntry)
+            {
                 continue;
             }
 
-            if (workingEntryFiles != null && workingEntryFiles.TryGetValue(node.path, out string? stagedPath))
+            if (workingEntryFiles != null && workingEntryFiles.TryGetValue(entryPath, out string? stagedPath))
             {
-                using var fs = new FileStream(stagedPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
-                if (MeshResourceRepacker.StreamContainsBytes(fs, ".resS"u8))
-                    StagedSiblings.Add(node.path, stagedPath);
+                if (!_stagedSiblingScanCache.TryGetValue(entryPath, out var cached)
+                    || !string.Equals(cached.Path, stagedPath, SafePathValidator.PathComparison))
+                {
+                    using var fs = new FileStream(stagedPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
+                    cached = (stagedPath, MeshResourceRepacker.StreamContainsBytes(fs, ".resS"u8));
+                    _stagedSiblingScanCache[entryPath] = cached;
+                }
+                if (cached.HasResS)
+                {
+                    StagedSiblings.Add(entryPath, stagedPath);
+                }
             }
             else
             {
-                using var nodeStream = new SubStream(BlocksStream, node.offset, node.size, leaveOpen: true);
-                if (MeshResourceRepacker.StreamContainsBytes(nodeStream, ".resS"u8))
-                    SiblingNodes.Add(node.path, node);
+                if (!_bundleNodeHasResS.TryGetValue(entryPath, out bool hasResS))
+                {
+                    var node = _allNodesByPath[entryPath];
+                    using var nodeStream = new SubStream(BlocksStream, node.offset, node.size, leaveOpen: true);
+                    hasResS = MeshResourceRepacker.StreamContainsBytes(nodeStream, ".resS"u8);
+                    _bundleNodeHasResS[entryPath] = hasResS;
+                }
+                if (hasResS)
+                {
+                    SiblingNodes.Add(entryPath, _allNodesByPath[entryPath]);
+                }
             }
         }
     }
@@ -303,7 +351,7 @@ internal static class MeshResourceRepacker
         IReadOnlyDictionary<string, byte[]>? workingEntries = null) =>
         new(bundle, serializedEntryName, workingEntries);
 
-    internal static MeshStreamingResourceArchive BundleStreamResolver(BundleFile bundle, string serializedEntryName,
+    internal static MeshStreamingResourceArchive BundleStreamResolver(BundleFile bundle, string? serializedEntryName,
         IReadOnlyDictionary<string, string>? workingEntryFiles = null,
         IReadOnlySet<string>? removedResources = null) =>
         new(bundle, serializedEntryName, workingEntryFiles, removedResources);

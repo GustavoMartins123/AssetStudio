@@ -772,28 +772,184 @@ public static class EditRoundTripVerifier
                         modifiedSidecarPaths.Add(targetPath);
                     }
 
-                    foreach (string entryPath in entryOrder)
+                    var sidecarQueue = new BatchSidecarQueue(StringComparer.OrdinalIgnoreCase);
+                    string ResolveBundleSidecarKey(string name)
                     {
-                        string currentFile = workingEntryFiles[entryPath];
-                        foreach (var cmd in commandsByEntry[entryPath])
+                        string fileOnly = Path.GetFileName(name);
+                        if (sidecarPathByFileName.TryGetValue(name, out string? exact)) return exact;
+                        if (sidecarPathByFileName.TryGetValue(fileOnly, out string? mapped)) return mapped;
+                        return fileOnly;
+                    }
+
+                    var entryReaders = new Dictionary<string, SingleObjectCabReader>(entryOrder.Count, StringComparer.Ordinal);
+                    var pendingByEntry = new Dictionary<string, Dictionary<long, StagedObjectEntry>>(entryOrder.Count, StringComparer.Ordinal);
+                    var textChecksByEntry = new Dictionary<string, List<(long PathId, int ExpectedScriptLength, long ExpectedTrailingLength)>>(entryOrder.Count, StringComparer.Ordinal);
+                    var transformChecksByEntry = new Dictionary<string, List<(long PathId, TransformEditSpec Spec)>>(entryOrder.Count, StringComparer.Ordinal);
+                    var typeBlobCacheByEntry = new Dictionary<string, Dictionary<SerializedType, byte[]>>(entryOrder.Count, StringComparer.Ordinal);
+
+                    void FlushVerifierEntries()
+                    {
+                        foreach (var r in entryReaders.Values)
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
+                            r.Dispose();
+                        }
+                        entryReaders.Clear();
+
+                        sidecarQueue.FlushAll(
+                            resolveSidecarFile: ResolveBundleSidecarFile,
+                            allocateSidecarFile: AllocateBundleSidecarFile,
+                            storeSidecarFile: (k, p) =>
+                            {
+                                if (!string.IsNullOrEmpty(p))
+                                {
+                                    StoreBundleSidecarFile(k, p);
+                                }
+                            },
+                            normalizeKey: ResolveBundleSidecarKey);
+
+                        foreach (var entryPath in entryOrder)
+                        {
+                            if (!pendingByEntry.TryGetValue(entryPath, out var pendingObjects) || pendingObjects.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            string currentFile = workingEntryFiles[entryPath];
                             string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
-                            ApplySingleCommandToSerializedFile(
+                            var patchItems = new List<SerializedFileMultiObjectPatchItem>(pendingObjects.Count);
+                            foreach (var kv in pendingObjects)
+                            {
+                                patchItems.Add(new SerializedFileMultiObjectPatchItem(
+                                    kv.Key,
+                                    kv.Value.ExpectedClassId,
+                                    kv.Value.OpenStream));
+                            }
+
+                            var textChecksSnapshot = textChecksByEntry.TryGetValue(entryPath, out var tc) && tc.Count > 0 ? tc.ToArray() : null;
+                            var transformChecksSnapshot = transformChecksByEntry.TryGetValue(entryPath, out var trc) && trc.Count > 0 ? trc.ToArray() : null;
+                            bool allowBigEndian = SupportsBigEndianForSerializedFile(currentFile);
+
+                            SerializedFileObjectPatcher.PatchMultipleObjectsFile(
                                 currentFile,
                                 nextFile,
-                                cmd,
-                                bundleEntryName: entryPath,
-                                resolveSidecarFile: ResolveBundleSidecarFile,
-                                allocateSidecarFile: AllocateBundleSidecarFile,
-                                storeSidecarFile: StoreBundleSidecarFile,
-                                defaultResSFileName: entryPath + ".resS",
-                                defaultResourceFileName: entryPath + ".resource",
-                                cancellationToken: cancellationToken);
+                                patchItems,
+                                verifyEditedObjects: verifyCtx =>
+                                {
+                                    if (textChecksSnapshot != null)
+                                    {
+                                        SingleObjectBatchPlanner.VerifyTextAssets(verifyCtx, textChecksSnapshot);
+                                    }
+                                    if (transformChecksSnapshot != null)
+                                    {
+                                        SingleObjectBatchPlanner.VerifyTransforms(verifyCtx, transformChecksSnapshot);
+                                    }
+                                },
+                                overwriteOutput: true,
+                                cancellationToken: cancellationToken,
+                                allowBigEndian: allowBigEndian);
+
                             TryDeleteFileQuietly(currentFile);
-                            currentFile = nextFile;
+                            workingEntryFiles[entryPath] = nextFile;
+                            foreach (var entry in pendingObjects.Values)
+                            {
+                                entry.CleanupTemp();
+                            }
+                            pendingObjects.Clear();
+                            textChecksByEntry.Remove(entryPath);
+                            transformChecksByEntry.Remove(entryPath);
+                            typeBlobCacheByEntry.Remove(entryPath);
                         }
-                        workingEntryFiles[entryPath] = currentFile;
+                    }
+
+                    try
+                    {
+                        foreach (string entryPath in entryOrder)
+                        {
+                            var cmds = commandsByEntry[entryPath];
+                            for (int cIdx = 0; cIdx < cmds.Count; cIdx++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var cmd = cmds[cIdx];
+
+                                if (!entryReaders.TryGetValue(entryPath, out var cabReader))
+                                {
+                                    cabReader = SingleObjectCabReader.Open(workingEntryFiles[entryPath]);
+                                    entryReaders[entryPath] = cabReader;
+                                }
+                                if (!pendingByEntry.TryGetValue(entryPath, out var pendingObjects))
+                                {
+                                    pendingObjects = new Dictionary<long, StagedObjectEntry>();
+                                    pendingByEntry[entryPath] = pendingObjects;
+                                }
+                                if (!textChecksByEntry.TryGetValue(entryPath, out var textChecks))
+                                {
+                                    textChecks = new List<(long, int, long)>();
+                                    textChecksByEntry[entryPath] = textChecks;
+                                }
+                                if (!transformChecksByEntry.TryGetValue(entryPath, out var transformChecks))
+                                {
+                                    transformChecks = new List<(long, TransformEditSpec)>();
+                                    transformChecksByEntry[entryPath] = transformChecks;
+                                }
+                                if (!typeBlobCacheByEntry.TryGetValue(entryPath, out var typeBlobCache))
+                                {
+                                    typeBlobCache = new Dictionary<SerializedType, byte[]>();
+                                    typeBlobCacheByEntry[entryPath] = typeBlobCache;
+                                }
+
+                                bool staged = TryStageVerifierCommand(
+                                    cabReader,
+                                    cmd,
+                                    bundleEntryName: entryPath,
+                                    entryKey: entryPath,
+                                    defaultResSFileName: entryPath + ".resS",
+                                    defaultResourceFileName: entryPath + ".resource",
+                                    workDir,
+                                    ref tempStep,
+                                    pendingObjects,
+                                    textChecks,
+                                    transformChecks,
+                                    sidecarQueue,
+                                    typeBlobCache,
+                                    cancellationToken);
+
+                                if (!staged)
+                                {
+                                    FlushVerifierEntries();
+                                    string currentFile = workingEntryFiles[entryPath];
+                                    string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
+                                    ApplySingleCommandToSerializedFile(
+                                        currentFile,
+                                        nextFile,
+                                        cmd,
+                                        bundleEntryName: entryPath,
+                                        resolveSidecarFile: ResolveBundleSidecarFile,
+                                        allocateSidecarFile: AllocateBundleSidecarFile,
+                                        storeSidecarFile: StoreBundleSidecarFile,
+                                        defaultResSFileName: entryPath + ".resS",
+                                        defaultResourceFileName: entryPath + ".resource",
+                                        cancellationToken: cancellationToken);
+                                    TryDeleteFileQuietly(currentFile);
+                                    workingEntryFiles[entryPath] = nextFile;
+                                }
+                            }
+                        }
+
+                        FlushVerifierEntries();
+                    }
+                    finally
+                    {
+                        foreach (var r in entryReaders.Values)
+                        {
+                            r.Dispose();
+                        }
+                        foreach (var dict in pendingByEntry.Values)
+                        {
+                            foreach (var entry in dict.Values)
+                            {
+                                entry.CleanupTemp();
+                            }
+                        }
                     }
 
                     var mutations = new List<UnityFsStreamEntryMutation>(workingEntryFiles.Count + modifiedSidecarPaths.Count);
@@ -935,29 +1091,147 @@ public static class EditRoundTripVerifier
             bool ownsCurrentFile = false;
             string effectiveResS = sourceFileName + ".resS";
             string effectiveResource = DeriveDefaultResourceName(sourceFileName);
+            string? bundleEntryName = storageKind == ContainerStorageKind.StandaloneSerializedFile ? null : sourceFileName;
 
-            for (int i = 0; i < commands.Count; i++)
+            var sidecarQueue = new BatchSidecarQueue(StringComparer.OrdinalIgnoreCase);
+            var pendingObjects = new Dictionary<long, StagedObjectEntry>();
+            var pendingTextChecks = new List<(long PathId, int ExpectedScriptLength, long ExpectedTrailingLength)>();
+            var pendingTransformChecks = new List<(long PathId, TransformEditSpec Spec)>();
+            var typeBlobCache = new Dictionary<SerializedType, byte[]>();
+            SingleObjectCabReader? activeReader = null;
+
+            void FlushStandalone()
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
-                ApplySingleCommandToSerializedFile(
-                    currentFile,
-                    nextFile,
-                    commands[i],
-                    bundleEntryName: storageKind == ContainerStorageKind.StandaloneSerializedFile ? null : sourceFileName,
+                if (pendingObjects.Count == 0 && !sidecarQueue.HasPending)
+                {
+                    return;
+                }
+
+                activeReader?.Dispose();
+                activeReader = null;
+
+                sidecarQueue.FlushAll(
                     resolveSidecarFile: ResolveStandaloneSidecarFile,
                     allocateSidecarFile: AllocateStandaloneSidecarFile,
-                    storeSidecarFile: StoreStandaloneSidecarFile,
-                    defaultResSFileName: effectiveResS,
-                    defaultResourceFileName: effectiveResource,
-                    cancellationToken: cancellationToken);
+                    storeSidecarFile: (k, p) =>
+                    {
+                        if (!string.IsNullOrEmpty(p))
+                        {
+                            StoreStandaloneSidecarFile(k, p);
+                        }
+                    },
+                    normalizeKey: static k => Path.GetFileName(k));
 
-                if (ownsCurrentFile)
+                if (pendingObjects.Count > 0)
                 {
-                    TryDeleteFileQuietly(currentFile);
+                    string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
+                    var patchItems = new List<SerializedFileMultiObjectPatchItem>(pendingObjects.Count);
+                    foreach (var kv in pendingObjects)
+                    {
+                        patchItems.Add(new SerializedFileMultiObjectPatchItem(
+                            kv.Key,
+                            kv.Value.ExpectedClassId,
+                            kv.Value.OpenStream));
+                    }
+
+                    var textChecksSnapshot = pendingTextChecks.Count > 0 ? pendingTextChecks.ToArray() : null;
+                    var transformChecksSnapshot = pendingTransformChecks.Count > 0 ? pendingTransformChecks.ToArray() : null;
+                    bool allowBigEndian = SupportsBigEndianForSerializedFile(currentFile);
+
+                    SerializedFileObjectPatcher.PatchMultipleObjectsFile(
+                        currentFile,
+                        nextFile,
+                        patchItems,
+                        verifyEditedObjects: verifyCtx =>
+                        {
+                            if (textChecksSnapshot != null)
+                            {
+                                SingleObjectBatchPlanner.VerifyTextAssets(verifyCtx, textChecksSnapshot);
+                            }
+                            if (transformChecksSnapshot != null)
+                            {
+                                SingleObjectBatchPlanner.VerifyTransforms(verifyCtx, transformChecksSnapshot);
+                            }
+                        },
+                        overwriteOutput: true,
+                        cancellationToken: cancellationToken,
+                        allowBigEndian: allowBigEndian);
+
+                    if (ownsCurrentFile)
+                    {
+                        TryDeleteFileQuietly(currentFile);
+                    }
+                    currentFile = nextFile;
+                    ownsCurrentFile = true;
+
+                    foreach (var entry in pendingObjects.Values)
+                    {
+                        entry.CleanupTemp();
+                    }
+                    pendingObjects.Clear();
+                    pendingTextChecks.Clear();
+                    pendingTransformChecks.Clear();
+                    typeBlobCache.Clear();
                 }
-                currentFile = nextFile;
-                ownsCurrentFile = true;
+            }
+
+            try
+            {
+                for (int i = 0; i < commands.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    activeReader ??= SingleObjectCabReader.Open(currentFile);
+
+                    bool staged = TryStageVerifierCommand(
+                        activeReader,
+                        commands[i],
+                        bundleEntryName: bundleEntryName,
+                        entryKey: string.Empty,
+                        defaultResSFileName: effectiveResS,
+                        defaultResourceFileName: effectiveResource,
+                        workDir,
+                        ref tempStep,
+                        pendingObjects,
+                        pendingTextChecks,
+                        pendingTransformChecks,
+                        sidecarQueue,
+                        typeBlobCache,
+                        cancellationToken);
+
+                    if (!staged)
+                    {
+                        FlushStandalone();
+                        string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
+                        ApplySingleCommandToSerializedFile(
+                            currentFile,
+                            nextFile,
+                            commands[i],
+                            bundleEntryName: bundleEntryName,
+                            resolveSidecarFile: ResolveStandaloneSidecarFile,
+                            allocateSidecarFile: AllocateStandaloneSidecarFile,
+                            storeSidecarFile: StoreStandaloneSidecarFile,
+                            defaultResSFileName: effectiveResS,
+                            defaultResourceFileName: effectiveResource,
+                            cancellationToken: cancellationToken);
+
+                        if (ownsCurrentFile)
+                        {
+                            TryDeleteFileQuietly(currentFile);
+                        }
+                        currentFile = nextFile;
+                        ownsCurrentFile = true;
+                    }
+                }
+
+                FlushStandalone();
+            }
+            finally
+            {
+                activeReader?.Dispose();
+                foreach (var entry in pendingObjects.Values)
+                {
+                    entry.CleanupTemp();
+                }
             }
 
             string stagedMainPath = Path.Combine(tempDir.FullName, sourceFileName);
@@ -2474,6 +2748,236 @@ public static class EditRoundTripVerifier
 
             default:
                 throw new NotSupportedException($"Unsupported edit command kind '{command.Kind}'.");
+        }
+    }
+
+    private static bool TryStageVerifierCommand(
+        SingleObjectCabReader reader,
+        AssetEditCommand command,
+        string? bundleEntryName,
+        string entryKey,
+        string defaultResSFileName,
+        string defaultResourceFileName,
+        string workDir,
+        ref int tempStep,
+        Dictionary<long, StagedObjectEntry> pendingObjects,
+        List<(long PathId, int ExpectedScriptLength, long ExpectedTrailingLength)> pendingTextChecks,
+        List<(long PathId, TransformEditSpec Spec)> pendingTransformChecks,
+        BatchSidecarQueue sidecarQueue,
+        Dictionary<SerializedType, byte[]> typeBlobCache,
+        CancellationToken cancellationToken)
+    {
+        var sf = reader.SerializedFile;
+        var profile = reader.Profile;
+        long pathId = command.Target.PathId;
+        if (!sf.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+        {
+            return false;
+        }
+        if (pendingObjects.TryGetValue(pathId, out var pendingExisting) && pendingExisting.StagedFilePath != null)
+        {
+            return false;
+        }
+
+        switch (command.Kind)
+        {
+            case AssetEditCommandKind.ReplaceTextAsset:
+                {
+                    if (profile.IsBigEndian && !EditFormatCapabilities.SupportsBigEndianText(profile.Format))
+                    {
+                        return false;
+                    }
+                    byte[] payload = command.AfterState.TypedValue as byte[]
+                        ?? command.AfterState.GetRawBytesCopy()
+                        ?? throw new InvalidDataException("ReplaceTextAsset command is missing replacement bytes.");
+                    var textOp = new BatchTextAssetEdit(bundleEntryName, pathId, payload);
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    var staged = SingleObjectBatchPlanner.RewriteTextAsset(
+                        currentBytes,
+                        objInfo,
+                        sf,
+                        profile,
+                        textOp,
+                        payload.LongLength,
+                        workDir,
+                        ref tempStep,
+                        out int writtenLen,
+                        out long trailingLen,
+                        cancellationToken);
+                    SingleObjectBatchPlanner.StoreStagedObject(pendingObjects, pathId, ClassIDType.TextAsset, staged);
+                    pendingTextChecks.RemoveAll(c => c.PathId == pathId);
+                    pendingTextChecks.Add((pathId, writtenLen, trailingLen));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.ReplaceTexture2D:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo))
+                    {
+                        return false;
+                    }
+                    Texture2DReplacementSpec spec = command.AfterState.TypedValue switch
+                    {
+                        Texture2DReplacementSpec s => s,
+                        Texture2DEditRequest r => r.ToReplacementSpec(),
+                        _ => throw new InvalidDataException("ReplaceTexture2D command is missing a Texture2DReplacementSpec.")
+                    };
+                    return SingleObjectBatchPlanner.TryStageTexture2D(
+                        reader,
+                        objInfo,
+                        new BatchTexture2DEdit(bundleEntryName, pathId, spec),
+                        bundleEntryName,
+                        entryKey,
+                        defaultResSFileName,
+                        pendingObjects,
+                        sidecarQueue,
+                        typeBlobCache,
+                        out _);
+                }
+
+            case AssetEditCommandKind.ReplaceAudioClip:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo) || !profile.HasAudioClipV5)
+                    {
+                        return false;
+                    }
+                    if (command.AfterState.TypedValue is not AudioClipReplacementSpec spec)
+                    {
+                        throw new InvalidDataException("ReplaceAudioClip command is missing an AudioClipReplacementSpec.");
+                    }
+                    return SingleObjectBatchPlanner.TryStageAudioClipV5(
+                        reader,
+                        objInfo,
+                        new BatchAudioClipEdit(bundleEntryName, pathId, spec),
+                        bundleEntryName,
+                        entryKey,
+                        defaultResourceFileName,
+                        pendingObjects,
+                        sidecarQueue,
+                        typeBlobCache,
+                        out _);
+                }
+
+            case AssetEditCommandKind.ModifyMaterialProperty:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo))
+                    {
+                        return false;
+                    }
+                    if (command.AfterState.TypedValue is not MaterialEditSpec spec)
+                    {
+                        throw new InvalidDataException("ModifyMaterialProperty command is missing a MaterialEditSpec.");
+                    }
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    var built = MiniSerializedFileBuilder.BuildSingleObject(sf, objInfo, currentBytes, includeRefTypes: false, typeBlobCache);
+                    byte[] editedMini = MaterialEditor.PatchSerializedFileBytes(built.FileBytes, pathId, spec);
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, ClassIDType.Material, MiniSerializedFileBuilder.ExtractPatchedObjectBytes(built, editedMini));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.ModifyTransform:
+                {
+                    if (command.AfterState.TypedValue is not TransformEditSpec spec)
+                    {
+                        throw new InvalidDataException("ModifyTransform command is missing a TransformEditSpec.");
+                    }
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    byte[] patched = TransformGameObjectEditor.PatchTransformBytes(currentBytes, sf, objInfo, spec);
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, ClassIDType.UnknownType, patched);
+                    pendingTransformChecks.RemoveAll(c => c.PathId == pathId);
+                    pendingTransformChecks.Add((pathId, spec));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.ModifyMonoBehaviourField:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo))
+                    {
+                        return false;
+                    }
+                    if (command.AfterState.TypedValue is not IReadOnlyList<MonoBehaviourFieldPatch> patches)
+                    {
+                        throw new InvalidDataException("ModifyMonoBehaviourField command is missing field patches.");
+                    }
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    var effectiveTree = command.ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+                    bool includeRefTypes = effectiveTree != null && ManagedReferenceEditLayout.HasRegistry(sf, effectiveTree);
+                    var built = MiniSerializedFileBuilder.BuildSingleObject(sf, objInfo, currentBytes, includeRefTypes, typeBlobCache);
+                    byte[] editedMini = MonoBehaviourFieldEditor.PatchSerializedFileBytes(built.FileBytes, pathId, patches, command.ExternalTypeTree);
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, ClassIDType.MonoBehaviour, MiniSerializedFileBuilder.ExtractPatchedObjectBytes(built, editedMini));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.GenericSerializedField:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo))
+                    {
+                        return false;
+                    }
+                    if (command.AfterState.TypedValue is not IReadOnlyList<GenericSerializedFieldPatch> patches)
+                    {
+                        throw new InvalidDataException("GenericSerializedField command is missing field patches.");
+                    }
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    var effectiveTree = command.ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+                    bool includeRefTypes = effectiveTree != null && ManagedReferenceEditLayout.HasRegistry(sf, effectiveTree);
+                    var built = MiniSerializedFileBuilder.BuildSingleObject(sf, objInfo, currentBytes, includeRefTypes, typeBlobCache);
+                    byte[] editedMini = TypeTreeFieldPatcher.PatchSerializedFileBytes(built.FileBytes, pathId, command.Target.ClassId, patches, command.ExternalTypeTree);
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, command.Target.ClassId, MiniSerializedFileBuilder.ExtractPatchedObjectBytes(built, editedMini));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.ModifyManagedReferences:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo))
+                    {
+                        return false;
+                    }
+                    var spec = command.AfterState.TypedValue as ManagedReferenceEditSpec
+                        ?? throw new InvalidDataException("Missing managed reference graph edits.");
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    var built = MiniSerializedFileBuilder.BuildSingleObject(sf, objInfo, currentBytes, includeRefTypes: true, typeBlobCache);
+                    byte[] editedMini = ManagedReferenceEditor.PatchSerializedFileBytes(built.FileBytes, pathId, ClassIDType.MonoBehaviour, spec, command.ExternalTypeTree);
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, ClassIDType.MonoBehaviour, MiniSerializedFileBuilder.ExtractPatchedObjectBytes(built, editedMini));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.ModifyAnimationClip:
+                {
+                    if (!MiniSerializedFileBuilder.CanBuild(sf, objInfo))
+                    {
+                        return false;
+                    }
+                    if (command.AfterState.TypedValue is not AnimationClipReplacementSpec spec)
+                    {
+                        throw new InvalidDataException("ModifyAnimationClip command is missing an AnimationClipReplacementSpec.");
+                    }
+                    byte[] currentBytes = SingleObjectBatchPlanner.GetOrReadObjectBytes(reader, objInfo, pendingObjects);
+                    var built = MiniSerializedFileBuilder.BuildSingleObject(sf, objInfo, currentBytes, includeRefTypes: false, typeBlobCache);
+                    byte[] editedMini = AnimationClipEditor.PatchSerializedFileBytes(built.FileBytes, pathId, spec, out _, out _, out _);
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, ClassIDType.AnimationClip, MiniSerializedFileBuilder.ExtractPatchedObjectBytes(built, editedMini));
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            case AssetEditCommandKind.ReplaceRawObjectPayload:
+                {
+                    byte[] payload = command.AfterState.TypedValue as byte[]
+                        ?? command.AfterState.GetRawBytesCopy()
+                        ?? throw new InvalidDataException("ReplaceRawObjectPayload command is missing raw bytes.");
+                    SingleObjectBatchPlanner.StoreStagedBytes(pendingObjects, pathId, command.Target.ClassId, (byte[])payload.Clone());
+                    sidecarQueue.RemoveForTarget((entryKey, pathId));
+                    return true;
+                }
+
+            default:
+                return false;
         }
     }
 

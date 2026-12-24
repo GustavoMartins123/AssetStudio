@@ -565,12 +565,178 @@ public static class AssetEditUseCases
         };
     }
 
+    public sealed class AudioTargetLayoutCache
+    {
+        private readonly Dictionary<string, CachedContainerAudioLayout> _byContainer =
+            new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        internal bool IsLegacyPre5(string containerPath, string? serializedEntryName, long pathId)
+        {
+            if (string.IsNullOrWhiteSpace(containerPath))
+            {
+                return false;
+            }
+
+            string fullPath = Path.GetFullPath(containerPath);
+            if (!File.Exists(fullPath))
+            {
+                return false;
+            }
+
+            if (!_byContainer.TryGetValue(fullPath, out var cached))
+            {
+                cached = LoadContainerAudioLayout(fullPath);
+                _byContainer[fullPath] = cached;
+            }
+
+            return cached.ResolveIsLegacy(serializedEntryName, pathId);
+        }
+
+        private sealed class CachedContainerAudioLayout
+        {
+            private readonly bool? _uniformIsLegacy;
+            private readonly Dictionary<string, bool>? _byEntryName;
+            private readonly List<(bool IsLegacy, HashSet<long> PathIds)>? _byPathId;
+            private readonly bool _defaultIsLegacy;
+
+            public CachedContainerAudioLayout(
+                bool? uniformIsLegacy,
+                Dictionary<string, bool>? byEntryName,
+                List<(bool IsLegacy, HashSet<long> PathIds)>? byPathId,
+                bool defaultIsLegacy)
+            {
+                _uniformIsLegacy = uniformIsLegacy;
+                _byEntryName = byEntryName;
+                _byPathId = byPathId;
+                _defaultIsLegacy = defaultIsLegacy;
+            }
+
+            public static CachedContainerAudioLayout Empty { get; } = new(false, null, null, false);
+
+            public bool ResolveIsLegacy(string? serializedEntryName, long pathId)
+            {
+                if (_uniformIsLegacy.HasValue)
+                {
+                    return _uniformIsLegacy.Value;
+                }
+
+                if (!string.IsNullOrWhiteSpace(serializedEntryName) && _byEntryName != null)
+                {
+                    string trimmed = serializedEntryName.Trim();
+                    if (_byEntryName.TryGetValue(trimmed, out bool exact))
+                    {
+                        return exact;
+                    }
+                    string fileOnly = Path.GetFileName(trimmed);
+                    if (_byEntryName.TryGetValue(fileOnly, out bool byFile))
+                    {
+                        return byFile;
+                    }
+                }
+
+                if (_byPathId != null)
+                {
+                    for (int i = 0; i < _byPathId.Count; i++)
+                    {
+                        if (_byPathId[i].PathIds.Contains(pathId))
+                        {
+                            return _byPathId[i].IsLegacy;
+                        }
+                    }
+                }
+
+                return _defaultIsLegacy;
+            }
+        }
+
+        private static CachedContainerAudioLayout LoadContainerAudioLayout(string fullPath)
+        {
+            try
+            {
+                using UnitySplitArchive? split = UnitySplitArchive.IsFragment(fullPath)
+                    ? UnitySplitArchive.Open(fullPath)
+                    : null;
+                using var am = new AssetsManager
+                {
+                    AutoLoadExternalDependencies = false,
+                    AutoLoadCatalogDependencies = false,
+                    ReportInputFailures = false,
+                    LazyLoading = true
+                };
+                am.LoadFiles(split?.LogicalPath ?? fullPath);
+                if (am.assetsFileList.Count == 0)
+                {
+                    return CachedContainerAudioLayout.Empty;
+                }
+
+                bool firstLegacy = IsSerializedFileLegacyPre5(am.assetsFileList[0]);
+                bool allSame = true;
+                for (int i = 1; i < am.assetsFileList.Count; i++)
+                {
+                    if (IsSerializedFileLegacyPre5(am.assetsFileList[i]) != firstLegacy)
+                    {
+                        allSame = false;
+                        break;
+                    }
+                }
+
+                if (allSame)
+                {
+                    return new CachedContainerAudioLayout(firstLegacy, null, null, firstLegacy);
+                }
+
+                var byEntry = new Dictionary<string, bool>(am.assetsFileList.Count * 2, StringComparer.OrdinalIgnoreCase);
+                var byPathId = new List<(bool IsLegacy, HashSet<long> PathIds)>(am.assetsFileList.Count);
+                for (int i = 0; i < am.assetsFileList.Count; i++)
+                {
+                    var sf = am.assetsFileList[i];
+                    bool isLegacy = IsSerializedFileLegacyPre5(sf);
+                    byEntry.TryAdd(sf.fileName, isLegacy);
+                    byEntry.TryAdd(Path.GetFileName(sf.fileName), isLegacy);
+                    var ids = new HashSet<long>(sf.m_Objects.Count);
+                    for (int j = 0; j < sf.m_Objects.Count; j++)
+                    {
+                        ids.Add(sf.m_Objects[j].m_PathID);
+                    }
+                    byPathId.Add((isLegacy, ids));
+                }
+
+                return new CachedContainerAudioLayout(null, byEntry, byPathId, firstLegacy);
+            }
+            catch
+            {
+                return CachedContainerAudioLayout.Empty;
+            }
+        }
+
+        private static bool IsSerializedFileLegacyPre5(SerializedFile sf)
+        {
+            var profile = UnityFormatProfile.FromSerializedFile(sf);
+            return !profile.IsStrippedVersion && !profile.HasAudioClipV5;
+        }
+    }
+
     public static AudioClipReplacementSpec LoadAudioReplacementSpecForTarget(
         string containerPath,
         string? serializedEntryName,
         long pathId,
         string replacementAudioPath,
-        bool? writeToStreamedResource = null)
+        bool? writeToStreamedResource = null) =>
+        LoadAudioReplacementSpecForTarget(
+            containerPath,
+            serializedEntryName,
+            pathId,
+            replacementAudioPath,
+            writeToStreamedResource,
+            legacyTargetCache: null);
+
+    public static AudioClipReplacementSpec LoadAudioReplacementSpecForTarget(
+        string containerPath,
+        string? serializedEntryName,
+        long pathId,
+        string replacementAudioPath,
+        bool? writeToStreamedResource,
+        AudioTargetLayoutCache? legacyTargetCache)
     {
         string fullAudio = Path.GetFullPath(replacementAudioPath);
         byte[] audioHeader = new byte[12];
@@ -585,7 +751,9 @@ public static class AssetEditUseCases
             return AudioClipReplacementSpec.FromFsb5File(fullAudio, writeToStreamedResource);
         }
 
-        bool isLegacyTarget = IsTargetAudioClipLegacyPre5(containerPath, serializedEntryName, pathId);
+        bool isLegacyTarget = legacyTargetCache != null
+            ? legacyTargetCache.IsLegacyPre5(containerPath, serializedEntryName, pathId)
+            : IsTargetAudioClipLegacyPre5(containerPath, serializedEntryName, pathId);
         bool isWav = headerRead >= 12
             && audioHeader[0] == (byte)'R' && audioHeader[1] == (byte)'I' && audioHeader[2] == (byte)'F' && audioHeader[3] == (byte)'F'
             && audioHeader[8] == (byte)'W' && audioHeader[9] == (byte)'A' && audioHeader[10] == (byte)'V' && audioHeader[11] == (byte)'E';
@@ -612,48 +780,8 @@ public static class AssetEditUseCases
 
     private static bool IsTargetAudioClipLegacyPre5(string containerPath, string? serializedEntryName, long pathId)
     {
-        if (string.IsNullOrWhiteSpace(containerPath) || !File.Exists(containerPath))
-        {
-            return false;
-        }
-
-        try
-        {
-            using UnitySplitArchive? split = UnitySplitArchive.IsFragment(containerPath)
-                ? UnitySplitArchive.Open(containerPath)
-                : null;
-            using var am = new AssetsManager
-            {
-                AutoLoadExternalDependencies = false,
-                AutoLoadCatalogDependencies = false,
-                ReportInputFailures = false,
-                LazyLoading = true
-            };
-            am.LoadFiles(split?.LogicalPath ?? containerPath);
-            if (am.assetsFileList.Count == 0)
-            {
-                return false;
-            }
-
-            SerializedFile? targetSf = null;
-            if (!string.IsNullOrWhiteSpace(serializedEntryName))
-            {
-                string trimmed = serializedEntryName.Trim();
-                targetSf = am.assetsFileList.FirstOrDefault(sf =>
-                    string.Equals(sf.fileName, trimmed, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(Path.GetFileName(sf.fileName), trimmed, StringComparison.OrdinalIgnoreCase));
-            }
-
-            targetSf ??= am.assetsFileList.FirstOrDefault(sf => sf.ObjectInfoDic.ContainsKey(pathId))
-                ?? am.assetsFileList[0];
-
-            var profile = UnityFormatProfile.FromSerializedFile(targetSf);
-            return !profile.IsStrippedVersion && !profile.HasAudioClipV5;
-        }
-        catch
-        {
-            return false;
-        }
+        var cache = new AudioTargetLayoutCache();
+        return cache.IsLegacyPre5(containerPath, serializedEntryName, pathId);
     }
 
     public static AnimationClipEditCopyResult EditAnimationClip(

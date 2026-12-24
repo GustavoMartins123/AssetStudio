@@ -1,9 +1,14 @@
 #nullable enable
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using AssetStudio.Editing;
 
@@ -448,6 +453,8 @@ namespace AssetStudio.Modding
             var fileResults = new List<ModBatchQueueExecutionFileResult>(runnableGroups.Count);
             var succeededItemIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var latestCatalogBySource = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var pendingCatalogGroups = new Dictionary<string, List<PendingCatalogBundleUpdate>>(StringComparer.OrdinalIgnoreCase);
+            var pendingHistoryItems = new List<PendingHistoryRecord>();
             int totalOpsApplied = 0;
             string? createdModPackagePath = null;
 
@@ -503,20 +510,7 @@ namespace AssetStudio.Modding
                             plan,
                             operations,
                             cancellationToken,
-                            stage =>
-                            {
-                                if (!stage.IsBundle || string.IsNullOrWhiteSpace(fullSourceCatalog) || !File.Exists(fullSourceCatalog))
-                                {
-                                    return null;
-                                }
-
-                                string catalogInput = latestCatalogBySource.TryGetValue(fullSourceCatalog, out var previousUpdated)
-                                    && File.Exists(previousUpdated)
-                                    ? previousUpdated
-                                    : fullSourceCatalog;
-                                string stagedCatalog = Path.Combine(stage.StagingDirectory, Path.GetFileName(fullSourceCatalog));
-                                return AddressablesCatalogUpdater.UpdateCatalogForBundle(catalogInput, stage.StagedEdited, stagedCatalog);
-                            },
+                            static _ => null,
                             ".assetstudio-batch-");
 
                         var batchResult = outcome.EditResult;
@@ -527,10 +521,23 @@ namespace AssetStudio.Modding
                         string[] finalSidecars = !isBundle
                             ? batchResult.SidecarPaths.Select(p => Path.Combine(outputDir, Path.GetFileName(p))).ToArray()
                             : batchResult.SidecarPaths.ToArray();
-                        var relocatedCatalog = outcome.CatalogUpdate;
-                        if (relocatedCatalog != null && !string.IsNullOrWhiteSpace(fullSourceCatalog))
+
+                        int fileResultIndex = fileResults.Count;
+                        if (outcome.IsBundle && !string.IsNullOrWhiteSpace(fullSourceCatalog) && File.Exists(fullSourceCatalog))
                         {
-                            latestCatalogBySource[fullSourceCatalog] = relocatedCatalog.OutputCatalogPath;
+                            if (!pendingCatalogGroups.TryGetValue(fullSourceCatalog, out var catList))
+                            {
+                                catList = new List<PendingCatalogBundleUpdate>();
+                                pendingCatalogGroups[fullSourceCatalog] = catList;
+                            }
+                            catList.Add(new PendingCatalogBundleUpdate(
+                                fileResultIndex,
+                                group.Key,
+                                groupItems.Select(static x => x.Id).ToArray(),
+                                finalEdited,
+                                outputDir,
+                                batchResult.BundleRepackResult?.UncompressedPayloadCrc32,
+                                batchResult.BundleRepackResult?.CompressedFileSize));
                         }
 
                         for (int i = 0; i < groupItems.Length; i++)
@@ -543,23 +550,22 @@ namespace AssetStudio.Modding
                                 ? string.Create(CultureInfo.InvariantCulture, $"[Batch {i + 1}/{groupItems.Length}] {opSummary}")
                                 : string.Create(CultureInfo.InvariantCulture, $"[Batch] {opSummary}");
 
-                            EditedCopyFiles.TryRecordAssetEdit(
-                                historyStore,
+                            pendingHistoryItems.Add(new PendingHistoryRecord(
+                                fileResultIndex,
                                 queuedItem.ProjectRoot ?? fullGameRoot,
-                                assetType: queuedItem.AssetType,
-                                assetName: queuedItem.AssetName,
-                                pathId: queuedItem.PathId,
-                                fullSource: outcome.Plan.FullSource,
-                                finalEdited: finalEdited,
-                                finalBackup: finalBackup,
-                                outputDir: outputDir,
-                                catalogUpdated: relocatedCatalog != null,
-                                reEncryptedProfileId: reEncryptedProfileId,
-                                summary: historySummary,
-                                containerSignature: outcome.ContainerSignature,
-                                containerStorageKind: outcome.ContainerStorageKind.ToString(),
-                                containerFormatVersion: outcome.ContainerFormatVersion,
-                                compressionMode: outcome.IsBundle ? outcome.EffectiveCompression.ToString() : UnityFsCompressionMode.None.ToString());
+                                queuedItem.AssetType,
+                                queuedItem.AssetName,
+                                queuedItem.PathId,
+                                outcome.Plan.FullSource,
+                                finalEdited,
+                                finalBackup,
+                                outputDir,
+                                reEncryptedProfileId,
+                                historySummary,
+                                outcome.ContainerSignature,
+                                outcome.ContainerStorageKind.ToString(),
+                                outcome.ContainerFormatVersion,
+                                outcome.IsBundle ? outcome.EffectiveCompression.ToString() : UnityFsCompressionMode.None.ToString()));
                         }
 
                         for (int i = 0; i < groupItems.Length; i++)
@@ -578,7 +584,7 @@ namespace AssetStudio.Modding
                             ModifiedEntryCount: batchResult.ModifiedEntryCount,
                             ReEncryptedProfileId: reEncryptedProfileId,
                             SidecarPaths: finalSidecars,
-                            CatalogUpdate: relocatedCatalog)
+                            CatalogUpdate: null)
                         {
                             ContainerSignature = outcome.ContainerSignature,
                             ContainerStorageKind = outcome.ContainerStorageKind,
@@ -605,6 +611,123 @@ namespace AssetStudio.Modding
                                 groupItems.Select(static x => x.Id).ToArray()),
                             ex));
                     }
+                }
+
+                // Coalesce Addressables catalog updates so each source catalog is rewritten, backed up, swapped, and verified once.
+                var failedFileResultIndices = new HashSet<int>();
+                foreach (var (fullSourceCatalog, catUpdates) in pendingCatalogGroups)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (catUpdates.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    string outputCatalogPath = Path.Combine(catUpdates[^1].OutputDirectory, Path.GetFileName(fullSourceCatalog));
+                    AddressablesCatalogUpdateResult? catalogResult = null;
+                    try
+                    {
+                        if (catUpdates.Count == 1)
+                        {
+                            var single = catUpdates[0];
+                            catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
+                                fullSourceCatalog,
+                                single.EditedBundlePath,
+                                outputCatalogPath,
+                                new AddressablesCatalogUpdateOptions
+                                {
+                                    ExplicitCrc32 = single.ExplicitCrc32,
+                                    ExplicitBundleSize = single.ExplicitBundleSize,
+                                    UpdateBundleHash = false,
+                                    UpdateSidecarHash = true,
+                                    CreateSidecarHashIfMissing = false,
+                                    OverwriteOutput = false,
+                                    CreateBackup = true
+                                });
+                        }
+                        else
+                        {
+                            catalogResult = CoalescedCatalogUpdater.UpdateCatalogForBundles(
+                                fullSourceCatalog,
+                                catUpdates,
+                                outputCatalogPath);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        var classified = DiagnosticExceptionClassifier.Classify(ex, AssetOperationStage.Export, filePath: fullSourceCatalog);
+                        var summary = DiagnosticExceptionClassifier.FormatCompactSummary(ex);
+                        Logger.Error($"[{classified.Code}] Failed coalesced catalog update for '{fullSourceCatalog}': {summary}", ex);
+                        for (int u = 0; u < catUpdates.Count; u++)
+                        {
+                            var failedUpdate = catUpdates[u];
+                            failedFileResultIndices.Add(failedUpdate.FileResultIndex);
+                            for (int idIdx = 0; idIdx < failedUpdate.ItemIds.Count; idIdx++)
+                            {
+                                succeededItemIds.Remove(failedUpdate.ItemIds[idIdx]);
+                            }
+                            failedGroups.Add((new ModBatchQueueGroupFailure(failedUpdate.GroupKey, classified.Code, summary, failedUpdate.ItemIds), ex));
+                        }
+                        continue;
+                    }
+
+                    if (catalogResult != null)
+                    {
+                        latestCatalogBySource[fullSourceCatalog] = catalogResult.OutputCatalogPath;
+                        for (int u = 0; u < catUpdates.Count; u++)
+                        {
+                            int idx = catUpdates[u].FileResultIndex;
+                            fileResults[idx] = fileResults[idx] with { CatalogUpdate = catalogResult };
+                        }
+                    }
+                }
+
+                for (int h = 0; h < pendingHistoryItems.Count; h++)
+                {
+                    var rec = pendingHistoryItems[h];
+                    if (failedFileResultIndices.Contains(rec.FileResultIndex))
+                    {
+                        continue;
+                    }
+                    bool catalogUpdated = rec.FileResultIndex < fileResults.Count && fileResults[rec.FileResultIndex].CatalogUpdate != null;
+                    EditedCopyFiles.TryRecordAssetEdit(
+                        historyStore,
+                        rec.ProjectRoot,
+                        assetType: rec.AssetType,
+                        assetName: rec.AssetName,
+                        pathId: rec.PathId,
+                        fullSource: rec.FullSource,
+                        finalEdited: rec.FinalEdited,
+                        finalBackup: rec.FinalBackup,
+                        outputDir: rec.OutputDir,
+                        catalogUpdated: catalogUpdated,
+                        reEncryptedProfileId: rec.ReEncryptedProfileId,
+                        summary: rec.Summary,
+                        containerSignature: rec.ContainerSignature,
+                        containerStorageKind: rec.ContainerStorageKind,
+                        containerFormatVersion: rec.ContainerFormatVersion,
+                        compressionMode: rec.CompressionMode);
+                }
+
+                if (failedFileResultIndices.Count > 0)
+                {
+                    var remainingResults = new List<ModBatchQueueExecutionFileResult>(fileResults.Count - failedFileResultIndices.Count);
+                    int adjustedOps = 0;
+                    for (int i = 0; i < fileResults.Count; i++)
+                    {
+                        if (failedFileResultIndices.Contains(i))
+                        {
+                            continue;
+                        }
+                        remainingResults.Add(fileResults[i]);
+                        adjustedOps += fileResults[i].OperationCount;
+                    }
+                    fileResults = remainingResults;
+                    totalOpsApplied = adjustedOps;
                 }
 
                 if (fileResults.Count == 0 && failedGroups.Count > 0)
@@ -868,6 +991,599 @@ namespace AssetStudio.Modding
             }
 
             return Path.Combine(outputRoot, $"{baseName}_{Guid.NewGuid():N}{ModPatchPackage.DefaultPackageExtension}");
+        }
+
+        private sealed record PendingCatalogBundleUpdate(
+            int FileResultIndex,
+            string GroupKey,
+            IReadOnlyList<string> ItemIds,
+            string EditedBundlePath,
+            string OutputDirectory,
+            uint? ExplicitCrc32,
+            long? ExplicitBundleSize);
+
+        private sealed record PendingHistoryRecord(
+            int FileResultIndex,
+            string? ProjectRoot,
+            string AssetType,
+            string AssetName,
+            long PathId,
+            string FullSource,
+            string FinalEdited,
+            string FinalBackup,
+            string OutputDir,
+            string? ReEncryptedProfileId,
+            string Summary,
+            string? ContainerSignature,
+            string? ContainerStorageKind,
+            uint? ContainerFormatVersion,
+            string? CompressionMode);
+
+        private static class CoalescedCatalogUpdater
+        {
+            private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+            public static AddressablesCatalogUpdateResult UpdateCatalogForBundles(
+                string sourceCatalogPath,
+                IReadOnlyList<PendingCatalogBundleUpdate> updates,
+                string outputCatalogPath)
+            {
+                string fullSource = Path.GetFullPath(sourceCatalogPath);
+                string fullOutput = Path.GetFullPath(outputCatalogPath);
+                if (!File.Exists(fullSource))
+                {
+                    throw new FileNotFoundException($"Addressables catalog not found: '{fullSource}'.", fullSource);
+                }
+                if (File.Exists(fullOutput))
+                {
+                    throw new IOException($"Output catalog already exists: '{fullOutput}'.");
+                }
+
+                string backupPath = fullOutput + ".bak";
+                if (File.Exists(backupPath))
+                {
+                    throw new IOException($"Backup catalog already exists: '{backupPath}'.");
+                }
+
+                string candidateHash = Path.ChangeExtension(fullSource, ".hash");
+                bool sourceHashExists = !string.Equals(candidateHash, fullSource, SafePathValidator.PathComparison) && File.Exists(candidateHash);
+                string? outputHashPath = sourceHashExists ? Path.ChangeExtension(fullOutput, ".hash") : null;
+                string? backupHashPath = sourceHashExists && outputHashPath != null ? outputHashPath + ".bak" : null;
+                if (outputHashPath != null && File.Exists(outputHashPath))
+                {
+                    throw new IOException($"Output catalog hash file already exists: '{outputHashPath}'.");
+                }
+                if (backupHashPath != null && File.Exists(backupHashPath))
+                {
+                    throw new IOException($"Backup catalog hash file already exists: '{backupHashPath}'.");
+                }
+
+                var resolvedUpdates = new List<(string FileName, uint Crc32, long BundleSize)>(updates.Count);
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    var upd = updates[i];
+                    string fullBundle = Path.GetFullPath(upd.EditedBundlePath);
+                    long bundleSize = upd.ExplicitBundleSize ?? new FileInfo(fullBundle).Length;
+                    uint crc32 = upd.ExplicitCrc32 ?? UnityFsBundleRepacker.ComputeBundleUncompressedCrc32(fullBundle);
+                    resolvedUpdates.Add((Path.GetFileName(fullBundle), crc32, bundleSize));
+                }
+
+                byte[] sourceBytes = File.ReadAllBytes(fullSource);
+                if (sourceBytes.Length == 0)
+                {
+                    throw new InvalidDataException($"Addressables catalog '{fullSource}' is empty.");
+                }
+
+                bool isBinary = sourceBytes.Length >= 4
+                    && BinaryPrimitives.ReadUInt32LittleEndian(sourceBytes.AsSpan(0, 4)) == AddressablesCatalogDependencyResolver.BinaryCatalogMagic;
+
+                byte[] updatedBytes;
+                int totalUpdatedEntries;
+                string format;
+                if (isBinary)
+                {
+                    format = "bin";
+                    updatedBytes = UpdateBinaryCatalogMultiple(sourceBytes, resolvedUpdates, out totalUpdatedEntries);
+                }
+                else
+                {
+                    format = "json";
+                    updatedBytes = UpdateJsonCatalogMultiple(sourceBytes, resolvedUpdates, out totalUpdatedEntries);
+                }
+
+                string catalogHash = AddressablesCatalogUpdater.ComputeCatalogHash(updatedBytes);
+                byte[]? sourceHashBytes = sourceHashExists ? File.ReadAllBytes(candidateHash) : null;
+                byte[]? updatedHashBytes = sourceHashExists ? Utf8NoBom.GetBytes(catalogHash) : null;
+
+                string outputDir = Path.GetDirectoryName(fullOutput)
+                    ?? throw new ArgumentException($"Invalid output catalog path: '{fullOutput}'.", nameof(outputCatalogPath));
+                Directory.CreateDirectory(outputDir);
+                if (outputHashPath != null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(outputHashPath)!);
+                }
+
+                string runId = Guid.NewGuid().ToString("N");
+                string tempCatalogPath = $"{fullOutput}.{runId}.tmp";
+                string? tempHashPath = outputHashPath != null ? $"{outputHashPath}.{runId}.tmp" : null;
+                bool wroteBackup = false;
+                bool wroteBackupHash = false;
+                bool movedCatalog = false;
+                bool movedHash = false;
+
+                try
+                {
+                    WriteFlushedTempFile(tempCatalogPath, updatedBytes);
+                    if (tempHashPath != null && updatedHashBytes != null)
+                    {
+                        WriteFlushedTempFile(tempHashPath, updatedHashBytes);
+                    }
+
+                    VerifyAllBundles(tempCatalogPath, tempHashPath, resolvedUpdates, catalogHash);
+
+                    WriteFlushedTempFile(backupPath, sourceBytes);
+                    wroteBackup = true;
+                    if (backupHashPath != null && sourceHashBytes != null)
+                    {
+                        WriteFlushedTempFile(backupHashPath, sourceHashBytes);
+                        wroteBackupHash = true;
+                    }
+
+                    File.Move(tempCatalogPath, fullOutput, overwrite: false);
+                    movedCatalog = true;
+                    if (tempHashPath != null && outputHashPath != null)
+                    {
+                        File.Move(tempHashPath, outputHashPath, overwrite: false);
+                        movedHash = true;
+                    }
+
+                    VerifyAllBundles(fullOutput, outputHashPath, resolvedUpdates, catalogHash);
+
+                    var last = resolvedUpdates[^1];
+                    return new AddressablesCatalogUpdateResult(
+                        OutputCatalogPath: fullOutput,
+                        BackupCatalogPath: backupPath,
+                        CatalogFormat: format,
+                        UpdatedEntryCount: totalUpdatedEntries,
+                        NewCrc32: last.Crc32,
+                        NewBundleSize: last.BundleSize)
+                    {
+                        OutputHashPath = outputHashPath,
+                        BackupHashPath = backupHashPath,
+                        CatalogContentHash = catalogHash
+                    };
+                }
+                catch
+                {
+                    if (movedHash && outputHashPath != null) TryDeleteFile(outputHashPath);
+                    if (movedCatalog) TryDeleteFile(fullOutput);
+                    if (wroteBackupHash && backupHashPath != null) TryDeleteFile(backupHashPath);
+                    if (wroteBackup) TryDeleteFile(backupPath);
+                    throw;
+                }
+                finally
+                {
+                    TryDeleteFile(tempCatalogPath);
+                    if (tempHashPath != null) TryDeleteFile(tempHashPath);
+                }
+            }
+
+            private static byte[] UpdateJsonCatalogMultiple(
+                byte[] sourceBytes,
+                List<(string FileName, uint Crc32, long BundleSize)> updates,
+                out int totalUpdatedCount)
+            {
+                ReadOnlySpan<byte> jsonSpan = sourceBytes;
+                if (jsonSpan.Length >= 3 && jsonSpan[0] == 0xEF && jsonSpan[1] == 0xBB && jsonSpan[2] == 0xBF)
+                {
+                    jsonSpan = jsonSpan[3..];
+                }
+
+                JsonObject rootNode;
+                List<string> internalIds;
+                List<string> prefixes;
+                byte[] entryBytes;
+                byte[] extraBytes;
+                try
+                {
+                    rootNode = JsonNode.Parse(jsonSpan, documentOptions: new JsonDocumentOptions { MaxDepth = 64 })?.AsObject()
+                        ?? throw new InvalidDataException("Catalog JSON root must be a JSON object.");
+                    internalIds = ReadStringArray(rootNode["m_InternalIds"]);
+                    prefixes = ReadStringArray(rootNode["m_InternalIdPrefixes"]);
+                    entryBytes = Convert.FromBase64String(rootNode["m_EntryDataString"]?.GetValue<string>()
+                        ?? throw new InvalidDataException("Catalog JSON is missing m_EntryDataString."));
+                    extraBytes = Convert.FromBase64String(rootNode["m_ExtraDataString"]?.GetValue<string>()
+                        ?? throw new InvalidDataException("Catalog JSON is missing m_ExtraDataString."));
+                }
+                catch (FormatException ex)
+                {
+                    throw new InvalidDataException($"Malformed base64 data in Addressables JSON catalog: {ex.Message}", ex);
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+                {
+                    throw new InvalidDataException($"Malformed Addressables JSON catalog: {ex.Message}", ex);
+                }
+
+                var expandedIds = new string[internalIds.Count];
+                for (int i = 0; i < internalIds.Count; i++)
+                {
+                    expandedIds[i] = ExpandInternalId(internalIds[i], prefixes);
+                }
+
+                var byFileName = new Dictionary<string, (uint Crc32, long BundleSize)>(updates.Count, StringComparer.OrdinalIgnoreCase);
+                var matchedNames = new HashSet<string>(updates.Count, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    if (!byFileName.TryAdd(updates[i].FileName, (updates[i].Crc32, updates[i].BundleSize)))
+                    {
+                        throw new InvalidDataException($"Duplicate bundle filename '{updates[i].FileName}' targeting the same Addressables catalog cannot be coalesced unambiguously.");
+                    }
+                }
+
+                if (entryBytes.Length < 4)
+                {
+                    throw new InvalidDataException("Invalid m_EntryDataString length.");
+                }
+
+                int entryCount = BinaryPrimitives.ReadInt32LittleEndian(entryBytes.AsSpan(0, 4));
+                if (entryCount < 0 || 4L + (long)entryCount * 28 > entryBytes.Length)
+                {
+                    throw new InvalidDataException($"Invalid m_EntryDataString entry count {entryCount}.");
+                }
+
+                byte[] updatedEntryBytes = (byte[])entryBytes.Clone();
+                using var newExtraMs = new MemoryStream(extraBytes.Length + 256);
+                var remapped = new Dictionary<(int DataIdx, string? MatchedName), int>();
+                totalUpdatedCount = 0;
+
+                for (int i = 0; i < entryCount; i++)
+                {
+                    int recOffset = 4 + i * 28;
+                    int internalIdIdx = BinaryPrimitives.ReadInt32LittleEndian(entryBytes.AsSpan(recOffset, 4));
+                    int dataIdx = BinaryPrimitives.ReadInt32LittleEndian(entryBytes.AsSpan(recOffset + 16, 4));
+                    if (dataIdx < 0) continue;
+
+                    if (!TryParseExtraRecordBounds(extraBytes, dataIdx, out int recordLen, out byte objType, out int jsonOff, out int jsonLen))
+                    {
+                        throw new InvalidDataException($"Invalid m_ExtraDataString record at offset {dataIdx}.");
+                    }
+
+                    string expandedId = (internalIdIdx >= 0 && internalIdIdx < expandedIds.Length) ? expandedIds[internalIdIdx] : string.Empty;
+                    string fileOnly = Path.GetFileName(expandedId.Replace('\\', '/'));
+                    string? matchedName = byFileName.ContainsKey(fileOnly)
+                        ? fileOnly
+                        : (byFileName.ContainsKey(expandedId) ? expandedId : null);
+
+                    if (matchedName != null)
+                    {
+                        string? decodedJson = DecodeExtraJson(extraBytes, objType, jsonOff, jsonLen);
+                        if (!string.IsNullOrEmpty(decodedJson))
+                        {
+                            var target = byFileName[matchedName];
+                            if (!remapped.TryGetValue((dataIdx, matchedName), out int newDataIdx))
+                            {
+                                var obj = JsonNode.Parse(decodedJson, documentOptions: new JsonDocumentOptions { MaxDepth = 64 })?.AsObject()
+                                    ?? throw new InvalidDataException("Expected JSON object in Addressables extra bundle options.");
+                                obj["m_Crc"] = target.Crc32;
+                                obj["m_BundleSize"] = target.BundleSize;
+                                string rewritten = obj.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
+                                newDataIdx = checked((int)newExtraMs.Position);
+                                WriteRewrittenExtraRecord(newExtraMs, extraBytes, dataIdx, objType, jsonOff, rewritten);
+                                remapped[(dataIdx, matchedName)] = newDataIdx;
+                            }
+                            BinaryPrimitives.WriteInt32LittleEndian(updatedEntryBytes.AsSpan(recOffset + 16, 4), newDataIdx);
+                            matchedNames.Add(matchedName);
+                            totalUpdatedCount++;
+                            continue;
+                        }
+                    }
+
+                    if (!remapped.TryGetValue((dataIdx, null), out int unchangedIdx))
+                    {
+                        unchangedIdx = checked((int)newExtraMs.Position);
+                        newExtraMs.Write(extraBytes, dataIdx, recordLen);
+                        remapped[(dataIdx, null)] = unchangedIdx;
+                    }
+                    BinaryPrimitives.WriteInt32LittleEndian(updatedEntryBytes.AsSpan(recOffset + 16, 4), unchangedIdx);
+                }
+
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    if (!matchedNames.Contains(updates[i].FileName))
+                    {
+                        throw new InvalidDataException($"No Addressables catalog entry matched bundle '{updates[i].FileName}'.");
+                    }
+                }
+
+                rootNode["m_EntryDataString"] = Convert.ToBase64String(updatedEntryBytes);
+                rootNode["m_ExtraDataString"] = Convert.ToBase64String(newExtraMs.ToArray());
+                return Utf8NoBom.GetBytes(rootNode.ToJsonString(new JsonSerializerOptions { WriteIndented = false }));
+            }
+
+            private static byte[] UpdateBinaryCatalogMultiple(
+                byte[] sourceBytes,
+                List<(string FileName, uint Crc32, long BundleSize)> updates,
+                out int totalUpdatedCount)
+            {
+                if (sourceBytes.Length < 32)
+                {
+                    throw new InvalidDataException("Invalid binary Addressables catalog header.");
+                }
+                int version = BinaryPrimitives.ReadInt32LittleEndian(sourceBytes.AsSpan(4, 4));
+                if (version < 1 || version > 10)
+                {
+                    throw new NotSupportedException($"Unsupported binary Addressables catalog version {version}.");
+                }
+
+                var byFileName = new Dictionary<string, (uint Crc32, uint BundleSize)>(updates.Count, StringComparer.OrdinalIgnoreCase);
+                var matchedNames = new HashSet<string>(updates.Count, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    if (updates[i].BundleSize < 0 || updates[i].BundleSize > uint.MaxValue)
+                    {
+                        throw new NotSupportedException($"Binary catalog.bin bundleSize must fit in UInt32 (got {updates[i].BundleSize}).");
+                    }
+                    if (!byFileName.TryAdd(updates[i].FileName, (updates[i].Crc32, checked((uint)updates[i].BundleSize))))
+                    {
+                        throw new InvalidDataException($"Duplicate bundle filename '{updates[i].FileName}' targeting the same Addressables catalog cannot be coalesced unambiguously.");
+                    }
+                }
+
+                uint keysOffset = BinaryPrimitives.ReadUInt32LittleEndian(sourceBytes.AsSpan(8, 4));
+                if (keysOffset == uint.MaxValue || keysOffset < 36 || keysOffset > sourceBytes.Length)
+                {
+                    throw new InvalidDataException("Invalid binary catalog keys offset.");
+                }
+                int keysByteSize = BinaryPrimitives.ReadInt32LittleEndian(sourceBytes.AsSpan((int)keysOffset - 4, 4));
+                if (keysByteSize < 0 || (long)keysOffset + keysByteSize > sourceBytes.Length || (keysByteSize % 8) != 0)
+                {
+                    throw new InvalidDataException("Invalid binary catalog keys table size.");
+                }
+
+                var data = sourceBytes.AsSpan();
+                var seenLocs = new HashSet<uint>();
+                var seenLocSets = new HashSet<uint>();
+                var seenDepSets = new HashSet<uint>();
+                var queue = new Queue<uint>();
+                int keyCount = keysByteSize / 8;
+                for (int k = 0; k < keyCount; k++)
+                {
+                    uint locSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)keysOffset + k * 8 + 4, 4));
+                    if (!seenLocSets.Add(locSetOff)) continue;
+                    foreach (var locOff in ReadBinaryUInt32Array(data, locSetOff))
+                    {
+                        if (locOff != uint.MaxValue && locOff >= 32 && (long)locOff + 28 <= data.Length && seenLocs.Add(locOff))
+                        {
+                            queue.Enqueue(locOff);
+                        }
+                    }
+                }
+                while (queue.Count > 0)
+                {
+                    uint locOff = queue.Dequeue();
+                    uint depSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 12, 4));
+                    if (!seenDepSets.Add(depSetOff)) continue;
+                    foreach (var depOff in ReadBinaryUInt32Array(data, depSetOff))
+                    {
+                        if (depOff != uint.MaxValue && depOff >= 32 && (long)depOff + 28 <= data.Length && seenLocs.Add(depOff))
+                        {
+                            queue.Enqueue(depOff);
+                        }
+                    }
+                }
+
+                byte[] outputBuf = (byte[])sourceBytes.Clone();
+                var patchedObjects = new HashSet<uint>();
+                totalUpdatedCount = 0;
+
+                foreach (var locOff in seenLocs)
+                {
+                    uint primaryKeyOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff, 4));
+                    uint internalIdOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 4, 4));
+                    uint extraDataOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 20, 4));
+                    if (extraDataOff == uint.MaxValue || extraDataOff < 32 || (long)extraDataOff + 8 > data.Length) continue;
+                    uint objectId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)extraDataOff + 4, 4));
+                    if (objectId == uint.MaxValue || objectId < 32 || (long)objectId + 20 > data.Length) continue;
+
+                    string internalId = AddressablesCatalogDependencyResolver.ReadBinaryCatalogString(data, internalIdOff, '/') ?? string.Empty;
+                    string primaryKey = AddressablesCatalogDependencyResolver.ReadBinaryCatalogString(data, primaryKeyOff, '/') ?? string.Empty;
+                    uint bundleNameOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId + 4, 4));
+                    string bundleName = AddressablesCatalogDependencyResolver.ReadBinaryCatalogString(data, bundleNameOff, '_') ?? string.Empty;
+
+                    string? matched = TryMatchBinaryBundle(internalId, primaryKey, bundleName, byFileName);
+                    if (matched == null) continue;
+
+                    if (patchedObjects.Add(objectId))
+                    {
+                        var target = byFileName[matched];
+                        BinaryPrimitives.WriteUInt32LittleEndian(outputBuf.AsSpan((int)objectId + 8, 4), target.Crc32);
+                        BinaryPrimitives.WriteUInt32LittleEndian(outputBuf.AsSpan((int)objectId + 12, 4), target.BundleSize);
+                        matchedNames.Add(matched);
+                        totalUpdatedCount++;
+                    }
+                }
+
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    if (!matchedNames.Contains(updates[i].FileName))
+                    {
+                        throw new InvalidDataException($"No Addressables catalog entry matched bundle '{updates[i].FileName}'.");
+                    }
+                }
+
+                return outputBuf;
+            }
+
+            private static string? TryMatchBinaryBundle(
+                string internalId,
+                string primaryKey,
+                string bundleName,
+                Dictionary<string, (uint Crc32, uint BundleSize)> byFileName)
+            {
+                string intFile = Path.GetFileName(internalId.Replace('\\', '/'));
+                if (byFileName.ContainsKey(intFile)) return intFile;
+                if (byFileName.ContainsKey(internalId)) return internalId;
+                string pkFile = Path.GetFileName(primaryKey.Replace('\\', '/'));
+                if (byFileName.ContainsKey(pkFile)) return pkFile;
+                if (byFileName.ContainsKey(primaryKey)) return primaryKey;
+                string bnFile = Path.GetFileName(bundleName.Replace('\\', '/'));
+                if (byFileName.ContainsKey(bnFile)) return bnFile;
+                if (byFileName.ContainsKey(bundleName)) return bundleName;
+                return null;
+            }
+
+            private static void VerifyAllBundles(
+                string catalogPath,
+                string? hashPath,
+                List<(string FileName, uint Crc32, long BundleSize)> updates,
+                string expectedCatalogHash)
+            {
+                if (hashPath != null)
+                {
+                    if (!File.Exists(hashPath))
+                    {
+                        throw new InvalidDataException($"Updated sidecar catalog hash file is missing: '{hashPath}'.");
+                    }
+                    string diskHash = File.ReadAllText(hashPath, Encoding.UTF8).Trim();
+                    if (!string.Equals(diskHash, expectedCatalogHash, StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException($"Updated sidecar catalog hash mismatch: expected '{expectedCatalogHash}', found '{diskHash}'.");
+                    }
+                }
+
+                for (int i = 0; i < updates.Count; i++)
+                {
+                    var upd = updates[i];
+                    if (!AddressablesCatalogUpdater.TryVerifyCatalogAndHash(
+                            catalogPath,
+                            out string? error,
+                            expectedBundleMatch: upd.FileName,
+                            expectedCrc32: upd.Crc32,
+                            expectedBundleSize: upd.BundleSize,
+                            requireSidecarHashIfPresent: hashPath != null))
+                    {
+                        throw new InvalidDataException($"Coalesced catalog verification failed for '{upd.FileName}': {error}");
+                    }
+                }
+            }
+
+            private static bool TryParseExtraRecordBounds(byte[] data, int offset, out int recordLength, out byte objType, out int jsonOffset, out int jsonLen)
+            {
+                recordLength = 0; objType = 0; jsonOffset = 0; jsonLen = 0;
+                if (offset < 0 || offset >= data.Length) return false;
+                int pos = offset;
+                objType = data[pos++];
+                if (objType is 0 or 1)
+                {
+                    if ((long)pos + 4 > data.Length) return false;
+                    jsonLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4));
+                    pos += 4;
+                    if (jsonLen < 0 || (objType == 1 && (jsonLen & 1) != 0) || (long)pos + jsonLen > data.Length) return false;
+                    jsonOffset = pos;
+                    recordLength = (pos + jsonLen) - offset;
+                    return true;
+                }
+                if (objType == 7)
+                {
+                    if (pos >= data.Length) return false;
+                    byte asmLen = data[pos++];
+                    if ((long)pos + asmLen >= data.Length) return false;
+                    pos += asmLen;
+                    byte clsLen = data[pos++];
+                    if ((long)pos + clsLen + 4 > data.Length) return false;
+                    pos += clsLen;
+                    jsonLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4));
+                    pos += 4;
+                    if (jsonLen < 0 || (jsonLen & 1) != 0 || (long)pos + jsonLen > data.Length) return false;
+                    jsonOffset = pos;
+                    recordLength = (pos + jsonLen) - offset;
+                    return true;
+                }
+                return false;
+            }
+
+            private static string? DecodeExtraJson(byte[] data, byte objType, int jsonOffset, int jsonLen) => objType switch
+            {
+                0 => Encoding.ASCII.GetString(data, jsonOffset, jsonLen),
+                1 or 7 => Encoding.Unicode.GetString(data, jsonOffset, jsonLen),
+                _ => null
+            };
+
+            private static void WriteRewrittenExtraRecord(MemoryStream ms, byte[] originalExtra, int origStart, byte objType, int origJsonOffset, string newJson)
+            {
+                Span<byte> lenBuf = stackalloc byte[4];
+                if (objType == 7)
+                {
+                    ms.Write(originalExtra, origStart, (origJsonOffset - 4) - origStart);
+                    byte[] utf16 = Encoding.Unicode.GetBytes(newJson);
+                    BinaryPrimitives.WriteInt32LittleEndian(lenBuf, utf16.Length);
+                    ms.Write(lenBuf);
+                    ms.Write(utf16);
+                }
+                else if (objType == 0)
+                {
+                    ms.WriteByte(0);
+                    byte[] ascii = Encoding.ASCII.GetBytes(newJson);
+                    BinaryPrimitives.WriteInt32LittleEndian(lenBuf, ascii.Length);
+                    ms.Write(lenBuf);
+                    ms.Write(ascii);
+                }
+                else if (objType == 1)
+                {
+                    ms.WriteByte(1);
+                    byte[] utf16 = Encoding.Unicode.GetBytes(newJson);
+                    BinaryPrimitives.WriteInt32LittleEndian(lenBuf, utf16.Length);
+                    ms.Write(lenBuf);
+                    ms.Write(utf16);
+                }
+            }
+
+            private static List<string> ReadStringArray(JsonNode? node)
+            {
+                var list = new List<string>();
+                if (node is JsonArray arr)
+                {
+                    foreach (var item in arr) list.Add(item?.GetValue<string>() ?? string.Empty);
+                }
+                return list;
+            }
+
+            private static string ExpandInternalId(string raw, List<string> prefixes)
+            {
+                int hashIdx = raw.IndexOf('#');
+                if (hashIdx > 0 && int.TryParse(raw[..hashIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
+                    && idx >= 0 && idx < prefixes.Count)
+                {
+                    return prefixes[idx] + raw[(hashIdx + 1)..];
+                }
+                return raw;
+            }
+
+            private static uint[] ReadBinaryUInt32Array(ReadOnlySpan<byte> data, uint offset)
+            {
+                if (offset == uint.MaxValue || offset < 4 || offset > data.Length) return Array.Empty<uint>();
+                int byteLen = BinaryPrimitives.ReadInt32LittleEndian(data.Slice((int)offset - 4, 4));
+                if (byteLen <= 0 || (byteLen & 3) != 0 || (long)offset + byteLen > data.Length) return Array.Empty<uint>();
+                int count = byteLen / 4;
+                var res = new uint[count];
+                for (int i = 0; i < count; i++)
+                {
+                    res[i] = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)offset + i * 4, 4));
+                }
+                return res;
+            }
+
+            private static void WriteFlushedTempFile(string path, byte[] bytes)
+            {
+                using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16384, FileOptions.SequentialScan);
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            private static void TryDeleteFile(string path)
+            {
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+            }
         }
 
         private static string InferAssetType(BatchEditOperation operation) => operation switch
