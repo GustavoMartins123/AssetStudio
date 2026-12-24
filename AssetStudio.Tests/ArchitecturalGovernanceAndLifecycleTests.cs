@@ -177,7 +177,7 @@ public sealed class ArchitecturalGovernanceAndLifecycleTests
     {
         "AssetStudio.Analysis|AssetStudio.Analysis.ProjectAnalysisService/ProjectLockEntry|<Semaphore>k__BackingField:SemaphoreSlim",
         "AssetStudio.Avalonia|AssetStudio.Avalonia.AvaloniaD3D11PreviewSurfaceBackend|_surface:CompositionDrawingSurface,_pendingSurfaceDispose:CompositionDrawingSurface",
-        "AssetStudio.Avalonia|AssetStudio.Avalonia.AvaloniaVulkanCompositionBackend|_surface:CompositionDrawingSurface",
+        "AssetStudio.Avalonia|AssetStudio.Avalonia.AvaloniaVulkanCompositionBackend|_surface:CompositionDrawingSurface,_pendingSurfaceDispose:CompositionDrawingSurface",
         "AssetStudio.Avalonia|AssetStudio.Avalonia.Composition.ApplicationCompositionOptions|<TaskCenterService>k__BackingField:TaskCenterService,<ProjectManagerStore>k__BackingField:ProjectManagerStore,<SessionRecovery>k__BackingField:SessionRecoveryService,<SharedPreviewDevicePool>k__BackingField:SharedPreviewDevicePool,<MemoryBudget>k__BackingField:MemoryBudgetTracker",
         "AssetStudio.Avalonia|AssetStudio.Avalonia.Composition.ProjectSessionScopeFactory|_applicationScope:ApplicationScope",
         "AssetStudio.Avalonia|AssetStudio.Avalonia.Composition.ProjectSessionScopeOptions|<AssetsManager>k__BackingField:AssetsManager,<SqliteIndexCache>k__BackingField:SQLiteProjectIndexCache,<AssetLoadingService>k__BackingField:AssetLoadingService",

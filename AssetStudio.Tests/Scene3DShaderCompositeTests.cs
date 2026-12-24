@@ -20,7 +20,7 @@ public sealed class Scene3DShaderCompositeTests
     private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
-    public void ComputeSceneShaderTargetSize_UsesNativeHiDpiRenderScalingCappedAt2560()
+    public void ComputeSceneShaderTargetSize_UsesNativeHiDpiRenderScalingBoundedOnlyByMaxTextureDimension()
     {
         // Standard 1x displays preserve logical resolution 1:1.
         Assert.Equal((1280, 720), MeshPreviewControl.ComputeSceneShaderTargetSize(1280, 720, 1.0, isInteractiveQuality: false));
@@ -28,15 +28,21 @@ public sealed class Scene3DShaderCompositeTests
         Assert.Equal((1920, 1080), MeshPreviewControl.ComputeSceneShaderTargetSize(1920, 1080, 1.0, isInteractiveQuality: false));
         Assert.Equal((1920, 1080), MeshPreviewControl.ComputeSceneShaderTargetSize(1920, 1080, 1.0, isInteractiveQuality: true));
 
-        // HiDPI render scaling preserves native physical pixel resolution up to the 2560px long-edge cap.
+        // HiDPI render scaling preserves native physical pixel resolution with no artificial 2560px cap.
         Assert.Equal((2400, 1350), MeshPreviewControl.ComputeSceneShaderTargetSize(1600, 900, 1.5, isInteractiveQuality: false));
-        Assert.Equal((2560, 1440), MeshPreviewControl.ComputeSceneShaderTargetSize(1600, 900, 2.0, isInteractiveQuality: true));
+        Assert.Equal((3200, 1800), MeshPreviewControl.ComputeSceneShaderTargetSize(1600, 900, 2.0, isInteractiveQuality: true));
+        Assert.Equal((5120, 2880), MeshPreviewControl.ComputeSceneShaderTargetSize(2560, 1440, 2.0, isInteractiveQuality: false));
 
-        // Large displays cap the long edge at 2560px while preserving aspect ratio.
+        // Large displays remain unclipped when maxTextureDimension is unset or non-positive.
         Assert.Equal((2560, 1440), MeshPreviewControl.ComputeSceneShaderTargetSize(2560, 1440, 1.0, isInteractiveQuality: false));
-        Assert.Equal((2560, 1440), MeshPreviewControl.ComputeSceneShaderTargetSize(3840, 2160, 1.0, isInteractiveQuality: true));
+        Assert.Equal((3840, 2160), MeshPreviewControl.ComputeSceneShaderTargetSize(3840, 2160, 1.0, isInteractiveQuality: true));
         Assert.Equal((1440, 2560), MeshPreviewControl.ComputeSceneShaderTargetSize(1440, 2560, 1.0, isInteractiveQuality: false));
-        Assert.Equal((1440, 2560), MeshPreviewControl.ComputeSceneShaderTargetSize(2160, 3840, 1.0, isInteractiveQuality: false));
+        Assert.Equal((2160, 3840), MeshPreviewControl.ComputeSceneShaderTargetSize(2160, 3840, 1.0, isInteractiveQuality: false, maxTextureDimension: -1));
+
+        // Queried hardware maxTextureDimension scales down proportionally while preserving aspect ratio.
+        Assert.Equal((2048, 1152), MeshPreviewControl.ComputeSceneShaderTargetSize(3840, 2160, 1.0, isInteractiveQuality: true, maxTextureDimension: 2048));
+        Assert.Equal((1152, 2048), MeshPreviewControl.ComputeSceneShaderTargetSize(2160, 3840, 1.0, isInteractiveQuality: false, maxTextureDimension: 2048));
+        Assert.Equal((3200, 1800), MeshPreviewControl.ComputeSceneShaderTargetSize(1600, 900, 2.0, isInteractiveQuality: false, maxTextureDimension: 4096));
 
         // Degenerate or non-finite inputs clamp cleanly to at least 1x1.
         Assert.Equal((1, 1), MeshPreviewControl.ComputeSceneShaderTargetSize(0, -10, double.NaN, isInteractiveQuality: false));

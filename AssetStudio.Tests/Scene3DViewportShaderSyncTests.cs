@@ -369,14 +369,16 @@ public sealed class Scene3DViewportShaderSyncTests
     }
 
     [Fact]
-    public void ComputeSceneShaderTargetSize_RestoresNativeHiDpiScalingCappedAt2560()
+    public void ComputeSceneShaderTargetSize_RestoresNativeHiDpiScalingWithoutArtificialCap()
     {
         Assert.Equal((1600, 900), MeshPreviewControl.ComputeSceneShaderTargetSize(1280, 720, 1.25));
         Assert.Equal((1920, 1080), MeshPreviewControl.ComputeSceneShaderTargetSize(1280, 720, 1.5));
         Assert.Equal((2240, 1260), MeshPreviewControl.ComputeSceneShaderTargetSize(1280, 720, 1.75));
         Assert.Equal((2560, 1440), MeshPreviewControl.ComputeSceneShaderTargetSize(1280, 720, 2.0));
-        Assert.Equal((2560, 1440), MeshPreviewControl.ComputeSceneShaderTargetSize(1920, 1080, 2.0));
-        Assert.Equal((1440, 2560), MeshPreviewControl.ComputeSceneShaderTargetSize(900, 1600, 2.0));
+        Assert.Equal((3840, 2160), MeshPreviewControl.ComputeSceneShaderTargetSize(1920, 1080, 2.0));
+        Assert.Equal((1800, 3200), MeshPreviewControl.ComputeSceneShaderTargetSize(900, 1600, 2.0));
+        Assert.Equal((2560, 1440), MeshPreviewControl.ComputeSceneShaderTargetSize(1920, 1080, 2.0, maxTextureDimension: 2560));
+        Assert.Equal((1440, 2560), MeshPreviewControl.ComputeSceneShaderTargetSize(900, 1600, 2.0, maxTextureDimension: 2560));
     }
 
     [Fact]

@@ -1048,7 +1048,7 @@ public sealed class WalkFramePacingAndPresentationTests
         Assert.Equal(1440.0, clamped125x.Width);
         Assert.Equal(940.0, clamped125x.Height);
 
-        // 4K maximized viewport clamped to SceneShaderMaxSettledLongEdge (2560x1440) fills 100%.
+        // Matching 2560x1440 viewport fills 100%.
         var clamped4k = PreviewGpuSurface.ComputeAspectPreservingVisualBounds(
             hostWidth: 2560,
             hostHeight: 1440,

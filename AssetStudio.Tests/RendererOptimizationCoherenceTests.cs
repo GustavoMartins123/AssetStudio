@@ -1677,13 +1677,13 @@ public sealed class RendererOptimizationCoherenceTests
         var instVs = new ShaderPreviewStage(CompileHlsl(instVsHlsl, "main", "vs_5_0"), [instPerDraw0, camCb, drawInfoCb], []);
         var instPs = new ShaderPreviewStage(CompileHlsl(instPsHlsl, "main", "ps_5_0"), [instPerDraw2, drawInfoCb], []);
 
-        // 1. Directly verify DXBC expansion upgrades MaxInstances from 2 -> 455 (VS) and 2 -> 511 (PS) with valid checksum.
+        // Directly verify DXBC expansion upgrades MaxInstances from 2 -> 455 (VS) and 2 -> 585 (PS) with valid checksum.
         var expandedVs = D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(instVs);
         var expandedPs = D3D11ShaderPreviewRenderer.SceneRenderer.TryExpandInstancedStageBytecodeCore(instPs);
         Assert.Equal(455, expandedVs.Buffers[0].InstancedArrays[0].MaxInstances);
         Assert.Equal(455 * 144, expandedVs.Buffers[0].Size);
-        Assert.Equal(511, expandedPs.Buffers[0].InstancedArrays[0].MaxInstances);
-        Assert.Equal(511 * 112, expandedPs.Buffers[0].Size);
+        Assert.Equal(585, expandedPs.Buffers[0].InstancedArrays[0].MaxInstances);
+        Assert.Equal(585 * 112, expandedPs.Buffers[0].Size);
         Span<byte> expectedDigest = stackalloc byte[16];
         UrpRenderPipelineProvider.ComputeDxbcChecksum(expandedVs.Bytecode, expectedDigest);
         Assert.True(expectedDigest.SequenceEqual(expandedVs.Bytecode.AsSpan(4, 16)));
