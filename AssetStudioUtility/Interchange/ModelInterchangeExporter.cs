@@ -182,10 +182,13 @@ namespace AssetStudio.Interchange
             List<InterchangeLossEntry> losses)
         {
             bool isUsd = profile.Format is ModelExportFormat.Usda or ModelExportFormat.Usdz;
-            bool directUsd = isUsd && selectedFramePaths is not { Count: > 0 } && selectedClipIndices == null;
-            IImported source = directUsd ? imported : BuildAdaptedView(imported, profile, effectiveConvention,
+            bool hasSelectionOrClipFilter = selectedFramePaths is { Count: > 0 } || selectedClipIndices != null;
+            bool directUsd = isUsd && !hasSelectionOrClipFilter;
+            bool directModel = !isUsd && CanUseDirectView(imported, profile, effectiveConvention, hasSelectionOrClipFilter);
+            bool useDirect = directUsd || directModel;
+            IImported source = useDirect ? imported : BuildAdaptedView(imported, profile, effectiveConvention,
                 selectedFramePaths, selectedClipIndices, losses);
-            var summary = directUsd ? sourceSummary : Summarize(source);
+            var summary = useDirect ? sourceSummary : Summarize(source);
             UsdCapabilityAssessment? assessment = null;
             if (isUsd)
             {
@@ -200,6 +203,87 @@ namespace AssetStudio.Interchange
             if (!directUsd)
                 source = ModelExporter.PrepareMeshView(source, profile.CombineMeshes);
             return new PreparedModel(source, summary, assessment);
+        }
+
+        private static bool CanUseDirectView(
+            IImported source,
+            ModelExportProfile profile,
+            ExportCoordinateConvention convention,
+            bool hasSelectionOrClipFilter)
+        {
+            if (hasSelectionOrClipFilter)
+            {
+                return false;
+            }
+
+            if (profile.Format == ModelExportFormat.Fbx && convention.UpAxis == UpAxisKind.ZUp)
+            {
+                return false;
+            }
+
+            bool hasAnimations = source.AnimationList is { Count: > 0 };
+            if (hasAnimations && !profile.IncludeAnimations)
+            {
+                return false;
+            }
+
+            if (hasAnimations && profile.AnimationSampling is AnimationSamplingMode.Resample30Fps or AnimationSamplingMode.Resample60Fps)
+            {
+                return false;
+            }
+
+            if (!profile.IncludeBlendShapes && source.MorphList is { Count: > 0 })
+            {
+                return false;
+            }
+
+            int maxUvs = Math.Clamp(profile.MaxUvChannels, 0, 8);
+            var meshes = source.MeshList;
+            if (meshes != null)
+            {
+                for (int i = 0; i < meshes.Count; i++)
+                {
+                    var mesh = meshes[i];
+                    if (mesh == null)
+                    {
+                        continue;
+                    }
+
+                    if (!profile.IncludeSkins && mesh.BoneList is { Count: > 0 })
+                    {
+                        return false;
+                    }
+
+                    if (!profile.IncludeTangents && mesh.hasTangent)
+                    {
+                        return false;
+                    }
+
+                    if (!profile.IncludeVertexColors && mesh.hasColor)
+                    {
+                        return false;
+                    }
+
+                    var hasUv = mesh.hasUV;
+                    if (hasUv != null)
+                    {
+                        int activeUvCount = 0;
+                        for (int u = 0; u < hasUv.Length; u++)
+                        {
+                            if (hasUv[u])
+                            {
+                                activeUvCount++;
+                                if (activeUvCount > maxUvs)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return true;
         }
 
         private static GltfExportStatistics? WriteModel(IImported exportSource, string outputPath,
@@ -414,12 +498,27 @@ namespace AssetStudio.Interchange
 
                     var clonedMesh = CloneMesh(mesh, profile, applyZUp, zUpBasis, zUpBasisInv, frameCloneMap, losses);
                     adapted.MeshList.Add(clonedMesh);
-                    for (int s = 0; s < clonedMesh.SubmeshList.Count; s++)
+                    var flatSubs = clonedMesh.GetFlatSubmeshes();
+                    if (flatSubs != null)
                     {
-                        var matName = clonedMesh.SubmeshList[s].Material;
-                        if (!string.IsNullOrEmpty(matName))
+                        for (int s = 0; s < flatSubs.Length; s++)
                         {
-                            usedMaterialNames.Add(matName);
+                            var matName = flatSubs[s]?.Material;
+                            if (!string.IsNullOrEmpty(matName))
+                            {
+                                usedMaterialNames.Add(matName);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int s = 0; s < clonedMesh.SubmeshList.Count; s++)
+                        {
+                            var matName = clonedMesh.SubmeshList[s].Material;
+                            if (!string.IsNullOrEmpty(matName))
+                            {
+                                usedMaterialNames.Add(matName);
+                            }
                         }
                     }
                 }
@@ -723,34 +822,6 @@ namespace AssetStudio.Interchange
                 });
             }
 
-            var clonedVertices = new List<ImportedVertex>(source.VertexList?.Count ?? 0);
-            if (source.VertexList != null)
-            {
-                for (int i = 0; i < source.VertexList.Count; i++)
-                {
-                    var v = source.VertexList[i];
-                    var pos = applyZUp ? ToAsVec3(NumVec3.Transform(ToNumVec3(v.Vertex), zUpBasis)) : v.Vertex;
-                    var norm = applyZUp ? ToAsVec3(NumVec3.TransformNormal(ToNumVec3(v.Normal), zUpBasis)) : v.Normal;
-                    var tan = v.Tangent;
-                    if (applyZUp && source.hasTangent)
-                    {
-                        var tVec = NumVec3.TransformNormal(new NumVec3(tan.X, tan.Y, tan.Z), zUpBasis);
-                        tan = new Vector4(tVec.X, tVec.Y, tVec.Z, tan.W);
-                    }
-
-                    clonedVertices.Add(new ImportedVertex
-                    {
-                        Vertex = pos,
-                        Normal = norm,
-                        Tangent = profile.IncludeTangents ? tan : default,
-                        Color = profile.IncludeVertexColors ? v.Color : default,
-                        UV = v.UV,
-                        Weights = v.Weights,
-                        BoneIndices = v.BoneIndices
-                    });
-                }
-            }
-
             List<ImportedBone>? clonedBones = null;
             if (profile.IncludeSkins && source.BoneList != null)
             {
@@ -779,6 +850,74 @@ namespace AssetStudio.Interchange
                 frameCloneMap.TryGetValue(source.TargetFrame, out clonedTargetFrame);
             }
 
+            if (source.HasFlatData)
+            {
+                bool dropTangents = !profile.IncludeTangents && source.hasTangent;
+                bool dropColors = !profile.IncludeVertexColors && source.hasColor;
+                bool needsFlatTransform = applyZUp || droppedUvCount > 0 || dropTangents || dropColors;
+
+                var flatClone = new ImportedMesh
+                {
+                    Path = source.Path,
+                    SourceMeshName = source.SourceMeshName,
+                    GeometryKey = applyZUp ? $"{source.GeometryKey}_zup" : source.GeometryKey,
+                    TargetFrame = clonedTargetFrame,
+                    BoneList = clonedBones,
+                    hasNormal = source.hasNormal,
+                    hasUV = clonedHasUv,
+                    hasTangent = profile.IncludeTangents && source.hasTangent,
+                    hasColor = profile.IncludeVertexColors && source.hasColor
+                };
+
+                if (!needsFlatTransform)
+                {
+                    if (source.FlatData != null)
+                    {
+                        flatClone.SetFlatData(source.FlatData);
+                    }
+                    else if (source.SpilledFlatData != null)
+                    {
+                        flatClone.SetSpilledFlatData(source.SpilledFlatData);
+                    }
+                    return flatClone;
+                }
+
+                var srcFlat = source.TryReadFlatData();
+                if (srcFlat != null)
+                {
+                    flatClone.SetFlatData(CloneFlatMeshData(srcFlat, clonedHasUv, profile, source.hasTangent, applyZUp, zUpBasis));
+                    return flatClone;
+                }
+            }
+
+            var clonedVertices = new List<ImportedVertex>(source.VertexList?.Count ?? 0);
+            if (source.VertexList != null)
+            {
+                for (int i = 0; i < source.VertexList.Count; i++)
+                {
+                    var v = source.VertexList[i];
+                    var pos = applyZUp ? ToAsVec3(NumVec3.Transform(ToNumVec3(v.Vertex), zUpBasis)) : v.Vertex;
+                    var norm = applyZUp ? ToAsVec3(NumVec3.TransformNormal(ToNumVec3(v.Normal), zUpBasis)) : v.Normal;
+                    var tan = v.Tangent;
+                    if (applyZUp && source.hasTangent)
+                    {
+                        var tVec = NumVec3.TransformNormal(new NumVec3(tan.X, tan.Y, tan.Z), zUpBasis);
+                        tan = new Vector4(tVec.X, tVec.Y, tVec.Z, tan.W);
+                    }
+
+                    clonedVertices.Add(new ImportedVertex
+                    {
+                        Vertex = pos,
+                        Normal = norm,
+                        Tangent = profile.IncludeTangents ? tan : default,
+                        Color = profile.IncludeVertexColors ? v.Color : default,
+                        UV = v.UV,
+                        Weights = v.Weights,
+                        BoneIndices = v.BoneIndices
+                    });
+                }
+            }
+
             return new ImportedMesh
             {
                 Path = source.Path,
@@ -792,6 +931,86 @@ namespace AssetStudio.Interchange
                 hasUV = clonedHasUv,
                 hasTangent = profile.IncludeTangents && source.hasTangent,
                 hasColor = profile.IncludeVertexColors && source.hasColor
+            };
+        }
+
+        private static ImportedFlatMeshData CloneFlatMeshData(
+            ImportedFlatMeshData source,
+            bool[] clonedHasUv,
+            ModelExportProfile profile,
+            bool sourceHasTangent,
+            bool applyZUp,
+            NumMat4 zUpBasis)
+        {
+            float[] positions = source.Positions;
+            if (applyZUp && positions.Length >= 3)
+            {
+                var transformed = new float[positions.Length];
+                for (int i = 0; i + 2 < positions.Length; i += 3)
+                {
+                    var p = NumVec3.Transform(new NumVec3(positions[i], positions[i + 1], positions[i + 2]), zUpBasis);
+                    transformed[i] = p.X;
+                    transformed[i + 1] = p.Y;
+                    transformed[i + 2] = p.Z;
+                }
+                positions = transformed;
+            }
+
+            float[]? normals = source.Normals;
+            if (applyZUp && normals != null && normals.Length >= 3)
+            {
+                var transformed = new float[normals.Length];
+                for (int i = 0; i + 2 < normals.Length; i += 3)
+                {
+                    var n = NumVec3.TransformNormal(new NumVec3(normals[i], normals[i + 1], normals[i + 2]), zUpBasis);
+                    transformed[i] = n.X;
+                    transformed[i + 1] = n.Y;
+                    transformed[i + 2] = n.Z;
+                }
+                normals = transformed;
+            }
+
+            float[]? tangents = profile.IncludeTangents ? source.Tangents : null;
+            if (applyZUp && sourceHasTangent && tangents != null && tangents.Length >= 4)
+            {
+                var transformed = new float[tangents.Length];
+                for (int i = 0; i + 3 < tangents.Length; i += 4)
+                {
+                    var t = NumVec3.TransformNormal(new NumVec3(tangents[i], tangents[i + 1], tangents[i + 2]), zUpBasis);
+                    transformed[i] = t.X;
+                    transformed[i + 1] = t.Y;
+                    transformed[i + 2] = t.Z;
+                    transformed[i + 3] = tangents[i + 3];
+                }
+                tangents = transformed;
+            }
+
+            float[]? colors = profile.IncludeVertexColors ? source.Colors : null;
+
+            float[]?[]? uvs = null;
+            if (source.Uvs != null)
+            {
+                uvs = new float[]?[source.Uvs.Length];
+                int limit = Math.Min(source.Uvs.Length, clonedHasUv.Length);
+                for (int u = 0; u < limit; u++)
+                {
+                    if (clonedHasUv[u])
+                    {
+                        uvs[u] = source.Uvs[u];
+                    }
+                }
+            }
+
+            return new ImportedFlatMeshData
+            {
+                VertexCount = source.VertexCount,
+                Positions = positions,
+                Normals = normals,
+                Tangents = tangents,
+                Colors = colors,
+                Uvs = uvs,
+                Indices = source.Indices,
+                Submeshes = source.Submeshes
             };
         }
 

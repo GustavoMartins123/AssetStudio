@@ -18,6 +18,76 @@ namespace AssetStudio.Interchange
         private static readonly byte[] BinaryHeaderMagic = Encoding.ASCII.GetBytes("Kaydara FBX Binary  \0\u001a\0");
         private static readonly byte[] StandardFooterId = { 0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e };
         private static readonly byte[] StandardFooterExtMagic = { 0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b };
+        private const int ArrayValidationChunkBytes = 64 * 1024;
+
+        private sealed class ArrayPropertySummary
+        {
+            public char TypeCode { get; init; }
+            public int Length { get; init; }
+            public int FirstNonFiniteIndex { get; set; } = -1;
+            public int FirstNonMonotonicIndex { get; set; } = -1;
+            public long FirstNonMonotonicPrev { get; set; }
+            public long FirstNonMonotonicCurr { get; set; }
+            public int FirstNegativeIndex { get; set; } = -1;
+            public int FirstNegativeValue { get; set; }
+            public int MaxIndex { get; set; } = int.MinValue;
+            public int MaxIndexPos { get; set; } = -1;
+        }
+
+        private sealed class BoundedReadStream : Stream
+        {
+            private readonly Stream _inner;
+            private long _remaining;
+
+            public BoundedReadStream(Stream inner, long maxBytes)
+            {
+                _inner = inner;
+                _remaining = maxBytes;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (_remaining <= 0 || count <= 0)
+                {
+                    return 0;
+                }
+
+                int toRead = (int)Math.Min(count, _remaining);
+                int read = _inner.Read(buffer, offset, toRead);
+                if (read > 0)
+                {
+                    _remaining -= read;
+                }
+                return read;
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                if (_remaining <= 0 || buffer.IsEmpty)
+                {
+                    return 0;
+                }
+
+                int toRead = (int)Math.Min(buffer.Length, _remaining);
+                int read = _inner.Read(buffer.Slice(0, toRead));
+                if (read > 0)
+                {
+                    _remaining -= read;
+                }
+                return read;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
 
         private sealed class ParsedFbxNode
         {
@@ -135,30 +205,40 @@ namespace AssetStudio.Interchange
             bool foundTopSentinel = false;
             int totalNodes = 0;
             Span<byte> sentinelBuf = stackalloc byte[25];
-
-            while (pos < fileLength)
+            byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(ArrayValidationChunkBytes);
+            try
             {
-                if (pos + sentinelSize > fileLength)
+                while (pos < fileLength)
                 {
-                    result.Errors.Add($"Truncated top-level FBX node header at offset {pos}.");
-                    return;
-                }
+                    if (pos + sentinelSize > fileLength)
+                    {
+                        result.Errors.Add($"Truncated top-level FBX node header at offset {pos}.");
+                        return;
+                    }
 
-                stream.Position = pos;
-                stream.ReadExactly(sentinelBuf.Slice(0, sentinelSize));
-                if (IsNullSentinel(sentinelBuf, 0, is64Bit))
-                {
-                    pos += sentinelSize;
-                    foundTopSentinel = true;
-                    break;
-                }
+                    if (stream.Position != pos)
+                    {
+                        stream.Position = pos;
+                    }
+                    stream.ReadExactly(sentinelBuf.Slice(0, sentinelSize));
+                    if (IsNullSentinel(sentinelBuf, 0, is64Bit))
+                    {
+                        pos += sentinelSize;
+                        foundTopSentinel = true;
+                        break;
+                    }
 
-                var node = ReadBinaryNodeStream(stream, fileLength, sentinelBuf.Slice(0, sentinelSize), ref pos, is64Bit, result, ref totalNodes, depth: 0);
-                if (node == null)
-                {
-                    return;
+                    var node = ReadBinaryNodeStream(stream, fileLength, sentinelBuf.Slice(0, sentinelSize), ref pos, is64Bit, chunkBuf, result, ref totalNodes, depth: 0);
+                    if (node == null)
+                    {
+                        return;
+                    }
+                    topNodes.Add(node);
                 }
-                topNodes.Add(node);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunkBuf);
             }
 
             result.NodeCount = totalNodes;
@@ -221,6 +301,7 @@ namespace AssetStudio.Interchange
             ReadOnlySpan<byte> nodeHeader,
             ref long pos,
             bool is64Bit,
+            byte[] chunkBuf,
             FbxValidationResult result,
             ref int totalNodes,
             int depth)
@@ -293,7 +374,7 @@ namespace AssetStudio.Interchange
                     return null;
                 }
 
-                if (!TryReadPropertyStream(stream, ref pos, propsEnd, nodeName, result, out var propVal))
+                if (!TryReadPropertyStream(stream, ref pos, propsEnd, nodeName, chunkBuf, result, out var propVal))
                 {
                     return null;
                 }
@@ -304,7 +385,10 @@ namespace AssetStudio.Interchange
             {
                 result.Errors.Add($"FBX node '{nodeName}' property list length mismatch (parsed {pos - (propsEnd - propListLen)}, declared {propListLen}).");
                 pos = propsEnd;
-                stream.Position = pos;
+                if (stream.Position != pos)
+                {
+                    stream.Position = pos;
+                }
             }
 
             int sentinelSize = is64Bit ? 25 : 13;
@@ -320,7 +404,10 @@ namespace AssetStudio.Interchange
                         return null;
                     }
 
-                    stream.Position = pos;
+                    if (stream.Position != pos)
+                    {
+                        stream.Position = pos;
+                    }
                     stream.ReadExactly(childHeader.Slice(0, sentinelSize));
                     if (IsNullSentinel(childHeader, 0, is64Bit))
                     {
@@ -329,7 +416,7 @@ namespace AssetStudio.Interchange
                         break;
                     }
 
-                    var child = ReadBinaryNodeStream(stream, fileLength, childHeader.Slice(0, sentinelSize), ref pos, is64Bit, result, ref totalNodes, depth + 1);
+                    var child = ReadBinaryNodeStream(stream, fileLength, childHeader.Slice(0, sentinelSize), ref pos, is64Bit, chunkBuf, result, ref totalNodes, depth + 1);
                     if (child == null)
                     {
                         return null;
@@ -347,7 +434,10 @@ namespace AssetStudio.Interchange
             {
                 result.Errors.Add($"FBX node '{nodeName}' ended at offset {pos} instead of declared endOffset {endOffset}.");
                 pos = endOffset;
-                stream.Position = pos;
+                if (stream.Position != pos)
+                {
+                    stream.Position = pos;
+                }
             }
 
             return node;
@@ -358,6 +448,7 @@ namespace AssetStudio.Interchange
             ref long pos,
             long propsEnd,
             string nodeName,
+            byte[] chunkBuf,
             FbxValidationResult result,
             out object? value)
         {
@@ -452,7 +543,7 @@ namespace AssetStudio.Interchange
                 case 'l':
                 case 'i':
                 case 'b':
-                    return TryReadArrayPropertyStream(stream, ref pos, propsEnd, (char)typeCode, nodeName, result, out value);
+                    return TryReadArrayPropertyStream(stream, ref pos, propsEnd, (char)typeCode, nodeName, chunkBuf, result, out value);
                 default:
                     result.Errors.Add($"Node '{nodeName}' contains unknown FBX property type code 0x{typeCode:X2}.");
                     return false;
@@ -465,6 +556,7 @@ namespace AssetStudio.Interchange
             long propsEnd,
             char typeCode,
             string nodeName,
+            byte[] chunkBuf,
             FbxValidationResult result,
             out object? value)
         {
@@ -488,75 +580,15 @@ namespace AssetStudio.Interchange
                 return false;
             }
 
-            int elemSize = typeCode switch
-            {
-                'd' => 8,
-                'l' => 8,
-                'f' => 4,
-                'i' => 4,
-                'b' => 1,
-                _ => 0
-            };
-
+            int elemSize = GetArrayElementSize(typeCode);
             long expectedRawBytes = (long)arrayLength * elemSize;
             long payloadEnd = pos + compressedLength;
 
-            if (typeCode == 'b')
-            {
-                if (encoding == 0)
-                {
-                    if (compressedLength != expectedRawBytes)
-                    {
-                        result.Errors.Add($"Node '{nodeName}' raw array byte length {compressedLength} != expected {expectedRawBytes}.");
-                        return false;
-                    }
-                    stream.Position = payloadEnd;
-                    pos = payloadEnd;
-                    return true;
-                }
-                if (encoding == 1)
-                {
-                    byte[]? compBuf = compressedLength > 0 ? ArrayPool<byte>.Shared.Rent(compressedLength) : null;
-                    byte[]? rawPool = expectedRawBytes > 0 && expectedRawBytes <= int.MaxValue ? ArrayPool<byte>.Shared.Rent((int)expectedRawBytes) : null;
-                    try
-                    {
-                        ReadOnlySpan<byte> payloadSlice = ReadOnlySpan<byte>.Empty;
-                        if (compBuf != null)
-                        {
-                            stream.ReadExactly(compBuf.AsSpan(0, compressedLength));
-                            payloadSlice = compBuf.AsSpan(0, compressedLength);
-                        }
-                        Span<byte> rawSpan = rawPool != null ? rawPool.AsSpan(0, (int)expectedRawBytes) : Span<byte>.Empty;
-                        if (!ZLibDecoder.TryDecompress(payloadSlice, rawSpan, out int written))
-                        {
-                            result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array.");
-                            return false;
-                        }
-                        if (written != expectedRawBytes)
-                        {
-                            result.Errors.Add($"Node '{nodeName}' zlib-decompressed array byte length {written} != expected {expectedRawBytes}.");
-                            return false;
-                        }
-                        pos = payloadEnd;
-                        return true;
-                    }
-                    catch (Exception ex)
-                    {
-                        result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array: {ex.Message}");
-                        return false;
-                    }
-                    finally
-                    {
-                        if (compBuf != null) ArrayPool<byte>.Shared.Return(compBuf);
-                        if (rawPool != null) ArrayPool<byte>.Shared.Return(rawPool);
-                    }
-                }
+            bool needsSummary = NeedsArraySummary(nodeName, typeCode);
+            GetArrayInspectionFlags(nodeName, typeCode, out bool checkFinite, out bool checkMonotonic, out bool checkPolyIdx);
+            bool needsInspection = checkFinite || checkMonotonic || checkPolyIdx;
+            ArrayPropertySummary? summary = needsSummary ? new ArrayPropertySummary { TypeCode = typeCode, Length = arrayLength } : null;
 
-                result.Errors.Add($"Node '{nodeName}' has unsupported array encoding {encoding}.");
-                return false;
-            }
-
-            byte[] rawBytes;
             if (encoding == 0)
             {
                 if (compressedLength != expectedRawBytes)
@@ -564,55 +596,53 @@ namespace AssetStudio.Interchange
                     result.Errors.Add($"Node '{nodeName}' raw array byte length {compressedLength} != expected {expectedRawBytes}.");
                     return false;
                 }
-                rawBytes = expectedRawBytes > 0 ? new byte[expectedRawBytes] : Array.Empty<byte>();
-                if (rawBytes.Length > 0)
+
+                if (needsInspection && expectedRawBytes > 0)
                 {
-                    stream.ReadExactly(rawBytes);
+                    using var bounded = new BoundedReadStream(stream, compressedLength);
+                    if (!StreamValidateArrayData(bounded, typeCode, elemSize, expectedRawBytes, chunkBuf, nodeName, checkFinite, checkMonotonic, checkPolyIdx, summary, result, isCompressed: false))
+                    {
+                        return false;
+                    }
                 }
+                else if (stream.Position != payloadEnd)
+                {
+                    stream.Position = payloadEnd;
+                }
+
                 pos = payloadEnd;
+                value = summary;
+                return true;
             }
-            else if (encoding == 1)
+
+            if (encoding == 1)
             {
-                byte[]? compBuf = compressedLength > 0 ? ArrayPool<byte>.Shared.Rent(compressedLength) : null;
                 try
                 {
-                    ReadOnlySpan<byte> payloadSlice = ReadOnlySpan<byte>.Empty;
-                    if (compBuf != null)
+                    using var bounded = new BoundedReadStream(stream, compressedLength);
+                    using var zlib = new ZLibStream(bounded, CompressionMode.Decompress, leaveOpen: true);
+                    if (!StreamValidateArrayData(zlib, typeCode, elemSize, expectedRawBytes, chunkBuf, nodeName, checkFinite, checkMonotonic, checkPolyIdx, summary, result, isCompressed: true))
                     {
-                        stream.ReadExactly(compBuf.AsSpan(0, compressedLength));
-                        payloadSlice = compBuf.AsSpan(0, compressedLength);
-                    }
-                    rawBytes = expectedRawBytes > 0 ? new byte[expectedRawBytes] : Array.Empty<byte>();
-                    if (!ZLibDecoder.TryDecompress(payloadSlice, rawBytes, out int written))
-                    {
-                        result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array.");
                         return false;
                     }
-                    if (written != expectedRawBytes)
-                    {
-                        result.Errors.Add($"Node '{nodeName}' zlib-decompressed array byte length {written} != expected {expectedRawBytes}.");
-                        return false;
-                    }
-                    pos = payloadEnd;
                 }
                 catch (Exception ex)
                 {
                     result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array: {ex.Message}");
                     return false;
                 }
-                finally
+
+                if (stream.Position != payloadEnd)
                 {
-                    if (compBuf != null) ArrayPool<byte>.Shared.Return(compBuf);
+                    stream.Position = payloadEnd;
                 }
-            }
-            else
-            {
-                result.Errors.Add($"Node '{nodeName}' has unsupported array encoding {encoding}.");
-                return false;
+                pos = payloadEnd;
+                value = summary;
+                return true;
             }
 
-            value = DecodeTypedArray(rawBytes, typeCode, arrayLength);
-            return true;
+            result.Errors.Add($"Node '{nodeName}' has unsupported array encoding {encoding}.");
+            return false;
         }
 
         private static void ValidateBinary(ReadOnlySpan<byte> bytes, FbxValidationResult result)
@@ -631,28 +661,35 @@ namespace AssetStudio.Interchange
             var topNodes = new List<ParsedFbxNode>();
             bool foundTopSentinel = false;
             int totalNodes = 0;
-
-            while (pos < bytes.Length)
+            byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(ArrayValidationChunkBytes);
+            try
             {
-                if (pos + sentinelSize > bytes.Length)
+                while (pos < bytes.Length)
                 {
-                    result.Errors.Add($"Truncated top-level FBX node header at offset {pos}.");
-                    return;
-                }
+                    if (pos + sentinelSize > bytes.Length)
+                    {
+                        result.Errors.Add($"Truncated top-level FBX node header at offset {pos}.");
+                        return;
+                    }
 
-                if (IsNullSentinel(bytes, pos, is64Bit))
-                {
-                    pos += sentinelSize;
-                    foundTopSentinel = true;
-                    break;
-                }
+                    if (IsNullSentinel(bytes, pos, is64Bit))
+                    {
+                        pos += sentinelSize;
+                        foundTopSentinel = true;
+                        break;
+                    }
 
-                var node = ReadBinaryNode(bytes, ref pos, is64Bit, result, ref totalNodes, depth: 0);
-                if (node == null)
-                {
-                    return;
+                    var node = ReadBinaryNode(bytes, ref pos, is64Bit, chunkBuf, result, ref totalNodes, depth: 0);
+                    if (node == null)
+                    {
+                        return;
+                    }
+                    topNodes.Add(node);
                 }
-                topNodes.Add(node);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunkBuf);
             }
 
             result.NodeCount = totalNodes;
@@ -716,6 +753,7 @@ namespace AssetStudio.Interchange
             ReadOnlySpan<byte> bytes,
             ref int pos,
             bool is64Bit,
+            byte[] chunkBuf,
             FbxValidationResult result,
             ref int totalNodes,
             int depth)
@@ -793,7 +831,7 @@ namespace AssetStudio.Interchange
                     return null;
                 }
 
-                if (!TryReadProperty(bytes, ref pos, (int)propsEnd, nodeName, result, out var propVal))
+                if (!TryReadProperty(bytes, ref pos, (int)propsEnd, nodeName, chunkBuf, result, out var propVal))
                 {
                     return null;
                 }
@@ -825,7 +863,7 @@ namespace AssetStudio.Interchange
                         break;
                     }
 
-                    var child = ReadBinaryNode(bytes, ref pos, is64Bit, result, ref totalNodes, depth + 1);
+                    var child = ReadBinaryNode(bytes, ref pos, is64Bit, chunkBuf, result, ref totalNodes, depth + 1);
                     if (child == null)
                     {
                         return null;
@@ -853,6 +891,7 @@ namespace AssetStudio.Interchange
             ref int pos,
             int propsEnd,
             string nodeName,
+            byte[] chunkBuf,
             FbxValidationResult result,
             out object? value)
         {
@@ -901,7 +940,7 @@ namespace AssetStudio.Interchange
                     }
                     value = typeCode == (byte)'S'
                         ? Encoding.UTF8.GetString(bytes.Slice(pos, strLen))
-                        : bytes.Slice(pos, strLen).ToArray();
+                        : null;
                     pos += strLen;
                     return true;
                 case 'f':
@@ -909,7 +948,7 @@ namespace AssetStudio.Interchange
                 case 'l':
                 case 'i':
                 case 'b':
-                    return TryReadArrayProperty(bytes, ref pos, propsEnd, (char)typeCode, nodeName, result, out value);
+                    return TryReadArrayProperty(bytes, ref pos, propsEnd, (char)typeCode, nodeName, chunkBuf, result, out value);
                 default:
                     result.Errors.Add($"Node '{nodeName}' contains unknown FBX property type code 0x{typeCode:X2}.");
                     return false;
@@ -922,6 +961,7 @@ namespace AssetStudio.Interchange
             int propsEnd,
             char typeCode,
             string nodeName,
+            byte[] chunkBuf,
             FbxValidationResult result,
             out object? value)
         {
@@ -943,21 +983,16 @@ namespace AssetStudio.Interchange
                 return false;
             }
 
-            int elemSize = typeCode switch
-            {
-                'd' => 8,
-                'l' => 8,
-                'f' => 4,
-                'i' => 4,
-                'b' => 1,
-                _ => 0
-            };
-
+            int elemSize = GetArrayElementSize(typeCode);
             long expectedRawBytes = (long)arrayLength * elemSize;
             ReadOnlySpan<byte> payloadSlice = bytes.Slice(pos, compressedLength);
             pos += compressedLength;
 
-            byte[] rawBytes;
+            bool needsSummary = NeedsArraySummary(nodeName, typeCode);
+            GetArrayInspectionFlags(nodeName, typeCode, out bool checkFinite, out bool checkMonotonic, out bool checkPolyIdx);
+            bool needsInspection = checkFinite || checkMonotonic || checkPolyIdx;
+            ArrayPropertySummary? summary = needsSummary ? new ArrayPropertySummary { TypeCode = typeCode, Length = arrayLength } : null;
+
             if (encoding == 0)
             {
                 if (compressedLength != expectedRawBytes)
@@ -965,21 +1000,33 @@ namespace AssetStudio.Interchange
                     result.Errors.Add($"Node '{nodeName}' raw array byte length {compressedLength} != expected {expectedRawBytes}.");
                     return false;
                 }
-                rawBytes = payloadSlice.ToArray();
+
+                if (needsInspection && expectedRawBytes > 0)
+                {
+                    bool hasPrev = false;
+                    long prev = 0;
+                    InspectArrayElements(payloadSlice, typeCode, elemSize, baseIndex: 0, checkFinite, checkMonotonic, checkPolyIdx, ref hasPrev, ref prev, summary!);
+                }
+
+                value = summary;
+                return true;
             }
-            else if (encoding == 1)
+
+            if (encoding == 1)
             {
+                byte[]? compBuf = compressedLength > 0 ? ArrayPool<byte>.Shared.Rent(compressedLength) : null;
                 try
                 {
-                    rawBytes = new byte[expectedRawBytes];
-                    if (!ZLibDecoder.TryDecompress(payloadSlice, rawBytes, out int written))
+                    if (compBuf != null)
                     {
-                        result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array.");
-                        return false;
+                        payloadSlice.CopyTo(compBuf.AsSpan(0, compressedLength));
                     }
-                    if (written != expectedRawBytes)
+                    using var compStream = compBuf != null
+                        ? new MemoryStream(compBuf, 0, compressedLength, writable: false)
+                        : new MemoryStream(Array.Empty<byte>(), writable: false);
+                    using var zlib = new ZLibStream(compStream, CompressionMode.Decompress, leaveOpen: false);
+                    if (!StreamValidateArrayData(zlib, typeCode, elemSize, expectedRawBytes, chunkBuf, nodeName, checkFinite, checkMonotonic, checkPolyIdx, summary, result, isCompressed: true))
                     {
-                        result.Errors.Add($"Node '{nodeName}' zlib-decompressed array byte length {written} != expected {expectedRawBytes}.");
                         return false;
                     }
                 }
@@ -988,44 +1035,223 @@ namespace AssetStudio.Interchange
                     result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array: {ex.Message}");
                     return false;
                 }
+                finally
+                {
+                    if (compBuf != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(compBuf);
+                    }
+                }
+
+                value = summary;
+                return true;
             }
-            else
+
+            result.Errors.Add($"Node '{nodeName}' has unsupported array encoding {encoding}.");
+            return false;
+        }
+
+        private static int GetArrayElementSize(char typeCode) => typeCode switch
+        {
+            'd' => 8,
+            'l' => 8,
+            'f' => 4,
+            'i' => 4,
+            'b' => 1,
+            _ => 0
+        };
+
+        private static bool NeedsArraySummary(string nodeName, char typeCode) => (nodeName, typeCode) switch
+        {
+            ("Vertices", 'd') => true,
+            ("PolygonVertexIndex", 'i') => true,
+            ("UV", 'd') => true,
+            ("Colors", 'd') => true,
+            ("Indexes", 'i') => true,
+            ("Weights", 'd') => true,
+            ("KeyTime", 'l') => true,
+            ("KeyValueFloat", 'f') => true,
+            _ => false
+        };
+
+        private static void GetArrayInspectionFlags(
+            string nodeName,
+            char typeCode,
+            out bool checkFinite,
+            out bool checkMonotonic,
+            out bool checkPolyIdx)
+        {
+            checkFinite = (typeCode == 'd' && (nodeName == "Vertices" || nodeName == "Weights"))
+                || (typeCode == 'f' && nodeName == "KeyValueFloat");
+            checkMonotonic = typeCode == 'l' && nodeName == "KeyTime";
+            checkPolyIdx = typeCode == 'i' && nodeName == "PolygonVertexIndex";
+        }
+
+        private static bool StreamValidateArrayData(
+            Stream source,
+            char typeCode,
+            int elemSize,
+            long expectedRawBytes,
+            byte[] chunkBuf,
+            string nodeName,
+            bool checkFinite,
+            bool checkMonotonic,
+            bool checkPolyIdx,
+            ArrayPropertySummary? summary,
+            FbxValidationResult result,
+            bool isCompressed)
+        {
+            bool inspect = summary != null && (checkFinite || checkMonotonic || checkPolyIdx);
+            long totalWritten = 0;
+            int carry = 0;
+            int elementIndex = 0;
+            bool hasPrev = false;
+            long prev = 0;
+
+            while (true)
             {
-                result.Errors.Add($"Node '{nodeName}' has unsupported array encoding {encoding}.");
+                int read = source.Read(chunkBuf, carry, chunkBuf.Length - carry);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                totalWritten += read;
+                if (totalWritten > expectedRawBytes)
+                {
+                    result.Errors.Add(isCompressed
+                        ? $"Node '{nodeName}' zlib-decompressed array byte length exceeds expected {expectedRawBytes}."
+                        : $"Node '{nodeName}' raw array byte length exceeds expected {expectedRawBytes}.");
+                    return false;
+                }
+
+                if (!inspect)
+                {
+                    continue;
+                }
+
+                int available = carry + read;
+                int fullElements = available / elemSize;
+                int consumedBytes = fullElements * elemSize;
+                if (consumedBytes > 0)
+                {
+                    InspectArrayElements(
+                        chunkBuf.AsSpan(0, consumedBytes),
+                        typeCode,
+                        elemSize,
+                        elementIndex,
+                        checkFinite,
+                        checkMonotonic,
+                        checkPolyIdx,
+                        ref hasPrev,
+                        ref prev,
+                        summary!);
+                    elementIndex += fullElements;
+                }
+
+                carry = available - consumedBytes;
+                if (carry > 0)
+                {
+                    Buffer.BlockCopy(chunkBuf, consumedBytes, chunkBuf, 0, carry);
+                }
+            }
+
+            if (totalWritten != expectedRawBytes)
+            {
+                result.Errors.Add(isCompressed
+                    ? $"Node '{nodeName}' zlib-decompressed array byte length {totalWritten} != expected {expectedRawBytes}."
+                    : $"Node '{nodeName}' raw array byte length {totalWritten} != expected {expectedRawBytes}.");
                 return false;
             }
 
-            value = DecodeTypedArray(rawBytes, typeCode, arrayLength);
             return true;
         }
 
-        private static object DecodeTypedArray(byte[] rawBytes, char typeCode, int length)
+        private static void InspectArrayElements(
+            ReadOnlySpan<byte> data,
+            char typeCode,
+            int elemSize,
+            int baseIndex,
+            bool checkFinite,
+            bool checkMonotonic,
+            bool checkPolyIdx,
+            ref bool hasPrev,
+            ref long prev,
+            ArrayPropertySummary summary)
         {
-            ReadOnlySpan<byte> span = rawBytes;
-            switch (typeCode)
+            int count = data.Length / elemSize;
+            if (checkFinite && typeCode == 'd')
             {
-                case 'd':
-                    var d = new double[length];
-                    for (int i = 0; i < length; i++)
-                        d[i] = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(span.Slice(i * 8, 8)));
-                    return d;
-                case 'f':
-                    var f = new float[length];
-                    for (int i = 0; i < length; i++)
-                        f[i] = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(span.Slice(i * 4, 4)));
-                    return f;
-                case 'i':
-                    var ia = new int[length];
-                    for (int i = 0; i < length; i++)
-                        ia[i] = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(i * 4, 4));
-                    return ia;
-                case 'l':
-                    var la = new long[length];
-                    for (int i = 0; i < length; i++)
-                        la[i] = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(i * 8, 8));
-                    return la;
-                default:
-                    return rawBytes;
+                if (summary.FirstNonFiniteIndex >= 0)
+                {
+                    return;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    double d = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(data.Slice(i * 8, 8)));
+                    if (!double.IsFinite(d))
+                    {
+                        summary.FirstNonFiniteIndex = baseIndex + i;
+                        return;
+                    }
+                }
+            }
+            else if (checkFinite && typeCode == 'f')
+            {
+                if (summary.FirstNonFiniteIndex >= 0)
+                {
+                    return;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    float f = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(data.Slice(i * 4, 4)));
+                    if (!float.IsFinite(f))
+                    {
+                        summary.FirstNonFiniteIndex = baseIndex + i;
+                        return;
+                    }
+                }
+            }
+            else if (checkMonotonic && typeCode == 'l')
+            {
+                if (summary.FirstNonMonotonicIndex >= 0)
+                {
+                    return;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    long curr = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(i * 8, 8));
+                    if (hasPrev && curr < prev)
+                    {
+                        summary.FirstNonMonotonicIndex = baseIndex + i;
+                        summary.FirstNonMonotonicPrev = prev;
+                        summary.FirstNonMonotonicCurr = curr;
+                        return;
+                    }
+                    prev = curr;
+                    hasPrev = true;
+                }
+            }
+            else if (checkPolyIdx && typeCode == 'i')
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    int raw = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(i * 4, 4));
+                    int vIdx = raw < 0 ? ~raw : raw;
+                    if (vIdx < 0)
+                    {
+                        if (summary.FirstNegativeIndex < 0)
+                        {
+                            summary.FirstNegativeIndex = baseIndex + i;
+                            summary.FirstNegativeValue = vIdx;
+                        }
+                    }
+                    else if (vIdx > summary.MaxIndex)
+                    {
+                        summary.MaxIndex = vIdx;
+                        summary.MaxIndexPos = baseIndex + i;
+                    }
+                }
             }
         }
 
@@ -1192,7 +1418,7 @@ namespace AssetStudio.Interchange
             var polyIdxNode = geo.FindChild("PolygonVertexIndex");
 
             int vertexCount = 0;
-            if (verticesNode == null || verticesNode.Properties.Count == 0 || verticesNode.Properties[0] is not double[] verts)
+            if (verticesNode == null || verticesNode.Properties.Count == 0 || verticesNode.Properties[0] is not ArrayPropertySummary { TypeCode: 'd' } verts)
             {
                 result.Errors.Add("FBX Geometry mesh is missing a double[] Vertices array.");
             }
@@ -1203,31 +1429,25 @@ namespace AssetStudio.Interchange
                     result.Errors.Add($"FBX Geometry Vertices array length ({verts.Length}) is not divisible by 3.");
                 }
                 vertexCount = verts.Length / 3;
-                for (int i = 0; i < verts.Length; i++)
+                if (verts.FirstNonFiniteIndex >= 0)
                 {
-                    if (!double.IsFinite(verts[i]))
-                    {
-                        result.Errors.Add($"FBX Geometry Vertices contains non-finite value at index {i}.");
-                        break;
-                    }
+                    result.Errors.Add($"FBX Geometry Vertices contains non-finite value at index {verts.FirstNonFiniteIndex}.");
                 }
             }
 
-            if (polyIdxNode == null || polyIdxNode.Properties.Count == 0 || polyIdxNode.Properties[0] is not int[] indices)
+            if (polyIdxNode == null || polyIdxNode.Properties.Count == 0 || polyIdxNode.Properties[0] is not ArrayPropertySummary { TypeCode: 'i' } indices)
             {
                 result.Errors.Add("FBX Geometry mesh is missing an int[] PolygonVertexIndex array.");
             }
             else if (vertexCount > 0)
             {
-                for (int i = 0; i < indices.Length; i++)
+                if (indices.FirstNegativeIndex >= 0)
                 {
-                    int raw = indices[i];
-                    int vIdx = raw < 0 ? ~raw : raw;
-                    if (vIdx < 0 || vIdx >= vertexCount)
-                    {
-                        result.Errors.Add($"FBX Geometry PolygonVertexIndex[{i}] resolves to out-of-range vertex {vIdx} (vertexCount={vertexCount}).");
-                        break;
-                    }
+                    result.Errors.Add($"FBX Geometry PolygonVertexIndex[{indices.FirstNegativeIndex}] resolves to out-of-range vertex {indices.FirstNegativeValue} (vertexCount={vertexCount}).");
+                }
+                else if (indices.Length > 0 && indices.MaxIndex >= vertexCount)
+                {
+                    result.Errors.Add($"FBX Geometry PolygonVertexIndex[{indices.MaxIndexPos}] resolves to out-of-range vertex {indices.MaxIndex} (vertexCount={vertexCount}).");
                 }
             }
 
@@ -1242,7 +1462,7 @@ namespace AssetStudio.Interchange
                     case "LayerElementUV":
                         result.UvLayerCount++;
                         var uvArrNode = child.FindChild("UV");
-                        if (uvArrNode == null || uvArrNode.Properties.Count == 0 || uvArrNode.Properties[0] is not double[] uvs || uvs.Length % 2 != 0)
+                        if (uvArrNode == null || uvArrNode.Properties.Count == 0 || uvArrNode.Properties[0] is not ArrayPropertySummary { TypeCode: 'd' } uvs || uvs.Length % 2 != 0)
                         {
                             result.Errors.Add("FBX LayerElementUV is missing a valid double[] UV array (length divisible by 2).");
                         }
@@ -1256,7 +1476,7 @@ namespace AssetStudio.Interchange
                     case "LayerElementColor":
                         result.ColorLayerCount++;
                         var colorArrNode = child.FindChild("Colors");
-                        if (colorArrNode == null || colorArrNode.Properties.Count == 0 || colorArrNode.Properties[0] is not double[] colors || colors.Length % 4 != 0)
+                        if (colorArrNode == null || colorArrNode.Properties.Count == 0 || colorArrNode.Properties[0] is not ArrayPropertySummary { TypeCode: 'd' } colors || colors.Length % 4 != 0)
                         {
                             result.Errors.Add("FBX LayerElementColor is missing a valid double[] Colors array (length divisible by 4).");
                         }
@@ -1278,19 +1498,16 @@ namespace AssetStudio.Interchange
                     var weightNode = deformer.FindChild("Weights");
                     if (idxNode != null && weightNode != null
                         && idxNode.Properties.Count > 0 && weightNode.Properties.Count > 0
-                        && idxNode.Properties[0] is int[] idxs && weightNode.Properties[0] is double[] weights)
+                        && idxNode.Properties[0] is ArrayPropertySummary { TypeCode: 'i' } idxs
+                        && weightNode.Properties[0] is ArrayPropertySummary { TypeCode: 'd' } weights)
                     {
                         if (idxs.Length != weights.Length)
                         {
                             result.Errors.Add($"FBX Cluster Indexes length ({idxs.Length}) != Weights length ({weights.Length}).");
                         }
-                        for (int i = 0; i < weights.Length; i++)
+                        if (weights.FirstNonFiniteIndex >= 0)
                         {
-                            if (!double.IsFinite(weights[i]))
-                            {
-                                result.Errors.Add($"FBX Cluster Weights contains non-finite value at index {i}.");
-                                break;
-                            }
+                            result.Errors.Add($"FBX Cluster Weights contains non-finite value at index {weights.FirstNonFiniteIndex}.");
                         }
                     }
                     break;
@@ -1313,13 +1530,13 @@ namespace AssetStudio.Interchange
                 return;
             }
 
-            if (timesNode.Properties.Count == 0 || timesNode.Properties[0] is not long[] times)
+            if (timesNode.Properties.Count == 0 || timesNode.Properties[0] is not ArrayPropertySummary { TypeCode: 'l' } times)
             {
                 result.Errors.Add("FBX AnimationCurve KeyTime is not a valid Int64 array.");
                 return;
             }
 
-            if (valuesNode.Properties.Count == 0 || valuesNode.Properties[0] is not float[] values)
+            if (valuesNode.Properties.Count == 0 || valuesNode.Properties[0] is not ArrayPropertySummary { TypeCode: 'f' } values)
             {
                 result.Errors.Add("FBX AnimationCurve KeyValueFloat is not a valid Float32 array.");
                 return;
@@ -1330,22 +1547,14 @@ namespace AssetStudio.Interchange
                 result.Errors.Add($"FBX AnimationCurve KeyTime length ({times.Length}) != KeyValueFloat length ({values.Length}).");
             }
 
-            for (int i = 1; i < times.Length; i++)
+            if (times.FirstNonMonotonicIndex >= 0)
             {
-                if (times[i] < times[i - 1])
-                {
-                    result.Errors.Add($"FBX AnimationCurve KeyTime is not monotonically non-decreasing at index {i} ({times[i]} < {times[i - 1]}).");
-                    break;
-                }
+                result.Errors.Add($"FBX AnimationCurve KeyTime is not monotonically non-decreasing at index {times.FirstNonMonotonicIndex} ({times.FirstNonMonotonicCurr} < {times.FirstNonMonotonicPrev}).");
             }
 
-            for (int i = 0; i < values.Length; i++)
+            if (values.FirstNonFiniteIndex >= 0)
             {
-                if (!float.IsFinite(values[i]))
-                {
-                    result.Errors.Add($"FBX AnimationCurve KeyValueFloat contains non-finite value at index {i}.");
-                    break;
-                }
+                result.Errors.Add($"FBX AnimationCurve KeyValueFloat contains non-finite value at index {values.FirstNonFiniteIndex}.");
             }
         }
 

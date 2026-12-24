@@ -1,3 +1,4 @@
+using AssetStudio.BatchExport;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
@@ -102,6 +103,7 @@ namespace AssetStudio
         public int ExportedTerrainCount { get; private set; }
 
         public Avatar? SourceAvatar => avatar;
+        public SharedExportAssetCache? SharedCache { get; set; }
 
         public delegate ImportedTexture? CompositeMaterialAlbedoBaker(
             Material material,
@@ -111,6 +113,7 @@ namespace AssetStudio
 
         private static readonly AsyncLocal<Func<Material, string, PPtr<Texture>?, Texture2D?>?> AmbientTextureResolver = new();
         private static readonly AsyncLocal<CompositeMaterialAlbedoBaker?> AmbientCompositeAlbedoBaker = new();
+        private static readonly AsyncLocal<SharedExportAssetCache?> AmbientSharedCache = new();
 
         public static IDisposable PushTextureResolver(Func<Material, string, PPtr<Texture>?, Texture2D?>? resolver)
         {
@@ -124,6 +127,13 @@ namespace AssetStudio
             var previous = AmbientCompositeAlbedoBaker.Value;
             AmbientCompositeAlbedoBaker.Value = baker;
             return new CompositeAlbedoBakerScope(previous);
+        }
+
+        public static IDisposable PushSharedCache(SharedExportAssetCache? sharedCache)
+        {
+            var previous = AmbientSharedCache.Value;
+            AmbientSharedCache.Value = sharedCache;
+            return new SharedCacheScope(previous);
         }
 
         private sealed class TextureResolverScope : IDisposable
@@ -162,6 +172,26 @@ namespace AssetStudio
                 {
                     _disposed = true;
                     AmbientCompositeAlbedoBaker.Value = _previous;
+                }
+            }
+        }
+
+        private sealed class SharedCacheScope : IDisposable
+        {
+            private readonly SharedExportAssetCache? _previous;
+            private bool _disposed;
+
+            public SharedCacheScope(SharedExportAssetCache? previous)
+            {
+                _previous = previous;
+            }
+
+            public void Dispose()
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    AmbientSharedCache.Value = _previous;
                 }
             }
         }
@@ -248,6 +278,7 @@ namespace AssetStudio
             this.imageFormat = imageFormat;
             textureQueue = new ModelTextureQueue(imageFormat);
             this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
+            SharedCache = AmbientSharedCache.Value;
         }
 
         public ModelConverter(
@@ -380,7 +411,8 @@ namespace AssetStudio
                 skipEmptyMeshes = true,
                 _populateFrameExtras = effectiveOptions.IncludeNodeProvenanceExtras,
                 _hideAuxiliaryAndShadowOnlyRenderers = effectiveOptions.HideAuxiliaryAndShadowOnlyRenderers,
-                _flatMeshSpillBudgetBytes = Math.Max(0, effectiveOptions.FlatMeshSpillBudgetBytes)
+                _flatMeshSpillBudgetBytes = Math.Max(0, effectiveOptions.FlatMeshSpillBudgetBytes),
+                SharedCache = AmbientSharedCache.Value
             };
             if (effectiveOptions.EnableTempSpillStorage)
             {
@@ -2704,8 +2736,74 @@ namespace AssetStudio
             ModelMeshGeometry.DescribeChannels(mesh, iMesh);
             var parts = PrepareStaticSubmeshes(meshR, mesh, m_GameObject2, resolvedTargetFrame,
                 firstSubMesh, subHashSet, preResolvedSubmeshMaterials, out int indexCount);
+
+            if (!combine && (subHashSet == null || subHashSet.Count == 0)
+                && SharedCache != null && mesh.m_PathID != 0 && mesh.assetsFile != null)
+            {
+                var sharedFlat = SharedCache.GetOrAddFlatMesh(
+                    mesh.assetsFile,
+                    mesh.m_PathID,
+                    "flat_static",
+                    () => staticMeshBuilder.Build(mesh, iMesh, parts, indexCount, combine: false, RootFrame));
+                if (sharedFlat.Submeshes.Length == parts.Count)
+                {
+                    return BindSharedStaticMesh(mesh, iMesh, parts, sharedFlat);
+                }
+            }
+
             var data = staticMeshBuilder.Build(mesh, iMesh, parts, indexCount, combine, RootFrame);
             StoreStaticGeometry(mesh, iMesh, data, combine);
+            return iMesh;
+        }
+
+        private ImportedMesh BindSharedStaticMesh(
+            Mesh mesh,
+            ImportedMesh iMesh,
+            List<StaticSubmesh> parts,
+            ImportedFlatMeshData sharedFlat)
+        {
+            var geomKey = BuildStaticMeshGeometryKey(mesh);
+            iMesh.GeometryKey = geomKey;
+
+            var instanceSubmeshes = new ImportedFlatSubmesh[parts.Count];
+            var cachedRanges = new (int BaseVertex, int IndexOffset, int IndexCount)[parts.Count];
+            for (int s = 0; s < parts.Count; s++)
+            {
+                var sharedSub = sharedFlat.Submeshes[s];
+                cachedRanges[s] = (sharedSub.BaseVertex, sharedSub.IndexOffset, sharedSub.IndexCount);
+                instanceSubmeshes[s] = new ImportedFlatSubmesh
+                {
+                    Material = parts[s].MaterialName,
+                    BaseVertex = sharedSub.BaseVertex,
+                    IndexOffset = sharedSub.IndexOffset,
+                    IndexCount = sharedSub.IndexCount
+                };
+            }
+
+            iMesh.SetFlatData(new ImportedFlatMeshData
+            {
+                VertexCount = sharedFlat.VertexCount,
+                Positions = sharedFlat.Positions,
+                Normals = sharedFlat.Normals,
+                Tangents = sharedFlat.Tangents,
+                Colors = sharedFlat.Colors,
+                Uvs = sharedFlat.Uvs,
+                Indices = sharedFlat.Indices,
+                Submeshes = instanceSubmeshes
+            });
+
+            _staticMeshGeometryCache[mesh] = new CachedConvertedStaticMesh
+            {
+                GeometryKey = geomKey,
+                HasNormal = iMesh.hasNormal,
+                HasUV = iMesh.hasUV,
+                HasTangent = iMesh.hasTangent,
+                HasColor = iMesh.hasColor,
+                TemplateFlatData = sharedFlat,
+                TemplateSpilledData = null,
+                SubmeshRanges = cachedRanges
+            };
+
             return iMesh;
         }
 

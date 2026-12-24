@@ -847,9 +847,10 @@ namespace AssetStudio
             int height = bmp.Height;
             int pixelCount = checked(width * height);
             int byteCount = checked(pixelCount * 4);
-            var srcBgra = new byte[byteCount];
-            var mrBgra = new byte[byteCount];
-            var aoBgra = new byte[byteCount];
+            var srcBgra = BigArrayPool<byte>.Shared.Rent(byteCount);
+            var mrBgra = BigArrayPool<byte>.Shared.Rent(byteCount);
+            var aoBgra = BigArrayPool<byte>.Shared.Rent(byteCount);
+            try
             {
                 bmp.CopyBgraPixelsTo(srcBgra);
 
@@ -902,6 +903,12 @@ namespace AssetStudio
                 {
                     _textureIndexByKey[aoKey] = -1;
                 }
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(aoBgra);
+                BigArrayPool<byte>.Shared.Return(mrBgra);
+                BigArrayPool<byte>.Shared.Return(srcBgra);
             }
 
             return true;
@@ -1194,7 +1201,7 @@ namespace AssetStudio
                 bool metalHasSmoothnessInAlpha = false;
                 if (metalBmp != null)
                 {
-                    metalPixels = new byte[byteCount];
+                    metalPixels = BigArrayPool<byte>.Shared.Rent(byteCount);
                     metalBmp.CopyBgraPixelsTo(metalPixels);
                     for (int i = 3; i < byteCount; i += 4)
                     {
@@ -1209,7 +1216,7 @@ namespace AssetStudio
                 bool roughIsSmoothness = false;
                 if (effectiveRough != null && effectiveRough.Width == width && effectiveRough.Height == height)
                 {
-                    roughPixels = new byte[byteCount];
+                    roughPixels = BigArrayPool<byte>.Shared.Rent(byteCount);
                     effectiveRough.CopyBgraPixelsTo(roughPixels);
                     if (!string.IsNullOrEmpty(roughnessTexName))
                     {
@@ -1222,7 +1229,7 @@ namespace AssetStudio
                 hasMetallicMap = metalPixels != null;
                 hasRoughnessMap = roughPixels != null || (metalPixels != null && metalHasSmoothnessInAlpha);
 
-                packedBgra = new byte[byteCount];
+                packedBgra = BigArrayPool<byte>.Shared.Rent(byteCount);
 
                 for (int p = 0; p < pixelCount; p++)
                 {
@@ -1261,6 +1268,9 @@ namespace AssetStudio
             }
             finally
             {
+                if (packedBgra != null) BigArrayPool<byte>.Shared.Return(packedBgra);
+                if (roughPixels != null) BigArrayPool<byte>.Shared.Return(roughPixels);
+                if (metalPixels != null) BigArrayPool<byte>.Shared.Return(metalPixels);
                 resizedRough?.Dispose();
             }
         }
@@ -1295,38 +1305,47 @@ namespace AssetStudio
             int height = specBmp.Height;
             int pixelCount = checked(width * height);
             int byteCount = checked(pixelCount * 4);
-            var pixels = new byte[byteCount];
-            specBmp.CopyBgraPixelsTo(pixels);
-
-            bool hasAlphaSmoothness = false;
-            for (int i = 3; i < byteCount; i += 4)
+            var pixels = BigArrayPool<byte>.Shared.Rent(byteCount);
+            byte[]? packedBgra = null;
+            try
             {
-                if (pixels[i] < 255)
+                specBmp.CopyBgraPixelsTo(pixels);
+
+                bool hasAlphaSmoothness = false;
+                for (int i = 3; i < byteCount; i += 4)
                 {
-                    hasAlphaSmoothness = true;
-                    break;
+                    if (pixels[i] < 255)
+                    {
+                        hasAlphaSmoothness = true;
+                        break;
+                    }
                 }
-            }
 
-            if (!hasAlphaSmoothness)
+                if (!hasAlphaSmoothness)
+                {
+                    return false;
+                }
+
+                packedBgra = BigArrayPool<byte>.Shared.Rent(byteCount);
+                for (int p = 0; p < pixelCount; p++)
+                {
+                    int off = p * 4;
+                    packedBgra[off + 0] = 0;                       // B = Metallic (0 for specular workflow)
+                    packedBgra[off + 1] = (byte)(255 - pixels[off + 3]); // G = Roughness (1 - Gloss)
+                    packedBgra[off + 2] = 255;
+                    packedBgra[off + 3] = 255;
+                }
+
+                using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
+                using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
+                textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_roughness", ms, "image/png", ".png");
+                return true;
+            }
+            finally
             {
-                return false;
+                if (packedBgra != null) BigArrayPool<byte>.Shared.Return(packedBgra);
+                BigArrayPool<byte>.Shared.Return(pixels);
             }
-
-            var packedBgra = new byte[byteCount];
-            for (int p = 0; p < pixelCount; p++)
-            {
-                int off = p * 4;
-                packedBgra[off + 0] = 0;                       // B = Metallic (0 for specular workflow)
-                packedBgra[off + 1] = (byte)(255 - pixels[off + 3]); // G = Roughness (1 - Gloss)
-                packedBgra[off + 2] = 255;
-                packedBgra[off + 3] = 255;
-            }
-
-            using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
-            using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-            textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_roughness", ms, "image/png", ".png");
-            return true;
         }
 
         private bool TryRegisterOcclusionTexture(string matName, string textureName, out int textureIndex)
@@ -1352,65 +1371,101 @@ namespace AssetStudio
                 int height = bmp.Height;
                 int pixelCount = checked(width * height);
                 int byteCount = checked(pixelCount * 4);
-                var pixels = new byte[byteCount];
-                bmp.CopyBgraPixelsTo(pixels);
-
-                long sumR = 0;
-                long sumG = 0;
-                int nonGrayCount = 0;
-                byte minG = 255;
-
-                for (int p = 0; p < pixelCount; p++)
+                var pixels = BigArrayPool<byte>.Shared.Rent(byteCount);
+                byte[]? packedBgra = null;
+                try
                 {
-                    int off = p * 4;
-                    byte b = pixels[off + 0];
-                    byte g = pixels[off + 1];
-                    byte r = pixels[off + 2];
+                    bmp.CopyBgraPixelsTo(pixels);
 
-                    sumR += r;
-                    sumG += g;
-                    if (g < minG)
-                    {
-                        minG = g;
-                    }
+                    long sumR = 0;
+                    long sumG = 0;
+                    int nonGrayCount = 0;
+                    byte minG = 255;
 
-                    if (Math.Abs(r - g) > 4 || Math.Abs(g - b) > 4)
-                    {
-                        nonGrayCount++;
-                    }
-                }
-
-                double meanR = (double)sumR / pixelCount;
-                double meanG = (double)sumG / pixelCount;
-                double nonGrayRatio = (double)nonGrayCount / pixelCount;
-
-                // Unity shaders (URP/HDRP/custom MaskMaps) frequently store Ambient Occlusion in channel G
-                // while channel R holds dark Metallic/Specular (~0). glTF 2.0 samples occlusion strictly from R,
-                // which would multiply lit albedo by ~0 (pitch black). Repack channel G -> grayscale R/G/B when detected.
-                if (nonGrayRatio >= 0.10 && meanG >= 140.0 && (meanG - meanR) >= 50.0)
-                {
-                    if (minG >= 250)
-                    {
-                        _textureIndexByKey[packedCacheKey] = -1;
-                        return false;
-                    }
-
-                    var packedBgra = new byte[byteCount];
                     for (int p = 0; p < pixelCount; p++)
                     {
                         int off = p * 4;
-                        byte ao = pixels[off + 1];
-                        packedBgra[off + 0] = ao;
-                        packedBgra[off + 1] = ao;
-                        packedBgra[off + 2] = ao;
-                        packedBgra[off + 3] = 255;
+                        byte b = pixels[off + 0];
+                        byte g = pixels[off + 1];
+                        byte r = pixels[off + 2];
+
+                        sumR += r;
+                        sumG += g;
+                        if (g < minG)
+                        {
+                            minG = g;
+                        }
+
+                        if (Math.Abs(r - g) > 4 || Math.Abs(g - b) > 4)
+                        {
+                            nonGrayCount++;
+                        }
                     }
 
-                    using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
-                    using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-                    textureIndex = RegisterEncodedTextureFromStream(packedCacheKey, $"{matName}_occlusion", ms, "image/png", ".png");
+                    double meanR = (double)sumR / pixelCount;
+                    double meanG = (double)sumG / pixelCount;
+                    double nonGrayRatio = (double)nonGrayCount / pixelCount;
+
+                    // Unity shaders (URP/HDRP/custom MaskMaps) frequently store Ambient Occlusion in channel G
+                    // while channel R holds dark Metallic/Specular (~0). glTF 2.0 samples occlusion strictly from R,
+                    // which would multiply lit albedo by ~0 (pitch black). Repack channel G -> grayscale R/G/B when detected.
+                    if (nonGrayRatio >= 0.10 && meanG >= 140.0 && (meanG - meanR) >= 50.0)
+                    {
+                        if (minG >= 250)
+                        {
+                            _textureIndexByKey[packedCacheKey] = -1;
+                            return false;
+                        }
+
+                        packedBgra = BigArrayPool<byte>.Shared.Rent(byteCount);
+                        for (int p = 0; p < pixelCount; p++)
+                        {
+                            int off = p * 4;
+                            byte ao = pixels[off + 1];
+                            packedBgra[off + 0] = ao;
+                            packedBgra[off + 1] = ao;
+                            packedBgra[off + 2] = ao;
+                            packedBgra[off + 3] = 255;
+                        }
+
+                        using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
+                        using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
+                        textureIndex = RegisterEncodedTextureFromStream(packedCacheKey, $"{matName}_occlusion", ms, "image/png", ".png");
+                        return true;
+                    }
+                }
+                finally
+                {
+                    if (packedBgra != null) BigArrayPool<byte>.Shared.Return(packedBgra);
+                    BigArrayPool<byte>.Shared.Return(pixels);
+                }
+
+                string srcCacheKey = $"src:{source.Name}";
+                if (_textureIndexByKey.TryGetValue(srcCacheKey, out textureIndex) && textureIndex >= 0)
+                {
                     return true;
                 }
+
+                if (sourceBytes != null && IsPng(sourceBytes))
+                {
+                    textureIndex = RegisterStreamingSourceTexture(srcCacheKey, source, "image/png", ".png");
+                    return true;
+                }
+                if (sourceBytes != null && IsJpeg(sourceBytes))
+                {
+                    textureIndex = RegisterStreamingSourceTexture(srcCacheKey, source, "image/jpeg", ".jpg");
+                    return true;
+                }
+
+                using var reusedPng = bmp.ConvertToStream(ImageFormat.Png);
+                if (reusedPng.Length == 0)
+                {
+                    Logger.Warning($"Skipping glTF texture '{source.Name}': unable to decode or transcode image to PNG/JPEG.");
+                    return false;
+                }
+
+                textureIndex = RegisterEncodedTextureFromStream(srcCacheKey, source.Name, reusedPng, "image/png", ".png");
+                return true;
             }
 
             return TryRegisterTexture(textureName, out textureIndex);
@@ -1475,72 +1530,113 @@ namespace AssetStudio
             }
 
             long pixelCountLong = (long)width * height;
-            if (pixelCountLong <= 0 || pixelCountLong > 64L * 1024 * 1024)
+            long byteCountLong = pixelCountLong * 4L;
+            if (pixelCountLong <= 0 || byteCountLong <= 0 || byteCountLong > int.MaxValue)
             {
                 return null;
             }
 
-            int pixelCount = (int)pixelCountLong;
-            var bgra = new byte[checked(pixelCount * 4)];
             bool isRle = imageType == 10 || imageType == 11;
-
-            if (!isRle)
+            if (!isRle && srcOffset + pixelCountLong * bytesPerPixel > data.Length)
             {
-                if (srcOffset + (long)pixelCount * bytesPerPixel > data.Length)
+                return null;
+            }
+
+            bool topOrigin = (descriptor & 0x20) != 0;
+            var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            var bitmap = new SKBitmap(info);
+            try
+            {
+                var dstSpan = bitmap.GetWritablePixelSpan();
+                int rowBytes = bitmap.RowBytes;
+                if (dstSpan.Length < (long)rowBytes * height || rowBytes < width * 4)
                 {
+                    bitmap.Dispose();
                     return null;
                 }
 
-                for (int i = 0; i < pixelCount; i++)
+                if (!isRle)
                 {
-                    ReadTgaPixel(data, srcOffset + i * bytesPerPixel, bytesPerPixel, bgra, i * 4);
-                }
-            }
-            else
-            {
-                int dstPixel = 0;
-                int pos = srcOffset;
-                while (dstPixel < pixelCount && pos < data.Length)
-                {
-                    byte header = data[pos++];
-                    int count = (header & 0x7F) + 1;
-                    if ((header & 0x80) != 0)
+                    int pos = srcOffset;
+                    for (int y = 0; y < height; y++)
                     {
-                        if (pos + bytesPerPixel > data.Length)
+                        int dstY = topOrigin ? y : (height - 1 - y);
+                        int dstRowOff = dstY * rowBytes;
+                        for (int x = 0; x < width; x++)
                         {
-                            return null;
-                        }
-                        for (int k = 0; k < count && dstPixel < pixelCount; k++, dstPixel++)
-                        {
-                            ReadTgaPixel(data, pos, bytesPerPixel, bgra, dstPixel * 4);
-                        }
-                        pos += bytesPerPixel;
-                    }
-                    else
-                    {
-                        if (pos + count * bytesPerPixel > data.Length)
-                        {
-                            return null;
-                        }
-                        for (int k = 0; k < count && dstPixel < pixelCount; k++, dstPixel++)
-                        {
-                            ReadTgaPixel(data, pos, bytesPerPixel, bgra, dstPixel * 4);
+                            ReadTgaPixel(data, pos, bytesPerPixel, dstSpan, dstRowOff + x * 4);
                             pos += bytesPerPixel;
                         }
                     }
                 }
-
-                if (dstPixel < pixelCount)
+                else
                 {
-                    return null;
-                }
-            }
+                    long dstPixel = 0;
+                    int x = 0;
+                    int y = 0;
+                    int pos = srcOffset;
+                    while (dstPixel < pixelCountLong && pos < data.Length)
+                    {
+                        byte header = data[pos++];
+                        int count = (header & 0x7F) + 1;
+                        if ((header & 0x80) != 0)
+                        {
+                            if (pos + bytesPerPixel > data.Length)
+                            {
+                                bitmap.Dispose();
+                                return null;
+                            }
+                            for (int k = 0; k < count && dstPixel < pixelCountLong; k++, dstPixel++)
+                            {
+                                int dstY = topOrigin ? y : (height - 1 - y);
+                                ReadTgaPixel(data, pos, bytesPerPixel, dstSpan, dstY * rowBytes + x * 4);
+                                if (++x == width)
+                                {
+                                    x = 0;
+                                    y++;
+                                }
+                            }
+                            pos += bytesPerPixel;
+                        }
+                        else
+                        {
+                            if (pos + (long)count * bytesPerPixel > data.Length)
+                            {
+                                bitmap.Dispose();
+                                return null;
+                            }
+                            for (int k = 0; k < count && dstPixel < pixelCountLong; k++, dstPixel++)
+                            {
+                                int dstY = topOrigin ? y : (height - 1 - y);
+                                ReadTgaPixel(data, pos, bytesPerPixel, dstSpan, dstY * rowBytes + x * 4);
+                                pos += bytesPerPixel;
+                                if (++x == width)
+                                {
+                                    x = 0;
+                                    y++;
+                                }
+                            }
+                        }
+                    }
 
-            bool topOrigin = (descriptor & 0x20) != 0;
-            return ImageExtensions.CreateBgraUnpremulBitmap(bgra, width, height, flipVertical: !topOrigin);
+                    if (dstPixel < pixelCountLong)
+                    {
+                        bitmap.Dispose();
+                        return null;
+                    }
+                }
+
+                GC.KeepAlive(bitmap);
+                return bitmap;
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
         }
 
-        private static void ReadTgaPixel(byte[] src, int srcOff, int bytesPerPixel, byte[] dst, int dstOff)
+        private static void ReadTgaPixel(byte[] src, int srcOff, int bytesPerPixel, Span<byte> dst, int dstOff)
         {
             if (bytesPerPixel == 4)
             {

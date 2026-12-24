@@ -202,18 +202,35 @@ namespace AssetStudio.Interchange
                     return result;
                 }
 
-                byte[] nameBytes = new byte[nameLen];
+                string name = string.Empty;
                 if (nameLen > 0)
                 {
-                    ReadExactly(stream, nameBytes);
+                    byte[] nameBuf = ArrayPool<byte>.Shared.Rent(nameLen);
+                    try
+                    {
+                        var nameSpan = nameBuf.AsSpan(0, nameLen);
+                        ReadExactly(stream, nameSpan);
+                        name = Encoding.UTF8.GetString(nameSpan);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(nameBuf);
+                    }
                 }
-                string name = Encoding.UTF8.GetString(nameBytes);
 
                 if (extraLen > 0)
                 {
-                    byte[] extra = new byte[extraLen];
-                    ReadExactly(stream, extra);
-                    ParseZip64ExtraField(extra, ref uncompSize, ref compSize, ref localOffset);
+                    byte[] extraBuf = ArrayPool<byte>.Shared.Rent(extraLen);
+                    try
+                    {
+                        var extraSpan = extraBuf.AsSpan(0, extraLen);
+                        ReadExactly(stream, extraSpan);
+                        ParseZip64ExtraField(extraSpan, ref uncompSize, ref compSize, ref localOffset);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(extraBuf);
+                    }
                 }
 
                 if (commentLen > 0)
@@ -712,13 +729,13 @@ namespace AssetStudio.Interchange
             centralDirOffset = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(z64.Slice(48, 8)));
         }
 
-        private static void ParseZip64ExtraField(byte[] extra, ref long uncompSize, ref long compSize, ref long localOffset)
+        private static void ParseZip64ExtraField(ReadOnlySpan<byte> extra, ref long uncompSize, ref long compSize, ref long localOffset)
         {
             int pos = 0;
             while (pos + 4 <= extra.Length)
             {
-                ushort id = BinaryPrimitives.ReadUInt16LittleEndian(extra.AsSpan(pos, 2));
-                ushort size = BinaryPrimitives.ReadUInt16LittleEndian(extra.AsSpan(pos + 2, 2));
+                ushort id = BinaryPrimitives.ReadUInt16LittleEndian(extra.Slice(pos, 2));
+                ushort size = BinaryPrimitives.ReadUInt16LittleEndian(extra.Slice(pos + 2, 2));
                 pos += 4;
                 if (pos + size > extra.Length)
                 {
@@ -731,17 +748,17 @@ namespace AssetStudio.Interchange
                     int end = pos + size;
                     if (uncompSize == uint.MaxValue && p + 8 <= end)
                     {
-                        uncompSize = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(extra.AsSpan(p, 8)));
+                        uncompSize = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(extra.Slice(p, 8)));
                         p += 8;
                     }
                     if (compSize == uint.MaxValue && p + 8 <= end)
                     {
-                        compSize = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(extra.AsSpan(p, 8)));
+                        compSize = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(extra.Slice(p, 8)));
                         p += 8;
                     }
                     if (localOffset == uint.MaxValue && p + 8 <= end)
                     {
-                        localOffset = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(extra.AsSpan(p, 8)));
+                        localOffset = checked((long)BinaryPrimitives.ReadUInt64LittleEndian(extra.Slice(p, 8)));
                     }
                     break;
                 }

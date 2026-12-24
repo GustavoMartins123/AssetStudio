@@ -31,7 +31,7 @@ namespace AssetStudio.Interchange
         private const int AlignmentBytes = 64;
 
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-        private static readonly uint[] Crc32Table = BuildCrc32Table();
+        private static readonly uint[] Crc32Tables = BuildCrc32SlicingBy8Tables();
 
         private readonly record struct ZipEntryRecord(
             string EntryName,
@@ -70,52 +70,35 @@ namespace AssetStudio.Interchange
                 ? UsdaWriter.BuildDeterministicTextureMap(imported.TextureList, out var orderedTextures)
                 : BuildEmptyTextureMap(out orderedTextures);
 
-            string tempUsdaPath = fullPath + "." + Guid.NewGuid().ToString("N") + ".root.usda.tmp";
             string tempUsdzPath = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
             try
             {
-                // Step 1: Stream the root .usda to a temporary file while computing its IEEE CRC-32 and byte length.
-                UsdWriteStatistics stats;
-                uint rootCrc;
-                long rootLength;
-                using (var usdaFileStream = new FileStream(tempUsdaPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
-                using (var hashingStream = new Crc32WriteStream(usdaFileStream))
-                using (var writer = new StreamWriter(hashingStream, Utf8NoBom, 64 * 1024, leaveOpen: true) { NewLine = "\n" })
-                {
-                    stats = UsdaWriter.WriteTo(
-                        imported,
-                        writer,
-                        options,
-                        textureAssetPathResolver: options.IncludeMaterials && options.EmbedTexturesInUsdz
-                            ? name => UsdaWriter.TryResolveTexturePath(textureMap, name, prefixDotSlash: false)
-                            : null,
-                        cancellationToken: cancellationToken);
-                    writer.Flush();
-                    hashingStream.Flush();
-                    rootCrc = hashingStream.GetFinalCrc32();
-                    rootLength = hashingStream.BytesWritten;
-                }
-
-                // Step 2: Assemble the aligned, uncompressed USDZ archive streamingly.
-                using (var usdzStream = new FileStream(tempUsdzPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                UsdWriteStatistics stats = new();
+                using (var usdzStream = new FileStream(tempUsdzPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 64 * 1024))
                 {
                     var records = new List<ZipEntryRecord>(1 + orderedTextures.Count);
 
-                    // Entry 0 MUST be the root .usda file.
-                    using (var rootReadStream = new FileStream(tempUsdaPath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024))
-                    {
-                        var rootRecord = WriteAlignedStoreEntryFromStream(
-                            usdzStream,
-                            rootUsdaEntryName,
-                            rootReadStream,
-                            rootLength,
-                            rootCrc,
-                            cancellationToken);
-                        records.Add(rootRecord);
-                    }
+                    // Entry 0 MUST be the root .usda file, streamed directly at its 64-byte-aligned offset.
+                    var rootRecord = WriteAlignedStoreEntryStreaming(
+                        usdzStream,
+                        rootUsdaEntryName,
+                        dest =>
+                        {
+                            using var writer = new StreamWriter(dest, Utf8NoBom, 64 * 1024, leaveOpen: true) { NewLine = "\n" };
+                            stats = UsdaWriter.WriteTo(
+                                imported,
+                                writer,
+                                options,
+                                textureAssetPathResolver: options.IncludeMaterials && options.EmbedTexturesInUsdz
+                                    ? name => UsdaWriter.TryResolveTexturePath(textureMap, name, prefixDotSlash: false)
+                                    : null,
+                                cancellationToken: cancellationToken);
+                            writer.Flush();
+                        });
+                    records.Add(rootRecord);
 
-                    // Subsequent entries: embedded textures (streamed with pooled buffer; zero giant allocations).
+                    // Subsequent entries: embedded textures streamed in a single pass with inline CRC-32 and LFH backpatch.
                     var embeddedNames = new List<string>(orderedTextures.Count);
                     for (int i = 0; i < orderedTextures.Count; i++)
                     {
@@ -126,16 +109,9 @@ namespace AssetStudio.Interchange
                             continue;
                         }
 
-                        var measure = new Crc32MeasureStream();
-                        tex.CopyDataTo(measure);
-                        uint texCrc = measure.GetFinalCrc32();
-                        long texLen = measure.BytesWritten;
-
-                        var texRecord = WriteAlignedStoreEntryFromAction(
+                        var texRecord = WriteAlignedStoreEntryStreaming(
                             usdzStream,
                             archiveRelPath,
-                            texLen,
-                            texCrc,
                             dest => tex.CopyDataTo(dest));
                         records.Add(texRecord);
                         embeddedNames.Add(archiveRelPath);
@@ -154,10 +130,6 @@ namespace AssetStudio.Interchange
                 TryDeleteFile(tempUsdzPath);
                 throw;
             }
-            finally
-            {
-                TryDeleteFile(tempUsdaPath);
-            }
         }
 
         private static Dictionary<string, string> BuildEmptyTextureMap(
@@ -167,69 +139,37 @@ namespace AssetStudio.Interchange
             return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
 
-        private static ZipEntryRecord WriteAlignedStoreEntryFromStream(
+        private static ZipEntryRecord WriteAlignedStoreEntryStreaming(
             Stream archiveStream,
             string entryName,
-            Stream payloadStream,
-            long payloadLength,
-            uint crc32,
-            CancellationToken cancellationToken)
-        {
-            return WriteAlignedStoreEntryFromAction(
-                archiveStream,
-                entryName,
-                payloadLength,
-                crc32,
-                dest => CopyStreamPooled(payloadStream, dest, cancellationToken));
-        }
-
-        private static ZipEntryRecord WriteAlignedStoreEntryFromAction(
-            Stream archiveStream,
-            string entryName,
-            long payloadLength,
-            uint crc32,
             Action<Stream> writePayload)
         {
             string normalizedName = entryName.Replace('\\', '/').TrimStart('/');
             byte[] nameBytes = Utf8NoBom.GetBytes(normalizedName);
             long localHeaderOffset = archiveStream.Position;
 
-            bool needsZip64Size = payloadLength >= uint.MaxValue;
-            int zip64ExtraLen = needsZip64Size ? 20 : 0; // 4-byte header + 8-byte uncompressed + 8-byte compressed
-            long unalignedPayloadOffset = localHeaderOffset + 30L + nameBytes.Length + zip64ExtraLen;
-
+            long unalignedPayloadOffset = localHeaderOffset + 30L + nameBytes.Length;
             int padExtraLen = ComputeAlignmentExtraLength(unalignedPayloadOffset);
-            int totalExtraLen = zip64ExtraLen + padExtraLen;
-            if (totalExtraLen > ushort.MaxValue)
+            if (padExtraLen > ushort.MaxValue)
             {
-                throw new InvalidDataException($"ZIP extra field length ({totalExtraLen}) exceeds maximum.");
+                throw new InvalidDataException($"ZIP extra field length ({padExtraLen}) exceeds maximum.");
             }
 
             Span<byte> header = stackalloc byte[30];
             BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), LocalFileHeaderSignature);
-            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(4, 2), (ushort)(needsZip64Size ? 45 : 20));
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(4, 2), 20);
             BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(6, 2), GeneralPurposeUtf8Flag);
             BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(8, 2), CompressionMethodStore);
             BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(10, 2), DeterministicDosTime);
             BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(12, 2), DeterministicDosDate);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(14, 4), crc32);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(18, 4), needsZip64Size ? uint.MaxValue : (uint)payloadLength);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(22, 4), needsZip64Size ? uint.MaxValue : (uint)payloadLength);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(14, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(18, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(22, 4), 0u);
             BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(26, 2), checked((ushort)nameBytes.Length));
-            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(28, 2), checked((ushort)totalExtraLen));
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(28, 2), checked((ushort)padExtraLen));
 
             archiveStream.Write(header);
             archiveStream.Write(nameBytes, 0, nameBytes.Length);
-
-            if (needsZip64Size)
-            {
-                Span<byte> z64 = stackalloc byte[20];
-                BinaryPrimitives.WriteUInt16LittleEndian(z64.Slice(0, 2), Zip64ExtraHeaderId);
-                BinaryPrimitives.WriteUInt16LittleEndian(z64.Slice(2, 2), 16);
-                BinaryPrimitives.WriteUInt64LittleEndian(z64.Slice(4, 8), (ulong)payloadLength);
-                BinaryPrimitives.WriteUInt64LittleEndian(z64.Slice(12, 8), (ulong)payloadLength);
-                archiveStream.Write(z64);
-            }
 
             if (padExtraLen > 0)
             {
@@ -246,15 +186,107 @@ namespace AssetStudio.Interchange
                 throw new InvalidOperationException($"USDZ alignment invariant violated for '{normalizedName}' at offset {payloadOffset}.");
             }
 
-            writePayload(archiveStream);
+            var hashingStream = new Crc32WriteStream(archiveStream);
+            writePayload(hashingStream);
+            hashingStream.Flush();
 
-            long writtenBytes = archiveStream.Position - payloadOffset;
-            if (writtenBytes != payloadLength)
+            uint crc32 = hashingStream.GetFinalCrc32();
+            long payloadLength = hashingStream.BytesWritten;
+            long endPos = archiveStream.Position;
+            if (endPos - payloadOffset != payloadLength)
             {
-                throw new IOException($"USDZ entry '{normalizedName}' wrote {writtenBytes} bytes instead of declared {payloadLength} bytes.");
+                throw new IOException($"USDZ entry '{normalizedName}' wrote {endPos - payloadOffset} bytes instead of tracked {payloadLength} bytes.");
             }
 
-            return new ZipEntryRecord(normalizedName, nameBytes, localHeaderOffset, payloadOffset, crc32, payloadLength);
+            if (payloadLength < uint.MaxValue)
+            {
+                Span<byte> patch = stackalloc byte[12];
+                BinaryPrimitives.WriteUInt32LittleEndian(patch.Slice(0, 4), crc32);
+                BinaryPrimitives.WriteUInt32LittleEndian(patch.Slice(4, 4), (uint)payloadLength);
+                BinaryPrimitives.WriteUInt32LittleEndian(patch.Slice(8, 4), (uint)payloadLength);
+                archiveStream.Position = localHeaderOffset + 14L;
+                archiveStream.Write(patch);
+                archiveStream.Position = endPos;
+                return new ZipEntryRecord(normalizedName, nameBytes, localHeaderOffset, payloadOffset, crc32, payloadLength);
+            }
+
+            const int zip64ExtraLen = 20;
+            long newUnalignedOffset = localHeaderOffset + 30L + nameBytes.Length + zip64ExtraLen;
+            int newPadExtraLen = ComputeAlignmentExtraLength(newUnalignedOffset);
+            int totalExtraLen = zip64ExtraLen + newPadExtraLen;
+            if (totalExtraLen > ushort.MaxValue)
+            {
+                throw new InvalidDataException($"ZIP extra field length ({totalExtraLen}) exceeds maximum.");
+            }
+
+            long newPayloadOffset = newUnalignedOffset + newPadExtraLen;
+            long delta = newPayloadOffset - payloadOffset;
+            if (delta < 0)
+            {
+                throw new InvalidOperationException($"USDZ Zip64 header expansion produced invalid shift {delta} for '{normalizedName}'.");
+            }
+            if (delta > 0)
+            {
+                ShiftPayloadForward(archiveStream, payloadOffset, payloadLength, delta);
+            }
+
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(4, 2), 45);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(14, 4), crc32);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(18, 4), uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(22, 4), uint.MaxValue);
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(28, 2), checked((ushort)totalExtraLen));
+
+            archiveStream.Position = localHeaderOffset;
+            archiveStream.Write(header);
+            archiveStream.Write(nameBytes, 0, nameBytes.Length);
+
+            Span<byte> z64 = stackalloc byte[zip64ExtraLen];
+            BinaryPrimitives.WriteUInt16LittleEndian(z64.Slice(0, 2), Zip64ExtraHeaderId);
+            BinaryPrimitives.WriteUInt16LittleEndian(z64.Slice(2, 2), 16);
+            BinaryPrimitives.WriteUInt64LittleEndian(z64.Slice(4, 8), (ulong)payloadLength);
+            BinaryPrimitives.WriteUInt64LittleEndian(z64.Slice(12, 8), (ulong)payloadLength);
+            archiveStream.Write(z64);
+
+            if (newPadExtraLen > 0)
+            {
+                Span<byte> newPad = stackalloc byte[newPadExtraLen];
+                newPad.Clear();
+                BinaryPrimitives.WriteUInt16LittleEndian(newPad.Slice(0, 2), UsdzPaddingExtraHeaderId);
+                BinaryPrimitives.WriteUInt16LittleEndian(newPad.Slice(2, 2), checked((ushort)(newPadExtraLen - 4)));
+                archiveStream.Write(newPad);
+            }
+
+            if ((newPayloadOffset % AlignmentBytes) != 0)
+            {
+                throw new InvalidOperationException($"USDZ alignment invariant violated for '{normalizedName}' at offset {newPayloadOffset}.");
+            }
+
+            archiveStream.Position = newPayloadOffset + payloadLength;
+            return new ZipEntryRecord(normalizedName, nameBytes, localHeaderOffset, newPayloadOffset, crc32, payloadLength);
+        }
+
+        private static void ShiftPayloadForward(Stream stream, long payloadOffset, long payloadLength, long delta)
+        {
+            const int chunkSize = 1024 * 1024;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+            try
+            {
+                long remaining = payloadLength;
+                while (remaining > 0)
+                {
+                    int toMove = (int)Math.Min(chunkSize, remaining);
+                    long srcPos = payloadOffset + remaining - toMove;
+                    stream.Position = srcPos;
+                    stream.ReadExactly(buffer.AsSpan(0, toMove));
+                    stream.Position = srcPos + delta;
+                    stream.Write(buffer, 0, toMove);
+                    remaining -= toMove;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
 
         private static void WriteCentralDirectoryAndEocd(Stream archiveStream, List<ZipEntryRecord> records)
@@ -371,37 +403,42 @@ namespace AssetStudio.Interchange
             return pad;
         }
 
-        private static void CopyStreamPooled(Stream source, Stream destination, CancellationToken cancellationToken)
-        {
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
-            try
-            {
-                int read;
-                while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    destination.Write(buffer, 0, read);
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
-        }
-
         internal static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
         {
+            uint[] tables = Crc32Tables;
             uint c = crc;
-            for (int i = 0; i < data.Length; i++)
+            int offset = 0;
+            int remaining = data.Length;
+
+            while (remaining >= 8)
             {
-                c = Crc32Table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+                uint low = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4)) ^ c;
+                uint high = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset + 4, 4));
+                c = tables[7 * 256 + (low & 0xFF)]
+                    ^ tables[6 * 256 + ((low >> 8) & 0xFF)]
+                    ^ tables[5 * 256 + ((low >> 16) & 0xFF)]
+                    ^ tables[4 * 256 + (low >> 24)]
+                    ^ tables[3 * 256 + (high & 0xFF)]
+                    ^ tables[2 * 256 + ((high >> 8) & 0xFF)]
+                    ^ tables[1 * 256 + ((high >> 16) & 0xFF)]
+                    ^ tables[0 * 256 + (high >> 24)];
+                offset += 8;
+                remaining -= 8;
             }
+
+            while (remaining > 0)
+            {
+                c = tables[(c ^ data[offset]) & 0xFF] ^ (c >> 8);
+                offset++;
+                remaining--;
+            }
+
             return c;
         }
 
-        private static uint[] BuildCrc32Table()
+        private static uint[] BuildCrc32SlicingBy8Tables()
         {
-            var table = new uint[256];
+            var tables = new uint[8 * 256];
             for (uint i = 0; i < 256; i++)
             {
                 uint c = i;
@@ -409,9 +446,19 @@ namespace AssetStudio.Interchange
                 {
                     c = (c & 1u) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
                 }
-                table[i] = c;
+                tables[i] = c;
             }
-            return table;
+
+            for (uint i = 0; i < 256; i++)
+            {
+                uint c = tables[i];
+                for (int t = 1; t < 8; t++)
+                {
+                    c = tables[c & 0xFF] ^ (c >> 8);
+                    tables[(t << 8) + i] = c;
+                }
+            }
+            return tables;
         }
 
         private sealed class Crc32WriteStream : Stream
@@ -459,51 +506,6 @@ namespace AssetStudio.Interchange
                 }
                 _crc = UpdateCrc32(_crc, buffer);
                 _inner.Write(buffer);
-                _bytesWritten += buffer.Length;
-            }
-
-            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-        }
-
-        private sealed class Crc32MeasureStream : Stream
-        {
-            private uint _crc = 0xFFFFFFFFu;
-            private long _bytesWritten;
-
-            public long BytesWritten => _bytesWritten;
-            public uint GetFinalCrc32() => ~_crc;
-
-            public override bool CanRead => false;
-            public override bool CanSeek => false;
-            public override bool CanWrite => true;
-            public override long Length => _bytesWritten;
-            public override long Position
-            {
-                get => _bytesWritten;
-                set => throw new NotSupportedException();
-            }
-
-            public override void Flush() { }
-
-            public override void Write(byte[] buffer, int offset, int count)
-            {
-                if (count <= 0)
-                {
-                    return;
-                }
-                _crc = UpdateCrc32(_crc, buffer.AsSpan(offset, count));
-                _bytesWritten += count;
-            }
-
-            public override void Write(ReadOnlySpan<byte> buffer)
-            {
-                if (buffer.Length == 0)
-                {
-                    return;
-                }
-                _crc = UpdateCrc32(_crc, buffer);
                 _bytesWritten += buffer.Length;
             }
 

@@ -209,14 +209,25 @@ namespace AssetStudio.Interchange
                         meshCount++;
                         if (h.RealObject is Mesh mesh)
                         {
+                            bool wasProcessed = mesh.IsDataProcessed;
                             mesh.EnsureProcessed();
-                            if (mesh.m_SubMeshes != null && mesh.m_SubMeshes.Length > 1) multiSubmeshCount++;
-                            if (mesh.m_UV0 != null && mesh.m_UV0.Length > 0) uvMeshCount++;
-                            if (mesh.m_Normals != null && mesh.m_Normals.Length > 0) normalMeshCount++;
-                            if (mesh.m_Tangents != null && mesh.m_Tangents.Length > 0) tangentMeshCount++;
-                            if (mesh.m_Colors != null && mesh.m_Colors.Length > 0) vertexColorMeshCount++;
-                            if (mesh.m_Skin != null && mesh.m_Skin.Length > 0) skinCount++;
-                            if (mesh.m_Shapes?.channels != null && mesh.m_Shapes.channels.Length > 0) blendShapeCount++;
+                            try
+                            {
+                                if (mesh.m_SubMeshes != null && mesh.m_SubMeshes.Length > 1) multiSubmeshCount++;
+                                if (mesh.m_UV0 != null && mesh.m_UV0.Length > 0) uvMeshCount++;
+                                if (mesh.m_Normals != null && mesh.m_Normals.Length > 0) normalMeshCount++;
+                                if (mesh.m_Tangents != null && mesh.m_Tangents.Length > 0) tangentMeshCount++;
+                                if (mesh.m_Colors != null && mesh.m_Colors.Length > 0) vertexColorMeshCount++;
+                                if (mesh.m_Skin != null && mesh.m_Skin.Length > 0) skinCount++;
+                                if (mesh.m_Shapes?.channels != null && mesh.m_Shapes.channels.Length > 0) blendShapeCount++;
+                            }
+                            finally
+                            {
+                                if (!wasProcessed)
+                                {
+                                    mesh.ReleaseProcessedData();
+                                }
+                            }
                         }
                         break;
                     case ClassIDType.SkinnedMeshRenderer:

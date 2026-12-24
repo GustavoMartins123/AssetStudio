@@ -107,6 +107,34 @@ namespace AssetStudio
                 return;
             }
 
+            if (!outputStream.CanSeek && estimatedBytes > MaxInMemoryBufferBytes)
+            {
+                string tempPath = Path.Combine(Path.GetTempPath(), $"assetstudio_fbx_{Guid.NewGuid():N}.tmp");
+                using var tempStream = new FileStream(
+                    tempPath,
+                    FileMode.CreateNew,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    DefaultWriteBufferSize,
+                    FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+                WriteDirectToSeekableStream(document, tempStream);
+                tempStream.Position = 0;
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultWriteBufferSize);
+                try
+                {
+                    int read;
+                    while ((read = tempStream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        outputStream.Write(buffer, 0, read);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+                return;
+            }
+
             int initialCapacity = (int)Math.Clamp(estimatedBytes, DefaultWriteBufferSize, MaxInMemoryBufferBytes);
             using var bufferStream = new MemoryStream(initialCapacity);
             WriteDirectToSeekableStream(document, bufferStream);
