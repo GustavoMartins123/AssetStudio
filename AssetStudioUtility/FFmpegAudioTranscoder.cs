@@ -1,5 +1,7 @@
+using AssetStudio.Multimedia;
 using FFmpeg.AutoGen;
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -23,6 +25,41 @@ internal sealed class AudioTranscodeResult
 
 internal static unsafe class FFmpegAudioTranscoder
 {
+    public static bool TryOpenPcmStream(
+        string inputPath,
+        out IAudioPcmStream? stream,
+        out string? error,
+        bool downmixToStereo = false,
+        int audioStreamIndex = 0)
+    {
+        if (FFmpegAudioPcmStream.TryOpen(inputPath, out FFmpegAudioPcmStream? ffmpegStream, out error, downmixToStereo, audioStreamIndex))
+        {
+            stream = ffmpegStream;
+            return true;
+        }
+
+        stream = null;
+        return false;
+    }
+
+    public static bool TryOpenPcmStream(
+        Stream seekableStream,
+        bool leaveOpen,
+        out IAudioPcmStream? stream,
+        out string? error,
+        bool downmixToStereo = false,
+        int audioStreamIndex = 0)
+    {
+        if (FFmpegAudioPcmStream.TryOpen(seekableStream, leaveOpen, out FFmpegAudioPcmStream? ffmpegStream, out error, downmixToStereo, audioStreamIndex))
+        {
+            stream = ffmpegStream;
+            return true;
+        }
+
+        stream = null;
+        return false;
+    }
+
     public static AudioTranscodeResult TryTranscodeToPcmWav(
         string inputPath,
         string outputPath,
@@ -34,6 +71,9 @@ internal static unsafe class FFmpegAudioTranscoder
         SwrContext* swrContext = null;
         AVPacket* packet = null;
         AVFrame* frame = null;
+        byte* nativeBuffer = null;
+        int nativeSampleCapacity = 0;
+        byte[]? managedBuffer = null;
         FileStream? outputStream = null;
         bool createdOutput = false;
         bool succeeded = false;
@@ -140,6 +180,9 @@ internal static unsafe class FFmpegAudioTranscoder
                         inputSampleRate,
                         outputSampleRate,
                         outputChannels,
+                        ref nativeBuffer,
+                        ref nativeSampleCapacity,
+                        ref managedBuffer,
                         ref totalOutputSamples,
                         ref totalDataBytes,
                         cancellationToken);
@@ -164,6 +207,9 @@ internal static unsafe class FFmpegAudioTranscoder
                 inputSampleRate,
                 outputSampleRate,
                 outputChannels,
+                ref nativeBuffer,
+                ref nativeSampleCapacity,
+                ref managedBuffer,
                 ref totalOutputSamples,
                 ref totalDataBytes,
                 cancellationToken);
@@ -178,6 +224,9 @@ internal static unsafe class FFmpegAudioTranscoder
                 outputStream,
                 outputSampleRate,
                 outputChannels,
+                ref nativeBuffer,
+                ref nativeSampleCapacity,
+                ref managedBuffer,
                 ref totalOutputSamples,
                 ref totalDataBytes,
                 cancellationToken);
@@ -227,6 +276,17 @@ internal static unsafe class FFmpegAudioTranscoder
                 {
                 }
             }
+            if (managedBuffer != null)
+            {
+                ArrayPool<byte>.Shared.Return(managedBuffer);
+                managedBuffer = null;
+            }
+            if (nativeBuffer != null)
+            {
+                ffmpeg.av_free(nativeBuffer);
+                nativeBuffer = null;
+                nativeSampleCapacity = 0;
+            }
             if (frame != null)
             {
                 ffmpeg.av_frame_free(&frame);
@@ -275,13 +335,23 @@ internal static unsafe class FFmpegAudioTranscoder
             return null;
         }
 
-        var inputLayout = codecContext->ch_layout;
+        var inputLayout = default(AVChannelLayout);
         bool initializedInputLayout = false;
         AVChannelLayout outputLayout = default;
         bool initializedOutputLayout = false;
         try
         {
-            if (inputLayout.nb_channels <= 0)
+            if (codecContext->ch_layout.nb_channels > 0)
+            {
+                var copyResult = ffmpeg.av_channel_layout_copy(&inputLayout, &codecContext->ch_layout);
+                if (copyResult < 0)
+                {
+                    ffmpeg.swr_free(&swrContext);
+                    return null;
+                }
+                initializedInputLayout = true;
+            }
+            else
             {
                 ffmpeg.av_channel_layout_default(&inputLayout, Math.Max(1, outputChannels));
                 initializedInputLayout = true;
@@ -290,14 +360,14 @@ internal static unsafe class FFmpegAudioTranscoder
             ffmpeg.av_channel_layout_default(&outputLayout, outputChannels);
             initializedOutputLayout = true;
 
-            ffmpeg.av_opt_set_chlayout(swrContext, "in_chlayout", &inputLayout, 0);
-            ffmpeg.av_opt_set_int(swrContext, "in_sample_rate", inputSampleRate, 0);
-            ffmpeg.av_opt_set_sample_fmt(swrContext, "in_sample_fmt", codecContext->sample_fmt, 0);
-            ffmpeg.av_opt_set_chlayout(swrContext, "out_chlayout", &outputLayout, 0);
-            ffmpeg.av_opt_set_int(swrContext, "out_sample_rate", outputSampleRate, 0);
-            ffmpeg.av_opt_set_sample_fmt(swrContext, "out_sample_fmt", AVSampleFormat.AV_SAMPLE_FMT_S16, 0);
+            var optResult = ffmpeg.av_opt_set_chlayout(swrContext, "in_chlayout", &inputLayout, 0);
+            if (optResult >= 0) optResult = ffmpeg.av_opt_set_int(swrContext, "in_sample_rate", inputSampleRate, 0);
+            if (optResult >= 0) optResult = ffmpeg.av_opt_set_sample_fmt(swrContext, "in_sample_fmt", codecContext->sample_fmt, 0);
+            if (optResult >= 0) optResult = ffmpeg.av_opt_set_chlayout(swrContext, "out_chlayout", &outputLayout, 0);
+            if (optResult >= 0) optResult = ffmpeg.av_opt_set_int(swrContext, "out_sample_rate", outputSampleRate, 0);
+            if (optResult >= 0) optResult = ffmpeg.av_opt_set_sample_fmt(swrContext, "out_sample_fmt", AVSampleFormat.AV_SAMPLE_FMT_S16, 0);
 
-            if (ffmpeg.swr_init(swrContext) < 0)
+            if (optResult < 0 || ffmpeg.swr_init(swrContext) < 0)
             {
                 ffmpeg.swr_free(&swrContext);
                 return null;
@@ -328,16 +398,64 @@ internal static unsafe class FFmpegAudioTranscoder
         int inputSampleRate,
         int outputSampleRate,
         int outputChannels,
+        ref byte* nativeBuffer,
+        ref int nativeSampleCapacity,
+        ref byte[]? managedBuffer,
         ref long totalOutputSamples,
         ref long totalDataBytes,
         CancellationToken cancellationToken)
     {
-        var sendResult = ffmpeg.avcodec_send_packet(codecContext, packet);
-        if (sendResult < 0)
+        while (true)
         {
-            return sendResult;
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            var sendResult = ffmpeg.avcodec_send_packet(codecContext, packet);
+            bool retrySend = sendResult == ffmpeg.AVERROR(ffmpeg.EAGAIN);
+            if (sendResult < 0 && !retrySend && sendResult != ffmpeg.AVERROR_EOF)
+            {
+                return sendResult;
+            }
 
+            var drainResult = DrainFrames(
+                codecContext,
+                swrContext,
+                frame,
+                outputStream,
+                inputSampleRate,
+                outputSampleRate,
+                outputChannels,
+                ref nativeBuffer,
+                ref nativeSampleCapacity,
+                ref managedBuffer,
+                ref totalOutputSamples,
+                ref totalDataBytes,
+                cancellationToken);
+            if (drainResult < 0)
+            {
+                return drainResult;
+            }
+
+            if (!retrySend)
+            {
+                return 0;
+            }
+        }
+    }
+
+    private static int DrainFrames(
+        AVCodecContext* codecContext,
+        SwrContext* swrContext,
+        AVFrame* frame,
+        Stream outputStream,
+        int inputSampleRate,
+        int outputSampleRate,
+        int outputChannels,
+        ref byte* nativeBuffer,
+        ref int nativeSampleCapacity,
+        ref byte[]? managedBuffer,
+        ref long totalOutputSamples,
+        ref long totalDataBytes,
+        CancellationToken cancellationToken)
+    {
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -358,6 +476,9 @@ internal static unsafe class FFmpegAudioTranscoder
                 inputSampleRate,
                 outputSampleRate,
                 outputChannels,
+                ref nativeBuffer,
+                ref nativeSampleCapacity,
+                ref managedBuffer,
                 ref totalOutputSamples,
                 ref totalDataBytes);
 
@@ -376,70 +497,47 @@ internal static unsafe class FFmpegAudioTranscoder
         int inputSampleRate,
         int outputSampleRate,
         int outputChannels,
+        ref byte* nativeBuffer,
+        ref int nativeSampleCapacity,
+        ref byte[]? managedBuffer,
         ref long totalOutputSamples,
         ref long totalDataBytes)
     {
         var delayedSamples = ffmpeg.swr_get_delay(swrContext, inputSampleRate);
-        var outputSampleCount = (int)((delayedSamples + frame->nb_samples) * outputSampleRate / inputSampleRate + 256);
-        if (outputSampleCount <= 0)
+        var estimatedSamples = (delayedSamples + frame->nb_samples) * outputSampleRate / inputSampleRate + 256;
+        if (estimatedSamples <= 0)
         {
             return 0;
         }
 
-        byte* outputBuffer = null;
-        try
+        var outputSampleCount = (int)Math.Min(estimatedSamples, int.MaxValue);
+        var ensureResult = EnsureNativeSampleBuffer(ref nativeBuffer, ref nativeSampleCapacity, outputChannels, outputSampleCount);
+        if (ensureResult < 0)
         {
-            var lineSize = 0;
-            var allocResult = ffmpeg.av_samples_alloc(
-                &outputBuffer,
-                &lineSize,
-                outputChannels,
-                outputSampleCount,
-                AVSampleFormat.AV_SAMPLE_FMT_S16,
-                0);
-            if (allocResult < 0)
-            {
-                return allocResult;
-            }
-
-            var outputData = stackalloc byte*[1];
-            outputData[0] = outputBuffer;
-            var convertedSamples = ffmpeg.swr_convert(
-                swrContext,
-                outputData,
-                outputSampleCount,
-                frame->extended_data,
-                frame->nb_samples);
-            if (convertedSamples < 0)
-            {
-                return convertedSamples;
-            }
-
-            var bufferSize = ffmpeg.av_samples_get_buffer_size(
-                &lineSize,
-                outputChannels,
-                convertedSamples,
-                AVSampleFormat.AV_SAMPLE_FMT_S16,
-                1);
-            if (bufferSize <= 0)
-            {
-                return bufferSize;
-            }
-
-            var buffer = new byte[bufferSize];
-            Marshal.Copy((IntPtr)outputBuffer, buffer, 0, bufferSize);
-            outputStream.Write(buffer, 0, buffer.Length);
-            totalOutputSamples += convertedSamples;
-            totalDataBytes += bufferSize;
-            return 0;
+            return ensureResult;
         }
-        finally
+
+        var outputData = stackalloc byte*[1];
+        outputData[0] = nativeBuffer;
+        var convertedSamples = ffmpeg.swr_convert(
+            swrContext,
+            outputData,
+            nativeSampleCapacity,
+            frame->extended_data,
+            frame->nb_samples);
+        if (convertedSamples < 0)
         {
-            if (outputBuffer != null)
-            {
-                ffmpeg.av_free(outputBuffer);
-            }
+            return convertedSamples;
         }
+
+        return WriteConvertedSamples(
+            nativeBuffer,
+            convertedSamples,
+            outputChannels,
+            outputStream,
+            ref managedBuffer,
+            ref totalOutputSamples,
+            ref totalDataBytes);
     }
 
     private static int FlushResampler(
@@ -447,6 +545,9 @@ internal static unsafe class FFmpegAudioTranscoder
         Stream outputStream,
         int outputSampleRate,
         int outputChannels,
+        ref byte* nativeBuffer,
+        ref int nativeSampleCapacity,
+        ref byte[]? managedBuffer,
         ref long totalOutputSamples,
         ref long totalDataBytes,
         CancellationToken cancellationToken)
@@ -462,63 +563,122 @@ internal static unsafe class FFmpegAudioTranscoder
             }
 
             var outputSampleCount = (int)Math.Min(delayedSamples + 256, int.MaxValue);
-            byte* outputBuffer = null;
-            try
+            var ensureResult = EnsureNativeSampleBuffer(ref nativeBuffer, ref nativeSampleCapacity, outputChannels, outputSampleCount);
+            if (ensureResult < 0)
             {
-                var lineSize = 0;
-                var allocResult = ffmpeg.av_samples_alloc(
-                    &outputBuffer,
-                    &lineSize,
-                    outputChannels,
-                    outputSampleCount,
-                    AVSampleFormat.AV_SAMPLE_FMT_S16,
-                    0);
-                if (allocResult < 0)
-                {
-                    return allocResult;
-                }
-
-                outputData[0] = outputBuffer;
-                var convertedSamples = ffmpeg.swr_convert(
-                    swrContext,
-                    outputData,
-                    outputSampleCount,
-                    (byte**)null,
-                    0);
-                if (convertedSamples < 0)
-                {
-                    return convertedSamples;
-                }
-                if (convertedSamples == 0)
-                {
-                    return 0;
-                }
-
-                var bufferSize = ffmpeg.av_samples_get_buffer_size(
-                    &lineSize,
-                    outputChannels,
-                    convertedSamples,
-                    AVSampleFormat.AV_SAMPLE_FMT_S16,
-                    1);
-                if (bufferSize <= 0)
-                {
-                    return bufferSize;
-                }
-
-                var buffer = new byte[bufferSize];
-                Marshal.Copy((IntPtr)outputBuffer, buffer, 0, bufferSize);
-                outputStream.Write(buffer, 0, buffer.Length);
-                totalOutputSamples += convertedSamples;
-                totalDataBytes += bufferSize;
+                return ensureResult;
             }
-            finally
+
+            outputData[0] = nativeBuffer;
+            var convertedSamples = ffmpeg.swr_convert(
+                swrContext,
+                outputData,
+                nativeSampleCapacity,
+                (byte**)null,
+                0);
+            if (convertedSamples < 0)
             {
-                if (outputBuffer != null)
-                {
-                    ffmpeg.av_free(outputBuffer);
-                }
+                return convertedSamples;
+            }
+            if (convertedSamples == 0)
+            {
+                return 0;
+            }
+
+            var writeResult = WriteConvertedSamples(
+                nativeBuffer,
+                convertedSamples,
+                outputChannels,
+                outputStream,
+                ref managedBuffer,
+                ref totalOutputSamples,
+                ref totalDataBytes);
+            if (writeResult < 0)
+            {
+                return writeResult;
             }
         }
+    }
+
+    private static int EnsureNativeSampleBuffer(
+        ref byte* nativeBuffer,
+        ref int nativeSampleCapacity,
+        int outputChannels,
+        int requiredSamples)
+    {
+        if (nativeBuffer != null && requiredSamples <= nativeSampleCapacity)
+        {
+            return 0;
+        }
+
+        var nextCapacity = Math.Max(requiredSamples, Math.Max(4096, nativeSampleCapacity * 2));
+        byte* newBuffer = null;
+        var lineSize = 0;
+        var allocResult = ffmpeg.av_samples_alloc(
+            &newBuffer,
+            &lineSize,
+            outputChannels,
+            nextCapacity,
+            AVSampleFormat.AV_SAMPLE_FMT_S16,
+            0);
+        if (allocResult < 0 || newBuffer == null)
+        {
+            if (newBuffer != null)
+            {
+                ffmpeg.av_free(newBuffer);
+            }
+
+            return allocResult < 0 ? allocResult : -1;
+        }
+
+        if (nativeBuffer != null)
+        {
+            ffmpeg.av_free(nativeBuffer);
+        }
+
+        nativeBuffer = newBuffer;
+        nativeSampleCapacity = nextCapacity;
+        return 0;
+    }
+
+    private static int WriteConvertedSamples(
+        byte* nativeBuffer,
+        int convertedSamples,
+        int outputChannels,
+        Stream outputStream,
+        ref byte[]? managedBuffer,
+        ref long totalOutputSamples,
+        ref long totalDataBytes)
+    {
+        var lineSize = 0;
+        var bufferSize = ffmpeg.av_samples_get_buffer_size(
+            &lineSize,
+            outputChannels,
+            convertedSamples,
+            AVSampleFormat.AV_SAMPLE_FMT_S16,
+            1);
+        if (bufferSize <= 0)
+        {
+            return bufferSize;
+        }
+
+        if (managedBuffer == null || managedBuffer.Length < bufferSize)
+        {
+            var nextLength = Math.Max(bufferSize, Math.Max(16384, (managedBuffer?.Length ?? 0) * 2));
+            var replacement = ArrayPool<byte>.Shared.Rent(nextLength);
+            if (managedBuffer != null)
+            {
+                ArrayPool<byte>.Shared.Return(managedBuffer);
+            }
+
+            managedBuffer = replacement;
+        }
+
+        Marshal.Copy((IntPtr)nativeBuffer, managedBuffer, 0, bufferSize);
+        outputStream.Write(managedBuffer, 0, bufferSize);
+        totalOutputSamples += convertedSamples;
+        totalDataBytes += bufferSize;
+        return 0;
     }
 
     private static void WriteWavHeader(Stream stream, int sampleRate, int channels, long dataLength)
