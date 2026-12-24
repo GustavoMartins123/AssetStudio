@@ -10,16 +10,22 @@ internal sealed class SceneVisibilityScratch
 {
     internal readonly Scene3DFrustumEvaluationCache Frustum = new();
     internal readonly List<(int Slot, Scene3DLiveTransformOverride Override)> Overrides = new(16);
+    internal readonly HashSet<int> OverriddenItemIndices = new();
+    internal readonly List<int> LbvhSlots = new(512);
     internal ulong[] OverrideBits = Array.Empty<ulong>();
     internal uint[] LodMasks = Array.Empty<uint>();
     internal void Reset(bool releaseBuffer)
     {
         Frustum.ClearAndTrim();
         Overrides.Clear();
+        OverriddenItemIndices.Clear();
+        LbvhSlots.Clear();
         if (releaseBuffer)
         {
             OverrideBits = Array.Empty<ulong>();
             LodMasks = Array.Empty<uint>();
+            OverriddenItemIndices.TrimExcess();
+            LbvhSlots.TrimExcess();
         }
     }
 
@@ -50,18 +56,41 @@ internal sealed class SceneVisibilityScratch
 
 internal sealed class SceneVisibilityPipeline
 {
+    private const int LbvhFrustumThreshold = 2048;
+
     private readonly SceneVisibilityScratch _scratch = new();
     private readonly Scene3DOcclusionCuller _culler = new();
+    private Scene3DPreviewSnapshot? _lastSnapshot;
+    private Scene3DLiveTransformOverride[]? _lastTransformOverrides;
+    private Dictionary<long, List<Scene3DLiveTransformOverride>>? _fallbackOverridesByGoId;
+    private readonly List<List<Scene3DLiveTransformOverride>> _overrideListPool = new();
     internal readonly List<Scene3DRenderItem> Visible = new(1024);
     internal readonly List<int> Occluded = new(512);
 
     internal void Reset(bool releaseBuffer)
     {
         _scratch.Reset(releaseBuffer);
+        _lastSnapshot = null;
+        _lastTransformOverrides = null;
+        if (_fallbackOverridesByGoId != null)
+        {
+            if (!releaseBuffer)
+            {
+                foreach (var kvp in _fallbackOverridesByGoId)
+                {
+                    kvp.Value.Clear();
+                    _overrideListPool.Add(kvp.Value);
+                }
+            }
+            _fallbackOverridesByGoId.Clear();
+        }
         Visible.Clear();
         Occluded.Clear();
         if (releaseBuffer)
         {
+            _fallbackOverridesByGoId = null;
+            _overrideListPool.Clear();
+            _overrideListPool.TrimExcess();
             Visible.TrimExcess();
             Occluded.TrimExcess();
         }
@@ -75,6 +104,10 @@ internal sealed class SceneVisibilityPipeline
         Scene3DLiveTransformOverride[] transformOverrides)
     {
         Visible.Clear();
+        _scratch.OverriddenItemIndices.Clear();
+        _lastSnapshot = snapshot;
+        _lastTransformOverrides = transformOverrides;
+
         int culledFrustum = 0, culledFilter = 0, culledLod = 0;
         var items = snapshot.Items;
         int meshCount = gpuMeshes?.Length ?? 0;
@@ -87,8 +120,19 @@ internal sealed class SceneVisibilityPipeline
         bool hasLodMasks = !activeLodMasks.IsEmpty;
         bool includeInactive = filters == null || filters.ShowInactiveObjects;
         int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
+        bool hasOutOfRangeLayers = false;
+        ulong visibleLayerMask = filters != null
+            ? Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out hasOutOfRangeLayers)
+            : ulong.MaxValue;
+
         bool useFrustum = frustum.HasValue;
-        if (useFrustum)
+        bool useLbvhFrustum = useFrustum
+            && !waitingForShaderFrame
+            && scanCount >= LbvhFrustumThreshold
+            && !hasLodMasks
+            && !hasOutOfRangeLayers
+            && (filters == null || filters.VisibleLayers == null);
+        if (useFrustum && !useLbvhFrustum)
         {
             accelerator.EvaluateFrustumIntoCache(in sysViewProj, frustum!.Value, includeInactive, _scratch.Frustum);
         }
@@ -102,11 +146,6 @@ internal sealed class SceneVisibilityPipeline
         {
             _scratch.Overrides.Clear();
         }
-
-        bool hasOutOfRangeLayers = false;
-        ulong visibleLayerMask = filters != null
-            ? Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out hasOutOfRangeLayers)
-            : ulong.MaxValue;
 
         var origIndexSpan = accelerator.OriginalItemIndices;
         var meshIndexSpan = accelerator.MeshIndices;
@@ -199,6 +238,159 @@ internal sealed class SceneVisibilityPipeline
                 Visible.Add(items[origIndexSpan[slot]]);
             }
         }
+        else if (useLbvhFrustum)
+        {
+            bool includeRenderers = filters == null || filters.ShowRenderers;
+            bool includeColliders = filters == null || filters.ShowColliders;
+            bool includeTriggers = filters == null || filters.ShowTriggers;
+
+            var counts = accelerator.GetOrBuildRendererTelemetryCounts();
+            int nonShadowsRenderers = 0;
+            int shadowsOnlyRenderers = 0;
+            if (unifiedPresented)
+            {
+                nonShadowsRenderers = includeInactive ? counts.TotalNonShadowsTotal : counts.ActiveNonShadowsTotal;
+                shadowsOnlyRenderers = includeInactive ? counts.TotalShadowsOnlyTotal : counts.ActiveShadowsOnlyTotal;
+            }
+            else if (gpuMeshes != null && meshCount > 0)
+            {
+                var nonShadowsByMesh = includeInactive ? counts.TotalNonShadowsByMesh : counts.ActiveNonShadowsByMesh;
+                var shadowsByMesh = includeInactive ? counts.TotalShadowsOnlyByMesh : counts.ActiveShadowsOnlyByMesh;
+                int meshLimit = Math.Min(nonShadowsByMesh.Length, meshCount);
+                for (int m = 0; m < meshLimit; m++)
+                {
+                    if (gpuMeshes[m] != null)
+                    {
+                        nonShadowsRenderers += nonShadowsByMesh[m];
+                        shadowsOnlyRenderers += shadowsByMesh[m];
+                    }
+                }
+            }
+
+            if (hasTransformOverrides)
+            {
+                for (int m = 0; m < _scratch.Overrides.Count; m++)
+                {
+                    int oSlot = _scratch.Overrides[m].Slot;
+                    if (oSlot >= scanCount)
+                    {
+                        continue;
+                    }
+
+                    uint oFlags = flagsSpan[oSlot];
+                    if ((oFlags & Scene3DCullingAccelerator.FlagIsCollider) != 0)
+                    {
+                        continue;
+                    }
+
+                    int oMeshIdx = meshIndexSpan[oSlot];
+                    bool oHasGlMesh = gpuMeshes != null && (uint)oMeshIdx < (uint)meshCount && gpuMeshes[oMeshIdx] != null;
+                    if (!oHasGlMesh && !unifiedPresented)
+                    {
+                        continue;
+                    }
+
+                    if ((oFlags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0)
+                    {
+                        shadowsOnlyRenderers--;
+                    }
+                    else
+                    {
+                        nonShadowsRenderers--;
+                    }
+                }
+            }
+
+            bool includeShadowsOnly = filters == null;
+            int expectedEligible = 0;
+            if (includeRenderers)
+            {
+                if (includeShadowsOnly)
+                {
+                    expectedEligible += nonShadowsRenderers + shadowsOnlyRenderers;
+                }
+                else
+                {
+                    culledFilter += shadowsOnlyRenderers;
+                    expectedEligible += nonShadowsRenderers;
+                }
+            }
+            else
+            {
+                culledFilter += nonShadowsRenderers + shadowsOnlyRenderers;
+            }
+
+            var colliderSlots = accelerator.ColliderSlots;
+            for (int ci = 0; ci < colliderSlots.Length; ci++)
+            {
+                int cSlot = colliderSlots[ci];
+                if (cSlot >= scanCount)
+                {
+                    continue;
+                }
+                if (hasTransformOverrides && ((_scratch.OverrideBits[cSlot >> 6] >> (cSlot & 63)) & 1UL) != 0)
+                {
+                    continue;
+                }
+
+                int cMeshIdx = meshIndexSpan[cSlot];
+                if (gpuMeshes == null || (uint)cMeshIdx >= (uint)meshCount || gpuMeshes[cMeshIdx] == null)
+                {
+                    continue;
+                }
+
+                uint cFlags = flagsSpan[cSlot];
+                if (filters != null
+                    && ((cFlags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0
+                        || !includeColliders
+                        || ((cFlags & Scene3DCullingAccelerator.FlagIsTrigger) != 0 && !includeTriggers)))
+                {
+                    culledFilter++;
+                }
+                else
+                {
+                    expectedEligible++;
+                }
+            }
+
+            var lbvhSlots = _scratch.LbvhSlots;
+            lbvhSlots.Clear();
+
+            var frustumVal = frustum!.Value;
+            accelerator.GetOrBuildLbvh(includeInactive).QueryFrustumSlots(
+                in frustumVal,
+                lbvhSlots,
+                includeRenderers: includeRenderers,
+                includeColliders: includeColliders,
+                includeTriggers: includeTriggers,
+                includeShadowsOnly: includeShadowsOnly,
+                visibleLayerMask: ulong.MaxValue,
+                activeLodMasks: default);
+
+            int passedEligible = 0;
+            for (int i = 0; i < lbvhSlots.Count; i++)
+            {
+                int slot = lbvhSlots[i];
+                if (hasTransformOverrides && ((_scratch.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                {
+                    continue;
+                }
+
+                uint flags = flagsSpan[slot];
+                bool isCollider = (flags & Scene3DCullingAccelerator.FlagIsCollider) != 0;
+                int meshIdx = meshIndexSpan[slot];
+                bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
+                if (!hasGlMesh && !(unifiedPresented && !isCollider))
+                {
+                    continue;
+                }
+
+                Visible.Add(items[origIndexSpan[slot]]);
+                passedEligible++;
+            }
+
+            culledFrustum += expectedEligible - passedEligible;
+        }
         else
         {
             for (int slot = 0; slot < scanCount; slot++)
@@ -245,6 +437,7 @@ internal sealed class SceneVisibilityPipeline
             {
                 var (slot, transformOverride) = _scratch.Overrides[m];
                 var item = items[origIndexSpan[slot]];
+                _scratch.OverriddenItemIndices.Add(item.Index);
                 if (waitingForShaderFrame && !item.IsCollider)
                 {
                     continue;
@@ -315,6 +508,22 @@ internal sealed class SceneVisibilityPipeline
             return (0, 0);
         }
 
+        bool canReuseOverrideSet = false;
+        bool useFallbackOverrideMap = false;
+        if (runOcclusion && transformOverrides.Length > 0)
+        {
+            if (ReferenceEquals(transformOverrides, _lastTransformOverrides))
+            {
+                canReuseOverrideSet = true;
+            }
+            else
+            {
+                BuildFallbackOverrideIndex(transformOverrides);
+                useFallbackOverrideMap = true;
+            }
+        }
+
+        var heightFog = _lastSnapshot?.Environment?.HeightFog;
         int write = 0;
         for (int i = 0; i < Visible.Count; i++)
         {
@@ -322,13 +531,14 @@ internal sealed class SceneVisibilityPipeline
             bool isShaderHandled = sceneShaderHandled != null && sceneShaderHandled.Contains(item.Index);
             if (runOcclusion)
             {
-                var transformOverride = transformOverrides.Length > 0 ? SceneItemOverrides.FindTransformOverrideForItem(item, transformOverrides) : null;
-                bool hasTransformOverride = transformOverride != null;
-                int effectiveMeshIdx = animatedItemMeshIndices != null && animatedItemMeshIndices.TryGetValue(item.Index, out int animMeshIdx)
-                    ? animMeshIdx
-                    : item.MeshIndex;
-                bool hasAnimatedMesh = effectiveMeshIdx != item.MeshIndex;
-                if (!hasTransformOverride && !hasAnimatedMesh && _culler.IsOccluded(item, enableSmallFeatureCulling: true))
+                bool hasTransformOverride = canReuseOverrideSet
+                    ? _scratch.OverriddenItemIndices.Contains(item.Index)
+                    : (useFallbackOverrideMap && HasFallbackTransformOverride(item));
+                bool hasAnimatedMesh = animatedItemMeshIndices != null && animatedItemMeshIndices.ContainsKey(item.Index);
+                if (!hasTransformOverride
+                    && !hasAnimatedMesh
+                    && !IsOcclusionExempt(item, heightFog)
+                    && _culler.IsOccluded(item, enableSmallFeatureCulling: true))
                 {
                     Occluded.Add(item.Index);
                     if (!isShaderHandled)
@@ -348,5 +558,92 @@ internal sealed class SceneVisibilityPipeline
         }
         Visible.RemoveRange(write, Visible.Count - write);
         return (visibleUnified, culledOcclusion);
+    }
+
+    private void BuildFallbackOverrideIndex(Scene3DLiveTransformOverride[] overrides)
+    {
+        var map = _fallbackOverridesByGoId ??= new Dictionary<long, List<Scene3DLiveTransformOverride>>(overrides.Length);
+        foreach (var kvp in map)
+        {
+            kvp.Value.Clear();
+            _overrideListPool.Add(kvp.Value);
+        }
+        map.Clear();
+
+        for (int i = 0; i < overrides.Length; i++)
+        {
+            var ov = overrides[i];
+            if (ov == null || ov.GameObjectPathId == 0)
+            {
+                continue;
+            }
+
+            if (!map.TryGetValue(ov.GameObjectPathId, out var list))
+            {
+                if (_overrideListPool.Count > 0)
+                {
+                    list = _overrideListPool[^1];
+                    _overrideListPool.RemoveAt(_overrideListPool.Count - 1);
+                }
+                else
+                {
+                    list = new List<Scene3DLiveTransformOverride>(2);
+                }
+                map[ov.GameObjectPathId] = list;
+            }
+            list.Add(ov);
+        }
+    }
+
+    private bool HasFallbackTransformOverride(Scene3DRenderItem item)
+    {
+        if (item.GameObjectPathId == 0
+            || _fallbackOverridesByGoId == null
+            || !_fallbackOverridesByGoId.TryGetValue(item.GameObjectPathId, out var list))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (SceneItemOverrides.MatchesSceneItemTransformOverride(item, list[i]))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsOcclusionExempt(Scene3DRenderItem item, Scene3DHeightFog? heightFog)
+    {
+        if (item.IsShadowsOnly || item.IsCollider || item.IsTrigger)
+        {
+            return true;
+        }
+
+        if (heightFog != null && heightFog.Owns(item))
+        {
+            return true;
+        }
+
+        string shader = item.ShaderName;
+        if (!string.IsNullOrEmpty(shader))
+        {
+            if (shader.Contains("Volumetric", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("HeightFog", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("FogVolume", StringComparison.OrdinalIgnoreCase)
+                || shader.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("/UI/", StringComparison.OrdinalIgnoreCase)
+                || shader.StartsWith("GUI/", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("/GUI/", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("TMP_", StringComparison.OrdinalIgnoreCase)
+                || shader.Contains("Canvas", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

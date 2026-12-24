@@ -70,6 +70,21 @@ public sealed class Scene3DFlatLbvh
     private int[] _lodGroupIndices = Array.Empty<int>();
     private uint[] _lodMasks = Array.Empty<uint>();
 
+    // Lazily populated topology and mapping tables for incremental bottom-up refit.
+    private int[] _nodeParents = Array.Empty<int>();
+    private int[] _slotToLeaf = Array.Empty<int>();
+    private int[] _originalToSlot = Array.Empty<int>();
+    private int _originalToSlotLength;
+    private Dictionary<int, int>? _originalToSlotFallback;
+    private bool _refitMetadataValid;
+
+    // Reusable scratch buffers for zero-allocation batch refit.
+    private int[] _dirtySlotsScratch = Array.Empty<int>();
+    private int[] _dirtyLeafBuffer = Array.Empty<int>();
+    private int[] _dirtyInternalHeap = Array.Empty<int>();
+    private int[] _dirtyNodeMarks = Array.Empty<int>();
+    private int _dirtyMarkStamp;
+
     public int NodeCount => _nodeCount;
     public int ItemCount => _itemCount;
     public int NonStandardItemCount => _nonStandardSlots.Length;
@@ -175,6 +190,9 @@ public sealed class Scene3DFlatLbvh
         _lodMasks = lodMasks ?? Array.Empty<uint>();
         _itemCount = count;
         _nodeCount = 0;
+        _refitMetadataValid = false;
+        _originalToSlotLength = 0;
+        _originalToSlotFallback = null;
 
         if (count <= 0)
         {
@@ -286,6 +304,380 @@ public sealed class Scene3DFlatLbvh
         }
     }
 
+    /// <summary>
+    /// Creates a copy of this LBVH with private mutable SoA bounds and flags arrays so incremental
+    /// refit updates never mutate the source snapshot's shared backing arrays.
+    /// </summary>
+    public Scene3DFlatLbvh CloneWithPrivateBounds()
+    {
+        var copy = new Scene3DFlatLbvh
+        {
+            _nodeCount = _nodeCount,
+            _itemCount = _itemCount,
+            _refitMetadataValid = _refitMetadataValid,
+            _originalToSlotLength = _originalToSlotLength,
+            _lodGroupIndices = _lodGroupIndices,
+            _lodMasks = _lodMasks
+        };
+
+        if (_nodeCount > 0)
+        {
+            copy._nodes = new Scene3DLbvhNode[_nodeCount];
+            Array.Copy(_nodes, copy._nodes, _nodeCount);
+            if (_refitMetadataValid && _nodeParents.Length >= _nodeCount)
+            {
+                copy._nodeParents = new int[_nodeCount];
+                Array.Copy(_nodeParents, copy._nodeParents, _nodeCount);
+            }
+        }
+
+        if (_orderedSlots.Length > 0)
+        {
+            copy._orderedSlots = new int[_orderedSlots.Length];
+            Array.Copy(_orderedSlots, copy._orderedSlots, _orderedSlots.Length);
+        }
+
+        if (_nonStandardSlots.Length > 0)
+        {
+            copy._nonStandardSlots = new int[_nonStandardSlots.Length];
+            Array.Copy(_nonStandardSlots, copy._nonStandardSlots, _nonStandardSlots.Length);
+        }
+
+        if (_itemCount > 0)
+        {
+            copy._minX = new float[_itemCount];
+            copy._minY = new float[_itemCount];
+            copy._minZ = new float[_itemCount];
+            copy._maxX = new float[_itemCount];
+            copy._maxY = new float[_itemCount];
+            copy._maxZ = new float[_itemCount];
+            copy._flags = new uint[_itemCount];
+            copy._originalIndices = new int[_itemCount];
+            Array.Copy(_minX, copy._minX, _itemCount);
+            Array.Copy(_minY, copy._minY, _itemCount);
+            Array.Copy(_minZ, copy._minZ, _itemCount);
+            Array.Copy(_maxX, copy._maxX, _itemCount);
+            Array.Copy(_maxY, copy._maxY, _itemCount);
+            Array.Copy(_maxZ, copy._maxZ, _itemCount);
+            Array.Copy(_flags, copy._flags, _itemCount);
+            Array.Copy(_originalIndices, copy._originalIndices, _itemCount);
+
+            if (_refitMetadataValid && _slotToLeaf.Length >= _itemCount)
+            {
+                copy._slotToLeaf = new int[_itemCount];
+                Array.Copy(_slotToLeaf, copy._slotToLeaf, _itemCount);
+            }
+        }
+
+        if (_refitMetadataValid && _originalToSlotLength > 0 && _originalToSlot.Length >= _originalToSlotLength)
+        {
+            copy._originalToSlot = new int[_originalToSlotLength];
+            Array.Copy(_originalToSlot, copy._originalToSlot, _originalToSlotLength);
+        }
+
+        if (_refitMetadataValid && _originalToSlotFallback != null)
+        {
+            copy._originalToSlotFallback = new Dictionary<int, int>(_originalToSlotFallback);
+        }
+
+        return copy;
+    }
+
+    private void EnsureRefitMetadata()
+    {
+        if (_refitMetadataValid)
+        {
+            return;
+        }
+
+        if (_nodeParents.Length < _nodeCount)
+        {
+            _nodeParents = new int[_nodeCount];
+        }
+        _nodeParents[0] = -1;
+        for (int n = 0; n < _nodeCount; n++)
+        {
+            ref readonly var node = ref _nodes[n];
+            if (node.Count == 0)
+            {
+                _nodeParents[n + 1] = n;
+                _nodeParents[node.FirstOrRight] = n;
+            }
+        }
+
+        if (_slotToLeaf.Length < _itemCount)
+        {
+            _slotToLeaf = new int[_itemCount];
+        }
+        Array.Fill(_slotToLeaf, -1, 0, _itemCount);
+        for (int n = 0; n < _nodeCount; n++)
+        {
+            ref readonly var node = ref _nodes[n];
+            if (node.Count > 0)
+            {
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    _slotToLeaf[_orderedSlots[i]] = n;
+                }
+            }
+        }
+
+        int minOrig = int.MaxValue;
+        int maxOrig = int.MinValue;
+        for (int s = 0; s < _itemCount; s++)
+        {
+            int orig = _originalIndices[s];
+            if (orig < minOrig) minOrig = orig;
+            if (orig > maxOrig) maxOrig = orig;
+        }
+
+        if (minOrig >= 0 && (long)maxOrig < (long)_itemCount * 2L + 64L)
+        {
+            int mapLen = maxOrig + 1;
+            if (_originalToSlot.Length < mapLen)
+            {
+                _originalToSlot = new int[mapLen];
+            }
+            Array.Fill(_originalToSlot, -1, 0, mapLen);
+            for (int s = 0; s < _itemCount; s++)
+            {
+                _originalToSlot[_originalIndices[s]] = s;
+            }
+            _originalToSlotLength = mapLen;
+            _originalToSlotFallback = null;
+        }
+        else
+        {
+            _originalToSlotLength = 0;
+            var fallback = _originalToSlotFallback ?? new Dictionary<int, int>(_itemCount);
+            fallback.Clear();
+            for (int s = 0; s < _itemCount; s++)
+            {
+                fallback[_originalIndices[s]] = s;
+            }
+            _originalToSlotFallback = fallback;
+        }
+
+        _refitMetadataValid = true;
+    }
+
+    /// <summary>
+    /// Refits a single mapped item's bounds and propagates updated AABBs bottom-up without rebuilding
+    /// Morton codes or sorting. Returns <c>false</c> when the tree is empty, unmapped, or the item
+    /// transitions between standard finite and non-standard bounds.
+    /// </summary>
+    public bool RefitSlot(int originalIndex, Vector3 newMin, Vector3 newMax)
+    {
+        if (_nodeCount <= 0 || _itemCount <= 0)
+        {
+            return false;
+        }
+
+        EnsureRefitMetadata();
+        if (!TryResolveSlot(originalIndex, out int slot))
+        {
+            return false;
+        }
+
+        bool isStandard = IsStandardFiniteCentroidAabb(newMin.X, newMin.Y, newMin.Z, newMax.X, newMax.Y, newMax.Z);
+        int leafIdx = _slotToLeaf[slot];
+        bool wasStandard = leafIdx >= 0;
+        if (isStandard != wasStandard)
+        {
+            return false;
+        }
+
+        if (_minX[slot] == newMin.X && _minY[slot] == newMin.Y && _minZ[slot] == newMin.Z
+            && _maxX[slot] == newMax.X && _maxY[slot] == newMax.Y && _maxZ[slot] == newMax.Z)
+        {
+            return true;
+        }
+
+        _minX[slot] = newMin.X;
+        _minY[slot] = newMin.Y;
+        _minZ[slot] = newMin.Z;
+        _maxX[slot] = newMax.X;
+        _maxY[slot] = newMax.Y;
+        _maxZ[slot] = newMax.Z;
+
+        if (!wasStandard)
+        {
+            return true;
+        }
+
+        if (!RecomputeLeafBounds(leafIdx))
+        {
+            return true;
+        }
+
+        int parent = _nodeParents[leafIdx];
+        while (parent >= 0)
+        {
+            if (!RecomputeInternalBounds(parent))
+            {
+                break;
+            }
+            parent = _nodeParents[parent];
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically validates and refits a batch of dirty items using reusable scratch buffers and
+    /// deduplicated bottom-up propagation. Returns <c>false</c> (without mutating the tree) if the
+    /// tree is empty, any span is too short, any index is unmapped, or any item transitions between
+    /// standard finite and non-standard bounds.
+    /// </summary>
+    public bool RefitDirtySlots(
+        ReadOnlySpan<int> dirtyOriginalIndices,
+        ReadOnlySpan<Vector3> newMins,
+        ReadOnlySpan<Vector3> newMaxs)
+    {
+        int dirtyCount = dirtyOriginalIndices.Length;
+        if (newMins.Length < dirtyCount || newMaxs.Length < dirtyCount)
+        {
+            return false;
+        }
+
+        if (_nodeCount <= 0 || _itemCount <= 0)
+        {
+            return false;
+        }
+
+        EnsureRefitMetadata();
+
+        if (dirtyCount == 0)
+        {
+            return true;
+        }
+
+        if (dirtyCount == 1)
+        {
+            return RefitSlot(dirtyOriginalIndices[0], newMins[0], newMaxs[0]);
+        }
+
+        if (_dirtySlotsScratch.Length < dirtyCount)
+        {
+            _dirtySlotsScratch = new int[Math.Max(dirtyCount, Math.Max(64, _dirtySlotsScratch.Length * 2))];
+        }
+
+        for (int i = 0; i < dirtyCount; i++)
+        {
+            if (!TryResolveSlot(dirtyOriginalIndices[i], out int slot))
+            {
+                return false;
+            }
+
+            var mn = newMins[i];
+            var mx = newMaxs[i];
+            bool isStandard = IsStandardFiniteCentroidAabb(mn.X, mn.Y, mn.Z, mx.X, mx.Y, mx.Z);
+            bool wasStandard = _slotToLeaf[slot] >= 0;
+            if (isStandard != wasStandard)
+            {
+                return false;
+            }
+
+            _dirtySlotsScratch[i] = slot;
+        }
+
+        if (_dirtyNodeMarks.Length < _nodeCount)
+        {
+            _dirtyNodeMarks = new int[_nodeCount];
+            _dirtyMarkStamp = 0;
+        }
+
+        int stamp = AdvanceDirtyMarkStamp();
+        int touchedLeafCount = 0;
+
+        for (int i = 0; i < dirtyCount; i++)
+        {
+            int slot = _dirtySlotsScratch[i];
+            var mn = newMins[i];
+            var mx = newMaxs[i];
+            if (_minX[slot] == mn.X && _minY[slot] == mn.Y && _minZ[slot] == mn.Z
+                && _maxX[slot] == mx.X && _maxY[slot] == mx.Y && _maxZ[slot] == mx.Z)
+            {
+                continue;
+            }
+
+            _minX[slot] = mn.X;
+            _minY[slot] = mn.Y;
+            _minZ[slot] = mn.Z;
+            _maxX[slot] = mx.X;
+            _maxY[slot] = mx.Y;
+            _maxZ[slot] = mx.Z;
+
+            int leafIdx = _slotToLeaf[slot];
+            if (leafIdx >= 0 && _dirtyNodeMarks[leafIdx] != stamp)
+            {
+                _dirtyNodeMarks[leafIdx] = stamp;
+                if (touchedLeafCount >= _dirtyLeafBuffer.Length)
+                {
+                    Array.Resize(ref _dirtyLeafBuffer, Math.Max(64, _dirtyLeafBuffer.Length * 2));
+                }
+                _dirtyLeafBuffer[touchedLeafCount++] = leafIdx;
+            }
+        }
+
+        if (touchedLeafCount == 0)
+        {
+            return true;
+        }
+
+        if (touchedLeafCount == 1)
+        {
+            int onlyLeaf = _dirtyLeafBuffer[0];
+            if (RecomputeLeafBounds(onlyLeaf))
+            {
+                int parent = _nodeParents[onlyLeaf];
+                while (parent >= 0 && RecomputeInternalBounds(parent))
+                {
+                    parent = _nodeParents[parent];
+                }
+            }
+            return true;
+        }
+
+        int heapCount = 0;
+        for (int i = 0; i < touchedLeafCount; i++)
+        {
+            int leafIdx = _dirtyLeafBuffer[i];
+            if (!RecomputeLeafBounds(leafIdx))
+            {
+                continue;
+            }
+
+            int parent = _nodeParents[leafIdx];
+            if (parent >= 0 && _dirtyNodeMarks[parent] != stamp)
+            {
+                _dirtyNodeMarks[parent] = stamp;
+                PushMaxHeap(parent, ref heapCount);
+            }
+        }
+
+        // Pre-order DFS guarantees parentIndex < childIndex, so popping the largest node index
+        // ensures both children are recomputed before their parent is ever visited.
+        while (heapCount > 0)
+        {
+            int nodeIdx = PopMaxHeap(ref heapCount);
+            if (!RecomputeInternalBounds(nodeIdx))
+            {
+                continue;
+            }
+
+            int parent = _nodeParents[nodeIdx];
+            if (parent >= 0 && _dirtyNodeMarks[parent] != stamp)
+            {
+                _dirtyNodeMarks[parent] = stamp;
+                PushMaxHeap(parent, ref heapCount);
+            }
+        }
+
+        return true;
+    }
+
     private int BuildNodeRecursive(uint[] mortonCodes, int first, int count, int leafSize)
     {
         int nodeIdx = _nodeCount++;
@@ -352,6 +744,167 @@ public sealed class Scene3DFlatLbvh
             Count = 0
         };
         return nodeIdx;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryResolveSlot(int originalIndex, out int slot)
+    {
+        if (_originalToSlotFallback != null)
+        {
+            return _originalToSlotFallback.TryGetValue(originalIndex, out slot);
+        }
+
+        if ((uint)originalIndex < (uint)_originalToSlotLength)
+        {
+            slot = _originalToSlot[originalIndex];
+            return slot >= 0;
+        }
+
+        slot = -1;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsStandardFiniteCentroidAabb(float minX, float minY, float minZ, float maxX, float maxY, float maxZ)
+    {
+        if (!IsStandardFiniteAabb(minX, minY, minZ, maxX, maxY, maxZ))
+        {
+            return false;
+        }
+
+        return float.IsFinite((minX + maxX) * 0.5f)
+            && float.IsFinite((minY + maxY) * 0.5f)
+            && float.IsFinite((minZ + maxZ) * 0.5f);
+    }
+
+    private bool RecomputeLeafBounds(int nodeIdx)
+    {
+        ref var node = ref _nodes[nodeIdx];
+        int first = node.FirstOrRight;
+        int end = first + node.Count;
+        float mnX = float.PositiveInfinity, mnY = float.PositiveInfinity, mnZ = float.PositiveInfinity;
+        float mxX = float.NegativeInfinity, mxY = float.NegativeInfinity, mxZ = float.NegativeInfinity;
+        for (int i = first; i < end; i++)
+        {
+            int slot = _orderedSlots[i];
+            float x0 = _minX[slot];
+            float y0 = _minY[slot];
+            float z0 = _minZ[slot];
+            float x1 = _maxX[slot];
+            float y1 = _maxY[slot];
+            float z1 = _maxZ[slot];
+            if (x0 < mnX) mnX = x0;
+            if (y0 < mnY) mnY = y0;
+            if (z0 < mnZ) mnZ = z0;
+            if (x1 > mxX) mxX = x1;
+            if (y1 > mxY) mxY = y1;
+            if (z1 > mxZ) mxZ = z1;
+        }
+
+        if (node.MinX == mnX && node.MinY == mnY && node.MinZ == mnZ
+            && node.MaxX == mxX && node.MaxY == mxY && node.MaxZ == mxZ)
+        {
+            return false;
+        }
+
+        node.MinX = mnX;
+        node.MinY = mnY;
+        node.MinZ = mnZ;
+        node.MaxX = mxX;
+        node.MaxY = mxY;
+        node.MaxZ = mxZ;
+        return true;
+    }
+
+    private bool RecomputeInternalBounds(int nodeIdx)
+    {
+        ref var node = ref _nodes[nodeIdx];
+        ref readonly var left = ref _nodes[nodeIdx + 1];
+        ref readonly var right = ref _nodes[node.FirstOrRight];
+        float mnX = left.MinX < right.MinX ? left.MinX : right.MinX;
+        float mnY = left.MinY < right.MinY ? left.MinY : right.MinY;
+        float mnZ = left.MinZ < right.MinZ ? left.MinZ : right.MinZ;
+        float mxX = left.MaxX > right.MaxX ? left.MaxX : right.MaxX;
+        float mxY = left.MaxY > right.MaxY ? left.MaxY : right.MaxY;
+        float mxZ = left.MaxZ > right.MaxZ ? left.MaxZ : right.MaxZ;
+
+        if (node.MinX == mnX && node.MinY == mnY && node.MinZ == mnZ
+            && node.MaxX == mxX && node.MaxY == mxY && node.MaxZ == mxZ)
+        {
+            return false;
+        }
+
+        node.MinX = mnX;
+        node.MinY = mnY;
+        node.MinZ = mnZ;
+        node.MaxX = mxX;
+        node.MaxY = mxY;
+        node.MaxZ = mxZ;
+        return true;
+    }
+
+    private int AdvanceDirtyMarkStamp()
+    {
+        _dirtyMarkStamp++;
+        if (_dirtyMarkStamp == int.MaxValue)
+        {
+            _dirtyNodeMarks.AsSpan().Clear();
+            _dirtyMarkStamp = 1;
+        }
+        return _dirtyMarkStamp;
+    }
+
+    private void PushMaxHeap(int value, ref int count)
+    {
+        if (count >= _dirtyInternalHeap.Length)
+        {
+            Array.Resize(ref _dirtyInternalHeap, Math.Max(64, _dirtyInternalHeap.Length * 2));
+        }
+
+        var heap = _dirtyInternalHeap;
+        int i = count++;
+        while (i > 0)
+        {
+            int parent = (i - 1) >> 1;
+            if (heap[parent] >= value)
+            {
+                break;
+            }
+            heap[i] = heap[parent];
+            i = parent;
+        }
+        heap[i] = value;
+    }
+
+    private int PopMaxHeap(ref int count)
+    {
+        var heap = _dirtyInternalHeap;
+        int max = heap[0];
+        int last = heap[--count];
+        if (count == 0)
+        {
+            return max;
+        }
+
+        int i = 0;
+        int half = count >> 1;
+        while (i < half)
+        {
+            int child = (i << 1) + 1;
+            int right = child + 1;
+            if (right < count && heap[right] > heap[child])
+            {
+                child = right;
+            }
+            if (last >= heap[child])
+            {
+                break;
+            }
+            heap[i] = heap[child];
+            i = child;
+        }
+        heap[i] = last;
+        return max;
     }
 
     /// <summary>
@@ -1009,6 +1562,148 @@ public sealed class Scene3DFlatLbvh
         }
     }
 
+    internal void QueryFrustumSlots(
+        in ViewFrustum frustum,
+        List<int> outSlots,
+        bool includeRenderers = true,
+        bool includeColliders = true,
+        bool includeTriggers = true,
+        bool includeShadowsOnly = false,
+        ulong visibleLayerMask = ulong.MaxValue,
+        ReadOnlySpan<uint> activeLodMasks = default)
+    {
+        ArgumentNullException.ThrowIfNull(outSlots);
+
+        var p0 = frustum.Left;
+        var p1 = frustum.Right;
+        var p2 = frustum.Bottom;
+        var p3 = frustum.Top;
+        var p4 = frustum.Near;
+        var p5 = frustum.Far;
+        bool filterLod = !activeLodMasks.IsEmpty && _lodGroupIndices.Length > 0;
+
+        if (_nodeCount > 0)
+        {
+            Span<int> stack = stackalloc int[128];
+            int[]? pooledStack = null;
+            int sp = 0;
+            stack[sp++] = 0;
+
+            var nodes = _nodes;
+            var ordered = _orderedSlots;
+            var minXArr = _minX;
+            var minYArr = _minY;
+            var minZArr = _minZ;
+            var maxXArr = _maxX;
+            var maxYArr = _maxY;
+            var maxZArr = _maxZ;
+            var flagsArr = _flags;
+
+            try
+            {
+                while (sp > 0)
+                {
+                    int entry = stack[--sp];
+                    bool fullyInside = entry < 0;
+                    int nodeIdx = entry & 0x7FFFFFFF;
+                    ref readonly var node = ref nodes[nodeIdx];
+
+                    if (!fullyInside)
+                    {
+                        int classify = ClassifyAabbFrustum(
+                            node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                            p0, p1, p2, p3, p4, p5);
+                        if (classify < 0)
+                        {
+                            continue;
+                        }
+                        fullyInside = classify > 0;
+                    }
+
+                    if (node.Count > 0)
+                    {
+                        int end = node.FirstOrRight + node.Count;
+                        if (fullyInside)
+                        {
+                            for (int i = node.FirstOrRight; i < end; i++)
+                            {
+                                int slot = ordered[i];
+                                if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask)
+                                    && (!filterLod || MatchesLodFilter(slot, activeLodMasks)))
+                                {
+                                    outSlots.Add(slot);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int i = node.FirstOrRight; i < end; i++)
+                            {
+                                int slot = ordered[i];
+                                if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                                {
+                                    continue;
+                                }
+                                if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                                {
+                                    continue;
+                                }
+
+                                if (IntersectsFrustumScalar(
+                                    minXArr[slot], minYArr[slot], minZArr[slot], maxXArr[slot], maxYArr[slot], maxZArr[slot],
+                                    p0, p1, p2, p3, p4, p5))
+                                {
+                                    outSlots.Add(slot);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            pooledStack = GrowTraversalStack(stack, sp, pooledStack);
+                            stack = pooledStack;
+                        }
+                        int insideBit = fullyInside ? int.MinValue : 0;
+                        stack[sp++] = node.FirstOrRight | insideBit;
+                        stack[sp++] = (nodeIdx + 1) | insideBit;
+                    }
+                }
+            }
+            finally
+            {
+                if (pooledStack != null)
+                {
+                    ArrayPool<int>.Shared.Return(pooledStack, clearArray: false);
+                }
+            }
+        }
+
+        if (_nonStandardSlots.Length > 0)
+        {
+            for (int i = 0; i < _nonStandardSlots.Length; i++)
+            {
+                int slot = _nonStandardSlots[i];
+                if (!MatchesFrustumQueryFilter(_flags[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                {
+                    continue;
+                }
+                if (filterLod && !MatchesLodFilter(slot, activeLodMasks))
+                {
+                    continue;
+                }
+
+                if (frustum.IntersectsAabb(
+                    new Vector3(_minX[slot], _minY[slot], _minZ[slot]),
+                    new Vector3(_maxX[slot], _maxY[slot], _maxZ[slot])))
+                {
+                    outSlots.Add(slot);
+                }
+            }
+        }
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static int[] GrowTraversalStack(ReadOnlySpan<int> current, int count, int[]? previousPooled)
     {
@@ -1071,16 +1766,20 @@ public sealed class Scene3DFlatLbvh
         bool includeShadowsOnly,
         ulong visibleLayerMask)
     {
+        if ((flags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0 && !includeShadowsOnly)
+        {
+            return false;
+        }
+
         bool isCollider = (flags & Scene3DCullingAccelerator.FlagIsCollider) != 0;
         if (isCollider)
         {
             if (!includeColliders) return false;
             if ((flags & Scene3DCullingAccelerator.FlagIsTrigger) != 0 && !includeTriggers) return false;
         }
-        else
+        else if (!includeRenderers)
         {
-            if (!includeRenderers) return false;
-            if ((flags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0 && !includeShadowsOnly) return false;
+            return false;
         }
 
         if (visibleLayerMask != ulong.MaxValue)
@@ -1463,9 +2162,22 @@ public sealed class Scene3DCullingAccelerator
     private readonly int _inactiveColliderTotalCount;
     private readonly int _uniqueMeshCount;
 
+    internal sealed class RendererTelemetryCounts
+    {
+        public int ActiveNonShadowsTotal;
+        public int ActiveShadowsOnlyTotal;
+        public int TotalNonShadowsTotal;
+        public int TotalShadowsOnlyTotal;
+        public int[] ActiveNonShadowsByMesh = Array.Empty<int>();
+        public int[] ActiveShadowsOnlyByMesh = Array.Empty<int>();
+        public int[] TotalNonShadowsByMesh = Array.Empty<int>();
+        public int[] TotalShadowsOnlyByMesh = Array.Empty<int>();
+    }
+
     // Lazy O(1) lookup indexes (zero cost when unused)
     private Dictionary<long, int[]>? _slotsByGameObjectPathId;
     private Dictionary<int, int>? _slotByLogicalItemIndex;
+    private RendererTelemetryCounts? _rendererTelemetryCounts;
     private Scene3DFlatLbvh? _activeLbvh;
     private Scene3DFlatLbvh? _fullLbvh;
 
@@ -2341,6 +3053,97 @@ public sealed class Scene3DCullingAccelerator
     }
 
     /// <summary>
+    /// Creates a refittable clone of the active or full LBVH with private mutable bounds arrays so
+    /// dynamic override updates can refit incrementally without mutating snapshot baseline arrays.
+    /// </summary>
+    public Scene3DFlatLbvh CreateRefittableLbvh(bool includeInactive = false)
+        => GetOrBuildLbvh(includeInactive).CloneWithPrivateBounds();
+
+    /// <summary>
+    /// Incrementally refits only changed, newly added, or cleared dynamic override bounds inside
+    /// <paramref name="targetLbvh"/>, restoring baseline snapshot bounds when an override is removed.
+    /// Returns <c>false</c> when a rebuild is required (empty tree or standard/non-standard transition).
+    /// </summary>
+    public bool TryRefitDynamicOverrides(
+        Scene3DFlatLbvh targetLbvh,
+        Dictionary<int, (Vector3 Min, Vector3 Max)> previousAppliedBounds,
+        IReadOnlyDictionary<int, Scene3DCullingDynamicOverride> currentOverrides,
+        List<int> dirtyOriginalIndicesScratch,
+        List<Vector3> dirtyMinsScratch,
+        List<Vector3> dirtyMaxsScratch)
+    {
+        ArgumentNullException.ThrowIfNull(targetLbvh);
+        ArgumentNullException.ThrowIfNull(previousAppliedBounds);
+        ArgumentNullException.ThrowIfNull(currentOverrides);
+        ArgumentNullException.ThrowIfNull(dirtyOriginalIndicesScratch);
+        ArgumentNullException.ThrowIfNull(dirtyMinsScratch);
+        ArgumentNullException.ThrowIfNull(dirtyMaxsScratch);
+
+        dirtyOriginalIndicesScratch.Clear();
+        dirtyMinsScratch.Clear();
+        dirtyMaxsScratch.Clear();
+
+        var slotMap = EnsureLogicalIndexMap();
+
+        foreach (var prev in previousAppliedBounds)
+        {
+            if (currentOverrides.ContainsKey(prev.Key))
+            {
+                continue;
+            }
+            if (!slotMap.TryGetValue(prev.Key, out int slot))
+            {
+                continue;
+            }
+            dirtyOriginalIndicesScratch.Add(_originalItemIndex[slot]);
+            dirtyMinsScratch.Add(new Vector3(_minX[slot], _minY[slot], _minZ[slot]));
+            dirtyMaxsScratch.Add(new Vector3(_maxX[slot], _maxY[slot], _maxZ[slot]));
+        }
+
+        foreach (var kvp in currentOverrides)
+        {
+            if (!slotMap.TryGetValue(kvp.Key, out int slot))
+            {
+                continue;
+            }
+            var ov = kvp.Value;
+            if (previousAppliedBounds.TryGetValue(kvp.Key, out var prevBounds)
+                && prevBounds.Min == ov.WorldMin
+                && prevBounds.Max == ov.WorldMax)
+            {
+                continue;
+            }
+            dirtyOriginalIndicesScratch.Add(_originalItemIndex[slot]);
+            dirtyMinsScratch.Add(ov.WorldMin);
+            dirtyMaxsScratch.Add(ov.WorldMax);
+        }
+
+        if (dirtyOriginalIndicesScratch.Count == 0)
+        {
+            return targetLbvh.NodeCount > 0;
+        }
+
+        bool refitted = targetLbvh.RefitDirtySlots(
+            CollectionsMarshal.AsSpan(dirtyOriginalIndicesScratch),
+            CollectionsMarshal.AsSpan(dirtyMinsScratch),
+            CollectionsMarshal.AsSpan(dirtyMaxsScratch));
+        if (!refitted)
+        {
+            return false;
+        }
+
+        previousAppliedBounds.Clear();
+        foreach (var kvp in currentOverrides)
+        {
+            if (slotMap.ContainsKey(kvp.Key))
+            {
+                previousAppliedBounds[kvp.Key] = (kvp.Value.WorldMin, kvp.Value.WorldMax);
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
     /// Zero-alloc LBVH orthographic-box shadow caster query (returning original snapshot item indices
     /// and tight <paramref name="maxCasterZ"/> along <paramref name="lightForward"/> in a single traversal).
     /// Coordinates are in snapshot right-handed world space.
@@ -2589,8 +3392,7 @@ public sealed class Scene3DCullingAccelerator
                 {
                     int slot = i + BitOperations.TrailingZeroCount(failMask);
                     uint flags = flagsArr[slot];
-                    if ((flags & (FlagIsCollider | FlagCastShadows)) == FlagCastShadows
-                        && ((flags & FlagIsShadowsOnly) != 0 || (flags & FlagIsAlphaBlend) == 0))
+                    if ((flags & (FlagIsCollider | FlagCastShadows)) == FlagCastShadows)
                     {
                         failedShadowSlots[failedShadowCount++] = slot;
                         if (slot < activeCount) activeFailedShadowCount = failedShadowCount;
@@ -2649,8 +3451,7 @@ public sealed class Scene3DCullingAccelerator
                 {
                     int slot = i + BitOperations.TrailingZeroCount(failMask);
                     uint flags = flagsArr[slot];
-                    if ((flags & (FlagIsCollider | FlagCastShadows)) == FlagCastShadows
-                        && ((flags & FlagIsShadowsOnly) != 0 || (flags & FlagIsAlphaBlend) == 0))
+                    if ((flags & (FlagIsCollider | FlagCastShadows)) == FlagCastShadows)
                     {
                         failedShadowSlots[failedShadowCount++] = slot;
                         if (slot < activeCount) activeFailedShadowCount = failedShadowCount;
@@ -2675,8 +3476,7 @@ public sealed class Scene3DCullingAccelerator
                 else
                 {
                     uint flags = flagsArr[slot];
-                    if ((flags & (FlagIsCollider | FlagCastShadows)) == FlagCastShadows
-                        && ((flags & FlagIsShadowsOnly) != 0 || (flags & FlagIsAlphaBlend) == 0))
+                    if ((flags & (FlagIsCollider | FlagCastShadows)) == FlagCastShadows)
                     {
                         failedShadowSlots[failedShadowCount++] = slot;
                         if (slot < activeCount) activeFailedShadowCount = failedShadowCount;
@@ -3035,5 +3835,60 @@ public sealed class Scene3DCullingAccelerator
         }
 
         return Interlocked.CompareExchange(ref _slotByLogicalItemIndex, built, null) ?? built;
+    }
+
+    internal RendererTelemetryCounts GetOrBuildRendererTelemetryCounts()
+    {
+        var existing = Volatile.Read(ref _rendererTelemetryCounts);
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        var built = new RendererTelemetryCounts();
+        if (_uniqueMeshCount > 0)
+        {
+            built.ActiveNonShadowsByMesh = new int[_uniqueMeshCount];
+            built.ActiveShadowsOnlyByMesh = new int[_uniqueMeshCount];
+            built.TotalNonShadowsByMesh = new int[_uniqueMeshCount];
+            built.TotalShadowsOnlyByMesh = new int[_uniqueMeshCount];
+        }
+
+        for (int slot = 0; slot < _totalCount; slot++)
+        {
+            uint flags = _packedFlagsAndLayer[slot];
+            if ((flags & FlagIsCollider) != 0)
+            {
+                continue;
+            }
+
+            bool isActive = slot < _activeCount;
+            bool isShadowsOnly = (flags & FlagIsShadowsOnly) != 0;
+            int meshIdx = _meshIndex[slot];
+            bool hasValidMesh = (uint)meshIdx < (uint)_uniqueMeshCount;
+
+            if (isShadowsOnly)
+            {
+                built.TotalShadowsOnlyTotal++;
+                if (isActive) built.ActiveShadowsOnlyTotal++;
+                if (hasValidMesh)
+                {
+                    built.TotalShadowsOnlyByMesh[meshIdx]++;
+                    if (isActive) built.ActiveShadowsOnlyByMesh[meshIdx]++;
+                }
+            }
+            else
+            {
+                built.TotalNonShadowsTotal++;
+                if (isActive) built.ActiveNonShadowsTotal++;
+                if (hasValidMesh)
+                {
+                    built.TotalNonShadowsByMesh[meshIdx]++;
+                    if (isActive) built.ActiveNonShadowsByMesh[meshIdx]++;
+                }
+            }
+        }
+
+        return Interlocked.CompareExchange(ref _rendererTelemetryCounts, built, null) ?? built;
     }
 }

@@ -48,6 +48,38 @@ internal sealed class SceneGlDrawPass
     private int uniformScenePbrFillLightColor;
     private int uniformScenePbrAmbientColor;
 
+    // Per-program uniform state caches (program uniforms persist across frames in OpenGL).
+    private bool _basicUniformsValid;
+    private bool _basicSamplerInitialized;
+    private Matrix4 _basicView;
+    private Matrix4 _basicProj;
+    private System.Numerics.Vector3 _basicCamPos;
+    private int _basicHasTex = -1;
+    private int _basicAlphaTest = -1;
+
+    private bool _pbrUniformsValid;
+    private bool _pbrSamplersInitialized;
+    private Matrix4 _pbrView;
+    private Matrix4 _pbrProj;
+    private System.Numerics.Vector3 _pbrCamPos;
+    private int _pbrDisplayMode = -1;
+    private int _pbrMeshDebugMode = -1;
+    private System.Numerics.Vector3 _pbrKeyLightDir;
+    private System.Numerics.Vector3 _pbrKeyLightColor;
+    private System.Numerics.Vector3 _pbrFillLightDir;
+    private System.Numerics.Vector3 _pbrFillLightColor;
+    private System.Numerics.Vector3 _pbrAmbientColor;
+    private int _pbrHasTex = -1;
+    private int _pbrAlphaTest = -1;
+    private int _pbrHasNormal = -1;
+    private int _pbrNormalScaleQ = -1;
+    private int _pbrHasMask = -1;
+    private int _pbrMaskKind = -1;
+    private int _pbrHasEmission = -1;
+    private int _pbrDoubleSided = -1;
+    private int _pbrToon = -1;
+    private int _pbrShadingMode = -1;
+
     internal bool PbrAttempted => scenePbrShaderCompileAttempted;
     internal int PbrProgram => pgmScenePbrInstancedID;
     internal int BasicProgram => pgmSceneInstancedID;
@@ -59,6 +91,7 @@ internal sealed class SceneGlDrawPass
             GL.DeleteProgram(pgmSceneInstancedID);
         }
         pgmSceneInstancedID = program;
+        ResetBasicUniformCache();
         uniformViewMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "viewMatrix");
         uniformProjMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "projMatrix");
         uniformSceneInstancedMainTex = GL.GetUniformLocation(pgmSceneInstancedID, "uMainTex");
@@ -72,12 +105,15 @@ internal sealed class SceneGlDrawPass
         pgmSceneInstancedID = 0;
         pgmScenePbrInstancedID = 0;
         scenePbrShaderCompileAttempted = false;
+        ResetBasicUniformCache();
+        ResetPbrUniformCache();
     }
 
     internal void ReleaseBasic()
     {
         if (pgmSceneInstancedID != 0) GL.DeleteProgram(pgmSceneInstancedID);
         pgmSceneInstancedID = 0;
+        ResetBasicUniformCache();
     }
 
     internal void ReleasePbr()
@@ -85,6 +121,33 @@ internal sealed class SceneGlDrawPass
         if (pgmScenePbrInstancedID != 0) GL.DeleteProgram(pgmScenePbrInstancedID);
         pgmScenePbrInstancedID = 0;
         scenePbrShaderCompileAttempted = false;
+        ResetPbrUniformCache();
+    }
+
+    private void ResetBasicUniformCache()
+    {
+        _basicUniformsValid = false;
+        _basicSamplerInitialized = false;
+        _basicHasTex = -1;
+        _basicAlphaTest = -1;
+    }
+
+    private void ResetPbrUniformCache()
+    {
+        _pbrUniformsValid = false;
+        _pbrSamplersInitialized = false;
+        _pbrDisplayMode = -1;
+        _pbrMeshDebugMode = -1;
+        _pbrHasTex = -1;
+        _pbrAlphaTest = -1;
+        _pbrHasNormal = -1;
+        _pbrNormalScaleQ = -1;
+        _pbrHasMask = -1;
+        _pbrMaskKind = -1;
+        _pbrHasEmission = -1;
+        _pbrDoubleSided = -1;
+        _pbrToon = -1;
+        _pbrShadingMode = -1;
     }
 
     internal void EnsurePbr(bool isGles)
@@ -105,6 +168,7 @@ internal sealed class SceneGlDrawPass
                 vsScenePbrInstancedSource,
                 fsScenePbrInstancedSource,
                 nameof(pgmScenePbrInstancedID));
+            ResetPbrUniformCache();
             uniformViewMatrixScenePbr = GL.GetUniformLocation(pgmScenePbrInstancedID, "viewMatrix");
             uniformProjMatrixScenePbr = GL.GetUniformLocation(pgmScenePbrInstancedID, "projMatrix");
             uniformScenePbrCameraPos = GL.GetUniformLocation(pgmScenePbrInstancedID, "uCameraPos");
@@ -153,53 +217,241 @@ internal sealed class SceneGlDrawPass
         if (usePbrShader)
         {
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights, snapshot.Environment, activeCamPos);
-            GL.UniformMatrix4(uniformViewMatrixScenePbr, false, ref glView);
-            GL.UniformMatrix4(uniformProjMatrixScenePbr, false, ref glProj);
-            if (uniformScenePbrCameraPos >= 0)
+            if (!_pbrUniformsValid || _pbrView != glView)
+            {
+                GL.UniformMatrix4(uniformViewMatrixScenePbr, false, ref glView);
+                _pbrView = glView;
+            }
+            if (!_pbrUniformsValid || _pbrProj != glProj)
+            {
+                GL.UniformMatrix4(uniformProjMatrixScenePbr, false, ref glProj);
+                _pbrProj = glProj;
+            }
+            if (uniformScenePbrCameraPos >= 0 && (!_pbrUniformsValid || _pbrCamPos != activeCamPos))
             {
                 GL.Uniform3(uniformScenePbrCameraPos, activeCamPos.X, activeCamPos.Y, activeCamPos.Z);
+                _pbrCamPos = activeCamPos;
             }
-            if (uniformScenePbrBaseMap >= 0) GL.Uniform1(uniformScenePbrBaseMap, 0);
-            if (uniformScenePbrNormalMap >= 0) GL.Uniform1(uniformScenePbrNormalMap, 1);
-            if (uniformScenePbrMaskMap >= 0) GL.Uniform1(uniformScenePbrMaskMap, 2);
-            if (uniformScenePbrEmissionMap >= 0) GL.Uniform1(uniformScenePbrEmissionMap, 3);
-            if (uniformScenePbrDisplayMode >= 0) GL.Uniform1(uniformScenePbrDisplayMode, (int)primaryDisplayMode);
-            if (uniformScenePbrMeshDebugMode >= 0) GL.Uniform1(uniformScenePbrMeshDebugMode, isUnifiedSingle ? 0 : (int)debugMode);
+            if (!_pbrSamplersInitialized)
+            {
+                if (uniformScenePbrBaseMap >= 0) GL.Uniform1(uniformScenePbrBaseMap, 0);
+                if (uniformScenePbrNormalMap >= 0) GL.Uniform1(uniformScenePbrNormalMap, 1);
+                if (uniformScenePbrMaskMap >= 0) GL.Uniform1(uniformScenePbrMaskMap, 2);
+                if (uniformScenePbrEmissionMap >= 0) GL.Uniform1(uniformScenePbrEmissionMap, 3);
+                _pbrSamplersInitialized = true;
+            }
+            int desiredDisplayMode = (int)primaryDisplayMode;
+            if (uniformScenePbrDisplayMode >= 0 && desiredDisplayMode != _pbrDisplayMode)
+            {
+                GL.Uniform1(uniformScenePbrDisplayMode, desiredDisplayMode);
+                _pbrDisplayMode = desiredDisplayMode;
+            }
+            int desiredDebugMode = isUnifiedSingle ? 0 : (int)debugMode;
+            if (uniformScenePbrMeshDebugMode >= 0 && desiredDebugMode != _pbrMeshDebugMode)
+            {
+                GL.Uniform1(uniformScenePbrMeshDebugMode, desiredDebugMode);
+                _pbrMeshDebugMode = desiredDebugMode;
+            }
             if (!isUnifiedSingle && debugMode != Scene3DMeshDebugMode.None)
             {
                 GL.VertexAttrib4(3, 0f, 0f, 0f, 0f);
             }
-            if (uniformScenePbrKeyLightDir >= 0) GL.Uniform3(uniformScenePbrKeyLightDir, lighting.KeyLightDirection.X, lighting.KeyLightDirection.Y, lighting.KeyLightDirection.Z);
-            if (uniformScenePbrKeyLightColor >= 0) GL.Uniform3(uniformScenePbrKeyLightColor, lighting.KeyLightColor.X, lighting.KeyLightColor.Y, lighting.KeyLightColor.Z);
-            if (uniformScenePbrFillLightDir >= 0) GL.Uniform3(uniformScenePbrFillLightDir, lighting.FillLightDirection.X, lighting.FillLightDirection.Y, lighting.FillLightDirection.Z);
-            if (uniformScenePbrFillLightColor >= 0) GL.Uniform3(uniformScenePbrFillLightColor, lighting.FillLightColor.X, lighting.FillLightColor.Y, lighting.FillLightColor.Z);
-            if (uniformScenePbrAmbientColor >= 0) GL.Uniform3(uniformScenePbrAmbientColor, lighting.AmbientColor.X, lighting.AmbientColor.Y, lighting.AmbientColor.Z);
+            if (uniformScenePbrKeyLightDir >= 0 && (!_pbrUniformsValid || _pbrKeyLightDir != lighting.KeyLightDirection))
+            {
+                GL.Uniform3(uniformScenePbrKeyLightDir, lighting.KeyLightDirection.X, lighting.KeyLightDirection.Y, lighting.KeyLightDirection.Z);
+                _pbrKeyLightDir = lighting.KeyLightDirection;
+            }
+            if (uniformScenePbrKeyLightColor >= 0 && (!_pbrUniformsValid || _pbrKeyLightColor != lighting.KeyLightColor))
+            {
+                GL.Uniform3(uniformScenePbrKeyLightColor, lighting.KeyLightColor.X, lighting.KeyLightColor.Y, lighting.KeyLightColor.Z);
+                _pbrKeyLightColor = lighting.KeyLightColor;
+            }
+            if (uniformScenePbrFillLightDir >= 0 && (!_pbrUniformsValid || _pbrFillLightDir != lighting.FillLightDirection))
+            {
+                GL.Uniform3(uniformScenePbrFillLightDir, lighting.FillLightDirection.X, lighting.FillLightDirection.Y, lighting.FillLightDirection.Z);
+                _pbrFillLightDir = lighting.FillLightDirection;
+            }
+            if (uniformScenePbrFillLightColor >= 0 && (!_pbrUniformsValid || _pbrFillLightColor != lighting.FillLightColor))
+            {
+                GL.Uniform3(uniformScenePbrFillLightColor, lighting.FillLightColor.X, lighting.FillLightColor.Y, lighting.FillLightColor.Z);
+                _pbrFillLightColor = lighting.FillLightColor;
+            }
+            if (uniformScenePbrAmbientColor >= 0 && (!_pbrUniformsValid || _pbrAmbientColor != lighting.AmbientColor))
+            {
+                GL.Uniform3(uniformScenePbrAmbientColor, lighting.AmbientColor.X, lighting.AmbientColor.Y, lighting.AmbientColor.Z);
+                _pbrAmbientColor = lighting.AmbientColor;
+            }
+            _pbrUniformsValid = true;
         }
         else
         {
-            GL.UniformMatrix4(uniformViewMatrixSceneInstanced, false, ref glView);
-            GL.UniformMatrix4(uniformProjMatrixSceneInstanced, false, ref glProj);
-            if (uniformSceneInstancedCameraPos >= 0)
+            if (!_basicUniformsValid || _basicView != glView)
+            {
+                GL.UniformMatrix4(uniformViewMatrixSceneInstanced, false, ref glView);
+                _basicView = glView;
+            }
+            if (!_basicUniformsValid || _basicProj != glProj)
+            {
+                GL.UniformMatrix4(uniformProjMatrixSceneInstanced, false, ref glProj);
+                _basicProj = glProj;
+            }
+            if (uniformSceneInstancedCameraPos >= 0 && (!_basicUniformsValid || _basicCamPos != activeCamPos))
             {
                 GL.Uniform3(uniformSceneInstancedCameraPos, activeCamPos.X, activeCamPos.Y, activeCamPos.Z);
+                _basicCamPos = activeCamPos;
             }
-            GL.Uniform1(uniformSceneInstancedMainTex, 0);
+            if (!_basicSamplerInitialized)
+            {
+                if (uniformSceneInstancedMainTex >= 0) GL.Uniform1(uniformSceneInstancedMainTex, 0);
+                _basicSamplerInitialized = true;
+            }
+            _basicUniformsValid = true;
         }
 
+        // Context state (texture units/bindings, VAO, raster state) is shadowed per Draw call
+        // so external passes never leave stale assumptions here or observe leaked state after Draw.
+        int activeTexUnit = -1;
+        int touchedTexUnitsMask = 0;
         int boundBaseTexId = -1;
         int boundNormalTexId = -1;
         int boundMaskTexId = -1;
         int boundEmissionTexId = -1;
-        int boundHasTex = -1;
-        int boundAlphaTest = -1;
-        int boundHasNormal = -1;
-        int boundNormalScaleQ = -1;
-        int boundHasMask = -1;
-        int boundMaskKind = -1;
-        int boundHasEmission = -1;
-        int boundDoubleSided = -1;
-        int boundToon = -1;
-        int boundShadingMode = -1;
+        int boundVao = -1;
+        bool vaoDirty = false;
+        int cullFaceEnabled = -1;
+        bool cullFaceConfigured = false;
+        int depthMaskEnabled = -1;
+        int polyOffsetFillEnabled = -1;
+        int polyOffsetLineEnabled = -1;
+        float polyOffsetFactor = float.NaN;
+        float polyOffsetUnits = float.NaN;
+        int polyModeLine = -1;
+        bool needsDebugAttrVbo = !isUnifiedSingle && debugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights;
+
+        void SetActiveTextureAndBind2D(int unit, int texId)
+        {
+            if (activeTexUnit != unit)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0 + unit);
+                activeTexUnit = unit;
+            }
+            GL.BindTexture(TextureTarget.Texture2D, texId);
+            if (texId != 0)
+            {
+                touchedTexUnitsMask |= 1 << unit;
+            }
+        }
+
+        void RestoreExitState()
+        {
+            if (!isGles)
+            {
+                SetPolygonOffsetLine(false);
+            }
+            SetPolygonOffsetFill(false);
+            if (!isGles)
+            {
+                SetPolygonModeLine(false);
+            }
+            SetDepthMask(true);
+            SetCullFace(false);
+            if (touchedTexUnitsMask != 0)
+            {
+                for (int unit = 3; unit >= 0; unit--)
+                {
+                    if (((touchedTexUnitsMask >> unit) & 1) != 0)
+                    {
+                        SetActiveTextureAndBind2D(unit, 0);
+                    }
+                }
+            }
+            if (activeTexUnit != 0 && activeTexUnit != -1)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0);
+                activeTexUnit = 0;
+            }
+            if (vaoDirty)
+            {
+                GL.BindVertexArray(0);
+                vaoDirty = false;
+                boundVao = -1;
+            }
+        }
+
+        void SetDepthMask(bool enabled)
+        {
+            int state = enabled ? 1 : 0;
+            if (depthMaskEnabled != state)
+            {
+                GL.DepthMask(enabled);
+                depthMaskEnabled = state;
+            }
+        }
+
+        void SetCullFace(bool enabled)
+        {
+            int state = enabled ? 1 : 0;
+            if (cullFaceEnabled != state)
+            {
+                if (enabled)
+                {
+                    GL.Enable(EnableCap.CullFace);
+                    if (!cullFaceConfigured)
+                    {
+                        GL.CullFace(CullFaceMode.Back);
+                        GL.FrontFace(FrontFaceDirection.Ccw);
+                        cullFaceConfigured = true;
+                    }
+                }
+                else
+                {
+                    GL.Disable(EnableCap.CullFace);
+                }
+                cullFaceEnabled = state;
+            }
+        }
+
+        void SetPolygonOffsetFill(bool enabled)
+        {
+            int state = enabled ? 1 : 0;
+            if (polyOffsetFillEnabled != state)
+            {
+                if (enabled) GL.Enable(EnableCap.PolygonOffsetFill);
+                else GL.Disable(EnableCap.PolygonOffsetFill);
+                polyOffsetFillEnabled = state;
+            }
+        }
+
+        void SetPolygonOffsetLine(bool enabled)
+        {
+            int state = enabled ? 1 : 0;
+            if (polyOffsetLineEnabled != state)
+            {
+                if (enabled) GL.Enable(EnableCap.PolygonOffsetLine);
+                else GL.Disable(EnableCap.PolygonOffsetLine);
+                polyOffsetLineEnabled = state;
+            }
+        }
+
+        void SetPolygonOffset(float factor, float units)
+        {
+            if (polyOffsetFactor != factor || polyOffsetUnits != units)
+            {
+                GL.PolygonOffset(factor, units);
+                polyOffsetFactor = factor;
+                polyOffsetUnits = units;
+            }
+        }
+
+        void SetPolygonModeLine(bool lineMode)
+        {
+            int state = lineMode ? 1 : 0;
+            if (polyModeLine != state)
+            {
+                GL.PolygonMode(MaterialFace.FrontAndBack, lineMode ? PolygonMode.Line : PolygonMode.Fill);
+                polyModeLine = state;
+            }
+        }
 
         void BindBatchMaterialState(in SceneBatchKey key)
         {
@@ -226,20 +478,35 @@ internal sealed class SceneGlDrawPass
             }
             int hasTex = baseTexId != 0 ? 1 : 0;
 
-            if (hasTex != boundHasTex)
+            if (usePbrShader)
             {
-                GL.Uniform1(usePbrShader ? uniformScenePbrHasTexture : uniformSceneInstancedHasTexture, hasTex);
-                boundHasTex = hasTex;
+                if (hasTex != _pbrHasTex)
+                {
+                    GL.Uniform1(uniformScenePbrHasTexture, hasTex);
+                    _pbrHasTex = hasTex;
+                }
+                if (alphaTest != _pbrAlphaTest)
+                {
+                    GL.Uniform1(uniformScenePbrAlphaTest, alphaTest);
+                    _pbrAlphaTest = alphaTest;
+                }
             }
-            if (alphaTest != boundAlphaTest)
+            else
             {
-                GL.Uniform1(usePbrShader ? uniformScenePbrAlphaTest : uniformSceneInstancedAlphaTest, alphaTest);
-                boundAlphaTest = alphaTest;
+                if (hasTex != _basicHasTex)
+                {
+                    GL.Uniform1(uniformSceneInstancedHasTexture, hasTex);
+                    _basicHasTex = hasTex;
+                }
+                if (alphaTest != _basicAlphaTest)
+                {
+                    GL.Uniform1(uniformSceneInstancedAlphaTest, alphaTest);
+                    _basicAlphaTest = alphaTest;
+                }
             }
             if (baseTexId != 0 && baseTexId != boundBaseTexId)
             {
-                GL.ActiveTexture(TextureUnit.Texture0);
-                GL.BindTexture(TextureTarget.Texture2D, baseTexId);
+                SetActiveTextureAndBind2D(0, baseTexId);
                 boundBaseTexId = baseTexId;
             }
 
@@ -256,22 +523,21 @@ internal sealed class SceneGlDrawPass
                     : ((key.NormalTexIndex >= 0 && gpuTextures != null && key.NormalTexIndex < gpuTextures.Length) ? gpuTextures[key.NormalTexIndex] : 0))
                 : 0;
             int hasNormal = normalTexId != 0 ? 1 : 0;
-            if (hasNormal != boundHasNormal)
+            if (hasNormal != _pbrHasNormal)
             {
                 if (uniformScenePbrHasNormalMap >= 0) GL.Uniform1(uniformScenePbrHasNormalMap, hasNormal == 1 ? 1.0f : 0.0f);
-                boundHasNormal = hasNormal;
+                _pbrHasNormal = hasNormal;
             }
             if (hasNormal == 1)
             {
-                if (key.NormalScaleQuantized != boundNormalScaleQ)
+                if (key.NormalScaleQuantized != _pbrNormalScaleQ)
                 {
                     if (uniformScenePbrNormalScale >= 0) GL.Uniform1(uniformScenePbrNormalScale, key.NormalScaleQuantized * 0.01f);
-                    boundNormalScaleQ = key.NormalScaleQuantized;
+                    _pbrNormalScaleQ = key.NormalScaleQuantized;
                 }
                 if (normalTexId != boundNormalTexId)
                 {
-                    GL.ActiveTexture(TextureUnit.Texture1);
-                    GL.BindTexture(TextureTarget.Texture2D, normalTexId);
+                    SetActiveTextureAndBind2D(1, normalTexId);
                     boundNormalTexId = normalTexId;
                 }
             }
@@ -284,22 +550,21 @@ internal sealed class SceneGlDrawPass
                     : ((key.MaskTexIndex >= 0 && gpuTextures != null && key.MaskTexIndex < gpuTextures.Length) ? gpuTextures[key.MaskTexIndex] : 0))
                 : 0;
             int hasMask = maskTexId != 0 && key.MaskPackingKind > 0 ? 1 : 0;
-            if (hasMask != boundHasMask)
+            if (hasMask != _pbrHasMask)
             {
                 if (uniformScenePbrHasMaskMap >= 0) GL.Uniform1(uniformScenePbrHasMaskMap, hasMask == 1 ? 1.0f : 0.0f);
-                boundHasMask = hasMask;
+                _pbrHasMask = hasMask;
             }
             if (hasMask == 1)
             {
-                if (key.MaskPackingKind != boundMaskKind)
+                if (key.MaskPackingKind != _pbrMaskKind)
                 {
                     if (uniformScenePbrMaskPackingKind >= 0) GL.Uniform1(uniformScenePbrMaskPackingKind, key.MaskPackingKind);
-                    boundMaskKind = key.MaskPackingKind;
+                    _pbrMaskKind = key.MaskPackingKind;
                 }
                 if (maskTexId != boundMaskTexId)
                 {
-                    GL.ActiveTexture(TextureUnit.Texture2);
-                    GL.BindTexture(TextureTarget.Texture2D, maskTexId);
+                    SetActiveTextureAndBind2D(2, maskTexId);
                     boundMaskTexId = maskTexId;
                 }
             }
@@ -312,121 +577,115 @@ internal sealed class SceneGlDrawPass
                     : ((key.EmissionTexIndex >= 0 && gpuTextures != null && key.EmissionTexIndex < gpuTextures.Length) ? gpuTextures[key.EmissionTexIndex] : 0))
                 : 0;
             int hasEmission = emissionTexId != 0 ? 1 : 0;
-            if (hasEmission != boundHasEmission)
+            if (hasEmission != _pbrHasEmission)
             {
                 if (uniformScenePbrHasEmissionMap >= 0) GL.Uniform1(uniformScenePbrHasEmissionMap, hasEmission == 1 ? 1.0f : 0.0f);
-                boundHasEmission = hasEmission;
+                _pbrHasEmission = hasEmission;
             }
             if (hasEmission == 1 && emissionTexId != boundEmissionTexId)
             {
-                GL.ActiveTexture(TextureUnit.Texture3);
-                GL.BindTexture(TextureTarget.Texture2D, emissionTexId);
+                SetActiveTextureAndBind2D(3, emissionTexId);
                 boundEmissionTexId = emissionTexId;
             }
 
             int isDs = key.IsDoubleSided ? 1 : 0;
-            if (isDs != boundDoubleSided)
+            if (isDs != _pbrDoubleSided)
             {
                 if (uniformScenePbrIsDoubleSided >= 0) GL.Uniform1(uniformScenePbrIsDoubleSided, isDs == 1 ? 1.0f : 0.0f);
-                boundDoubleSided = isDs;
+                _pbrDoubleSided = isDs;
             }
 
             int isToon = key.IsToon ? 1 : 0;
-            if (isToon != boundToon)
+            if (isToon != _pbrToon)
             {
                 if (uniformScenePbrIsToon >= 0) GL.Uniform1(uniformScenePbrIsToon, isToon == 1 ? 1.0f : 0.0f);
-                boundToon = isToon;
+                _pbrToon = isToon;
             }
 
-            if (key.ShadingMode != boundShadingMode)
+            if (key.ShadingMode != _pbrShadingMode)
             {
                 if (uniformScenePbrShadingMode >= 0) GL.Uniform1(uniformScenePbrShadingMode, key.ShadingMode);
-                boundShadingMode = key.ShadingMode;
+                _pbrShadingMode = key.ShadingMode;
             }
+        }
+
+        void IssueSpanDraw(in SceneDrawSpan span, bool drawLines)
+        {
+            BindBatchMaterialState(span.Key);
+            var meshGpu = gpuMeshes[span.Key.MeshIndex];
+            if (needsDebugAttrVbo && EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, debugMode, resolveDebugMesh))
+            {
+                boundVao = -1;
+                vaoDirty = false;
+            }
+
+            if (supportsBaseInstanceDraw && !drawLines && meshGpu.Vao != 0 && meshGpu.Vao == boundVao)
+            {
+                GL.DrawElementsInstancedBaseInstance(
+                    PrimitiveType.Triangles,
+                    meshGpu.IndexCount,
+                    DrawElementsType.UnsignedInt,
+                    IntPtr.Zero,
+                    span.Count,
+                    span.BaseInstance);
+                return;
+            }
+
+            meshes.Draw(meshGpu, span.BaseInstance, span.Count, drawLines, supportsBaseInstanceDraw);
+            boundVao = meshGpu.Vao;
+            vaoDirty = meshGpu.Vao != 0;
         }
 
         void DrawAllSceneSpans(bool drawLines = false, bool pushSolidDepthForWireOverlay = false)
         {
-            // 1) Solid single-sided positive-determinant opaque pass (front-to-back + hardware backface culling)
-            GL.DepthMask(true);
+            SetDepthMask(true);
             if (pushSolidDepthForWireOverlay)
             {
-                GL.Enable(EnableCap.PolygonOffsetFill);
-                GL.PolygonOffset(1.0f, 1.0f);
+                SetPolygonOffsetFill(true);
+                SetPolygonOffset(1.0f, 1.0f);
             }
 
             if (plan.Cullable.Count > 0)
             {
-                if (!drawLines)
-                {
-                    GL.Enable(EnableCap.CullFace);
-                    GL.CullFace(CullFaceMode.Back);
-                    GL.FrontFace(FrontFaceDirection.Ccw);
-                }
-                else
-                {
-                    GL.Disable(EnableCap.CullFace);
-                }
+                SetCullFace(!drawLines);
                 for (int i = 0; i < plan.Cullable.Count; i++)
                 {
-                    var span = plan.Cullable[i];
-                    BindBatchMaterialState(span.Key);
-                    var meshGpu = gpuMeshes[span.Key.MeshIndex];
-                    if (!isUnifiedSingle && debugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights)
-                    {
-                        EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, debugMode, resolveDebugMesh);
-                    }
-                    meshes.Draw(meshGpu, span.BaseInstance, span.Count, drawLines, supportsBaseInstanceDraw);
+                    IssueSpanDraw(plan.Cullable[i], drawLines);
                 }
             }
 
-            // 2) Double-sided opaque / cutout / negative-determinant mirrored pass (CullFace disabled)
-            GL.Disable(EnableCap.CullFace);
+            SetCullFace(false);
             if (plan.DoubleSided.Count > 0)
             {
                 for (int i = 0; i < plan.DoubleSided.Count; i++)
                 {
-                    var span = plan.DoubleSided[i];
-                    BindBatchMaterialState(span.Key);
-                    var meshGpu = gpuMeshes[span.Key.MeshIndex];
-                    if (!isUnifiedSingle && debugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights)
-                    {
-                        EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, debugMode, resolveDebugMesh);
-                    }
-                    meshes.Draw(meshGpu, span.BaseInstance, span.Count, drawLines, supportsBaseInstanceDraw);
+                    IssueSpanDraw(plan.DoubleSided[i], drawLines);
                 }
             }
 
             if (pushSolidDepthForWireOverlay)
             {
-                GL.Disable(EnableCap.PolygonOffsetFill);
+                SetPolygonOffsetFill(false);
             }
 
-            // 3) Translucent colliders / inactive overlays pass
             if (plan.Overlays.Count > 0)
             {
-                GL.DepthMask(false);
+                SetDepthMask(false);
                 if (!drawLines)
                 {
-                    GL.Enable(EnableCap.PolygonOffsetFill);
-                    GL.PolygonOffset(pushSolidDepthForWireOverlay ? 0.5f : -1.5f, pushSolidDepthForWireOverlay ? 0.5f : -1.5f);
+                    SetPolygonOffsetFill(true);
+                    float offset = pushSolidDepthForWireOverlay ? 0.5f : -1.5f;
+                    SetPolygonOffset(offset, offset);
                 }
                 for (int i = 0; i < plan.Overlays.Count; i++)
                 {
-                    var span = plan.Overlays[i];
-                    BindBatchMaterialState(span.Key);
-                    var meshGpu = gpuMeshes[span.Key.MeshIndex];
-                    if (!isUnifiedSingle && debugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights)
-                    {
-                        EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, debugMode, resolveDebugMesh);
-                    }
-                    meshes.Draw(meshGpu, span.BaseInstance, span.Count, drawLines, supportsBaseInstanceDraw);
+                    IssueSpanDraw(plan.Overlays[i], drawLines);
                 }
                 if (!drawLines)
                 {
-                    GL.Disable(EnableCap.PolygonOffsetFill);
+                    SetPolygonOffsetFill(false);
                 }
-                GL.DepthMask(true);
+                SetDepthMask(true);
             }
         }
 
@@ -437,7 +696,7 @@ internal sealed class SceneGlDrawPass
         {
             if (isWireframeOnly)
             {
-                GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Line);
+                SetPolygonModeLine(true);
             }
 
             try
@@ -446,27 +705,20 @@ internal sealed class SceneGlDrawPass
 
                 if (isOverlayWireframe)
                 {
-                    if (usePbrShader && uniformScenePbrDisplayMode >= 0)
+                    if (usePbrShader && uniformScenePbrDisplayMode >= 0 && _pbrDisplayMode != (int)Scene3DDisplayMode.Wireframe)
                     {
                         GL.Uniform1(uniformScenePbrDisplayMode, (int)Scene3DDisplayMode.Wireframe);
+                        _pbrDisplayMode = (int)Scene3DDisplayMode.Wireframe;
                     }
-                    GL.Enable(EnableCap.PolygonOffsetLine);
-                    GL.PolygonOffset(-1.0f, -1.0f);
-                    GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Line);
+                    SetPolygonOffsetLine(true);
+                    SetPolygonOffset(-1.0f, -1.0f);
+                    SetPolygonModeLine(true);
                     DrawAllSceneSpans(drawLines: false);
                 }
             }
             finally
             {
-                if (isOverlayWireframe)
-                {
-                    GL.Disable(EnableCap.PolygonOffsetLine);
-                    GL.Disable(EnableCap.PolygonOffsetFill);
-                }
-                if (isWireframeOnly || isOverlayWireframe)
-                {
-                    GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Fill);
-                }
+                RestoreExitState();
             }
         }
         else
@@ -480,9 +732,10 @@ internal sealed class SceneGlDrawPass
                 else if (isOverlayWireframe)
                 {
                     DrawAllSceneSpans(drawLines: false, pushSolidDepthForWireOverlay: true);
-                    if (usePbrShader && uniformScenePbrDisplayMode >= 0)
+                    if (usePbrShader && uniformScenePbrDisplayMode >= 0 && _pbrDisplayMode != (int)Scene3DDisplayMode.Wireframe)
                     {
                         GL.Uniform1(uniformScenePbrDisplayMode, (int)Scene3DDisplayMode.Wireframe);
+                        _pbrDisplayMode = (int)Scene3DDisplayMode.Wireframe;
                     }
                     DrawAllSceneSpans(drawLines: true);
                 }
@@ -493,14 +746,12 @@ internal sealed class SceneGlDrawPass
             }
             finally
             {
-                if (isOverlayWireframe)
-                {
-                    GL.Disable(EnableCap.PolygonOffsetFill);
-                }
+                RestoreExitState();
             }
-        }    }
+        }
+    }
 
-    private static void EnsureMeshDebugAttributeVboForMesh(
+    private static bool EnsureMeshDebugAttributeVboForMesh(
         Scene3DPreviewSnapshot snapshot,
         int meshIndex,
         SceneUniqueGpuMesh gpuMesh,
@@ -508,8 +759,10 @@ internal sealed class SceneGlDrawPass
     {
         if (gpuMesh.DebugAttrPopulated && gpuMesh.DebugAttrMode == mode)
         {
-            return;
+            return false;
         }
+
+        bool touchedVao = false;
 
         // Release any prior debug attribute VBO if switching modes
         if (gpuMesh.DebugAttrVbo != 0)
@@ -518,6 +771,7 @@ internal sealed class SceneGlDrawPass
             GL.DisableVertexAttribArray(3);
             GL.DeleteBuffer(gpuMesh.DebugAttrVbo);
             gpuMesh.DebugAttrVbo = 0;
+            touchedVao = true;
         }
 
         gpuMesh.DebugAttrMode = mode;
@@ -525,14 +779,14 @@ internal sealed class SceneGlDrawPass
 
         if ((uint)meshIndex >= (uint)snapshot.UniqueMeshes.Count)
         {
-            return;
+            return touchedVao;
         }
 
         var unique = snapshot.UniqueMeshes[meshIndex];
         var srcMesh = unique.SourceMesh ?? resolveDebugMesh?.Invoke(unique);
         if (srcMesh == null)
         {
-            return;
+            return touchedVao;
         }
 
         using var debugBuf = mode == Scene3DMeshDebugMode.Tangents
@@ -540,7 +794,7 @@ internal sealed class SceneGlDrawPass
             : Scene3DMeshDebugAttributeBuffer.TryBuildBoneWeightsFromUnityMesh(srcMesh, unique.FirstSubMesh, unique.SubMeshCount, gpuMesh.VertexCount);
         if (debugBuf == null || !debugBuf.IsValid || debugBuf.VertexCount != gpuMesh.VertexCount)
         {
-            return;
+            return touchedVao;
         }
 
         int attrVbo = 0;
@@ -562,6 +816,7 @@ internal sealed class SceneGlDrawPass
             GL.VertexAttribDivisor(3, 0);
             gpuMesh.DebugAttrVbo = attrVbo;
             attrVbo = 0;
+            return true;
         }
         finally
         {

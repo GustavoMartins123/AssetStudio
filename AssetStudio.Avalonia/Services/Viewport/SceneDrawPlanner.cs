@@ -74,39 +74,315 @@ internal sealed class SceneDrawPlanner
     private static readonly Comparison<SceneDrawSpan> CompareSpanFrontToBack =
         static (a, b) => a.MinDistSq.CompareTo(b.MinDistSq);
 
-    private static readonly Comparison<SceneDrawSpan> CompareSpanBackToFront =
-        static (a, b) => b.MinDistSq.CompareTo(a.MinDistSq);
+    private static readonly Comparison<OverlaySortItem> CompareOverlayBackToFront = static (a, b) =>
+    {
+        int cmp = b.DistSq.CompareTo(a.DistSq);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        cmp = a.ItemIndex.CompareTo(b.ItemIndex);
+        return cmp != 0 ? cmp : a.Ordinal.CompareTo(b.Ordinal);
+    };
+
+    private readonly struct ResolvedDrawMeta
+    {
+        public ResolvedDrawMeta(
+            Scene3DRenderItem item,
+            Scene3DLiveTransformOverride? transformOverride,
+            MaterialLivePreviewOverride? materialOverride)
+        {
+            Item = item;
+            TransformOverride = transformOverride;
+            MaterialOverride = materialOverride;
+        }
+
+        public Scene3DRenderItem Item { get; }
+        public Scene3DLiveTransformOverride? TransformOverride { get; }
+        public MaterialLivePreviewOverride? MaterialOverride { get; }
+    }
+
+    private readonly struct OverlayDrawEntry
+    {
+        public OverlayDrawEntry(SceneBatchKey key, int metaIndex, int itemIndex, int ordinal)
+        {
+            Key = key;
+            MetaIndex = metaIndex;
+            ItemIndex = itemIndex;
+            Ordinal = ordinal;
+        }
+
+        public SceneBatchKey Key { get; }
+        public int MetaIndex { get; }
+        public int ItemIndex { get; }
+        public int Ordinal { get; }
+    }
+
+    private readonly struct OverlaySortItem
+    {
+        public OverlaySortItem(SceneBatchKey key, int metaIndex, float distSq, int itemIndex, int ordinal)
+        {
+            Key = key;
+            MetaIndex = metaIndex;
+            DistSq = distSq;
+            ItemIndex = itemIndex;
+            Ordinal = ordinal;
+        }
+
+        public SceneBatchKey Key { get; }
+        public int MetaIndex { get; }
+        public float DistSq { get; }
+        public int ItemIndex { get; }
+        public int Ordinal { get; }
+    }
+
+    private readonly struct CachedItemState
+    {
+        public CachedItemState(
+            Scene3DRenderItem item,
+            int effectiveMeshIdx,
+            SceneUniqueGpuMesh? gpuMesh,
+            int texId0,
+            int texId1,
+            int texId2,
+            int texId3,
+            bool tex0HasAlpha)
+        {
+            Item = item;
+            EffectiveMeshIdx = effectiveMeshIdx;
+            GpuMesh = gpuMesh;
+            TexId0 = texId0;
+            TexId1 = texId1;
+            TexId2 = texId2;
+            TexId3 = texId3;
+            Tex0HasAlpha = tex0HasAlpha;
+        }
+
+        public Scene3DRenderItem Item { get; }
+        public int EffectiveMeshIdx { get; }
+        public SceneUniqueGpuMesh? GpuMesh { get; }
+        public int TexId0 { get; }
+        public int TexId1 { get; }
+        public int TexId2 { get; }
+        public int TexId3 { get; }
+        public bool Tex0HasAlpha { get; }
+    }
+
+    private readonly struct TransformOverrideSnapshot : IEquatable<TransformOverrideSnapshot>
+    {
+        public TransformOverrideSnapshot(Scene3DLiveTransformOverride? ov)
+        {
+            if (ov == null)
+            {
+                IsNull = true;
+                GameObjectPathId = 0;
+                SourceFileName = string.Empty;
+                WorldMatrix = default;
+                IsActive = false;
+                return;
+            }
+
+            IsNull = false;
+            GameObjectPathId = ov.GameObjectPathId;
+            SourceFileName = ov.SourceFileName;
+            WorldMatrix = ov.WorldMatrix;
+            IsActive = ov.IsActive;
+        }
+
+        public bool IsNull { get; }
+        public long GameObjectPathId { get; }
+        public string SourceFileName { get; }
+        public System.Numerics.Matrix4x4 WorldMatrix { get; }
+        public bool IsActive { get; }
+
+        public bool Matches(Scene3DLiveTransformOverride? ov)
+        {
+            if (ov == null)
+            {
+                return IsNull;
+            }
+            return !IsNull
+                && GameObjectPathId == ov.GameObjectPathId
+                && IsActive == ov.IsActive
+                && WorldMatrix == ov.WorldMatrix
+                && string.Equals(SourceFileName, ov.SourceFileName, StringComparison.Ordinal);
+        }
+
+        public bool Equals(TransformOverrideSnapshot other)
+            => IsNull == other.IsNull
+                && GameObjectPathId == other.GameObjectPathId
+                && IsActive == other.IsActive
+                && WorldMatrix == other.WorldMatrix
+                && string.Equals(SourceFileName, other.SourceFileName, StringComparison.Ordinal);
+    }
+
+    private readonly struct SessionSlotSnapshot
+    {
+        public SessionSlotSnapshot(SessionMaterialSlot slot)
+        {
+            Key = slot.Key;
+            Override = slot.Override;
+            BaseTexId = slot.BaseTexId;
+            NormalTexId = slot.NormalTexId;
+            MaskTexId = slot.MaskTexId;
+            EmissionTexId = slot.EmissionTexId;
+            BaseHasAlpha = slot.BaseHasAlpha;
+        }
+
+        public Scene3DEditKey Key { get; }
+        public MaterialLivePreviewOverride Override { get; }
+        public int BaseTexId { get; }
+        public int NormalTexId { get; }
+        public int MaskTexId { get; }
+        public int EmissionTexId { get; }
+        public bool BaseHasAlpha { get; }
+
+        public bool Matches(SessionMaterialSlot slot)
+            => Key.Equals(slot.Key)
+                && ReferenceEquals(Override, slot.Override)
+                && BaseTexId == slot.BaseTexId
+                && NormalTexId == slot.NormalTexId
+                && MaskTexId == slot.MaskTexId
+                && EmissionTexId == slot.EmissionTexId
+                && BaseHasAlpha == slot.BaseHasAlpha;
+    }
+
     private float[] _instances = Array.Empty<float>();
     private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> _cullable = new();
+    private readonly Dictionary<SceneBatchKey, List<int>> _cullableMeta = new();
     private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> _doubleSided = new();
-    private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> _overlays = new();
+    private readonly Dictionary<SceneBatchKey, List<int>> _doubleSidedMeta = new();
+    private readonly List<OverlayDrawEntry> _overlayEntries = new();
+    private readonly List<OverlaySortItem> _overlaySortItems = new();
+    private readonly List<ResolvedDrawMeta> _resolvedMeta = new();
     internal readonly List<SceneDrawSpan> Cullable = new();
     internal readonly List<SceneDrawSpan> DoubleSided = new();
     internal readonly List<SceneDrawSpan> Overlays = new();
 
     private readonly List<SceneBatchKey> _staleBucketKeys = new();
 
+    // Per-build O(1) override lookup tables and pooled list storage.
+    private Dictionary<long, List<Scene3DLiveTransformOverride>>? _transformByGoId;
+    private readonly List<List<Scene3DLiveTransformOverride>> _transformListPool = new();
+    private Dictionary<long, List<int>>? _sessionByPathId;
+    private Dictionary<string, List<int>>? _sessionByName;
+    private readonly List<List<int>> _intListPool = new();
+
+    // Static-frame draw-plan cache state.
+    private bool _buildCacheValid;
+    private bool _cachedEnableSceneTextures;
+    private bool _cachedUsePbrShader;
+    private bool _cachedIsUnifiedSingle;
+    private MaterialLivePreviewOverride? _cachedLiveOverride;
+    private int _cachedLiveBaseTexId;
+    private int _cachedLiveNormalTexId;
+    private int _cachedLiveMaskTexId;
+    private int _cachedLiveEmissionTexId;
+    private bool _cachedLiveBaseHasAlpha;
+    private int _cachedVisibleOpaque;
+    private int _cachedVisibleOverlay;
+    private readonly List<CachedItemState> _cachedItemStates = new();
+    private readonly List<TransformOverrideSnapshot> _cachedTransformOverrides = new();
+    private readonly List<SessionSlotSnapshot> _cachedSessionSlots = new();
+    private OpenTK.Mathematics.Vector4[] _cachedSingleAssetTints = Array.Empty<OpenTK.Mathematics.Vector4>();
+    private int _cachedSingleAssetTintCount = -1;
+
+    private bool _packCacheValid;
+    private Scene3DPreviewSnapshot? _packedSnapshot;
+    private int _packedVisibleTotal;
+    private System.Numerics.Vector3 _packedCameraPos;
+    private MaterialLivePreviewOverride? _packedLiveOverride;
+    private int _packedWriteCursor;
+
     internal float[] InstanceData => _instances;
 
     internal void Clear(bool releaseBuffer)
     {
         _cullable.Clear();
+        _cullableMeta.Clear();
         _doubleSided.Clear();
-        _overlays.Clear();
+        _doubleSidedMeta.Clear();
+        _overlayEntries.Clear();
+        _overlaySortItems.Clear();
+        _resolvedMeta.Clear();
         Cullable.Clear();
         DoubleSided.Clear();
         Overlays.Clear();
         _staleBucketKeys.Clear();
+        InvalidateCaches();
+        ClearOverrideLookups(releaseBuffer);
         if (releaseBuffer)
         {
             _instances = Array.Empty<float>();
             _cullable.TrimExcess();
+            _cullableMeta.TrimExcess();
             _doubleSided.TrimExcess();
-            _overlays.TrimExcess();
+            _doubleSidedMeta.TrimExcess();
+            _overlayEntries.TrimExcess();
+            _overlaySortItems.TrimExcess();
+            _resolvedMeta.TrimExcess();
             Cullable.TrimExcess();
             DoubleSided.TrimExcess();
             Overlays.TrimExcess();
             _staleBucketKeys.TrimExcess();
+            _cachedItemStates.Clear();
+            _cachedItemStates.TrimExcess();
+            _cachedTransformOverrides.Clear();
+            _cachedTransformOverrides.TrimExcess();
+            _cachedSessionSlots.Clear();
+            _cachedSessionSlots.TrimExcess();
+            _cachedSingleAssetTints = Array.Empty<OpenTK.Mathematics.Vector4>();
+        }
+    }
+
+    private void InvalidateCaches()
+    {
+        _buildCacheValid = false;
+        _packCacheValid = false;
+        _packedSnapshot = null;
+        _packedLiveOverride = null;
+        _cachedLiveOverride = null;
+    }
+
+    private void ClearOverrideLookups(bool release)
+    {
+        if (_transformByGoId != null)
+        {
+            foreach (var kvp in _transformByGoId)
+            {
+                kvp.Value.Clear();
+                _transformListPool.Add(kvp.Value);
+            }
+            _transformByGoId.Clear();
+        }
+        if (_sessionByPathId != null)
+        {
+            foreach (var kvp in _sessionByPathId)
+            {
+                kvp.Value.Clear();
+                _intListPool.Add(kvp.Value);
+            }
+            _sessionByPathId.Clear();
+        }
+        if (_sessionByName != null)
+        {
+            foreach (var kvp in _sessionByName)
+            {
+                kvp.Value.Clear();
+                _intListPool.Add(kvp.Value);
+            }
+            _sessionByName.Clear();
+        }
+
+        if (release)
+        {
+            _transformByGoId = null;
+            _transformListPool.Clear();
+            _transformListPool.TrimExcess();
+            _sessionByPathId = null;
+            _sessionByName = null;
+            _intListPool.Clear();
+            _intListPool.TrimExcess();
         }
     }
 
@@ -119,40 +395,67 @@ internal sealed class SceneDrawPlanner
         int liveOverrideBaseTexId, int liveOverrideNormalTexId, int liveOverrideMaskTexId, int liveOverrideEmissionTexId,
         bool liveOverrideBaseHasAlpha)
     {
+        if (MatchesCachedBuild(
+            sceneFrustumVisibleScratch, gpuMeshes, animatedItemMeshIndices, gpuTextures, gpuTexAlpha,
+            enableSceneTextures, usePbrShader, isUnifiedSingle, liveOverride, transformOverrides,
+            sessionSlots, singleAssetTints, liveOverrideBaseTexId, liveOverrideNormalTexId,
+            liveOverrideMaskTexId, liveOverrideEmissionTexId, liveOverrideBaseHasAlpha))
+        {
+            return (_cachedVisibleOpaque, _cachedVisibleOverlay);
+        }
+
+        _packCacheValid = false;
         foreach (var list in _cullable.Values) list.Clear();
+        foreach (var list in _cullableMeta.Values) list.Clear();
         foreach (var list in _doubleSided.Values) list.Clear();
-        foreach (var list in _overlays.Values) list.Clear();
+        foreach (var list in _doubleSidedMeta.Values) list.Clear();
+        _overlayEntries.Clear();
+        _resolvedMeta.Clear();
+        _cachedItemStates.Clear();
+
+        BuildOverrideLookups(transformOverrides, sessionSlots);
+
         int meshCount = gpuMeshes?.Length ?? 0;
         int visibleOpaque = 0;
         int visibleOverlay = 0;
-        static int ResolveUploadedTexIndex(int[]? textures, int idx)
-            => (textures != null && (uint)idx < (uint)textures.Length && textures[idx] != 0) ? idx : -1;
-
-        static int ResolveLiveChannelTexIndex(LiveTextureOverrideMode mode, int sentinel, int liveGlTexId, int fallbackOriginalIdx)
-            => mode switch
-            {
-                LiveTextureOverrideMode.Clear => -1,
-                LiveTextureOverrideMode.Replace => liveGlTexId != 0 ? sentinel : fallbackOriginalIdx,
-                _ => fallbackOriginalIdx
-            };
+        bool hasAnimMeshes = animatedItemMeshIndices != null && animatedItemMeshIndices.Count > 0;
+        bool hasTransformOverrides = transformOverrides.Length > 0;
+        bool hasSessionSlots = sessionSlots.Length > 0;
 
         for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
         {
             var item = sceneFrustumVisibleScratch[i];
-            var transformOverride = transformOverrides.Length > 0 ? SceneItemOverrides.FindTransformOverrideForItem(item, transformOverrides) : null;
-            bool hasTransformOverride = transformOverride != null;
-            int effectiveMeshIdx = animatedItemMeshIndices != null && animatedItemMeshIndices.TryGetValue(item.Index, out int animMeshIdx)
+            int effectiveMeshIdx = hasAnimMeshes && animatedItemMeshIndices!.TryGetValue(item.Index, out int animMeshIdx)
                 ? animMeshIdx
                 : item.MeshIndex;
-            if (gpuMeshes == null || (uint)effectiveMeshIdx >= (uint)meshCount || gpuMeshes[effectiveMeshIdx] == null)
+            SceneUniqueGpuMesh? gpuMesh = (gpuMeshes != null && (uint)effectiveMeshIdx < (uint)meshCount)
+                ? gpuMeshes[effectiveMeshIdx]
+                : null;
+
+            int texId0 = ResolveUploadedTexId(gpuTextures, item.TextureIndex);
+            int texId1 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.NormalTextureIndex) : 0;
+            int texId2 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.MaskTextureIndex) : 0;
+            int texId3 = usePbrShader ? ResolveUploadedTexId(gpuTextures, item.EmissionTextureIndex) : 0;
+            bool tex0HasAlpha = enableSceneTextures
+                && texId0 != 0
+                && gpuTexAlpha != null
+                && (uint)item.TextureIndex < (uint)gpuTexAlpha.Length
+                && gpuTexAlpha[item.TextureIndex];
+            _cachedItemStates.Add(new CachedItemState(item, effectiveMeshIdx, gpuMesh, texId0, texId1, texId2, texId3, tex0HasAlpha));
+
+            if (gpuMesh == null)
             {
                 continue;
             }
 
+            Scene3DLiveTransformOverride? transformOverride = hasTransformOverrides
+                ? LookupTransformOverride(item, transformOverrides)
+                : null;
+            bool hasTransformOverride = transformOverride != null;
             var effectiveWorldMatrix = hasTransformOverride ? transformOverride!.WorldMatrix : item.WorldMatrix;
             bool effectiveIsActive = hasTransformOverride ? transformOverride!.IsActive : item.IsActive;
 
-            var itemOverride = ResolveItemMaterialOverride(item, liveOverride, sessionSlots, out int sessionSlotIndex);
+            var itemOverride = ResolveItemMaterialOverrideIndexed(item, liveOverride, sessionSlots, hasSessionSlots, out int sessionSlotIndex);
             bool isLiveOverridden = itemOverride != null;
             int baseSentinel = LiveOverrideBaseTexSentinel;
             int normalSentinel = LiveOverrideNormalTexSentinel;
@@ -175,10 +478,10 @@ internal sealed class SceneDrawPlanner
                 overrideEmissionTexId = slot.EmissionTexId;
             }
 
-            int origTexIdx = ResolveUploadedTexIndex(gpuTextures, item.TextureIndex);
-            int origNormalIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.NormalTextureIndex) : -1;
-            int origMaskIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.MaskTextureIndex) : -1;
-            int origEmissionIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.EmissionTextureIndex) : -1;
+            int origTexIdx = texId0 != 0 ? item.TextureIndex : -1;
+            int origNormalIdx = texId1 != 0 ? item.NormalTextureIndex : -1;
+            int origMaskIdx = texId2 != 0 ? item.MaskTextureIndex : -1;
+            int origEmissionIdx = texId3 != 0 ? item.EmissionTextureIndex : -1;
 
             int effectiveTexIdx = isLiveOverridden
                 ? ResolveLiveChannelTexIndex(itemOverride!.BaseColorTextureMode, baseSentinel, overrideBaseTexId, origTexIdx)
@@ -243,42 +546,58 @@ internal sealed class SceneDrawPlanner
                     ? liveOverrideBaseHasAlpha
                     : sessionSlotIndex >= 0 && effectiveTexIdx == baseSentinel
                     ? sessionSlots[sessionSlotIndex].BaseHasAlpha
-                    : (effectiveTexIdx >= 0
-                        && gpuTexAlpha != null
-                        && effectiveTexIdx < gpuTexAlpha.Length
-                        && gpuTexAlpha[effectiveTexIdx]));
+                    : (effectiveTexIdx == origTexIdx && tex0HasAlpha));
             bool isOverlay = item.IsCollider || !effectiveIsActive || effectiveAlphaMode == 2 || effectiveTintW < 0.95f;
 
-            Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap;
+            int metaIdx = _resolvedMeta.Count;
+            _resolvedMeta.Add(new ResolvedDrawMeta(item, transformOverride, itemOverride));
+
             if (isOverlay)
             {
-                targetMap = _overlays;
+                _overlayEntries.Add(new OverlayDrawEntry(bucketKey, metaIdx, item.Index, i));
                 visibleOverlay++;
+                continue;
             }
-            else
-            {
-                bool preserveAlpha = isLiveOverridden ? effectiveAlphaMode != 0 : item.PreserveAlpha;
-                // Keep backface culling enabled only for full multi-object Scene 3D navigation.
-                // Standalone Asset List Mesh/ModelGroup previews keep CullFace disabled (matching Blender
-                // solid view and the original mesh previewer) so open shells, mirrored prefab meshes, and
-                // custom Cull-Off VFX materials never render inside-out when previewed standalone.
-                bool canBackfaceCull = !isUnifiedSingle
-                    && !effectiveIsDoubleSided
-                    && effectiveAlphaMode == 0
-                    && !preserveAlpha
-                    && !texHasAlpha
-                    && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(effectiveWorldMatrix) >= 0f;
-                targetMap = canBackfaceCull ? _cullable : _doubleSided;
-                visibleOpaque++;
-            }
+
+            bool preserveAlpha = isLiveOverridden ? effectiveAlphaMode != 0 : item.PreserveAlpha;
+            // Keep backface culling enabled only for full multi-object Scene 3D navigation.
+            // Standalone Asset List Mesh/ModelGroup previews keep CullFace disabled (matching Blender
+            // solid view and the original mesh previewer) so open shells, mirrored prefab meshes, and
+            // custom Cull-Off VFX materials never render inside-out when previewed standalone.
+            bool canBackfaceCull = !isUnifiedSingle
+                && !effectiveIsDoubleSided
+                && effectiveAlphaMode == 0
+                && !preserveAlpha
+                && !texHasAlpha
+                && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(effectiveWorldMatrix) >= 0f;
+
+            Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap = canBackfaceCull ? _cullable : _doubleSided;
+            Dictionary<SceneBatchKey, List<int>> targetMeta = canBackfaceCull ? _cullableMeta : _doubleSidedMeta;
+            visibleOpaque++;
 
             if (!targetMap.TryGetValue(bucketKey, out var bucket))
             {
                 bucket = new List<Scene3DRenderItem>(4);
                 targetMap[bucketKey] = bucket;
+                var metaBucket = new List<int>(4);
+                targetMeta[bucketKey] = metaBucket;
+                bucket.Add(item);
+                metaBucket.Add(metaIdx);
             }
-            bucket.Add(item);
+            else
+            {
+                bucket.Add(item);
+                targetMeta[bucketKey].Add(metaIdx);
+            }
         }
+
+        SnapshotBuildInputs(
+            enableSceneTextures, usePbrShader, isUnifiedSingle, liveOverride,
+            liveOverrideBaseTexId, liveOverrideNormalTexId, liveOverrideMaskTexId,
+            liveOverrideEmissionTexId, liveOverrideBaseHasAlpha,
+            transformOverrides, sessionSlots, singleAssetTints,
+            visibleOpaque, visibleOverlay);
+
         return (visibleOpaque, visibleOverlay);
     }
 
@@ -287,19 +606,32 @@ internal sealed class SceneDrawPlanner
         Scene3DLiveTransformOverride[] transformOverrides, SessionMaterialSlot[] sessionSlots,
         OpenTK.Mathematics.Vector4[]? singleAssetTints)
     {
+        if (_buildCacheValid
+            && _packCacheValid
+            && ReferenceEquals(_packedSnapshot, snapshot)
+            && _packedVisibleTotal == visibleTotal
+            && _packedCameraPos == activeCamPos
+            && ReferenceEquals(_packedLiveOverride, liveOverride)
+            && SingleAssetTintsMatch(singleAssetTints)
+            && TransformOverridesMatch(transformOverrides)
+            && SessionSlotsMatch(sessionSlots))
+        {
+            return _packedWriteCursor;
+        }
+
         // Pack ALL visible instance matrices + tints + UV scale/offset into a single contiguous buffer -> 1 GPU upload!
-        int requiredFloats = visibleTotal * InstanceFloatStride;
+        int requiredFloats = Math.Max(visibleTotal, _resolvedMeta.Count) * InstanceFloatStride;
         if (_instances.Length < requiredFloats)
         {
             _instances = new float[Math.Max(requiredFloats, _instances.Length * 2)];
         }
 
         int writeCursor = 0;
-        PackBucketsToSpans(_cullable, Cullable, snapshot, activeCamPos, liveOverride, transformOverrides, sessionSlots, singleAssetTints, ref writeCursor);
-        PackBucketsToSpans(_doubleSided, DoubleSided, snapshot, activeCamPos, liveOverride, transformOverrides, sessionSlots, singleAssetTints, ref writeCursor);
-        PackBucketsToSpans(_overlays, Overlays, snapshot, activeCamPos, liveOverride, transformOverrides, sessionSlots, singleAssetTints, ref writeCursor);
+        PackBucketsToSpans(_cullable, _cullableMeta, Cullable, snapshot, activeCamPos, singleAssetTints, ref writeCursor);
+        PackBucketsToSpans(_doubleSided, _doubleSidedMeta, DoubleSided, snapshot, activeCamPos, singleAssetTints, ref writeCursor);
+        PackOverlaysSortedIndividually(snapshot, activeCamPos, singleAssetTints, ref writeCursor);
 
-        // Sort opaque spans front-to-back to maximize GPU Early-Z rejection, overlays back-to-front for blending
+        // Sort opaque spans front-to-back to maximize GPU Early-Z rejection.
         if (Cullable.Count > 1)
         {
             Cullable.Sort(CompareSpanFrontToBack);
@@ -308,17 +640,21 @@ internal sealed class SceneDrawPlanner
         {
             DoubleSided.Sort(CompareSpanFrontToBack);
         }
-        if (Overlays.Count > 1)
-        {
-            Overlays.Sort(CompareSpanBackToFront);
-        }
-        PruneEmptyBuckets(_cullable);
-        PruneEmptyBuckets(_doubleSided);
-        PruneEmptyBuckets(_overlays);
+        PruneEmptyBuckets(_cullable, _cullableMeta);
+        PruneEmptyBuckets(_doubleSided, _doubleSidedMeta);
+
+        _packedSnapshot = snapshot;
+        _packedVisibleTotal = visibleTotal;
+        _packedCameraPos = activeCamPos;
+        _packedLiveOverride = liveOverride;
+        _packedWriteCursor = writeCursor;
+        _packCacheValid = _buildCacheValid;
         return writeCursor;
     }
 
-    private void PruneEmptyBuckets(Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets)
+    private void PruneEmptyBuckets(
+        Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets,
+        Dictionary<SceneBatchKey, List<int>> metaBuckets)
     {
         if (buckets.Count == 0) return;
         _staleBucketKeys.Clear();
@@ -331,19 +667,19 @@ internal sealed class SceneDrawPlanner
         }
         for (int i = 0; i < _staleBucketKeys.Count; i++)
         {
-            buckets.Remove(_staleBucketKeys[i]);
+            var key = _staleBucketKeys[i];
+            buckets.Remove(key);
+            metaBuckets.Remove(key);
         }
         _staleBucketKeys.Clear();
     }
 
     private void PackBucketsToSpans(
         Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets,
+        Dictionary<SceneBatchKey, List<int>> metaBuckets,
         List<SceneDrawSpan> dstSpans,
         Scene3DPreviewSnapshot? snapshot,
         System.Numerics.Vector3 cameraPos,
-        MaterialLivePreviewOverride? liveOverride,
-        Scene3DLiveTransformOverride[] transformOverrides,
-        SessionMaterialSlot[] sessionSlots,
         OpenTK.Mathematics.Vector4[]? singleAssetTints,
         ref int writeCursor)
     {
@@ -352,15 +688,16 @@ internal sealed class SceneDrawPlanner
         {
             var bucket = kvp.Value;
             if (bucket.Count == 0) continue;
+            var metaList = metaBuckets[kvp.Key];
             int baseInst = writeCursor;
             float minDistSq = float.PositiveInfinity;
             for (int k = 0; k < bucket.Count; k++)
             {
-                var item = bucket[k];
-                var transformOverride = transformOverrides.Length > 0 ? SceneItemOverrides.FindTransformOverrideForItem(item, transformOverrides) : null;
-                SceneItemOverrides.ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out var effectiveWorld, out var effectiveMin, out var effectiveMax, out var effectiveIsActive);
-                var itemOverride = ResolveItemMaterialOverride(item, liveOverride, sessionSlots, out _);
-                WriteInstanceToBuffer(item, effectiveWorld, effectiveIsActive, itemOverride, singleAssetTints, _instances, writeCursor * InstanceFloatStride);
+                var meta = _resolvedMeta[metaList[k]];
+                var item = meta.Item;
+                ResolveEffectiveTransform(item, snapshot, meta.TransformOverride,
+                    out var effectiveWorld, out var effectiveMin, out var effectiveMax, out var effectiveIsActive);
+                WriteInstanceToBuffer(item, effectiveWorld, effectiveIsActive, meta.MaterialOverride, singleAssetTints, _instances, writeCursor * InstanceFloatStride);
                 writeCursor++;
 
                 var closest = System.Numerics.Vector3.Clamp(cameraPos, effectiveMin, effectiveMax);
@@ -369,6 +706,498 @@ internal sealed class SceneDrawPlanner
             }
             dstSpans.Add(new SceneDrawSpan(kvp.Key, baseInst, bucket.Count, minDistSq));
         }
+    }
+
+    private void PackOverlaysSortedIndividually(
+        Scene3DPreviewSnapshot? snapshot,
+        System.Numerics.Vector3 cameraPos,
+        OpenTK.Mathematics.Vector4[]? singleAssetTints,
+        ref int writeCursor)
+    {
+        Overlays.Clear();
+        int count = _overlayEntries.Count;
+        if (count == 0)
+        {
+            return;
+        }
+
+        _overlaySortItems.Clear();
+        if (_overlaySortItems.Capacity < count)
+        {
+            _overlaySortItems.Capacity = count;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            var entry = _overlayEntries[i];
+            var meta = _resolvedMeta[entry.MetaIndex];
+            ResolveEffectiveTransform(meta.Item, snapshot, meta.TransformOverride,
+                out _, out var effectiveMin, out var effectiveMax, out _);
+            var closest = System.Numerics.Vector3.Clamp(cameraPos, effectiveMin, effectiveMax);
+            float dSq = System.Numerics.Vector3.DistanceSquared(cameraPos, closest);
+            _overlaySortItems.Add(new OverlaySortItem(entry.Key, entry.MetaIndex, dSq, entry.ItemIndex, entry.Ordinal));
+        }
+
+        if (count > 1)
+        {
+            _overlaySortItems.Sort(CompareOverlayBackToFront);
+        }
+
+        // Batch only contiguous sorted items sharing the exact same SceneBatchKey so
+        // interleaved transparent/overlay objects always draw strictly back-to-front.
+        var first = _overlaySortItems[0];
+        var runKey = first.Key;
+        int runBase = writeCursor;
+        int runCount = 0;
+        float runMinDistSq = float.PositiveInfinity;
+
+        for (int i = 0; i < count; i++)
+        {
+            var sorted = _overlaySortItems[i];
+            if (i > 0 && !sorted.Key.Equals(runKey))
+            {
+                Overlays.Add(new SceneDrawSpan(runKey, runBase, runCount, runMinDistSq));
+                runKey = sorted.Key;
+                runBase = writeCursor;
+                runCount = 0;
+                runMinDistSq = float.PositiveInfinity;
+            }
+
+            var meta = _resolvedMeta[sorted.MetaIndex];
+            ResolveEffectiveTransform(meta.Item, snapshot, meta.TransformOverride,
+                out var effectiveWorld, out _, out _, out var effectiveIsActive);
+            WriteInstanceToBuffer(meta.Item, effectiveWorld, effectiveIsActive, meta.MaterialOverride, singleAssetTints, _instances, writeCursor * InstanceFloatStride);
+            writeCursor++;
+            runCount++;
+            if (sorted.DistSq < runMinDistSq)
+            {
+                runMinDistSq = sorted.DistSq;
+            }
+        }
+
+        if (runCount > 0)
+        {
+            Overlays.Add(new SceneDrawSpan(runKey, runBase, runCount, runMinDistSq));
+        }
+    }
+
+    private static void ResolveEffectiveTransform(
+        Scene3DRenderItem item,
+        Scene3DPreviewSnapshot? snapshot,
+        Scene3DLiveTransformOverride? transformOverride,
+        out System.Numerics.Matrix4x4 effectiveWorld,
+        out System.Numerics.Vector3 effectiveMin,
+        out System.Numerics.Vector3 effectiveMax,
+        out bool effectiveIsActive)
+    {
+        if (transformOverride == null)
+        {
+            effectiveWorld = item.WorldMatrix;
+            effectiveMin = item.WorldMin;
+            effectiveMax = item.WorldMax;
+            effectiveIsActive = item.IsActive;
+            return;
+        }
+
+        SceneItemOverrides.ComputeEffectiveWorldBounds(
+            item, snapshot, transformOverride,
+            out effectiveWorld, out effectiveMin, out effectiveMax, out effectiveIsActive);
+    }
+
+    private static int ResolveUploadedTexId(int[]? textures, int idx)
+        => (textures != null && (uint)idx < (uint)textures.Length) ? textures[idx] : 0;
+
+    private static int ResolveLiveChannelTexIndex(LiveTextureOverrideMode mode, int sentinel, int liveGlTexId, int fallbackOriginalIdx)
+        => mode switch
+        {
+            LiveTextureOverrideMode.Clear => -1,
+            LiveTextureOverrideMode.Replace => liveGlTexId != 0 ? sentinel : fallbackOriginalIdx,
+            _ => fallbackOriginalIdx
+        };
+
+    private void BuildOverrideLookups(
+        Scene3DLiveTransformOverride[] transformOverrides,
+        SessionMaterialSlot[] sessionSlots)
+    {
+        ClearOverrideLookups(release: false);
+
+        if (transformOverrides.Length > 1)
+        {
+            var map = _transformByGoId ??= new Dictionary<long, List<Scene3DLiveTransformOverride>>(transformOverrides.Length);
+            for (int i = 0; i < transformOverrides.Length; i++)
+            {
+                var ov = transformOverrides[i];
+                if (ov == null || ov.GameObjectPathId == 0)
+                {
+                    continue;
+                }
+                if (!map.TryGetValue(ov.GameObjectPathId, out var list))
+                {
+                    list = _transformListPool.Count > 0
+                        ? _transformListPool[^1]
+                        : new List<Scene3DLiveTransformOverride>(2);
+                    if (_transformListPool.Count > 0)
+                    {
+                        _transformListPool.RemoveAt(_transformListPool.Count - 1);
+                    }
+                    map[ov.GameObjectPathId] = list;
+                }
+                list.Add(ov);
+            }
+        }
+
+        if (sessionSlots.Length > 0)
+        {
+            for (int i = 0; i < sessionSlots.Length; i++)
+            {
+                var ov = sessionSlots[i].Override;
+                if (ov == null)
+                {
+                    continue;
+                }
+
+                if (ov.MaterialPathId != 0)
+                {
+                    var pathMap = _sessionByPathId ??= new Dictionary<long, List<int>>(sessionSlots.Length);
+                    AddIntLookupEntry(pathMap, ov.MaterialPathId, i);
+                }
+                else if (!string.IsNullOrWhiteSpace(ov.MaterialName))
+                {
+                    var nameMap = _sessionByName ??= new Dictionary<string, List<int>>(sessionSlots.Length, StringComparer.OrdinalIgnoreCase);
+                    AddStringLookupEntry(nameMap, ov.MaterialName, i);
+                }
+            }
+        }
+    }
+
+    private void AddIntLookupEntry(Dictionary<long, List<int>> map, long key, int value)
+    {
+        if (!map.TryGetValue(key, out var list))
+        {
+            list = RentIntList();
+            map[key] = list;
+        }
+        list.Add(value);
+    }
+
+    private void AddStringLookupEntry(Dictionary<string, List<int>> map, string key, int value)
+    {
+        if (!map.TryGetValue(key, out var list))
+        {
+            list = RentIntList();
+            map[key] = list;
+        }
+        list.Add(value);
+    }
+
+    private List<int> RentIntList()
+    {
+        if (_intListPool.Count > 0)
+        {
+            var reused = _intListPool[^1];
+            _intListPool.RemoveAt(_intListPool.Count - 1);
+            return reused;
+        }
+        return new List<int>(2);
+    }
+
+    private Scene3DLiveTransformOverride? LookupTransformOverride(
+        Scene3DRenderItem item,
+        Scene3DLiveTransformOverride[] overrides)
+    {
+        if (overrides.Length == 1)
+        {
+            return SceneItemOverrides.MatchesSceneItemTransformOverride(item, overrides[0]) ? overrides[0] : null;
+        }
+
+        if (item.GameObjectPathId == 0
+            || _transformByGoId == null
+            || !_transformByGoId.TryGetValue(item.GameObjectPathId, out var list))
+        {
+            return null;
+        }
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (SceneItemOverrides.MatchesSceneItemTransformOverride(item, list[i]))
+            {
+                return list[i];
+            }
+        }
+        return null;
+    }
+
+    private MaterialLivePreviewOverride? ResolveItemMaterialOverrideIndexed(
+        Scene3DRenderItem item,
+        MaterialLivePreviewOverride? editorOverride,
+        SessionMaterialSlot[] sessionSlots,
+        bool hasSessionSlots,
+        out int sessionSlotIndex)
+    {
+        sessionSlotIndex = -1;
+        if (item.IsCollider)
+        {
+            return null;
+        }
+
+        if (editorOverride != null && MaterialLivePreviewService.MatchesSceneItem(item, editorOverride))
+        {
+            return editorOverride;
+        }
+
+        if (!hasSessionSlots)
+        {
+            return null;
+        }
+
+        // Check both path-ID and name-based session slot indexes and select the smallest slot index
+        // to preserve exact first-match precedence across sessionSlots.
+        int bestSlot = int.MaxValue;
+        if (item.MaterialPathId != 0
+            && _sessionByPathId != null
+            && _sessionByPathId.TryGetValue(item.MaterialPathId, out var pathCandidates))
+        {
+            for (int i = 0; i < pathCandidates.Count; i++)
+            {
+                int slotIdx = pathCandidates[i];
+                if (slotIdx >= bestSlot)
+                {
+                    break;
+                }
+                if (MaterialLivePreviewService.MatchesSceneItem(item, sessionSlots[slotIdx].Override))
+                {
+                    bestSlot = slotIdx;
+                    break;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.MaterialName)
+            && _sessionByName != null
+            && _sessionByName.TryGetValue(item.MaterialName, out var nameCandidates))
+        {
+            for (int i = 0; i < nameCandidates.Count; i++)
+            {
+                int slotIdx = nameCandidates[i];
+                if (slotIdx >= bestSlot)
+                {
+                    break;
+                }
+                if (MaterialLivePreviewService.MatchesSceneItem(item, sessionSlots[slotIdx].Override))
+                {
+                    bestSlot = slotIdx;
+                    break;
+                }
+            }
+        }
+
+        if (bestSlot == int.MaxValue)
+        {
+            return null;
+        }
+
+        sessionSlotIndex = bestSlot;
+        return sessionSlots[bestSlot].Override;
+    }
+
+    private bool MatchesCachedBuild(
+        List<Scene3DRenderItem> visibleItems,
+        SceneUniqueGpuMesh[]? gpuMeshes,
+        Dictionary<int, int>? animatedItemMeshIndices,
+        int[]? gpuTextures,
+        bool[]? gpuTexAlpha,
+        bool enableSceneTextures,
+        bool usePbrShader,
+        bool isUnifiedSingle,
+        MaterialLivePreviewOverride? liveOverride,
+        Scene3DLiveTransformOverride[] transformOverrides,
+        SessionMaterialSlot[] sessionSlots,
+        OpenTK.Mathematics.Vector4[]? singleAssetTints,
+        int liveBaseTexId,
+        int liveNormalTexId,
+        int liveMaskTexId,
+        int liveEmissionTexId,
+        bool liveBaseHasAlpha)
+    {
+        if (!_buildCacheValid
+            || visibleItems.Count != _cachedItemStates.Count
+            || _cachedEnableSceneTextures != enableSceneTextures
+            || _cachedUsePbrShader != usePbrShader
+            || _cachedIsUnifiedSingle != isUnifiedSingle
+            || !ReferenceEquals(_cachedLiveOverride, liveOverride)
+            || _cachedLiveBaseTexId != liveBaseTexId
+            || _cachedLiveNormalTexId != liveNormalTexId
+            || _cachedLiveMaskTexId != liveMaskTexId
+            || _cachedLiveEmissionTexId != liveEmissionTexId
+            || _cachedLiveBaseHasAlpha != liveBaseHasAlpha
+            || !TransformOverridesMatch(transformOverrides)
+            || !SessionSlotsMatch(sessionSlots)
+            || !SingleAssetTintsMatch(singleAssetTints))
+        {
+            return false;
+        }
+
+        int meshCount = gpuMeshes?.Length ?? 0;
+        bool hasAnimMeshes = animatedItemMeshIndices != null && animatedItemMeshIndices.Count > 0;
+        for (int i = 0; i < visibleItems.Count; i++)
+        {
+            var item = visibleItems[i];
+            var cached = _cachedItemStates[i];
+            if (!ReferenceEquals(item, cached.Item))
+            {
+                return false;
+            }
+
+            int effectiveMeshIdx = hasAnimMeshes && animatedItemMeshIndices!.TryGetValue(item.Index, out int animMeshIdx)
+                ? animMeshIdx
+                : item.MeshIndex;
+            if (effectiveMeshIdx != cached.EffectiveMeshIdx)
+            {
+                return false;
+            }
+
+            SceneUniqueGpuMesh? gpuMesh = (gpuMeshes != null && (uint)effectiveMeshIdx < (uint)meshCount)
+                ? gpuMeshes[effectiveMeshIdx]
+                : null;
+            if (!ReferenceEquals(gpuMesh, cached.GpuMesh))
+            {
+                return false;
+            }
+
+            int texId0 = ResolveUploadedTexId(gpuTextures, item.TextureIndex);
+            if (texId0 != cached.TexId0)
+            {
+                return false;
+            }
+
+            if (usePbrShader)
+            {
+                if (ResolveUploadedTexId(gpuTextures, item.NormalTextureIndex) != cached.TexId1
+                    || ResolveUploadedTexId(gpuTextures, item.MaskTextureIndex) != cached.TexId2
+                    || ResolveUploadedTexId(gpuTextures, item.EmissionTextureIndex) != cached.TexId3)
+                {
+                    return false;
+                }
+            }
+
+            bool tex0HasAlpha = enableSceneTextures
+                && texId0 != 0
+                && gpuTexAlpha != null
+                && (uint)item.TextureIndex < (uint)gpuTexAlpha.Length
+                && gpuTexAlpha[item.TextureIndex];
+            if (tex0HasAlpha != cached.Tex0HasAlpha)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool TransformOverridesMatch(Scene3DLiveTransformOverride[] overrides)
+    {
+        if (overrides.Length != _cachedTransformOverrides.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < overrides.Length; i++)
+        {
+            if (!_cachedTransformOverrides[i].Matches(overrides[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool SessionSlotsMatch(SessionMaterialSlot[] slots)
+    {
+        if (slots.Length != _cachedSessionSlots.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < slots.Length; i++)
+        {
+            if (!_cachedSessionSlots[i].Matches(slots[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool SingleAssetTintsMatch(OpenTK.Mathematics.Vector4[]? tints)
+    {
+        int len = tints?.Length ?? -1;
+        if (len != _cachedSingleAssetTintCount)
+        {
+            return false;
+        }
+        if (len <= 0)
+        {
+            return true;
+        }
+        return tints.AsSpan().SequenceEqual(_cachedSingleAssetTints.AsSpan(0, len));
+    }
+
+    private void SnapshotBuildInputs(
+        bool enableSceneTextures,
+        bool usePbrShader,
+        bool isUnifiedSingle,
+        MaterialLivePreviewOverride? liveOverride,
+        int liveBaseTexId,
+        int liveNormalTexId,
+        int liveMaskTexId,
+        int liveEmissionTexId,
+        bool liveBaseHasAlpha,
+        Scene3DLiveTransformOverride[] transformOverrides,
+        SessionMaterialSlot[] sessionSlots,
+        OpenTK.Mathematics.Vector4[]? singleAssetTints,
+        int visibleOpaque,
+        int visibleOverlay)
+    {
+        _cachedEnableSceneTextures = enableSceneTextures;
+        _cachedUsePbrShader = usePbrShader;
+        _cachedIsUnifiedSingle = isUnifiedSingle;
+        _cachedLiveOverride = liveOverride;
+        _cachedLiveBaseTexId = liveBaseTexId;
+        _cachedLiveNormalTexId = liveNormalTexId;
+        _cachedLiveMaskTexId = liveMaskTexId;
+        _cachedLiveEmissionTexId = liveEmissionTexId;
+        _cachedLiveBaseHasAlpha = liveBaseHasAlpha;
+        _cachedVisibleOpaque = visibleOpaque;
+        _cachedVisibleOverlay = visibleOverlay;
+
+        _cachedTransformOverrides.Clear();
+        for (int i = 0; i < transformOverrides.Length; i++)
+        {
+            _cachedTransformOverrides.Add(new TransformOverrideSnapshot(transformOverrides[i]));
+        }
+
+        _cachedSessionSlots.Clear();
+        for (int i = 0; i < sessionSlots.Length; i++)
+        {
+            _cachedSessionSlots.Add(new SessionSlotSnapshot(sessionSlots[i]));
+        }
+
+        if (singleAssetTints == null)
+        {
+            _cachedSingleAssetTintCount = -1;
+        }
+        else
+        {
+            _cachedSingleAssetTintCount = singleAssetTints.Length;
+            if (_cachedSingleAssetTints.Length < singleAssetTints.Length)
+            {
+                _cachedSingleAssetTints = new OpenTK.Mathematics.Vector4[singleAssetTints.Length];
+            }
+            if (singleAssetTints.Length > 0)
+            {
+                Array.Copy(singleAssetTints, _cachedSingleAssetTints, singleAssetTints.Length);
+            }
+        }
+
+        _buildCacheValid = true;
     }
 
     private static void WriteInstanceToBuffer(
@@ -424,35 +1253,6 @@ internal sealed class SceneDrawPlanner
         dst[offset + 29] = em.Y;
         dst[offset + 30] = em.Z;
         dst[offset + 31] = useOverride ? liveOverride!.AlphaMode : item.AlphaMode;
-    }
-
-    private static MaterialLivePreviewOverride? ResolveItemMaterialOverride(
-        Scene3DRenderItem item,
-        MaterialLivePreviewOverride? editorOverride,
-        SessionMaterialSlot[] sessionSlots,
-        out int sessionSlotIndex)
-    {
-        sessionSlotIndex = -1;
-        if (item.IsCollider)
-        {
-            return null;
-        }
-
-        if (editorOverride != null && MaterialLivePreviewService.MatchesSceneItem(item, editorOverride))
-        {
-            return editorOverride;
-        }
-
-        for (int i = 0; i < sessionSlots.Length; i++)
-        {
-            if (MaterialLivePreviewService.MatchesSceneItem(item, sessionSlots[i].Override))
-            {
-                sessionSlotIndex = i;
-                return sessionSlots[i].Override;
-            }
-        }
-
-        return null;
     }
 
     private static int EncodeSessionSentinel(int slotIndex, int channel)

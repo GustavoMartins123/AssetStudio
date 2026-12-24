@@ -63,12 +63,16 @@ public sealed class Scene3DOcclusionCuller
     private byte[] _clipOutcodesScratch = Array.Empty<byte>();
     private OccluderCandidate[] _candidateHeap = new OccluderCandidate[DefaultMaxOccluders];
     private int[] _occluderItemStamps = Array.Empty<int>();
+    private HashSet<int>? _occluderItemFallback;
     private int _frameStamp;
+    private int[] _drawnItemStamps = Array.Empty<int>();
+    private HashSet<int>? _drawnItemFallback;
+    private int _drawnStamp;
 
     public Scene3DOcclusionCuller(int width = DefaultWidth, int height = DefaultHeight)
     {
-        Width = Math.Clamp(width, 32, 512);
-        Height = Math.Clamp(height, 18, 288);
+        Width = Math.Max(1, width);
+        Height = Math.Max(1, height);
 
         var widths = new List<int>(10);
         var heights = new List<int>(10);
@@ -157,19 +161,42 @@ public sealed class Scene3DOcclusionCuller
             Array.Clear(_occluderItemStamps, 0, _occluderItemStamps.Length);
             _frameStamp = 1;
         }
+        _occluderItemFallback?.Clear();
+    }
+
+    public int ComputeRecommendedTriangleBudget()
+    {
+        double areaScale = Math.Max(1.0, (Width * (double)Height) / (DefaultWidth * (double)DefaultHeight));
+        return (int)Math.Min(int.MaxValue / 2, Math.Ceiling(DefaultTriangleBudget * areaScale));
+    }
+
+    public int ComputeRecommendedMaxOccluders()
+    {
+        double areaScale = Math.Max(1.0, (Width * (double)Height) / (DefaultWidth * (double)DefaultHeight));
+        return (int)Math.Min(int.MaxValue / 2, Math.Ceiling(DefaultMaxOccluders * areaScale));
+    }
+
+    public int ComputeRecommendedMaxTrianglesPerOccluder(int triangleBudget)
+    {
+        if (triangleBudget <= 0)
+        {
+            return 0;
+        }
+        return Math.Max(DefaultMaxTrianglesPerOccluder, triangleBudget >> 1);
     }
 
     /// <summary>
     /// Selects top-N nearest large solid opaque meshes up to <paramref name="triangleBudget"/>,
     /// rasterizes them into the software depth buffer, and builds the Hi-Z pyramid.
+    /// Pass <c>-1</c> for any budget argument to derive soft defaults from the Hi-Z buffer size.
     /// </summary>
     public void RasterizeOccluders(
         IReadOnlyList<Scene3DRenderItem> candidates,
         IReadOnlyList<Scene3DOccluderMesh?> occluderMeshes,
         bool[]? textureHasAlpha = null,
-        int triangleBudget = DefaultTriangleBudget,
-        int maxOccluders = DefaultMaxOccluders,
-        int maxTrianglesPerOccluder = DefaultMaxTrianglesPerOccluder,
+        int triangleBudget = -1,
+        int maxOccluders = -1,
+        int maxTrianglesPerOccluder = -1,
         IReadOnlySet<int>? drawnItems = null)
     {
         if (candidates == null || candidates.Count == 0 || occluderMeshes == null || occluderMeshes.Count == 0)
@@ -177,14 +204,33 @@ public sealed class Scene3DOcclusionCuller
             return;
         }
 
-        if (triangleBudget <= 0 || maxOccluders <= 0)
+        int effectiveTriangleBudget = triangleBudget < 0 ? ComputeRecommendedTriangleBudget() : triangleBudget;
+        int effectiveMaxOccluders = maxOccluders < 0 ? ComputeRecommendedMaxOccluders() : maxOccluders;
+        int effectiveMaxTrisPerOccluder = maxTrianglesPerOccluder < 0
+            ? ComputeRecommendedMaxTrianglesPerOccluder(effectiveTriangleBudget)
+            : maxTrianglesPerOccluder;
+
+        if (effectiveTriangleBudget <= 0 || effectiveMaxOccluders <= 0 || effectiveMaxTrisPerOccluder <= 0)
         {
             return;
         }
 
-        if (_candidateHeap.Length < maxOccluders)
+        bool hasDrawnFilter = false;
+        bool hasDrawnFallback = false;
+        int drawnStamp = 0;
+        if (drawnItems != null)
         {
-            _candidateHeap = new OccluderCandidate[maxOccluders];
+            if (drawnItems.Count == 0)
+            {
+                return;
+            }
+            hasDrawnFilter = true;
+            drawnStamp = PopulateDrawnItemLookup(drawnItems, candidates.Count, out hasDrawnFallback);
+        }
+
+        if (_candidateHeap.Length < effectiveMaxOccluders)
+        {
+            _candidateHeap = new OccluderCandidate[effectiveMaxOccluders];
         }
 
         int heapCount = 0;
@@ -194,7 +240,11 @@ public sealed class Scene3DOcclusionCuller
         for (int i = 0; i < candidates.Count; i++)
         {
             var item = candidates[i];
-            if (!IsEligibleOccluder(item, textureHasAlpha) || (drawnItems != null && !drawnItems.Contains(item.Index)))
+            if (!IsEligibleOccluder(item, textureHasAlpha))
+            {
+                continue;
+            }
+            if (hasDrawnFilter && !IsItemDrawn(item.Index, drawnStamp, hasDrawnFallback))
             {
                 continue;
             }
@@ -212,7 +262,7 @@ public sealed class Scene3DOcclusionCuller
             }
 
             int triCount = occMesh.TriangleCount;
-            if (triCount <= 0 || triCount > maxTrianglesPerOccluder)
+            if (triCount <= 0 || triCount > effectiveMaxTrisPerOccluder)
             {
                 continue;
             }
@@ -237,7 +287,7 @@ public sealed class Scene3DOcclusionCuller
                 continue;
             }
 
-            if (heapCount < maxOccluders)
+            if (heapCount < effectiveMaxOccluders)
             {
                 HeapPush(_candidateHeap, ref heapCount, new OccluderCandidate(i, meshIdx, triCount, score));
             }
@@ -256,7 +306,7 @@ public sealed class Scene3DOcclusionCuller
         // Sort selected top-K candidates descending by projected screen-area score
         Array.Sort(_candidateHeap, 0, heapCount, CandidateScoreDescendingComparer.Instance);
 
-        int remainingBudget = triangleBudget;
+        int remainingBudget = effectiveTriangleBudget;
         for (int k = 0; k < heapCount && remainingBudget > 0; k++)
         {
             var cand = _candidateHeap[k];
@@ -264,7 +314,7 @@ public sealed class Scene3DOcclusionCuller
             {
                 continue;
             }
-            if (cand.TriangleCount > triangleBudget)
+            if (cand.TriangleCount > effectiveTriangleBudget)
             {
                 continue;
             }
@@ -427,7 +477,11 @@ public sealed class Scene3DOcclusionCuller
         }
 
         // Occluders rasterized into this frame's Z-buffer must never self-occlude
-        if ((uint)item.Index < (uint)_occluderItemStamps.Length && _occluderItemStamps[item.Index] == _frameStamp)
+        if (item.Index >= 0 && (uint)item.Index < (uint)_occluderItemStamps.Length && _occluderItemStamps[item.Index] == _frameStamp)
+        {
+            return false;
+        }
+        if (_occluderItemFallback != null && _occluderItemFallback.Count > 0 && _occluderItemFallback.Contains(item.Index))
         {
             return false;
         }
@@ -445,7 +499,7 @@ public sealed class Scene3DOcclusionCuller
             return false;
         }
 
-        // 1) Never cull objects whose AABB encloses or touches the camera near neighborhood
+        // Never cull objects whose AABB encloses or touches the camera near neighborhood
         float nearPad = MathF.Max(_nearPlane * 1.5f, 0.25f);
         var cam = _cameraPos;
         if (cam.X >= worldMin.X - nearPad && cam.X <= worldMax.X + nearPad
@@ -455,7 +509,7 @@ public sealed class Scene3DOcclusionCuller
             return false;
         }
 
-        // 2) Factored 8-corner clip-space projection (1 mat4-vec4 + 3 scaled basis vectors + 7 adds)
+        // Factored 8-corner clip-space projection (1 mat4-vec4 + 3 scaled basis vectors + 7 adds)
         var vp = _viewProj;
         var c000 = new System.Numerics.Vector4(
             worldMin.X * vp.M11 + worldMin.Y * vp.M21 + worldMin.Z * vp.M31 + vp.M41,
@@ -478,7 +532,7 @@ public sealed class Scene3DOcclusionCuller
         var c011 = c010 + dz;
         var c111 = c110 + dz;
 
-        // 3) Conservative near-plane guard: any corner touching/crossing the near plane -> NEVER cull
+        // Conservative near-plane guard: any corner touching/crossing the near plane -> NEVER cull
         if (c000.W <= 1e-4f || c000.Z + c000.W <= 0f
             || c100.W <= 1e-4f || c100.Z + c100.W <= 0f
             || c010.W <= 1e-4f || c010.Z + c010.W <= 0f
@@ -510,7 +564,7 @@ public sealed class Scene3DOcclusionCuller
             return false;
         }
 
-        // 4) Screen-space small-feature culling for distant sub-pixel clutter
+        // Screen-space small-feature culling for distant sub-pixel clutter
         if (enableSmallFeatureCulling && _viewportWidth > 16f && _viewportHeight > 16f && SmallFeaturePixelThreshold > 0f)
         {
             float pxW = (maxX - minX) * 0.5f * _viewportWidth;
@@ -530,7 +584,7 @@ public sealed class Scene3DOcclusionCuller
             return false;
         }
 
-        // 5) Conservative Hi-Z query (expand screen rect by 1 low-res pixel on all sides so doorways/edges stay 100% safe)
+        // Conservative Hi-Z query (expand screen rect by 1 low-res pixel on all sides so doorways/edges stay 100% safe)
         float clampedMinX = minX < -1f ? -1f : minX;
         float clampedMaxX = maxX > 1f ? 1f : maxX;
         float clampedMinY = minY < -1f ? -1f : minY;
@@ -812,14 +866,81 @@ public sealed class Scene3DOcclusionCuller
         }
     }
 
+    private int PopulateDrawnItemLookup(IReadOnlySet<int> drawnItems, int candidateCount, out bool hasFallback)
+    {
+        hasFallback = false;
+        _drawnStamp++;
+        if (_drawnStamp == int.MaxValue)
+        {
+            Array.Clear(_drawnItemStamps, 0, _drawnItemStamps.Length);
+            _drawnStamp = 1;
+        }
+        _drawnItemFallback?.Clear();
+
+        int stamp = _drawnStamp;
+        long denseLimit = Math.Max((long)candidateCount * 8L, 65_536L);
+
+        void Record(int idx)
+        {
+            if (idx >= 0 && (long)idx < denseLimit)
+            {
+                if (idx >= _drawnItemStamps.Length)
+                {
+                    int newLen = Math.Max(idx + 1, Math.Max(256, _drawnItemStamps.Length * 2));
+                    Array.Resize(ref _drawnItemStamps, newLen);
+                }
+                _drawnItemStamps[idx] = stamp;
+            }
+            else
+            {
+                (_drawnItemFallback ??= new HashSet<int>()).Add(idx);
+            }
+        }
+
+        if (drawnItems is HashSet<int> concreteSet)
+        {
+            foreach (int idx in concreteSet)
+            {
+                Record(idx);
+            }
+        }
+        else
+        {
+            foreach (int idx in drawnItems)
+            {
+                Record(idx);
+            }
+        }
+
+        hasFallback = _drawnItemFallback != null && _drawnItemFallback.Count > 0;
+        return stamp;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsItemDrawn(int itemIndex, int stamp, bool hasFallback)
+    {
+        if (itemIndex >= 0 && (uint)itemIndex < (uint)_drawnItemStamps.Length && _drawnItemStamps[itemIndex] == stamp)
+        {
+            return true;
+        }
+        return hasFallback && _drawnItemFallback!.Contains(itemIndex);
+    }
+
     private void MarkItemAsOccluder(int itemIndex)
     {
-        if (itemIndex >= _occluderItemStamps.Length)
+        const int DenseOccluderThreshold = 4_194_304;
+        if ((uint)itemIndex < (uint)DenseOccluderThreshold)
         {
-            int newLen = Math.Max(itemIndex + 1, Math.Max(256, _occluderItemStamps.Length * 2));
-            Array.Resize(ref _occluderItemStamps, newLen);
+            if (itemIndex >= _occluderItemStamps.Length)
+            {
+                int newLen = Math.Max(itemIndex + 1, Math.Max(256, _occluderItemStamps.Length * 2));
+                Array.Resize(ref _occluderItemStamps, newLen);
+            }
+            _occluderItemStamps[itemIndex] = _frameStamp;
+            return;
         }
-        _occluderItemStamps[itemIndex] = _frameStamp;
+
+        (_occluderItemFallback ??= new HashSet<int>()).Add(itemIndex);
     }
 
     private static void HeapPush(OccluderCandidate[] heap, ref int count, OccluderCandidate item)
