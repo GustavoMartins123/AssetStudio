@@ -221,7 +221,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetTexture(kind, tex.Slot, gpu.Image);
                 if (tex.SamplerSlot >= 0)
                 {
-                    _device.SetSampler(kind, tex.SamplerSlot, gpu.Sampler);
+                    var sampler = ResolveValidSampler(tex.DynamicKind, gpu.Sampler);
+                    if (sampler.IsValid)
+                    {
+                        _device.SetSampler(kind, tex.SamplerSlot, sampler);
+                    }
                 }
             }
 
@@ -229,8 +233,63 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < samplers.Length; i++)
             {
                 var sampler = samplers[i];
-                _device.SetSampler(kind, sampler.Slot, sampler.Sampler);
+                if (sampler.Sampler.IsValid)
+                {
+                    _device.SetSampler(kind, sampler.Slot, sampler.Sampler);
+                }
             }
+        }
+
+        private GpuSamplerHandle EnsureFallbackLinearWrapSampler()
+        {
+            if (!_fallbackLinearWrapSampler.IsValid)
+            {
+                _fallbackLinearWrapSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 0, Anisotropy: 8));
+            }
+            return _fallbackLinearWrapSampler;
+        }
+
+        private GpuSamplerHandle EnsureFallbackShadowCmpSampler()
+        {
+            if (!_fallbackShadowCmpSampler.IsValid)
+            {
+                _fallbackShadowCmpSampler = _device.CreateSampler(new PreviewSamplerDesc(
+                    FilterMode: 1,
+                    WrapMode: 1,
+                    Anisotropy: 1,
+                    MipBias: 0f,
+                    Comparison: true,
+                    ComparisonFunc: ShaderPreviewDepth.GEqual,
+                    BorderZero: true));
+            }
+            return _fallbackShadowCmpSampler;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private GpuSamplerHandle ResolveValidSampler(DynamicTextureKind dynamicKind, GpuSamplerHandle candidate)
+        {
+            if (candidate.IsValid)
+            {
+                return candidate;
+            }
+
+            if (dynamicKind is DynamicTextureKind.MainLightShadowMap
+                or DynamicTextureKind.HdrpCascadeShadowAtlas
+                or DynamicTextureKind.HdrpPunctualShadowAtlas)
+            {
+                if (dynamicKind is DynamicTextureKind.HdrpCascadeShadowAtlas or DynamicTextureKind.HdrpPunctualShadowAtlas
+                    && _hdrpShadowComparisonSampler.IsValid)
+                {
+                    return _hdrpShadowComparisonSampler;
+                }
+                if (_shadowComparisonSampler.IsValid)
+                {
+                    return _shadowComparisonSampler;
+                }
+                return EnsureFallbackShadowCmpSampler();
+            }
+
+            return EnsureFallbackLinearWrapSampler();
         }
 
         private void RebindDynamicPerDrawTextures(
@@ -255,7 +314,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.SetTexture(kind, tex.Slot, gpu.Image);
                     if (tex.SamplerSlot >= 0)
                     {
-                        _device.SetSampler(kind, tex.SamplerSlot, gpu.Sampler);
+                        var sampler = ResolveValidSampler(tex.DynamicKind, gpu.Sampler);
+                        if (sampler.IsValid)
+                        {
+                            _device.SetSampler(kind, tex.SamplerSlot, sampler);
+                        }
                     }
                 }
             }

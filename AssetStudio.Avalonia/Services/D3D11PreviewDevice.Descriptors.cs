@@ -175,6 +175,20 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         if (!changed)
         {
+            if (_boundCsUavMask != 0 || _hasBoundTargets || _hasBoundOmAppendUav)
+            {
+                for (int i = 0; i < textures.Length; i++)
+                {
+                    if (_boundCsUavMask == 0 && !_hasBoundTargets && !_hasBoundOmAppendUav)
+                    {
+                        break;
+                    }
+                    if (views[i] != 0)
+                    {
+                        UnbindConflictingWriteOutputsForSrv(resources[i], mips[i]);
+                    }
+                }
+            }
             return;
         }
         if (canCache)
@@ -185,7 +199,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 nint view = views[i];
                 int idx = baseCacheIdx + i;
                 bool slotChanged = _boundSrvs[idx].View != view;
-                if (slotChanged && view != 0)
+                if (view != 0 && (slotChanged || _boundCsUavMask != 0 || _hasBoundTargets || _hasBoundOmAppendUav))
                 {
                     UnbindConflictingWriteOutputsForSrv(resources[i], mips[i]);
                 }
@@ -235,7 +249,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
     {
-        if (!_samplers.TryGet(sampler.Id, out nint handle))
+        nint handle = 0;
+        if (sampler.IsValid && !_samplers.TryGet(sampler.Id, out handle))
         {
             throw new InvalidOperationException("Invalid sampler handle.");
         }
@@ -381,6 +396,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
             int cacheIndex = stageIndex * ShaderResourceSlots + slot;
             if (_boundSrvs[cacheIndex].View == view)
             {
+                if (view != 0 && (_boundCsUavMask != 0 || _hasBoundTargets || _hasBoundOmAppendUav))
+                {
+                    UnbindConflictingWriteOutputsForSrv(resource, mipLevel);
+                }
                 return;
             }
             if (view != 0)

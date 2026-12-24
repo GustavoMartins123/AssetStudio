@@ -45,6 +45,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _readback.UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: false);
                 long frameId = ++_frameId;
+                TryRebindRestoredTextures();
 
                 var (near, far) = ResolveProjectionNearFar(in projection, cameraNear, cameraFar);
                 var renderProjection = ConvertProjectionToReversedZ(projection, near, far);

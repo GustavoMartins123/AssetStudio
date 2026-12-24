@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -32,23 +33,46 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsVector3 LocalMax);
 
         private sealed class SharedGpuMeshBuffers(
+            long id,
             GpuBufferHandle stream0,
             GpuBufferHandle stream1,
             GpuBufferHandle stream2,
             GpuBufferHandle monolithicVertices,
             GpuBufferHandle sharedIndices,
+            long vertexBytes,
+            long sharedIndexBytes,
             int initialRefCount)
         {
             private int _refCount = initialRefCount;
 
+            public long Id { get; } = id;
             public GpuBufferHandle Stream0 { get; } = stream0;
             public GpuBufferHandle Stream1 { get; } = stream1;
             public GpuBufferHandle Stream2 { get; } = stream2;
             public GpuBufferHandle MonolithicVertices { get; } = monolithicVertices;
             public GpuBufferHandle SharedIndices { get; } = sharedIndices;
+            public long VertexBytes { get; } = Math.Max(0L, vertexBytes);
+            public long SharedIndexBytes { get; } = Math.Max(0L, sharedIndexBytes);
+            public int OwnerMeshKey { get; set; }
+            public HashSet<int> MemberMeshKeys { get; } = new();
 
             public bool ReleaseRef() => Interlocked.Decrement(ref _refCount) == 0;
         }
+
+        private sealed class MeshResidencyRecord
+        {
+            public required int MeshKey { get; init; }
+            public required string VbResidencyKey { get; init; }
+            public required string IbResidencyKey { get; init; }
+            public long TrackedVbBytes { get; set; }
+            public long TrackedIbBytes { get; set; }
+            public bool HasIbEntry { get; set; }
+            public bool VisibleInLastFrame { get; set; }
+            public GpuResidencySignals Signals { get; set; }
+        }
+
+        private readonly Dictionary<int, MeshResidencyRecord> _meshResidencyRecords = new();
+        private long _nextSharedMeshGroupId;
 
         private readonly record struct SceneMesh(
             GpuBufferHandle Stream0,
@@ -123,13 +147,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void SetMeshEntry(int key, in SceneMesh mesh)
         {
             var entry = mesh with { ShadowRevision = ++_shadowResourceRevision };
+            bool hadPrevious;
+            SceneMesh previous;
             if (TryGetMeshSlot(key, out int existingSlot))
             {
+                previous = _denseMeshes[existingSlot];
+                hadPrevious = true;
                 _denseMeshes[existingSlot] = entry;
                 _denseMeshOccupied[existingSlot] = true;
+                RegisterOrUpdateMeshResidency(key, in entry, in previous, hadPrevious);
                 return;
             }
 
+            hadPrevious = false;
+            previous = default;
             int slot = _freeMeshSlots.Count > 0 ? _freeMeshSlots.Pop() : _meshSlotHighWater++;
             if (slot >= _denseMeshes.Length)
             {
@@ -148,6 +179,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _meshOverflowSlots[key] = slot;
             }
             _meshCount++;
+            RegisterOrUpdateMeshResidency(key, in entry, in previous, hadPrevious);
         }
 
         private bool RemoveMeshEntry(int key, out SceneMesh previous)
@@ -175,8 +207,322 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _freeMeshSlots.Push(slot);
             _meshCount--;
             _shadowResourceRevision++;
+            UnregisterMeshResidency(key, in previous);
             return true;
         }
+
+        private static void ComputeStandaloneMeshBytes(in SceneMesh mesh, out long vbBytes, out long ibBytes)
+        {
+            int vertCount = mesh.VertexCapacity > 0 ? mesh.VertexCapacity : mesh.VertexCount;
+            if (vertCount < 0)
+            {
+                vertCount = 0;
+            }
+
+            if (mesh.MonolithicVertices.IsValid)
+            {
+                vbBytes = (long)vertCount * ShaderPreviewRenderer.VertexStride;
+            }
+            else
+            {
+                long perVertex = 0L;
+                if (mesh.Stream0.IsValid) perVertex += ShaderPreviewRenderer.PositionUv0VertexStride;
+                if (mesh.Stream1.IsValid) perVertex += ShaderPreviewRenderer.ShadingVertexStride;
+                if (mesh.IsExtended && mesh.Stream2.IsValid) perVertex += ShaderPreviewRenderer.ExtendedVertexStride;
+                vbBytes = (long)vertCount * perVertex;
+            }
+
+            int idxCount = mesh.IndexCapacity > 0 ? mesh.IndexCapacity : mesh.Count;
+            if (idxCount < 0)
+            {
+                idxCount = 0;
+            }
+            ibBytes = mesh.Indices.IsValid ? (long)idxCount * (mesh.IsIndex16 ? sizeof(ushort) : sizeof(uint)) : 0L;
+        }
+
+        private void ComputeEffectiveMeshResidencyBytes(int meshKey, in SceneMesh mesh, out long vbBytes, out long ibBytes, out bool hasIbEntry)
+        {
+            if (mesh.SharedBuffers is { } shared)
+            {
+                bool isOwner = shared.OwnerMeshKey == meshKey;
+                vbBytes = isOwner ? shared.VertexBytes : 0L;
+                bool usesSharedIb = mesh.Indices == shared.SharedIndices;
+                if (usesSharedIb)
+                {
+                    ibBytes = isOwner ? shared.SharedIndexBytes : 0L;
+                    hasIbEntry = isOwner && shared.SharedIndexBytes > 0L;
+                }
+                else
+                {
+                    int idxCount = mesh.IndexCapacity > 0 ? mesh.IndexCapacity : mesh.Count;
+                    ibBytes = mesh.Indices.IsValid ? (long)Math.Max(0, idxCount) * (mesh.IsIndex16 ? sizeof(ushort) : sizeof(uint)) : 0L;
+                    hasIbEntry = ibBytes > 0L;
+                }
+                return;
+            }
+
+            ComputeStandaloneMeshBytes(in mesh, out vbBytes, out ibBytes);
+            hasIbEntry = ibBytes > 0L;
+        }
+
+        private void DetachSharedMeshMember(int meshKey, SharedGpuMeshBuffers shared)
+        {
+            if (!shared.MemberMeshKeys.Remove(meshKey))
+            {
+                return;
+            }
+
+            if (shared.OwnerMeshKey != meshKey || shared.MemberMeshKeys.Count == 0)
+            {
+                return;
+            }
+
+            int nextOwner = 0;
+            foreach (int memberKey in shared.MemberMeshKeys)
+            {
+                nextOwner = memberKey;
+                break;
+            }
+
+            shared.OwnerMeshKey = nextOwner;
+            if (TryGetMesh(nextOwner, out var nextOwnerMesh) && _meshResidencyRecords.TryGetValue(nextOwner, out var nextRecord))
+            {
+                ComputeEffectiveMeshResidencyBytes(nextOwner, in nextOwnerMesh, out long vbBytes, out long ibBytes, out bool hasIbEntry);
+                nextRecord.TrackedVbBytes = vbBytes;
+                nextRecord.TrackedIbBytes = ibBytes;
+                nextRecord.HasIbEntry = hasIbEntry;
+                var manager = EnsureResidencyManager();
+                var signals = nextRecord.Signals;
+                int capturedOwner = nextOwner;
+                manager.RegisterOrUpdate(nextRecord.VbResidencyKey, GpuMemoryCategory.VertexBuffers, vbBytes, in signals, () => EvictMeshFromResidency(capturedOwner));
+                if (hasIbEntry)
+                {
+                    manager.RegisterOrUpdate(nextRecord.IbResidencyKey, GpuMemoryCategory.IndexBuffers, ibBytes, in signals, () => EvictMeshFromResidency(capturedOwner));
+                }
+                else
+                {
+                    manager.Unregister(nextRecord.IbResidencyKey);
+                }
+            }
+        }
+
+        private void RegisterOrUpdateMeshResidency(int meshKey, in SceneMesh entry, in SceneMesh previous, bool hadPrevious)
+        {
+            if (hadPrevious && previous.SharedBuffers is { } prevShared && !ReferenceEquals(prevShared, entry.SharedBuffers))
+            {
+                DetachSharedMeshMember(meshKey, prevShared);
+            }
+
+            if (entry.SharedBuffers is { } nextShared)
+            {
+                if (nextShared.MemberMeshKeys.Count == 0)
+                {
+                    nextShared.OwnerMeshKey = meshKey;
+                }
+                nextShared.MemberMeshKeys.Add(meshKey);
+            }
+
+            var manager = EnsureResidencyManager();
+            long nowTicks = Stopwatch.GetTimestamp();
+            MeshResidencyRecord record;
+            if (_meshResidencyRecords.TryGetValue(meshKey, out var existing))
+            {
+                record = existing;
+                record.Signals = record.Signals with
+                {
+                    LastUsedFrame = _residencyFrameCounter,
+                    LastUsedTicks = nowTicks
+                };
+            }
+            else
+            {
+                record = new MeshResidencyRecord
+                {
+                    MeshKey = meshKey,
+                    VbResidencyKey = $"mesh:{meshKey}:vb",
+                    IbResidencyKey = $"mesh:{meshKey}:ib",
+                    Signals = new GpuResidencySignals(
+                        IsCurrentlyVisible: false,
+                        IsUsedBySelectedObject: false,
+                        IsNeededForNextFrame: false,
+                        ActiveOperationCount: 0,
+                        CameraDistanceSq: float.PositiveInfinity,
+                        LastUsedFrame: _residencyFrameCounter,
+                        LastUsedTicks: nowTicks)
+                };
+                _meshResidencyRecords[meshKey] = record;
+            }
+
+            ComputeEffectiveMeshResidencyBytes(meshKey, in entry, out long vbBytes, out long ibBytes, out bool hasIbEntry);
+            record.TrackedVbBytes = vbBytes;
+            record.TrackedIbBytes = ibBytes;
+            record.HasIbEntry = hasIbEntry;
+
+            var signals = record.Signals;
+            int capturedKey = meshKey;
+            manager.RegisterOrUpdate(record.VbResidencyKey, GpuMemoryCategory.VertexBuffers, vbBytes, in signals, () => EvictMeshFromResidency(capturedKey));
+            if (hasIbEntry)
+            {
+                manager.RegisterOrUpdate(record.IbResidencyKey, GpuMemoryCategory.IndexBuffers, ibBytes, in signals, () => EvictMeshFromResidency(capturedKey));
+            }
+            else
+            {
+                manager.Unregister(record.IbResidencyKey);
+            }
+        }
+
+        private void UnregisterMeshResidency(int meshKey, in SceneMesh previous)
+        {
+            if (_meshResidencyRecords.Remove(meshKey, out var record) && _residencyManager != null)
+            {
+                _residencyManager.Unregister(record.VbResidencyKey);
+                _residencyManager.Unregister(record.IbResidencyKey);
+            }
+
+            _framePrevVisibleMeshKeys.Remove(meshKey);
+            _frameActiveMeshMinDistSq.Remove(meshKey);
+            _lastRealMaterialsByMesh.Remove(meshKey);
+
+            if (previous.SharedBuffers is { } shared)
+            {
+                DetachSharedMeshMember(meshKey, shared);
+            }
+        }
+
+        internal void UpdateMeshResidencySignal(int meshKey, GpuResidencySignals signal)
+        {
+            if (_disposed || !_meshResidencyRecords.TryGetValue(meshKey, out var record))
+            {
+                return;
+            }
+
+            record.Signals = signal;
+            record.VisibleInLastFrame = signal.IsCurrentlyVisible;
+            var manager = EnsureResidencyManager();
+            manager.Touch(record.VbResidencyKey, in signal);
+            if (record.HasIbEntry)
+            {
+                manager.Touch(record.IbResidencyKey, in signal);
+            }
+        }
+
+        private void PinCurrentFrameUploadedMeshes(GpuResidencyManager manager, List<string> pinnedKeys)
+        {
+            foreach (var record in _meshResidencyRecords.Values)
+            {
+                if (record.Signals.LastUsedFrame == _residencyFrameCounter)
+                {
+                    manager.BeginActiveOperation(record.VbResidencyKey);
+                    pinnedKeys.Add(record.VbResidencyKey);
+                    if (record.HasIbEntry)
+                    {
+                        manager.BeginActiveOperation(record.IbResidencyKey);
+                        pinnedKeys.Add(record.IbResidencyKey);
+                    }
+                }
+            }
+        }
+
+        private long EvictMeshFromResidency(int meshKey)
+        {
+            if (_disposed || !_meshResidencyRecords.TryGetValue(meshKey, out var record))
+            {
+                return 0L;
+            }
+
+            var signals = record.Signals;
+            if (signals.ActiveOperationCount > 0 || signals.IsCurrentlyVisible || signals.IsUsedBySelectedObject)
+            {
+                return 0L;
+            }
+
+            if (!RemoveMeshEntry(meshKey, out var previous))
+            {
+                return 0L;
+            }
+
+            long reclaimedBytes;
+            using (_device.EnterContextScope())
+            {
+                ReleaseSceneMesh(in previous, out reclaimedBytes);
+            }
+            InvalidateGpuOcclusionHistory();
+            InvalidateUnifiedDrawListCache();
+            return reclaimedBytes;
+        }
+
+        private void EvictDistantMeshes(
+            IReadOnlySet<int> keepMeshKeys,
+            long targetBytesToFree,
+            ref long reclaimedBytes,
+            out int evictedMeshes,
+            List<int>? evictedMeshKeysOut = null)
+        {
+            evictedMeshes = 0;
+            bool hasTarget = targetBytesToFree > 0L;
+            if (_meshResidencyRecords.Count == 0 || (hasTarget && reclaimedBytes >= targetBytesToFree))
+            {
+                return;
+            }
+
+            var candidates = new List<(int MeshKey, GpuResidencySignals Signals)>();
+            foreach (var kv in _meshResidencyRecords)
+            {
+                int meshKey = kv.Key;
+                if (keepMeshKeys.Contains(meshKey))
+                {
+                    continue;
+                }
+
+                var signals = kv.Value.Signals;
+                if (signals.ActiveOperationCount > 0 || signals.IsUsedBySelectedObject || signals.IsCurrentlyVisible)
+                {
+                    continue;
+                }
+
+                candidates.Add((meshKey, signals));
+            }
+
+            if (candidates.Count == 0)
+            {
+                return;
+            }
+
+            candidates.Sort(static (left, right) =>
+            {
+                var ls = left.Signals;
+                var rs = right.Signals;
+                int cmp = GpuResidencyManager.ComparePriority(in ls, in rs);
+                return cmp != 0 ? cmp : left.MeshKey.CompareTo(right.MeshKey);
+            });
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (hasTarget && reclaimedBytes >= targetBytesToFree)
+                {
+                    break;
+                }
+
+                int meshKey = candidates[i].MeshKey;
+                if (RemoveMeshEntry(meshKey, out var previous))
+                {
+                    ReleaseSceneMesh(in previous, out long freedBytes);
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, freedBytes);
+                    evictedMeshes++;
+                    evictedMeshKeysOut?.Add(meshKey);
+                }
+            }
+        }
+
+        private void ResetMeshResidencyState()
+        {
+            _meshResidencyRecords.Clear();
+            _nextSharedMeshGroupId = 0;
+        }
+
+        internal int FreeMeshSlotCount => _freeMeshSlots.Count;
+
+        internal int MeshSlotHighWater => _meshSlotHighWater;
 
         internal int Index16MeshCount
         {
@@ -570,7 +916,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ? CreateTaggedVertexBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2)
                         : default;
                     ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
-                    return new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, min, max, StartIndex: 0, IsIndex16: isIndex16);
+                    return new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, min, max, StartIndex: 0, IsIndex16: isIndex16, VertexCount: stream0.Length);
                 }
                 catch
                 {
@@ -599,7 +945,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     LocalMin: min,
                     LocalMax: max,
                     StartIndex: 0,
-                    IsIndex16: monoIsIndex16);
+                    IsIndex16: monoIsIndex16,
+                    VertexCount: vertices.Length);
             }
             catch
             {
@@ -609,16 +956,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void ReleaseSceneMesh(in SceneMesh mesh)
+        private void ReleaseSceneMesh(in SceneMesh mesh) =>
+            ReleaseSceneMesh(in mesh, out _);
+
+        private void ReleaseSceneMesh(in SceneMesh mesh, out long reclaimedBytes)
         {
+            reclaimedBytes = 0L;
             if (mesh.SharedBuffers is { } shared)
             {
                 if (mesh.Indices.IsValid && mesh.Indices != shared.SharedIndices)
                 {
+                    int idxCount = mesh.IndexCapacity > 0 ? mesh.IndexCapacity : mesh.Count;
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, (long)Math.Max(0, idxCount) * (mesh.IsIndex16 ? sizeof(ushort) : sizeof(uint)));
                     ReleaseBuffer(mesh.Indices);
                 }
                 if (shared.ReleaseRef())
                 {
+                    reclaimedBytes = SaturatingAddLong(reclaimedBytes, SaturatingAddLong(shared.VertexBytes, shared.SharedIndexBytes));
                     ReleaseBuffer(shared.Stream0);
                     ReleaseBuffer(shared.Stream1);
                     ReleaseBuffer(shared.Stream2);
@@ -628,6 +982,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
+            ComputeStandaloneMeshBytes(in mesh, out long vbBytes, out long ibBytes);
+            reclaimedBytes = SaturatingAddLong(vbBytes, ibBytes);
             ReleaseBuffer(mesh.Stream0);
             ReleaseBuffer(mesh.Stream1);
             ReleaseBuffer(mesh.Stream2);
@@ -1229,7 +1585,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         sharedIb = CreateIndexBuffer(combinedIndices, stream0.Length, out sharedIsIndex16);
                     }
 
-                    sharedGroup = new SharedGpuMeshBuffers(vb0, vb1, vb2, monolithicVb, sharedIb, initialRefCount: slices.Count);
+                    long sharedVertexBytes = UsesSplitVertexStreams
+                        ? (long)stream0.Length * (ShaderPreviewRenderer.PositionUv0VertexStride
+                            + ShaderPreviewRenderer.ShadingVertexStride
+                            + (isExtended ? ShaderPreviewRenderer.ExtendedVertexStride : 0))
+                        : (long)stream0.Length * ShaderPreviewRenderer.VertexStride;
+                    long sharedIndexBytes = canShareIndexBuffer
+                        ? (long)combinedIndices.Length * (sharedIsIndex16 ? sizeof(ushort) : sizeof(uint))
+                        : 0L;
+                    sharedGroup = new SharedGpuMeshBuffers(
+                        ++_nextSharedMeshGroupId,
+                        vb0,
+                        vb1,
+                        vb2,
+                        monolithicVb,
+                        sharedIb,
+                        sharedVertexBytes,
+                        sharedIndexBytes,
+                        initialRefCount: slices.Count);
 
                     for (int i = 0; i < slices.Count; i++)
                     {
@@ -1291,7 +1664,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             LocalMax: localMax,
                             StartIndex: sliceStart,
                             IsIndex16: sliceIsIndex16,
-                            SharedBuffers: sharedGroup);
+                            SharedBuffers: sharedGroup,
+                            VertexCount: stream0.Length);
 
                         bool replacing = TryGetMesh(slice.MeshKey, out var previous);
                         SetMeshEntry(slice.MeshKey, in mesh);

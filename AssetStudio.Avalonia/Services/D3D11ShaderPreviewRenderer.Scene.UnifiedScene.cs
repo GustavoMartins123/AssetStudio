@@ -28,6 +28,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private bool _unifiedCacheValid;
+        private IReadOnlyList<Scene3DShaderDraw>? _unifiedCacheSourceRef;
+        private long? _unifiedCacheDrawListRevision;
         private Scene3DShaderDraw[] _unifiedCacheDraws = Array.Empty<Scene3DShaderDraw>();
         private int _unifiedCacheDrawCount;
         private ulong _unifiedCacheResourceRevision;
@@ -67,13 +69,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             _unifiedCacheValid = false;
             _unifiedCacheDrawCount = 0;
+            _unifiedCacheSourceRef = null;
+            _unifiedCacheDrawListRevision = null;
         }
 
         private bool MatchesUnifiedDrawListCache(
             IReadOnlyList<Scene3DShaderDraw> draws,
             Scene3DShaderRenderOptions options,
             NumericsVector3 eye,
-            float far)
+            float far,
+            long? drawListRevision)
         {
             if (!_unifiedCacheValid
                 || _unifiedCacheDrawCount != draws.Count
@@ -90,6 +95,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (_unifiedCacheHasCameraRelativeFog && (_unifiedCacheEye != eye || _unifiedCacheFar != far))
             {
                 return false;
+            }
+            if (drawListRevision.HasValue
+                && _unifiedCacheDrawListRevision.HasValue
+                && drawListRevision.Value == _unifiedCacheDrawListRevision.Value
+                && ReferenceEquals(draws, _unifiedCacheSourceRef))
+            {
+                return true;
             }
             var cached = _unifiedCacheDraws.AsSpan(0, _unifiedCacheDrawCount);
             if (draws is List<Scene3DShaderDraw> drawList)
@@ -128,7 +140,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Scene3DEffectiveLighting? sceneLighting,
             float? cameraNear,
             float? cameraFar,
-            Scene3DShaderRenderOptions options)
+            Scene3DShaderRenderOptions options,
+            long? drawListRevision)
         {
             using (_device.EnterContextScope())
             {
@@ -142,6 +155,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _readback.UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: true);
                 long frameId = ++_frameId;
+                TryRebindRestoredTextures();
 
                 var (near, far) = ResolveProjectionNearFar(in projection, cameraNear, cameraFar);
                 var renderProjection = ConvertProjectionToReversedZ(projection, near, far);
@@ -165,7 +179,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool multiplePbrMeshes = false;
                 bool hasCameraRelativeFog = false;
 
-                if (MatchesUnifiedDrawListCache(draws, options, eye, far))
+                if (MatchesUnifiedDrawListCache(draws, options, eye, far, drawListRevision))
                 {
                     anyOpaqueSamplesCamera = _unifiedCacheAnyOpaqueSamplesCamera;
                     anyTransparentSamplesCamera = _unifiedCacheAnyTransparentSamplesCamera;
@@ -190,9 +204,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _hdrpDecalSettings = _unifiedCacheHdrpDecalSettings;
                     _hdrpSinglePassGBufferActive = false;
                     LastFrameSkippedHdrpDepthPrepass = false;
+                    CommitFrameResidencySignals(cacheHit: true);
                 }
                 else
                 {
+                    BeginFrameResidencyTracking();
                     _visibleScratch.Clear();
                     _shadowCastersScratch.Clear();
                     _hdrpShadowCastersScratch.Clear();
@@ -243,6 +259,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             {
                                 continue;
                             }
+
+                            var fbCenter = (d.WorldCenterUnity != default || d.WorldBoundsExtentUnity != default)
+                                ? d.WorldCenterUnity
+                                : new NumericsVector3(d.WorldUnity.M41, d.WorldUnity.M42, d.WorldUnity.M43);
+                            float fbDistSq = NumericsVector3.DistanceSquared(eye, fbCenter);
+                            RecordFrameDrawResidency(d.MeshKey, d.MaterialKey, isFallbackPbr: true, fbMat.DenseSlot, fbDistSq);
 
                             if (options.EnableShadows && d.CastShadows != 0 && (!fbMat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                             {
@@ -300,6 +322,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             {
                                 continue;
                             }
+
+                            var matCenter = (d.WorldCenterUnity != default || d.WorldBoundsExtentUnity != default)
+                                ? d.WorldCenterUnity
+                                : new NumericsVector3(d.WorldUnity.M41, d.WorldUnity.M42, d.WorldUnity.M43);
+                            float matDistSq = NumericsVector3.DistanceSquared(eye, matCenter);
+                            RecordFrameDrawResidency(d.MeshKey, d.MaterialKey, isFallbackPbr: false, mat.DenseSlot, matDistSq);
 
                             if (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp)
                             {
@@ -422,6 +450,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (_hdrpDecals.Count > 1) _hdrpDecals.Sort(_decalSortComparison);
 
                     _unifiedCacheDrawCount = draws.Count;
+                    _unifiedCacheSourceRef = draws;
+                    _unifiedCacheDrawListRevision = drawListRevision;
                     _unifiedCacheResourceRevision = _shadowResourceRevision;
                     _unifiedCacheEnableShadows = options.EnableShadows;
                     _unifiedCacheEnableFog = options.EnableFog;
@@ -454,6 +484,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _unifiedCacheHasHdrpDeferredRequiresPrepass = _hasHdrpDeferredRequiresPrepass;
                     _unifiedCacheHdrpDecalSettings = _hdrpDecalSettings;
                     _unifiedCacheValid = true;
+                    CommitFrameResidencySignals(cacheHit: false);
                 }
 
                 float deltaTime = ComputeFrameDeltaTime(time);

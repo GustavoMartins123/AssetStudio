@@ -190,6 +190,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             public ShaderPreviewScene Scene { get; }
+            public int Key { get; set; }
             public int DenseSlot { get; set; }
             public ulong ShadowRevision { get; set; }
             public int PrimaryPipelineSortId { get; }
@@ -240,7 +241,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool UsesPerDrawLightmap { get; }
             public bool UsesForwardPlusBuffers { get; }
             public bool HasAlphaTestShadowFallback { get; }
-            public ShaderPreviewRenderer.GpuTexture AlphaTestShadowBaseMap { get; }
+            public ShaderPreviewRenderer.GpuTexture AlphaTestShadowBaseMap { get; set; }
             public NumericsVector4 AlphaTestShadowUvST { get; }
             public float AlphaTestShadowCutoff { get; }
             public float AlphaTestShadowAlphaScale { get; }
@@ -297,6 +298,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void SetMaterialEntry(int key, SceneMaterial material)
         {
+            material.Key = key;
             material.ShadowRevision = ++_shadowResourceRevision;
             if (TryGetMaterialSlot(key, out int existingSlot))
             {
@@ -476,6 +478,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool materialCommitted = false;
+            _inAddMaterialDepth++;
             try
             {
                 using (_device.EnterContextScope())
@@ -902,6 +905,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
                 throw;
+            }
+            finally
+            {
+                if (--_inAddMaterialDepth == 0 && !_disposed)
+                {
+                    using (_device.EnterContextScope())
+                    {
+                        DrainPendingTextureUpgrades();
+                        FlushDeferredTextureAndBindlessCleanup();
+                    }
+                }
             }
         }
 

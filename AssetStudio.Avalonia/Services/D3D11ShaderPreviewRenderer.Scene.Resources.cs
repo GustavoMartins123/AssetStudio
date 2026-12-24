@@ -115,6 +115,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private static int SaturatingAddInt(int current, int delta) =>
             delta <= 0 ? current : (current > int.MaxValue - delta ? int.MaxValue : current + delta);
 
+        internal (int EvictedMeshes, int EvictedTextures, long ReclaimedBytes) EvictDistantResources(
+            IReadOnlySet<int> keepMeshKeys,
+            IReadOnlySet<int> keepTextureKeys,
+            long targetBytesToFree = 0,
+            List<int>? evictedMeshKeysOut = null,
+            List<int>? evictedMaterialKeysOut = null)
+        {
+            ArgumentNullException.ThrowIfNull(keepMeshKeys);
+            ArgumentNullException.ThrowIfNull(keepTextureKeys);
+
+            if (_disposed || _inOomEviction)
+            {
+                return (0, 0, 0L);
+            }
+
+            long reclaimedBytes = 0L;
+            int evictedMeshes = 0;
+            int evictedTextures = 0;
+            using (_device.EnterContextScope())
+            {
+                FlushDeferredTextureAndBindlessCleanup();
+                EvictDistantMeshes(keepMeshKeys, targetBytesToFree, ref reclaimedBytes, out evictedMeshes, evictedMeshKeysOut);
+                EvictDistantTextures(keepMeshKeys, keepTextureKeys, targetBytesToFree, ref reclaimedBytes, out evictedTextures, evictedMaterialKeysOut);
+            }
+
+            if (evictedMeshes > 0 || evictedTextures > 0)
+            {
+                _shadowResourceRevision++;
+                InvalidateGpuOcclusionHistory();
+                InvalidateUnifiedDrawListCache();
+            }
+
+            return (evictedMeshes, evictedTextures, reclaimedBytes);
+        }
+
         internal GpuEvictionResult EvictInactiveResourcesProgressively(
             long targetBytes,
             GpuMemoryTrimLevel level = GpuMemoryTrimLevel.Moderate)
@@ -154,6 +189,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     List<string>? currentFrameUploadPins = _inOomEviction
                         ? PinCurrentFrameUploadedTextures(manager)
                         : null;
+                    if (_inOomEviction)
+                    {
+                        currentFrameUploadPins ??= new List<string>(8);
+                        PinCurrentFrameUploadedMeshes(manager, currentFrameUploadPins);
+                    }
                     try
                     {
                         var residencyResult = manager.EvictProgressively(remaining, level);
@@ -484,6 +524,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _freeMeshSlots.Clear();
                 _meshSlotHighWater = 0;
                 _meshCount = 0;
+                ResetMeshResidencyState();
 
                 for (int s = 0; s < _materialSlotHighWater; s++)
                 {
@@ -642,7 +683,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseSampler(gpu.Sampler);
                 }
                 _sharedTextures.Clear();
-                _textureResidencyRecords.Clear();
+                FlushDeferredTextureAndBindlessCleanup(forceRelease: true);
+                ResetTextureResidencyState();
                 _residencyManager = new GpuResidencyManager();
                 _texturesByReference.Clear();
                 _textureRefKeys.Clear();
@@ -839,6 +881,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         ReleaseSampler(sampler);
                     }
+                    FlushDeferredTextureAndBindlessCleanup(forceRelease: true);
                     _frameTargets.Dispose();
                 }
             }
@@ -847,7 +890,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _residentTextureStubs.Clear();
                 _terrainLayers?.Clear();
                 _sharedTextures.Clear();
-                _textureResidencyRecords.Clear();
+                ResetTextureResidencyState();
+                InvalidateUnifiedDrawListCache();
                 _residencyManager = null;
                 _structuredBufferHysteresis.Clear();
                 _texturesByReference.Clear();
@@ -866,6 +910,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _freeMeshSlots.Clear();
                 _meshSlotHighWater = 0;
                 _meshCount = 0;
+                ResetMeshResidencyState();
                 for (int i = 0; i < _renderedSetRing.Length; i++)
                 {
                     _renderedSetRing[i].Reset();

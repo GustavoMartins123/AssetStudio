@@ -61,6 +61,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly bool _d3d11SharedPresentRequested;
     private volatile Scene3DShaderPresentationPath _activePresentationPath;
     private RenderWorkItem? _pendingRender;
+    private DistantEvictionRequest? _pendingEviction;
     private CancellationTokenSource? _activeRenderCts;
     private long _workEpoch;
     private long _lastInteractiveInputTimestamp;
@@ -659,6 +660,40 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         return next.Task;
     }
 
+    internal void ScheduleDistantResourceEviction(
+        IReadOnlySet<int> keepMeshKeys,
+        IReadOnlySet<int> keepTextureKeys,
+        long targetBytesToFree = 0,
+        Action<int[]>? onMeshesEvicted = null,
+        Action<int[]>? onMaterialsEvicted = null)
+    {
+        ArgumentNullException.ThrowIfNull(keepMeshKeys);
+        ArgumentNullException.ThrowIfNull(keepTextureKeys);
+
+        var meshSnapshot = new HashSet<int>(keepMeshKeys);
+        var textureSnapshot = new HashSet<int>(keepTextureKeys);
+        long clampedTarget = targetBytesToFree > 0L ? targetBytesToFree : 0L;
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var effectiveMeshCallback = onMeshesEvicted ?? _pendingEviction?.OnMeshesEvicted;
+            var effectiveMaterialCallback = onMaterialsEvicted ?? _pendingEviction?.OnMaterialsEvicted;
+            _pendingEviction = new DistantEvictionRequest(
+                meshSnapshot,
+                textureSnapshot,
+                clampedTarget,
+                _workEpoch,
+                effectiveMeshCallback,
+                effectiveMaterialCallback);
+            Monitor.Pulse(_sync);
+        }
+    }
+
     /// <summary>
     /// Cancels pending uploads/renders for the outgoing scene and schedules an in-place GPU scene
     /// reset on the worker thread, keeping the graphics device, pipeline cache, builtin pipelines,
@@ -703,6 +738,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
             canceledRender = _pendingRender;
             _pendingRender = null;
+            _pendingEviction = null;
 
             CancelActiveRenderLocked();
         }
@@ -742,6 +778,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
             canceledRender = _pendingRender;
             _pendingRender = null;
+            _pendingEviction = null;
 
             CancelActiveRenderLocked();
             Monitor.PulseAll(_sync);
@@ -763,11 +800,17 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             {
                 RenderWorkItem? renderItem = null;
                 UploadWorkItem? interactiveItem = null;
+                DistantEvictionRequest? evictionItem = null;
                 UploadWorkItem? uploadItem = null;
 
                 lock (_sync)
                 {
-                    while (!_disposed && _presentLifecycleQueue.Count == 0 && _interactiveQueue.Count == 0 && _pendingRender == null && _uploadQueue.Count == 0)
+                    while (!_disposed
+                        && _presentLifecycleQueue.Count == 0
+                        && _interactiveQueue.Count == 0
+                        && _pendingRender == null
+                        && _pendingEviction == null
+                        && _uploadQueue.Count == 0)
                     {
                         Monitor.Wait(_sync);
                     }
@@ -790,6 +833,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         renderItem = _pendingRender;
                         _pendingRender = null;
                     }
+                    else if (_pendingEviction != null)
+                    {
+                        evictionItem = _pendingEviction;
+                        _pendingEviction = null;
+                    }
                     else if (_uploadQueue.Count > 0)
                     {
                         uploadItem = _uploadQueue.Dequeue();
@@ -808,6 +856,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                     // render or interactive task is already queued, so streaming makes steady
                     // progress without stalling interactive walk/camera frame pacing.
                     DrainUploadBurst(firstItem: null);
+                }
+                else if (evictionItem != null)
+                {
+                    ExecuteDistantEviction(evictionItem);
                 }
                 else if (uploadItem != null)
                 {
@@ -877,7 +929,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             {
                 lock (_sync)
                 {
-                    if (_disposed || _uploadQueue.Count == 0 || _presentLifecycleQueue.Count > 0 || _interactiveQueue.Count > 0)
+                    if (_disposed || _uploadQueue.Count == 0 || _presentLifecycleQueue.Count > 0 || _interactiveQueue.Count > 0 || _pendingEviction != null)
                     {
                         return;
                     }
@@ -905,6 +957,66 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             ExecuteUpload(current);
             current = null;
         }
+    }
+
+    private void ExecuteDistantEviction(DistantEvictionRequest request)
+    {
+        lock (_sync)
+        {
+            if (_disposed || request.Epoch != _workEpoch)
+            {
+                return;
+            }
+        }
+
+        var renderer = Volatile.Read(ref _renderer);
+        if (renderer == null)
+        {
+            return;
+        }
+
+        List<int>? evictedMeshKeys = request.OnMeshesEvicted != null ? new List<int>() : null;
+        List<int>? evictedMaterialKeys = request.OnMaterialsEvicted != null ? new List<int>() : null;
+        try
+        {
+            var result = renderer.EvictDistantResources(
+                request.KeepMeshKeys,
+                request.KeepTextureKeys,
+                request.TargetBytesToFree,
+                evictedMeshKeys,
+                evictedMaterialKeys);
+            if (result.EvictedMeshes > 0 && evictedMeshKeys is { Count: > 0 } && request.OnMeshesEvicted != null)
+            {
+                request.OnMeshesEvicted(evictedMeshKeys.ToArray());
+            }
+            if (result.EvictedTextures > 0 && evictedMaterialKeys is { Count: > 0 } && request.OnMaterialsEvicted != null)
+            {
+                request.OnMaterialsEvicted(evictedMaterialKeys.ToArray());
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logger.Warning($"Scene3D distant resource eviction failed: {ex.Message}");
+        }
+    }
+
+    private sealed class DistantEvictionRequest(
+        IReadOnlySet<int> keepMeshKeys,
+        IReadOnlySet<int> keepTextureKeys,
+        long targetBytesToFree,
+        long epoch,
+        Action<int[]>? onMeshesEvicted,
+        Action<int[]>? onMaterialsEvicted)
+    {
+        public IReadOnlySet<int> KeepMeshKeys { get; } = keepMeshKeys;
+        public IReadOnlySet<int> KeepTextureKeys { get; } = keepTextureKeys;
+        public long TargetBytesToFree { get; } = targetBytesToFree;
+        public long Epoch { get; } = epoch;
+        public Action<int[]>? OnMeshesEvicted { get; } = onMeshesEvicted;
+        public Action<int[]>? OnMaterialsEvicted { get; } = onMaterialsEvicted;
     }
 
     private void ExecuteUpload(UploadWorkItem item)
@@ -1160,6 +1272,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
             canceledRender = _pendingRender;
             _pendingRender = null;
+            _pendingEviction = null;
         }
 
         CancelItems(canceledUploads, canceledRender);

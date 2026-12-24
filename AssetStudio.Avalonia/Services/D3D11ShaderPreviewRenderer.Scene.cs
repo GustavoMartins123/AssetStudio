@@ -436,7 +436,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float? cameraNear = null,
             float? cameraFar = null) =>
             RenderCore(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar,
-                Scene3DShaderRenderOptions.LegacyDefault);
+                Scene3DShaderRenderOptions.LegacyDefault, drawListRevision: null);
 
         public Scene3DShaderFrame Render(
             IReadOnlyList<Scene3DShaderDraw> draws,
@@ -451,7 +451,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Scene3DEffectiveLighting? sceneLighting = null,
             float? cameraNear = null,
             float? cameraFar = null) =>
-            RenderCore(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
+            RenderCore(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options, drawListRevision: null);
+
+        public Scene3DShaderFrame Render(
+            IReadOnlyList<Scene3DShaderDraw> draws,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            NumericsVector3 eye,
+            int width,
+            int height,
+            float time,
+            CancellationToken token,
+            Scene3DShaderRenderOptions options,
+            Scene3DEffectiveLighting? sceneLighting,
+            float? cameraNear,
+            float? cameraFar,
+            long drawListRevision) =>
+            RenderCore(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options, drawListRevision);
 
         private Scene3DShaderFrame RenderCore(
             IReadOnlyList<Scene3DShaderDraw> draws,
@@ -465,14 +481,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Scene3DEffectiveLighting? sceneLighting,
             float? cameraNear,
             float? cameraFar,
-            Scene3DShaderRenderOptions options)
+            Scene3DShaderRenderOptions options,
+            long? drawListRevision)
         {
             LastFrameGpuMetrics = null;
             long start = Stopwatch.GetTimestamp();
             try
             {
                 return RenderCoreUnmeasured(draws, view, projection, eye, width, height, time, token,
-                    sceneLighting, cameraNear, cameraFar, options);
+                    sceneLighting, cameraNear, cameraFar, options, drawListRevision);
             }
             finally
             {
@@ -493,7 +510,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Scene3DEffectiveLighting? sceneLighting,
             float? cameraNear,
             float? cameraFar,
-            Scene3DShaderRenderOptions options)
+            Scene3DShaderRenderOptions options,
+            long? drawListRevision)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             token.ThrowIfCancellationRequested();
@@ -525,16 +543,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastFrameApvActive = false;
             HasUnconvergedTemporalState = false;
 
-            using (BeginFrameResidencyScope())
+            FlushDeferredTextureAndBindlessCleanup();
+            try
             {
-                if (!options.UnifiedMode)
+                using (BeginFrameResidencyScope())
                 {
-                    InvalidateGpuOcclusionHistory();
-                    InvalidateUnifiedDrawListCache();
-                    return RenderLegacyOverlay(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
-                }
+                    AdvanceResidencyFrame();
+                    if (!options.UnifiedMode)
+                    {
+                        InvalidateGpuOcclusionHistory();
+                        InvalidateUnifiedDrawListCache();
+                        return RenderLegacyOverlay(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
+                    }
 
-                return RenderUnifiedScene(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
+                    return RenderUnifiedScene(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options, drawListRevision);
+                }
+            }
+            finally
+            {
+                FlushDeferredTextureAndBindlessCleanup();
             }
         }
 

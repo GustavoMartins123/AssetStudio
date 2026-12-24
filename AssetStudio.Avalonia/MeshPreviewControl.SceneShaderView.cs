@@ -1627,9 +1627,22 @@ void main()
                 }
             }
 
-            if (distance <= 0f && environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+            const float DefaultUrpShadowDistance = 150f;
+            if (distance <= 0f)
             {
-                distance = 500f;
+                if (environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+                {
+                    distance = 500f;
+                }
+                else if (mainLight?.Hdrp is { ShadowFadeDistance: > 0f and < 10000f } fadeLight
+                    && float.IsFinite(fadeLight.ShadowFadeDistance))
+                {
+                    distance = fadeLight.ShadowFadeDistance;
+                }
+                else
+                {
+                    distance = DefaultUrpShadowDistance;
+                }
             }
 
             if (mainLight?.Hdrp is { ShadowFadeDistance: > 0f } hdrpLight
@@ -1642,11 +1655,7 @@ void main()
             float safeFar = float.IsFinite(farPlane) && farPlane > 0f
                 ? MathF.Max(farPlane, (float.IsFinite(nearPlane) ? MathF.Max(0.05f, nearPlane) : 0.05f) + 1f)
                 : 0f;
-            if (distance <= 0f)
-            {
-                distance = safeFar > 0f ? safeFar : 500f;
-            }
-            else if (safeFar > 0f)
+            if (safeFar > 0f)
             {
                 distance = MathF.Min(distance, safeFar);
             }

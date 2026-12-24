@@ -1005,7 +1005,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
         float* clear = stackalloc float[] { color.X, color.Y, color.Z, color.W };
         _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, clear);
-        tex.ShadowDepthMirrorDirty = true;
+        MarkShadowDepthMirrorDirty(tex);
     }
 
     public void Flush()
@@ -1098,7 +1098,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     public void ClearComputeOutput(GpuTextureHandle texture)
     {
         var tex = _resources.GetTexture(texture);
-        tex.ShadowDepthMirrorDirty = true;
+        MarkShadowDepthMirrorDirty(tex);
         if (_profile.GlslVersion >= 430 && _caps.SupportsClearTexture && _gl.ClearTexImage != null)
         {
             uint* zeros = stackalloc uint[] { 0, 0, 0, 0 };
@@ -1183,7 +1183,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             int arraySlice = i == 0 ? pass.RenderTargetArraySlice : -1;
             int mipSlice = i == 0 ? pass.RenderTargetMipSlice : 0;
             keyBuilder.SetColor(i, colorTex, arraySlice, mipSlice);
-            colorTex.ShadowDepthMirrorDirty = true;
+            MarkShadowDepthMirrorDirty(colorTex);
             hasSrgbColorTarget |= colorTex.Desc.Srgb;
         }
         if (pass.DepthTarget.IsValid)
@@ -1602,7 +1602,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 throw new InvalidDataException($"No writable texture bound at compute UAV slot u{img.DxbcUavSlot}.");
             }
             var tex = _resources.GetTexture(texHandle);
-            tex.ShadowDepthMirrorDirty = true;
+            MarkShadowDepthMirrorDirty(tex);
             byte layered = tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY
                 or GlDispatchTable.GL_TEXTURE_3D
                 or GlDispatchTable.GL_TEXTURE_CUBE_MAP
@@ -1812,7 +1812,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                                 tex.Format.PixelFormat, tex.Format.PixelType, ptr);
                         }
                     }
-                    tex.ShadowDepthMirrorDirty = true;
+                    MarkShadowDepthMirrorDirty(tex);
                 }
             }
         }
@@ -1980,6 +1980,16 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         if (pipelineChanged)
         {
             _bindingDirty &= ~GlBindingDirtyFlags.Pipeline;
+            _lastAppliedGraphicsPipeline = pipeline;
+        }
+    }
+
+    private void MarkShadowDepthMirrorDirty(GlTextureResource tex)
+    {
+        tex.ShadowDepthMirrorDirty = true;
+        if (tex.ShadowDepthMirror != 0)
+        {
+            _bindingDirty |= GlBindingDirtyFlags.Samplers;
         }
     }
 
@@ -2656,7 +2666,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.CopyImageSubData(src.GlTexture, src.Target, 0, 0, 0, 0,
                 dst.GlTexture, dst.Target, 0, 0, 0, 0,
                 src.Desc.Width, src.Desc.Height, Math.Min(src.Desc.ArraySize, dst.Desc.ArraySize));
-            dst.ShadowDepthMirrorDirty = true;
+            MarkShadowDepthMirrorDirty(dst);
             return;
         }
 
@@ -2687,7 +2697,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             BindReadFramebuffer(0);
             BindDrawFramebuffer(0);
         }
-        dst.ShadowDepthMirrorDirty = true;
+        MarkShadowDepthMirrorDirty(dst);
     }
 
     public void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice,
@@ -2703,7 +2713,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.CopyImageSubData(src.GlTexture, src.Target, sourceMip, 0, 0, sourceSlice,
                 dst.GlTexture, dst.Target, destinationMip, 0, 0, destinationSlice,
                 w, h, 1);
-            dst.ShadowDepthMirrorDirty = true;
+            MarkShadowDepthMirrorDirty(dst);
             return;
         }
 
@@ -2725,7 +2735,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             BindReadFramebuffer(0);
             BindDrawFramebuffer(0);
         }
-        dst.ShadowDepthMirrorDirty = true;
+        MarkShadowDepthMirrorDirty(dst);
     }
 
     public void RequireMultisampling(PreviewTextureFormat format, int sampleCount)

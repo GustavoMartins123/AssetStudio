@@ -389,7 +389,9 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             for (int i = 0; i < descriptorSetCount; i++)
             {
-                if ((_descriptors.ScratchSetUnpackedFallbackMask[i] & UnpackedFallbackBuffer) != 0)
+                if (_scratchReusedSets[i] &&
+                    (GetSetGeneration(i) != _passState.ShadowSetGenerations[i] ||
+                     (_descriptors.ScratchSetUnpackedFallbackMask[i] & UnpackedFallbackBuffer) != 0))
                 {
                     bufferGenInvalidatedReusedSet = true;
                     break;

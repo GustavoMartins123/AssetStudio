@@ -7,6 +7,8 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
+    private bool[] _scratchReusedSets = Array.Empty<bool>();
+
     private void CommitResolvedDescriptorUses(ulong graphicsSequence, ulong computeSequence)
     {
         var buffers = _descriptors.ScratchBuffers;
@@ -84,6 +86,11 @@ internal sealed unsafe partial class VulkanPreviewDevice
             return 0;
         }
         _descriptors.EnsureSetCapacity(setCount);
+        if (_scratchReusedSets.Length < setCount)
+        {
+            _scratchReusedSets = new bool[Math.Max(setCount, _scratchReusedSets.Length * 2)];
+        }
+        Array.Clear(_scratchReusedSets, 0, setCount);
         if (outSets.Length < setCount)
         {
             outSets = new ulong[Math.Max(setCount, outSets.Length * 2)];
@@ -202,6 +209,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 _descriptors.ScratchSetUnpackedFallbackMask[setIdx] = _passState.ShadowSetUnpackedFallbackMask[setIdx];
                 outSets[setIdx] = _passState.ShadowDescriptorSets[setIdx];
                 _descriptorSetsReused++;
+                _scratchReusedSets[setIdx] = true;
                 reusedAnySet = true;
                 continue;
             }
@@ -532,6 +540,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 res.RingActiveBuffer = copied.Buffer;
                 res.RingActiveOffset = copied.Offset;
                 res.RingMappedPtr = copied.MappedPtr;
+                MarkBufferSetsDirty();
                 buffer = copied.Buffer;
                 baseOffset = copied.Offset;
                 return;

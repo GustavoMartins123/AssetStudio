@@ -468,7 +468,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             return true;
         }
 
-        if (!TryGetCachedRealMaterialKey(item, drawState.DeclaredLightmaps, uses2DRenderer, drawState.Variants, denseCache.RealMaterialKeys, out int realMatKey))
+        if (!TryGetCachedRealMaterialKey(item, drawState.DeclaredLightmaps, uses2DRenderer, drawState.Variants, denseCache, out int realMatKey))
         {
             return false;
         }
@@ -483,7 +483,8 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             ? Scene3DShaderMeshTier.FastUploaded
             : Scene3DShaderMeshTier.FullReady;
         if (Scene3DShaderWavePlanner.ShouldDeferDrawForFullMeshUpgrade(
-                meshKey, item.MeshIndex, (matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagFullMesh) != 0, meshTier))
+                meshKey, item.MeshIndex, (matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagFullMesh) != 0, meshTier,
+                allowTemporaryRender: false))
         {
             return false;
         }
@@ -497,12 +498,12 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
         bool uses2DRenderer,
         SceneMaterialVariants variants,
-        int[] denseMatKeys,
+        Scene3DShaderItemDenseCache denseCache,
         out int realMatKey)
     {
-        if ((uint)item.Index < (uint)denseMatKeys.Length)
+        if (item.Index >= 0)
         {
-            int cachedKey = denseMatKeys[item.Index];
+            int cachedKey = denseCache.GetRealMaterialKey(item.Index);
             if (cachedKey > 0)
             {
                 realMatKey = cachedKey;
@@ -515,7 +516,7 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
             }
 
             bool resolved = variants.TryGetRealMaterialKey(item, declaredLightmaps, uses2DRenderer, out realMatKey, out _, out _, out _);
-            denseMatKeys[item.Index] = resolved ? realMatKey : -1;
+            denseCache.SetRealMaterialKey(item.Index, resolved ? realMatKey : -1);
             return resolved;
         }
 
@@ -539,17 +540,16 @@ internal sealed class SceneFrameBuilder(Scene3DShaderViewSessionState _state)
         }
 
         bool useProbeRotation = !isFallbackPbr && renderer.UsesProbeRotation(selectedMaterialKey);
-        if (!hasEffectiveBounds && (uint)item.Index < (uint)denseCache.StaticDualProbesNoRot.Length)
+        if (!hasEffectiveBounds && item.Index >= 0)
         {
-            var probeArr = useProbeRotation ? denseCache.StaticDualProbesWithRot : denseCache.StaticDualProbesNoRot;
-            var cachedProbe = probeArr[item.Index];
+            var cachedProbe = denseCache.GetStaticDualProbe(item.Index, useProbeRotation);
             if (cachedProbe.PrimaryIndex != Scene3DShaderItemDenseCache.UncachedProbe)
             {
                 return cachedProbe;
             }
 
             var computed = SceneReflectionProbes.SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
-            probeArr[item.Index] = computed;
+            denseCache.SetStaticDualProbe(item.Index, useProbeRotation, computed);
             return computed;
         }
 

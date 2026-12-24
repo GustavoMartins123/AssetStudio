@@ -216,12 +216,134 @@ internal sealed class SceneDrawPlanner
                 && string.Equals(SourceFileName, other.SourceFileName, StringComparison.Ordinal);
     }
 
+    private readonly struct MaterialOverrideSnapshot
+    {
+        public MaterialOverrideSnapshot(MaterialLivePreviewOverride? ov)
+        {
+            if (ov == null)
+            {
+                HasValue = false;
+                MaterialSourceFileName = null;
+                MaterialPathId = 0;
+                MaterialName = null;
+                Tint = default;
+                UvScaleOffset = default;
+                Metallic = 0f;
+                Roughness = 0f;
+                AlphaCutoff = 0f;
+                AlphaMode = 0;
+                IsUnlit = false;
+                IsDoubleSided = false;
+                IsToon = false;
+                NormalScale = 0f;
+                MaskPackingKind = 0;
+                ShadingMode = default;
+                EmissionColor = default;
+                BaseColorTextureMode = default;
+                NormalTextureMode = default;
+                MaskTextureMode = default;
+                EmissionTextureMode = default;
+                BaseColorTexture = null;
+                NormalTexture = null;
+                MaskTexture = null;
+                EmissionTexture = null;
+                return;
+            }
+
+            HasValue = true;
+            MaterialSourceFileName = ov.MaterialSourceFileName;
+            MaterialPathId = ov.MaterialPathId;
+            MaterialName = ov.MaterialName;
+            Tint = ov.Tint;
+            UvScaleOffset = ov.UvScaleOffset;
+            Metallic = ov.Metallic;
+            Roughness = ov.Roughness;
+            AlphaCutoff = ov.AlphaCutoff;
+            AlphaMode = ov.AlphaMode;
+            IsUnlit = ov.IsUnlit;
+            IsDoubleSided = ov.IsDoubleSided;
+            IsToon = ov.IsToon;
+            NormalScale = ov.NormalScale;
+            MaskPackingKind = ov.MaskPackingKind;
+            ShadingMode = ov.ShadingMode;
+            EmissionColor = ov.EmissionColor;
+            BaseColorTextureMode = ov.BaseColorTextureMode;
+            NormalTextureMode = ov.NormalTextureMode;
+            MaskTextureMode = ov.MaskTextureMode;
+            EmissionTextureMode = ov.EmissionTextureMode;
+            BaseColorTexture = ov.BaseColorTexture;
+            NormalTexture = ov.NormalTexture;
+            MaskTexture = ov.MaskTexture;
+            EmissionTexture = ov.EmissionTexture;
+        }
+
+        public bool HasValue { get; }
+        public string? MaterialSourceFileName { get; }
+        public long MaterialPathId { get; }
+        public string? MaterialName { get; }
+        public System.Numerics.Vector4 Tint { get; }
+        public System.Numerics.Vector4 UvScaleOffset { get; }
+        public float Metallic { get; }
+        public float Roughness { get; }
+        public float AlphaCutoff { get; }
+        public int AlphaMode { get; }
+        public bool IsUnlit { get; }
+        public bool IsDoubleSided { get; }
+        public bool IsToon { get; }
+        public float NormalScale { get; }
+        public int MaskPackingKind { get; }
+        public Scene3DShadingMode ShadingMode { get; }
+        public System.Numerics.Vector3 EmissionColor { get; }
+        public LiveTextureOverrideMode BaseColorTextureMode { get; }
+        public LiveTextureOverrideMode NormalTextureMode { get; }
+        public LiveTextureOverrideMode MaskTextureMode { get; }
+        public LiveTextureOverrideMode EmissionTextureMode { get; }
+        public MaterialLiveTexturePayload? BaseColorTexture { get; }
+        public MaterialLiveTexturePayload? NormalTexture { get; }
+        public MaterialLiveTexturePayload? MaskTexture { get; }
+        public MaterialLiveTexturePayload? EmissionTexture { get; }
+
+        public bool Matches(MaterialLivePreviewOverride? ov)
+        {
+            if (ov == null)
+            {
+                return !HasValue;
+            }
+
+            return HasValue
+                && MaterialPathId == ov.MaterialPathId
+                && AlphaMode == ov.AlphaMode
+                && IsUnlit == ov.IsUnlit
+                && IsDoubleSided == ov.IsDoubleSided
+                && IsToon == ov.IsToon
+                && MaskPackingKind == ov.MaskPackingKind
+                && ShadingMode == ov.ShadingMode
+                && BaseColorTextureMode == ov.BaseColorTextureMode
+                && NormalTextureMode == ov.NormalTextureMode
+                && MaskTextureMode == ov.MaskTextureMode
+                && EmissionTextureMode == ov.EmissionTextureMode
+                && Metallic == ov.Metallic
+                && Roughness == ov.Roughness
+                && AlphaCutoff == ov.AlphaCutoff
+                && NormalScale == ov.NormalScale
+                && Tint == ov.Tint
+                && UvScaleOffset == ov.UvScaleOffset
+                && EmissionColor == ov.EmissionColor
+                && ReferenceEquals(BaseColorTexture, ov.BaseColorTexture)
+                && ReferenceEquals(NormalTexture, ov.NormalTexture)
+                && ReferenceEquals(MaskTexture, ov.MaskTexture)
+                && ReferenceEquals(EmissionTexture, ov.EmissionTexture)
+                && string.Equals(MaterialSourceFileName, ov.MaterialSourceFileName, StringComparison.Ordinal)
+                && string.Equals(MaterialName, ov.MaterialName, StringComparison.Ordinal);
+        }
+    }
+
     private readonly struct SessionSlotSnapshot
     {
         public SessionSlotSnapshot(SessionMaterialSlot slot)
         {
             Key = slot.Key;
-            Override = slot.Override;
+            Override = new MaterialOverrideSnapshot(slot.Override);
             BaseTexId = slot.BaseTexId;
             NormalTexId = slot.NormalTexId;
             MaskTexId = slot.MaskTexId;
@@ -230,7 +352,7 @@ internal sealed class SceneDrawPlanner
         }
 
         public Scene3DEditKey Key { get; }
-        public MaterialLivePreviewOverride Override { get; }
+        public MaterialOverrideSnapshot Override { get; }
         public int BaseTexId { get; }
         public int NormalTexId { get; }
         public int MaskTexId { get; }
@@ -239,7 +361,7 @@ internal sealed class SceneDrawPlanner
 
         public bool Matches(SessionMaterialSlot slot)
             => Key.Equals(slot.Key)
-                && ReferenceEquals(Override, slot.Override)
+                && Override.Matches(slot.Override)
                 && BaseTexId == slot.BaseTexId
                 && NormalTexId == slot.NormalTexId
                 && MaskTexId == slot.MaskTexId
@@ -273,7 +395,7 @@ internal sealed class SceneDrawPlanner
     private bool _cachedEnableSceneTextures;
     private bool _cachedUsePbrShader;
     private bool _cachedIsUnifiedSingle;
-    private MaterialLivePreviewOverride? _cachedLiveOverride;
+    private MaterialOverrideSnapshot _cachedLiveOverride;
     private int _cachedLiveBaseTexId;
     private int _cachedLiveNormalTexId;
     private int _cachedLiveMaskTexId;
@@ -291,7 +413,7 @@ internal sealed class SceneDrawPlanner
     private Scene3DPreviewSnapshot? _packedSnapshot;
     private int _packedVisibleTotal;
     private System.Numerics.Vector3 _packedCameraPos;
-    private MaterialLivePreviewOverride? _packedLiveOverride;
+    private MaterialOverrideSnapshot _packedLiveOverride;
     private int _packedWriteCursor;
 
     internal float[] InstanceData => _instances;
@@ -340,8 +462,8 @@ internal sealed class SceneDrawPlanner
         _buildCacheValid = false;
         _packCacheValid = false;
         _packedSnapshot = null;
-        _packedLiveOverride = null;
-        _cachedLiveOverride = null;
+        _packedLiveOverride = default;
+        _cachedLiveOverride = default;
     }
 
     private void ClearOverrideLookups(bool release)
@@ -611,7 +733,7 @@ internal sealed class SceneDrawPlanner
             && ReferenceEquals(_packedSnapshot, snapshot)
             && _packedVisibleTotal == visibleTotal
             && _packedCameraPos == activeCamPos
-            && ReferenceEquals(_packedLiveOverride, liveOverride)
+            && _packedLiveOverride.Matches(liveOverride)
             && SingleAssetTintsMatch(singleAssetTints)
             && TransformOverridesMatch(transformOverrides)
             && SessionSlotsMatch(sessionSlots))
@@ -646,7 +768,7 @@ internal sealed class SceneDrawPlanner
         _packedSnapshot = snapshot;
         _packedVisibleTotal = visibleTotal;
         _packedCameraPos = activeCamPos;
-        _packedLiveOverride = liveOverride;
+        _packedLiveOverride = new MaterialOverrideSnapshot(liveOverride);
         _packedWriteCursor = writeCursor;
         _packCacheValid = _buildCacheValid;
         return writeCursor;
@@ -1024,7 +1146,7 @@ internal sealed class SceneDrawPlanner
             || _cachedEnableSceneTextures != enableSceneTextures
             || _cachedUsePbrShader != usePbrShader
             || _cachedIsUnifiedSingle != isUnifiedSingle
-            || !ReferenceEquals(_cachedLiveOverride, liveOverride)
+            || !_cachedLiveOverride.Matches(liveOverride)
             || _cachedLiveBaseTexId != liveBaseTexId
             || _cachedLiveNormalTexId != liveNormalTexId
             || _cachedLiveMaskTexId != liveMaskTexId
@@ -1159,7 +1281,7 @@ internal sealed class SceneDrawPlanner
         _cachedEnableSceneTextures = enableSceneTextures;
         _cachedUsePbrShader = usePbrShader;
         _cachedIsUnifiedSingle = isUnifiedSingle;
-        _cachedLiveOverride = liveOverride;
+        _cachedLiveOverride = new MaterialOverrideSnapshot(liveOverride);
         _cachedLiveBaseTexId = liveBaseTexId;
         _cachedLiveNormalTexId = liveNormalTexId;
         _cachedLiveMaskTexId = liveMaskTexId;

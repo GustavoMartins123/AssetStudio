@@ -19,6 +19,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
 {
     private const string SharedTexture = KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle;
     private const int InitialSlotCapacity = 3;
+    private static readonly TimeSpan CompositorOperationTimeout = TimeSpan.FromSeconds(2);
 
 
     private readonly Control? _owner;
@@ -423,8 +424,14 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 var imported = backend.ImportImage(new PlatformHandle(handle, SharedTexture), properties);
                 try
                 {
-                    await imported.ImportCompleted.ConfigureAwait(true);
+                    await imported.ImportCompleted.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
                     ObjectDisposedException.ThrowIf(_disposed, this);
+                }
+                catch (TimeoutException ex)
+                {
+                    RetireAfterCompletion(imported.ImportCompleted, imported);
+                    Logger.Warning($"PreviewGpuSurface image import timed out after {CompositorOperationTimeout.TotalSeconds:F1}s: {ex.Message}");
+                    throw;
                 }
                 catch
                 {
@@ -447,10 +454,24 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             }
             _presentedRenderScaling = GetCurrentRenderScaling();
             Resize();
+            Task updateTask = Task.CompletedTask;
             try
             {
-                _update = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
-                await _update.ConfigureAwait(true);
+                updateTask = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
+                _update = updateTask;
+                await updateTask.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
+            }
+            catch (TimeoutException ex)
+            {
+                _update = Task.CompletedTask;
+                var stale = _images[slot].Image;
+                _images[slot] = default;
+                if (stale != null)
+                {
+                    RetireAfterCompletion(updateTask, stale);
+                }
+                Logger.Warning($"PreviewGpuSurface keyed-mutex update timed out after {CompositorOperationTimeout.TotalSeconds:F1}s: {ex.Message}");
+                throw;
             }
             catch
             {
@@ -505,9 +526,15 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             _presentedSettledHeight = 0;
             if (!_update.IsCompleted)
             {
+                var pending = _update;
                 try
                 {
-                    await _update.ConfigureAwait(true);
+                    await pending.WaitAsync(CompositorOperationTimeout).ConfigureAwait(true);
+                }
+                catch (TimeoutException)
+                {
+                    Logger.Warning($"Pending PreviewGpuSurface update timed out during reset after {CompositorOperationTimeout.TotalSeconds:F1}s.");
+                    AsyncTaskObserver.Observe(pending, "TimedOutResetUpdate");
                 }
                 catch (OperationCanceledException)
                 {
@@ -530,6 +557,24 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         {
             _presentGate.Release();
         }
+    }
+
+    private void RetireAfterCompletion(Task pendingOperation, IImportedGpuResource resource)
+    {
+        AsyncTaskObserver.Observe(pendingOperation, "TimedOutCompositorOperation");
+        var scheduler = SynchronizationContext.Current != null
+            ? TaskScheduler.FromCurrentSynchronizationContext()
+            : TaskScheduler.Default;
+        _ = pendingOperation.ContinueWith(
+            static (_, state) =>
+            {
+                var (surface, imported) = ((PreviewGpuSurface, IImportedGpuResource))state!;
+                surface._retirement.Retire(imported);
+            },
+            (this, resource),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            scheduler);
     }
 
     public ValueTask DisposeAsync() => new(_disposal ??= DisposeCoreAsync());
