@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using Texture2DDecoder;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -41,6 +42,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly OpenGlBufferAllocator _bufferAllocator;
     private readonly OpenGlTextureUploader _textureUploader;
     private readonly OpenGlPipelineCompiler _pipelines;
+    private readonly IShaderArtifactShareHub _shareHub;
     private readonly OpenGlReadback _readback;
     internal bool HasPendingPresentation => _readback.HasPendingPresentation;
     internal bool IsDisposed => _disposed;
@@ -166,11 +168,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         ObjectDisposedException.ThrowIf(_disposed, this);
         long zeroBufBytes = _zeroFallbackBuffer != 0 ? ZeroFallbackBufferBytes : 0L;
         long zeroUavBytes = _zeroFallbackUavBuffer != 0 ? ZeroFallbackBufferBytes : 0L;
-        return _resources.CaptureDetailedMemoryMetrics(
+        var breakdown = _resources.CaptureDetailedMemoryMetrics(
             _readback.ReservedBytes,
             zeroBufBytes,
             zeroUavBytes,
             _zeroFallbackTextureBytes);
+        long cachedProgramBytes = _pipelines.CachedProgramBytes;
+        if (cachedProgramBytes > 0L)
+        {
+            breakdown = breakdown.WithCategoryDelta(GpuMemoryCategory.PipelineCaches, cachedProgramBytes);
+        }
+        return breakdown;
     }
 
     public GpuFragmentationMetrics QueryFragmentationMetrics()
@@ -393,28 +401,71 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     internal bool UsesNativeGlCompute => _profile.SupportsComputeShaders;
     internal GlslTargetProfile TargetProfile => _profile;
     internal OpenGlContextCapabilities ContextCapabilities => _caps;
+    internal bool SupportsProgramBinary => _gl.SupportsProgramBinary;
+    internal bool UsesProgramBinaryDiskCache => _pipelines.UsesProgramBinaryDiskCache;
+    internal long ProgramsCompiled => _pipelines.ProgramsCompiled;
+    internal long ProgramCacheHits => _pipelines.ProgramCacheHits;
+    internal long ProgramBinaryDiskHits => _pipelines.ProgramBinaryDiskHits;
+    internal long ProgramBinaryDiskMisses => _pipelines.ProgramBinaryDiskMisses;
+    internal long GlslTranslations => _pipelines.GlslTranslations;
+    internal long GlslCacheHits => _pipelines.GlslCacheHits;
+    internal long GlslDiskHits => _pipelines.GlslDiskHits;
+    internal int CachedGraphicsProgramCount => _pipelines.CachedGraphicsProgramCount;
+    internal int CachedComputeProgramCount => _pipelines.CachedComputeProgramCount;
 
-    internal OpenGlPreviewDevice() : this(forceSoftware: null, forceGl41Profile: false)
+    internal OpenGlPreviewDevice() : this(forceSoftware: null, forceGl41Profile: false, shareHub: null)
     {
     }
 
     internal OpenGlPreviewDevice(bool? forceSoftware, bool forceGl41Profile = false)
-        : this(OpenGlOffscreenContext.Create(forceSoftware), forceGl41Profile)
+        : this(OpenGlOffscreenContext.Create(forceSoftware), forceGl41Profile, shareHub: null, enableProgramBinaryDiskCache: null)
+    {
+    }
+
+    internal OpenGlPreviewDevice(bool? forceSoftware, bool forceGl41Profile, IShaderArtifactShareHub? shareHub)
+        : this(OpenGlOffscreenContext.Create(forceSoftware), forceGl41Profile, shareHub, enableProgramBinaryDiskCache: null)
+    {
+    }
+
+    internal OpenGlPreviewDevice(
+        bool? forceSoftware,
+        bool forceGl41Profile,
+        IShaderArtifactShareHub? shareHub,
+        bool? enableProgramBinaryDiskCache = null)
+        : this(OpenGlOffscreenContext.Create(forceSoftware), forceGl41Profile, shareHub, enableProgramBinaryDiskCache)
     {
     }
 
     internal OpenGlPreviewDevice(OpenGlOffscreenContext.Viewport viewport)
-        : this(viewport.CreateShared(), forceGl41Profile: false)
+        : this(viewport, shareHub: null)
+    {
+    }
+
+    internal OpenGlPreviewDevice(OpenGlOffscreenContext.Viewport viewport, IShaderArtifactShareHub? shareHub)
+        : this(viewport, shareHub, enableProgramBinaryDiskCache: null)
+    {
+    }
+
+    internal OpenGlPreviewDevice(
+        OpenGlOffscreenContext.Viewport viewport,
+        IShaderArtifactShareHub? shareHub,
+        bool? enableProgramBinaryDiskCache = null)
+        : this(viewport.CreateShared(), forceGl41Profile: false, shareHub, enableProgramBinaryDiskCache)
     {
         _presentSlots = [new(this, viewport), new(this, viewport)];
         Capabilities = Capabilities with { SupportsZeroCopyPresentation = true };
     }
 
-    private OpenGlPreviewDevice(OpenGlOffscreenContext context, bool forceGl41Profile)
+    private OpenGlPreviewDevice(
+        OpenGlOffscreenContext context,
+        bool forceGl41Profile,
+        IShaderArtifactShareHub? shareHub,
+        bool? enableProgramBinaryDiskCache)
     {
         _context = context;
         _gl = _context.Gl;
         _caps = _context.Capabilities;
+        _shareHub = shareHub ?? ShaderArtifactShareHub.Default;
         if (!_caps.SupportsGl41)
         {
             _context.Dispose();
@@ -441,6 +492,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         _resources = new OpenGlResourceTable(_gl);
         int uboAlignment = 256;
+        ShaderContentDigest programBinaryStampDigest;
+        bool useProgramBinaryDiskCache = false;
         try
         {
             using (_context.EnterScope())
@@ -456,6 +509,28 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                         _gl.GetInteger(GlDispatchTable.GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS),
                         _caps.SupportsBindlessTexture)
                 };
+                string glVendor = _gl.GetAnsiString(GlDispatchTable.GL_VENDOR);
+                string glRenderer = _gl.GetAnsiString(GlDispatchTable.GL_RENDERER);
+                string glVersion = _gl.GetAnsiString(GlDispatchTable.GL_VERSION);
+                string glslVersion = _gl.GetAnsiString(GlDispatchTable.GL_SHADING_LANGUAGE_VERSION);
+                useProgramBinaryDiskCache = _gl.SupportsProgramBinary &&
+                    OpenGlPipelineCompiler.ShouldUseProgramBinaryDiskCache(glVendor, enableProgramBinaryDiskCache);
+                var hardwareFingerprint = new ShaderCacheHardwareFingerprint(
+                    VendorId: 0u,
+                    DeviceId: 0u,
+                    DriverVersion: 0u,
+                    DriverInfo: $"{glVendor}|{glVersion}|{glslVersion}",
+                    PipelineCacheUuid: string.Empty,
+                    DeviceName: glRenderer);
+                var capDigest = DxbcProgramCache.ComputeProfileDigest(_profile);
+                programBinaryStampDigest = ShaderCacheInvalidationStamp.Create(
+                    translatorVersion: DxbcToGlslTranslator.DxbcToGlslTranslatorVersion,
+                    backendKind: ShaderCacheBackendKind.OpenGl,
+                    configurationFingerprint: ShaderContentDigest.Zero,
+                    capabilityFingerprint: capDigest,
+                    hardwareFingerprint: hardwareFingerprint.ComputeDigest(),
+                    externalToolFingerprint: null,
+                    codeFingerprintOverride: _shareHub.CodeFingerprint).ComputeDigest();
                 int queriedAlign = _gl.GetInteger(GlDispatchTable.GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT);
                 if (queriedAlign > 0)
                 {
@@ -518,7 +593,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             SupportsAstcLdr: _caps.SupportsAstcLdr);
         _bufferAllocator = new(_gl, _profile, _resources, Capabilities.SupportsAppendBuffer);
         _textureUploader = new(_context, _gl, _caps, _resources);
-        _pipelines = new(_gl, _caps, _profile, _resources, Capabilities.SupportsAppendBuffer);
+        _pipelines = new(_gl, _caps, _profile, _resources, Capabilities.SupportsAppendBuffer, programBinaryStampDigest, useProgramBinaryDiskCache);
         _readback = new(_gl, _readFbo, _resources, _textureUploader);
         _resources.TrimReadbackCallback = _readback.TrimReadback;
         _resources.GlTextureInvalidatedCallback = InvalidateGlTexture;
@@ -943,18 +1018,22 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
     {
+        bool programBindingsInitialized = false;
         try
         {
-            return _pipelines.CreateGraphicsPipeline(desc);
+            return _pipelines.CreateGraphicsPipeline(desc, _shareHub, out programBindingsInitialized);
         }
         finally
         {
-            _shadowProgram = 0;
+            if (programBindingsInitialized)
+            {
+                _shadowProgram = 0;
+            }
         }
     }
 
     public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc) =>
-        _pipelines.CreateComputePipeline(desc);
+        _pipelines.CreateComputePipeline(desc, _shareHub);
 
     public void ClearBindings()
     {
@@ -1208,7 +1287,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.BufferSubData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0, sizeof(uint), &zero);
         }
 
-        UseProgram(pipeline.Program);
+        UseProgram(pipeline.EffectiveProgram);
     }
 
     public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) =>
@@ -1575,22 +1654,22 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void DispatchNativeGlCompute(GlComputePipelineResource pipeline, uint groupsX, uint groupsY, uint groupsZ)
     {
-        int prevVariantCount = pipeline.CompiledVariants.Count;
+        bool programBindingsInitialized = false;
         GlCompiledComputeVariant variant;
         try
         {
-            variant = _pipelines.ResolveComputeVariant(pipeline, _boundComputeOutputTextures);
+            variant = _pipelines.ResolveComputeVariant(pipeline, _boundComputeOutputTextures, _shareHub, out programBindingsInitialized);
         }
         finally
         {
-            if (pipeline.CompiledVariants.Count != prevVariantCount)
+            if (programBindingsInitialized)
             {
                 _shadowProgram = 0;
             }
         }
         _bindingDirty = GlBindingDirtyFlags.All;
         _lastAppliedGraphicsPipeline = null;
-        UseProgram(variant.Program);
+        UseProgram(variant.EffectiveProgram);
         BindUniformBuffers(variant.Translated.UniformBuffers);
         BindCombinedSamplers(variant.Translated.CombinedSamplers);
         BindStorageBuffers(variant.Translated.StorageBuffers);
@@ -2977,6 +3056,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlReadback dispose failed: {ex.Message}"); }
                 try { _resources.Dispose(); }
                 catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlResourceTable dispose failed: {ex.Message}"); }
+                try { _pipelines?.DisposePrograms(); }
+                catch (Exception ex) { AssetStudio.Logger.Warning($"OpenGlPipelineCompiler program dispose failed: {ex.Message}"); }
                 if (_zeroFallbackTbo != 0) try { _gl.DeleteTexture(_zeroFallbackTbo); } catch { }
                 foreach (var fallbackTex in _zeroFallbackTextures.Values)
                 {
@@ -3004,6 +3085,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     foreach (var slot in _presentSlots) slot.CloseWithoutContext();
                 }
                 _resources.ClearWithoutContext();
+                _pipelines?.ClearWithoutContext();
             }
         }
         finally

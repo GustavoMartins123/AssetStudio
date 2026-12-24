@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -15,6 +16,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 {
     private const int DummyBufferBytes = 65536;
 
+    private readonly IShaderArtifactShareHub _artifactHub;
     private readonly VulkanShaderTranslator _translator;
     private readonly VulkanShaderTargetProfile _shaderTargetProfile;
     private readonly VulkanContext _context;
@@ -52,6 +54,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanResourceRetirement _retirement;
     private readonly VulkanRenderTargetCache _targets;
     private readonly VulkanTextureFormats _formats;
+    private readonly VulkanPipelineLayouts _layouts;
     private readonly VulkanPipelineLibrary _pipelines;
     private readonly VulkanUploadRing _uploads;
     private bool _disposed;
@@ -100,8 +103,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         int uboAlignment = (int)Math.Clamp(physProps.Limits.MinUniformBufferOffsetAlignment, 16UL, 4096UL);
         _uboOffsetAlignment = Math.Max(16UL, physProps.Limits.MinUniformBufferOffsetAlignment);
 
+        _artifactHub = options.ArtifactShareHub ?? ShaderArtifactShareHub.Default;
         _shaderTargetProfile = VulkanShaderTargetProfile.FromCapabilities(_caps, supportedFeatures.ImageCubeArray != 0);
-        _translator = new VulkanShaderTranslator(_shaderTargetProfile);
+        _translator = new VulkanShaderTranslator(_shaderTargetProfile, _artifactHub);
 
         BackendName = $"Vulkan {_caps.ApiMajor}.{_caps.ApiMinor}";
         Capabilities = new PreviewDeviceCapabilities(
@@ -140,10 +144,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsAstcLdr: _caps.SupportsTextureCompressionAstcLdr);
 
         var reflector = new VulkanSpirVReflector(_shaderTargetProfile.MaxSpirVVersion, _limits,
-            _caps.SupportsUpdateAfterBindSampledImages, Capabilities);
-        var layouts = new VulkanPipelineLayouts(_context, _caps, _limits);
+            _caps.SupportsUpdateAfterBindSampledImages, Capabilities, _artifactHub);
+        _layouts = new VulkanPipelineLayouts(_context, _caps, _limits);
         _pipelines = new VulkanPipelineLibrary(_context, _caps, _shaderTargetProfile, _translator,
-            reflector, layouts, _formats, _targets);
+            reflector, _layouts, _formats, _targets, _artifactHub);
 
         try
         {
@@ -329,7 +333,15 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     RunCleanup(() => _retirement.DestroyTextureResource(currentTexture));
                 }
                 _deferredDestroyTextures.Clear();
-                RunCleanup(() => _resources.ReleasePipelines(_retirement));
+                RunCleanup(() =>
+                {
+                    foreach (var gp in _resources.GraphicsPipelines.Values) gp.DetachSharedHandlesForRetirement();
+                    foreach (var cp in _resources.ComputePipelines.Values) cp.DetachSharedHandlesForRetirement();
+                    _resources.ReleasePipelines(_retirement);
+                });
+                RunCleanup(_pipelines.DisposeSharedPipelines);
+                RunCleanup(_layouts.DisposeSharedResources);
+                RunCleanup(_pipelines.DisposeSharedShaderModules);
                 RunCleanup(_targets.ReleaseRenderPasses);
                 RunCleanup(() => _resources.ReleaseImagesAndBuffers(_context, _retirement));
             }
@@ -354,6 +366,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             catch (Exception ex)
             {
                 (failures ??= []).Add(ex);
+            }
+            if (!ReferenceEquals(_artifactHub, _context.PipelineDiskHub))
+            {
+                RunCleanup(_artifactHub.FlushDiskCache);
             }
         }
 

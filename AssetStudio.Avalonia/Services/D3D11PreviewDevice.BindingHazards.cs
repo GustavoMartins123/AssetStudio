@@ -4,6 +4,7 @@ using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
@@ -415,12 +416,12 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
     }
 
-    private static D3D11ShaderSrvSignature? BuildShaderSrvSignature(byte[] bytecode)
+    private static D3D11ShaderSrvSignature? BuildShaderSrvSignature(byte[] bytecode, ShaderContentDigest bytecodeDigest)
     {
         DxbcProgram program;
         try
         {
-            program = DxbcParser.Parse(bytecode);
+            program = DxbcProgramCache.GetOrParse(ShaderArtifactShareHub.Default, bytecode, bytecodeDigest);
         }
         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or ArgumentException or IndexOutOfRangeException or OverflowException)
         {

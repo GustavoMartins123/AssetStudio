@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -32,20 +34,25 @@ internal sealed record MergedDescriptorBinding(
 
 internal sealed record MergedDescriptorSet(int SetIndex, MergedDescriptorBinding[] Bindings);
 
-/// <summary>Builds descriptor layouts and transfers their ownership to the pipeline on success.</summary>
+/// <summary>Builds and deduplicates device-owned descriptor set and pipeline layouts.</summary>
 internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, VulkanContextCapabilities caps, VkPhysicalDeviceLimits limits)
 {
+    private readonly object _layoutCacheLock = new();
+    private readonly Dictionary<ShaderContentDigest, ulong> _sharedSetLayouts = new();
+    private readonly Dictionary<ShaderContentDigest, ulong> _sharedPipelineLayouts = new();
+    private ulong _emptySetLayout;
+    private long _descriptorSetLayoutsCreated;
+    private long _pipelineLayoutsCreated;
+
+    internal long DescriptorSetLayoutsCreated => Interlocked.Read(ref _descriptorSetLayoutsCreated);
+    internal long PipelineLayoutsCreated => Interlocked.Read(ref _pipelineLayoutsCreated);
+
     internal PipelineLayoutBuildResult CreateDescriptorAndPipelineLayouts(
         IReadOnlyList<MergedDescriptorSet> sets)
     {
         if (sets.Count == 0)
         {
-            var emptyLayoutInfo = new VkPipelineLayoutCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
-            };
-            ulong emptyPipelineLayout = 0;
-            CheckResult(context.Api.CreatePipelineLayout(context.Device, &emptyLayoutInfo, null, &emptyPipelineLayout), "vkCreatePipelineLayout(Empty)");
+            ulong emptyPipelineLayout = GetOrCreatePipelineLayout([]);
             return new PipelineLayoutBuildResult([], emptyPipelineLayout, [], [], [], [], []);
         }
 
@@ -99,172 +106,285 @@ internal sealed unsafe class VulkanPipelineLayouts(VulkanContext context, Vulkan
             setsByIndex[s.SetIndex] = s;
         }
 
-        try
+        for (int setIdx = 0; setIdx < setCount; setIdx++)
         {
-            for (int setIdx = 0; setIdx < setCount; setIdx++)
+            var mergedSet = setsByIndex[setIdx];
+            if (mergedSet != null && mergedSet.Bindings.Length > 0)
             {
-                var mergedSet = setsByIndex[setIdx];
-                if (mergedSet != null && mergedSet.Bindings.Length > 0)
+                var vkBindings = new VkDescriptorSetLayoutBinding[mergedSet.Bindings.Length];
+                uint[]? bindingFlags = null;
+                bool hasRuntime = false;
+                bool useUpdateAfterBind = false;
+                int totalEntries = 0;
+                uint uboCount = 0, dynUboCount = 0, sampledCount = 0, samplerCount = 0, combinedCount = 0, ssboCount = 0, storageImgCount = 0;
+
+                for (int i = 0; i < mergedSet.Bindings.Length; i++)
                 {
-                    var vkBindings = new VkDescriptorSetLayoutBinding[mergedSet.Bindings.Length];
-                    uint[]? bindingFlags = null;
-                    bool hasRuntime = false;
-                    bool useUpdateAfterBind = false;
-                    int totalEntries = 0;
-                    uint uboCount = 0, dynUboCount = 0, sampledCount = 0, samplerCount = 0, combinedCount = 0, ssboCount = 0, storageImgCount = 0;
-
-                    for (int i = 0; i < mergedSet.Bindings.Length; i++)
+                    if (mergedSet.Bindings[i].IsRuntimeArray)
                     {
-                        if (mergedSet.Bindings[i].IsRuntimeArray)
-                        {
-                            hasRuntime = true;
-                            break;
-                        }
+                        hasRuntime = true;
+                        break;
                     }
+                }
 
-                    // Promote Set 0 uniform buffer bindings to VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC when
-                    // within the real physical device maxDescriptorSetUniformBuffersDynamic limit (fallback cleanly to static UBO if exceeded).
-                    bool promoteDynamicUbos = setIdx == 0 && !hasRuntime && limits.MaxDescriptorSetUniformBuffersDynamic > 0;
-                    if (promoteDynamicUbos)
-                    {
-                        uint candidateDynamicUbos = 0u;
-                        for (int i = 0; i < mergedSet.Bindings.Length; i++)
-                        {
-                            var b = mergedSet.Bindings[i];
-                            if (b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-                            {
-                                candidateDynamicUbos += (uint)Math.Max(1, b.DescriptorCount);
-                            }
-                        }
-                        if (candidateDynamicUbos == 0u || candidateDynamicUbos > limits.MaxDescriptorSetUniformBuffersDynamic)
-                        {
-                            promoteDynamicUbos = false;
-                        }
-                    }
-
-                    MergedDescriptorBinding[]? promotedBindings = promoteDynamicUbos
-                        ? new MergedDescriptorBinding[mergedSet.Bindings.Length]
-                        : null;
-
+                // Promote Set 0 uniform buffer bindings to VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC when
+                // within the real physical device maxDescriptorSetUniformBuffersDynamic limit (fallback cleanly to static UBO if exceeded).
+                bool promoteDynamicUbos = setIdx == 0 && !hasRuntime && limits.MaxDescriptorSetUniformBuffersDynamic > 0;
+                if (promoteDynamicUbos)
+                {
+                    uint candidateDynamicUbos = 0u;
                     for (int i = 0; i < mergedSet.Bindings.Length; i++)
                     {
                         var b = mergedSet.Bindings[i];
-                        uint effectiveType = (promoteDynamicUbos && b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-                            ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                            : b.DescriptorType;
-                        if (promotedBindings != null)
+                        if (b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
                         {
-                            promotedBindings[i] = effectiveType != b.DescriptorType
-                                ? b with { DescriptorType = effectiveType }
-                                : b;
-                        }
-
-                        int descCount = Math.Max(1, b.DescriptorCount);
-                        totalEntries += descCount;
-                        switch (effectiveType)
-                        {
-                            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: uboCount += (uint)descCount; break;
-                            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: dynUboCount += (uint)descCount; break;
-                            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: sampledCount += (uint)descCount; break;
-                            case VK_DESCRIPTOR_TYPE_SAMPLER: samplerCount += (uint)descCount; break;
-                            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: combinedCount += (uint)descCount; break;
-                            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: ssboCount += (uint)descCount; break;
-                            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: storageImgCount += (uint)descCount; break;
-                        }
-                        vkBindings[i] = new VkDescriptorSetLayoutBinding
-                        {
-                            Binding = (uint)b.Binding,
-                            DescriptorType = effectiveType,
-                            DescriptorCount = (uint)descCount,
-                            StageFlags = b.StageFlags
-                        };
-                        if (b.IsRuntimeArray)
-                        {
-                            hasRuntime = true;
-                            uint bf = 0u;
-                            if (caps.SupportsPartiallyBoundDescriptors)
-                            {
-                                bf |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-                            }
-                            if (caps.SupportsUpdateAfterBindSampledImages)
-                            {
-                                bf |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-                                useUpdateAfterBind = true;
-                            }
-                            if (bf != 0u)
-                            {
-                                bindingFlags ??= new uint[mergedSet.Bindings.Length];
-                                bindingFlags[i] = bf;
-                            }
+                            candidateDynamicUbos += (uint)Math.Max(1, b.DescriptorCount);
                         }
                     }
+                    if (candidateDynamicUbos == 0u || candidateDynamicUbos > limits.MaxDescriptorSetUniformBuffersDynamic)
+                    {
+                        promoteDynamicUbos = false;
+                    }
+                }
 
+                MergedDescriptorBinding[]? promotedBindings = promoteDynamicUbos
+                    ? new MergedDescriptorBinding[mergedSet.Bindings.Length]
+                    : null;
+
+                for (int i = 0; i < mergedSet.Bindings.Length; i++)
+                {
+                    var b = mergedSet.Bindings[i];
+                    uint effectiveType = (promoteDynamicUbos && b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                        ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                        : b.DescriptorType;
                     if (promotedBindings != null)
                     {
-                        setsByIndex[setIdx] = new MergedDescriptorSet(mergedSet.SetIndex, promotedBindings);
+                        promotedBindings[i] = effectiveType != b.DescriptorType
+                            ? b with { DescriptorType = effectiveType }
+                            : b;
                     }
 
-                    entriesPerSet[setIdx] = totalEntries;
-                    requiredCountsPerSet[setIdx] = new VulkanDescriptorCounts(uboCount, sampledCount, samplerCount, combinedCount, ssboCount, storageImgCount, dynUboCount);
-                    setHasRuntimeArray[setIdx] = hasRuntime;
-                    setUsesUpdateAfterBind[setIdx] = useUpdateAfterBind;
-
-                    fixed (VkDescriptorSetLayoutBinding* pB = vkBindings)
-                    fixed (uint* pFlags = bindingFlags)
+                    int descCount = Math.Max(1, b.DescriptorCount);
+                    totalEntries += descCount;
+                    switch (effectiveType)
                     {
-                        var flagsInfo = new VkDescriptorSetLayoutBindingFlagsCreateInfo
-                        {
-                            SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-                            BindingCount = bindingFlags != null ? (uint)bindingFlags.Length : 0u,
-                            PBindingFlags = pFlags
-                        };
-                        var dslInfo = new VkDescriptorSetLayoutCreateInfo
-                        {
-                            SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                            PNext = bindingFlags != null ? &flagsInfo : null,
-                            Flags = useUpdateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0u,
-                            BindingCount = (uint)vkBindings.Length,
-                            PBindings = pB
-                        };
-                        ulong dsl = 0;
-                        CheckResult(context.Api.CreateDescriptorSetLayout(context.Device, &dslInfo, null, &dsl), "vkCreateDescriptorSetLayout");
-                        setLayouts[setIdx] = dsl;
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: uboCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: dynUboCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: sampledCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_SAMPLER: samplerCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: combinedCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: ssboCount += (uint)descCount; break;
+                        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: storageImgCount += (uint)descCount; break;
                     }
-                }
-                else
-                {
-                    var emptyDsl = new VkDescriptorSetLayoutCreateInfo
+                    vkBindings[i] = new VkDescriptorSetLayoutBinding
                     {
-                        SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+                        Binding = (uint)b.Binding,
+                        DescriptorType = effectiveType,
+                        DescriptorCount = (uint)descCount,
+                        StageFlags = b.StageFlags
                     };
-                    ulong dsl = 0;
-                    CheckResult(context.Api.CreateDescriptorSetLayout(context.Device, &emptyDsl, null, &dsl), "vkCreateDescriptorSetLayout(Empty)");
-                    setLayouts[setIdx] = dsl;
+                    if (b.IsRuntimeArray)
+                    {
+                        hasRuntime = true;
+                        uint bf = 0u;
+                        if (caps.SupportsPartiallyBoundDescriptors)
+                        {
+                            bf |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                        }
+                        if (caps.SupportsUpdateAfterBindSampledImages)
+                        {
+                            bf |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+                            useUpdateAfterBind = true;
+                        }
+                        if (bf != 0u)
+                        {
+                            bindingFlags ??= new uint[mergedSet.Bindings.Length];
+                            bindingFlags[i] = bf;
+                        }
+                    }
+                }
+
+                if (promotedBindings != null)
+                {
+                    setsByIndex[setIdx] = new MergedDescriptorSet(mergedSet.SetIndex, promotedBindings);
+                }
+
+                entriesPerSet[setIdx] = totalEntries;
+                requiredCountsPerSet[setIdx] = new VulkanDescriptorCounts(uboCount, sampledCount, samplerCount, combinedCount, ssboCount, storageImgCount, dynUboCount);
+                setHasRuntimeArray[setIdx] = hasRuntime;
+                setUsesUpdateAfterBind[setIdx] = useUpdateAfterBind;
+
+                setLayouts[setIdx] = GetOrCreateDescriptorSetLayout(vkBindings, bindingFlags, useUpdateAfterBind);
+            }
+            else
+            {
+                setLayouts[setIdx] = GetOrCreateEmptyDescriptorSetLayout();
+            }
+        }
+
+        ulong pl = GetOrCreatePipelineLayout(setLayouts);
+        return new PipelineLayoutBuildResult(
+            setLayouts, pl, setsByIndex, entriesPerSet, requiredCountsPerSet, setUsesUpdateAfterBind, setHasRuntimeArray);
+    }
+
+    internal void DisposeSharedResources()
+    {
+        lock (_layoutCacheLock)
+        {
+            foreach (ulong pl in _sharedPipelineLayouts.Values)
+            {
+                if (pl != 0)
+                {
+                    context.Api.DestroyPipelineLayout(context.Device, pl, null);
+                }
+            }
+            _sharedPipelineLayouts.Clear();
+
+            foreach (ulong dsl in _sharedSetLayouts.Values)
+            {
+                if (dsl != 0)
+                {
+                    context.Api.DestroyDescriptorSetLayout(context.Device, dsl, null);
+                }
+            }
+            _sharedSetLayouts.Clear();
+
+            if (_emptySetLayout != 0)
+            {
+                context.Api.DestroyDescriptorSetLayout(context.Device, _emptySetLayout, null);
+                _emptySetLayout = 0;
+            }
+        }
+    }
+
+    private ulong GetOrCreateEmptyDescriptorSetLayout()
+    {
+        lock (_layoutCacheLock)
+        {
+            if (_emptySetLayout != 0)
+            {
+                return _emptySetLayout;
+            }
+
+            var emptyDsl = new VkDescriptorSetLayoutCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+            };
+            ulong dsl = 0;
+            CheckResult(context.Api.CreateDescriptorSetLayout(context.Device, &emptyDsl, null, &dsl), "vkCreateDescriptorSetLayout(Empty)");
+            _emptySetLayout = dsl;
+            Interlocked.Increment(ref _descriptorSetLayoutsCreated);
+            return dsl;
+        }
+    }
+
+    private ulong GetOrCreateDescriptorSetLayout(
+        VkDescriptorSetLayoutBinding[] vkBindings,
+        uint[]? bindingFlags,
+        bool useUpdateAfterBind)
+    {
+        ShaderContentDigest key = ComputeDescriptorSetLayoutKey(vkBindings, bindingFlags, useUpdateAfterBind);
+        lock (_layoutCacheLock)
+        {
+            if (_sharedSetLayouts.TryGetValue(key, out ulong existing))
+            {
+                return existing;
+            }
+
+            fixed (VkDescriptorSetLayoutBinding* pB = vkBindings)
+            fixed (uint* pFlags = bindingFlags)
+            {
+                var flagsInfo = new VkDescriptorSetLayoutBindingFlagsCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+                    BindingCount = bindingFlags != null ? (uint)bindingFlags.Length : 0u,
+                    PBindingFlags = pFlags
+                };
+                var dslInfo = new VkDescriptorSetLayoutCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                    PNext = bindingFlags != null ? &flagsInfo : null,
+                    Flags = useUpdateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0u,
+                    BindingCount = (uint)vkBindings.Length,
+                    PBindings = pB
+                };
+                ulong dsl = 0;
+                CheckResult(context.Api.CreateDescriptorSetLayout(context.Device, &dslInfo, null, &dsl), "vkCreateDescriptorSetLayout");
+                _sharedSetLayouts[key] = dsl;
+                Interlocked.Increment(ref _descriptorSetLayoutsCreated);
+                return dsl;
+            }
+        }
+    }
+
+    private ulong GetOrCreatePipelineLayout(ReadOnlySpan<ulong> setLayouts)
+    {
+        ShaderContentDigest key = ComputePipelineLayoutKey(setLayouts);
+        lock (_layoutCacheLock)
+        {
+            if (_sharedPipelineLayouts.TryGetValue(key, out ulong existing))
+            {
+                return existing;
+            }
+
+            ulong pl = 0;
+            if (setLayouts.IsEmpty)
+            {
+                var emptyLayoutInfo = new VkPipelineLayoutCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+                };
+                CheckResult(context.Api.CreatePipelineLayout(context.Device, &emptyLayoutInfo, null, &pl), "vkCreatePipelineLayout(Empty)");
+            }
+            else
+            {
+                fixed (ulong* pSetLayouts = setLayouts)
+                {
+                    var plInfo = new VkPipelineLayoutCreateInfo
+                    {
+                        SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                        SetLayoutCount = (uint)setLayouts.Length,
+                        PSetLayouts = pSetLayouts
+                    };
+                    CheckResult(context.Api.CreatePipelineLayout(context.Device, &plInfo, null, &pl), "vkCreatePipelineLayout");
                 }
             }
 
-            fixed (ulong* pSetLayouts = setLayouts)
-            {
-                var plInfo = new VkPipelineLayoutCreateInfo
-                {
-                    SType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                    SetLayoutCount = (uint)setLayouts.Length,
-                    PSetLayouts = pSetLayouts
-                };
-                ulong pl = 0;
-                CheckResult(context.Api.CreatePipelineLayout(context.Device, &plInfo, null, &pl), "vkCreatePipelineLayout");
-                return new PipelineLayoutBuildResult(
-                    setLayouts, pl, setsByIndex, entriesPerSet, requiredCountsPerSet, setUsesUpdateAfterBind, setHasRuntimeArray);
-            }
+            _sharedPipelineLayouts[key] = pl;
+            Interlocked.Increment(ref _pipelineLayoutsCreated);
+            return pl;
         }
-        catch
+    }
+
+    private static ShaderContentDigest ComputeDescriptorSetLayoutKey(
+        VkDescriptorSetLayoutBinding[] vkBindings,
+        uint[]? bindingFlags,
+        bool useUpdateAfterBind)
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendBool(useUpdateAfterBind);
+        builder.AppendInt32(vkBindings.Length);
+        for (int i = 0; i < vkBindings.Length; i++)
         {
-            foreach (ulong dsl in setLayouts)
-            {
-                if (dsl != 0) context.Api.DestroyDescriptorSetLayout(context.Device, dsl, null);
-            }
-            throw;
+            var b = vkBindings[i];
+            builder.AppendUInt32(b.Binding);
+            builder.AppendUInt32(b.DescriptorType);
+            builder.AppendUInt32(b.DescriptorCount);
+            builder.AppendUInt32(b.StageFlags);
+            builder.AppendUInt32(bindingFlags != null ? bindingFlags[i] : 0u);
         }
+        return builder.Finish();
+    }
+
+    private static ShaderContentDigest ComputePipelineLayoutKey(ReadOnlySpan<ulong> setLayouts)
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendInt32(setLayouts.Length);
+        for (int i = 0; i < setLayouts.Length; i++)
+        {
+            builder.AppendUInt64(setLayouts[i]);
+        }
+        return builder.Finish();
     }
 
     internal static List<MergedDescriptorSet> MergeDescriptorBindings(IReadOnlyList<CompiledSpirVStage> stages)

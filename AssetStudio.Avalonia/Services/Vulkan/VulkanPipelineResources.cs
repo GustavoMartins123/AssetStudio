@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -13,7 +14,12 @@ internal sealed record CompiledSpirVStage(
     ShaderPreviewStage? LegacyStage,
     bool Translated,
     bool FromDxbc,
-    VulkanPackedSpecialization Specialization);
+    VulkanPackedSpecialization Specialization,
+    ShaderContentDigest SpirVDigest = default,
+    ulong SharedModule = 0)
+{
+    internal ulong EffectiveModule => SharedModule != 0 ? SharedModule : Module;
+}
 
 internal readonly record struct GraphicsPipelineVariantKey(
     RenderPassKey RenderPassKey,
@@ -52,6 +58,14 @@ internal sealed class VkGraphicsPipelineResource(
     public VkVertexInputAttributeDescription[] VertexAttributes { get; } = vertexAttributes;
     public int PatchControlPoints { get; } = patchControlPoints;
     public Dictionary<GraphicsPipelineVariantKey, ulong> CompiledVariants { get; } = new();
+    internal Dictionary<GraphicsPipelineVariantKey, ulong> SharedCompiledVariants { get; } = new();
+
+    internal void DetachSharedHandlesForRetirement()
+    {
+        SharedCompiledVariants.Clear();
+        PipelineLayout = 0;
+        Array.Clear(SetLayouts);
+    }
 }
 
 internal sealed class VkComputePipelineResource(
@@ -80,6 +94,13 @@ internal sealed class VkComputePipelineResource(
     public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
     public ulong Pipeline { get; internal set; } = pipeline;
     private ulong _computeUseSequence;
+
+    internal void DetachSharedHandlesForRetirement()
+    {
+        Pipeline = 0;
+        PipelineLayout = 0;
+        Array.Clear(SetLayouts);
+    }
 
     internal void RecordComputeUse(ulong computeSequence)
     {

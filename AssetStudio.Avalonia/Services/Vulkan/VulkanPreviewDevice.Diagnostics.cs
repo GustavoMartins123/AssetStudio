@@ -33,7 +33,16 @@ internal readonly record struct VulkanDeviceStats(
     long PooledTempTextureBytes = 0,
     int PooledTempTextureCount = 0,
     int DescriptorPoolCount = 0,
-    int QueryPoolCount = 0);
+    int QueryPoolCount = 0,
+    long ShaderModulesCreated = 0,
+    long ShaderModuleCacheHits = 0,
+    long DescriptorSetLayoutsCreated = 0,
+    long PipelineLayoutsCreated = 0,
+    long TotalGraphicsPipelinesCreated = 0,
+    long TotalComputePipelinesCreated = 0,
+    long GraphicsPipelineCacheHits = 0,
+    long ShaderTranslationDiskHits = 0,
+    long ShaderTranslationInFlightCoalesced = 0);
 
 internal sealed unsafe partial class VulkanPreviewDevice
 {
@@ -248,7 +257,16 @@ internal sealed unsafe partial class VulkanPreviewDevice
                 PooledTempTextureBytes: _targets.TempPoolBytes,
                 PooledTempTextureCount: _targets.TempPoolCount,
                 DescriptorPoolCount: _disposed ? 0 : _context.DescriptorPoolCount,
-                QueryPoolCount: ActiveProfiler is VulkanFrameProfiler vkProfiler ? vkProfiler.PoolCount : 0);
+                QueryPoolCount: ActiveProfiler is VulkanFrameProfiler vkProfiler ? vkProfiler.PoolCount : 0,
+                ShaderModulesCreated: _pipelines.ShaderModulesCreated,
+                ShaderModuleCacheHits: _pipelines.ShaderModuleCacheHits,
+                DescriptorSetLayoutsCreated: _layouts.DescriptorSetLayoutsCreated,
+                PipelineLayoutsCreated: _layouts.PipelineLayoutsCreated,
+                TotalGraphicsPipelinesCreated: _pipelines.TotalGraphicsPipelinesCreated,
+                TotalComputePipelinesCreated: _pipelines.TotalComputePipelinesCreated,
+                GraphicsPipelineCacheHits: _pipelines.GraphicsPipelineCacheHits,
+                ShaderTranslationDiskHits: _translator.DiskHitCount,
+                ShaderTranslationInFlightCoalesced: _translator.InFlightCoalescedCount);
         }
     }
 

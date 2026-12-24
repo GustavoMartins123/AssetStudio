@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -16,7 +18,9 @@ internal readonly record struct VulkanContextOptions(
     bool DisableAsyncCompute = false,
     bool DisableDrawIndirectFirstInstance = false,
     bool DisableZeroCopyPresentation = false,
-    long? PreferredAdapterLuid = null);
+    long? PreferredAdapterLuid = null,
+    string? PipelineCacheDirectory = null,
+    IShaderArtifactShareHub? ArtifactShareHub = null);
 
 /// <summary>Selects the adapter, enables supported extensions and transfers the native handles to the context.</summary>
 internal static unsafe class VulkanDeviceFactory
@@ -100,6 +104,9 @@ internal static unsafe class VulkanDeviceFactory
         ulong commandPool = 0;
         var submitFences = new ulong[VulkanContext.CommandRingSlots];
         ulong pipelineCache = 0;
+        PersistentShaderDiskCache? pipelineDiskCache = null;
+        IShaderArtifactShareHub? pipelineDiskHub = null;
+        bool ownsPipelineDiskCache = false;
         var stringAllocs = new List<nint>(16);
 
         try
@@ -454,11 +461,81 @@ internal static unsafe class VulkanDeviceFactory
                 pipelineCacheUuid[i] = selectedProps.PipelineCacheUUID[i];
             }
 
-            byte[]? initialCacheData = VulkanContext.TryLoadValidatedPipelineCacheData(
-                VulkanContext.GetDefaultPipelineCachePath(),
+            VkPhysicalDeviceMemoryProperties memProps = default;
+            inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+
+            var enabledExtSet = new HashSet<string>(enabledDeviceExts, StringComparer.Ordinal);
+            var zeroCopyCaps = VulkanZeroCopyInterop.ProbeCapabilities(
+                inst,
+                physicalDevice,
+                dev,
+                enabledExtSet,
+                options.DisableZeroCopyPresentation);
+
+            var caps = VulkanPhysicalDeviceProbe.BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
+                supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
+                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer,
+                zeroCopyCaps, supportsMemoryBudget, memProps);
+
+            IShaderArtifactShareHub artifactHub = options.ArtifactShareHub ?? ShaderArtifactShareHub.Default;
+            if (!string.IsNullOrWhiteSpace(options.PipelineCacheDirectory))
+            {
+                StringComparison pathComparison = OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                string requestedRoot = Path.GetFullPath(options.PipelineCacheDirectory);
+                string hubRoot = Path.GetFullPath(artifactHub.DiskCacheDirectory);
+                if (string.Equals(requestedRoot, hubRoot, pathComparison))
+                {
+                    pipelineDiskHub = artifactHub;
+                }
+                else
+                {
+                    pipelineDiskCache = new PersistentShaderDiskCache(
+                        new ShaderDiskCacheOptions(
+                            CacheDirectory: requestedRoot,
+                            CodeFingerprintOverride: artifactHub.CodeFingerprint));
+                    ownsPipelineDiskCache = true;
+                }
+            }
+            else
+            {
+                pipelineDiskHub = artifactHub;
+            }
+
+            var targetProfile = VulkanShaderTargetProfile.FromCapabilities(caps, enabledFeatures.ImageCubeArray != 0);
+            string pipelineCacheBlobName = VulkanContext.ComputePipelineCacheBlobName(
                 selectedProps.VendorID,
                 selectedProps.DeviceID,
                 pipelineCacheUuid);
+            ShaderContentDigest pipelineCacheStampDigest = VulkanContext.ComputePipelineCacheStampDigest(
+                selectedProps.VendorID,
+                selectedProps.DeviceID,
+                selectedProps.DriverVersion,
+                pipelineCacheUuid,
+                caps.DeviceName,
+                targetApiVersion,
+                caps,
+                targetProfile,
+                enabledDeviceExts,
+                in enabledFeatures,
+                artifactHub.CodeFingerprint);
+
+            byte[]? initialCacheData = pipelineDiskCache != null
+                ? VulkanContext.TryLoadNamespacedPipelineCacheData(
+                    pipelineDiskCache,
+                    pipelineCacheBlobName,
+                    pipelineCacheStampDigest,
+                    selectedProps.VendorID,
+                    selectedProps.DeviceID,
+                    pipelineCacheUuid)
+                : VulkanContext.TryLoadNamespacedPipelineCacheData(
+                    pipelineDiskHub!,
+                    pipelineCacheBlobName,
+                    pipelineCacheStampDigest,
+                    selectedProps.VendorID,
+                    selectedProps.DeviceID,
+                    pipelineCacheUuid);
 
             nuint loadedPipelineCacheSize = 0;
             if (initialCacheData != null && initialCacheData.Length > 0)
@@ -499,22 +576,6 @@ internal static unsafe class VulkanDeviceFactory
                 CheckResult(dev.CreatePipelineCache(device, &cacheInfo, null, &pipelineCache), "vkCreatePipelineCache");
             }
 
-            VkPhysicalDeviceMemoryProperties memProps = default;
-            inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
-
-            var enabledExtSet = new HashSet<string>(enabledDeviceExts, StringComparer.Ordinal);
-            var zeroCopyCaps = VulkanZeroCopyInterop.ProbeCapabilities(
-                inst,
-                physicalDevice,
-                dev,
-                enabledExtSet,
-                options.DisableZeroCopyPresentation);
-
-            var caps = VulkanPhysicalDeviceProbe.BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
-                supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
-                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer,
-                zeroCopyCaps, supportsMemoryBudget, memProps);
-
             var ctx = new VulkanContext(
                 instance,
                 inst,
@@ -534,7 +595,12 @@ internal static unsafe class VulkanDeviceFactory
                 memProps,
                 caps,
                 zeroCopyCaps,
-                selectedProps.Limits)
+                selectedProps.Limits,
+                pipelineDiskCache,
+                ownsPipelineDiskCache,
+                pipelineCacheBlobName,
+                pipelineCacheStampDigest,
+                pipelineDiskHub)
             {
                 TimestampValidBits = families[queueFamilyIndex].TimestampValidBits
             };
@@ -543,6 +609,10 @@ internal static unsafe class VulkanDeviceFactory
         }
         catch
         {
+            if (ownsPipelineDiskCache)
+            {
+                pipelineDiskCache?.Dispose();
+            }
             if (dev != null && device != 0)
             {
                 _ = dev.DeviceWaitIdle(device);

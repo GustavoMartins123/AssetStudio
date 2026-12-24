@@ -27,7 +27,14 @@ internal static class VulkanPipelineCacheStorage
                     Directory.CreateDirectory(dir);
                 }
                 tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-                File.WriteAllBytes(tempPath, data);
+                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    if (data.Length > 0)
+                    {
+                        stream.Write(data);
+                    }
+                    stream.Flush(flushToDisk: false);
+                }
                 File.Move(tempPath, targetPath, overwrite: true);
                 tempPath = null;
                 return true;

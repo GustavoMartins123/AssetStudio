@@ -1,14 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanPipelineState;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
-/// <summary>Builds native stages, precompiles primary variants and reuses the device pipeline cache.</summary>
+/// <summary>Builds native stages, deduplicates device-owned modules and pipelines, and precompiles scene variants.</summary>
 internal sealed unsafe class VulkanPipelineLibrary(
     VulkanContext context,
     VulkanContextCapabilities caps,
@@ -17,9 +20,82 @@ internal sealed unsafe class VulkanPipelineLibrary(
     VulkanSpirVReflector reflector,
     VulkanPipelineLayouts layouts,
     VulkanTextureFormats formats,
-    VulkanRenderTargetCache targets)
+    VulkanRenderTargetCache targets,
+    IShaderArtifactShareHub? artifactHub = null)
 {
+    private readonly IShaderArtifactShareHub _artifactHub = artifactHub ?? translator.ArtifactShareHub;
+    private readonly object _sharedCacheLock = new();
+    private readonly Dictionary<ShaderContentDigest, ulong> _sharedShaderModules = new();
+    private readonly Dictionary<ShaderContentDigest, ulong> _sharedGraphicsPipelines = new();
+    private readonly Dictionary<ShaderContentDigest, ulong> _sharedComputePipelines = new();
+    private long _shaderModulesCreated;
+    private long _shaderModuleCacheHits;
+    private long _totalGraphicsPipelinesCreated;
+    private long _totalComputePipelinesCreated;
+    private long _graphicsPipelineCacheHits;
+
     internal long PipelinesCreatedDuringDraw { get; set; }
+    internal long ShaderModulesCreated => Interlocked.Read(ref _shaderModulesCreated);
+    internal long ShaderModuleCacheHits => Interlocked.Read(ref _shaderModuleCacheHits);
+    internal long TotalGraphicsPipelinesCreated => Interlocked.Read(ref _totalGraphicsPipelinesCreated);
+    internal long TotalComputePipelinesCreated => Interlocked.Read(ref _totalComputePipelinesCreated);
+    internal long GraphicsPipelineCacheHits => Interlocked.Read(ref _graphicsPipelineCacheHits);
+
+    internal void DisposeSharedPipelines()
+    {
+        lock (_sharedCacheLock)
+        {
+            foreach (ulong pipe in _sharedGraphicsPipelines.Values)
+            {
+                if (pipe != 0)
+                {
+                    context.Api.DestroyPipeline(context.Device, pipe, null);
+                }
+            }
+            _sharedGraphicsPipelines.Clear();
+
+            foreach (ulong pipe in _sharedComputePipelines.Values)
+            {
+                if (pipe != 0)
+                {
+                    context.Api.DestroyPipeline(context.Device, pipe, null);
+                }
+            }
+            _sharedComputePipelines.Clear();
+        }
+    }
+
+    internal void DisposeSharedShaderModules()
+    {
+        lock (_sharedCacheLock)
+        {
+            foreach (ulong module in _sharedShaderModules.Values)
+            {
+                if (module != 0)
+                {
+                    context.Api.DestroyShaderModule(context.Device, module, null);
+                }
+            }
+            _sharedShaderModules.Clear();
+        }
+    }
+
+    private ulong GetOrCreateSharedShaderModule(ReadOnlySpan<byte> spirvBytes, ShaderContentDigest digest)
+    {
+        lock (_sharedCacheLock)
+        {
+            if (_sharedShaderModules.TryGetValue(digest, out ulong existing))
+            {
+                Interlocked.Increment(ref _shaderModuleCacheHits);
+                return existing;
+            }
+
+            ulong created = context.CreateShaderModule(spirvBytes);
+            _sharedShaderModules[digest] = created;
+            Interlocked.Increment(ref _shaderModulesCreated);
+            return created;
+        }
+    }
 
     internal VkGraphicsPipelineResource CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
     {
@@ -83,38 +159,47 @@ internal sealed unsafe class VulkanPipelineLibrary(
 
         try
         {
-            VulkanShaderTranslator.ValidateSpirV(vertexSpirV, ShaderPreviewProgramKind.Vertex, "main", shaderTargetProfile.MaxSpirVVersion);
-            VulkanShaderTranslator.ValidateSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, "main", shaderTargetProfile.MaxSpirVVersion);
+            ShaderContentDigest vsDigest = ShaderContentDigest.Compute(vertexSpirV);
+            var vsValidation = VulkanShaderArtifactCache.GetOrValidateSpirV(_artifactHub, vertexSpirV, vsDigest);
+            VulkanShaderTranslator.ValidateSpirVMetadata(in vsValidation, ShaderPreviewProgramKind.Vertex, "main", shaderTargetProfile.MaxSpirVVersion);
 
-            SpirVReflection vsRefl = reflector.ReflectSpirV(vertexSpirV, ShaderPreviewProgramKind.Vertex, 0);
+            ShaderContentDigest psDigest = ShaderContentDigest.Compute(fragmentSpirV);
+            var psValidation = VulkanShaderArtifactCache.GetOrValidateSpirV(_artifactHub, fragmentSpirV, psDigest);
+            VulkanShaderTranslator.ValidateSpirVMetadata(in psValidation, ShaderPreviewProgramKind.Pixel, "main", shaderTargetProfile.MaxSpirVVersion);
+
+            SpirVReflection vsRefl = reflector.ReflectSpirV(vertexSpirV, ShaderPreviewProgramKind.Vertex, 0, vsDigest);
             var vsSpec = VulkanShaderTranslator.ResolveSpecialization(vsRefl.SpecializationConstants, desc.NativeVertex?.SpecializationConstants ?? desc.SpecializationConstants, ShaderPreviewProgramKind.Vertex);
             string vsEntry = VulkanSpirVReflector.ResolveEntryPoint(vsRefl, ShaderPreviewProgramKind.Vertex, "main");
-            ulong vsMod = context.CreateShaderModule(vertexSpirV);
+            ulong vsMod = GetOrCreateSharedShaderModule(vertexSpirV, vsDigest);
             stages.Add(new CompiledSpirVStage(
                 ShaderPreviewProgramKind.Vertex,
                 VK_SHADER_STAGE_VERTEX_BIT,
-                vsMod,
+                Module: 0,
                 vsEntry,
                 vsRefl,
                 desc.Vertex,
                 Translated: false,
                 FromDxbc: true,
-                Specialization: vsSpec));
+                Specialization: vsSpec,
+                SpirVDigest: vsDigest,
+                SharedModule: vsMod));
 
-            SpirVReflection psRefl = reflector.ReflectSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, runtimeTextureCount);
+            SpirVReflection psRefl = reflector.ReflectSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, runtimeTextureCount, psDigest);
             var psSpec = VulkanShaderTranslator.ResolveSpecialization(psRefl.SpecializationConstants, desc.NativeFragment?.SpecializationConstants ?? desc.SpecializationConstants, ShaderPreviewProgramKind.Pixel);
             string psEntry = VulkanSpirVReflector.ResolveEntryPoint(psRefl, ShaderPreviewProgramKind.Pixel, "main");
-            ulong psMod = context.CreateShaderModule(fragmentSpirV);
+            ulong psMod = GetOrCreateSharedShaderModule(fragmentSpirV, psDigest);
             stages.Add(new CompiledSpirVStage(
                 ShaderPreviewProgramKind.Pixel,
                 VK_SHADER_STAGE_FRAGMENT_BIT,
-                psMod,
+                Module: 0,
                 psEntry,
                 psRefl,
                 desc.Fragment,
                 Translated: false,
                 FromDxbc: true,
-                Specialization: psSpec));
+                Specialization: psSpec,
+                SpirVDigest: psDigest,
+                SharedModule: psMod));
 
             return BuildGraphicsPipeline(desc, stages, patchControlPoints: 3);
         }
@@ -134,49 +219,37 @@ internal sealed unsafe class VulkanPipelineLibrary(
     private VkGraphicsPipelineResource BuildGraphicsPipeline(
         PreviewGraphicsPipelineDesc desc, List<CompiledSpirVStage> stages, int patchControlPoints)
     {
-        ulong[] setLayouts = [];
-        ulong pipelineLayout = 0;
-        try
-        {
-            var mergedSets = VulkanPipelineLayouts.MergeDescriptorBindings(stages);
-            var layoutResult = layouts.CreateDescriptorAndPipelineLayouts(mergedSets);
-            setLayouts = layoutResult.SetLayouts;
-            pipelineLayout = layoutResult.PipelineLayout;
+        long startTicks = Stopwatch.GetTimestamp();
+        var mergedSets = VulkanPipelineLayouts.MergeDescriptorBindings(stages);
+        var layoutResult = layouts.CreateDescriptorAndPipelineLayouts(mergedSets);
 
-            var vertexStage = stages[0];
-            var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
-            var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, resolvedAttrs, desc.VertexStride,
-                desc.VertexLayout, desc.Vertex.VertexChannels);
-            var vertexBindings = BuildVertexBindingDescriptions(vertexInputs, desc.VertexStride, desc.VertexLayout);
-            var resource = new VkGraphicsPipelineResource(
-                desc,
-                stages,
-                mergedSets,
-                setLayouts,
-                pipelineLayout,
-                layoutResult.SetsByIndex,
-                layoutResult.EntriesPerSet,
-                layoutResult.RequiredCountsPerSet,
-                layoutResult.SetUsesUpdateAfterBind,
-                layoutResult.SetHasRuntimeArray,
-                vertexBindings,
-                vertexInputs,
-                patchControlPoints);
+        var vertexStage = stages[0];
+        var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
+        var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, resolvedAttrs, desc.VertexStride,
+            desc.VertexLayout, desc.Vertex.VertexChannels);
+        var vertexBindings = BuildVertexBindingDescriptions(vertexInputs, desc.VertexStride, desc.VertexLayout);
+        var resource = new VkGraphicsPipelineResource(
+            desc,
+            stages,
+            mergedSets,
+            layoutResult.SetLayouts,
+            layoutResult.PipelineLayout,
+            layoutResult.SetsByIndex,
+            layoutResult.EntriesPerSet,
+            layoutResult.RequiredCountsPerSet,
+            layoutResult.SetUsesUpdateAfterBind,
+            layoutResult.SetHasRuntimeArray,
+            vertexBindings,
+            vertexInputs,
+            patchControlPoints);
 
-            // Eagerly pre-compile the primary pipeline variant off-frame so steady-state draws perform zero pipeline compilation.
-            PrecompilePrimaryGraphicsPipelineVariant(resource);
+        // Eagerly pre-compile primary pipeline variants off-frame so steady-state draws perform zero pipeline compilation.
+        long createdBefore = TotalGraphicsPipelinesCreated;
+        PrecompilePrimaryGraphicsPipelineVariant(resource);
+        bool hitAll = TotalGraphicsPipelinesCreated == createdBefore;
+        _artifactHub.Telemetry.RecordStage(ShaderPipelineStage.PipelineCreation, Stopwatch.GetTimestamp() - startTicks, cacheHit: hitAll);
 
-            return resource;
-        }
-        catch
-        {
-            if (pipelineLayout != 0) context.Api.DestroyPipelineLayout(context.Device, pipelineLayout, null);
-            foreach (ulong layout in setLayouts)
-            {
-                if (layout != 0) context.Api.DestroyDescriptorSetLayout(context.Device, layout, null);
-            }
-            throw;
-        }
+        return resource;
     }
 
     internal VkComputePipelineResource CreateComputePipeline(PreviewComputePipelineDesc desc)
@@ -187,74 +260,74 @@ internal sealed unsafe class VulkanPipelineLibrary(
             throw new NotSupportedException("This Vulkan device does not expose a compute-capable queue.");
         }
 
-        CompiledSpirVStage? computeStage = null;
-        ulong[] setLayouts = [];
-        ulong pipelineLayout = 0;
-        ulong pipeline = 0;
-        var stringAllocs = new List<nint>(1);
+        long startTicks = Stopwatch.GetTimestamp();
+        CompiledSpirVStage computeStage = CompileSpirVStage(ShaderPreviewProgramKind.Compute, VK_SHADER_STAGE_COMPUTE_BIT,
+            desc.NativeCompute, desc.Kernel?.Stage, required: true, desc.SpecializationConstants)!;
 
-        try
+        var mergedSets = VulkanPipelineLayouts.MergeDescriptorBindings([computeStage]);
+        var layoutResult = layouts.CreateDescriptorAndPipelineLayouts(mergedSets);
+
+        ShaderContentDigest computeKey = ComputeSharedComputePipelineKey(computeStage, layoutResult.PipelineLayout);
+        ulong pipeline;
+        bool cacheHit = false;
+        lock (_sharedCacheLock)
         {
-            computeStage = CompileSpirVStage(ShaderPreviewProgramKind.Compute, VK_SHADER_STAGE_COMPUTE_BIT,
-                desc.NativeCompute, desc.Kernel?.Stage, required: true, desc.SpecializationConstants)!;
-
-            var mergedSets = VulkanPipelineLayouts.MergeDescriptorBindings([computeStage]);
-            var layoutResult = layouts.CreateDescriptorAndPipelineLayouts(mergedSets);
-            setLayouts = layoutResult.SetLayouts;
-            pipelineLayout = layoutResult.PipelineLayout;
-
-            byte* entryPtr = AllocAsciiString(computeStage.EntryPoint, stringAllocs);
-            void* specInfoPtr = AllocNativeSpecializationInfo(computeStage.Specialization, stringAllocs);
-            var createInfo = new VkComputePipelineCreateInfo
+            if (_sharedComputePipelines.TryGetValue(computeKey, out ulong existing))
             {
-                SType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                Stage = new VkPipelineShaderStageCreateInfo
+                pipeline = existing;
+                cacheHit = true;
+            }
+            else
+            {
+                var stringAllocs = new List<nint>(4);
+                try
                 {
-                    SType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    Stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                    Module = computeStage.Module,
-                    PName = entryPtr,
-                    PSpecializationInfo = specInfoPtr
-                },
-                Layout = pipelineLayout,
-                BasePipelineIndex = -1
-            };
+                    byte* entryPtr = AllocAsciiString(computeStage.EntryPoint, stringAllocs);
+                    void* specInfoPtr = AllocNativeSpecializationInfo(computeStage.Specialization, stringAllocs);
+                    var createInfo = new VkComputePipelineCreateInfo
+                    {
+                        SType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                        Stage = new VkPipelineShaderStageCreateInfo
+                        {
+                            SType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                            Stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                            Module = computeStage.EffectiveModule,
+                            PName = entryPtr,
+                            PSpecializationInfo = specInfoPtr
+                        },
+                        Layout = layoutResult.PipelineLayout,
+                        BasePipelineIndex = -1
+                    };
 
-            CheckResult(context.Api.CreateComputePipelines(context.Device, context.PipelineCache, 1, &createInfo, null, &pipeline),
-                "vkCreateComputePipelines");
-            context.MarkPipelineCacheDirty();
+                    ulong created = 0;
+                    CheckResult(context.Api.CreateComputePipelines(context.Device, context.PipelineCache, 1, &createInfo, null, &created),
+                        "vkCreateComputePipelines");
+                    context.MarkPipelineCacheDirty();
+                    _sharedComputePipelines[computeKey] = created;
+                    Interlocked.Increment(ref _totalComputePipelinesCreated);
+                    pipeline = created;
+                }
+                finally
+                {
+                    foreach (nint mem in stringAllocs) Marshal.FreeHGlobal(mem);
+                }
+            }
+        }
 
-            return new VkComputePipelineResource(
-                desc,
-                computeStage,
-                mergedSets,
-                setLayouts,
-                pipelineLayout,
-                layoutResult.SetsByIndex,
-                layoutResult.EntriesPerSet,
-                layoutResult.RequiredCountsPerSet,
-                layoutResult.SetUsesUpdateAfterBind,
-                layoutResult.SetHasRuntimeArray,
-                pipeline);
-        }
-        catch
-        {
-            if (pipeline != 0) context.Api.DestroyPipeline(context.Device, pipeline, null);
-            if (pipelineLayout != 0) context.Api.DestroyPipelineLayout(context.Device, pipelineLayout, null);
-            foreach (ulong layout in setLayouts)
-            {
-                if (layout != 0) context.Api.DestroyDescriptorSetLayout(context.Device, layout, null);
-            }
-            if (computeStage != null && computeStage.Module != 0)
-            {
-                context.Api.DestroyShaderModule(context.Device, computeStage.Module, null);
-            }
-            throw;
-        }
-        finally
-        {
-            foreach (nint mem in stringAllocs) Marshal.FreeHGlobal(mem);
-        }
+        _artifactHub.Telemetry.RecordStage(ShaderPipelineStage.PipelineCreation, Stopwatch.GetTimestamp() - startTicks, cacheHit: cacheHit);
+
+        return new VkComputePipelineResource(
+            desc,
+            computeStage,
+            mergedSets,
+            layoutResult.SetLayouts,
+            layoutResult.PipelineLayout,
+            layoutResult.SetsByIndex,
+            layoutResult.EntriesPerSet,
+            layoutResult.RequiredCountsPerSet,
+            layoutResult.SetUsesUpdateAfterBind,
+            layoutResult.SetHasRuntimeArray,
+            pipeline);
     }
 
     private CompiledSpirVStage? CompileSpirVStage(
@@ -280,24 +353,27 @@ internal sealed unsafe class VulkanPipelineLibrary(
 
         ArgumentException.ThrowIfNullOrWhiteSpace(requestedEntry);
         var resolved = translator.ResolveStage(bytecode, nativeStage?.IrFormat, programKind, requestedEntry, shaderTargetProfile);
-        SpirVReflection reflection = reflector.ReflectSpirV(resolved.SpirV, programKind, nativeStage?.RuntimeTextureCount ?? 0);
+        ShaderContentDigest spirvDigest = ShaderContentDigest.Compute(resolved.SpirV);
+        SpirVReflection reflection = reflector.ReflectSpirV(resolved.SpirV, programKind, nativeStage?.RuntimeTextureCount ?? 0, spirvDigest);
         var effectiveOverrides = MergeStageSpecializationOverrides(
             reflection.SpecializationConstants,
             pipelineSpecializationOverrides,
             nativeStage?.SpecializationConstants);
         var packedSpec = VulkanShaderTranslator.ResolveSpecialization(reflection.SpecializationConstants, effectiveOverrides, programKind);
         string entryPoint = VulkanSpirVReflector.ResolveEntryPoint(reflection, programKind, requestedEntry);
-        ulong module = context.CreateShaderModule(resolved.SpirV);
+        ulong sharedModule = GetOrCreateSharedShaderModule(resolved.SpirV, spirvDigest);
         return new CompiledSpirVStage(
             programKind,
             vkStageBit,
-            module,
+            Module: 0,
             entryPoint,
             reflection,
             legacyStage,
             resolved.WasTranslated,
             resolved.SourceFormat is PreviewShaderIrFormat.Dxbc or PreviewShaderIrFormat.Dxil,
-            packedSpec);
+            packedSpec,
+            SpirVDigest: spirvDigest,
+            SharedModule: sharedModule);
     }
 
     private static IReadOnlyList<PreviewSpecializationConstantOverride>? MergeStageSpecializationOverrides(
@@ -311,12 +387,7 @@ internal sealed unsafe class VulkanPipelineLibrary(
         }
         if (pipelineLevel is { Count: > 0 } && (stageLevel == null || stageLevel.Count == 0))
         {
-            // When pipeline-level overrides target a multi-stage pipeline, keep overrides targeting this stage's declared SpecIds,
-            // or pass them all through if no stage declares them so invalid IDs still fail closed.
-            if (declared.Count == 0)
-            {
-                return pipelineLevel;
-            }
+            // Pass pipeline-level overrides straight through so invalid constant IDs still fail closed.
             return pipelineLevel;
         }
         if (stageLevel == null || stageLevel.Count == 0)
@@ -408,9 +479,16 @@ internal sealed unsafe class VulkanPipelineLibrary(
         uint sampleBits = desc.Multisampled
             ? MapSampleCount(Math.Min(4, caps.MaxMsaaSamples))
             : VK_SAMPLE_COUNT_1_BIT;
-        uint depthFormat = desc.DepthOnly || desc.State.ZWrite || desc.State.ZTest != ShaderPreviewDepth.Off
-            ? (caps.SupportsD32Sfloat ? VK_FORMAT_D32_SFLOAT : (caps.SupportsD24UnormS8Uint ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT))
-            : VK_FORMAT_UNDEFINED;
+        uint depthStencilFormat = caps.SupportsD24UnormS8Uint
+            ? VK_FORMAT_D24_UNORM_S8_UINT
+            : VK_FORMAT_D32_SFLOAT_S8_UINT;
+        uint d32Format = caps.SupportsD32Sfloat ? VK_FORMAT_D32_SFLOAT : depthStencilFormat;
+
+        uint depthFormat = desc.State.Stencil != null
+            ? depthStencilFormat
+            : (desc.DepthOnly || desc.State.ZWrite || desc.State.ZTest != ShaderPreviewDepth.Off
+                ? d32Format
+                : VK_FORMAT_UNDEFINED);
 
         Span<uint> colorFormats = stackalloc uint[8];
         Span<uint> srgbColorFormats = stackalloc uint[8];
@@ -437,16 +515,17 @@ internal sealed unsafe class VulkanPipelineLibrary(
             }
         }
 
-        var rpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
-        ulong renderPass = targets.GetOrCreateRenderPass(rpKey);
         PreviewPrimitiveTopology topology = pipeline.Stages.Any(s => s.ProgramKind is ShaderPreviewProgramKind.Hull or ShaderPreviewProgramKind.Domain)
             ? PreviewPrimitiveTopology.TrianglePatchList
             : PreviewPrimitiveTopology.TriangleList;
+
         bool hasDepth = depthFormat != VK_FORMAT_UNDEFINED;
         bool hasStencil = depthFormat is VK_FORMAT_D24_UNORM_S8_UINT or VK_FORMAT_D32_SFLOAT_S8_UINT;
+        var rpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
+        ulong renderPass = targets.GetOrCreateRenderPass(rpKey);
         _ = GetOrCreateCompiledGraphicsPipeline(pipeline, rpKey, renderPass, topology, hasDepth, hasStencil, countAsDrawTimeCompile: false);
 
-        if (hasDistinctSrgbVariant && srgbAttachmentsSupported)
+        if (srgbAttachmentsSupported && hasDistinctSrgbVariant && !desc.DepthOnly)
         {
             var srgbRpKey = RenderPassKey.Create(srgbColorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
             ulong srgbRenderPass = targets.GetOrCreateRenderPass(srgbRpKey);
@@ -465,187 +544,347 @@ internal sealed unsafe class VulkanPipelineLibrary(
     {
         var (specKey, specHash) = pipeline.Specialization;
         var variantKey = new GraphicsPipelineVariantKey(rpKey, topology, specHash, specKey);
-        if (pipeline.CompiledVariants.TryGetValue(variantKey, out ulong existing))
+        lock (_sharedCacheLock)
         {
-            return existing;
-        }
-        if (countAsDrawTimeCompile)
-        {
-            PipelinesCreatedDuringDraw++;
-        }
-
-        var stringAllocs = new List<nint>(pipeline.Stages.Count * 4);
-        try
-        {
-            var stageInfos = new VkPipelineShaderStageCreateInfo[pipeline.Stages.Count];
-            for (int i = 0; i < pipeline.Stages.Count; i++)
+            if (pipeline.SharedCompiledVariants.TryGetValue(variantKey, out ulong existing))
             {
-                var st = pipeline.Stages[i];
-                stageInfos[i] = new VkPipelineShaderStageCreateInfo
-                {
-                    SType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    Stage = st.VkStageBit,
-                    Module = st.Module,
-                    PName = AllocAsciiString(st.EntryPoint, stringAllocs),
-                    PSpecializationInfo = AllocNativeSpecializationInfo(st.Specialization, stringAllocs)
-                };
-            }
-
-            bool hasVertexInputs = pipeline.VertexAttributes.Length > 0 && pipeline.VertexBindings.Length > 0;
-
-            var inputAssembly = new VkPipelineInputAssemblyStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                Topology = MapTopology(topology),
-                PrimitiveRestartEnable = VK_FALSE
-            };
-
-            bool hasTess = pipeline.Stages.Any(s => s.ProgramKind is ShaderPreviewProgramKind.Hull or ShaderPreviewProgramKind.Domain);
-            var tessState = new VkPipelineTessellationStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
-                PatchControlPoints = (uint)pipeline.PatchControlPoints
-            };
-
-            var viewportState = new VkPipelineViewportStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-                ViewportCount = 1,
-                ScissorCount = 1
-            };
-
-            var state = pipeline.Desc.State;
-            var rasterState = new VkPipelineRasterizationStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                DepthClampEnable = (!state.ZClip && caps.SupportsDepthClamp) ? VK_TRUE : VK_FALSE,
-                RasterizerDiscardEnable = VK_FALSE,
-                PolygonMode = VK_POLYGON_MODE_FILL,
-                CullMode = state.Cull switch
-                {
-                    ShaderPreviewCull.Off => VK_CULL_MODE_NONE,
-                    ShaderPreviewCull.Front => VK_CULL_MODE_FRONT_BIT,
-                    _ => VK_CULL_MODE_BACK_BIT
-                },
-                FrontFace = pipeline.Desc.FrontCounterClockwise
-                    ? VK_FRONT_FACE_COUNTER_CLOCKWISE
-                    : VK_FRONT_FACE_CLOCKWISE,
-                DepthBiasEnable = (state.OffsetFactor != 0f || state.OffsetUnits != 0) ? VK_TRUE : VK_FALSE,
-                DepthBiasConstantFactor = state.OffsetUnits,
-                DepthBiasSlopeFactor = state.OffsetFactor,
-                LineWidth = 1f
-            };
-
-            var multisampleState = new VkPipelineMultisampleStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                RasterizationSamples = rpKey.SampleBits,
-                AlphaToCoverageEnable = state.AlphaToMask ? VK_TRUE : VK_FALSE
-            };
-
-            bool depthEnabled = hasDepth && (state.ZWrite || state.ZTest != ShaderPreviewDepth.Off);
-            bool stencilEnabled = hasDepth && hasStencil && state.Stencil != null;
-            var depthStencil = new VkPipelineDepthStencilStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-                DepthTestEnable = depthEnabled ? VK_TRUE : VK_FALSE,
-                DepthWriteEnable = (hasDepth && state.ZWrite) ? VK_TRUE : VK_FALSE,
-                DepthCompareOp = MapCompareOp(state.ZTest),
-                StencilTestEnable = stencilEnabled ? VK_TRUE : VK_FALSE,
-                Front = stencilEnabled ? MapStencilFace(state.Stencil!.Front, state.Stencil.ReadMask, state.Stencil.WriteMask, state.Stencil.Reference) : default,
-                Back = stencilEnabled ? MapStencilFace(state.Stencil!.Back, state.Stencil.ReadMask, state.Stencil.WriteMask, state.Stencil.Reference) : default,
-                MinDepthBounds = 0f,
-                MaxDepthBounds = 1f
-            };
-
-            int colorCount = rpKey.ColorCount;
-            VkPipelineColorBlendAttachmentState* blendAttachments = stackalloc VkPipelineColorBlendAttachmentState[Math.Max(1, colorCount)];
-            var perRtBlends = pipeline.Desc.ColorTargetBlends;
-            for (int i = 0; i < colorCount; i++)
-            {
-                if (!caps.SupportsIndependentBlend && i > 0)
-                {
-                    blendAttachments[i] = blendAttachments[0];
-                }
-                else if (perRtBlends != null && i < perRtBlends.Count)
-                {
-                    var rt = perRtBlends[i];
-                    blendAttachments[i] = BuildBlendAttachment(rt.Blend, rt.Source, rt.Destination, rt.SourceAlpha, rt.DestinationAlpha,
-                        rt.Operation, rt.AlphaOperation, rt.ColorMask);
-                }
-                else
-                {
-                    blendAttachments[i] = BuildBlendAttachment(state.Blend, state.Source, state.Destination, state.SourceAlpha,
-                        state.DestinationAlpha, state.Operation, state.AlphaOperation, state.ColorMask);
-                }
-            }
-
-            var blendState = new VkPipelineColorBlendStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-                LogicOpEnable = VK_FALSE,
-                AttachmentCount = (uint)colorCount,
-                PAttachments = colorCount > 0 ? blendAttachments : null
-            };
-
-            uint* dynamicStates = stackalloc uint[]
-            {
-                VK_DYNAMIC_STATE_VIEWPORT,
-                VK_DYNAMIC_STATE_SCISSOR,
-                VK_DYNAMIC_STATE_DEPTH_BIAS,
-                VK_DYNAMIC_STATE_STENCIL_REFERENCE
-            };
-            var dynamicState = new VkPipelineDynamicStateCreateInfo
-            {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                DynamicStateCount = 4,
-                PDynamicStates = dynamicStates
-            };
-
-            fixed (VkPipelineShaderStageCreateInfo* pStages = stageInfos)
-            fixed (VkVertexInputBindingDescription* pBindings = pipeline.VertexBindings)
-            fixed (VkVertexInputAttributeDescription* pAttrs = pipeline.VertexAttributes)
-            {
-                var vertexInput = new VkPipelineVertexInputStateCreateInfo
-                {
-                    SType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-                    VertexBindingDescriptionCount = hasVertexInputs ? (uint)pipeline.VertexBindings.Length : 0u,
-                    PVertexBindingDescriptions = hasVertexInputs ? pBindings : null,
-                    VertexAttributeDescriptionCount = hasVertexInputs ? (uint)pipeline.VertexAttributes.Length : 0u,
-                    PVertexAttributeDescriptions = hasVertexInputs ? pAttrs : null
-                };
-
-                var gpInfo = new VkGraphicsPipelineCreateInfo
-                {
-                    SType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-                    StageCount = (uint)stageInfos.Length,
-                    PStages = pStages,
-                    PVertexInputState = &vertexInput,
-                    PInputAssemblyState = &inputAssembly,
-                    PTessellationState = hasTess ? &tessState : null,
-                    PViewportState = &viewportState,
-                    PRasterizationState = &rasterState,
-                    PMultisampleState = &multisampleState,
-                    PDepthStencilState = &depthStencil,
-                    PColorBlendState = &blendState,
-                    PDynamicState = &dynamicState,
-                    Layout = pipeline.PipelineLayout,
-                    RenderPass = renderPass,
-                    Subpass = 0,
-                    BasePipelineIndex = -1
-                };
-
-                ulong vkPipe = 0;
-                CheckResult(context.Api.CreateGraphicsPipelines(context.Device, context.PipelineCache, 1, &gpInfo, null, &vkPipe),
-                    "vkCreateGraphicsPipelines");
-                context.MarkPipelineCacheDirty();
-                pipeline.CompiledVariants[variantKey] = vkPipe;
-                return vkPipe;
+                return existing;
             }
         }
-        finally
+
+        bool hasVertexInputs = pipeline.VertexAttributes.Length > 0 && pipeline.VertexBindings.Length > 0;
+        uint vkTopology = MapTopology(topology);
+        bool hasTess = pipeline.Stages.Any(s => s.ProgramKind is ShaderPreviewProgramKind.Hull or ShaderPreviewProgramKind.Domain);
+        var state = pipeline.Desc.State;
+
+        var rasterState = new VkPipelineRasterizationStateCreateInfo
         {
-            foreach (nint mem in stringAllocs) Marshal.FreeHGlobal(mem);
+            SType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            DepthClampEnable = (!state.ZClip && caps.SupportsDepthClamp) ? VK_TRUE : VK_FALSE,
+            RasterizerDiscardEnable = VK_FALSE,
+            PolygonMode = VK_POLYGON_MODE_FILL,
+            CullMode = state.Cull switch
+            {
+                ShaderPreviewCull.Off => VK_CULL_MODE_NONE,
+                ShaderPreviewCull.Front => VK_CULL_MODE_FRONT_BIT,
+                _ => VK_CULL_MODE_BACK_BIT
+            },
+            FrontFace = pipeline.Desc.FrontCounterClockwise
+                ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                : VK_FRONT_FACE_CLOCKWISE,
+            DepthBiasEnable = (state.OffsetFactor != 0f || state.OffsetUnits != 0) ? VK_TRUE : VK_FALSE,
+            DepthBiasConstantFactor = state.OffsetUnits,
+            DepthBiasSlopeFactor = state.OffsetFactor,
+            LineWidth = 1f
+        };
+
+        var multisampleState = new VkPipelineMultisampleStateCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            RasterizationSamples = rpKey.SampleBits,
+            AlphaToCoverageEnable = state.AlphaToMask ? VK_TRUE : VK_FALSE
+        };
+
+        bool depthEnabled = hasDepth && (state.ZWrite || state.ZTest != ShaderPreviewDepth.Off);
+        bool stencilEnabled = hasDepth && hasStencil && state.Stencil != null;
+        var depthStencil = new VkPipelineDepthStencilStateCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            DepthTestEnable = depthEnabled ? VK_TRUE : VK_FALSE,
+            DepthWriteEnable = (hasDepth && state.ZWrite) ? VK_TRUE : VK_FALSE,
+            DepthCompareOp = MapCompareOp(state.ZTest),
+            StencilTestEnable = stencilEnabled ? VK_TRUE : VK_FALSE,
+            Front = stencilEnabled ? MapStencilFace(state.Stencil!.Front, state.Stencil.ReadMask, state.Stencil.WriteMask, state.Stencil.Reference) : default,
+            Back = stencilEnabled ? MapStencilFace(state.Stencil!.Back, state.Stencil.ReadMask, state.Stencil.WriteMask, state.Stencil.Reference) : default,
+            MinDepthBounds = 0f,
+            MaxDepthBounds = 1f
+        };
+
+        int colorCount = rpKey.ColorCount;
+        VkPipelineColorBlendAttachmentState* blendAttachments = stackalloc VkPipelineColorBlendAttachmentState[Math.Max(1, colorCount)];
+        var perRtBlends = pipeline.Desc.ColorTargetBlends;
+        for (int i = 0; i < colorCount; i++)
+        {
+            if (!caps.SupportsIndependentBlend && i > 0)
+            {
+                blendAttachments[i] = blendAttachments[0];
+            }
+            else if (perRtBlends != null && i < perRtBlends.Count)
+            {
+                var rt = perRtBlends[i];
+                blendAttachments[i] = BuildBlendAttachment(rt.Blend, rt.Source, rt.Destination, rt.SourceAlpha, rt.DestinationAlpha,
+                    rt.Operation, rt.AlphaOperation, rt.ColorMask);
+            }
+            else
+            {
+                blendAttachments[i] = BuildBlendAttachment(state.Blend, state.Source, state.Destination, state.SourceAlpha,
+                    state.DestinationAlpha, state.Operation, state.AlphaOperation, state.ColorMask);
+            }
         }
+
+        ShaderContentDigest sharedKey = ComputeSharedGraphicsPipelineKey(
+            pipeline,
+            rpKey,
+            vkTopology,
+            hasVertexInputs,
+            hasTess,
+            in rasterState,
+            in multisampleState,
+            in depthStencil,
+            new ReadOnlySpan<VkPipelineColorBlendAttachmentState>(blendAttachments, colorCount));
+
+        lock (_sharedCacheLock)
+        {
+            if (_sharedGraphicsPipelines.TryGetValue(sharedKey, out ulong sharedExisting))
+            {
+                if (!pipeline.SharedCompiledVariants.ContainsKey(variantKey))
+                {
+                    pipeline.SharedCompiledVariants[variantKey] = sharedExisting;
+                    Interlocked.Increment(ref _graphicsPipelineCacheHits);
+                }
+                return sharedExisting;
+            }
+
+            var stringAllocs = new List<nint>(pipeline.Stages.Count * 4);
+            try
+            {
+                var stageInfos = new VkPipelineShaderStageCreateInfo[pipeline.Stages.Count];
+                for (int i = 0; i < pipeline.Stages.Count; i++)
+                {
+                    var st = pipeline.Stages[i];
+                    stageInfos[i] = new VkPipelineShaderStageCreateInfo
+                    {
+                        SType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        Stage = st.VkStageBit,
+                        Module = st.EffectiveModule,
+                        PName = AllocAsciiString(st.EntryPoint, stringAllocs),
+                        PSpecializationInfo = AllocNativeSpecializationInfo(st.Specialization, stringAllocs)
+                    };
+                }
+
+                var inputAssembly = new VkPipelineInputAssemblyStateCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                    Topology = vkTopology,
+                    PrimitiveRestartEnable = VK_FALSE
+                };
+
+                var tessState = new VkPipelineTessellationStateCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+                    PatchControlPoints = (uint)pipeline.PatchControlPoints
+                };
+
+                var viewportState = new VkPipelineViewportStateCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                    ViewportCount = 1,
+                    ScissorCount = 1
+                };
+
+                var blendState = new VkPipelineColorBlendStateCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                    LogicOpEnable = VK_FALSE,
+                    AttachmentCount = (uint)colorCount,
+                    PAttachments = colorCount > 0 ? blendAttachments : null
+                };
+
+                uint* dynamicStates = stackalloc uint[]
+                {
+                    VK_DYNAMIC_STATE_VIEWPORT,
+                    VK_DYNAMIC_STATE_SCISSOR,
+                    VK_DYNAMIC_STATE_DEPTH_BIAS,
+                    VK_DYNAMIC_STATE_STENCIL_REFERENCE
+                };
+                var dynamicState = new VkPipelineDynamicStateCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                    DynamicStateCount = 4,
+                    PDynamicStates = dynamicStates
+                };
+
+                fixed (VkPipelineShaderStageCreateInfo* pStages = stageInfos)
+                fixed (VkVertexInputBindingDescription* pBindings = pipeline.VertexBindings)
+                fixed (VkVertexInputAttributeDescription* pAttrs = pipeline.VertexAttributes)
+                {
+                    var vertexInput = new VkPipelineVertexInputStateCreateInfo
+                    {
+                        SType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                        VertexBindingDescriptionCount = hasVertexInputs ? (uint)pipeline.VertexBindings.Length : 0u,
+                        PVertexBindingDescriptions = hasVertexInputs ? pBindings : null,
+                        VertexAttributeDescriptionCount = hasVertexInputs ? (uint)pipeline.VertexAttributes.Length : 0u,
+                        PVertexAttributeDescriptions = hasVertexInputs ? pAttrs : null
+                    };
+
+                    var gpInfo = new VkGraphicsPipelineCreateInfo
+                    {
+                        SType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                        StageCount = (uint)stageInfos.Length,
+                        PStages = pStages,
+                        PVertexInputState = &vertexInput,
+                        PInputAssemblyState = &inputAssembly,
+                        PTessellationState = hasTess ? &tessState : null,
+                        PViewportState = &viewportState,
+                        PRasterizationState = &rasterState,
+                        PMultisampleState = &multisampleState,
+                        PDepthStencilState = &depthStencil,
+                        PColorBlendState = &blendState,
+                        PDynamicState = &dynamicState,
+                        Layout = pipeline.PipelineLayout,
+                        RenderPass = renderPass,
+                        Subpass = 0,
+                        BasePipelineIndex = -1
+                    };
+
+                    ulong vkPipe = 0;
+                    CheckResult(context.Api.CreateGraphicsPipelines(context.Device, context.PipelineCache, 1, &gpInfo, null, &vkPipe),
+                        "vkCreateGraphicsPipelines");
+                    context.MarkPipelineCacheDirty();
+                    Interlocked.Increment(ref _totalGraphicsPipelinesCreated);
+                    if (countAsDrawTimeCompile)
+                    {
+                        PipelinesCreatedDuringDraw++;
+                        _artifactHub.Telemetry.RecordSyncDrawTimeCompile();
+                        _artifactHub.Telemetry.RecordUiThreadCheck();
+                    }
+                    _sharedGraphicsPipelines[sharedKey] = vkPipe;
+                    pipeline.SharedCompiledVariants[variantKey] = vkPipe;
+                    return vkPipe;
+                }
+            }
+            finally
+            {
+                foreach (nint mem in stringAllocs) Marshal.FreeHGlobal(mem);
+            }
+        }
+    }
+
+    private static ShaderContentDigest ComputeSharedComputePipelineKey(CompiledSpirVStage stage, ulong pipelineLayout)
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendDigest(stage.SpirVDigest);
+        builder.AppendUInt64(pipelineLayout);
+        builder.AppendUtf8(stage.EntryPoint);
+        builder.AppendUInt64(stage.Specialization.SignatureHash);
+        builder.AppendUtf8(stage.Specialization.CanonicalKey);
+        return builder.Finish();
+    }
+
+    private static ShaderContentDigest ComputeSharedGraphicsPipelineKey(
+        VkGraphicsPipelineResource pipeline,
+        RenderPassKey rpKey,
+        uint vkTopology,
+        bool hasVertexInputs,
+        bool hasTess,
+        in VkPipelineRasterizationStateCreateInfo rasterState,
+        in VkPipelineMultisampleStateCreateInfo multisampleState,
+        in VkPipelineDepthStencilStateCreateInfo depthStencil,
+        ReadOnlySpan<VkPipelineColorBlendAttachmentState> blendAttachments)
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendUInt64(pipeline.PipelineLayout);
+        builder.AppendInt32(pipeline.Stages.Count);
+        for (int i = 0; i < pipeline.Stages.Count; i++)
+        {
+            var st = pipeline.Stages[i];
+            builder.AppendInt32((int)st.ProgramKind);
+            builder.AppendUInt32(st.VkStageBit);
+            builder.AppendDigest(st.SpirVDigest);
+            builder.AppendUtf8(st.EntryPoint);
+            builder.AppendUInt64(st.Specialization.SignatureHash);
+            builder.AppendUtf8(st.Specialization.CanonicalKey);
+        }
+
+        builder.AppendBool(hasVertexInputs);
+        if (hasVertexInputs)
+        {
+            builder.AppendInt32(pipeline.VertexBindings.Length);
+            for (int i = 0; i < pipeline.VertexBindings.Length; i++)
+            {
+                var b = pipeline.VertexBindings[i];
+                builder.AppendUInt32(b.Binding);
+                builder.AppendUInt32(b.Stride);
+                builder.AppendUInt32(b.InputRate);
+            }
+            builder.AppendInt32(pipeline.VertexAttributes.Length);
+            for (int i = 0; i < pipeline.VertexAttributes.Length; i++)
+            {
+                var a = pipeline.VertexAttributes[i];
+                builder.AppendUInt32(a.Location);
+                builder.AppendUInt32(a.Binding);
+                builder.AppendUInt32(a.Format);
+                builder.AppendUInt32(a.Offset);
+            }
+        }
+
+        builder.AppendUInt32(vkTopology);
+        builder.AppendBool(hasTess);
+        if (hasTess)
+        {
+            builder.AppendInt32(pipeline.PatchControlPoints);
+        }
+
+        builder.AppendUInt32(rasterState.DepthClampEnable);
+        builder.AppendUInt32(rasterState.CullMode);
+        builder.AppendUInt32(rasterState.FrontFace);
+        builder.AppendUInt32(rasterState.DepthBiasEnable);
+        builder.AppendInt32(NormalizeFloatBits(rasterState.DepthBiasConstantFactor));
+        builder.AppendInt32(NormalizeFloatBits(rasterState.DepthBiasSlopeFactor));
+
+        builder.AppendUInt32(multisampleState.RasterizationSamples);
+        builder.AppendUInt32(multisampleState.AlphaToCoverageEnable);
+
+        builder.AppendUInt32(depthStencil.DepthTestEnable);
+        builder.AppendUInt32(depthStencil.DepthWriteEnable);
+        builder.AppendUInt32(depthStencil.DepthCompareOp);
+        builder.AppendUInt32(depthStencil.StencilTestEnable);
+        if (depthStencil.StencilTestEnable != 0)
+        {
+            AppendStencilOpState(builder, in depthStencil.Front);
+            AppendStencilOpState(builder, in depthStencil.Back);
+        }
+
+        builder.AppendInt32(rpKey.ColorCount);
+        for (int i = 0; i < rpKey.ColorCount; i++)
+        {
+            builder.AppendUInt32(rpKey.GetColorFormat(i));
+        }
+        builder.AppendUInt32(rpKey.DepthFormat);
+        builder.AppendUInt32(rpKey.SampleBits);
+
+        builder.AppendInt32(blendAttachments.Length);
+        for (int i = 0; i < blendAttachments.Length; i++)
+        {
+            var ba = blendAttachments[i];
+            builder.AppendUInt32(ba.BlendEnable);
+            builder.AppendUInt32(ba.SrcColorBlendFactor);
+            builder.AppendUInt32(ba.DstColorBlendFactor);
+            builder.AppendUInt32(ba.ColorBlendOp);
+            builder.AppendUInt32(ba.SrcAlphaBlendFactor);
+            builder.AppendUInt32(ba.DstAlphaBlendFactor);
+            builder.AppendUInt32(ba.AlphaBlendOp);
+            builder.AppendUInt32(ba.ColorWriteMask);
+        }
+
+        return builder.Finish();
+    }
+
+    private static int NormalizeFloatBits(float value)
+    {
+        if (value == 0f) return 0;
+        if (float.IsNaN(value)) return 0x7FC00000;
+        return BitConverter.SingleToInt32Bits(value);
+    }
+
+    private static void AppendStencilOpState(ShaderDigestBuilder builder, in VkStencilOpState st)
+    {
+        builder.AppendUInt32(st.FailOp);
+        builder.AppendUInt32(st.PassOp);
+        builder.AppendUInt32(st.DepthFailOp);
+        builder.AppendUInt32(st.CompareOp);
+        builder.AppendUInt32(st.CompareMask);
+        builder.AppendUInt32(st.WriteMask);
+        builder.AppendUInt32(st.Reference);
     }
 }

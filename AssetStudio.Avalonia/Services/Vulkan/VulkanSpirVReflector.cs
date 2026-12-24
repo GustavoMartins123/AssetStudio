@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.SpirV;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
@@ -39,9 +42,65 @@ internal sealed unsafe class VulkanSpirVReflector(
     uint maxSpirVVersion,
     VkPhysicalDeviceLimits limits,
     bool updateAfterBind,
-    PreviewDeviceCapabilities capabilities)
+    PreviewDeviceCapabilities capabilities,
+    IShaderArtifactShareHub? artifactHub = null)
 {
+    internal const string ReflectorVersion = "spirv-reflect-v1";
+    private const string ReflectionCacheSlot = "spirv.reflection";
+
+    private readonly IShaderArtifactShareHub _artifactHub = artifactHub ?? ShaderArtifactShareHub.Default;
+    private readonly ShaderContentDigest _limitsDigest = SpirVReflectionCacheKey.ComputeSpirVLimitsDigest(
+        limits.MaxPerStageDescriptorSamplers,
+        limits.MaxPerStageDescriptorSampledImages,
+        limits.MaxPerStageResources,
+        (uint)Math.Max(0, capabilities.MaxBindlessTextures));
+
     internal SpirVReflection ReflectSpirV(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount)
+    {
+        ArgumentNullException.ThrowIfNull(spirvBytes);
+        return ReflectSpirV(spirvBytes, programKind, runtimeTextureCount, ShaderContentDigest.Compute(spirvBytes));
+    }
+
+    internal SpirVReflection ReflectSpirV(
+        byte[] spirvBytes,
+        ShaderPreviewProgramKind programKind,
+        int runtimeTextureCount,
+        ShaderContentDigest spirvDigest)
+    {
+        ArgumentNullException.ThrowIfNull(spirvBytes);
+        long startTicks = Stopwatch.GetTimestamp();
+        var key = new SpirVReflectionCacheKey(
+            SpirVDigest: spirvDigest,
+            ProgramKind: programKind,
+            MaxSpirVVersion: maxSpirVVersion,
+            SupportsBindlessTextures: capabilities.SupportsBindlessTextures,
+            UpdateAfterBind: updateAfterBind,
+            RuntimeTextureCount: runtimeTextureCount,
+            ReflectorVersion: ReflectorVersion,
+            LimitsDigest: _limitsDigest);
+        var cache = _artifactHub.GetOrCreateCache<SpirVReflectionCacheKey, SpirVReflection>(ReflectionCacheSlot);
+        SpirVReflection result = cache.GetOrAdd(
+            key,
+            _ => MakeImmutableReflection(ReflectSpirVUncached(spirvBytes, programKind, runtimeTextureCount)),
+            out bool wasCacheHit,
+            out bool wasCoalesced);
+        _artifactHub.Telemetry.RecordStage(
+            ShaderPipelineStage.Reflection,
+            Stopwatch.GetTimestamp() - startTicks,
+            cacheHit: wasCacheHit,
+            coalesced: wasCoalesced);
+        return result;
+    }
+
+    private static SpirVReflection MakeImmutableReflection(SpirVReflection reflection) =>
+        new(
+            reflection.EntryPoints.ToImmutableArray(),
+            reflection.VertexInputs.ToImmutableArray(),
+            reflection.DescriptorBindings.ToImmutableArray(),
+            reflection.OutputVertices,
+            reflection.SpecializationConstants.ToImmutableArray());
+
+    private SpirVReflection ReflectSpirVUncached(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount)
     {
         if (spirvBytes.Length < SpirVConstants.HeaderByteSize || (spirvBytes.Length & 3) != 0)
         {

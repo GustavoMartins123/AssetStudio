@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
@@ -180,6 +181,62 @@ internal sealed record GlSamplerResource(uint GlSampler, PreviewSamplerDesc Desc
     internal HashSet<GlTextureResource>? ResidentTextures { get; set; }
 }
 
+internal readonly record struct GlGraphicsProgramCacheKey(
+    ShaderContentDigest VertexDigest,
+    ShaderContentDigest FragmentDigest,
+    ShaderContentDigest GeometryDigest,
+    ShaderContentDigest HullDigest,
+    ShaderContentDigest DomainDigest,
+    ShaderContentDigest ProfileDigest,
+    bool ForceLayerArrayOutput,
+    bool HasAppendBuffer,
+    ShaderContentDigest SharedFragmentTexturesDigest,
+    string TranslatorVersion)
+{
+    public string TranslatorVersion { get; init; } = TranslatorVersion ?? string.Empty;
+
+    internal ShaderContentDigest ComputeKeyDigest()
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendDigest(VertexDigest);
+        builder.AppendDigest(FragmentDigest);
+        builder.AppendDigest(GeometryDigest);
+        builder.AppendDigest(HullDigest);
+        builder.AppendDigest(DomainDigest);
+        builder.AppendDigest(ProfileDigest);
+        builder.AppendBool(ForceLayerArrayOutput);
+        builder.AppendBool(HasAppendBuffer);
+        builder.AppendDigest(SharedFragmentTexturesDigest);
+        builder.AppendUtf8(TranslatorVersion);
+        return builder.Finish();
+    }
+}
+
+internal readonly record struct GlComputeVariantKey(
+    ShaderContentDigest ComputeDigest,
+    ShaderContentDigest UavTextureFormatsDigest,
+    ShaderContentDigest ProfileDigest,
+    string TranslatorVersion)
+{
+    public string TranslatorVersion { get; init; } = TranslatorVersion ?? string.Empty;
+
+    internal ShaderContentDigest ComputeKeyDigest()
+    {
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendDigest(ComputeDigest);
+        builder.AppendDigest(UavTextureFormatsDigest);
+        builder.AppendDigest(ProfileDigest);
+        builder.AppendUtf8(TranslatorVersion);
+        return builder.Finish();
+    }
+}
+
+internal sealed record GlCachedGraphicsProgram(
+    uint Program,
+    TranslatedGraphicsProgram Translated,
+    BindlessUniform[]? Bindless,
+    long ProgramBytes);
+
 internal sealed record GlGraphicsPipelineResource(
     uint Program,
     uint Vao,
@@ -187,24 +244,39 @@ internal sealed record GlGraphicsPipelineResource(
     TranslatedGraphicsProgram Translated,
     VertexAttributeSlot[] VertexAttributes,
     BindlessUniform[]? Bindless,
-    long ProgramBytes = 0L);
+    long ProgramBytes = 0L,
+    uint SharedProgram = 0u)
+{
+    internal uint EffectiveProgram => SharedProgram != 0u ? SharedProgram : Program;
+}
 
 internal sealed record GlCompiledComputeVariant(
     uint Program,
     TranslatedComputeProgram Translated,
     Dictionary<int, DxbcImageFormat> OutputFormats,
-    long ProgramBytes = 0L);
+    long ProgramBytes = 0L,
+    uint SharedProgram = 0u)
+{
+    internal uint EffectiveProgram => SharedProgram != 0u ? SharedProgram : Program;
+}
 
 internal sealed class GlComputePipelineResource
 {
     internal GlComputePipelineResource(PreviewComputePipelineDesc desc, DxbcProgram parsedProgram)
+        : this(desc, parsedProgram, ShaderContentDigest.Compute(desc.Kernel.Stage.Bytecode))
+    {
+    }
+
+    internal GlComputePipelineResource(PreviewComputePipelineDesc desc, DxbcProgram parsedProgram, ShaderContentDigest computeDigest)
     {
         Desc = desc;
         ParsedProgram = parsedProgram;
+        ComputeDigest = computeDigest;
     }
 
     internal PreviewComputePipelineDesc Desc { get; }
     internal DxbcProgram ParsedProgram { get; }
+    internal ShaderContentDigest ComputeDigest { get; }
     internal List<GlCompiledComputeVariant> CompiledVariants { get; } = new();
     internal GlCompiledComputeVariant? LastVariant { get; set; }
 }

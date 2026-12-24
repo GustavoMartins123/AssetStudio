@@ -1,6 +1,7 @@
 using System;
-using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
+using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
@@ -35,6 +36,11 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     private ulong _unfencedWaitBatchSeq;
 
     private readonly ulong _pipelineCache;
+    private readonly PersistentShaderDiskCache? _pipelineDiskCache;
+    private readonly IShaderArtifactShareHub? _pipelineDiskHub;
+    private readonly bool _ownsPipelineDiskCache;
+    private readonly string? _pipelineCacheBlobName;
+    private readonly ShaderContentDigest _pipelineCacheStampDigest;
     private nuint _loadedPipelineCacheSize;
     private readonly uint _vendorId;
     private readonly uint _deviceId;
@@ -59,6 +65,8 @@ internal sealed unsafe partial class VulkanContext : IDisposable
     internal uint TimestampValidBits { get; init; }
     internal GpuFrameProfiler? ActiveProfiler { get; set; }
     internal ulong PipelineCache => _pipelineCache;
+    internal PersistentShaderDiskCache? PipelineDiskCache => _pipelineDiskCache;
+    internal IShaderArtifactShareHub? PipelineDiskHub => _pipelineDiskHub;
     internal bool IsPipelineCacheDirty => Volatile.Read(ref _pipelineCacheDirty) != 0;
     internal void MarkPipelineCacheDirty() => Volatile.Write(ref _pipelineCacheDirty, 1);
     internal int TrimEmptyMemorySlabs() => _memoryAllocator.TrimEmptySlabs(includeLastSlab: true);
@@ -102,7 +110,12 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         VkPhysicalDeviceMemoryProperties memoryProperties,
         VulkanContextCapabilities capabilities,
         VulkanZeroCopyCapabilities zeroCopyCapabilities,
-        VkPhysicalDeviceLimits limits = default)
+        VkPhysicalDeviceLimits limits = default,
+        PersistentShaderDiskCache? pipelineDiskCache = null,
+        bool ownsPipelineDiskCache = false,
+        string? pipelineCacheBlobName = null,
+        ShaderContentDigest pipelineCacheStampDigest = default,
+        IShaderArtifactShareHub? pipelineDiskHub = null)
     {
         _instance = instance;
         _inst = inst;
@@ -115,6 +128,11 @@ internal sealed unsafe partial class VulkanContext : IDisposable
         _commandBuffers = commandBuffers;
         _submitFences = submitFences;
         _pipelineCache = pipelineCache;
+        _pipelineDiskCache = pipelineDiskCache;
+        _pipelineDiskHub = pipelineDiskHub;
+        _ownsPipelineDiskCache = ownsPipelineDiskCache;
+        _pipelineCacheBlobName = pipelineCacheBlobName;
+        _pipelineCacheStampDigest = pipelineCacheStampDigest;
         _loadedPipelineCacheSize = loadedPipelineCacheSize;
         _vendorId = vendorId;
         _deviceId = deviceId;
@@ -263,8 +281,44 @@ internal sealed unsafe partial class VulkanContext : IDisposable
 
         if (pipelineCacheBytesToSave != null)
         {
-            string targetPath = GetDefaultPipelineCachePath();
-            VulkanPipelineCacheStorage.QueueWrite(pipelineCacheBytesToSave, targetPath);
+            if (_pipelineDiskCache != null && !string.IsNullOrEmpty(_pipelineCacheBlobName))
+            {
+                bool saved = _pipelineDiskCache.WriteNamedBlobSynchronous(
+                    _pipelineCacheBlobName,
+                    _pipelineCacheStampDigest,
+                    pipelineCacheBytesToSave,
+                    ShaderDiskArtifactKind.VulkanPipelineCache);
+                if (saved)
+                {
+                    Interlocked.Exchange(ref _pipelineCacheDirty, 0);
+                }
+            }
+            else if (_pipelineDiskHub != null && !string.IsNullOrEmpty(_pipelineCacheBlobName))
+            {
+                _pipelineDiskHub.WriteNamedDiskBlobSynchronous(
+                    _pipelineCacheBlobName,
+                    _pipelineCacheStampDigest,
+                    pipelineCacheBytesToSave);
+                Interlocked.Exchange(ref _pipelineCacheDirty, 0);
+            }
+            else
+            {
+                string targetPath = GetDefaultPipelineCachePath();
+                _ = VulkanPipelineCacheStorage.WriteAtomically(pipelineCacheBytesToSave, targetPath);
+            }
+        }
+
+        if (_ownsPipelineDiskCache)
+        {
+            _pipelineDiskCache?.Dispose();
+        }
+        else if (_pipelineDiskCache != null)
+        {
+            _pipelineDiskCache.Flush();
+        }
+        else
+        {
+            _pipelineDiskHub?.FlushDiskCache();
         }
     }
 }

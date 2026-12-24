@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -45,7 +46,10 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_VBO_FREE_MEMORY_ATI = 0x87FB;
     internal const uint GL_TEXTURE_FREE_MEMORY_ATI = 0x87FC;
     internal const uint GL_RENDERBUFFER_FREE_MEMORY_ATI = 0x87FD;
+    internal const uint GL_PROGRAM_BINARY_RETRIEVABLE_HINT = 0x8257;
     internal const uint GL_PROGRAM_BINARY_LENGTH = 0x8741;
+    internal const uint GL_NUM_PROGRAM_BINARY_FORMATS = 0x87FE;
+    internal const uint GL_PROGRAM_BINARY_FORMATS = 0x87FF;
     internal const uint GL_VENDOR = 0x1F00;
     internal const uint GL_RENDERER = 0x1F01;
     internal const uint GL_VERSION = 0x1F02;
@@ -454,6 +458,11 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<int, ulong, void> UniformHandleui64ARB;
     internal readonly delegate* unmanaged<uint, byte*, uint> GetUniformBlockIndex;
     internal readonly delegate* unmanaged<uint, uint, uint, void> UniformBlockBinding;
+    internal readonly delegate* unmanaged<uint, int, int*, uint*, void*, void> GetProgramBinary;
+    internal readonly delegate* unmanaged<uint, uint, void*, int, void> ProgramBinary;
+    internal readonly delegate* unmanaged<uint, uint, int, void> ProgramParameteri;
+    internal readonly uint[] SupportedProgramBinaryFormats;
+    internal readonly bool SupportsProgramBinary;
 
     // Draw, Tessellation & Compute
     internal readonly delegate* unmanaged<uint, int, int, void> DrawArrays;
@@ -609,6 +618,35 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         UniformHandleui64ARB = (delegate* unmanaged<int, ulong, void>)LoadOptional("glUniformHandleui64ARB");
         GetUniformBlockIndex = (delegate* unmanaged<uint, byte*, uint>)LoadRequired("glGetUniformBlockIndex");
         UniformBlockBinding = (delegate* unmanaged<uint, uint, uint, void>)LoadRequired("glUniformBlockBinding");
+        GetProgramBinary = (delegate* unmanaged<uint, int, int*, uint*, void*, void>)LoadOptional("glGetProgramBinary");
+        ProgramBinary = (delegate* unmanaged<uint, uint, void*, int, void>)LoadOptional("glProgramBinary");
+        ProgramParameteri = (delegate* unmanaged<uint, uint, int, void>)LoadOptional("glProgramParameteri");
+
+        uint[] supportedBinaryFormats = Array.Empty<uint>();
+        if (GetProgramBinary != null && ProgramBinary != null && ProgramParameteri != null)
+        {
+            DrainErrors();
+            int numFormats = GetInteger(GL_NUM_PROGRAM_BINARY_FORMATS);
+            if (GetError() == GL_NO_ERROR && numFormats > 0)
+            {
+                supportedBinaryFormats = new uint[numFormats];
+                fixed (uint* ptr = supportedBinaryFormats)
+                {
+                    GetIntegerv(GL_PROGRAM_BINARY_FORMATS, (int*)ptr);
+                }
+                if (GetError() != GL_NO_ERROR)
+                {
+                    DrainErrors();
+                    supportedBinaryFormats = Array.Empty<uint>();
+                }
+            }
+            else
+            {
+                DrainErrors();
+            }
+        }
+        SupportedProgramBinaryFormats = supportedBinaryFormats;
+        SupportsProgramBinary = supportedBinaryFormats.Length > 0;
 
         DrawArrays = (delegate* unmanaged<uint, int, int, void>)LoadRequired("glDrawArrays");
         DrawElements = (delegate* unmanaged<uint, int, uint, void*, void>)LoadRequired("glDrawElements");
@@ -779,7 +817,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         }
     }
 
-    internal uint LinkProgramStages(ReadOnlySpan<uint> shaders)
+    internal uint LinkProgramStages(ReadOnlySpan<uint> shaders, bool retrievableBinary = false)
     {
         uint program = CreateProgram();
         if (program == 0)
@@ -792,6 +830,10 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
             for (int i = 0; i < shaders.Length; i++)
             {
                 AttachShader(program, shaders[i]);
+            }
+            if (retrievableBinary && SupportsProgramBinary)
+            {
+                ProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 1);
             }
             LinkProgram(program);
 
@@ -814,6 +856,112 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
             DeleteProgram(program);
             throw;
         }
+    }
+
+    internal bool IsProgramBinaryFormatSupported(uint binaryFormat)
+    {
+        if (!SupportsProgramBinary)
+        {
+            return false;
+        }
+        var formats = SupportedProgramBinaryFormats;
+        for (int i = 0; i < formats.Length; i++)
+        {
+            if (formats[i] == binaryFormat)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal uint TryLoadProgramBinary(ReadOnlySpan<byte> payload)
+    {
+        if (!SupportsProgramBinary || payload.Length <= sizeof(uint))
+        {
+            return 0;
+        }
+        uint binaryFormat = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(0, sizeof(uint)));
+        if (!IsProgramBinaryFormatSupported(binaryFormat))
+        {
+            return 0;
+        }
+
+        DrainErrors();
+        uint program = CreateProgram();
+        if (program == 0)
+        {
+            DrainErrors();
+            return 0;
+        }
+
+        try
+        {
+            var binarySpan = payload.Slice(sizeof(uint));
+            fixed (byte* ptr = binarySpan)
+            {
+                ProgramBinary(program, binaryFormat, ptr, binarySpan.Length);
+            }
+            if (GetError() != GL_NO_ERROR)
+            {
+                DrainErrors();
+                DeleteProgram(program);
+                return 0;
+            }
+
+            int status = 0;
+            GetProgramiv(program, GL_LINK_STATUS, &status);
+            if (GetError() != GL_NO_ERROR || status == 0)
+            {
+                DrainErrors();
+                DeleteProgram(program);
+                return 0;
+            }
+            return program;
+        }
+        catch
+        {
+            DrainErrors();
+            DeleteProgram(program);
+            return 0;
+        }
+    }
+
+    internal byte[]? TryExtractProgramBinary(uint program)
+    {
+        if (!SupportsProgramBinary || program == 0)
+        {
+            return null;
+        }
+
+        DrainErrors();
+        int binaryLength = 0;
+        GetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &binaryLength);
+        if (GetError() != GL_NO_ERROR || binaryLength <= 0)
+        {
+            DrainErrors();
+            return null;
+        }
+
+        byte[] payload = new byte[sizeof(uint) + binaryLength];
+        int written = 0;
+        uint binaryFormat = 0;
+        fixed (byte* ptr = payload)
+        {
+            GetProgramBinary(program, binaryLength, &written, &binaryFormat, ptr + sizeof(uint));
+        }
+        if (GetError() != GL_NO_ERROR || written <= 0 || written > binaryLength || !IsProgramBinaryFormatSupported(binaryFormat))
+        {
+            DrainErrors();
+            return null;
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, sizeof(uint)), binaryFormat);
+        if (written < binaryLength)
+        {
+            return payload.AsSpan(0, sizeof(uint) + written).ToArray();
+        }
+        return payload;
     }
 
     internal string ReadShaderInfoLog(uint shader)

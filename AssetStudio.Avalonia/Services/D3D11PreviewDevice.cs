@@ -360,6 +360,10 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             _shaderSrvSignatures.Clear();
             _formatSampleCmpSupport.Clear();
             _inputLayoutCache.Clear();
+            _blendCache.Clear();
+            _depthCache.Clear();
+            _rasterizerCache.Clear();
+            _samplerCache.Clear();
             _indirectUploadBuffer = 0;
             _indirectUploadCapacity = 0L;
             _indirectUploadOffset = 0L;

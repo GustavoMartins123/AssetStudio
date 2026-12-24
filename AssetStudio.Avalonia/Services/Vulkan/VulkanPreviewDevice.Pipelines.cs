@@ -53,6 +53,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             _activeGraphicsPipeline = null;
         }
+        gp.DetachSharedHandlesForRetirement();
         _retirement.Enqueue(new DeferredDestroyEntry
         {
             Kind = DeferredDestroyKind.GraphicsPipeline,
@@ -76,6 +77,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
         {
             _activeComputePipeline = null;
         }
+        cp.DetachSharedHandlesForRetirement();
         _retirement.Enqueue(new DeferredDestroyEntry
         {
             Kind = DeferredDestroyKind.ComputePipeline,

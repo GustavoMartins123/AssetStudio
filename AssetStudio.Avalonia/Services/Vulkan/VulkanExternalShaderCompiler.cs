@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -11,6 +12,57 @@ namespace AssetStudio.Avalonia.Services.Vulkan;
 
 internal static class VulkanExternalShaderCompiler
 {
+    private readonly record struct ToolFingerprintEntry(long FileSize, long LastWriteUtcTicks, string Fingerprint);
+
+    private static readonly ConcurrentDictionary<string, ToolFingerprintEntry> FingerprintCache = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private static readonly ConcurrentDictionary<(string BaseName, string PathEnv, string VulkanSdk), string?> ExecutableLookupCache = new();
+
+    internal static void ClearExecutableLookupCache()
+    {
+        ExecutableLookupCache.Clear();
+    }
+
+    internal static string GetToolFingerprint(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            string fullPath = Path.GetFullPath(executablePath);
+            var info = new FileInfo(fullPath);
+            if (!info.Exists)
+            {
+                FingerprintCache.TryRemove(fullPath, out _);
+                return string.Empty;
+            }
+
+            long size = info.Length;
+            long ticks = info.LastWriteTimeUtc.Ticks;
+            if (FingerprintCache.TryGetValue(fullPath, out var cached)
+                && cached.FileSize == size
+                && cached.LastWriteUtcTicks == ticks)
+            {
+                return cached.Fingerprint;
+            }
+
+            string fingerprint = $"{fullPath}|{size}|{ticks}";
+            FingerprintCache[fullPath] = new ToolFingerprintEntry(size, ticks, fingerprint);
+            return fingerprint;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return string.Empty;
+        }
+    }
+
+    internal static string GetToolFingerprintForBaseName(string baseName) =>
+        TryFindExecutable(baseName, out string? fullPath) ? GetToolFingerprint(fullPath) : string.Empty;
+
     // D3D registers are per stage and per register class. External vkd3d emits each module
     // independently, so its sequential bindings can collide when linking VS and PS.
     internal static void MapDxbcRegisters(byte[] module, DxbcProgram program)
@@ -57,18 +109,45 @@ internal static class VulkanExternalShaderCompiler
 
     internal static bool TryFindExecutable(string baseName, out string? fullPath)
     {
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        string sdkEnv = Environment.GetEnvironmentVariable("VULKAN_SDK") ?? string.Empty;
+        var key = (baseName, pathEnv, sdkEnv);
+
+        if (ExecutableLookupCache.TryGetValue(key, out string? cachedPath))
+        {
+            if (cachedPath == null)
+            {
+                fullPath = null;
+                return false;
+            }
+
+            if (File.Exists(cachedPath))
+            {
+                fullPath = cachedPath;
+                return true;
+            }
+
+            ExecutableLookupCache.TryRemove(new KeyValuePair<(string BaseName, string PathEnv, string VulkanSdk), string?>(key, cachedPath));
+        }
+
+        string? probed = ProbeExecutable(baseName, pathEnv, sdkEnv);
+        ExecutableLookupCache[key] = probed;
+        fullPath = probed;
+        return probed != null;
+    }
+
+    private static string? ProbeExecutable(string baseName, string pathEnv, string sdkEnv)
+    {
         string[] extensions = OperatingSystem.IsWindows() ? [".exe", ".cmd", ".bat", ""] : [""];
         var searchDirs = new List<string>();
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrEmpty(pathEnv))
         {
             searchDirs.AddRange(pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         }
-        string? sdk = Environment.GetEnvironmentVariable("VULKAN_SDK");
-        if (!string.IsNullOrEmpty(sdk))
+        if (!string.IsNullOrEmpty(sdkEnv))
         {
-            searchDirs.Add(Path.Combine(sdk, "Bin"));
-            searchDirs.Add(Path.Combine(sdk, "bin"));
+            searchDirs.Add(Path.Combine(sdkEnv, "Bin"));
+            searchDirs.Add(Path.Combine(sdkEnv, "bin"));
         }
 
         foreach (string dir in searchDirs)
@@ -78,13 +157,11 @@ internal static class VulkanExternalShaderCompiler
                 string candidate = Path.Combine(dir, baseName + ext);
                 if (File.Exists(candidate))
                 {
-                    fullPath = candidate;
-                    return true;
+                    return candidate;
                 }
             }
         }
-        fullPath = null;
-        return false;
+        return null;
     }
 
     internal static byte[] CompileExternal(

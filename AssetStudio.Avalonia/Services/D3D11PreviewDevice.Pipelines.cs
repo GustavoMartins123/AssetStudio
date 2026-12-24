@@ -1,10 +1,11 @@
 using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
-using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Caching;
 using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
@@ -17,6 +18,17 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private readonly D3D11ObjectCache<ShaderCacheKey> _shaderCache = new();
     private readonly D3D11ObjectCache<InputLayoutCacheKey> _inputLayoutCache = new();
+    private readonly D3D11ObjectCache<BlendStateKey> _blendCache = new();
+    private readonly D3D11ObjectCache<DepthStencilStateKey> _depthCache = new();
+    private readonly D3D11ObjectCache<RasterizerStateKey> _rasterizerCache = new();
+    private readonly D3D11ObjectCache<SamplerStateKey> _samplerCache = new();
+
+    private long _shadersCreated;
+    private long _shaderCacheHits;
+    private long _inputLayoutsCreated;
+    private long _inputLayoutCacheHits;
+    private long _stateObjectsCreated;
+    private long _stateObjectCacheHits;
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
     {
@@ -47,14 +59,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
         samplerDesc.BorderColor[1] = 0f;
         samplerDesc.BorderColor[2] = 0f;
         samplerDesc.BorderColor[3] = 0f;
-        nint sampler = CreateSamplerState(samplerDesc);
-        long samplerBytes = sizeof(SamplerDesc);
+        nint sampler = GetOrCreateSamplerState(samplerDesc);
         int id = 0;
-        bool tracked = false;
         try
         {
-            _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, samplerBytes);
-            tracked = true;
             id = _samplers.Add(sampler);
             return new GpuSamplerHandle(id);
         }
@@ -64,11 +72,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 _samplers.Remove(id, out _);
             }
-            if (tracked)
-            {
-                _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, samplerBytes);
-            }
-            _lifetime.ReleaseTracked(sampler);
+            ReleaseCachedState(_samplerCache, sampler);
             throw;
         }
     }
@@ -111,16 +115,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
             hull = desc.Hull != null ? GetOrCreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
             domain = desc.Domain != null ? GetOrCreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
             blend = desc.DepthOnly ? 0 : CreateBlend(desc.State, desc.ColorTargetBlends);
-            if (blend != 0)
-            {
-                _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, sizeof(BlendDesc));
-            }
             depth = CreateDepth(desc.State);
-            if (depth != 0)
-            {
-                _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, sizeof(DepthDesc));
-            }
-            rasterizer = CreateRasterizerState(new RasterizerDesc
+            rasterizer = GetOrCreateRasterizerState(new RasterizerDesc
             {
                 FillMode = 3,
                 CullMode = (int)desc.State.Cull,
@@ -130,10 +126,6 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 SlopeScaledDepthBias = desc.State.OffsetFactor,
                 MultisampleEnable = desc.Multisampled ? 1 : 0
             });
-            if (rasterizer != 0)
-            {
-                _lifetime.TrackCategory(GpuMemoryCategory.PipelineCaches, sizeof(RasterizerDesc));
-            }
 
             int id = _graphicsPipelines.Add(new GraphicsPipelineResource(layout, vertex, pixel, geometry, hull, domain, blend, depth, rasterizer));
             return new GpuGraphicsPipelineHandle(id);
@@ -245,7 +237,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private nint CreateDepth(ShaderPreviewState state)
     {
         var stencil = state.Stencil;
-        return CreateDepthState(new DepthDesc
+        return GetOrCreateDepthState(new DepthDesc
         {
             Enable = state.ZWrite || state.ZTest != ShaderPreviewDepth.Off ? 1 : 0,
             WriteMask = state.ZWrite ? 1 : 0,
@@ -309,7 +301,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 };
             }
         }
-        return CreateBlendState(desc);
+        return GetOrCreateBlendState(desc);
     }
 
     private static int BlendFactor(ShaderPreviewBlend factor, bool alpha) => factor switch
@@ -328,86 +320,50 @@ internal sealed unsafe partial class D3D11PreviewDevice
         _ => throw new NotSupportedException($"Unsupported blend factor {factor}.")
     };
 
-    private static (ulong HashA, ulong HashB) ComputeBytecodeHash(ReadOnlySpan<byte> data)
+    private static ShaderContentDigest ComputeAttributesDigest(IReadOnlyList<PreviewVertexAttribute> attributes)
     {
-        // 128-bit FNV-1a / Murmur-style dual-lane hash over 8-byte words for fast collision-resistant keying
-        // (paired with exact byte length in cache keys).
-        ulong h1 = 0xCBF29CE484222325UL ^ (ulong)data.Length;
-        ulong h2 = 0x9E3779B97F4A7C15UL ^ ((ulong)data.Length * 0xBF58476D1CE4E5B9UL);
-        int i = 0;
-        int len = data.Length;
-        while (i + 8 <= len)
-        {
-            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(i, 8));
-            h1 ^= word;
-            h1 *= 0x100000001B3UL;
-            h2 ^= BitOperations.RotateLeft(word, 27);
-            h2 *= 0x94D049BB133111EBUL;
-            i += 8;
-        }
-        while (i < len)
-        {
-            byte b = data[i++];
-            h1 ^= b;
-            h1 *= 0x100000001B3UL;
-            h2 ^= ((ulong)b << ((i & 7) * 8));
-            h2 *= 0x94D049BB133111EBUL;
-        }
-        h1 ^= h1 >> 33;
-        h1 *= 0xFF51AFD7ED558CCDUL;
-        h1 ^= h1 >> 33;
-        h2 ^= h2 >> 30;
-        h2 *= 0xBF58476D1CE4E5B9UL;
-        h2 ^= h2 >> 27;
-        return (h1, h2);
-    }
-
-    private static (ulong HashA, ulong HashB) ComputeAttributesHash(IReadOnlyList<PreviewVertexAttribute> attributes)
-    {
-        ulong h1 = 0xCBF29CE484222325UL ^ (ulong)attributes.Count;
-        ulong h2 = 0x9E3779B97F4A7C15UL ^ (ulong)attributes.Count;
+        using var builder = ShaderDigestBuilder.Create();
+        builder.AppendInt32(attributes.Count);
         for (int i = 0; i < attributes.Count; i++)
         {
             var a = attributes[i];
-            ulong packed = ((ulong)(uint)a.SemanticIndex << 48)
-                | ((ulong)(uint)a.InputSlot << 36)
-                | ((ulong)(uint)a.ByteOffset << 16)
-                | ((ulong)(uint)a.ComponentCount << 8)
-                | (uint)a.Format;
-            h1 ^= packed;
-            h1 *= 0x100000001B3UL;
-            h2 ^= BitOperations.RotateLeft(packed, 19);
-            h2 *= 0x94D049BB133111EBUL;
-
-            string name = a.SemanticName;
-            for (int c = 0; c < name.Length; c++)
-            {
-                ulong ch = name[c];
-                h1 ^= ch;
-                h1 *= 0x100000001B3UL;
-                h2 ^= ch * 0xBF58476D1CE4E5B9UL;
-            }
-            h1 ^= 0xFFUL;
-            h1 *= 0x100000001B3UL;
+            builder.AppendInt32(a.SemanticIndex);
+            builder.AppendInt32(a.InputSlot);
+            builder.AppendInt32(a.ByteOffset);
+            builder.AppendInt32(a.ComponentCount);
+            builder.AppendInt32((int)a.Format);
+            builder.AppendUtf8(a.SemanticName);
         }
-        return (h1, h2);
+        return builder.Finish();
     }
 
     private nint GetOrCreateShader(byte[] bytecode, ShaderPreviewProgramKind kind)
     {
-        var (hashA, hashB) = ComputeBytecodeHash(bytecode);
-        var key = new ShaderCacheKey(kind, bytecode.Length, hashA, hashB);
+        long start = Stopwatch.GetTimestamp();
+        ShaderContentDigest bytecodeDigest = ShaderContentDigest.Compute(bytecode);
+        var key = new ShaderCacheKey(kind, bytecode.Length, bytecodeDigest);
         if (_shaderCache.TryAcquire(key, out var shader))
+        {
+            Interlocked.Increment(ref _shaderCacheHits);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.ShaderCompilation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
             return shader;
+        }
         shader = RegisterCachedObject(_shaderCache, key, CreateShader(bytecode, kind), bytecode.Length, trackPipelineCacheBytes: true);
+        Interlocked.Increment(ref _shadersCreated);
         if (shader != 0 && !_shaderSrvSignatures.ContainsKey(shader))
         {
-            var sig = BuildShaderSrvSignature(bytecode);
+            var sig = BuildShaderSrvSignature(bytecode, bytecodeDigest);
             if (sig != null)
             {
                 _shaderSrvSignatures[shader] = sig;
             }
         }
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.ShaderCompilation,
+            Stopwatch.GetTimestamp() - start);
         return shader;
     }
 
@@ -427,13 +383,26 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (attributes.Count == 0)
             return 0;
-        var (vsA, vsB) = ComputeBytecodeHash(vertexBytecode);
-        var (attrA, attrB) = ComputeAttributesHash(attributes);
-        var key = new InputLayoutCacheKey(vertexBytecode.Length, vsA, vsB, attributes.Count, attrA, attrB);
+        long start = Stopwatch.GetTimestamp();
+        var vsDigest = ShaderContentDigest.Compute(vertexBytecode);
+        var attrDigest = ComputeAttributesDigest(attributes);
+        var key = new InputLayoutCacheKey(vertexBytecode.Length, vsDigest, attributes.Count, attrDigest);
         if (_inputLayoutCache.TryAcquire(key, out var layout))
+        {
+            Interlocked.Increment(ref _inputLayoutCacheHits);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.PipelineCreation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
             return layout;
+        }
         long layoutBytes = attributes.Count * 32L + 64L;
-        return RegisterCachedObject(_inputLayoutCache, key, CreateInputLayout(vertexBytecode, attributes), layoutBytes, trackPipelineCacheBytes: true);
+        layout = RegisterCachedObject(_inputLayoutCache, key, CreateInputLayout(vertexBytecode, attributes), layoutBytes, trackPipelineCacheBytes: true);
+        Interlocked.Increment(ref _inputLayoutsCreated);
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.PipelineCreation,
+            Stopwatch.GetTimestamp() - start);
+        return layout;
     }
 
     private bool IsLastCachedInputLayoutReference(nint layout) => _inputLayoutCache.IsLastReference(layout);
@@ -444,6 +413,104 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, releasedBytes);
             ReleaseOrDefer(layout, releasedBytes);
+        }
+    }
+
+    private nint GetOrCreateBlendState(BlendDesc desc)
+    {
+        long start = Stopwatch.GetTimestamp();
+        var key = BlendStateKey.FromNative(&desc);
+        if (_blendCache.TryAcquire(key, out nint state))
+        {
+            Interlocked.Increment(ref _stateObjectCacheHits);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.PipelineCreation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
+            return state;
+        }
+        state = RegisterCachedObject(_blendCache, key, CreateBlendState(desc), sizeof(BlendDesc), trackPipelineCacheBytes: true);
+        Interlocked.Increment(ref _stateObjectsCreated);
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.PipelineCreation,
+            Stopwatch.GetTimestamp() - start);
+        return state;
+    }
+
+    private nint GetOrCreateDepthState(DepthDesc desc)
+    {
+        long start = Stopwatch.GetTimestamp();
+        var key = DepthStencilStateKey.FromNative(in desc);
+        if (_depthCache.TryAcquire(key, out nint state))
+        {
+            Interlocked.Increment(ref _stateObjectCacheHits);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.PipelineCreation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
+            return state;
+        }
+        state = RegisterCachedObject(_depthCache, key, CreateDepthState(desc), sizeof(DepthDesc), trackPipelineCacheBytes: true);
+        Interlocked.Increment(ref _stateObjectsCreated);
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.PipelineCreation,
+            Stopwatch.GetTimestamp() - start);
+        return state;
+    }
+
+    private nint GetOrCreateRasterizerState(RasterizerDesc desc)
+    {
+        long start = Stopwatch.GetTimestamp();
+        var key = RasterizerStateKey.FromNative(in desc);
+        if (_rasterizerCache.TryAcquire(key, out nint state))
+        {
+            Interlocked.Increment(ref _stateObjectCacheHits);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.PipelineCreation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
+            return state;
+        }
+        state = RegisterCachedObject(_rasterizerCache, key, CreateRasterizerState(desc), sizeof(RasterizerDesc), trackPipelineCacheBytes: true);
+        Interlocked.Increment(ref _stateObjectsCreated);
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.PipelineCreation,
+            Stopwatch.GetTimestamp() - start);
+        return state;
+    }
+
+    private nint GetOrCreateSamplerState(SamplerDesc desc)
+    {
+        long start = Stopwatch.GetTimestamp();
+        var key = SamplerStateKey.FromNative(&desc);
+        if (_samplerCache.TryAcquire(key, out nint state))
+        {
+            Interlocked.Increment(ref _stateObjectCacheHits);
+            ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+                ShaderPipelineStage.PipelineCreation,
+                Stopwatch.GetTimestamp() - start,
+                cacheHit: true);
+            return state;
+        }
+        state = RegisterCachedObject(_samplerCache, key, CreateSamplerState(desc), sizeof(SamplerDesc), trackPipelineCacheBytes: true);
+        Interlocked.Increment(ref _stateObjectsCreated);
+        ShaderArtifactShareHub.Default.Telemetry.RecordStage(
+            ShaderPipelineStage.PipelineCreation,
+            Stopwatch.GetTimestamp() - start);
+        return state;
+    }
+
+    private void ReleaseCachedState<TKey>(D3D11ObjectCache<TKey> cache, nint pointer) where TKey : notnull
+    {
+        if (pointer == 0)
+            return;
+        if (cache.Release(pointer, out long releasedBytes))
+        {
+            if (releasedBytes > 0L)
+            {
+                _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, releasedBytes);
+            }
+            ReleaseOrDefer(pointer, releasedBytes);
         }
     }
 
@@ -517,19 +584,20 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         if (handle.IsValid && _samplers.Remove(handle.Id, out nint sampler))
         {
-            for (int i = 0; i < _boundSamplers.Length; i++)
+            if (sampler != 0 && _samplerCache.IsLastReference(sampler))
             {
-                if (_boundSamplers[i] == sampler)
+                for (int i = 0; i < _boundSamplers.Length; i++)
                 {
-                    int stage = i / SamplerSlots;
-                    int slot = i % SamplerSlots;
-                    _boundSamplers[i] = 0;
-                    Bind(0, slot, GetSamplerMethodSlot((ShaderPreviewProgramKind)stage));
+                    if (_boundSamplers[i] == sampler)
+                    {
+                        int stage = i / SamplerSlots;
+                        int slot = i % SamplerSlots;
+                        _boundSamplers[i] = 0;
+                        Bind(0, slot, GetSamplerMethodSlot((ShaderPreviewProgramKind)stage));
+                    }
                 }
             }
-            long samplerBytes = sizeof(SamplerDesc);
-            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, samplerBytes);
-            ReleaseOrDefer(sampler, samplerBytes);
+            ReleaseCachedState(_samplerCache, sampler);
         }
     }
 
@@ -541,23 +609,26 @@ internal sealed unsafe partial class D3D11PreviewDevice
             if (isBoundPipeline)
             {
                 _boundGraphicsPipelineId = 0;
-                if (pipeline.Blend != 0 && _boundBlend == pipeline.Blend)
-                {
-                    ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, 0, null, uint.MaxValue);
-                    _boundBlend = 0;
-                    _hasBoundBlend = false;
-                }
-                if (pipeline.Depth != 0 && _boundDepthState == pipeline.Depth)
-                {
-                    ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 36))(_context, 0, 0);
-                    _boundDepthState = 0;
-                    _hasBoundDepthState = false;
-                }
-                if (pipeline.Rasterizer != 0 && _boundRasterizer == pipeline.Rasterizer)
-                {
-                    ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 43))(_context, 0);
-                    _boundRasterizer = 0;
-                }
+            }
+            if (pipeline.Blend != 0 && _boundBlend == pipeline.Blend && _blendCache.IsLastReference(pipeline.Blend))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, 0, null, uint.MaxValue);
+                _boundBlend = 0;
+                _hasBoundBlend = false;
+                _boundGraphicsPipelineId = 0;
+            }
+            if (pipeline.Depth != 0 && _boundDepthState == pipeline.Depth && _depthCache.IsLastReference(pipeline.Depth))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 36))(_context, 0, 0);
+                _boundDepthState = 0;
+                _hasBoundDepthState = false;
+                _boundGraphicsPipelineId = 0;
+            }
+            if (pipeline.Rasterizer != 0 && _boundRasterizer == pipeline.Rasterizer && _rasterizerCache.IsLastReference(pipeline.Rasterizer))
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 43))(_context, 0);
+                _boundRasterizer = 0;
+                _boundGraphicsPipelineId = 0;
             }
             if (pipeline.Layout != 0 && _boundInputLayout == pipeline.Layout && IsLastCachedInputLayoutReference(pipeline.Layout))
             {
@@ -607,24 +678,9 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     private void ReleasePipelineReferences(in GraphicsPipelineResource pipeline)
     {
-        if (pipeline.Rasterizer != 0)
-        {
-            long bytes = sizeof(RasterizerDesc);
-            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, bytes);
-            ReleaseOrDefer(pipeline.Rasterizer, bytes);
-        }
-        if (pipeline.Depth != 0)
-        {
-            long bytes = sizeof(DepthDesc);
-            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, bytes);
-            ReleaseOrDefer(pipeline.Depth, bytes);
-        }
-        if (pipeline.Blend != 0)
-        {
-            long bytes = sizeof(BlendDesc);
-            _lifetime.UntrackCategory(GpuMemoryCategory.PipelineCaches, bytes);
-            ReleaseOrDefer(pipeline.Blend, bytes);
-        }
+        ReleaseCachedState(_rasterizerCache, pipeline.Rasterizer);
+        ReleaseCachedState(_depthCache, pipeline.Depth);
+        ReleaseCachedState(_blendCache, pipeline.Blend);
         ReleaseCachedShader(pipeline.Domain);
         ReleaseCachedShader(pipeline.Hull);
         ReleaseCachedShader(pipeline.Geometry);
@@ -635,10 +691,142 @@ internal sealed unsafe partial class D3D11PreviewDevice
 
     internal int CachedShaderCount => _shaderCache.Count;
     internal int CachedInputLayoutCount => _inputLayoutCache.Count;
+    internal int CachedBlendStateCount => _blendCache.Count;
+    internal int CachedDepthStateCount => _depthCache.Count;
+    internal int CachedRasterizerStateCount => _rasterizerCache.Count;
+    internal int CachedSamplerStateCount => _samplerCache.Count;
+    internal long ShadersCreated => Interlocked.Read(ref _shadersCreated);
+    internal long ShaderCacheHits => Interlocked.Read(ref _shaderCacheHits);
+    internal long InputLayoutsCreated => Interlocked.Read(ref _inputLayoutsCreated);
+    internal long InputLayoutCacheHits => Interlocked.Read(ref _inputLayoutCacheHits);
+    internal long StateObjectsCreated => Interlocked.Read(ref _stateObjectsCreated);
+    internal long StateObjectCacheHits => Interlocked.Read(ref _stateObjectCacheHits);
 
+    private static int NormalizeFloatBits(float value) =>
+        value == 0f ? 0 : float.IsNaN(value) ? 0x7FC00000 : BitConverter.SingleToInt32Bits(value);
 
-    private readonly record struct ShaderCacheKey(ShaderPreviewProgramKind Kind, int ByteLength, ulong HashA, ulong HashB);
-    private readonly record struct InputLayoutCacheKey(int BytecodeLength, ulong VsHashA, ulong VsHashB, int AttributeCount, ulong AttrHashA, ulong AttrHashB);
+    private readonly record struct ShaderCacheKey(ShaderPreviewProgramKind Kind, int ByteLength, ShaderContentDigest BytecodeDigest);
+    private readonly record struct InputLayoutCacheKey(int BytecodeLength, ShaderContentDigest VsDigest, int AttributeCount, ShaderContentDigest AttributesDigest);
+
+    private readonly record struct BlendTargetKey(
+        int Enabled,
+        int Source,
+        int Destination,
+        int Operation,
+        int SourceAlpha,
+        int DestinationAlpha,
+        int AlphaOperation,
+        byte ColorMask)
+    {
+        internal static BlendTargetKey FromNative(in BlendTarget target) =>
+            new(target.Enabled, target.Source, target.Destination, target.Operation,
+                target.SourceAlpha, target.DestinationAlpha, target.AlphaOperation, target.ColorMask);
+    }
+
+    private readonly record struct BlendStateKey(
+        int AlphaToCoverage,
+        int IndependentBlend,
+        BlendTargetKey Target0,
+        BlendTargetKey Target1,
+        BlendTargetKey Target2,
+        BlendTargetKey Target3,
+        BlendTargetKey Target4,
+        BlendTargetKey Target5,
+        BlendTargetKey Target6,
+        BlendTargetKey Target7)
+    {
+        internal static BlendStateKey FromNative(BlendDesc* desc)
+        {
+            if (desc->IndependentBlend == 0)
+            {
+                return new BlendStateKey(
+                    desc->AlphaToCoverage,
+                    0,
+                    BlendTargetKey.FromNative(in desc->Target),
+                    default, default, default, default, default, default, default);
+            }
+
+            BlendTarget* first = &desc->Target;
+            return new BlendStateKey(
+                desc->AlphaToCoverage,
+                1,
+                BlendTargetKey.FromNative(in first[0]),
+                BlendTargetKey.FromNative(in first[1]),
+                BlendTargetKey.FromNative(in first[2]),
+                BlendTargetKey.FromNative(in first[3]),
+                BlendTargetKey.FromNative(in first[4]),
+                BlendTargetKey.FromNative(in first[5]),
+                BlendTargetKey.FromNative(in first[6]),
+                BlendTargetKey.FromNative(in first[7]));
+        }
+    }
+
+    private readonly record struct DepthStencilStateKey(
+        int Enable,
+        int WriteMask,
+        int Function,
+        int StencilEnable,
+        byte StencilReadMask,
+        byte StencilWriteMask,
+        int FrontFail,
+        int FrontDepthFail,
+        int FrontPass,
+        int FrontFunction,
+        int BackFail,
+        int BackDepthFail,
+        int BackPass,
+        int BackFunction)
+    {
+        internal static DepthStencilStateKey FromNative(in DepthDesc desc) =>
+            new(desc.Enable, desc.WriteMask, desc.Function, desc.StencilEnable,
+                desc.StencilReadMask, desc.StencilWriteMask,
+                desc.Front.Fail, desc.Front.DepthFail, desc.Front.Pass, desc.Front.Function,
+                desc.Back.Fail, desc.Back.DepthFail, desc.Back.Pass, desc.Back.Function);
+    }
+
+    private readonly record struct RasterizerStateKey(
+        int FillMode,
+        int CullMode,
+        int FrontCounterClockwise,
+        int DepthBias,
+        int DepthBiasClampBits,
+        int SlopeScaledDepthBiasBits,
+        int DepthClipEnable,
+        int ScissorEnable,
+        int MultisampleEnable,
+        int AntialiasedLineEnable)
+    {
+        internal static RasterizerStateKey FromNative(in RasterizerDesc desc) =>
+            new(desc.FillMode, desc.CullMode, desc.FrontCounterClockwise, desc.DepthBias,
+                NormalizeFloatBits(desc.DepthBiasClamp), NormalizeFloatBits(desc.SlopeScaledDepthBias),
+                desc.DepthClipEnable, desc.ScissorEnable, desc.MultisampleEnable, desc.AntialiasedLineEnable);
+    }
+
+    private readonly record struct SamplerStateKey(
+        uint Filter,
+        uint AddressU,
+        uint AddressV,
+        uint AddressW,
+        int LodBiasBits,
+        uint MaxAnisotropy,
+        uint Comparison,
+        int Border0Bits,
+        int Border1Bits,
+        int Border2Bits,
+        int Border3Bits,
+        int MinLodBits,
+        int MaxLodBits)
+    {
+        internal static SamplerStateKey FromNative(SamplerDesc* desc) =>
+            new(desc->Filter, desc->AddressU, desc->AddressV, desc->AddressW,
+                NormalizeFloatBits(desc->LodBias), desc->MaxAnisotropy, desc->Comparison,
+                NormalizeFloatBits(desc->BorderColor[0]),
+                NormalizeFloatBits(desc->BorderColor[1]),
+                NormalizeFloatBits(desc->BorderColor[2]),
+                NormalizeFloatBits(desc->BorderColor[3]),
+                NormalizeFloatBits(desc->MinLod),
+                NormalizeFloatBits(desc->MaxLod));
+    }
 
     private readonly record struct GraphicsPipelineResource(nint Layout, nint Vertex, nint Pixel, nint Geometry,
         nint Hull, nint Domain, nint Blend, nint Depth, nint Rasterizer);
