@@ -201,6 +201,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_R16F = 0x822D;
     internal const uint GL_R32F = 0x822E;
     internal const uint GL_RG16F = 0x822F;
+    internal const uint GL_R8UI = 0x8232;
     internal const uint GL_R32UI = 0x8236;
     internal const uint GL_RGB565 = 0x8D62;
     internal const uint GL_RGBA4 = 0x8056;
@@ -302,14 +303,21 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_READ_ONLY = 0x88B8;
     internal const uint GL_WRITE_ONLY = 0x88B9;
     internal const uint GL_READ_WRITE = 0x88BA;
+    internal const uint GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT = 0x00000001;
+    internal const uint GL_ELEMENT_ARRAY_BARRIER_BIT = 0x00000002;
+    internal const uint GL_UNIFORM_BARRIER_BIT = 0x00000004;
     internal const uint GL_TEXTURE_FETCH_BARRIER_BIT = 0x00000008;
     internal const uint GL_SHADER_IMAGE_ACCESS_BARRIER_BIT = 0x00000020;
+    internal const uint GL_COMMAND_BARRIER_BIT = 0x00000040;
     internal const uint GL_TEXTURE_UPDATE_BARRIER_BIT = 0x00000100;
     internal const uint GL_BUFFER_UPDATE_BARRIER_BIT = 0x00000200;
     internal const uint GL_FRAMEBUFFER_BARRIER_BIT = 0x00000400;
     internal const uint GL_ATOMIC_COUNTER_BARRIER_BIT = 0x00001000;
     internal const uint GL_SHADER_STORAGE_BARRIER_BIT = 0x00002000;
     internal const uint GL_ALL_BARRIER_BITS = 0xFFFFFFFFu;
+    internal const uint GL_QUERY_RESULT = 0x8866;
+    internal const uint GL_QUERY_RESULT_AVAILABLE = 0x8867;
+    internal const uint GL_TIMESTAMP = 0x8E28;
 
     // State & queries
     internal readonly delegate* unmanaged<uint> GetError;
@@ -344,6 +352,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<double, void> ClearDepth;
     internal readonly delegate* unmanaged<int, void> ClearStencil;
     internal readonly delegate* unmanaged<uint, void> Clear;
+    internal readonly delegate* unmanaged<uint, uint, uint, uint, void*, void> ClearBufferData;
     internal readonly delegate* unmanaged<uint, int, float*, void> ClearBufferfv;
     internal readonly delegate* unmanaged<uint, int, uint*, void> ClearBufferuiv;
     internal readonly delegate* unmanaged<uint, int, float, int, void> ClearBufferfi;
@@ -503,6 +512,7 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         ClearDepth = (delegate* unmanaged<double, void>)LoadRequired("glClearDepth");
         ClearStencil = (delegate* unmanaged<int, void>)LoadRequired("glClearStencil");
         Clear = (delegate* unmanaged<uint, void>)LoadRequired("glClear");
+        ClearBufferData = (delegate* unmanaged<uint, uint, uint, uint, void*, void>)LoadOptional("glClearBufferData");
         ClearBufferfv = (delegate* unmanaged<uint, int, float*, void>)LoadRequired("glClearBufferfv");
         ClearBufferuiv = (delegate* unmanaged<uint, int, uint*, void>)LoadRequired("glClearBufferuiv");
         ClearBufferfi = (delegate* unmanaged<uint, int, float, int, void>)LoadRequired("glClearBufferfi");

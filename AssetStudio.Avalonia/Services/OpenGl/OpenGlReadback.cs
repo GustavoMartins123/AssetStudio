@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
@@ -12,17 +13,57 @@ internal sealed unsafe class OpenGlReadback(
     internal const uint GL_ALREADY_SIGNALED = GlDispatchTable.GL_ALREADY_SIGNALED;
     internal const uint GL_TIMEOUT_EXPIRED = GlDispatchTable.GL_TIMEOUT_EXPIRED;
     internal const uint GL_CONDITION_SATISFIED = GlDispatchTable.GL_CONDITION_SATISFIED;
-    private uint _presentPackBuffer;
-    private nint _presentFence;
-    private long _presentBytes;
-    private long _presentCapacityBytes;
-    internal bool HasPendingPresentation => _presentFence != 0;
-    internal long ReservedBytes => _presentPackBuffer == 0 ? 0L : _presentCapacityBytes;
-    internal long LogicalBytes => _presentPackBuffer == 0 ? 0L : _presentBytes;
+    private const int PackRingSlotCount = 3;
+
+    private struct PackSlot
+    {
+        public uint Buffer;
+        public nint Fence;
+        public long Bytes;
+        public long CapacityBytes;
+    }
+
+    private readonly PackSlot[] _slots = new PackSlot[PackRingSlotCount];
+    private readonly Queue<int> _pendingQueue = new(PackRingSlotCount);
+    private int _nextWriteSlot;
+
+    internal bool HasPendingPresentation => _pendingQueue.Count > 0;
+
+    internal long ReservedBytes
+    {
+        get
+        {
+            long total = 0L;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                if (_slots[i].Buffer != 0)
+                {
+                    total = OpenGlMemoryMath.SaturatingAdd(total, _slots[i].CapacityBytes);
+                }
+            }
+            return total;
+        }
+    }
+
+    internal long LogicalBytes
+    {
+        get
+        {
+            long total = 0L;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                if (_slots[i].Buffer != 0)
+                {
+                    total = OpenGlMemoryMath.SaturatingAdd(total, _slots[i].Bytes);
+                }
+            }
+            return total;
+        }
+    }
 
     internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height)
     {
-        if (HasPendingPresentation)
+        if (_pendingQueue.Count >= PackRingSlotCount)
         {
             return false;
         }
@@ -39,18 +80,26 @@ internal sealed unsafe class OpenGlReadback(
         }
 
         long maxReusableCapacity = OpenGlMemoryMath.SaturatingAdd(bytes, bytes);
-        bool needsAlloc = _presentPackBuffer == 0 || bytes > _presentCapacityBytes || _presentCapacityBytes > maxReusableCapacity;
+        int slotIndex = SelectIdleSlot(bytes, maxReusableCapacity);
+        if (slotIndex < 0)
+        {
+            return false;
+        }
+
+        bool needsAlloc = _slots[slotIndex].Buffer == 0
+            || bytes > _slots[slotIndex].CapacityBytes
+            || _slots[slotIndex].CapacityBytes > maxReusableCapacity;
         if (needsAlloc)
         {
             try
             {
                 resources.ExecuteWithOomRecovery(bytes, () =>
                 {
-                    if (_presentPackBuffer == 0)
+                    if (_slots[slotIndex].Buffer == 0)
                     {
-                        _presentPackBuffer = _gl.GenBuffer();
+                        _slots[slotIndex].Buffer = _gl.GenBuffer();
                     }
-                    _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
+                    _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _slots[slotIndex].Buffer);
                     try
                     {
                         _gl.BufferData(GL_PIXEL_PACK_BUFFER, (nint)bytes, null, GL_STREAM_READ);
@@ -61,23 +110,24 @@ internal sealed unsafe class OpenGlReadback(
                     }
                     _gl.CheckError("Allocate presentation PBO", bytes);
                 });
-                _presentCapacityBytes = bytes;
+                _slots[slotIndex].CapacityBytes = bytes;
             }
             catch
             {
-                if (_presentPackBuffer != 0)
+                if (_slots[slotIndex].Buffer != 0)
                 {
-                    _gl.DeleteBuffer(_presentPackBuffer);
-                    _presentPackBuffer = 0;
+                    _gl.DeleteBuffer(_slots[slotIndex].Buffer);
+                    _slots[slotIndex].Buffer = 0;
                 }
-                _presentBytes = 0L;
-                _presentCapacityBytes = 0L;
+                _slots[slotIndex].Bytes = 0L;
+                _slots[slotIndex].CapacityBytes = 0L;
                 throw;
             }
         }
-        _presentBytes = bytes;
+        ref var slot = ref _slots[slotIndex];
+        slot.Bytes = bytes;
 
-        _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
+        _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, slot.Buffer);
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
         try
         {
@@ -88,11 +138,14 @@ internal sealed unsafe class OpenGlReadback(
             _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
             _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, null);
             _gl.CheckError("Queue scene pixels into PBO", bytes);
-            _presentFence = _gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            if (_presentFence == 0)
+            nint fence = _gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (fence == 0)
             {
                 return false;
             }
+            slot.Fence = fence;
+            _pendingQueue.Enqueue(slotIndex);
+            _nextWriteSlot = (slotIndex + 1) % PackRingSlotCount;
             _gl.Flush();
             return true;
         }
@@ -104,105 +157,145 @@ internal sealed unsafe class OpenGlReadback(
         }
     }
 
+    private int SelectIdleSlot(long bytes, long maxReusableCapacity)
+    {
+        for (int offset = 0; offset < PackRingSlotCount; offset++)
+        {
+            int idx = (_nextWriteSlot + offset) % PackRingSlotCount;
+            ref readonly var candidate = ref _slots[idx];
+            if (candidate.Fence == 0 && candidate.Buffer != 0
+                && bytes <= candidate.CapacityBytes && candidate.CapacityBytes <= maxReusableCapacity)
+            {
+                return idx;
+            }
+        }
+        for (int offset = 0; offset < PackRingSlotCount; offset++)
+        {
+            int idx = (_nextWriteSlot + offset) % PackRingSlotCount;
+            if (_slots[idx].Fence == 0)
+            {
+                return idx;
+            }
+        }
+        return -1;
+    }
+
     internal bool TryCompletePresentationReadbackInto(Span<byte> destination, ulong timeoutNanoseconds = 0)
     {
-        if (!HasPendingPresentation)
+        if (_pendingQueue.Count == 0)
         {
             return false;
         }
-        if (destination.Length < _presentBytes)
+        int slotIndex = _pendingQueue.Peek();
+        ref var slot = ref _slots[slotIndex];
+        if (destination.Length < slot.Bytes)
         {
-            throw new ArgumentException($"Presentation readback requires {_presentBytes} bytes.", nameof(destination));
+            throw new ArgumentException($"Presentation readback requires {slot.Bytes} bytes.", nameof(destination));
         }
         uint flags = timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
-        uint result = _gl.ClientWaitSync(_presentFence, flags, timeoutNanoseconds);
+        uint result = _gl.ClientWaitSync(slot.Fence, flags, timeoutNanoseconds);
         if (result == GL_TIMEOUT_EXPIRED)
         {
             return false;
         }
+        _pendingQueue.Dequeue();
         try
         {
             if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
             {
                 return false;
             }
-            ReadBoundPresentPboInto(destination);
+            ReadBoundPresentPboInto(slot.Buffer, slot.Bytes, destination);
             return true;
         }
         finally
         {
             _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            _gl.DeleteSync(_presentFence);
-            _presentFence = 0;
+            _gl.DeleteSync(slot.Fence);
+            slot.Fence = 0;
         }
     }
 
     internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0)
     {
-        if (!HasPendingPresentation)
+        if (_pendingQueue.Count == 0)
         {
             return null;
         }
+        int slotIndex = _pendingQueue.Peek();
+        ref var slot = ref _slots[slotIndex];
         uint flags = timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
-        uint result = _gl.ClientWaitSync(_presentFence, flags, timeoutNanoseconds);
+        uint result = _gl.ClientWaitSync(slot.Fence, flags, timeoutNanoseconds);
         if (result == GL_TIMEOUT_EXPIRED)
         {
             return null;
         }
+        _pendingQueue.Dequeue();
         try
         {
             if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
             {
                 return null;
             }
-            if (_presentBytes > Array.MaxLength)
+            if (slot.Bytes > Array.MaxLength)
             {
-                throw new OverflowException($"Presentation readback payload {_presentBytes} exceeds supported array size.");
+                throw new OverflowException($"Presentation readback payload {slot.Bytes} exceeds supported array size.");
             }
-            var pixels = GC.AllocateUninitializedArray<byte>((int)_presentBytes);
-            ReadBoundPresentPboInto(pixels);
+            var pixels = GC.AllocateUninitializedArray<byte>((int)slot.Bytes);
+            ReadBoundPresentPboInto(slot.Buffer, slot.Bytes, pixels);
             return pixels;
         }
         finally
         {
             _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            _gl.DeleteSync(_presentFence);
-            _presentFence = 0;
+            _gl.DeleteSync(slot.Fence);
+            slot.Fence = 0;
         }
     }
 
-    private void ReadBoundPresentPboInto(Span<byte> destination)
+    private void ReadBoundPresentPboInto(uint buffer, long bytes, Span<byte> destination)
     {
-        _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
+        _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
         fixed (byte* ptr = destination)
         {
-            _gl.GetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, (nint)_presentBytes, ptr);
+            _gl.GetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, (nint)bytes, ptr);
         }
-        _gl.CheckError("Read completed scene PBO", _presentBytes);
+        _gl.CheckError("Read completed scene PBO", bytes);
     }
 
     internal void CancelPendingPresentationReadback()
     {
-        if (_presentFence != 0)
+        while (_pendingQueue.Count > 0)
         {
-            _gl.DeleteSync(_presentFence);
-            _presentFence = 0;
+            int idx = _pendingQueue.Dequeue();
+            nint fence = _slots[idx].Fence;
+            if (fence != 0)
+            {
+                _gl.DeleteSync(fence);
+                _slots[idx].Fence = 0;
+            }
         }
     }
 
     internal long TrimReadback()
     {
-        if (HasPendingPresentation || _presentPackBuffer == 0)
+        long totalReclaimed = 0L;
+        for (int i = 0; i < _slots.Length; i++)
         {
-            return 0L;
+            ref var slot = ref _slots[i];
+            if (slot.Fence != 0 || slot.Buffer == 0)
+            {
+                continue;
+            }
+            uint pbo = slot.Buffer;
+            long reclaimed = slot.CapacityBytes;
+            slot.Buffer = 0;
+            slot.Bytes = 0L;
+            slot.CapacityBytes = 0L;
+            resources.DeferRawBuffer(pbo, reclaimed);
+            totalReclaimed = OpenGlMemoryMath.SaturatingAdd(totalReclaimed, reclaimed);
         }
-        uint pbo = _presentPackBuffer;
-        long reclaimed = _presentCapacityBytes;
-        _presentPackBuffer = 0;
-        _presentBytes = 0L;
-        _presentCapacityBytes = 0L;
-        resources.DeferRawBuffer(pbo, reclaimed);
-        return reclaimed;
+        return totalReclaimed;
     }
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
@@ -306,10 +399,17 @@ internal sealed unsafe class OpenGlReadback(
     public void Dispose()
     {
         CancelPendingPresentationReadback();
-        if (_presentPackBuffer == 0) return;
-        _gl.DeleteBuffer(_presentPackBuffer);
-        _presentPackBuffer = 0;
-        _presentBytes = 0L;
-        _presentCapacityBytes = 0L;
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            ref var slot = ref _slots[i];
+            if (slot.Buffer != 0)
+            {
+                _gl.DeleteBuffer(slot.Buffer);
+                slot.Buffer = 0;
+            }
+            slot.Bytes = 0L;
+            slot.CapacityBytes = 0L;
+        }
+        _nextWriteSlot = 0;
     }
 }

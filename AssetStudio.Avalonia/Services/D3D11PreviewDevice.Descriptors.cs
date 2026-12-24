@@ -161,7 +161,6 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 if (view != 0)
                 {
                     boundAny = true;
-                    UnbindConflictingWriteOutputsForSrv(res, mip);
                 }
             }
             views[i] = view;
@@ -184,7 +183,13 @@ internal sealed unsafe partial class D3D11PreviewDevice
             for (int i = 0; i < textures.Length; i++)
             {
                 nint view = views[i];
-                _boundSrvs[baseCacheIdx + i] = view != 0 ? new BoundSrvSlot(view, resources[i], mips[i], kinds[i], sampleCmps[i]) : default;
+                int idx = baseCacheIdx + i;
+                bool slotChanged = _boundSrvs[idx].View != view;
+                if (slotChanged && view != 0)
+                {
+                    UnbindConflictingWriteOutputsForSrv(resources[i], mips[i]);
+                }
+                _boundSrvs[idx] = view != 0 ? new BoundSrvSlot(view, resources[i], mips[i], kinds[i], sampleCmps[i]) : default;
                 ulong bit = 1UL << (startSlot + i);
                 if (view != 0)
                 {
@@ -199,6 +204,16 @@ internal sealed unsafe partial class D3D11PreviewDevice
             if (boundAny)
             {
                 MarkSrvValidationDirty(stage);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < textures.Length; i++)
+            {
+                if (views[i] != 0)
+                {
+                    UnbindConflictingWriteOutputsForSrv(resources[i], mips[i]);
+                }
             }
         }
         int method = GetShaderResourceMethodSlot(stage);
@@ -360,10 +375,6 @@ internal sealed unsafe partial class D3D11PreviewDevice
     private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view, nint resource, int mipLevel,
         D3D11SrvKind kind, bool supportsSampleCmp)
     {
-        if (view != 0)
-        {
-            UnbindConflictingWriteOutputsForSrv(resource, mipLevel);
-        }
         int stageIndex = (int)stage;
         if ((uint)stageIndex < StageCount && (uint)slot < ShaderResourceSlots)
         {
@@ -371,6 +382,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
             if (_boundSrvs[cacheIndex].View == view)
             {
                 return;
+            }
+            if (view != 0)
+            {
+                UnbindConflictingWriteOutputsForSrv(resource, mipLevel);
             }
             _boundSrvs[cacheIndex] = view != 0 ? new BoundSrvSlot(view, resource, mipLevel, kind, supportsSampleCmp) : default;
             ulong bit = 1UL << slot;
@@ -383,6 +398,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
             {
                 _boundSrvStageMask[stageIndex] &= ~bit;
             }
+        }
+        else if (view != 0)
+        {
+            UnbindConflictingWriteOutputsForSrv(resource, mipLevel);
         }
         Bind(view, slot, GetShaderResourceMethodSlot(stage));
         _shadowStats.SetShaderResourceCalls++;

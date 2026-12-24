@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
@@ -42,6 +43,8 @@ internal sealed class SceneFrameReadback(IShaderPreviewDevice device)
                 dx11.ReleaseReadback();
             else if (_device is VulkanPreviewDevice vulkan)
                 vulkan.ReleaseReadback();
+            else if (_device is OpenGlPreviewDevice gl)
+                gl.TrimReadback();
             Clear();
         }
         _readbackWidth = readback ? width : 0;

@@ -42,8 +42,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice
         ulong handle = sampler == null
             ? _gl.GetTextureHandleARB(texture.GlTexture)
             : _gl.GetTextureSamplerHandleARB(texture.GlTexture, sampler.GlSampler);
-        _gl.CheckError("Get bindless texture handle");
-        if (handle == 0) throw new InvalidOperationException("OpenGL returned an invalid bindless texture handle.");
+        if (handle == 0)
+        {
+            _gl.CheckError("Get bindless texture handle");
+            throw new InvalidOperationException("OpenGL returned an invalid bindless texture handle.");
+        }
         long estimatedBytes = OpenGlResourceTable.EstimateTextureStorageBytes(texture);
         _resources.ExecuteWithOomRecovery(estimatedBytes, () =>
         {
@@ -52,7 +55,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice
                 throw new InvalidOperationException("Bindless texture or sampler was evicted during out-of-memory recovery.");
             }
             _gl.MakeTextureHandleResidentARB(handle);
+#if DEBUG
             _gl.CheckError("Make bindless texture resident", estimatedBytes);
+#endif
         });
         if (!_resources.IsTextureLive(textureHandle, texture) || !_resources.IsSamplerLive(samplerHandle, sampler))
         {

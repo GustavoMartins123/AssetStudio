@@ -57,6 +57,12 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
     public GpuFrameProfiler? Profiler { get; set; }
     internal Func<long, long>? OomEvictionCallback { get; set; }
     internal Func<long>? TrimReadbackCallback { get; set; }
+    internal Action<uint>? GlTextureInvalidatedCallback { get; set; }
+    internal Action<uint>? GlBufferInvalidatedCallback { get; set; }
+    internal Action<uint>? GlSamplerInvalidatedCallback { get; set; }
+    internal Action<uint>? GlVaoInvalidatedCallback { get; set; }
+    internal Action<uint>? GlProgramInvalidatedCallback { get; set; }
+    internal Action? GlActiveTextureInvalidatedCallback { get; set; }
 
     public int NextId() => _nextHandleId++;
 
@@ -606,6 +612,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
     internal GlBufferResource? DestroyBuffer(GpuBufferHandle handle)
     {
         GlBufferResource? resource;
+        uint invalidatedTbo = 0;
+        uint invalidatedBuf = 0;
         lock (_metaLock)
         {
             if (_disposed || !_buffers.Remove(handle.Id, out resource))
@@ -614,10 +622,12 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             if (resource.TboTexture != 0)
             {
+                invalidatedTbo = resource.TboTexture;
                 _pendingRawTextures.Add(resource.TboTexture);
             }
             if (resource.GlBuffer != 0)
             {
+                invalidatedBuf = resource.GlBuffer;
                 long trackedBytes = Math.Max(resource.ByteSize, resource.AllocatedCapacityBytes);
                 bool canPool = resource.Mutable && resource.TboTexture == 0 && resource.AllocatedCapacityBytes > 0L;
                 if (canPool)
@@ -633,12 +643,16 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, trackedBytes);
             }
         }
+        if (invalidatedTbo != 0) GlTextureInvalidatedCallback?.Invoke(invalidatedTbo);
+        if (invalidatedBuf != 0) GlBufferInvalidatedCallback?.Invoke(invalidatedBuf);
         return resource;
     }
 
     internal GlGraphicsPipelineResource? DestroyGraphicsPipeline(GpuGraphicsPipelineHandle handle)
     {
         GlGraphicsPipelineResource? pipeline;
+        uint invalidatedVao = 0;
+        uint invalidatedProgram = 0;
         lock (_metaLock)
         {
             if (_disposed || !_graphicsPipelines.Remove(handle.Id, out pipeline))
@@ -647,21 +661,26 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             if (pipeline.Vao != 0)
             {
+                invalidatedVao = pipeline.Vao;
                 _pendingVertexArrays.Add(pipeline.Vao);
             }
             if (pipeline.Program != 0)
             {
+                invalidatedProgram = pipeline.Program;
                 _pendingPrograms.Add(pipeline.Program);
                 _pendingTrackedBytes = OpenGlMemoryMath.SaturatingAdd(_pendingTrackedBytes, Math.Max(0L, pipeline.ProgramBytes));
                 _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, Math.Max(0L, pipeline.ProgramBytes));
             }
         }
+        if (invalidatedVao != 0) GlVaoInvalidatedCallback?.Invoke(invalidatedVao);
+        if (invalidatedProgram != 0) GlProgramInvalidatedCallback?.Invoke(invalidatedProgram);
         return pipeline;
     }
 
     internal GlComputePipelineResource? DestroyComputePipeline(GpuComputePipelineHandle handle)
     {
         GlComputePipelineResource? pipeline;
+        List<uint>? invalidatedPrograms = null;
         lock (_metaLock)
         {
             if (_disposed || !_computePipelines.Remove(handle.Id, out pipeline))
@@ -672,6 +691,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             {
                 if (variant.Program != 0)
                 {
+                    (invalidatedPrograms ??= []).Add(variant.Program);
                     _pendingPrograms.Add(variant.Program);
                     _pendingTrackedBytes = OpenGlMemoryMath.SaturatingAdd(_pendingTrackedBytes, Math.Max(0L, variant.ProgramBytes));
                     _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, Math.Max(0L, variant.ProgramBytes));
@@ -679,6 +699,13 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             pipeline.CompiledVariants.Clear();
             pipeline.LastVariant = null;
+        }
+        if (invalidatedPrograms != null && GlProgramInvalidatedCallback != null)
+        {
+            for (int i = 0; i < invalidatedPrograms.Count; i++)
+            {
+                GlProgramInvalidatedCallback(invalidatedPrograms[i]);
+            }
         }
         return pipeline;
     }
@@ -689,6 +716,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         {
             return;
         }
+        uint invalidatedMirror = 0;
+        uint invalidatedTexture = 0;
         lock (_metaLock)
         {
             if (_disposed || !_textures.Remove(handle.Id, out var resource))
@@ -698,6 +727,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             QueueTextureBindlessHandlesLocked(resource);
             if (resource.ShadowDepthMirror != 0)
             {
+                invalidatedMirror = resource.ShadowDepthMirror;
                 _pendingRawTextures.Add(resource.ShadowDepthMirror);
                 long mirrorBytes = resource.ShadowDepthMirrorBytes > 0L
                     ? resource.ShadowDepthMirrorBytes
@@ -707,6 +737,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             if (resource.GlTexture != 0)
             {
+                invalidatedTexture = resource.GlTexture;
                 long texBytes = resource.IsLayerView ? 0L : EstimateTextureStorageBytes(resource);
                 bool canPool = !resource.IsLayerView && IsPoolableTextureDesc(resource.Desc) && texBytes > 0L;
                 if (canPool)
@@ -722,6 +753,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                 _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, texBytes);
             }
         }
+        if (invalidatedMirror != 0) GlTextureInvalidatedCallback?.Invoke(invalidatedMirror);
+        if (invalidatedTexture != 0) GlTextureInvalidatedCallback?.Invoke(invalidatedTexture);
     }
 
     public void DestroySampler(GpuSamplerHandle handle)
@@ -730,6 +763,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         {
             return;
         }
+        uint invalidatedSampler = 0;
         lock (_metaLock)
         {
             if (_disposed || !_samplers.Remove(handle.Id, out var resource))
@@ -738,14 +772,18 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             if (resource.GlSampler != 0)
             {
+                invalidatedSampler = resource.GlSampler;
                 QueueSamplerBindlessHandlesLocked(handle.Id, resource);
                 _pendingSamplers.Add(resource.GlSampler);
             }
         }
+        if (invalidatedSampler != 0) GlSamplerInvalidatedCallback?.Invoke(invalidatedSampler);
     }
 
     internal void DestroyComputeBuffer(GpuComputeBufferHandle handle)
     {
+        uint invalidatedTbo = 0;
+        uint invalidatedBuf = 0;
         lock (_metaLock)
         {
             if (_disposed || !_computeBuffers.Remove(handle.Id, out var resource))
@@ -754,19 +792,25 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             if (resource.TboTexture != 0)
             {
+                invalidatedTbo = resource.TboTexture;
                 _pendingRawTextures.Add(resource.TboTexture);
             }
             if (resource.GlBuffer != 0)
             {
+                invalidatedBuf = resource.GlBuffer;
                 _pendingRawBuffers.Add(resource.GlBuffer);
                 _pendingTrackedBytes = OpenGlMemoryMath.SaturatingAdd(_pendingTrackedBytes, Math.Max(0L, resource.ByteSize));
                 _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, Math.Max(0L, resource.ByteSize));
             }
         }
+        if (invalidatedTbo != 0) GlTextureInvalidatedCallback?.Invoke(invalidatedTbo);
+        if (invalidatedBuf != 0) GlBufferInvalidatedCallback?.Invoke(invalidatedBuf);
     }
 
     internal void DestroyAppendBuffer(GpuAppendBufferHandle handle)
     {
+        uint invalidatedCounter = 0;
+        uint invalidatedData = 0;
         lock (_metaLock)
         {
             if (_disposed || !_appendBuffers.Remove(handle.Id, out var resource))
@@ -775,16 +819,20 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
             if (resource.CounterBuffer != 0)
             {
+                invalidatedCounter = resource.CounterBuffer;
                 _pendingRawBuffers.Add(resource.CounterBuffer);
             }
             if (resource.DataBuffer != 0)
             {
+                invalidatedData = resource.DataBuffer;
                 _pendingRawBuffers.Add(resource.DataBuffer);
             }
             long total = Math.Max(0L, resource.TotalByteSize);
             _pendingTrackedBytes = OpenGlMemoryMath.SaturatingAdd(_pendingTrackedBytes, total);
             _deferredRetirementBytes = OpenGlMemoryMath.SaturatingAdd(_deferredRetirementBytes, total);
         }
+        if (invalidatedCounter != 0) GlBufferInvalidatedCallback?.Invoke(invalidatedCounter);
+        if (invalidatedData != 0) GlBufferInvalidatedCallback?.Invoke(invalidatedData);
     }
 
     internal bool IsTextureLive(GpuTextureHandle handle, GlTextureResource expected)
@@ -1190,6 +1238,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         }
 
         long reclaimed = 0L;
+        bool touchedTboUnit = false;
         foreach (var buffer in candidates)
         {
             long targetCapacity = aggressive
@@ -1236,6 +1285,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
 
                 if (tboTexture != 0)
                 {
+                    touchedTboUnit = true;
                     _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, tboTexture);
                     _gl.TexBuffer(GlDispatchTable.GL_TEXTURE_BUFFER, GlDispatchTable.GL_R32UI, replacement);
                     tboReattached = true;
@@ -1252,6 +1302,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
                     buffer.PeakRecentUsedBytes = copyBytes;
                 }
                 replacement = 0;
+                GlBufferInvalidatedCallback?.Invoke(oldBuffer);
 
                 if (aggressive)
                 {
@@ -1292,6 +1343,10 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
             }
         }
 
+        if (touchedTboUnit)
+        {
+            GlActiveTextureInvalidatedCallback?.Invoke();
+        }
         return reclaimed;
     }
 

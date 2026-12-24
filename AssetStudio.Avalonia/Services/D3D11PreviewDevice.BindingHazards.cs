@@ -207,6 +207,10 @@ internal sealed unsafe partial class D3D11PreviewDevice
         }
         if (_boundCsUavMask != 0)
         {
+            nint* nulls = stackalloc nint[CsUavSlots];
+            int clearedNulls = 0;
+            int runStart = -1;
+            int runEnd = -1;
             ulong uavMask = _boundCsUavMask;
             while (uavMask != 0)
             {
@@ -214,14 +218,43 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 uavMask &= uavMask - 1;
                 if (_boundCsUavResources[slot] == resource && SubresourcesConflict(_boundCsUavMips[slot], srvMip))
                 {
-                    nint nullUav = 0;
-                    ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
-                        _context, (uint)slot, 1, &nullUav, null);
                     _boundCsUavs[slot] = 0;
                     _boundCsUavResources[slot] = 0;
                     _boundCsUavMips[slot] = -1;
                     _boundCsUavMask &= ~(1UL << slot);
+                    if (runStart < 0)
+                    {
+                        runStart = slot;
+                        runEnd = slot;
+                    }
+                    else if (slot == runEnd + 1)
+                    {
+                        runEnd = slot;
+                    }
+                    else
+                    {
+                        int count = runEnd - runStart + 1;
+                        if (count > clearedNulls)
+                        {
+                            new Span<nint>(nulls + clearedNulls, count - clearedNulls).Clear();
+                            clearedNulls = count;
+                        }
+                        ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
+                            _context, (uint)runStart, (uint)count, nulls, null);
+                        runStart = slot;
+                        runEnd = slot;
+                    }
                 }
+            }
+            if (runStart >= 0)
+            {
+                int count = runEnd - runStart + 1;
+                if (count > clearedNulls)
+                {
+                    new Span<nint>(nulls + clearedNulls, count - clearedNulls).Clear();
+                }
+                ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
+                    _context, (uint)runStart, (uint)count, nulls, null);
             }
         }
         if (_hasBoundOmAppendUav && _boundOmAppendResource == resource)

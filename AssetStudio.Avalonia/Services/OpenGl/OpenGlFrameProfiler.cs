@@ -1,6 +1,5 @@
 using System;
-using static AssetStudio.Avalonia.Services.OpenGl.OpenGlReadback;
-using System.Diagnostics;
+using System.Collections.Generic;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
@@ -11,20 +10,34 @@ internal sealed unsafe partial class OpenGlPreviewDevice
 
     private sealed class OpenGlFrameProfiler : GpuFrameProfiler
     {
-        private const uint Timestamp = 0x8E28, QueryResult = 0x8866;
+        private const int TimestampCount = 5;
+        private const int QueryRingSize = 4;
+
+        private readonly OpenGlPreviewDevice _owner;
         private readonly GlDispatchTable _api;
-        private const int BeforeFence = 5;
-        private readonly uint[] _queries = new uint[6];
+        private readonly uint[] _allQueries = new uint[QueryRingSize * TimestampCount];
+        private readonly bool[] _slotPending = new bool[QueryRingSize];
+        private readonly Queue<int> _pendingOrder = new(QueryRingSize);
+        private readonly double[] _lastCompletedTimes = new double[TimestampCount];
+        private int _nextSlot;
+        private int _activeSlot = -1;
+        private bool _disposed;
 
         public OpenGlFrameProfiler(OpenGlPreviewDevice device) : base(device)
         {
+            _owner = device;
             _api = device._gl;
             if (_api.GenQueries == null || _api.DeleteQueries == null || _api.QueryCounter == null ||
                 _api.GetQueryObjectui64v == null)
+            {
                 throw new NotSupportedException("OpenGL timestamp queries are unavailable.");
+            }
             try
             {
-                fixed (uint* ids = _queries) _api.GenQueries(_queries.Length, ids);
+                fixed (uint* ids = _allQueries)
+                {
+                    _api.GenQueries(_allQueries.Length, ids);
+                }
                 _api.CheckError("Create GPU timestamp queries");
             }
             catch
@@ -36,49 +49,139 @@ internal sealed unsafe partial class OpenGlPreviewDevice
 
         protected override void WriteTimestamp(int index)
         {
-            if (index == 3)
+            ObjectDisposedException.ThrowIf(_owner.IsDisposed || _disposed, this);
+            if (index == 0)
             {
-                // Direct glReadPixels includes any outstanding drawing. Isolate it only when profiling.
-                _api.QueryCounter(_queries[BeforeFence], Timestamp);
-                nint fence = _api.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                if (fence == 0) throw new InvalidOperationException("OpenGL could not create a readback fence.");
-                try
+                PollCompletedSlots();
+                int chosen = FindIdleSlot();
+                _activeSlot = chosen;
+                if (chosen < 0)
                 {
-                    long start = Stopwatch.GetTimestamp();
-                    uint status = _api.ClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 5_000_000_000);
-                    WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                    if (status == GL_TIMEOUT_EXPIRED) throw new TimeoutException("OpenGL readback fence timed out.");
-                    if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
-                        throw new InvalidOperationException("OpenGL readback fence failed.");
+                    return;
                 }
-                finally
+                _nextSlot = (chosen + 1) % QueryRingSize;
+            }
+            else if (_activeSlot < 0)
+            {
+                return;
+            }
+
+            uint queryId = _allQueries[_activeSlot * TimestampCount + index];
+            _api.QueryCounter(queryId, GlDispatchTable.GL_TIMESTAMP);
+            if (index == TimestampCount - 1)
+            {
+                _slotPending[_activeSlot] = true;
+                _pendingOrder.Enqueue(_activeSlot);
+                _activeSlot = -1;
+            }
+        }
+
+        private int FindIdleSlot()
+        {
+            for (int offset = 0; offset < QueryRingSize; offset++)
+            {
+                int candidate = (_nextSlot + offset) % QueryRingSize;
+                if (!_slotPending[candidate])
                 {
-                    _api.DeleteSync(fence);
+                    return candidate;
                 }
             }
-            _api.QueryCounter(_queries[index], Timestamp);
+            return -1;
+        }
+
+        private void PollCompletedSlots()
+        {
+            if (_owner.IsDisposed || _disposed)
+            {
+                return;
+            }
+            Span<ulong> raw = stackalloc ulong[TimestampCount];
+            Span<double> sample = stackalloc double[TimestampCount];
+            while (_pendingOrder.Count > 0)
+            {
+                int slotIndex = _pendingOrder.Peek();
+                int baseOffset = slotIndex * TimestampCount;
+                bool allAvailable = true;
+                for (int i = 0; i < TimestampCount; i++)
+                {
+                    ulong available = 0;
+                    _api.GetQueryObjectui64v(_allQueries[baseOffset + i], GlDispatchTable.GL_QUERY_RESULT_AVAILABLE, &available);
+                    if (available == 0)
+                    {
+                        allAvailable = false;
+                        break;
+                    }
+                }
+                if (!allAvailable)
+                {
+                    break;
+                }
+
+                for (int i = 0; i < TimestampCount; i++)
+                {
+                    ulong value = 0;
+                    _api.GetQueryObjectui64v(_allQueries[baseOffset + i], GlDispatchTable.GL_QUERY_RESULT, &value);
+                    raw[i] = value;
+                }
+
+                _pendingOrder.Dequeue();
+                _slotPending[slotIndex] = false;
+
+                ulong first = raw[0];
+                sample[0] = 0d;
+                bool valid = true;
+                for (int i = 1; i < TimestampCount; i++)
+                {
+                    if (raw[i] < first)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    double ms = unchecked(raw[i] - first) / 1_000_000.0;
+                    if (!double.IsFinite(ms) || ms < sample[i - 1])
+                    {
+                        valid = false;
+                        break;
+                    }
+                    sample[i] = ms;
+                }
+                if (valid)
+                {
+                    sample.CopyTo(_lastCompletedTimes);
+                }
+            }
         }
 
         protected override void ReadTimestamps(Span<double> milliseconds)
         {
-            Span<ulong> times = stackalloc ulong[_queries.Length];
-            for (int i = 0; i < _queries.Length; i++)
-            {
-                ulong value = 0;
-                _api.GetQueryObjectui64v(_queries[i], QueryResult, &value);
-                times[i] = value;
-            }
-            _api.CheckError("Read GPU timestamps");
-            for (int i = 0; i < 3; i++)
-                milliseconds[i] = checked(times[i] - times[0]) / 1_000_000.0;
-            // Exclude the idle interval between fence completion and the next CPU submission.
-            milliseconds[3] = checked(times[BeforeFence] - times[0]) / 1_000_000.0;
-            milliseconds[4] = milliseconds[3] + checked(times[4] - times[3]) / 1_000_000.0;
+            ObjectDisposedException.ThrowIf(_owner.IsDisposed || _disposed, this);
+            PollCompletedSlots();
+            _lastCompletedTimes.AsSpan().CopyTo(milliseconds);
+        }
+
+        public override void Cancel()
+        {
+            _activeSlot = -1;
         }
 
         public override void Dispose()
         {
-            fixed (uint* ids = _queries) _api.DeleteQueries(_queries.Length, ids);
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            _activeSlot = -1;
+            _pendingOrder.Clear();
+            Array.Clear(_slotPending);
+            if (!_owner.IsDisposed && _api.DeleteQueries != null)
+            {
+                fixed (uint* ids = _allQueries)
+                {
+                    _api.DeleteQueries(_allQueries.Length, ids);
+                }
+            }
+            Array.Clear(_allQueries);
         }
     }
 }

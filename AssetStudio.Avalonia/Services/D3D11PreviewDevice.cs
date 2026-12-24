@@ -355,6 +355,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             _stagingTextures.Clear();
             _activeReadbackPinnedStaging = 0;
             _activeReadbackPinnedSecond = 0;
+            CancelPendingReadback();
             _shaderCache.Clear();
             _shaderSrvSignatures.Clear();
             _formatSampleCmpSupport.Clear();

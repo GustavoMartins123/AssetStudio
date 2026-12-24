@@ -137,14 +137,15 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             var append = GetAppendBuffer(pass.AppendTarget);
             nint appendView = append.AppendView;
+            int targetRtvCount = colorCount > 0 ? 1 : 0;
             uint resetCount = 0;
             ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
                 _context, 1, &surface, depth, 1, 1, &appendView, &resetCount);
             _shadowStats.OmSetRenderTargetsCalls++;
-            _hasBoundTargets = false;
+            _hasBoundTargets = true;
             _hasBoundOmAppendUav = true;
             _boundOmAppendResource = append.Buffer;
-            _boundRtvCount = colorCount > 0 ? 1 : 0;
+            _boundRtvCount = targetRtvCount;
             Array.Clear(_boundRtvs);
             Array.Clear(_boundRtvResources);
             Array.Fill(_boundRtvMips, -1);

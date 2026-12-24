@@ -33,7 +33,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly OpenGlContextCapabilities _caps;
     private readonly GlslTargetProfile _profile;
 
-    private readonly uint _drawFbo;
     private readonly uint _readFbo;
     private readonly uint _blitReadFbo;
     private readonly uint _blitDrawFbo;
@@ -44,6 +43,81 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly OpenGlPipelineCompiler _pipelines;
     private readonly OpenGlReadback _readback;
     internal bool HasPendingPresentation => _readback.HasPendingPresentation;
+    internal bool IsDisposed => _disposed;
+    internal long TrimReadback() => _disposed ? 0L : _readback.TrimReadback();
+
+    private readonly Dictionary<FboCacheKey, uint> _fboCache = new();
+    private readonly Dictionary<uint, List<FboCacheKey>> _fboByTexture = new();
+    private readonly Dictionary<VaoCacheKey, uint> _vaoCache = new();
+    private readonly Dictionary<uint, List<VaoCacheKey>> _vaoByPipeline = new();
+    private readonly Dictionary<uint, List<VaoCacheKey>> _vaoByBuffer = new();
+    private CpuComputeFallbackScratch? _cpuComputeScratch;
+    private GlBindingDirtyFlags _bindingDirty = GlBindingDirtyFlags.All;
+    private GlGraphicsPipelineResource? _lastAppliedGraphicsPipeline;
+    private GlBufferResource? _lastAppliedIndexBuffer;
+    private uint _lastAppliedIndexGlBuffer;
+    private bool _lastAppliedVaoIsConstantFree;
+
+    private uint _shadowProgram;
+    private uint _shadowDrawFbo;
+    private uint _shadowReadFbo;
+    private uint _shadowVao;
+    private bool _hasShadowViewport;
+    private int _shadowVpX, _shadowVpY, _shadowVpW, _shadowVpH;
+    private bool _hasShadowScissorTest, _shadowScissorEnabled;
+    private bool _hasShadowScissorRect;
+    private int _shadowScissorX, _shadowScissorY, _shadowScissorW, _shadowScissorH;
+    private bool _hasShadowFramebufferSrgb, _shadowFramebufferSrgb;
+    private bool _hasShadowFrontFace;
+    private uint _shadowFrontFace;
+    private bool _hasShadowCull, _shadowCullEnabled, _hasShadowCullFace;
+    private uint _shadowCullFace;
+    private bool _hasShadowDepthClamp, _shadowDepthClampEnabled;
+    private bool _hasShadowPolyOffset, _shadowPolyOffsetEnabled, _hasShadowPolyOffsetValues;
+    private float _shadowPolyOffsetFactor, _shadowPolyOffsetUnits;
+    private bool _hasShadowMultisample, _shadowMultisampleEnabled;
+    private bool _hasShadowAlphaToCov, _shadowAlphaToCovEnabled;
+    private bool _hasShadowDepthTest, _shadowDepthTestEnabled, _hasShadowDepthFunc;
+    private uint _shadowDepthFunc;
+    private bool _hasShadowDepthMask, _shadowDepthMask;
+    private bool _hasShadowStencilTest, _shadowStencilEnabled;
+    private bool _hasShadowStencilFrontFunc;
+    private uint _shadowStencilFrontFunc, _shadowStencilFrontReadMask;
+    private int _shadowStencilFrontRef;
+    private bool _hasShadowStencilFrontOp;
+    private uint _shadowStencilFrontFail, _shadowStencilFrontDepthFail, _shadowStencilFrontPass;
+    private bool _hasShadowStencilBackFunc;
+    private uint _shadowStencilBackFunc, _shadowStencilBackReadMask;
+    private int _shadowStencilBackRef;
+    private bool _hasShadowStencilBackOp;
+    private uint _shadowStencilBackFail, _shadowStencilBackDepthFail, _shadowStencilBackPass;
+    private bool _hasShadowStencilWriteMask;
+    private uint _shadowStencilWriteMask;
+    private int _shadowPatchVertices;
+
+    private bool _hasShadowGlobalColorMask, _shadowAllRtsMatchGlobalMask;
+    private byte _shadowGlobalColorMask;
+    private bool _hasShadowGlobalBlendEnable, _shadowAllRtsMatchGlobalBlendEnable, _shadowGlobalBlendEnabled;
+    private bool _hasShadowGlobalBlendFunc, _shadowAllRtsMatchGlobalBlendFunc;
+    private uint _shadowGlobalSrcRgb, _shadowGlobalDstRgb, _shadowGlobalSrcA, _shadowGlobalDstA;
+    private bool _hasShadowGlobalBlendEq, _shadowAllRtsMatchGlobalBlendEq;
+    private uint _shadowGlobalEqRgb, _shadowGlobalEqA;
+    private readonly byte[] _shadowRtColorMask = new byte[8];
+    private readonly bool[] _shadowRtBlendEnabled = new bool[8];
+    private readonly bool[] _shadowRtBlendFuncValid = new bool[8];
+    private readonly uint[] _shadowRtSrcRgb = new uint[8];
+    private readonly uint[] _shadowRtDstRgb = new uint[8];
+    private readonly uint[] _shadowRtSrcA = new uint[8];
+    private readonly uint[] _shadowRtDstA = new uint[8];
+    private readonly bool[] _shadowRtBlendEqValid = new bool[8];
+    private readonly uint[] _shadowRtEqRgb = new uint[8];
+    private readonly uint[] _shadowRtEqA = new uint[8];
+
+    private int _shadowActiveUnit = -1;
+    private int _textureUnitInvalidationSeq;
+    private TextureUnitShadow[] _shadowTextureUnits = Array.Empty<TextureUnitShadow>();
+    private IndexedBufferShadow[] _shadowUbos = new IndexedBufferShadow[16];
+    private IndexedBufferShadow[] _shadowSsbos = new IndexedBufferShadow[16];
 
     private readonly delegate* unmanaged<uint, uint, void> _glEnablei;
     private readonly delegate* unmanaged<uint, uint, void> _glDisablei;
@@ -393,11 +467,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     _gl.ClipControl(GlDispatchTable.GL_LOWER_LEFT, GlDispatchTable.GL_ZERO_TO_ONE);
                 }
 
-                _drawFbo = _gl.GenFramebuffer();
                 _readFbo = _gl.GenFramebuffer();
                 _blitReadFbo = _gl.GenFramebuffer();
                 _blitDrawFbo = _gl.GenFramebuffer();
                 _emptyVao = _gl.GenVertexArray();
+                _shadowTextureUnits = new TextureUnitShadow[Math.Max(16, _profile.TextureLimits!.Combined)];
 
                 _glEnablei = (delegate* unmanaged<uint, uint, void>)_context.GetProcAddress("glEnablei");
                 _glDisablei = (delegate* unmanaged<uint, uint, void>)_context.GetProcAddress("glDisablei");
@@ -447,6 +521,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _pipelines = new(_gl, _caps, _profile, _resources, Capabilities.SupportsAppendBuffer);
         _readback = new(_gl, _readFbo, _resources, _textureUploader);
         _resources.TrimReadbackCallback = _readback.TrimReadback;
+        _resources.GlTextureInvalidatedCallback = InvalidateGlTexture;
+        _resources.GlBufferInvalidatedCallback = InvalidateGlBuffer;
+        _resources.GlSamplerInvalidatedCallback = InvalidateGlSampler;
+        _resources.GlVaoInvalidatedCallback = InvalidateGlVao;
+        _resources.GlProgramInvalidatedCallback = InvalidateGlProgram;
+        _resources.GlActiveTextureInvalidatedCallback = InvalidateActiveTextureUnit;
     }
 
     public IDisposable EnterContextScope() => _context.EnterScope();
@@ -700,20 +780,105 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     }
 
 
-    public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0) =>
-        _bufferAllocator.CreateBuffer(initialData, kind, mutable, structureStride);
+    public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
+    {
+        if (kind is PreviewBufferKind.Index or PreviewBufferKind.Index16)
+        {
+            BindVertexArray(0);
+        }
+        bool mayTouchActiveUnit = kind == PreviewBufferKind.StructuredShaderResource && !_profile.SupportsShaderStorageBuffers;
+        try
+        {
+            return _bufferAllocator.CreateBuffer(initialData, kind, mutable, structureStride);
+        }
+        finally
+        {
+            if (mayTouchActiveUnit)
+            {
+                InvalidateActiveTextureUnit();
+            }
+        }
+    }
 
-    public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data) =>
-        _bufferAllocator.UpdateBuffer(buffer, data);
+    public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
+    {
+        var resource = _resources.GetBuffer(buffer);
+        uint oldGlBuffer = resource.GlBuffer;
+        long oldByteSize = resource.ByteSize;
+        bool hasTbo = resource.TboTexture != 0;
+        if (resource.Kind is PreviewBufferKind.Index or PreviewBufferKind.Index16)
+        {
+            BindVertexArray(0);
+        }
+        try
+        {
+            _bufferAllocator.UpdateBuffer(buffer, data);
+        }
+        finally
+        {
+            if (resource.GlBuffer != oldGlBuffer)
+            {
+                InvalidateGlBuffer(oldGlBuffer);
+            }
+            if (resource.Kind == PreviewBufferKind.Constant && resource.ByteSize != oldByteSize)
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Uniforms;
+            }
+            if (hasTbo || resource.TboTexture != 0)
+            {
+                InvalidateActiveTextureUnit();
+            }
+            if (resource.Kind == PreviewBufferKind.Vertex)
+            {
+                _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
+            }
+        }
+    }
 
-    public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false) =>
-        _bufferAllocator.MapDynamicBuffer(buffer, noOverwrite);
+    public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
+    {
+        var resource = _resources.GetBuffer(buffer);
+        if (resource.Kind is PreviewBufferKind.Index or PreviewBufferKind.Index16)
+        {
+            BindVertexArray(0);
+        }
+        return _bufferAllocator.MapDynamicBuffer(buffer, noOverwrite);
+    }
 
-    public void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
-        _bufferAllocator.UnmapDynamicBuffer(buffer);
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    {
+        var resource = _resources.GetBuffer(buffer);
+        if (resource.Kind is PreviewBufferKind.Index or PreviewBufferKind.Index16)
+        {
+            BindVertexArray(0);
+        }
+        try
+        {
+            _bufferAllocator.UnmapDynamicBuffer(buffer);
+        }
+        finally
+        {
+            if (resource.Kind == PreviewBufferKind.Vertex)
+            {
+                _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
+            }
+        }
+    }
 
-    public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride) =>
-        _bufferAllocator.CreateComputeBuffer(elementCount, elementStride);
+    public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride)
+    {
+        try
+        {
+            return _bufferAllocator.CreateComputeBuffer(elementCount, elementStride);
+        }
+        finally
+        {
+            if (!_profile.SupportsShaderStorageBuffers)
+            {
+                InvalidateActiveTextureUnit();
+            }
+        }
+    }
 
     public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride) =>
         _bufferAllocator.CreateAppendBuffer(capacity, elementStride);
@@ -721,32 +886,75 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     internal bool CanUploadLayerArray(ShaderPreviewTexture map) =>
         _textureUploader.CanUploadLayerArray(map);
 
-    internal GpuTextureHandle UploadLayerArray(IReadOnlyList<ShaderPreviewTexture> layers) =>
-        _textureUploader.UploadLayerArray(layers);
+    internal GpuTextureHandle UploadLayerArray(IReadOnlyList<ShaderPreviewTexture> layers)
+    {
+        try
+        {
+            return _textureUploader.UploadLayerArray(layers);
+        }
+        finally
+        {
+            InvalidateActiveTextureUnit();
+        }
+    }
 
     internal GpuTextureHandle CreateLayerView(GpuTextureHandle array, int layer) =>
         _textureUploader.CreateLayerView(array, layer);
 
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
-        ReadOnlySpan<PreviewTextureSubresource> subresources = default) =>
-        _textureUploader.CreateTexture(desc, initialData, subresources);
+        ReadOnlySpan<PreviewTextureSubresource> subresources = default)
+    {
+        try
+        {
+            return _textureUploader.CreateTexture(desc, initialData, subresources);
+        }
+        finally
+        {
+            InvalidateActiveTextureUnit();
+        }
+    }
 
-    public void GenerateTextureMips(GpuTextureHandle texture) =>
-        _textureUploader.GenerateTextureMips(texture);
+    public void GenerateTextureMips(GpuTextureHandle texture)
+    {
+        try
+        {
+            _textureUploader.GenerateTextureMips(texture);
+        }
+        finally
+        {
+            InvalidateActiveTextureUnit();
+        }
+    }
 
-    public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0) =>
-        _textureUploader.UpdateTexture2D(texture, pixels, rowPitch, arraySlice, mipLevel);
+    public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
+    {
+        try
+        {
+            _textureUploader.UpdateTexture2D(texture, pixels, rowPitch, arraySlice, mipLevel);
+        }
+        finally
+        {
+            InvalidateActiveTextureUnit();
+        }
+    }
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc) =>
         _textureUploader.CreateSampler(desc);
 
-    public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc) =>
-        _pipelines.CreateGraphicsPipeline(desc);
+    public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
+    {
+        try
+        {
+            return _pipelines.CreateGraphicsPipeline(desc);
+        }
+        finally
+        {
+            _shadowProgram = 0;
+        }
+    }
 
     public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc) =>
         _pipelines.CreateComputePipeline(desc);
-
-    // Clears & Bindings
 
     public void ClearBindings()
     {
@@ -761,7 +969,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _boundVertexStreamCount = 0;
         _boundIndexBuffer = null;
         _boundIndexByteOffset = 0;
-        _gl.UseProgram(0);
+        _bindingDirty = GlBindingDirtyFlags.All;
+        _lastAppliedGraphicsPipeline = null;
+        _lastAppliedIndexBuffer = null;
+        _lastAppliedIndexGlBuffer = 0;
+        _lastAppliedVaoIsConstantFree = false;
     }
 
     public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size,
@@ -788,30 +1000,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         var tex = _resources.GetTexture(colorTarget);
         ResetWriteMasksForClear();
-        if (tex.Desc.Srgb)
-        {
-            _gl.Enable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
-        }
-        else
-        {
-            _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
-        }
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
-        try
-        {
-            ClearDrawFboAttachments();
-            AttachColorToDrawFbo(GlDispatchTable.GL_COLOR_ATTACHMENT0, tex, arraySlice, mipLevel);
-            uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0;
-            _gl.DrawBuffers(1, &attachment);
-
-            float* clear = stackalloc float[] { color.X, color.Y, color.Z, color.W };
-            _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, clear);
-        }
-        finally
-        {
-            ClearDrawFboAttachments();
-            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
-        }
+        SetFramebufferSrgb(tex.Desc.Srgb);
+        var key = FboCacheKey.CreateColorOnly(tex, arraySlice, mipLevel);
+        BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
+        float* clear = stackalloc float[] { color.X, color.Y, color.Z, color.W };
+        _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, clear);
         tex.ShadowDepthMirrorDirty = true;
     }
 
@@ -829,26 +1022,15 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         var tex = _resources.GetTexture(depthTarget);
         ResetWriteMasksForClear();
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
-        try
+        var key = FboCacheKey.CreateDepthOnly(tex);
+        BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
+        if (clearStencil && tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8)
         {
-            ClearDrawFboAttachments();
-            AttachDepthToDrawFbo(tex);
-            _gl.DrawBuffer(GlDispatchTable.GL_NONE);
-
-            if (clearStencil && tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8)
-            {
-                _gl.ClearBufferfi(GlDispatchTable.GL_DEPTH_STENCIL, 0, value, 0);
-            }
-            else
-            {
-                _gl.ClearBufferfv(GlDispatchTable.GL_DEPTH, 0, &value);
-            }
+            _gl.ClearBufferfi(GlDispatchTable.GL_DEPTH_STENCIL, 0, value, 0);
         }
-        finally
+        else
         {
-            ClearDrawFboAttachments();
-            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
+            _gl.ClearBufferfv(GlDispatchTable.GL_DEPTH, 0, &value);
         }
     }
 
@@ -856,44 +1038,25 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         var tex = _resources.GetTexture(colorTarget);
         ResetWriteMasksForClear();
-        if (tex.Desc.Srgb)
+        SetFramebufferSrgb(tex.Desc.Srgb);
+        var key = FboCacheKey.CreateColorOnly(tex, arraySlice: -1, mipLevel: 0);
+        BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
+        SetScissorTest(true);
+        float* tileColor = stackalloc float[] { 0.32f, 0.35f, 0.40f, 1f };
+        const int tiles = 8;
+        for (int row = 0; row < tiles; row++)
         {
-            _gl.Enable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
-        }
-        else
-        {
-            _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
-        }
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
-        try
-        {
-            ClearDrawFboAttachments();
-            AttachColorToDrawFbo(GlDispatchTable.GL_COLOR_ATTACHMENT0, tex);
-            uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0;
-            _gl.DrawBuffers(1, &attachment);
-
-            _gl.Enable(GlDispatchTable.GL_SCISSOR_TEST);
-            float* tileColor = stackalloc float[] { 0.32f, 0.35f, 0.40f, 1f };
-            const int tiles = 8;
-            for (int row = 0; row < tiles; row++)
+            int top = row * size / tiles;
+            int bottom = (row + 1) * size / tiles;
+            for (int col = row % 2; col < tiles; col += 2)
             {
-                int top = row * size / tiles;
-                int bottom = (row + 1) * size / tiles;
-                for (int col = row % 2; col < tiles; col += 2)
-                {
-                    int left = col * size / tiles;
-                    int right = (col + 1) * size / tiles;
-                    _gl.Scissor(left, top, right - left, bottom - top);
-                    _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, tileColor);
-                }
+                int left = col * size / tiles;
+                int right = (col + 1) * size / tiles;
+                SetScissorRect(left, top, right - left, bottom - top);
+                _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, tileColor);
             }
         }
-        finally
-        {
-            _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
-            ClearDrawFboAttachments();
-            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
-        }
+        SetScissorTest(false);
     }
 
     public void ClearComputeOutput(GpuComputeBufferHandle buffer)
@@ -901,34 +1064,34 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var resource = _resources.GetComputeBuffer(buffer);
         uint target = _profile.SupportsShaderStorageBuffers ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER : GlDispatchTable.GL_TEXTURE_BUFFER;
         _gl.BindBuffer(target, resource.GlBuffer);
+        if (_profile.GlslVersion >= 430 && _gl.ClearBufferData != null)
+        {
+            byte zero = 0;
+            _gl.ClearBufferData(target, GlDispatchTable.GL_R8UI, GlDispatchTable.GL_RED_INTEGER, GlDispatchTable.GL_UNSIGNED_BYTE, &zero);
+            return;
+        }
+
+        long remaining = resource.ByteSize;
+        int chunkLen = (int)Math.Min(remaining, ZeroFallbackBufferBytes);
+        byte[] zeros = ArrayPool<byte>.Shared.Rent(chunkLen);
         try
         {
-            long remaining = resource.ByteSize;
-            int chunkLen = (int)Math.Min(remaining, ZeroFallbackBufferBytes);
-            byte[] zeros = ArrayPool<byte>.Shared.Rent(chunkLen);
-            try
+            zeros.AsSpan(0, chunkLen).Clear();
+            long offset = 0L;
+            fixed (byte* ptr = zeros)
             {
-                zeros.AsSpan(0, chunkLen).Clear();
-                long offset = 0L;
-                fixed (byte* ptr = zeros)
+                while (remaining > 0L)
                 {
-                    while (remaining > 0L)
-                    {
-                        int writeLen = (int)Math.Min(remaining, chunkLen);
-                        _gl.BufferSubData(target, (nint)offset, writeLen, ptr);
-                        offset += writeLen;
-                        remaining -= writeLen;
-                    }
+                    int writeLen = (int)Math.Min(remaining, chunkLen);
+                    _gl.BufferSubData(target, (nint)offset, writeLen, ptr);
+                    offset += writeLen;
+                    remaining -= writeLen;
                 }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(zeros);
             }
         }
         finally
         {
-            _gl.BindBuffer(target, 0);
+            ArrayPool<byte>.Shared.Return(zeros);
         }
     }
 
@@ -946,125 +1109,93 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        // GL 4.1 fallback: clear every mip and layer/slice/face via FBO
         ResetWriteMasksForClear();
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
-        try
+        float* zeroColor = stackalloc float[] { 0f, 0f, 0f, 0f };
+        for (int mip = 0; mip < tex.Desc.MipLevels; mip++)
         {
-            ClearDrawFboAttachments();
-            float* zeroColor = stackalloc float[] { 0f, 0f, 0f, 0f };
-            uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0;
-            _gl.DrawBuffers(1, &attachment);
-            for (int mip = 0; mip < tex.Desc.MipLevels; mip++)
+            if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
             {
-                if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+                for (int slice = 0; slice < tex.Desc.ArraySize; slice++)
                 {
-                    for (int slice = 0; slice < tex.Desc.ArraySize; slice++)
-                    {
-                        _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                            tex.GlTexture, mip, slice);
-                        _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
-                    }
-                }
-                else if (tex.Target == GlDispatchTable.GL_TEXTURE_3D)
-                {
-                    int mipDepth = Math.Max(1, tex.Desc.Depth >> mip);
-                    for (int z = 0; z < mipDepth; z++)
-                    {
-                        _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                            tex.GlTexture, mip, z);
-                        _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
-                    }
-                }
-                else if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
-                {
-                    for (uint face = 0; face < 6; face++)
-                    {
-                        _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                            GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, tex.GlTexture, mip);
-                        _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
-                    }
-                }
-                else
-                {
-                    _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                        tex.Target, tex.GlTexture, mip);
+                    var key = FboCacheKey.CreateColorOnly(tex, slice, mip);
+                    BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
                     _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
                 }
             }
-        }
-        finally
-        {
-            ClearDrawFboAttachments();
-            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
+            else if (tex.Target == GlDispatchTable.GL_TEXTURE_3D)
+            {
+                int mipDepth = Math.Max(1, tex.Desc.Depth >> mip);
+                for (int z = 0; z < mipDepth; z++)
+                {
+                    var key = FboCacheKey.CreateColorOnly(tex, z, mip);
+                    BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
+                    _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
+                }
+            }
+            else if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+            {
+                for (int face = 0; face < 6; face++)
+                {
+                    var key = FboCacheKey.CreateColorOnly(tex, face, mip);
+                    BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
+                    _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
+                }
+            }
+            else
+            {
+                var key = FboCacheKey.CreateColorOnly(tex, arraySlice: -1, mip);
+                BindDrawFramebuffer(GetOrCreateDrawFbo(in key));
+                _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, zeroColor);
+            }
         }
     }
 
     private void ResetWriteMasksForClear()
     {
-        _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
-        _gl.ColorMask(1, 1, 1, 1);
-        _gl.DepthMask(1);
-        _gl.StencilMaskSeparate(GlDispatchTable.GL_FRONT_AND_BACK, 0xFF);
+        SetScissorTest(false);
+        SetGlobalColorMask(0xF);
+        SetDepthMask(true);
+        SetStencilWriteMask(0xFF);
     }
-
-    // Render Pass, Pipeline State & Resource Binding
 
     public void SetRenderPass(PreviewRenderPassDesc pass)
     {
         var pipeline = _resources.GetGraphicsPipeline(pass.Pipeline);
+        if (!ReferenceEquals(_activeGraphicsPipeline, pipeline))
+        {
+            _bindingDirty |= GlBindingDirtyFlags.Pipeline | GlBindingDirtyFlags.Uniforms | GlBindingDirtyFlags.Samplers | GlBindingDirtyFlags.Storage | GlBindingDirtyFlags.VertexStreams;
+        }
+        if (pass.AppendTarget != _activeAppendTarget)
+        {
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
         _activeGraphicsPipeline = pipeline;
         _activeComputePipeline = null;
         _activeAppendTarget = pass.AppendTarget;
 
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
-        ClearDrawFboAttachments();
-
         Span<GpuTextureHandle> colorTargets = stackalloc GpuTextureHandle[8];
         int drawBufCount = pass.CopyColorTargets(colorTargets);
-        uint* drawBufs = stackalloc uint[8];
+        var keyBuilder = new FboCacheKeyBuilder();
         bool hasSrgbColorTarget = false;
         for (int i = 0; i < drawBufCount; i++)
         {
             var colorTex = _resources.GetTexture(colorTargets[i]);
-            uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0 + (uint)i;
             int arraySlice = i == 0 ? pass.RenderTargetArraySlice : -1;
             int mipSlice = i == 0 ? pass.RenderTargetMipSlice : 0;
-            AttachColorToDrawFbo(attachment, colorTex, arraySlice, mipSlice);
+            keyBuilder.SetColor(i, colorTex, arraySlice, mipSlice);
             colorTex.ShadowDepthMirrorDirty = true;
             hasSrgbColorTarget |= colorTex.Desc.Srgb;
-            drawBufs[i] = attachment;
         }
-        if (hasSrgbColorTarget)
-        {
-            _gl.Enable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
-        }
-        else
-        {
-            _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
-        }
-        if (drawBufCount > 0)
-        {
-            _gl.DrawBuffers(drawBufCount, drawBufs);
-        }
-        else
-        {
-            _gl.DrawBuffer(GlDispatchTable.GL_NONE);
-        }
-
         if (pass.DepthTarget.IsValid)
         {
-            AttachDepthToDrawFbo(_resources.GetTexture(pass.DepthTarget));
+            keyBuilder.SetDepth(_resources.GetTexture(pass.DepthTarget));
         }
 
-        uint status = _gl.CheckFramebufferStatus(GlDispatchTable.GL_DRAW_FRAMEBUFFER);
-        if (status != GlDispatchTable.GL_FRAMEBUFFER_COMPLETE)
-        {
-            throw new InvalidOperationException($"OpenGL render pass FBO is incomplete (0x{status:X4}).");
-        }
-
-        _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
-        _gl.Viewport(pass.ViewportX, pass.ViewportY, pass.ViewportWidth, pass.ViewportHeight);
+        FboCacheKey fboKey = keyBuilder.Build();
+        BindDrawFramebuffer(GetOrCreateDrawFbo(in fboKey));
+        SetFramebufferSrgb(hasSrgbColorTarget);
+        SetScissorTest(false);
+        SetViewport(pass.ViewportX, pass.ViewportY, pass.ViewportWidth, pass.ViewportHeight);
         ApplyGraphicsState(pipeline.Desc.State, pipeline.Desc.ColorTargetBlends,
             pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1, pass.StencilReference,
             pipeline.Desc.FrontCounterClockwise);
@@ -1075,10 +1206,9 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             uint zero = 0;
             _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, append.CounterBuffer);
             _gl.BufferSubData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0, sizeof(uint), &zero);
-            _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0);
         }
 
-        _gl.UseProgram(pipeline.Program);
+        UseProgram(pipeline.Program);
     }
 
     public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) =>
@@ -1090,9 +1220,19 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(indexByteOffset), "Index buffer byte offset must be non-negative.");
         }
-        _boundVertexStreams[0] = new BoundVertexStream(_resources.GetBuffer(vertexBuffer), vertexStride, 0);
+        var vb = _resources.GetBuffer(vertexBuffer);
+        var ib = _resources.GetBuffer(indexBuffer);
+        if (_boundVertexStreamCount != 1 ||
+            !ReferenceEquals(_boundVertexStreams[0].Buffer, vb) ||
+            _boundVertexStreams[0].Stride != vertexStride ||
+            _boundVertexStreams[0].Offset != 0 ||
+            !ReferenceEquals(_boundIndexBuffer, ib))
+        {
+            _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
+        }
+        _boundVertexStreams[0] = new BoundVertexStream(vb, vertexStride, 0);
         _boundVertexStreamCount = 1;
-        _boundIndexBuffer = _resources.GetBuffer(indexBuffer);
+        _boundIndexBuffer = ib;
         _boundIndexByteOffset = indexByteOffset;
         _activeTopology = topology;
     }
@@ -1111,16 +1251,34 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             throw new ArgumentOutOfRangeException(nameof(streams),
                 $"OpenGL preview supports at most {_boundVertexStreams.Length} simultaneous vertex streams.");
         }
+        bool changed = _boundVertexStreamCount != streams.Length;
         for (int i = 0; i < streams.Length; i++)
         {
             var s = streams[i];
-            _boundVertexStreams[i] = new BoundVertexStream(s.Buffer.IsValid ? _resources.GetBuffer(s.Buffer) : null, s.Stride, s.Offset);
+            var buf = s.Buffer.IsValid ? _resources.GetBuffer(s.Buffer) : null;
+            if (!changed &&
+                (!ReferenceEquals(_boundVertexStreams[i].Buffer, buf) ||
+                 _boundVertexStreams[i].Stride != s.Stride ||
+                 _boundVertexStreams[i].Offset != s.Offset))
+            {
+                changed = true;
+            }
+            _boundVertexStreams[i] = new BoundVertexStream(buf, s.Stride, s.Offset);
         }
         _boundVertexStreamCount = streams.Length;
         if (indexBuffer.IsValid)
         {
-            _boundIndexBuffer = _resources.GetBuffer(indexBuffer);
+            var ib = _resources.GetBuffer(indexBuffer);
+            if (!ReferenceEquals(_boundIndexBuffer, ib))
+            {
+                changed = true;
+            }
+            _boundIndexBuffer = ib;
             _boundIndexByteOffset = indexByteOffset;
+        }
+        if (changed)
+        {
+            _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
         }
     }
 
@@ -1130,16 +1288,26 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         _activeComputePipeline = _resources.GetComputePipeline(pipeline);
         _activeGraphicsPipeline = null;
+        _bindingDirty = GlBindingDirtyFlags.All;
+        _lastAppliedGraphicsPipeline = null;
     }
 
     public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            _boundConstantBuffers.Remove((stage, slot));
+            if (_boundConstantBuffers.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Uniforms;
+            }
             return;
         }
-        _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, 0, 0);
+        var next = new BoundConstantBuffer(buffer, 0, 0);
+        if (!_boundConstantBuffers.TryGetValue((stage, slot), out var prev) || prev != next)
+        {
+            _boundConstantBuffers[(stage, slot)] = next;
+            _bindingDirty |= GlBindingDirtyFlags.Uniforms;
+        }
     }
 
     public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
@@ -1150,80 +1318,140 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
         if (!buffer.IsValid)
         {
-            _boundConstantBuffers.Remove((stage, slot));
+            if (_boundConstantBuffers.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Uniforms;
+            }
             return;
         }
-        _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, byteOffset, byteSize);
+        var next = new BoundConstantBuffer(buffer, byteOffset, byteSize);
+        if (!_boundConstantBuffers.TryGetValue((stage, slot), out var prev) || prev != next)
+        {
+            _boundConstantBuffers[(stage, slot)] = next;
+            _bindingDirty |= GlBindingDirtyFlags.Uniforms;
+        }
     }
 
     public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture)
     {
         if (!texture.IsValid)
         {
-            _boundTextures.Remove((stage, slot));
+            if (_boundTextures.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Samplers;
+            }
             return;
         }
-        _boundTextures[(stage, slot)] = texture;
+        if (!_boundTextures.TryGetValue((stage, slot), out var prev) || prev != texture)
+        {
+            _boundTextures[(stage, slot)] = texture;
+            _bindingDirty |= GlBindingDirtyFlags.Samplers;
+        }
     }
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
     {
         if (!sampler.IsValid)
         {
-            _boundSamplers.Remove((stage, slot));
+            if (_boundSamplers.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Samplers;
+            }
             return;
         }
-        _boundSamplers[(stage, slot)] = sampler;
+        if (!_boundSamplers.TryGetValue((stage, slot), out var prev) || prev != sampler)
+        {
+            _boundSamplers[(stage, slot)] = sampler;
+            _bindingDirty |= GlBindingDirtyFlags.Samplers;
+        }
     }
 
     public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            _boundStructuredBuffers.Remove((stage, slot));
+            if (_boundStructuredBuffers.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Storage;
+            }
             return;
         }
-        _boundStructuredBuffers[(stage, slot)] = BoundStructuredSource.FromBuffer(buffer);
+        var next = BoundStructuredSource.FromBuffer(buffer);
+        if (!_boundStructuredBuffers.TryGetValue((stage, slot), out var prev) || prev != next)
+        {
+            _boundStructuredBuffers[(stage, slot)] = next;
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
     }
 
     public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            _boundStructuredBuffers.Remove((stage, slot));
+            if (_boundStructuredBuffers.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Storage;
+            }
             return;
         }
-        _boundStructuredBuffers[(stage, slot)] = BoundStructuredSource.FromComputeBuffer(buffer);
+        var next = BoundStructuredSource.FromComputeBuffer(buffer);
+        if (!_boundStructuredBuffers.TryGetValue((stage, slot), out var prev) || prev != next)
+        {
+            _boundStructuredBuffers[(stage, slot)] = next;
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
     }
 
     public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            _boundStructuredBuffers.Remove((stage, slot));
+            if (_boundStructuredBuffers.Remove((stage, slot)))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Storage;
+            }
             return;
         }
-        _boundStructuredBuffers[(stage, slot)] = BoundStructuredSource.FromAppendBuffer(buffer);
+        var next = BoundStructuredSource.FromAppendBuffer(buffer);
+        if (!_boundStructuredBuffers.TryGetValue((stage, slot), out var prev) || prev != next)
+        {
+            _boundStructuredBuffers[(stage, slot)] = next;
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
     }
 
     public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer)
     {
         if (!buffer.IsValid)
         {
-            _boundComputeOutputBuffers.Remove(slot);
+            if (_boundComputeOutputBuffers.Remove(slot))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Storage;
+            }
             return;
         }
-        _boundComputeOutputBuffers[slot] = buffer;
+        if (!_boundComputeOutputBuffers.TryGetValue(slot, out var prev) || prev != buffer)
+        {
+            _boundComputeOutputBuffers[slot] = buffer;
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
     }
 
     public void SetComputeOutput(int slot, GpuTextureHandle texture)
     {
         if (!texture.IsValid)
         {
-            _boundComputeOutputTextures.Remove(slot);
+            if (_boundComputeOutputTextures.Remove(slot))
+            {
+                _bindingDirty |= GlBindingDirtyFlags.Storage;
+            }
             return;
         }
-        _boundComputeOutputTextures[slot] = texture;
+        if (!_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture)
+        {
+            _boundComputeOutputTextures[slot] = texture;
+            _bindingDirty |= GlBindingDirtyFlags.Storage;
+        }
     }
 
     // Drawing & Compute Dispatch
@@ -1245,7 +1473,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         int indexStride = is16Bit ? sizeof(ushort) : sizeof(uint);
         nuint indexByteOffset = checked((nuint)(_boundIndexByteOffset + startIndex * indexStride));
         _gl.DrawElements(MapTopology(_activeTopology), indexCount, indexType, (void*)indexByteOffset);
-        _gl.BindVertexArray(0);
         if (_activeAppendTarget.IsValid && _gl.MemoryBarrier != null)
         {
             _gl.MemoryBarrier(GlDispatchTable.GL_SHADER_STORAGE_BARRIER_BIT | GlDispatchTable.GL_ATOMIC_COUNTER_BARRIER_BIT);
@@ -1288,7 +1515,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.DrawElementsInstanced(mode, indexCount, indexType,
                 indexByteOffset, instanceCount);
         }
-        _gl.BindVertexArray(0);
         if (_activeAppendTarget.IsValid && _gl.MemoryBarrier != null)
         {
             _gl.MemoryBarrier(GlDispatchTable.GL_SHADER_STORAGE_BARRIER_BIT | GlDispatchTable.GL_ATOMIC_COUNTER_BARRIER_BIT);
@@ -1302,7 +1528,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         BindPipelineVao(pipeline, indexBuffer: null);
         PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
         _gl.DrawArrays(MapTopology(_activeTopology), 0, vertexCount);
-        _gl.BindVertexArray(0);
     }
 
     public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer)
@@ -1320,7 +1545,6 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         uint count = 0;
         _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, append.CounterBuffer);
         _gl.GetBufferSubData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0, sizeof(uint), &count);
-        _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0);
 
         int drawCount = (int)Math.Min(count, (uint)append.Capacity);
         if (drawCount <= 0)
@@ -1329,9 +1553,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         ApplyGraphicsBindings(pipeline);
-        _gl.BindVertexArray(_emptyVao);
+        _lastAppliedVaoIsConstantFree = false;
+        _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
+        BindVertexArray(_emptyVao);
         _gl.DrawArrays(GlDispatchTable.GL_POINTS, 0, drawCount);
-        _gl.BindVertexArray(0);
     }
 
     public void Dispatch(uint groupsX, uint groupsY, uint groupsZ)
@@ -1350,9 +1575,22 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void DispatchNativeGlCompute(GlComputePipelineResource pipeline, uint groupsX, uint groupsY, uint groupsZ)
     {
-        // Compile/retrieve variant matching the currently bound UAV image formats
-        var variant = _pipelines.ResolveComputeVariant(pipeline, _boundComputeOutputTextures);
-        _gl.UseProgram(variant.Program);
+        int prevVariantCount = pipeline.CompiledVariants.Count;
+        GlCompiledComputeVariant variant;
+        try
+        {
+            variant = _pipelines.ResolveComputeVariant(pipeline, _boundComputeOutputTextures);
+        }
+        finally
+        {
+            if (pipeline.CompiledVariants.Count != prevVariantCount)
+            {
+                _shadowProgram = 0;
+            }
+        }
+        _bindingDirty = GlBindingDirtyFlags.All;
+        _lastAppliedGraphicsPipeline = null;
+        UseProgram(variant.Program);
         BindUniformBuffers(variant.Translated.UniformBuffers);
         BindCombinedSamplers(variant.Translated.CombinedSamplers);
         BindStorageBuffers(variant.Translated.StorageBuffers);
@@ -1378,131 +1616,223 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.DispatchCompute(groupsX, groupsY, groupsZ);
         if (_gl.MemoryBarrier != null)
         {
-            _gl.MemoryBarrier(GlDispatchTable.GL_ALL_BARRIER_BITS);
+            uint barriers = 0u;
+            if (variant.Translated.Images.Count > 0)
+            {
+                barriers |= GlDispatchTable.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT
+                    | GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT
+                    | GlDispatchTable.GL_TEXTURE_UPDATE_BARRIER_BIT
+                    | GlDispatchTable.GL_FRAMEBUFFER_BARRIER_BIT;
+            }
+            bool hasWritableStorage = false;
+            bool hasAppend = false;
+            var storageBuffers = variant.Translated.StorageBuffers;
+            for (int i = 0; i < storageBuffers.Count; i++)
+            {
+                var sb = storageBuffers[i];
+                if (sb.IsUnorderedAccess)
+                {
+                    hasWritableStorage = true;
+                }
+                if (sb.IsAppendBuffer)
+                {
+                    hasWritableStorage = true;
+                    hasAppend = true;
+                }
+            }
+            if (hasWritableStorage)
+            {
+                barriers |= GlDispatchTable.GL_SHADER_STORAGE_BARRIER_BIT
+                    | GlDispatchTable.GL_BUFFER_UPDATE_BARRIER_BIT
+                    | GlDispatchTable.GL_COMMAND_BARRIER_BIT
+                    | GlDispatchTable.GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT
+                    | GlDispatchTable.GL_TEXTURE_FETCH_BARRIER_BIT;
+                if (hasAppend)
+                {
+                    barriers |= GlDispatchTable.GL_ATOMIC_COUNTER_BARRIER_BIT;
+                }
+            }
+            if (barriers != 0u)
+            {
+                _gl.MemoryBarrier(barriers);
+            }
         }
-        _gl.UseProgram(0);
         _gl.CheckError("DispatchNativeGlCompute");
     }
 
     private void DispatchCpuComputeFallback(GlComputePipelineResource pipeline, uint groupsX, uint groupsY, uint groupsZ)
     {
-        var cbs = new Dictionary<int, byte[]>();
-        foreach (var ((stage, slot), bound) in _boundConstantBuffers)
+        var scratch = _cpuComputeScratch ??= new CpuComputeFallbackScratch();
+        var program = pipeline.ParsedProgram;
+        try
         {
-            if (stage == ShaderPreviewProgramKind.Compute && bound.Handle.IsValid)
+            var cbDecls = program.ConstantBuffers;
+            for (int i = 0; i < cbDecls.Count; i++)
             {
+                int slot = cbDecls[i].Slot;
+                if (!_boundConstantBuffers.TryGetValue((ShaderPreviewProgramKind.Compute, slot), out var bound) || !bound.Handle.IsValid)
+                {
+                    continue;
+                }
                 var buf = _resources.GetBuffer(bound.Handle);
-                byte[] full = ReadBufferBytes(buf);
                 if (bound.ByteOffset > 0 || bound.ByteSize > 0)
                 {
                     int len = bound.ByteSize > 0
-                        ? Math.Min(bound.ByteSize, Math.Max(0, full.Length - bound.ByteOffset))
-                        : Math.Max(0, full.Length - bound.ByteOffset);
-                    cbs[slot] = full.AsSpan(bound.ByteOffset, len).ToArray();
+                        ? (int)Math.Min(bound.ByteSize, Math.Max(0L, buf.ByteSize - bound.ByteOffset))
+                        : (int)Math.Max(0L, buf.ByteSize - bound.ByteOffset);
+                    byte[] dst = scratch.GetOrResizeBuffer(scratch.CbSlices, slot, len);
+                    ReadBufferRangeInto(buf, bound.ByteOffset, dst);
+                    scratch.ConstantBuffers[slot] = dst;
                 }
                 else
                 {
-                    cbs[slot] = full;
+                    scratch.ConstantBuffers[slot] = ReadBufferBytesForCompute(buf, scratch.CbSlices, slot);
                 }
             }
-        }
 
-        var inTextures = new Dictionary<int, DxbcComputeTextureData>();
-        foreach (var ((stage, slot), handle) in _boundTextures)
-        {
-            if (stage == ShaderPreviewProgramKind.Compute && handle.IsValid)
+            var resDecls = program.Resources;
+            for (int i = 0; i < resDecls.Count; i++)
             {
-                inTextures[slot] = ReadTextureForCompute(_resources.GetTexture(handle));
-            }
-        }
-
-        var samplers = new Dictionary<int, DxbcComputeSamplerState>();
-        foreach (var ((stage, slot), handle) in _boundSamplers)
-        {
-            if (stage == ShaderPreviewProgramKind.Compute && handle.IsValid)
-            {
-                var s = _resources.GetSampler(handle);
-                samplers[slot] = new DxbcComputeSamplerState(s.Desc.FilterMode, s.Desc.WrapMode);
-            }
-        }
-
-        var inBuffers = new Dictionary<int, DxbcComputeBufferData>();
-        foreach (var ((stage, slot), source) in _boundStructuredBuffers)
-        {
-            if (stage == ShaderPreviewProgramKind.Compute &&
-                (source.Buffer.IsValid || source.ComputeBuffer.IsValid || source.AppendBuffer.IsValid))
-            {
-                inBuffers[slot] = ReadStructuredSourceForCompute(source);
-            }
-        }
-
-        var outBuffers = new Dictionary<int, DxbcComputeBufferData>();
-        foreach (var (slot, handle) in _boundComputeOutputBuffers)
-        {
-            if (!handle.IsValid) continue;
-            var buf = _resources.GetComputeBuffer(handle);
-            outBuffers[slot] = new DxbcComputeBufferData(buf.ElementCount, buf.ElementStride, ReadGlBufferBytes(buf.GlBuffer, buf.ByteSize));
-        }
-
-        var outTextures = new Dictionary<int, DxbcComputeTextureData>();
-        foreach (var (slot, handle) in _boundComputeOutputTextures)
-        {
-            if (!handle.IsValid) continue;
-            outTextures[slot] = ReadTextureForCompute(_resources.GetTexture(handle));
-        }
-
-        var bindings = new DxbcComputeResourceBindings
-        {
-            ConstantBuffers = cbs,
-            InputTextures = inTextures,
-            Samplers = samplers,
-            InputBuffers = inBuffers,
-            OutputBuffers = outBuffers,
-            OutputTextures = outTextures
-        };
-
-        DxbcComputeInterpreter.Execute(pipeline.ParsedProgram, groupsX, groupsY, groupsZ, bindings);
-
-        // Upload modified outputs back to GL
-        foreach (var (slot, handle) in _boundComputeOutputBuffers)
-        {
-            if (!handle.IsValid) continue;
-            var buf = _resources.GetComputeBuffer(handle);
-            byte[] updated = outBuffers[slot].Data;
-            uint target = _profile.SupportsShaderStorageBuffers ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER : GlDispatchTable.GL_TEXTURE_BUFFER;
-            _gl.BindBuffer(target, buf.GlBuffer);
-            fixed (byte* ptr = updated)
-            {
-                _gl.BufferSubData(target, 0, (nint)Math.Min(buf.ByteSize, updated.LongLength), ptr);
-            }
-            _gl.BindBuffer(target, 0);
-        }
-
-        foreach (var (slot, handle) in _boundComputeOutputTextures)
-        {
-            if (!handle.IsValid) continue;
-            var tex = _resources.GetTexture(handle);
-            byte[] updated = outTextures[slot].Pixels;
-            _gl.BindTexture(tex.Target, tex.GlTexture);
-            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-            fixed (byte* ptr = updated)
-            {
-                if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+                var decl = resDecls[i];
+                int slot = decl.Slot;
+                if (IsBufferDimension(decl.Dimension))
                 {
-                    _gl.TexSubImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0,
-                        tex.Desc.Width, tex.Desc.Height, tex.Desc.ArraySize,
-                        tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                    if (_boundStructuredBuffers.TryGetValue((ShaderPreviewProgramKind.Compute, slot), out var source) &&
+                        (source.Buffer.IsValid || source.ComputeBuffer.IsValid || source.AppendBuffer.IsValid))
+                    {
+                        scratch.InputBuffers[slot] = ReadStructuredSourceForCompute(source, scratch.InBufferData, slot);
+                    }
+                }
+                else if (_boundTextures.TryGetValue((ShaderPreviewProgramKind.Compute, slot), out var handle) && handle.IsValid)
+                {
+                    scratch.InputTextures[slot] = ReadTextureForCompute(_resources.GetTexture(handle), scratch.InTexturePixels, slot);
+                }
+            }
+
+            var samplerDecls = program.Samplers;
+            for (int i = 0; i < samplerDecls.Count; i++)
+            {
+                int slot = samplerDecls[i].Slot;
+                if (_boundSamplers.TryGetValue((ShaderPreviewProgramKind.Compute, slot), out var handle) && handle.IsValid)
+                {
+                    var s = _resources.GetSampler(handle);
+                    scratch.Samplers[slot] = new DxbcComputeSamplerState(s.Desc.FilterMode, s.Desc.WrapMode);
+                }
+            }
+
+            var uavDecls = program.UnorderedAccessViews;
+            for (int i = 0; i < uavDecls.Count; i++)
+            {
+                var decl = uavDecls[i];
+                int slot = decl.Slot;
+                if (IsBufferDimension(decl.Dimension))
+                {
+                    if (!_boundComputeOutputBuffers.TryGetValue(slot, out var handle) || !handle.IsValid)
+                    {
+                        continue;
+                    }
+                    var buf = _resources.GetComputeBuffer(handle);
+                    int byteSize = CheckArrayByteSize(buf.ByteSize, "Buffer readback size");
+                    byte[] data = scratch.GetOrResizeBuffer(scratch.OutBufferData, slot, byteSize);
+                    ReadGlBufferInto(buf.GlBuffer, data);
+                    byte[] snapshot = scratch.GetOrResizeBuffer(scratch.OutBufferSnapshots, slot, byteSize);
+                    Buffer.BlockCopy(data, 0, snapshot, 0, byteSize);
+                    scratch.OutputBuffers[slot] = new DxbcComputeBufferData(buf.ElementCount, buf.ElementStride, data);
                 }
                 else
                 {
-                    _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, 0, 0,
-                        tex.Desc.Width, tex.Desc.Height,
-                        tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                    if (!_boundComputeOutputTextures.TryGetValue(slot, out var handle) || !handle.IsValid)
+                    {
+                        continue;
+                    }
+                    var tex = _resources.GetTexture(handle);
+                    var texData = ReadTextureForCompute(tex, scratch.OutTexturePixels, slot);
+                    byte[] snapshot = scratch.GetOrResizeBuffer(scratch.OutTextureSnapshots, slot, texData.Pixels.Length);
+                    Buffer.BlockCopy(texData.Pixels, 0, snapshot, 0, texData.Pixels.Length);
+                    scratch.OutputTextures[slot] = texData;
                 }
             }
-            _gl.BindTexture(tex.Target, 0);
-            tex.ShadowDepthMirrorDirty = true;
+
+            DxbcComputeInterpreter.Execute(program, groupsX, groupsY, groupsZ, scratch.Bindings);
+
+            for (int i = 0; i < uavDecls.Count; i++)
+            {
+                var decl = uavDecls[i];
+                int slot = decl.Slot;
+                if (IsBufferDimension(decl.Dimension))
+                {
+                    if (!scratch.OutputBuffers.TryGetValue(slot, out var updatedData) ||
+                        !_boundComputeOutputBuffers.TryGetValue(slot, out var handle) || !handle.IsValid)
+                    {
+                        continue;
+                    }
+                    byte[] updated = updatedData.Data;
+                    byte[] snapshot = scratch.OutBufferSnapshots[slot];
+                    if (updated.AsSpan().SequenceEqual(snapshot))
+                    {
+                        continue;
+                    }
+                    var buf = _resources.GetComputeBuffer(handle);
+                    uint target = _profile.SupportsShaderStorageBuffers ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER : GlDispatchTable.GL_TEXTURE_BUFFER;
+                    _gl.BindBuffer(target, buf.GlBuffer);
+                    fixed (byte* ptr = updated)
+                    {
+                        _gl.BufferSubData(target, 0, (nint)Math.Min(buf.ByteSize, updated.LongLength), ptr);
+                    }
+                }
+                else
+                {
+                    if (!scratch.OutputTextures.TryGetValue(slot, out var updatedTex) ||
+                        !_boundComputeOutputTextures.TryGetValue(slot, out var handle) || !handle.IsValid)
+                    {
+                        continue;
+                    }
+                    byte[] updated = updatedTex.Pixels;
+                    byte[] snapshot = scratch.OutTextureSnapshots[slot];
+                    if (updated.AsSpan().SequenceEqual(snapshot))
+                    {
+                        continue;
+                    }
+                    var tex = _resources.GetTexture(handle);
+                    uint uploadUnit = _shadowActiveUnit >= 0 ? (uint)_shadowActiveUnit : 0u;
+                    BindTextureOnUnit(uploadUnit, tex.Target, tex.GlTexture);
+                    _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+                    fixed (byte* ptr = updated)
+                    {
+                        if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+                        {
+                            _gl.TexSubImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0,
+                                tex.Desc.Width, tex.Desc.Height, tex.Desc.ArraySize,
+                                tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                        }
+                        else
+                        {
+                            _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, 0, 0,
+                                tex.Desc.Width, tex.Desc.Height,
+                                tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                        }
+                    }
+                    tex.ShadowDepthMirrorDirty = true;
+                }
+            }
         }
+        finally
+        {
+            _bindingDirty |= GlBindingDirtyFlags.Samplers | GlBindingDirtyFlags.Storage;
+            scratch.ClearBindings();
+        }
+    }
+
+    private static bool IsBufferDimension(DxbcResourceDimension dimension) =>
+        dimension is DxbcResourceDimension.Buffer or DxbcResourceDimension.RawBuffer or DxbcResourceDimension.StructuredBuffer;
+
+    private static int CheckArrayByteSize(long byteSize, string label)
+    {
+        if (byteSize > Array.MaxLength)
+        {
+            throw new OverflowException($"{label} {byteSize} exceeds supported array size.");
+        }
+        return (int)byteSize;
     }
 
     private byte[] ReadBufferBytes(GlBufferResource buffer)
@@ -1514,71 +1844,150 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         return ReadGlBufferBytes(buffer.GlBuffer, buffer.ByteSize);
     }
 
+    private byte[] ReadBufferBytesForCompute(GlBufferResource buffer, Dictionary<int, byte[]> scratchCache, int slot)
+    {
+        int byteSize = CheckArrayByteSize(buffer.ByteSize, "Buffer readback size");
+        if (buffer.CpuShadow != null)
+        {
+            if (buffer.CpuShadow.Length == byteSize)
+            {
+                return buffer.CpuShadow;
+            }
+            if (buffer.CpuShadow.Length > byteSize)
+            {
+                byte[] exact = CpuComputeFallbackScratch.GetOrResize(scratchCache, slot, byteSize);
+                buffer.CpuShadow.AsSpan(0, byteSize).CopyTo(exact);
+                return exact;
+            }
+        }
+        byte[] dst = CpuComputeFallbackScratch.GetOrResize(scratchCache, slot, byteSize);
+        ReadGlBufferInto(buffer.GlBuffer, dst);
+        return dst;
+    }
+
+    private void ReadBufferRangeInto(GlBufferResource buffer, int byteOffset, Span<byte> destination)
+    {
+        if (destination.IsEmpty)
+        {
+            return;
+        }
+        if (buffer.CpuShadow != null && byteOffset + destination.Length <= buffer.CpuShadow.Length)
+        {
+            buffer.CpuShadow.AsSpan(byteOffset, destination.Length).CopyTo(destination);
+            return;
+        }
+        _gl.BindBuffer(GlDispatchTable.GL_COPY_READ_BUFFER, buffer.GlBuffer);
+        fixed (byte* ptr = destination)
+        {
+            _gl.GetBufferSubData(GlDispatchTable.GL_COPY_READ_BUFFER, byteOffset, destination.Length, ptr);
+        }
+    }
+
     private byte[] ReadGlBufferBytes(uint glBuffer, long byteSize)
     {
-        if (byteSize > Array.MaxLength)
-        {
-            throw new OverflowException($"Buffer readback size {byteSize} exceeds supported array size.");
-        }
-        var data = new byte[(int)byteSize];
-        _gl.BindBuffer(GlDispatchTable.GL_COPY_READ_BUFFER, glBuffer);
-        fixed (byte* ptr = data)
-        {
-            _gl.GetBufferSubData(GlDispatchTable.GL_COPY_READ_BUFFER, 0, (nint)byteSize, ptr);
-        }
-        _gl.BindBuffer(GlDispatchTable.GL_COPY_READ_BUFFER, 0);
+        var data = new byte[CheckArrayByteSize(byteSize, "Buffer readback size")];
+        ReadGlBufferInto(glBuffer, data);
         return data;
     }
 
-    private DxbcComputeBufferData ReadStructuredSourceForCompute(BoundStructuredSource source)
+    private void ReadGlBufferInto(uint glBuffer, Span<byte> destination)
+    {
+        if (destination.IsEmpty)
+        {
+            return;
+        }
+        _gl.BindBuffer(GlDispatchTable.GL_COPY_READ_BUFFER, glBuffer);
+        fixed (byte* ptr = destination)
+        {
+            _gl.GetBufferSubData(GlDispatchTable.GL_COPY_READ_BUFFER, 0, destination.Length, ptr);
+        }
+    }
+
+    private DxbcComputeBufferData ReadStructuredSourceForCompute(
+        BoundStructuredSource source, Dictionary<int, byte[]> scratchCache, int slot)
     {
         if (source.ComputeBuffer.IsValid)
         {
             var cb = _resources.GetComputeBuffer(source.ComputeBuffer);
-            return new DxbcComputeBufferData(cb.ElementCount, cb.ElementStride, ReadGlBufferBytes(cb.GlBuffer, cb.ByteSize));
+            byte[] dst = CpuComputeFallbackScratch.GetOrResize(scratchCache, slot, CheckArrayByteSize(cb.ByteSize, "Buffer readback size"));
+            ReadGlBufferInto(cb.GlBuffer, dst);
+            return new DxbcComputeBufferData(cb.ElementCount, cb.ElementStride, dst);
         }
         if (source.Buffer.IsValid)
         {
             var b = _resources.GetBuffer(source.Buffer);
             int stride = Math.Max(4, b.StructureStride);
-            return new DxbcComputeBufferData(checked((int)(b.ByteSize / stride)), stride, ReadBufferBytes(b));
+            return new DxbcComputeBufferData(checked((int)(b.ByteSize / stride)), stride, ReadBufferBytesForCompute(b, scratchCache, slot));
         }
         var ab = _resources.GetAppendBuffer(source.AppendBuffer);
-        return new DxbcComputeBufferData(ab.Capacity, ab.ElementStride, ReadGlBufferBytes(ab.DataBuffer, checked((long)ab.Capacity * ab.ElementStride)));
+        int appendBytes = CheckArrayByteSize(checked((long)ab.Capacity * ab.ElementStride), "Buffer readback size");
+        byte[] appendDst = CpuComputeFallbackScratch.GetOrResize(scratchCache, slot, appendBytes);
+        ReadGlBufferInto(ab.DataBuffer, appendDst);
+        return new DxbcComputeBufferData(ab.Capacity, ab.ElementStride, appendDst);
     }
 
-    private DxbcComputeTextureData ReadTextureForCompute(GlTextureResource tex)
+    private DxbcComputeTextureData ReadTextureForCompute(GlTextureResource tex, Dictionary<int, byte[]> scratchCache, int slot)
     {
         var imgFmt = MapToDxbcImageFormat(tex.Desc.Format);
         int bpp = PreviewTextureFormatInfo.GetBytesPerBlock(tex.Desc.Format);
         long byteCountLong = checked((long)tex.Desc.Width * tex.Desc.Height * Math.Max(1, tex.Desc.ArraySize) * bpp);
-        if (byteCountLong > Array.MaxLength)
-        {
-            throw new OverflowException($"Texture compute readback size {byteCountLong} exceeds supported array size.");
-        }
-        var pixels = new byte[(int)byteCountLong];
-        _gl.BindTexture(tex.Target, tex.GlTexture);
+        byte[] pixels = CpuComputeFallbackScratch.GetOrResize(scratchCache, slot, CheckArrayByteSize(byteCountLong, "Texture compute readback size"));
+        uint readUnit = _shadowActiveUnit >= 0 ? (uint)_shadowActiveUnit : 0u;
+        BindTextureOnUnit(readUnit, tex.Target, tex.GlTexture);
         _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
         fixed (byte* ptr = pixels)
         {
             _gl.GetTexImage(tex.Target, 0, tex.Format.PixelFormat, tex.Format.PixelType, ptr);
         }
-        _gl.BindTexture(tex.Target, 0);
         return new DxbcComputeTextureData(tex.Desc.Width, tex.Desc.Height, tex.Desc.ArraySize, imgFmt, pixels);
     }
 
     private void ApplyGraphicsBindings(GlGraphicsPipelineResource pipeline)
     {
-        BindUniformBuffers(pipeline.Translated.UniformBuffers);
-        BindCombinedSamplers(pipeline.Translated.CombinedSamplers);
-        if (pipeline.Bindless != null) BindTextureHandles(pipeline.Bindless);
-        BindStorageBuffers(pipeline.Translated.StorageBuffers);
+        bool pipelineChanged = !ReferenceEquals(_lastAppliedGraphicsPipeline, pipeline)
+            || (_bindingDirty & GlBindingDirtyFlags.Pipeline) != 0;
+        bool needUniforms = pipelineChanged || (_bindingDirty & GlBindingDirtyFlags.Uniforms) != 0;
+        bool needSamplers = pipelineChanged || (_bindingDirty & GlBindingDirtyFlags.Samplers) != 0;
+        bool needStorage = pipelineChanged || (_bindingDirty & GlBindingDirtyFlags.Storage) != 0;
+        if (needUniforms)
+        {
+            BindUniformBuffers(pipeline.Translated.UniformBuffers);
+            _bindingDirty &= ~GlBindingDirtyFlags.Uniforms;
+        }
+        if (needSamplers)
+        {
+            int prevInvSeq = _textureUnitInvalidationSeq;
+            BindCombinedSamplers(pipeline.Translated.CombinedSamplers);
+            if (pipeline.Bindless != null) BindTextureHandles(pipeline.Bindless);
+            if (_textureUnitInvalidationSeq == prevInvSeq)
+            {
+                _bindingDirty &= ~GlBindingDirtyFlags.Samplers;
+            }
+            if ((_bindingDirty & GlBindingDirtyFlags.Storage) != 0)
+            {
+                needStorage = true;
+            }
+        }
+        if (needStorage)
+        {
+            int prevInvSeq = _textureUnitInvalidationSeq;
+            BindStorageBuffers(pipeline.Translated.StorageBuffers);
+            if (_textureUnitInvalidationSeq == prevInvSeq)
+            {
+                _bindingDirty &= ~GlBindingDirtyFlags.Storage;
+            }
+        }
+        if (pipelineChanged)
+        {
+            _bindingDirty &= ~GlBindingDirtyFlags.Pipeline;
+        }
     }
 
     private void BindUniformBuffers(IReadOnlyList<GlslUniformBufferBinding> bindings)
     {
-        foreach (var ub in bindings)
+        for (int i = 0; i < bindings.Count; i++)
         {
+            var ub = bindings[i];
             var stage = MapFromDxbcStage(ub.Stage);
             if (_boundConstantBuffers.TryGetValue((stage, ub.DxbcSlot), out var bound) && bound.Handle.IsValid)
             {
@@ -1587,91 +1996,118 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 {
                     long remaining = Math.Max(1L, buf.ByteSize - bound.ByteOffset);
                     long size = bound.ByteSize > 0 ? Math.Min(bound.ByteSize, remaining) : remaining;
-                    _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer, bound.ByteOffset, (nint)size);
+                    BindUniformBufferRange((uint)ub.BindingPoint, buf.GlBuffer, bound.ByteOffset, (nint)size);
                 }
                 else
                 {
-                    _gl.BindBufferBase(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer);
+                    BindUniformBufferBase((uint)ub.BindingPoint, buf.GlBuffer);
                 }
             }
             else
             {
                 long requestedBytes = Math.Max(16L, (long)ub.Vec4Count * 16L);
                 nint size = (nint)Math.Min(requestedBytes, ZeroFallbackBufferBytes);
-                _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, EnsureZeroFallbackBuffer(), 0, size);
+                BindUniformBufferRange((uint)ub.BindingPoint, EnsureZeroFallbackBuffer(), 0, size);
             }
         }
     }
 
     private void BindCombinedSamplers(IReadOnlyList<GlslCombinedSamplerBinding> bindings)
     {
-        foreach (var cs in bindings)
+        for (int i = 0; i < bindings.Count; i++)
         {
+            var cs = bindings[i];
             if (cs.IsBindless) continue;
             var stage = MapFromDxbcStage(cs.Stage);
             uint expectedTarget = MapSamplerTarget(cs.Dimension, cs.IsMultisampled);
             bool boundFallback = false;
-            _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)cs.TextureUnit);
+            uint finalTarget;
+            uint finalTexture;
             if (_boundTextures.TryGetValue((stage, cs.TextureSlot), out var texHandle) && texHandle.IsValid)
             {
                 var tex = _resources.GetTexture(texHandle);
                 if (tex.Target != expectedTarget)
                 {
-                    uint fallbackTex = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
-                    _gl.BindTexture(expectedTarget, fallbackTex);
+                    finalTarget = expectedTarget;
+                    finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                     boundFallback = true;
                 }
                 else if (cs.IsShadowComparison && tex.Desc.Format == PreviewTextureFormat.R32Float && tex.Target == GlDispatchTable.GL_TEXTURE_2D)
                 {
-                    uint shadowTex = _textureUploader.EnsureShadowDepthMirror(tex);
-                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, shadowTex);
+                    finalTarget = GlDispatchTable.GL_TEXTURE_2D;
+                    if (tex.ShadowDepthMirror == 0 || tex.ShadowDepthMirrorDirty)
+                    {
+                        uint oldMirror = tex.ShadowDepthMirror;
+                        try
+                        {
+                            finalTexture = _textureUploader.EnsureShadowDepthMirror(tex);
+                        }
+                        catch
+                        {
+                            if (oldMirror != 0 && tex.ShadowDepthMirror == 0)
+                            {
+                                InvalidateGlTexture(oldMirror);
+                            }
+                            throw;
+                        }
+                        finally
+                        {
+                            InvalidateActiveTextureUnit();
+                        }
+                    }
+                    else
+                    {
+                        finalTexture = tex.ShadowDepthMirror;
+                    }
                 }
                 else
                 {
-                    _gl.BindTexture(tex.Target, tex.GlTexture);
+                    finalTarget = tex.Target;
+                    finalTexture = tex.GlTexture;
                 }
             }
             else
             {
-                uint fallbackTex = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
-                _gl.BindTexture(expectedTarget, fallbackTex);
+                finalTarget = expectedTarget;
+                finalTexture = EnsureZeroFallbackTexture(expectedTarget, cs.IsShadowComparison, cs.ReturnType);
                 boundFallback = true;
             }
+
+            uint unit = (uint)cs.TextureUnit;
+            BindTextureOnUnit(unit, finalTarget, finalTexture);
+            uint finalSampler = 0;
             if (!boundFallback && cs.SamplerSlot >= 0 && _boundSamplers.TryGetValue((stage, cs.SamplerSlot), out var samplerHandle) && samplerHandle.IsValid)
             {
-                var sampler = _resources.GetSampler(samplerHandle);
-                _gl.BindSampler((uint)cs.TextureUnit, sampler.GlSampler);
+                finalSampler = _resources.GetSampler(samplerHandle).GlSampler;
             }
-            else
-            {
-                _gl.BindSampler((uint)cs.TextureUnit, 0);
-            }
+            BindSamplerOnUnit(unit, finalSampler);
         }
     }
 
     private void BindStorageBuffers(IReadOnlyList<GlslStorageBufferBinding> bindings)
     {
-        foreach (var sb in bindings)
+        for (int i = 0; i < bindings.Count; i++)
         {
+            var sb = bindings[i];
             var stage = MapFromDxbcStage(sb.Stage);
             if (sb.IsAppendBuffer)
             {
                 if (_activeAppendTarget.IsValid)
                 {
                     var append = _resources.GetAppendBuffer(_activeAppendTarget);
-                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, append.DataBuffer);
+                    BindStorageBufferBase((uint)sb.BindingPoint, append.DataBuffer);
                     if (sb.CounterBindingPoint >= 0)
                     {
-                        _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.CounterBindingPoint, append.CounterBuffer);
+                        BindStorageBufferBase((uint)sb.CounterBindingPoint, append.CounterBuffer);
                     }
                 }
                 else
                 {
                     uint sink = EnsureZeroFallbackUavBuffer();
-                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, sink);
+                    BindStorageBufferBase((uint)sb.BindingPoint, sink);
                     if (sb.CounterBindingPoint >= 0)
                     {
-                        _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.CounterBindingPoint, sink);
+                        BindStorageBufferBase((uint)sb.CounterBindingPoint, sink);
                     }
                 }
                 continue;
@@ -1682,11 +2118,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 if (_boundComputeOutputBuffers.TryGetValue(sb.DxbcSlot, out var uavHandle) && uavHandle.IsValid)
                 {
                     var buf = _resources.GetComputeBuffer(uavHandle);
-                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, buf.GlBuffer);
+                    BindStorageBufferBase((uint)sb.BindingPoint, buf.GlBuffer);
                 }
                 else
                 {
-                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, EnsureZeroFallbackUavBuffer());
+                    BindStorageBufferBase((uint)sb.BindingPoint, EnsureZeroFallbackUavBuffer());
                 }
                 continue;
             }
@@ -1701,24 +2137,25 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     {
                         tboTex = EnsureTboForSource(src);
                     }
-                    _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)sb.TextureUnit);
-                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, tboTex);
-                    _gl.BindSampler((uint)sb.TextureUnit, 0);
+                    uint unit = (uint)sb.TextureUnit;
+                    BindTextureOnUnit(unit, GlDispatchTable.GL_TEXTURE_BUFFER, tboTex);
+                    BindSamplerOnUnit(unit, 0);
                 }
                 else
                 {
-                    _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, glBuf);
+                    BindStorageBufferBase((uint)sb.BindingPoint, glBuf);
                 }
             }
             else if (sb.UsesTextureBuffer)
             {
-                _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)sb.TextureUnit);
-                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, EnsureZeroFallbackTbo());
-                _gl.BindSampler((uint)sb.TextureUnit, 0);
+                uint unit = (uint)sb.TextureUnit;
+                uint tbo = EnsureZeroFallbackTbo();
+                BindTextureOnUnit(unit, GlDispatchTable.GL_TEXTURE_BUFFER, tbo);
+                BindSamplerOnUnit(unit, 0);
             }
             else
             {
-                _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, (uint)sb.BindingPoint, EnsureZeroFallbackBuffer());
+                BindStorageBufferBase((uint)sb.BindingPoint, EnsureZeroFallbackBuffer());
             }
         }
     }
@@ -1780,8 +2217,16 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             return _zeroFallbackTbo;
         }
-        _zeroFallbackTbo = _bufferAllocator.CreateBufferTexture(EnsureZeroFallbackBuffer());
-        return _zeroFallbackTbo;
+        uint fallbackBuffer = EnsureZeroFallbackBuffer();
+        try
+        {
+            _zeroFallbackTbo = _bufferAllocator.CreateBufferTexture(fallbackBuffer);
+            return _zeroFallbackTbo;
+        }
+        finally
+        {
+            InvalidateActiveTextureUnit();
+        }
     }
 
     private uint EnsureZeroFallbackTexture(uint target, bool isShadowComparison, DxbcReturnType returnType)
@@ -1920,6 +2365,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             finally
             {
                 _gl.BindTexture(target, 0);
+                InvalidateActiveTextureUnit();
             }
         });
 
@@ -1975,13 +2421,33 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         if (src.Buffer.IsValid)
         {
             var b = _resources.GetBuffer(src.Buffer);
-            if (b.TboTexture == 0) b.TboTexture = _bufferAllocator.CreateBufferTexture(b.GlBuffer);
+            if (b.TboTexture == 0)
+            {
+                try
+                {
+                    b.TboTexture = _bufferAllocator.CreateBufferTexture(b.GlBuffer);
+                }
+                finally
+                {
+                    InvalidateActiveTextureUnit();
+                }
+            }
             return b.TboTexture;
         }
         if (src.ComputeBuffer.IsValid)
         {
             var cb = _resources.GetComputeBuffer(src.ComputeBuffer);
-            if (cb.TboTexture == 0) cb.TboTexture = _bufferAllocator.CreateBufferTexture(cb.GlBuffer);
+            if (cb.TboTexture == 0)
+            {
+                try
+                {
+                    cb.TboTexture = _bufferAllocator.CreateBufferTexture(cb.GlBuffer);
+                }
+                finally
+                {
+                    InvalidateActiveTextureUnit();
+                }
+            }
             return cb.TboTexture;
         }
         throw new NotSupportedException("Append buffers cannot be bound as GL 4.1 texture buffers.");
@@ -1989,31 +2455,110 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void BindPipelineVao(GlGraphicsPipelineResource pipeline, GlBufferResource? indexBuffer)
     {
-        _gl.BindVertexArray(pipeline.Vao);
-        if (indexBuffer != null)
+        uint indexGlBuffer = indexBuffer?.GlBuffer ?? 0u;
+        if ((_bindingDirty & GlBindingDirtyFlags.VertexStreams) == 0
+            && _lastAppliedVaoIsConstantFree
+            && ReferenceEquals(_lastAppliedGraphicsPipeline, pipeline)
+            && ReferenceEquals(_lastAppliedIndexBuffer, indexBuffer)
+            && _lastAppliedIndexGlBuffer == indexGlBuffer
+            && _shadowVao != 0)
         {
-            _gl.BindBuffer(GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER, indexBuffer.GlBuffer);
+            return;
         }
 
-        uint lastArrayBuffer = 0;
-        foreach (var attr in pipeline.VertexAttributes)
+        var attrs = pipeline.VertexAttributes;
+        bool hasConstantStream = false;
+        var keyBuilder = new VaoCacheKeyBuilder(pipeline.Vao, indexGlBuffer);
+        for (int i = 0; i < attrs.Length; i++)
         {
-            if ((uint)attr.InputSlot >= (uint)_boundVertexStreamCount ||
-                _boundVertexStreams[attr.InputSlot] is not { Buffer: not null } stream)
+            int inputSlot = attrs[i].InputSlot;
+            if ((uint)inputSlot >= (uint)_boundVertexStreamCount ||
+                _boundVertexStreams[inputSlot] is not { Buffer: not null } stream)
             {
-                throw new InvalidOperationException($"No vertex buffer is bound to input slot {attr.InputSlot}.");
+                throw new InvalidOperationException($"No vertex buffer is bound to input slot {inputSlot}.");
             }
-
             if (stream.Stride == 0)
             {
-                BindConstantVertexAttribute(attr, stream.Buffer, stream.Offset + attr.ByteOffset);
+                hasConstantStream = true;
+            }
+            else
+            {
+                keyBuilder.SetStream(inputSlot, stream.Buffer.GlBuffer, stream.Stride, stream.Offset);
+            }
+        }
+
+        if (hasConstantStream)
+        {
+            BindVertexArray(pipeline.Vao);
+            if (indexBuffer != null)
+            {
+                _gl.BindBuffer(GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER, indexBuffer.GlBuffer);
+            }
+            ConfigureVaoAttributes(attrs, allowConstantStreams: true);
+            _lastAppliedGraphicsPipeline = pipeline;
+            _lastAppliedIndexBuffer = indexBuffer;
+            _lastAppliedIndexGlBuffer = indexGlBuffer;
+            _lastAppliedVaoIsConstantFree = false;
+            return;
+        }
+
+        VaoCacheKey key = keyBuilder.Build();
+        if (_vaoCache.TryGetValue(key, out uint cachedVao))
+        {
+            BindVertexArray(cachedVao);
+            _bindingDirty &= ~GlBindingDirtyFlags.VertexStreams;
+            _lastAppliedGraphicsPipeline = pipeline;
+            _lastAppliedIndexBuffer = indexBuffer;
+            _lastAppliedIndexGlBuffer = indexGlBuffer;
+            _lastAppliedVaoIsConstantFree = true;
+            return;
+        }
+
+        uint newVao = _gl.GenVertexArray();
+        try
+        {
+            BindVertexArray(newVao);
+            if (indexBuffer != null)
+            {
+                _gl.BindBuffer(GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER, indexBuffer.GlBuffer);
+            }
+            ConfigureVaoAttributes(attrs, allowConstantStreams: false);
+            RegisterCachedVao(in key, newVao);
+            _bindingDirty &= ~GlBindingDirtyFlags.VertexStreams;
+            _lastAppliedGraphicsPipeline = pipeline;
+            _lastAppliedIndexBuffer = indexBuffer;
+            _lastAppliedIndexGlBuffer = indexGlBuffer;
+            _lastAppliedVaoIsConstantFree = true;
+        }
+        catch
+        {
+            if (_shadowVao == newVao)
+            {
+                _shadowVao = 0;
+            }
+            _gl.DeleteVertexArray(newVao);
+            throw;
+        }
+    }
+
+    private void ConfigureVaoAttributes(VertexAttributeSlot[] attrs, bool allowConstantStreams)
+    {
+        uint lastArrayBuffer = 0;
+        for (int i = 0; i < attrs.Length; i++)
+        {
+            var attr = attrs[i];
+            var stream = _boundVertexStreams[attr.InputSlot];
+            var streamBuffer = stream.Buffer!;
+            if (allowConstantStreams && stream.Stride == 0)
+            {
+                BindConstantVertexAttribute(attr, streamBuffer, stream.Offset + attr.ByteOffset);
                 continue;
             }
 
-            if (stream.Buffer.GlBuffer != lastArrayBuffer)
+            if (streamBuffer.GlBuffer != lastArrayBuffer)
             {
-                _gl.BindBuffer(GlDispatchTable.GL_ARRAY_BUFFER, stream.Buffer.GlBuffer);
-                lastArrayBuffer = stream.Buffer.GlBuffer;
+                _gl.BindBuffer(GlDispatchTable.GL_ARRAY_BUFFER, streamBuffer.GlBuffer);
+                lastArrayBuffer = streamBuffer.GlBuffer;
             }
             _gl.EnableVertexAttribArray((uint)attr.Location);
             _gl.VertexAttribDivisor((uint)attr.Location, 0);
@@ -2088,7 +2633,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         if (topology == PreviewPrimitiveTopology.TrianglePatchList && _gl.PatchParameteri != null)
         {
-            _gl.PatchParameteri(GlDispatchTable.GL_PATCH_VERTICES, patchVertices > 0 ? patchVertices : 3);
+            int count = patchVertices > 0 ? patchVertices : 3;
+            if (_shadowPatchVertices != count)
+            {
+                _gl.PatchParameteri(GlDispatchTable.GL_PATCH_VERTICES, count);
+                _shadowPatchVertices = count;
+            }
         }
     }
 
@@ -2114,8 +2664,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         bool depth = src.Desc.Format == PreviewTextureFormat.Depth32Float && dst.Desc.Format == src.Desc.Format;
         uint attachment = depth ? GlDispatchTable.GL_DEPTH_ATTACHMENT : GlDispatchTable.GL_COLOR_ATTACHMENT0;
         uint colorBuffer = depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0;
-        _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _blitReadFbo);
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _blitDrawFbo);
+        BindReadFramebuffer(_blitReadFbo);
+        BindDrawFramebuffer(_blitDrawFbo);
         try
         {
             if (depth)
@@ -2134,8 +2684,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, 0, 0);
             _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, 0, 0);
-            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
-            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
+            BindReadFramebuffer(0);
+            BindDrawFramebuffer(0);
         }
         dst.ShadowDepthMirrorDirty = true;
     }
@@ -2158,8 +2708,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         ResetWriteMasksForClear();
-        _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _blitReadFbo);
-        _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _blitDrawFbo);
+        BindReadFramebuffer(_blitReadFbo);
+        BindDrawFramebuffer(_blitDrawFbo);
         try
         {
             Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, src, sourceMip, sourceSlice);
@@ -2172,8 +2722,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
             _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
-            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
-            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
+            BindReadFramebuffer(0);
+            BindDrawFramebuffer(0);
         }
         dst.ShadowDepthMirrorDirty = true;
     }
@@ -2195,8 +2745,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         // Supported either natively via ARB_shader_viewport_layer_array or via synthesized pass-through Geometry Shader on OpenGL 4.1.
     }
 
-    internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height) =>
-        _readback.TryQueuePresentationReadback(source, width, height);
+    internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height)
+    {
+        try
+        {
+            return _readback.TryQueuePresentationReadback(source, width, height);
+        }
+        finally
+        {
+            _shadowReadFbo = 0;
+        }
+    }
 
     internal bool TryCompletePresentationReadbackInto(Span<byte> destination, ulong timeoutNanoseconds = 0) =>
         _readback.TryCompletePresentationReadbackInto(destination, timeoutNanoseconds);
@@ -2204,14 +2763,32 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0) =>
         _readback.TryCompletePresentationReadback(timeoutNanoseconds);
 
-    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
-        _readback.ReadPixels(source, width, height, format);
+    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
+    {
+        try
+        {
+            return _readback.ReadPixels(source, width, height, format);
+        }
+        finally
+        {
+            _shadowReadFbo = 0;
+        }
+    }
 
     internal void CancelPendingPresentationReadback() =>
         _readback.CancelPendingPresentationReadback();
 
-    public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination) =>
-        _readback.ReadPixelsInto(source, width, height, format, destination);
+    public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
+    {
+        try
+        {
+            _readback.ReadPixelsInto(source, width, height, format, destination);
+        }
+        finally
+        {
+            _shadowReadFbo = 0;
+        }
+    }
 
     // Disposal
 
@@ -2221,9 +2798,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         using (_context.EnterScope())
         {
             if (_disposed) return;
-            if (_activeAppendTarget == handle) _activeAppendTarget = default;
+            if (_activeAppendTarget == handle)
+            {
+                _activeAppendTarget = default;
+                _bindingDirty |= GlBindingDirtyFlags.Storage;
+            }
             foreach (var (slot, source) in _boundStructuredBuffers)
-                if (source.AppendBuffer == handle) _boundStructuredBuffers.Remove(slot);
+                if (source.AppendBuffer == handle)
+                {
+                    _boundStructuredBuffers.Remove(slot);
+                    _bindingDirty |= GlBindingDirtyFlags.Storage;
+                }
             _resources.DestroyAppendBuffer(handle);
         }
     }
@@ -2235,9 +2820,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             if (_disposed) return;
             foreach (var (slot, source) in _boundStructuredBuffers)
-                if (source.ComputeBuffer == handle) _boundStructuredBuffers.Remove(slot);
+                if (source.ComputeBuffer == handle)
+                {
+                    _boundStructuredBuffers.Remove(slot);
+                    _bindingDirty |= GlBindingDirtyFlags.Storage;
+                }
             foreach (var (slot, buffer) in _boundComputeOutputBuffers)
-                if (buffer == handle) _boundComputeOutputBuffers.Remove(slot);
+                if (buffer == handle)
+                {
+                    _boundComputeOutputBuffers.Remove(slot);
+                    _bindingDirty |= GlBindingDirtyFlags.Storage;
+                }
             _resources.DestroyComputeBuffer(handle);
         }
     }
@@ -2249,20 +2842,30 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             if (_disposed || _resources.DestroyBuffer(handle) is not { } resource) return;
             foreach (var (slot, source) in _boundStructuredBuffers)
-                if (source.Buffer == handle) _boundStructuredBuffers.Remove(slot);
+                if (source.Buffer == handle)
+                {
+                    _boundStructuredBuffers.Remove(slot);
+                    _bindingDirty |= GlBindingDirtyFlags.Storage;
+                }
             foreach (var (slot, buffer) in _boundConstantBuffers)
-                if (buffer.Handle == handle) _boundConstantBuffers.Remove(slot);
+                if (buffer.Handle == handle)
+                {
+                    _boundConstantBuffers.Remove(slot);
+                    _bindingDirty |= GlBindingDirtyFlags.Uniforms;
+                }
             for (int i = 0; i < _boundVertexStreamCount; i++)
             {
                 if (ReferenceEquals(_boundVertexStreams[i].Buffer, resource))
                 {
                     _boundVertexStreams[i] = default;
+                    _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
                 }
             }
             if (ReferenceEquals(_boundIndexBuffer, resource))
             {
                 _boundIndexBuffer = null;
                 _boundIndexByteOffset = 0;
+                _bindingDirty |= GlBindingDirtyFlags.VertexStreams;
             }
         }
     }
@@ -2276,6 +2879,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             if (ReferenceEquals(_activeGraphicsPipeline, pipeline))
             {
                 _activeGraphicsPipeline = null;
+            }
+            if (ReferenceEquals(_lastAppliedGraphicsPipeline, pipeline))
+            {
+                _lastAppliedGraphicsPipeline = null;
+                _bindingDirty |= GlBindingDirtyFlags.Pipeline | GlBindingDirtyFlags.VertexStreams;
             }
         }
     }
@@ -2366,8 +2974,15 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
                 if (_zeroFallbackBuffer != 0) try { _gl.DeleteBuffer(_zeroFallbackBuffer); } catch { }
                 if (_zeroFallbackUavBuffer != 0) try { _gl.DeleteBuffer(_zeroFallbackUavBuffer); } catch { }
+                foreach (uint cachedFbo in _fboCache.Values)
+                {
+                    if (cachedFbo != 0) try { _gl.DeleteFramebuffer(cachedFbo); } catch { }
+                }
+                foreach (uint cachedVao in _vaoCache.Values)
+                {
+                    if (cachedVao != 0) try { _gl.DeleteVertexArray(cachedVao); } catch { }
+                }
                 if (_emptyVao != 0) try { _gl.DeleteVertexArray(_emptyVao); } catch { }
-                if (_drawFbo != 0) try { _gl.DeleteFramebuffer(_drawFbo); } catch { }
                 if (_readFbo != 0) try { _gl.DeleteFramebuffer(_readFbo); } catch { }
                 if (_blitReadFbo != 0) try { _gl.DeleteFramebuffer(_blitReadFbo); } catch { }
                 if (_blitDrawFbo != 0) try { _gl.DeleteFramebuffer(_blitDrawFbo); } catch { }
@@ -2383,6 +2998,12 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
         finally
         {
+            _fboCache.Clear();
+            _fboByTexture.Clear();
+            _vaoCache.Clear();
+            _vaoByPipeline.Clear();
+            _vaoByBuffer.Clear();
+            _cpuComputeScratch = null;
             _boundConstantBuffers.Clear();
             _boundTextures.Clear();
             _boundSamplers.Clear();
@@ -2396,6 +3017,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _zeroFallbackUavBuffer = 0;
             _resources.OomEvictionCallback = null;
             _resources.TrimReadbackCallback = null;
+            _resources.GlTextureInvalidatedCallback = null;
+            _resources.GlBufferInvalidatedCallback = null;
+            _resources.GlSamplerInvalidatedCallback = null;
+            _resources.GlVaoInvalidatedCallback = null;
+            _resources.GlProgramInvalidatedCallback = null;
+            _resources.GlActiveTextureInvalidatedCallback = null;
+            ResetShadowState();
             _activeGraphicsPipeline = null;
             _activeComputePipeline = null;
             _activeAppendTarget = default;
@@ -2408,61 +3036,660 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    // GL State & Format Mapping Helpers
-
-    private void ClearDrawFboAttachments()
+    private uint GetOrCreateDrawFbo(in FboCacheKey key)
     {
-        for (uint i = 0; i < 8; i++)
+        if (_fboCache.TryGetValue(key, out uint existing))
         {
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0 + i, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            return existing;
         }
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+
+        uint fbo = _gl.GenFramebuffer();
+        try
+        {
+            BindDrawFramebuffer(fbo);
+            if (key.ColorCount > 0)
+            {
+                uint* drawBufs = stackalloc uint[8];
+                for (int i = 0; i < key.ColorCount; i++)
+                {
+                    uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0 + (uint)i;
+                    AttachFboColorKey(attachment, key.GetColor(i));
+                    drawBufs[i] = attachment;
+                }
+                _gl.DrawBuffers(key.ColorCount, drawBufs);
+            }
+            else
+            {
+                _gl.DrawBuffer(GlDispatchTable.GL_NONE);
+            }
+
+            if (key.HasDepth)
+            {
+                AttachFboDepthKey(key.Depth);
+            }
+
+            uint status = _gl.CheckFramebufferStatus(GlDispatchTable.GL_DRAW_FRAMEBUFFER);
+            if (status != GlDispatchTable.GL_FRAMEBUFFER_COMPLETE)
+            {
+                throw new InvalidOperationException($"OpenGL render pass FBO is incomplete (0x{status:X4}).");
+            }
+
+            _fboCache.Add(key, fbo);
+            RegisterFboTextureLinks(in key);
+            return fbo;
+        }
+        catch
+        {
+            if (_shadowDrawFbo == fbo)
+            {
+                _shadowDrawFbo = 0;
+            }
+            _gl.DeleteFramebuffer(fbo);
+            BindDrawFramebuffer(0);
+            throw;
+        }
     }
 
-    private void AttachColorToDrawFbo(uint attachment, GlTextureResource tex, int arraySlice = -1, int mipLevel = 0)
+    private void RegisterFboTextureLinks(in FboCacheKey key)
     {
-        if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+        for (int i = 0; i < key.ColorCount; i++)
         {
-            if (arraySlice >= 0)
+            AddFboTextureLink(key.GetColor(i).GlTexture, in key);
+        }
+        if (key.HasDepth)
+        {
+            AddFboTextureLink(key.Depth.GlTexture, in key);
+        }
+    }
+
+    private void AddFboTextureLink(uint glTexture, in FboCacheKey key)
+    {
+        if (glTexture == 0)
+        {
+            return;
+        }
+        if (!_fboByTexture.TryGetValue(glTexture, out var list))
+        {
+            list = new List<FboCacheKey>(2);
+            _fboByTexture.Add(glTexture, list);
+        }
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i].Equals(key))
+            {
+                return;
+            }
+        }
+        list.Add(key);
+    }
+
+    private void RemoveFboTextureLink(uint glTexture, in FboCacheKey key)
+    {
+        if (glTexture == 0 || !_fboByTexture.TryGetValue(glTexture, out var list))
+        {
+            return;
+        }
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].Equals(key))
+            {
+                list.RemoveAt(i);
+            }
+        }
+        if (list.Count == 0)
+        {
+            _fboByTexture.Remove(glTexture);
+        }
+    }
+
+    private void RegisterCachedVao(in VaoCacheKey key, uint vao)
+    {
+        _vaoCache.Add(key, vao);
+        AddVaoIndexLink(_vaoByPipeline, key.PipelineVao, in key);
+        if (key.IndexBuffer != 0)
+        {
+            AddVaoIndexLink(_vaoByBuffer, key.IndexBuffer, in key);
+        }
+        for (int i = 0; i < 8; i++)
+        {
+            uint vb = key.GetStream(i).GlBuffer;
+            if (vb != 0)
+            {
+                AddVaoIndexLink(_vaoByBuffer, vb, in key);
+            }
+        }
+    }
+
+    private static void AddVaoIndexLink(Dictionary<uint, List<VaoCacheKey>> map, uint id, in VaoCacheKey key)
+    {
+        if (!map.TryGetValue(id, out var list))
+        {
+            list = new List<VaoCacheKey>(2);
+            map.Add(id, list);
+        }
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i].Equals(key))
+            {
+                return;
+            }
+        }
+        list.Add(key);
+    }
+
+    private static void RemoveVaoIndexLink(Dictionary<uint, List<VaoCacheKey>> map, uint id, in VaoCacheKey key)
+    {
+        if (id == 0 || !map.TryGetValue(id, out var list))
+        {
+            return;
+        }
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].Equals(key))
+            {
+                list.RemoveAt(i);
+            }
+        }
+        if (list.Count == 0)
+        {
+            map.Remove(id);
+        }
+    }
+
+    private void EvictCachedVao(in VaoCacheKey key, uint skipPipeline = 0, uint skipBuffer = 0)
+    {
+        if (!_vaoCache.Remove(key, out uint vao))
+        {
+            return;
+        }
+        if (key.PipelineVao != skipPipeline)
+        {
+            RemoveVaoIndexLink(_vaoByPipeline, key.PipelineVao, in key);
+        }
+        if (key.IndexBuffer != 0 && key.IndexBuffer != skipBuffer)
+        {
+            RemoveVaoIndexLink(_vaoByBuffer, key.IndexBuffer, in key);
+        }
+        for (int i = 0; i < 8; i++)
+        {
+            uint vb = key.GetStream(i).GlBuffer;
+            if (vb != 0 && vb != skipBuffer)
+            {
+                RemoveVaoIndexLink(_vaoByBuffer, vb, in key);
+            }
+        }
+        if (_shadowVao == vao)
+        {
+            BindVertexArray(0);
+        }
+        if (!_disposed && vao != 0)
+        {
+            _gl.DeleteVertexArray(vao);
+        }
+    }
+
+    private void InvalidateGlTexture(uint glTexture)
+    {
+        if (glTexture == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < _shadowTextureUnits.Length; i++)
+        {
+            if (_shadowTextureUnits[i].LastTexture == glTexture)
+            {
+                _shadowTextureUnits[i].LastTarget = 0;
+                _shadowTextureUnits[i].LastTexture = 0;
+            }
+        }
+        _textureUnitInvalidationSeq++;
+        _bindingDirty |= GlBindingDirtyFlags.Samplers | GlBindingDirtyFlags.Storage;
+        if (_fboByTexture.Remove(glTexture, out var keys))
+        {
+            for (int i = 0; i < keys.Count; i++)
+            {
+                var key = keys[i];
+                if (!_fboCache.Remove(key, out uint cachedFbo))
+                {
+                    continue;
+                }
+                for (int c = 0; c < key.ColorCount; c++)
+                {
+                    uint other = key.GetColor(c).GlTexture;
+                    if (other != glTexture)
+                    {
+                        RemoveFboTextureLink(other, in key);
+                    }
+                }
+                if (key.HasDepth && key.Depth.GlTexture != glTexture)
+                {
+                    RemoveFboTextureLink(key.Depth.GlTexture, in key);
+                }
+                if (_shadowDrawFbo == cachedFbo)
+                {
+                    _shadowDrawFbo = 0;
+                }
+                if (!_disposed && cachedFbo != 0)
+                {
+                    _gl.DeleteFramebuffer(cachedFbo);
+                }
+            }
+        }
+    }
+
+    private void InvalidateGlBuffer(uint glBuffer)
+    {
+        if (glBuffer == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < _shadowUbos.Length; i++)
+        {
+            if (_shadowUbos[i].GlBuffer == glBuffer)
+            {
+                _shadowUbos[i] = default;
+            }
+        }
+        for (int i = 0; i < _shadowSsbos.Length; i++)
+        {
+            if (_shadowSsbos[i].GlBuffer == glBuffer)
+            {
+                _shadowSsbos[i] = default;
+            }
+        }
+        _bindingDirty |= GlBindingDirtyFlags.Uniforms | GlBindingDirtyFlags.Storage | GlBindingDirtyFlags.VertexStreams;
+        if (_vaoByBuffer.Remove(glBuffer, out var keys))
+        {
+            for (int i = 0; i < keys.Count; i++)
+            {
+                EvictCachedVao(keys[i], skipBuffer: glBuffer);
+            }
+        }
+    }
+
+    private void InvalidateGlSampler(uint glSampler)
+    {
+        if (glSampler == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < _shadowTextureUnits.Length; i++)
+        {
+            if (_shadowTextureUnits[i].HasSampler && _shadowTextureUnits[i].Sampler == glSampler)
+            {
+                _shadowTextureUnits[i].HasSampler = false;
+                _shadowTextureUnits[i].Sampler = 0;
+            }
+        }
+        _textureUnitInvalidationSeq++;
+        _bindingDirty |= GlBindingDirtyFlags.Samplers;
+    }
+
+    private void InvalidateGlVao(uint pipelineVao)
+    {
+        if (pipelineVao == 0)
+        {
+            return;
+        }
+        if (_shadowVao == pipelineVao)
+        {
+            _shadowVao = 0;
+        }
+        _bindingDirty |= GlBindingDirtyFlags.Pipeline | GlBindingDirtyFlags.VertexStreams;
+        _lastAppliedGraphicsPipeline = null;
+        _lastAppliedVaoIsConstantFree = false;
+        if (_vaoByPipeline.Remove(pipelineVao, out var keys))
+        {
+            for (int i = 0; i < keys.Count; i++)
+            {
+                EvictCachedVao(keys[i], skipPipeline: pipelineVao);
+            }
+        }
+    }
+
+    private void InvalidateGlProgram(uint program)
+    {
+        if (program != 0 && _shadowProgram == program)
+        {
+            _shadowProgram = 0;
+        }
+    }
+
+    private void InvalidateActiveTextureUnit()
+    {
+        _textureUnitInvalidationSeq++;
+        _bindingDirty |= GlBindingDirtyFlags.Samplers | GlBindingDirtyFlags.Storage;
+        if (_shadowActiveUnit >= 0 && _shadowActiveUnit < _shadowTextureUnits.Length)
+        {
+            _shadowTextureUnits[_shadowActiveUnit].LastTarget = 0;
+            _shadowTextureUnits[_shadowActiveUnit].LastTexture = 0;
+            return;
+        }
+        for (int i = 0; i < _shadowTextureUnits.Length; i++)
+        {
+            _shadowTextureUnits[i].LastTarget = 0;
+            _shadowTextureUnits[i].LastTexture = 0;
+        }
+    }
+
+    private void ResetShadowState()
+    {
+        _bindingDirty = GlBindingDirtyFlags.All;
+        _lastAppliedGraphicsPipeline = null;
+        _lastAppliedIndexBuffer = null;
+        _lastAppliedIndexGlBuffer = 0;
+        _lastAppliedVaoIsConstantFree = false;
+        _shadowProgram = 0;
+        _shadowDrawFbo = 0;
+        _shadowReadFbo = 0;
+        _shadowVao = 0;
+        _hasShadowViewport = false;
+        _hasShadowScissorTest = false;
+        _hasShadowScissorRect = false;
+        _hasShadowFramebufferSrgb = false;
+        _hasShadowFrontFace = false;
+        _hasShadowCull = false;
+        _hasShadowCullFace = false;
+        _hasShadowDepthClamp = false;
+        _hasShadowPolyOffset = false;
+        _hasShadowPolyOffsetValues = false;
+        _hasShadowMultisample = false;
+        _hasShadowAlphaToCov = false;
+        _hasShadowDepthTest = false;
+        _hasShadowDepthFunc = false;
+        _hasShadowDepthMask = false;
+        _hasShadowStencilTest = false;
+        _hasShadowStencilFrontFunc = false;
+        _hasShadowStencilFrontOp = false;
+        _hasShadowStencilBackFunc = false;
+        _hasShadowStencilBackOp = false;
+        _hasShadowStencilWriteMask = false;
+        _shadowPatchVertices = 0;
+        _hasShadowGlobalColorMask = false;
+        _shadowAllRtsMatchGlobalMask = false;
+        _hasShadowGlobalBlendEnable = false;
+        _shadowAllRtsMatchGlobalBlendEnable = false;
+        _hasShadowGlobalBlendFunc = false;
+        _shadowAllRtsMatchGlobalBlendFunc = false;
+        _hasShadowGlobalBlendEq = false;
+        _shadowAllRtsMatchGlobalBlendEq = false;
+        Array.Clear(_shadowRtBlendFuncValid);
+        Array.Clear(_shadowRtBlendEqValid);
+        _shadowActiveUnit = -1;
+        Array.Clear(_shadowTextureUnits);
+        Array.Clear(_shadowUbos);
+        Array.Clear(_shadowSsbos);
+    }
+
+    private void UseProgram(uint program)
+    {
+        if (_shadowProgram != program)
+        {
+            _gl.UseProgram(program);
+            _shadowProgram = program;
+        }
+    }
+
+    private void BindDrawFramebuffer(uint fbo)
+    {
+        if (_shadowDrawFbo != fbo)
+        {
+            _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, fbo);
+            _shadowDrawFbo = fbo;
+        }
+    }
+
+    private void BindReadFramebuffer(uint fbo)
+    {
+        if (_shadowReadFbo != fbo)
+        {
+            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, fbo);
+            _shadowReadFbo = fbo;
+        }
+    }
+
+    private void BindVertexArray(uint vao)
+    {
+        if (_shadowVao != vao)
+        {
+            _gl.BindVertexArray(vao);
+            _shadowVao = vao;
+        }
+    }
+
+    private void SetViewport(int x, int y, int width, int height)
+    {
+        if (!_hasShadowViewport || _shadowVpX != x || _shadowVpY != y || _shadowVpW != width || _shadowVpH != height)
+        {
+            _gl.Viewport(x, y, width, height);
+            _hasShadowViewport = true;
+            _shadowVpX = x;
+            _shadowVpY = y;
+            _shadowVpW = width;
+            _shadowVpH = height;
+        }
+    }
+
+    private void SetScissorTest(bool enabled)
+    {
+        if (!_hasShadowScissorTest || _shadowScissorEnabled != enabled)
+        {
+            if (enabled) _gl.Enable(GlDispatchTable.GL_SCISSOR_TEST);
+            else _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
+            _hasShadowScissorTest = true;
+            _shadowScissorEnabled = enabled;
+        }
+    }
+
+    private void SetScissorRect(int x, int y, int width, int height)
+    {
+        if (!_hasShadowScissorRect || _shadowScissorX != x || _shadowScissorY != y || _shadowScissorW != width || _shadowScissorH != height)
+        {
+            _gl.Scissor(x, y, width, height);
+            _hasShadowScissorRect = true;
+            _shadowScissorX = x;
+            _shadowScissorY = y;
+            _shadowScissorW = width;
+            _shadowScissorH = height;
+        }
+    }
+
+    private void SetFramebufferSrgb(bool enabled)
+    {
+        if (!_hasShadowFramebufferSrgb || _shadowFramebufferSrgb != enabled)
+        {
+            if (enabled) _gl.Enable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
+            else _gl.Disable(GlDispatchTable.GL_FRAMEBUFFER_SRGB);
+            _hasShadowFramebufferSrgb = true;
+            _shadowFramebufferSrgb = enabled;
+        }
+    }
+
+    private void SetDepthMask(bool enabled)
+    {
+        if (!_hasShadowDepthMask || _shadowDepthMask != enabled)
+        {
+            _gl.DepthMask(enabled ? (byte)1 : (byte)0);
+            _hasShadowDepthMask = true;
+            _shadowDepthMask = enabled;
+        }
+    }
+
+    private void SetStencilWriteMask(uint mask)
+    {
+        if (!_hasShadowStencilWriteMask || _shadowStencilWriteMask != mask)
+        {
+            _gl.StencilMaskSeparate(GlDispatchTable.GL_FRONT_AND_BACK, mask);
+            _hasShadowStencilWriteMask = true;
+            _shadowStencilWriteMask = mask;
+        }
+    }
+
+    private void SetGlobalColorMask(byte mask)
+    {
+        if (_hasShadowGlobalColorMask && _shadowAllRtsMatchGlobalMask && _shadowGlobalColorMask == mask)
+        {
+            return;
+        }
+        _gl.ColorMask(
+            (mask & 1) != 0 ? (byte)1 : (byte)0,
+            (mask & 2) != 0 ? (byte)1 : (byte)0,
+            (mask & 4) != 0 ? (byte)1 : (byte)0,
+            (mask & 8) != 0 ? (byte)1 : (byte)0);
+        _hasShadowGlobalColorMask = true;
+        _shadowAllRtsMatchGlobalMask = true;
+        _shadowGlobalColorMask = mask;
+        Array.Fill(_shadowRtColorMask, mask);
+    }
+
+    private void EnsureTextureUnitCapacity(int unit)
+    {
+        if (unit >= _shadowTextureUnits.Length)
+        {
+            int nextSize = _shadowTextureUnits.Length == 0 ? 16 : _shadowTextureUnits.Length;
+            while (nextSize <= unit)
+            {
+                nextSize *= 2;
+            }
+            Array.Resize(ref _shadowTextureUnits, nextSize);
+        }
+    }
+
+    private void SetActiveTextureUnit(uint unit)
+    {
+        int index = (int)unit;
+        EnsureTextureUnitCapacity(index);
+        if (_shadowActiveUnit != index)
+        {
+            _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + unit);
+            _shadowActiveUnit = index;
+        }
+    }
+
+    private void BindTextureOnUnit(uint unit, uint target, uint texture)
+    {
+        int index = (int)unit;
+        EnsureTextureUnitCapacity(index);
+        ref var slot = ref _shadowTextureUnits[index];
+        if (slot.LastTarget == target && slot.LastTexture == texture)
+        {
+            return;
+        }
+        SetActiveTextureUnit(unit);
+        _gl.BindTexture(target, texture);
+        slot.LastTarget = target;
+        slot.LastTexture = texture;
+    }
+
+    private void BindSamplerOnUnit(uint unit, uint sampler)
+    {
+        int index = (int)unit;
+        EnsureTextureUnitCapacity(index);
+        ref var slot = ref _shadowTextureUnits[index];
+        if (slot.HasSampler && slot.Sampler == sampler)
+        {
+            return;
+        }
+        _gl.BindSampler(unit, sampler);
+        slot.HasSampler = true;
+        slot.Sampler = sampler;
+    }
+
+    private static void EnsureBufferShadowCapacity(ref IndexedBufferShadow[] table, int index)
+    {
+        if (index >= table.Length)
+        {
+            int nextSize = table.Length == 0 ? 16 : table.Length;
+            while (nextSize <= index)
+            {
+                nextSize *= 2;
+            }
+            Array.Resize(ref table, nextSize);
+        }
+    }
+
+    private void BindUniformBufferBase(uint bindingPoint, uint glBuffer)
+    {
+        int index = (int)bindingPoint;
+        EnsureBufferShadowCapacity(ref _shadowUbos, index);
+        ref var slot = ref _shadowUbos[index];
+        if (slot.Mode == 1 && slot.GlBuffer == glBuffer)
+        {
+            return;
+        }
+        _gl.BindBufferBase(GlDispatchTable.GL_UNIFORM_BUFFER, bindingPoint, glBuffer);
+        slot = new IndexedBufferShadow(glBuffer, 0, 0, 1);
+    }
+
+    private void BindUniformBufferRange(uint bindingPoint, uint glBuffer, nint offset, nint size)
+    {
+        int index = (int)bindingPoint;
+        EnsureBufferShadowCapacity(ref _shadowUbos, index);
+        ref var slot = ref _shadowUbos[index];
+        if (slot.Mode == 2 && slot.GlBuffer == glBuffer && slot.Offset == offset && slot.Size == size)
+        {
+            return;
+        }
+        _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, bindingPoint, glBuffer, offset, size);
+        slot = new IndexedBufferShadow(glBuffer, offset, size, 2);
+    }
+
+    private void BindStorageBufferBase(uint bindingPoint, uint glBuffer)
+    {
+        int index = (int)bindingPoint;
+        EnsureBufferShadowCapacity(ref _shadowSsbos, index);
+        ref var slot = ref _shadowSsbos[index];
+        if (slot.Mode == 1 && slot.GlBuffer == glBuffer)
+        {
+            return;
+        }
+        _gl.BindBufferBase(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, bindingPoint, glBuffer);
+        slot = new IndexedBufferShadow(glBuffer, 0, 0, 1);
+    }
+
+    private void AttachFboColorKey(uint attachment, FboAttachmentKey color)
+    {
+        if (color.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+        {
+            if (color.ArraySlice >= 0)
             {
                 _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment,
-                    GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)arraySlice, tex.GlTexture, mipLevel);
+                    GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)color.ArraySlice, color.GlTexture, color.MipLevel);
             }
             else
             {
-                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel);
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.GlTexture, color.MipLevel);
             }
         }
-        else if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+        else if (color.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY or GlDispatchTable.GL_TEXTURE_3D)
         {
-            if (arraySlice >= 0)
+            if (color.ArraySlice >= 0)
             {
-                _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel, arraySlice);
+                _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.GlTexture, color.MipLevel, color.ArraySlice);
             }
             else
             {
-                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel);
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.GlTexture, color.MipLevel);
             }
         }
         else
         {
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, mipLevel);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, color.Target, color.GlTexture, color.MipLevel);
         }
     }
 
-    private void AttachDepthToDrawFbo(GlTextureResource tex)
+    private void AttachFboDepthKey(FboAttachmentKey depth)
     {
-        uint attachment = tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8
+        uint attachment = depth.IsDepthStencil
             ? GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT
             : GlDispatchTable.GL_DEPTH_ATTACHMENT;
-        if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+        if (depth.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
         {
-            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, depth.GlTexture, 0);
         }
         else
         {
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, 0);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, depth.Target, depth.GlTexture, 0);
         }
     }
 
@@ -2485,93 +3712,220 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private void ApplyGraphicsState(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends,
         bool multisample, byte stencilReference, bool frontCounterClockwise = true)
     {
-        // Y-negation in clip space reverses screen-space winding; flip FrontFace to GL_CW so FrontCounterClockwise=1 matches D3D11.
         bool ccw = _profile.FlipClipY ? !frontCounterClockwise : frontCounterClockwise;
-        _gl.FrontFace(ccw ? GlDispatchTable.GL_CCW : GlDispatchTable.GL_CW);
+        uint frontFace = ccw ? GlDispatchTable.GL_CCW : GlDispatchTable.GL_CW;
+        if (!_hasShadowFrontFace || _shadowFrontFace != frontFace)
+        {
+            _gl.FrontFace(frontFace);
+            _hasShadowFrontFace = true;
+            _shadowFrontFace = frontFace;
+        }
 
         if (state.Cull == ShaderPreviewCull.Off)
         {
-            _gl.Disable(GlDispatchTable.GL_CULL_FACE);
+            if (!_hasShadowCull || _shadowCullEnabled)
+            {
+                _gl.Disable(GlDispatchTable.GL_CULL_FACE);
+                _hasShadowCull = true;
+                _shadowCullEnabled = false;
+            }
         }
         else
         {
-            _gl.Enable(GlDispatchTable.GL_CULL_FACE);
-            _gl.CullFace(state.Cull == ShaderPreviewCull.Front ? GlDispatchTable.GL_FRONT : GlDispatchTable.GL_BACK);
+            if (!_hasShadowCull || !_shadowCullEnabled)
+            {
+                _gl.Enable(GlDispatchTable.GL_CULL_FACE);
+                _hasShadowCull = true;
+                _shadowCullEnabled = true;
+            }
+            uint cullFace = state.Cull == ShaderPreviewCull.Front ? GlDispatchTable.GL_FRONT : GlDispatchTable.GL_BACK;
+            if (!_hasShadowCullFace || _shadowCullFace != cullFace)
+            {
+                _gl.CullFace(cullFace);
+                _hasShadowCullFace = true;
+                _shadowCullFace = cullFace;
+            }
         }
 
-        if (state.ZClip)
+        bool depthClamp = !state.ZClip;
+        if (!_hasShadowDepthClamp || _shadowDepthClampEnabled != depthClamp)
         {
-            _gl.Disable(GlDispatchTable.GL_DEPTH_CLAMP);
-        }
-        else
-        {
-            _gl.Enable(GlDispatchTable.GL_DEPTH_CLAMP);
+            if (depthClamp) _gl.Enable(GlDispatchTable.GL_DEPTH_CLAMP);
+            else _gl.Disable(GlDispatchTable.GL_DEPTH_CLAMP);
+            _hasShadowDepthClamp = true;
+            _shadowDepthClampEnabled = depthClamp;
         }
 
-        if (state.OffsetFactor != 0f || state.OffsetUnits != 0)
+        bool polyOffset = state.OffsetFactor != 0f || state.OffsetUnits != 0;
+        if (polyOffset)
         {
-            _gl.Enable(GlDispatchTable.GL_POLYGON_OFFSET_FILL);
-            _gl.PolygonOffset(state.OffsetFactor, state.OffsetUnits);
+            if (!_hasShadowPolyOffset || !_shadowPolyOffsetEnabled)
+            {
+                _gl.Enable(GlDispatchTable.GL_POLYGON_OFFSET_FILL);
+                _hasShadowPolyOffset = true;
+                _shadowPolyOffsetEnabled = true;
+            }
+            if (!_hasShadowPolyOffsetValues || _shadowPolyOffsetFactor != state.OffsetFactor || _shadowPolyOffsetUnits != state.OffsetUnits)
+            {
+                _gl.PolygonOffset(state.OffsetFactor, state.OffsetUnits);
+                _hasShadowPolyOffsetValues = true;
+                _shadowPolyOffsetFactor = state.OffsetFactor;
+                _shadowPolyOffsetUnits = state.OffsetUnits;
+            }
         }
-        else
+        else if (!_hasShadowPolyOffset || _shadowPolyOffsetEnabled)
         {
             _gl.Disable(GlDispatchTable.GL_POLYGON_OFFSET_FILL);
+            _hasShadowPolyOffset = true;
+            _shadowPolyOffsetEnabled = false;
         }
 
-        if (multisample) _gl.Enable(GlDispatchTable.GL_MULTISAMPLE);
-        else _gl.Disable(GlDispatchTable.GL_MULTISAMPLE);
+        if (!_hasShadowMultisample || _shadowMultisampleEnabled != multisample)
+        {
+            if (multisample) _gl.Enable(GlDispatchTable.GL_MULTISAMPLE);
+            else _gl.Disable(GlDispatchTable.GL_MULTISAMPLE);
+            _hasShadowMultisample = true;
+            _shadowMultisampleEnabled = multisample;
+        }
 
-        if (state.AlphaToMask) _gl.Enable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
-        else _gl.Disable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
+        if (!_hasShadowAlphaToCov || _shadowAlphaToCovEnabled != state.AlphaToMask)
+        {
+            if (state.AlphaToMask) _gl.Enable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
+            else _gl.Disable(GlDispatchTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
+            _hasShadowAlphaToCov = true;
+            _shadowAlphaToCovEnabled = state.AlphaToMask;
+        }
 
         bool depthEnabled = state.ZWrite || state.ZTest != ShaderPreviewDepth.Off;
+        if (!_hasShadowDepthTest || _shadowDepthTestEnabled != depthEnabled)
+        {
+            if (depthEnabled) _gl.Enable(GlDispatchTable.GL_DEPTH_TEST);
+            else _gl.Disable(GlDispatchTable.GL_DEPTH_TEST);
+            _hasShadowDepthTest = true;
+            _shadowDepthTestEnabled = depthEnabled;
+        }
+        SetDepthMask(depthEnabled && state.ZWrite);
         if (depthEnabled)
         {
-            _gl.Enable(GlDispatchTable.GL_DEPTH_TEST);
-            _gl.DepthMask(state.ZWrite ? (byte)1 : (byte)0);
-            _gl.DepthFunc(MapDepthFunc(state.ZTest));
-        }
-        else
-        {
-            _gl.Disable(GlDispatchTable.GL_DEPTH_TEST);
-            _gl.DepthMask(0);
+            uint depthFunc = MapDepthFunc(state.ZTest);
+            if (!_hasShadowDepthFunc || _shadowDepthFunc != depthFunc)
+            {
+                _gl.DepthFunc(depthFunc);
+                _hasShadowDepthFunc = true;
+                _shadowDepthFunc = depthFunc;
+            }
         }
 
         if (state.Stencil is { } st)
         {
-            _gl.Enable(GlDispatchTable.GL_STENCIL_TEST);
-            _gl.StencilFuncSeparate(GlDispatchTable.GL_FRONT, MapDepthFunc(st.Front.Function), stencilReference, st.ReadMask);
-            _gl.StencilOpSeparate(GlDispatchTable.GL_FRONT, MapStencilOp(st.Front.Fail), MapStencilOp(st.Front.DepthFail), MapStencilOp(st.Front.Pass));
-            _gl.StencilFuncSeparate(GlDispatchTable.GL_BACK, MapDepthFunc(st.Back.Function), stencilReference, st.ReadMask);
-            _gl.StencilOpSeparate(GlDispatchTable.GL_BACK, MapStencilOp(st.Back.Fail), MapStencilOp(st.Back.DepthFail), MapStencilOp(st.Back.Pass));
-            _gl.StencilMaskSeparate(GlDispatchTable.GL_FRONT_AND_BACK, st.WriteMask);
+            if (!_hasShadowStencilTest || !_shadowStencilEnabled)
+            {
+                _gl.Enable(GlDispatchTable.GL_STENCIL_TEST);
+                _hasShadowStencilTest = true;
+                _shadowStencilEnabled = true;
+            }
+            uint frontFunc = MapDepthFunc(st.Front.Function);
+            if (!_hasShadowStencilFrontFunc || _shadowStencilFrontFunc != frontFunc || _shadowStencilFrontRef != stencilReference || _shadowStencilFrontReadMask != st.ReadMask)
+            {
+                _gl.StencilFuncSeparate(GlDispatchTable.GL_FRONT, frontFunc, stencilReference, st.ReadMask);
+                _hasShadowStencilFrontFunc = true;
+                _shadowStencilFrontFunc = frontFunc;
+                _shadowStencilFrontRef = stencilReference;
+                _shadowStencilFrontReadMask = st.ReadMask;
+            }
+            uint ff = MapStencilOp(st.Front.Fail);
+            uint fdf = MapStencilOp(st.Front.DepthFail);
+            uint fp = MapStencilOp(st.Front.Pass);
+            if (!_hasShadowStencilFrontOp || _shadowStencilFrontFail != ff || _shadowStencilFrontDepthFail != fdf || _shadowStencilFrontPass != fp)
+            {
+                _gl.StencilOpSeparate(GlDispatchTable.GL_FRONT, ff, fdf, fp);
+                _hasShadowStencilFrontOp = true;
+                _shadowStencilFrontFail = ff;
+                _shadowStencilFrontDepthFail = fdf;
+                _shadowStencilFrontPass = fp;
+            }
+            uint backFunc = MapDepthFunc(st.Back.Function);
+            if (!_hasShadowStencilBackFunc || _shadowStencilBackFunc != backFunc || _shadowStencilBackRef != stencilReference || _shadowStencilBackReadMask != st.ReadMask)
+            {
+                _gl.StencilFuncSeparate(GlDispatchTable.GL_BACK, backFunc, stencilReference, st.ReadMask);
+                _hasShadowStencilBackFunc = true;
+                _shadowStencilBackFunc = backFunc;
+                _shadowStencilBackRef = stencilReference;
+                _shadowStencilBackReadMask = st.ReadMask;
+            }
+            uint bf = MapStencilOp(st.Back.Fail);
+            uint bdf = MapStencilOp(st.Back.DepthFail);
+            uint bp = MapStencilOp(st.Back.Pass);
+            if (!_hasShadowStencilBackOp || _shadowStencilBackFail != bf || _shadowStencilBackDepthFail != bdf || _shadowStencilBackPass != bp)
+            {
+                _gl.StencilOpSeparate(GlDispatchTable.GL_BACK, bf, bdf, bp);
+                _hasShadowStencilBackOp = true;
+                _shadowStencilBackFail = bf;
+                _shadowStencilBackDepthFail = bdf;
+                _shadowStencilBackPass = bp;
+            }
+            SetStencilWriteMask(st.WriteMask);
         }
-        else
+        else if (!_hasShadowStencilTest || _shadowStencilEnabled)
         {
             _gl.Disable(GlDispatchTable.GL_STENCIL_TEST);
+            _hasShadowStencilTest = true;
+            _shadowStencilEnabled = false;
         }
 
-        // Always apply global state baseline to all draw buffers first so unspecified MRT slots never leak stale per-RT state.
-        byte mask = state.ColorMask;
-        _gl.ColorMask(
-            (mask & 1) != 0 ? (byte)1 : (byte)0,
-            (mask & 2) != 0 ? (byte)1 : (byte)0,
-            (mask & 4) != 0 ? (byte)1 : (byte)0,
-            (mask & 8) != 0 ? (byte)1 : (byte)0);
+        SetGlobalColorMask(state.ColorMask);
 
         if (state.Blend)
         {
-            _gl.Enable(GlDispatchTable.GL_BLEND);
-            _gl.BlendFuncSeparate(
-                MapBlendFactor(state.Source, alpha: false),
-                MapBlendFactor(state.Destination, alpha: false),
-                MapBlendFactor(state.SourceAlpha, alpha: true),
-                MapBlendFactor(state.DestinationAlpha, alpha: true));
-            _gl.BlendEquationSeparate(MapBlendOp(state.Operation), MapBlendOp(state.AlphaOperation));
+            if (!_hasShadowGlobalBlendEnable || !_shadowAllRtsMatchGlobalBlendEnable || !_shadowGlobalBlendEnabled)
+            {
+                _gl.Enable(GlDispatchTable.GL_BLEND);
+                _hasShadowGlobalBlendEnable = true;
+                _shadowAllRtsMatchGlobalBlendEnable = true;
+                _shadowGlobalBlendEnabled = true;
+                Array.Fill(_shadowRtBlendEnabled, true);
+            }
+            uint srcRgb = MapBlendFactor(state.Source, alpha: false);
+            uint dstRgb = MapBlendFactor(state.Destination, alpha: false);
+            uint srcA = MapBlendFactor(state.SourceAlpha, alpha: true);
+            uint dstA = MapBlendFactor(state.DestinationAlpha, alpha: true);
+            if (!_hasShadowGlobalBlendFunc || !_shadowAllRtsMatchGlobalBlendFunc ||
+                _shadowGlobalSrcRgb != srcRgb || _shadowGlobalDstRgb != dstRgb || _shadowGlobalSrcA != srcA || _shadowGlobalDstA != dstA)
+            {
+                _gl.BlendFuncSeparate(srcRgb, dstRgb, srcA, dstA);
+                _hasShadowGlobalBlendFunc = true;
+                _shadowAllRtsMatchGlobalBlendFunc = true;
+                _shadowGlobalSrcRgb = srcRgb;
+                _shadowGlobalDstRgb = dstRgb;
+                _shadowGlobalSrcA = srcA;
+                _shadowGlobalDstA = dstA;
+                Array.Fill(_shadowRtBlendFuncValid, true);
+                Array.Fill(_shadowRtSrcRgb, srcRgb);
+                Array.Fill(_shadowRtDstRgb, dstRgb);
+                Array.Fill(_shadowRtSrcA, srcA);
+                Array.Fill(_shadowRtDstA, dstA);
+            }
+            uint eqRgb = MapBlendOp(state.Operation);
+            uint eqA = MapBlendOp(state.AlphaOperation);
+            if (!_hasShadowGlobalBlendEq || !_shadowAllRtsMatchGlobalBlendEq || _shadowGlobalEqRgb != eqRgb || _shadowGlobalEqA != eqA)
+            {
+                _gl.BlendEquationSeparate(eqRgb, eqA);
+                _hasShadowGlobalBlendEq = true;
+                _shadowAllRtsMatchGlobalBlendEq = true;
+                _shadowGlobalEqRgb = eqRgb;
+                _shadowGlobalEqA = eqA;
+                Array.Fill(_shadowRtBlendEqValid, true);
+                Array.Fill(_shadowRtEqRgb, eqRgb);
+                Array.Fill(_shadowRtEqA, eqA);
+            }
         }
-        else
+        else if (!_hasShadowGlobalBlendEnable || !_shadowAllRtsMatchGlobalBlendEnable || _shadowGlobalBlendEnabled)
         {
             _gl.Disable(GlDispatchTable.GL_BLEND);
+            _hasShadowGlobalBlendEnable = true;
+            _shadowAllRtsMatchGlobalBlendEnable = true;
+            _shadowGlobalBlendEnabled = false;
+            Array.Fill(_shadowRtBlendEnabled, false);
         }
 
         if (targetBlends is { Count: > 0 } && _supportsPerTargetBlend)
@@ -2581,26 +3935,323 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             {
                 var rt = targetBlends[i];
                 byte rtMask = rt.ColorMask;
-                _glColorMaski((uint)i,
-                    (rtMask & 1) != 0 ? (byte)1 : (byte)0,
-                    (rtMask & 2) != 0 ? (byte)1 : (byte)0,
-                    (rtMask & 4) != 0 ? (byte)1 : (byte)0,
-                    (rtMask & 8) != 0 ? (byte)1 : (byte)0);
+                if (_shadowRtColorMask[i] != rtMask)
+                {
+                    _glColorMaski((uint)i,
+                        (rtMask & 1) != 0 ? (byte)1 : (byte)0,
+                        (rtMask & 2) != 0 ? (byte)1 : (byte)0,
+                        (rtMask & 4) != 0 ? (byte)1 : (byte)0,
+                        (rtMask & 8) != 0 ? (byte)1 : (byte)0);
+                    _shadowRtColorMask[i] = rtMask;
+                    if (rtMask != _shadowGlobalColorMask)
+                    {
+                        _shadowAllRtsMatchGlobalMask = false;
+                    }
+                }
                 if (rt.Blend)
                 {
-                    _glEnablei(GlDispatchTable.GL_BLEND, (uint)i);
-                    _glBlendFuncSeparatei((uint)i,
-                        MapBlendFactor(rt.Source, alpha: false),
-                        MapBlendFactor(rt.Destination, alpha: false),
-                        MapBlendFactor(rt.SourceAlpha, alpha: true),
-                        MapBlendFactor(rt.DestinationAlpha, alpha: true));
-                    _glBlendEquationSeparatei((uint)i, MapBlendOp(rt.Operation), MapBlendOp(rt.AlphaOperation));
+                    if (!_shadowRtBlendEnabled[i])
+                    {
+                        _glEnablei(GlDispatchTable.GL_BLEND, (uint)i);
+                        _shadowRtBlendEnabled[i] = true;
+                        if (!_shadowGlobalBlendEnabled)
+                        {
+                            _shadowAllRtsMatchGlobalBlendEnable = false;
+                        }
+                    }
+                    uint srcRgb = MapBlendFactor(rt.Source, alpha: false);
+                    uint dstRgb = MapBlendFactor(rt.Destination, alpha: false);
+                    uint srcA = MapBlendFactor(rt.SourceAlpha, alpha: true);
+                    uint dstA = MapBlendFactor(rt.DestinationAlpha, alpha: true);
+                    if (!_shadowRtBlendFuncValid[i] || _shadowRtSrcRgb[i] != srcRgb || _shadowRtDstRgb[i] != dstRgb ||
+                        _shadowRtSrcA[i] != srcA || _shadowRtDstA[i] != dstA)
+                    {
+                        _glBlendFuncSeparatei((uint)i, srcRgb, dstRgb, srcA, dstA);
+                        _shadowRtBlendFuncValid[i] = true;
+                        _shadowRtSrcRgb[i] = srcRgb;
+                        _shadowRtDstRgb[i] = dstRgb;
+                        _shadowRtSrcA[i] = srcA;
+                        _shadowRtDstA[i] = dstA;
+                        if (!_hasShadowGlobalBlendFunc || _shadowGlobalSrcRgb != srcRgb || _shadowGlobalDstRgb != dstRgb ||
+                            _shadowGlobalSrcA != srcA || _shadowGlobalDstA != dstA)
+                        {
+                            _shadowAllRtsMatchGlobalBlendFunc = false;
+                        }
+                    }
+                    uint eqRgb = MapBlendOp(rt.Operation);
+                    uint eqA = MapBlendOp(rt.AlphaOperation);
+                    if (!_shadowRtBlendEqValid[i] || _shadowRtEqRgb[i] != eqRgb || _shadowRtEqA[i] != eqA)
+                    {
+                        _glBlendEquationSeparatei((uint)i, eqRgb, eqA);
+                        _shadowRtBlendEqValid[i] = true;
+                        _shadowRtEqRgb[i] = eqRgb;
+                        _shadowRtEqA[i] = eqA;
+                        if (!_hasShadowGlobalBlendEq || _shadowGlobalEqRgb != eqRgb || _shadowGlobalEqA != eqA)
+                        {
+                            _shadowAllRtsMatchGlobalBlendEq = false;
+                        }
+                    }
                 }
-                else
+                else if (_shadowRtBlendEnabled[i])
                 {
                     _glDisablei(GlDispatchTable.GL_BLEND, (uint)i);
+                    _shadowRtBlendEnabled[i] = false;
+                    if (_shadowGlobalBlendEnabled)
+                    {
+                        _shadowAllRtsMatchGlobalBlendEnable = false;
+                    }
                 }
             }
+        }
+    }
+
+    private struct TextureUnitShadow
+    {
+        public uint LastTarget;
+        public uint LastTexture;
+        public uint Sampler;
+        public bool HasSampler;
+    }
+
+    private readonly record struct IndexedBufferShadow(uint GlBuffer, nint Offset, nint Size, byte Mode);
+
+    private readonly record struct FboAttachmentKey(
+        uint GlTexture,
+        uint Target,
+        int ArraySlice,
+        int MipLevel,
+        bool IsDepthStencil);
+
+    private readonly struct FboCacheKey : IEquatable<FboCacheKey>
+    {
+        public readonly FboAttachmentKey C0, C1, C2, C3, C4, C5, C6, C7;
+        public readonly FboAttachmentKey Depth;
+        public readonly int ColorCount;
+        public readonly bool HasDepth;
+
+        public FboCacheKey(
+            FboAttachmentKey c0, FboAttachmentKey c1, FboAttachmentKey c2, FboAttachmentKey c3,
+            FboAttachmentKey c4, FboAttachmentKey c5, FboAttachmentKey c6, FboAttachmentKey c7,
+            FboAttachmentKey depth, int colorCount, bool hasDepth)
+        {
+            C0 = c0; C1 = c1; C2 = c2; C3 = c3;
+            C4 = c4; C5 = c5; C6 = c6; C7 = c7;
+            Depth = depth;
+            ColorCount = colorCount;
+            HasDepth = hasDepth;
+        }
+
+        public static FboCacheKey CreateColorOnly(GlTextureResource tex, int arraySlice, int mipLevel)
+        {
+            var c0 = new FboAttachmentKey(tex.GlTexture, tex.Target, arraySlice, mipLevel, IsDepthStencil: false);
+            return new FboCacheKey(c0, default, default, default, default, default, default, default, default, colorCount: 1, hasDepth: false);
+        }
+
+        public static FboCacheKey CreateDepthOnly(GlTextureResource tex)
+        {
+            var depth = new FboAttachmentKey(tex.GlTexture, tex.Target, -1, 0,
+                IsDepthStencil: tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8);
+            return new FboCacheKey(default, default, default, default, default, default, default, default, depth, colorCount: 0, hasDepth: true);
+        }
+
+        public FboAttachmentKey GetColor(int index) => index switch
+        {
+            0 => C0, 1 => C1, 2 => C2, 3 => C3,
+            4 => C4, 5 => C5, 6 => C6, 7 => C7,
+            _ => throw new ArgumentOutOfRangeException(nameof(index))
+        };
+
+        public bool Equals(FboCacheKey other) =>
+            ColorCount == other.ColorCount &&
+            HasDepth == other.HasDepth &&
+            Depth.Equals(other.Depth) &&
+            C0.Equals(other.C0) && C1.Equals(other.C1) && C2.Equals(other.C2) && C3.Equals(other.C3) &&
+            C4.Equals(other.C4) && C5.Equals(other.C5) && C6.Equals(other.C6) && C7.Equals(other.C7);
+
+        public override bool Equals(object? obj) => obj is FboCacheKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(ColorCount);
+            hash.Add(HasDepth);
+            if (HasDepth) hash.Add(Depth);
+            for (int i = 0; i < ColorCount; i++)
+            {
+                hash.Add(GetColor(i));
+            }
+            return hash.ToHashCode();
+        }
+    }
+
+    private struct FboCacheKeyBuilder
+    {
+        private FboAttachmentKey _c0, _c1, _c2, _c3, _c4, _c5, _c6, _c7;
+        private FboAttachmentKey _depth;
+        private int _colorCount;
+        private bool _hasDepth;
+
+        public void SetColor(int index, GlTextureResource tex, int arraySlice, int mipLevel)
+        {
+            var att = new FboAttachmentKey(tex.GlTexture, tex.Target, arraySlice, mipLevel, IsDepthStencil: false);
+            switch (index)
+            {
+                case 0: _c0 = att; break;
+                case 1: _c1 = att; break;
+                case 2: _c2 = att; break;
+                case 3: _c3 = att; break;
+                case 4: _c4 = att; break;
+                case 5: _c5 = att; break;
+                case 6: _c6 = att; break;
+                case 7: _c7 = att; break;
+                default: throw new ArgumentOutOfRangeException(nameof(index));
+            }
+            if (index + 1 > _colorCount) _colorCount = index + 1;
+        }
+
+        public void SetDepth(GlTextureResource tex)
+        {
+            _depth = new FboAttachmentKey(tex.GlTexture, tex.Target, -1, 0,
+                IsDepthStencil: tex.Desc.Format == PreviewTextureFormat.Depth24Stencil8);
+            _hasDepth = true;
+        }
+
+        public FboCacheKey Build() => new(_c0, _c1, _c2, _c3, _c4, _c5, _c6, _c7, _depth, _colorCount, _hasDepth);
+    }
+
+    [Flags]
+    private enum GlBindingDirtyFlags : byte
+    {
+        None = 0,
+        Uniforms = 1 << 0,
+        Samplers = 1 << 1,
+        Storage = 1 << 2,
+        VertexStreams = 1 << 3,
+        Pipeline = 1 << 4,
+        All = Uniforms | Samplers | Storage | VertexStreams | Pipeline
+    }
+
+    private readonly record struct VaoStreamKey(uint GlBuffer, int Stride, int Offset);
+
+    private readonly struct VaoCacheKey : IEquatable<VaoCacheKey>
+    {
+        public readonly uint PipelineVao;
+        public readonly uint IndexBuffer;
+        public readonly VaoStreamKey S0, S1, S2, S3, S4, S5, S6, S7;
+
+        public VaoCacheKey(
+            uint pipelineVao, uint indexBuffer,
+            VaoStreamKey s0, VaoStreamKey s1, VaoStreamKey s2, VaoStreamKey s3,
+            VaoStreamKey s4, VaoStreamKey s5, VaoStreamKey s6, VaoStreamKey s7)
+        {
+            PipelineVao = pipelineVao;
+            IndexBuffer = indexBuffer;
+            S0 = s0; S1 = s1; S2 = s2; S3 = s3;
+            S4 = s4; S5 = s5; S6 = s6; S7 = s7;
+        }
+
+        public VaoStreamKey GetStream(int index) => index switch
+        {
+            0 => S0, 1 => S1, 2 => S2, 3 => S3,
+            4 => S4, 5 => S5, 6 => S6, 7 => S7,
+            _ => throw new ArgumentOutOfRangeException(nameof(index))
+        };
+
+        public bool Equals(VaoCacheKey other) =>
+            PipelineVao == other.PipelineVao &&
+            IndexBuffer == other.IndexBuffer &&
+            S0.Equals(other.S0) && S1.Equals(other.S1) && S2.Equals(other.S2) && S3.Equals(other.S3) &&
+            S4.Equals(other.S4) && S5.Equals(other.S5) && S6.Equals(other.S6) && S7.Equals(other.S7);
+
+        public override bool Equals(object? obj) => obj is VaoCacheKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(PipelineVao);
+            hash.Add(IndexBuffer);
+            hash.Add(S0); hash.Add(S1); hash.Add(S2); hash.Add(S3);
+            hash.Add(S4); hash.Add(S5); hash.Add(S6); hash.Add(S7);
+            return hash.ToHashCode();
+        }
+    }
+
+    private struct VaoCacheKeyBuilder(uint pipelineVao, uint indexBuffer)
+    {
+        private VaoStreamKey _s0, _s1, _s2, _s3, _s4, _s5, _s6, _s7;
+
+        public void SetStream(int index, uint glBuffer, int stride, int offset)
+        {
+            var stream = new VaoStreamKey(glBuffer, stride, offset);
+            switch (index)
+            {
+                case 0: _s0 = stream; break;
+                case 1: _s1 = stream; break;
+                case 2: _s2 = stream; break;
+                case 3: _s3 = stream; break;
+                case 4: _s4 = stream; break;
+                case 5: _s5 = stream; break;
+                case 6: _s6 = stream; break;
+                case 7: _s7 = stream; break;
+                default: throw new ArgumentOutOfRangeException(nameof(index));
+            }
+        }
+
+        public VaoCacheKey Build() => new(pipelineVao, indexBuffer, _s0, _s1, _s2, _s3, _s4, _s5, _s6, _s7);
+    }
+
+    private sealed class CpuComputeFallbackScratch
+    {
+        public readonly Dictionary<int, byte[]> ConstantBuffers = new();
+        public readonly Dictionary<int, DxbcComputeTextureData> InputTextures = new();
+        public readonly Dictionary<int, DxbcComputeSamplerState> Samplers = new();
+        public readonly Dictionary<int, DxbcComputeBufferData> InputBuffers = new();
+        public readonly Dictionary<int, DxbcComputeBufferData> OutputBuffers = new();
+        public readonly Dictionary<int, DxbcComputeTextureData> OutputTextures = new();
+        public readonly Dictionary<int, byte[]> CbSlices = new();
+        public readonly Dictionary<int, byte[]> InBufferData = new();
+        public readonly Dictionary<int, byte[]> OutBufferData = new();
+        public readonly Dictionary<int, byte[]> OutBufferSnapshots = new();
+        public readonly Dictionary<int, byte[]> InTexturePixels = new();
+        public readonly Dictionary<int, byte[]> OutTexturePixels = new();
+        public readonly Dictionary<int, byte[]> OutTextureSnapshots = new();
+        public readonly DxbcComputeResourceBindings Bindings;
+
+        public CpuComputeFallbackScratch()
+        {
+            Bindings = new DxbcComputeResourceBindings
+            {
+                ConstantBuffers = ConstantBuffers,
+                InputTextures = InputTextures,
+                Samplers = Samplers,
+                InputBuffers = InputBuffers,
+                OutputBuffers = OutputBuffers,
+                OutputTextures = OutputTextures
+            };
+        }
+
+        public byte[] GetOrResizeBuffer(Dictionary<int, byte[]> cache, int slot, int exactByteSize) =>
+            GetOrResize(cache, slot, exactByteSize);
+
+        public static byte[] GetOrResize(Dictionary<int, byte[]> cache, int slot, int exactByteSize)
+        {
+            if (cache.TryGetValue(slot, out var existing) && existing.Length == exactByteSize)
+            {
+                return existing;
+            }
+            var allocated = new byte[exactByteSize];
+            cache[slot] = allocated;
+            return allocated;
+        }
+
+        public void ClearBindings()
+        {
+            ConstantBuffers.Clear();
+            InputTextures.Clear();
+            Samplers.Clear();
+            InputBuffers.Clear();
+            OutputBuffers.Clear();
+            OutputTextures.Clear();
         }
     }
 
