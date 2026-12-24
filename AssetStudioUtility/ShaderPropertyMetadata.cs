@@ -298,10 +298,9 @@ namespace AssetStudio
                 return null;
             }
 
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = material;
-            int depth = 0;
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 if (current.m_Shader != null
                     && !current.m_Shader.IsNull
@@ -660,11 +659,10 @@ namespace AssetStudio
         {
             var result = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<Material>();
+            var visited = new HashSet<Material>(ReferenceEqualityComparer.Instance);
             Material? current = material;
-            int depth = 0;
 
-            while (current != null && depth++ < 8 && visited.Add(current))
+            while (current != null && visited.Add(current))
             {
                 var texEnvs = current.m_SavedProperties?.m_TexEnvs;
                 if (texEnvs != null)

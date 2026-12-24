@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-using K4os.Compression.LZ4;
 using Smolv;
 
 namespace AssetStudio
@@ -154,7 +153,6 @@ namespace AssetStudio
                 parsed.Uavs.Select(u => u.Binding).ToArray(),
                 parsed.SpecializationConstants.ToArray());
         }
-        private const int MaxBlobBytes = 64 * 1024 * 1024;
         private const uint MetalHeaderFourCc = 0xF00DCAFEu;
         private const uint MetalLibMagic = 0x424C544Du; // 'MTLB'
         private const uint LlvmBitcodeMagic = 0xDEC04342u; // 'BC\xC0\xDE'
@@ -456,7 +454,7 @@ namespace AssetStudio
             }
 
             int decodedSize = BinaryPrimitives.ReadInt32LittleEndian(smolvOrSpirv[20..24]);
-            if (decodedSize < 20 || (decodedSize & 3) != 0 || decodedSize > MaxBlobBytes)
+            if (decodedSize < 20 || (decodedSize & 3) != 0 || decodedSize > Array.MaxLength)
             {
                 return false;
             }
@@ -767,11 +765,22 @@ namespace AssetStudio
         public static IReadOnlyList<ExtractedShaderStageIr> ExtractVulkanSpirVStages(
             byte[] programCode,
             IReadOnlyList<string> keywords,
-            int hardwareTier = 0)
+            int hardwareTier = 0) =>
+            ExtractVulkanSpirVStagesCore(programCode, keywords, hardwareTier, strict: false);
+
+        internal static List<ExtractedShaderStageIr> ExtractVulkanSpirVStagesCore(
+            byte[] programCode,
+            IReadOnlyList<string> keywords,
+            int hardwareTier,
+            bool strict)
         {
             ArgumentNullException.ThrowIfNull(programCode);
             if (programCode.Length < 12)
             {
+                if (strict && programCode.Length > 0)
+                {
+                    throw new InvalidDataException("Truncated Vulkan shader program code.");
+                }
                 return [];
             }
 
@@ -798,6 +807,10 @@ namespace AssetStudio
                         }
                     ];
                 }
+                if (strict)
+                {
+                    throw new InvalidDataException("Failed to decode standalone Vulkan SPIR-V/SMOL-V shader payload.");
+                }
                 return [];
             }
 
@@ -809,12 +822,24 @@ namespace AssetStudio
             {
                 int offset = BinaryPrimitives.ReadInt32LittleEndian(programCode.AsSpan(pos, 4));
                 int size = BinaryPrimitives.ReadInt32LittleEndian(programCode.AsSpan(pos + 4, 4));
-                if (size <= 0)
+                if (size < 0)
+                {
+                    if (strict)
+                    {
+                        throw new InvalidDataException($"Invalid negative Vulkan snippet size at slot {snippetIndex} (offset {offset}, size {size}).");
+                    }
+                    continue;
+                }
+                if (size == 0)
                 {
                     continue;
                 }
                 if (offset < 0 || offset > programCode.Length - size)
                 {
+                    if (strict)
+                    {
+                        throw new InvalidDataException($"Invalid Vulkan snippet bounds at slot {snippetIndex} (offset {offset}, size {size}).");
+                    }
                     continue;
                 }
                 if (offset < minOffset)
@@ -824,10 +849,18 @@ namespace AssetStudio
 
                 if (!TryDecodeSmolv(programCode.AsSpan(offset, size), out var spirvBytes))
                 {
+                    if (strict)
+                    {
+                        throw new InvalidDataException($"Failed to decode SMOL-V/SPIR-V payload for Vulkan snippet slot {snippetIndex}.");
+                    }
                     continue;
                 }
                 if (!TryInspectSpirV(spirvBytes, out uint ver, out uint bound, out var inspectedStage, out var ep))
                 {
+                    if (strict)
+                    {
+                        throw new InvalidDataException($"Invalid SPIR-V module header or instruction stream for Vulkan snippet slot {snippetIndex}.");
+                    }
                     continue;
                 }
 
@@ -1142,14 +1175,90 @@ namespace AssetStudio
 
         private sealed record BlobTable(Lazy<byte[]>[] Segments, int EntryCount, int EntrySize, int TableEnd);
 
-        private sealed record StageCandidate(
+        internal sealed record StageCandidate(
             uint BlobIndex,
             uint? ParameterBlobIndex,
             ShaderGpuProgramType GpuProgramType,
             int HardwareTier,
             string[] Keywords,
             SerializedProgramParameters? CommonParameters,
-            SerializedSubProgram? LegacySubProgram);
+            SerializedSubProgram? LegacySubProgram,
+            int LegacyVariantIndex = -1);
+
+        internal sealed class StageCandidateIndex
+        {
+            private readonly HashSet<string> _universe;
+            private readonly Dictionary<string, List<StageCandidate>> _byKey;
+
+            private StageCandidateIndex(HashSet<string> universe, Dictionary<string, List<StageCandidate>> byKey)
+            {
+                _universe = universe;
+                _byKey = byKey;
+            }
+
+            public static StageCandidateIndex? Build(List<StageCandidate> candidates)
+            {
+                if (candidates.Count == 0)
+                {
+                    return null;
+                }
+
+                var universe = new HashSet<string>(StringComparer.Ordinal);
+                var byKey = new Dictionary<string, List<StageCandidate>>(candidates.Count, StringComparer.Ordinal);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var candidate = candidates[i];
+                    var kws = candidate.Keywords;
+                    for (int k = 0; k < kws.Length; k++)
+                    {
+                        universe.Add(kws[k]);
+                    }
+                    string key = SerializedShaderPreview.BuildCanonicalKeywordsKey(kws, out _);
+                    if (!byKey.TryGetValue(key, out var bucket))
+                    {
+                        bucket = new List<StageCandidate>(1);
+                        byKey.Add(key, bucket);
+                    }
+                    bucket.Add(candidate);
+                }
+
+                return new StageCandidateIndex(universe, byKey);
+            }
+
+            public StageCandidate? Match(string[] enabledKeywords, int preferredTier)
+            {
+                List<string>? filtered = null;
+                for (int i = 0; i < enabledKeywords.Length; i++)
+                {
+                    string kw = enabledKeywords[i];
+                    if (_universe.Contains(kw))
+                    {
+                        (filtered ??= new List<string>(4)).Add(kw);
+                    }
+                }
+
+                string key = SerializedShaderPreview.BuildCanonicalKeywordsKey(filtered);
+                if (!_byKey.TryGetValue(key, out var bucket))
+                {
+                    return null;
+                }
+
+                StageCandidate? best = null;
+                for (int i = 0; i < bucket.Count; i++)
+                {
+                    var candidate = bucket[i];
+                    if (candidate.HardwareTier == preferredTier)
+                    {
+                        return candidate;
+                    }
+                    if (best == null || candidate.HardwareTier > best.HardwareTier)
+                    {
+                        best = candidate;
+                    }
+                }
+                return best;
+            }
+        }
 
         private static IReadOnlyList<ExtractedMultiIrProgram> ExtractSerialized(
             Shader shader,
@@ -1241,10 +1350,10 @@ namespace AssetStudio
                     }
 
                     // Per-stage platform (D3D11, D3D12, Metal, or split GL/Vulkan): pair VS with matching FS/GS/HS/DS.
-                    var fsKeywordUniverse = new HashSet<string>(fsCandidates.SelectMany(c => c.Keywords), StringComparer.Ordinal);
-                    var gsKeywordUniverse = new HashSet<string>(gsCandidates.SelectMany(c => c.Keywords), StringComparer.Ordinal);
-                    var hsKeywordUniverse = new HashSet<string>(hsCandidates.SelectMany(c => c.Keywords), StringComparer.Ordinal);
-                    var dsKeywordUniverse = new HashSet<string>(dsCandidates.SelectMany(c => c.Keywords), StringComparer.Ordinal);
+                    var fsIndex = StageCandidateIndex.Build(fsCandidates);
+                    var gsIndex = StageCandidateIndex.Build(gsCandidates);
+                    var hsIndex = StageCandidateIndex.Build(hsCandidates);
+                    var dsIndex = StageCandidateIndex.Build(dsCandidates);
 
                     foreach (var vs in vsCandidates)
                     {
@@ -1253,7 +1362,7 @@ namespace AssetStudio
                             table, effectiveVersion, vs, names, targetPlatform,
                             ShaderStageKind.Vertex, decodeVulkanBindings));
 
-                        var matchedFs = MatchStageCandidate(fsCandidates, fsKeywordUniverse, vs.Keywords, vs.HardwareTier);
+                        var matchedFs = fsIndex?.Match(vs.Keywords, vs.HardwareTier);
                         if (matchedFs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
@@ -1261,7 +1370,7 @@ namespace AssetStudio
                                 ShaderStageKind.Fragment, decodeVulkanBindings));
                         }
 
-                        var matchedGs = MatchStageCandidate(gsCandidates, gsKeywordUniverse, vs.Keywords, vs.HardwareTier);
+                        var matchedGs = gsIndex?.Match(vs.Keywords, vs.HardwareTier);
                         if (matchedGs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
@@ -1269,7 +1378,7 @@ namespace AssetStudio
                                 ShaderStageKind.Geometry, decodeVulkanBindings));
                         }
 
-                        var matchedHs = MatchStageCandidate(hsCandidates, hsKeywordUniverse, vs.Keywords, vs.HardwareTier);
+                        var matchedHs = hsIndex?.Match(vs.Keywords, vs.HardwareTier);
                         if (matchedHs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
@@ -1277,7 +1386,7 @@ namespace AssetStudio
                                 ShaderStageKind.Hull, decodeVulkanBindings));
                         }
 
-                        var matchedDs = MatchStageCandidate(dsCandidates, dsKeywordUniverse, vs.Keywords, vs.HardwareTier);
+                        var matchedDs = dsIndex?.Match(vs.Keywords, vs.HardwareTier);
                         if (matchedDs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
@@ -1311,40 +1420,7 @@ namespace AssetStudio
             return results;
         }
 
-        private static StageCandidate? MatchStageCandidate(
-            IReadOnlyList<StageCandidate> candidates,
-            HashSet<string> stageKeywordUniverse,
-            IReadOnlyList<string> enabledKeywords,
-            int preferredTier)
-        {
-            if (candidates.Count == 0)
-            {
-                return null;
-            }
-
-            var expected = new HashSet<string>(enabledKeywords, StringComparer.Ordinal);
-            expected.IntersectWith(stageKeywordUniverse);
-
-            StageCandidate? best = null;
-            foreach (var candidate in candidates)
-            {
-                if (!expected.SetEquals(candidate.Keywords))
-                {
-                    continue;
-                }
-                if (candidate.HardwareTier == preferredTier)
-                {
-                    return candidate;
-                }
-                if (best == null || candidate.HardwareTier > best.HardwareTier)
-                {
-                    best = candidate;
-                }
-            }
-            return best;
-        }
-
-        private static List<StageCandidate> CollectCandidates(
+        internal static List<StageCandidate> CollectCandidates(
             SerializedProgram? program,
             SerializedShader form,
             IReadOnlyDictionary<int, string> passNames,
@@ -1365,8 +1441,19 @@ namespace AssetStudio
                 return passNames.TryGetValue(idx, out var name) ? name : $"kw_{idx}";
             }
 
-            bool hasPlayer = program.m_PlayerSubPrograms != null
-                && program.m_PlayerSubPrograms.Any(static tier => tier is { Length: > 0 });
+            bool hasPlayer = false;
+            if (program.m_PlayerSubPrograms != null)
+            {
+                for (int t = 0; t < program.m_PlayerSubPrograms.Length; t++)
+                {
+                    if (program.m_PlayerSubPrograms[t] is { Length: > 0 })
+                    {
+                        hasPlayer = true;
+                        break;
+                    }
+                }
+            }
+
             if (hasPlayer)
             {
                 for (int tier = 0; tier < program.m_PlayerSubPrograms!.Length; tier++)
@@ -1386,7 +1473,20 @@ namespace AssetStudio
                         {
                             continue;
                         }
-                        var keywords = sub.m_KeywordIndices.Select(ResolveKw).ToArray();
+                        var kwIndices = sub.m_KeywordIndices;
+                        string[] keywords;
+                        if (kwIndices.Length == 0)
+                        {
+                            keywords = [];
+                        }
+                        else
+                        {
+                            keywords = new string[kwIndices.Length];
+                            for (int k = 0; k < kwIndices.Length; k++)
+                            {
+                                keywords[k] = ResolveKw(kwIndices[k]);
+                            }
+                        }
                         uint? paramIdx = paramTier != null && i < paramTier.Length ? paramTier[i] : null;
                         list.Add(new StageCandidate(
                             sub.m_BlobIndex, paramIdx, sub.m_GpuProgramType, tier, keywords,
@@ -1396,16 +1496,31 @@ namespace AssetStudio
             }
             else if (program.m_SubPrograms != null)
             {
-                foreach (var sub in program.m_SubPrograms)
+                int legacyVariantIndex = 0;
+                for (int i = 0; i < program.m_SubPrograms.Length; i++)
                 {
+                    var sub = program.m_SubPrograms[i];
                     if (sub == null || !ShaderConverter.CheckGpuProgramUsable(platform, sub.m_GpuProgramType))
                     {
                         continue;
                     }
-                    var keywords = sub.m_KeywordIndices.Select(ResolveKw).ToArray();
+                    var kwIndices = sub.m_KeywordIndices;
+                    string[] keywords;
+                    if (kwIndices.Length == 0)
+                    {
+                        keywords = [];
+                    }
+                    else
+                    {
+                        keywords = new string[kwIndices.Length];
+                        for (int k = 0; k < kwIndices.Length; k++)
+                        {
+                            keywords[k] = ResolveKw(kwIndices[k]);
+                        }
+                    }
                     list.Add(new StageCandidate(
                         sub.m_BlobIndex, null, sub.m_GpuProgramType, sub.m_ShaderHardwareTier, keywords,
-                        program.m_CommonParameters, sub));
+                        program.m_CommonParameters, sub, legacyVariantIndex++));
                 }
             }
 
@@ -1426,10 +1541,56 @@ namespace AssetStudio
                 return [];
             }
 
+            using (reader)
+            {
+                return ExtractStagesFromReader(
+                    reader,
+                    paramIdx =>
+                    {
+                        if (!TryOpenEntry(table, version, paramIdx, out var paramReader))
+                        {
+                            return SerializedShaderPreview.EmbeddedBindings.Empty;
+                        }
+                        using (paramReader)
+                        {
+                            try
+                            {
+                                return SerializedShaderPreview.ReadPlayerBindings(paramReader, decodeVulkanBindings);
+                            }
+                            catch
+                            {
+                                return SerializedShaderPreview.EmbeddedBindings.Empty;
+                            }
+                        }
+                    },
+                    candidate,
+                    passNames,
+                    platform,
+                    expectedStage,
+                    decodeVulkanBindings,
+                    strict: false);
+            }
+        }
+
+        internal static List<ExtractedShaderStageIr> ExtractStagesFromReader(
+            BinaryReader reader,
+            Func<uint, SerializedShaderPreview.EmbeddedBindings> readPlayerBindings,
+            StageCandidate candidate,
+            IReadOnlyDictionary<int, string> passNames,
+            ShaderCompilerPlatform platform,
+            ShaderStageKind expectedStage,
+            bool decodeVulkanBindings,
+            bool strict)
+        {
             Dictionary<int, int>? vertexChannels = null;
             ShaderSubProgram subProgram;
             SerializedShaderPreview.EmbeddedBindings embedded = SerializedShaderPreview.EmbeddedBindings.Empty;
-            using (reader)
+
+            if (strict)
+            {
+                subProgram = new ShaderSubProgram(reader);
+            }
+            else
             {
                 try
                 {
@@ -1439,52 +1600,46 @@ namespace AssetStudio
                 {
                     return [];
                 }
+            }
 
-                if (decodeVulkanBindings && expectedStage == ShaderStageKind.Vertex)
+            if (decodeVulkanBindings && expectedStage == ShaderStageKind.Vertex)
+            {
+                if (candidate.ParameterBlobIndex.HasValue && reader.BaseStream.Position < reader.BaseStream.Length)
                 {
-                    // Unity maps ShaderChannel to BindChannel::Attribute0..15 (13..28).
-                    if (candidate.ParameterBlobIndex.HasValue && reader.BaseStream.Position < reader.BaseStream.Length)
+                    uint mask = reader.ReadUInt32();
+                    uint count = reader.ReadUInt32();
+                    if (count > 32) throw new InvalidDataException("Invalid Vulkan vertex channel count.");
+                    for (int c = 0; c < count; c++)
                     {
-                        uint mask = reader.ReadUInt32();
-                        uint count = reader.ReadUInt32();
-                        if (count > 32) throw new InvalidDataException("Invalid Vulkan vertex channel count.");
-                        for (int c = 0; c < count; c++)
-                        {
-                            int source = reader.ReadInt32(), target = reader.ReadInt32();
-                            if ((uint)source >= 32 || (mask & (1u << source)) == 0 || target is < 13 or > 28)
-                                throw new InvalidDataException($"Invalid Vulkan vertex channel {source} -> {target}.");
-                            (vertexChannels ??= new()).Add(target - 13, source);
-                        }
-                    }
-                    else if (candidate.LegacySubProgram?.m_Channels?.m_Channels is { } channels)
-                    {
-                        foreach (var channel in channels)
-                        {
-                            if (channel.target is < 13 or > 28 || channel.source < 0)
-                                throw new InvalidDataException("Invalid serialized Vulkan vertex channel.");
-                            (vertexChannels ??= new()).Add(channel.target - 13, channel.source);
-                        }
+                        int source = reader.ReadInt32(), target = reader.ReadInt32();
+                        if ((uint)source >= 32 || (mask & (1u << source)) == 0 || target is < 13 or > 28)
+                            throw new InvalidDataException($"Invalid Vulkan vertex channel {source} -> {target}.");
+                        (vertexChannels ??= new()).Add(target - 13, source);
                     }
                 }
-                if (candidate.ParameterBlobIndex is uint paramIdx)
+                else if (candidate.LegacySubProgram?.m_Channels?.m_Channels is { } channels)
                 {
-                    if (TryOpenEntry(table, version, paramIdx, out var paramReader))
+                    foreach (var channel in channels)
                     {
-                        using (paramReader)
-                        {
-                            try
-                            {
-                                embedded = SerializedShaderPreview.ReadPlayerBindings(paramReader, decodeVulkanBindings);
-                            }
-                            catch
-                            {
-                                embedded = SerializedShaderPreview.EmbeddedBindings.Empty;
-                            }
-                        }
+                        if (channel.target is < 13 or > 28 || channel.source < 0)
+                            throw new InvalidDataException("Invalid serialized Vulkan vertex channel.");
+                        (vertexChannels ??= new()).Add(channel.target - 13, channel.source);
                     }
                 }
-                else if (subProgram.m_ProgramCode.Length > 0 && subProgram.m_ProgramCode[0] == 2 &&
-                         reader.BaseStream.Position < reader.BaseStream.Length)
+            }
+
+            if (candidate.ParameterBlobIndex is uint paramIdx)
+            {
+                embedded = readPlayerBindings(paramIdx);
+            }
+            else if (subProgram.m_ProgramCode.Length > 0 && subProgram.m_ProgramCode[0] == 2 &&
+                     reader.BaseStream.Position < reader.BaseStream.Length)
+            {
+                if (strict)
+                {
+                    embedded = SerializedShaderPreview.ReadEmbeddedBindings(reader, decodeVulkanBindings);
+                }
+                else
                 {
                     try
                     {
@@ -1501,7 +1656,7 @@ namespace AssetStudio
             switch (platform)
             {
                 case ShaderCompilerPlatform.Vulkan:
-                    extracted.AddRange(ExtractVulkanSpirVStages(subProgram.m_ProgramCode, candidate.Keywords, candidate.HardwareTier));
+                    extracted.AddRange(ExtractVulkanSpirVStagesCore(subProgram.m_ProgramCode, candidate.Keywords, candidate.HardwareTier, strict));
                     break;
                 case ShaderCompilerPlatform.D3D11:
                 case ShaderCompilerPlatform.D3D12:
@@ -1536,13 +1691,12 @@ namespace AssetStudio
                 return extracted;
             }
 
-            // Attach reflected bindings from common parameters + per-variant/embedded parameter blobs.
             for (int i = 0; i < extracted.Count; i++)
             {
                 var stage = extracted[i];
                 if (stage.Stage == ShaderStageKind.Vertex && vertexChannels != null)
                     stage = stage with { VertexChannels = vertexChannels };
-                extracted[i] = AttachReflectionBindings(stage, candidate, passNames, embedded, decodeVulkanBindings);
+                extracted[i] = AttachReflectionBindings(stage, candidate, passNames, embedded, decodeVulkanBindings, strict);
             }
 
             return extracted;
@@ -1553,7 +1707,8 @@ namespace AssetStudio
             StageCandidate candidate,
             IReadOnlyDictionary<int, string> passNames,
             SerializedShaderPreview.EmbeddedBindings embedded,
-            bool decodeVulkanBindings)
+            bool decodeVulkanBindings,
+            bool strict)
         {
             string NameOf(int id) => passNames.TryGetValue(id, out var n) ? n : $"param_{id}";
             var sub = candidate.LegacySubProgram;
@@ -1610,13 +1765,20 @@ namespace AssetStudio
                     continue;
                 }
                 ShaderPreviewParameter[] mergedParams;
-                try
+                if (strict)
                 {
                     mergedParams = SerializedShaderPreview.MergeConstantBufferParameters(bind.Name, layouts);
                 }
-                catch
+                else
                 {
-                    mergedParams = layouts.SelectMany(l => l.Parameters).Distinct().ToArray();
+                    try
+                    {
+                        mergedParams = SerializedShaderPreview.MergeConstantBufferParameters(bind.Name, layouts);
+                    }
+                    catch
+                    {
+                        mergedParams = layouts.SelectMany(l => l.Parameters).Distinct().ToArray();
+                    }
                 }
                 buffers.Add(new ShaderPreviewBuffer(bind.Name, bind.Slot, size, mergedParams)
                 {
@@ -1677,7 +1839,7 @@ namespace AssetStudio
                 embedded.Samplers.Where(s => MatchesStage(s.StageMask)).Select(s => s.Binding));
             foreach (var s in Params(sub?.m_Samplers, p => p.m_Samplers))
             {
-                try
+                if (strict)
                 {
                     SerializedShaderPreview.DecodeSlot(s.bindPoint, decodeVulkanBindings, out int samplerSlot, out _, out byte samplerStageMask);
                     if (!MatchesStage(samplerStageMask))
@@ -1686,9 +1848,21 @@ namespace AssetStudio
                     }
                     samplers.Add(ShaderPreviewReader.ReadInlineSampler(s.sampler, samplerSlot, decodeVulkanBindings ? 65536 : 16));
                 }
-                catch
+                else
                 {
-                    // Skip invalid inline sampler metadata during best-effort multi-IR extraction.
+                    try
+                    {
+                        SerializedShaderPreview.DecodeSlot(s.bindPoint, decodeVulkanBindings, out int samplerSlot, out _, out byte samplerStageMask);
+                        if (!MatchesStage(samplerStageMask))
+                        {
+                            continue;
+                        }
+                        samplers.Add(ShaderPreviewReader.ReadInlineSampler(s.sampler, samplerSlot, decodeVulkanBindings ? 65536 : 16));
+                    }
+                    catch
+                    {
+                        // Skip invalid inline sampler metadata during best-effort multi-IR extraction.
+                    }
                 }
             }
 
@@ -1713,7 +1887,7 @@ namespace AssetStudio
 
         private static IReadOnlyList<ExtractedMultiIrProgram> ExtractLegacy(Shader shader, int? subShaderIndex, int? passIndex)
         {
-            if (shader.m_Script == null || shader.m_SubProgramBlob == null || shader.decompressedSize is 0 or > MaxBlobBytes)
+            if (shader.m_Script == null || shader.m_SubProgramBlob == null || shader.decompressedSize == 0 || shader.decompressedSize > (uint)Array.MaxLength)
             {
                 return [];
             }
@@ -1822,21 +1996,7 @@ namespace AssetStudio
             {
                 int seg = i;
                 segments[i] = new Lazy<byte[]>(() =>
-                {
-                    uint off = offsets[seg];
-                    uint len = lengths[seg];
-                    uint sz = sizes[seg];
-                    if (sz is 0 or > MaxBlobBytes || len == 0 || (ulong)off + len > (ulong)compressed.Length)
-                    {
-                        throw new InvalidDataException($"Invalid shader blob segment {seg} bounds.");
-                    }
-                    var dst = new byte[sz];
-                    if (LZ4Codec.Decode(compressed.AsSpan((int)off, (int)len), dst) != dst.Length)
-                    {
-                        throw new InvalidDataException($"Failed to LZ4-decompress shader blob segment {seg}.");
-                    }
-                    return dst;
-                });
+                    SerializedShaderPreview.DecodeSegmentShared(compressed, offsets[seg], lengths[seg], sizes[seg], seg));
             }
 
             byte[] tableBytes;
@@ -1873,9 +2033,14 @@ namespace AssetStudio
             }
 
             int entryOffset = sizeof(int) + (int)index * table.EntrySize;
-            using var entryReader = new BinaryReader(new ReadOnlyMemoryStream(table.Segments[0].Value.AsMemory(entryOffset, table.EntrySize)));
-            var entry = new ShaderSubProgramEntry(entryReader, version);
-            if ((uint)entry.Segment >= (uint)table.Segments.Length)
+            SerializedShaderPreview.ReadProgramEntry(
+                table.Segments[0].Value,
+                entryOffset,
+                table.EntrySize,
+                out int offset,
+                out int length,
+                out int segment);
+            if ((uint)segment >= (uint)table.Segments.Length)
             {
                 return false;
             }
@@ -1883,21 +2048,21 @@ namespace AssetStudio
             byte[] segBytes;
             try
             {
-                segBytes = table.Segments[entry.Segment].Value;
+                segBytes = table.Segments[segment].Value;
             }
             catch
             {
                 return false;
             }
 
-            int minOffset = entry.Segment == 0 ? table.TableEnd : 0;
-            if (entry.Offset < minOffset || (entry.Offset & 3) != 0 ||
-                entry.Length <= 0 || entry.Offset > segBytes.Length - entry.Length)
+            int minOffset = segment == 0 ? table.TableEnd : 0;
+            if (offset < minOffset || (offset & 3) != 0 ||
+                length <= 0 || offset > segBytes.Length - length)
             {
                 return false;
             }
 
-            reader = new BinaryReader(new ReadOnlyMemoryStream(segBytes.AsMemory(entry.Offset, entry.Length)));
+            reader = new BinaryReader(new ReadOnlyMemoryStream(segBytes.AsMemory(offset, length)));
             return true;
         }
 

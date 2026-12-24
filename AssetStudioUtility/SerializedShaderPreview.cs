@@ -4,6 +4,7 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using K4os.Compression.LZ4;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -23,13 +24,12 @@ namespace AssetStudio
         internal const long MaxCachedStageBytesPerReader = 8L * 1024 * 1024;
         internal const int MaxCachedSelectionsPerReader = 256;
 
-        private static long s_nextReaderId;
         private static readonly object s_segmentCacheLock = new();
         private static readonly Dictionary<SegmentCacheKey, LinkedListNode<SegmentCacheEntry>> s_sharedSegments = new();
         private static readonly LinkedList<SegmentCacheEntry> s_sharedSegmentLru = new();
         private static long s_sharedSegmentBytes;
 
-        private readonly long _readerId = Interlocked.Increment(ref s_nextReaderId);
+        private readonly bool _isVulkan;
         private readonly string _name;
         private readonly int[] _version;
         private readonly Dictionary<string, NumericsVector4> _values = new(StringComparer.Ordinal);
@@ -40,6 +40,7 @@ namespace AssetStudio
         private readonly uint[] _segmentOffsets;
         private readonly uint[] _segmentCompressedLengths;
         private readonly uint[] _segmentDecompressedLengths;
+        private readonly SegmentCacheKey?[] _segmentCacheKeys;
         private readonly bool _hasProgramBlobData;
         private readonly long _baseEstimatedMemoryBytes;
         private readonly Lazy<ProgramTable> _programs;
@@ -59,7 +60,14 @@ namespace AssetStudio
         private int _lastLargeSegmentIndex = -1;
         private WeakReference<byte[]>? _lastLargeSegmentData;
 
-        private readonly record struct SegmentCacheKey(long ReaderId, int SegmentIndex);
+        internal readonly record struct SegmentCacheKey(
+            ulong Hash0,
+            ulong Hash1,
+            ulong Hash2,
+            ulong Hash3,
+            uint CompressedLength,
+            uint DecompressedLength,
+            int SegmentIndex);
         private readonly record struct SegmentCacheEntry(SegmentCacheKey Key, byte[] Bytes);
         private sealed record ProgramTable(byte[] EntryTableBytes, int EntryCount, int EntrySize, int TableEnd, int SegmentCount);
 
@@ -70,11 +78,14 @@ namespace AssetStudio
             uint ParameterIndexValue,
             bool HasParameterIndex,
             ShaderGpuProgramType ProgramType,
-            int LegacyVariantIndex);
+            int LegacyVariantIndex,
+            bool IsCombined = false);
 
         private readonly record struct StageCacheEntry(StageCacheKey Key, ShaderPreviewStage Stage, long EstimatedBytes);
 
         private readonly record struct SelectionCacheKey(int PassIndex, string EnabledDeclaredKeywordsKey);
+
+        private abstract record CachedSelection(string[] Keywords);
 
         private sealed record SelectedPassVariants(
             Variant Vertex,
@@ -82,9 +93,14 @@ namespace AssetStudio
             Variant? Hull,
             Variant? Domain,
             Variant? Geometry,
-            string[] Keywords);
+            string[] Keywords) : CachedSelection(Keywords);
 
-        private readonly record struct SelectionCacheEntry(SelectionCacheKey Key, SelectedPassVariants Selection, long EstimatedBytes);
+        private sealed record SelectedVulkanPass(
+            VulkanProgramHeader Program,
+            string[] Keywords,
+            bool HasDecals4Rt) : CachedSelection(Keywords);
+
+        private readonly record struct SelectionCacheEntry(SelectionCacheKey Key, CachedSelection Selection, long EstimatedBytes);
 
         internal sealed record ConstantBufferLayout(
             string Name,
@@ -111,6 +127,7 @@ namespace AssetStudio
         internal SerializedShaderPreview(Shader shader, bool vulkan = false)
         {
             var form = shader.m_ParsedForm ?? throw new InvalidDataException("The shader has no serialized ShaderLab data.");
+            _isVulkan = vulkan;
             _name = form.m_Name ?? string.Empty;
             var platform = vulkan ? ShaderCompilerPlatform.Vulkan : ShaderCompilerPlatform.D3D11;
             int api = shader.platforms == null ? -1 : Array.IndexOf(shader.platforms, platform);
@@ -123,15 +140,8 @@ namespace AssetStudio
                 throw new NotSupportedException($"'{Name}' defines no passes and declares Fallback '{form.m_FallbackName}'.");
             }
 
-            _version = shader.version != null ? shader.version.ToArray() : [];
-            var native = vulkan ? MultiIrShaderExtractor.Extract(shader, ShaderCompilerPlatform.Vulkan)
-                .Where(p => p.Vertex != null && p.Fragment != null)
-                .ToLookup(p => (p.SubShaderIndex, p.PassIndex)) : null;
-            if (vulkan)
-            {
-                _segmentOffsets = _segmentCompressedLengths = _segmentDecompressedLengths = [];
-            }
-            else ExtractD3d11ProgramBlob(
+            _version = shader.version != null ? ShaderConverter.ResolveEffectiveShaderVersion(shader).ToArray() : [];
+            ExtractPlatformProgramBlob(
                 shader,
                 api,
                 out _hasProgramBlobData,
@@ -139,6 +149,13 @@ namespace AssetStudio
                 out _segmentOffsets,
                 out _segmentCompressedLengths,
                 out _segmentDecompressedLengths);
+            _segmentCacheKeys = _segmentOffsets.Length == 0 ? [] : new SegmentCacheKey?[_segmentOffsets.Length];
+            bool hasUsableVulkanBlob = vulkan
+                && _hasProgramBlobData
+                && _compressedBlob != null
+                && _segmentOffsets.Length > 0
+                && _segmentCompressedLengths.Length == _segmentOffsets.Length
+                && _segmentDecompressedLengths.Length == _segmentOffsets.Length;
 
             foreach (var property in form.m_PropInfo.m_Props)
             {
@@ -182,13 +199,14 @@ namespace AssetStudio
                 for (int p = 0; p < subShader.m_Passes.Length; p++)
                 {
                     var source = subShader.m_Passes[p];
-                    if (native != null && source.m_Type == PassType.Normal)
+                    if (vulkan && source.m_Type == PassType.Normal)
                     {
-                        var tags = ReadTags(source.m_State.m_Tags.tags.Length != 0 ? source.m_State.m_Tags : source.m_Tags);
-                        passes[p] = new VulkanPass(source.m_State.m_Name, tags.GetValueOrDefault("LightMode", "Always"),
-                            source.m_State, native[(s, p)].ToArray()) { HasLightModeTag = tags.ContainsKey("LightMode") };
+                        passes[p] = ReadVulkanPass(source, form, hasUsableVulkanBlob, ref nextPassIndex);
                     }
-                    else passes[p] = ReadPass(source, keywordNames, ref nextPassIndex);
+                    else
+                    {
+                        passes[p] = ReadPass(source, keywordNames, ref nextPassIndex);
+                    }
                 }
                 subShaders[s] = new ShaderPreviewSubShader(ReadTags(subShader.m_Tags), "", passes);
             }
@@ -315,7 +333,7 @@ namespace AssetStudio
             }
         }
 
-        private static void ExtractD3d11ProgramBlob(
+        private static void ExtractPlatformProgramBlob(
             Shader shader,
             int api,
             out bool hasProgramBlobData,
@@ -351,7 +369,7 @@ namespace AssetStudio
                 && srcSizes.Length == srcOffsets.Length)
             {
                 bool allValid = true;
-                ulong totalD3d11Bytes = 0;
+                ulong totalPlatformBytes = 0;
                 for (int i = 0; i < srcOffsets.Length; i++)
                 {
                     uint len = srcLengths[i];
@@ -360,18 +378,18 @@ namespace AssetStudio
                         allValid = false;
                         break;
                     }
-                    totalD3d11Bytes += len;
-                    if (totalD3d11Bytes > (ulong)int.MaxValue)
+                    totalPlatformBytes += len;
+                    if (totalPlatformBytes > (ulong)int.MaxValue)
                     {
                         allValid = false;
                         break;
                     }
                 }
 
-                if (allValid && totalD3d11Bytes > 0 && totalD3d11Bytes < (ulong)srcBlob.Length)
+                if (allValid && totalPlatformBytes > 0 && totalPlatformBytes < (ulong)srcBlob.Length)
                 {
-                    // Copy only the D3D11 segments so non-D3D11 platform blobs (Vulkan/Metal/GL/D3D12) are dropped.
-                    var sliced = new byte[(int)totalD3d11Bytes];
+                    // Copy only the selected platform's segments so unused platform blobs are released.
+                    var sliced = new byte[(int)totalPlatformBytes];
                     var rebasedOffsets = new uint[srcOffsets.Length];
                     int cursor = 0;
                     for (int i = 0; i < srcOffsets.Length; i++)
@@ -417,8 +435,14 @@ namespace AssetStudio
                 for (int p = 0; p < passes.Count; p++)
                 {
                     if (passes[p] is VulkanPass vk)
-                        foreach (var variant in vk.Programs)
-                            foreach (var stage in variant.Stages) bytes += stage.Payload.LongLength + 128;
+                    {
+                        bytes += 256L + (long)vk.Names.Count * 48L + (long)vk.DeclaredKeywordsSet.Count * 24L
+                            + (long)vk.Programs.Length * 96L;
+                        for (int v = 0; v < vk.Programs.Length; v++)
+                        {
+                            bytes += (long)vk.Programs[v].Keywords.Length * 16L;
+                        }
+                    }
                     if (passes[p] is Pass pass)
                     {
                         bytes += 256L + (long)pass.Names.Count * 48L + (long)pass.DeclaredKeywordsSet.Count * 24L;
@@ -586,69 +610,602 @@ namespace AssetStudio
         private static string ReadNameIndex(IReadOnlyDictionary<int, string> names, int index) => names.TryGetValue(index, out var name)
             ? name : throw new InvalidDataException($"The shader pass has no name for index {index}.");
 
-        private sealed record VulkanPass(string PassName, string Mode, SerializedShaderState State, ExtractedMultiIrProgram[] Programs)
+        private const byte VulkanOptionalStageKnown = 0x80;
+        private const byte VulkanOptionalGeometry = 0x01;
+        private const byte VulkanOptionalHull = 0x02;
+        private const byte VulkanOptionalDomain = 0x04;
+
+        private sealed class VulkanProgramHeader(
+            MultiIrShaderExtractor.StageCandidate vertex,
+            MultiIrShaderExtractor.StageCandidate? fragment,
+            MultiIrShaderExtractor.StageCandidate? geometry,
+            MultiIrShaderExtractor.StageCandidate? hull,
+            MultiIrShaderExtractor.StageCandidate? domain,
+            string[] keywords,
+            string canonicalKeywordsKey,
+            int hardwareTier,
+            bool isCombined)
+        {
+            private int _optionalStageMask;
+
+            public MultiIrShaderExtractor.StageCandidate Vertex { get; } = vertex;
+            public MultiIrShaderExtractor.StageCandidate? Fragment { get; } = fragment;
+            public MultiIrShaderExtractor.StageCandidate? Geometry { get; } = geometry;
+            public MultiIrShaderExtractor.StageCandidate? Hull { get; } = hull;
+            public MultiIrShaderExtractor.StageCandidate? Domain { get; } = domain;
+            public string[] Keywords { get; } = keywords;
+            public string CanonicalKeywordsKey { get; } = canonicalKeywordsKey;
+            public int HardwareTier { get; } = hardwareTier;
+            public bool IsCombined { get; } = isCombined;
+
+            public int OptionalStageMask => Volatile.Read(ref _optionalStageMask);
+            public void SetOptionalStageMask(int mask) => Volatile.Write(ref _optionalStageMask, mask);
+        }
+
+        private sealed record VulkanPass(
+            int PassIndex,
+            string PassName,
+            string Mode,
+            SerializedShaderState State,
+            IReadOnlyDictionary<int, string> Names,
+            VulkanProgramHeader[] Programs,
+            FrozenSet<string> DeclaredKeywordsSet)
             : ShaderPreviewPassDefinition(PassType.Normal, PassName, Mode, "", [], [])
         {
             public override bool HasGraphicsProgram => Programs.Length != 0;
         }
 
+        private static VulkanPass ReadVulkanPass(
+            SerializedPass source,
+            SerializedShader form,
+            bool hasUsableBlob,
+            ref int nextPassIndex)
+        {
+            var tags = ReadTags(source.m_State.m_Tags.tags.Length != 0 ? source.m_State.m_Tags : source.m_Tags);
+            var names = source.m_NameIndices.Length == 0
+                ? (IReadOnlyDictionary<int, string>)FrozenDictionary<int, string>.Empty
+                : source.m_NameIndices.ToDictionary(pair => pair.Value, pair => pair.Key);
+            int passIndex = nextPassIndex++;
+
+            if (!hasUsableBlob)
+            {
+                return new VulkanPass(
+                    passIndex,
+                    source.m_State.m_Name,
+                    tags.GetValueOrDefault("LightMode", "Always"),
+                    source.m_State,
+                    names,
+                    [],
+                    FrozenSet<string>.Empty) { HasLightModeTag = tags.ContainsKey("LightMode") };
+            }
+
+            var vsCandidates = MultiIrShaderExtractor.CollectCandidates(source.progVertex, form, names, ShaderCompilerPlatform.Vulkan);
+            var fsCandidates = MultiIrShaderExtractor.CollectCandidates(source.progFragment, form, names, ShaderCompilerPlatform.Vulkan);
+            var declared = new HashSet<string>(StringComparer.Ordinal);
+            VulkanProgramHeader[] programs;
+
+            if (vsCandidates.Count > 0 && fsCandidates.Count == 0)
+            {
+                programs = new VulkanProgramHeader[vsCandidates.Count];
+                for (int i = 0; i < vsCandidates.Count; i++)
+                {
+                    var vs = vsCandidates[i];
+                    string key = BuildCanonicalKeywordsKey(vs.Keywords, out var sortedKeywords);
+                    AddKeywordsToSet(declared, sortedKeywords);
+                    programs[i] = new VulkanProgramHeader(
+                        vs,
+                        fragment: null,
+                        geometry: null,
+                        hull: null,
+                        domain: null,
+                        sortedKeywords,
+                        key,
+                        vs.HardwareTier,
+                        isCombined: true);
+                }
+            }
+            else if (vsCandidates.Count > 0)
+            {
+                var gsCandidates = MultiIrShaderExtractor.CollectCandidates(source.progGeometry, form, names, ShaderCompilerPlatform.Vulkan);
+                var hsCandidates = MultiIrShaderExtractor.CollectCandidates(source.progHull, form, names, ShaderCompilerPlatform.Vulkan);
+                var dsCandidates = MultiIrShaderExtractor.CollectCandidates(source.progDomain, form, names, ShaderCompilerPlatform.Vulkan);
+                var fsIndex = MultiIrShaderExtractor.StageCandidateIndex.Build(fsCandidates);
+                var gsIndex = MultiIrShaderExtractor.StageCandidateIndex.Build(gsCandidates);
+                var hsIndex = MultiIrShaderExtractor.StageCandidateIndex.Build(hsCandidates);
+                var dsIndex = MultiIrShaderExtractor.StageCandidateIndex.Build(dsCandidates);
+
+                var list = new List<VulkanProgramHeader>(vsCandidates.Count);
+                var combinedList = new List<string>(8);
+                for (int i = 0; i < vsCandidates.Count; i++)
+                {
+                    var vs = vsCandidates[i];
+                    var matchedFs = fsIndex?.Match(vs.Keywords, vs.HardwareTier);
+                    if (matchedFs == null)
+                    {
+                        continue;
+                    }
+                    var matchedGs = gsIndex?.Match(vs.Keywords, vs.HardwareTier);
+                    var matchedHs = hsIndex?.Match(vs.Keywords, vs.HardwareTier);
+                    var matchedDs = dsIndex?.Match(vs.Keywords, vs.HardwareTier);
+
+                    combinedList.Clear();
+                    combinedList.AddRange(vs.Keywords);
+                    combinedList.AddRange(matchedFs.Keywords);
+                    if (matchedGs != null) combinedList.AddRange(matchedGs.Keywords);
+                    if (matchedHs != null) combinedList.AddRange(matchedHs.Keywords);
+                    if (matchedDs != null) combinedList.AddRange(matchedDs.Keywords);
+
+                    string key = BuildCanonicalKeywordsKey(combinedList, out var sortedKeywords);
+                    AddKeywordsToSet(declared, sortedKeywords);
+                    list.Add(new VulkanProgramHeader(
+                        vs,
+                        matchedFs,
+                        matchedGs,
+                        matchedHs,
+                        matchedDs,
+                        sortedKeywords,
+                        key,
+                        vs.HardwareTier,
+                        isCombined: false));
+                }
+                programs = list.Count == 0 ? [] : list.ToArray();
+            }
+            else
+            {
+                programs = [];
+            }
+
+            var frozenDeclared = declared.Count == 0
+                ? FrozenSet<string>.Empty
+                : declared.ToFrozenSet(StringComparer.Ordinal);
+            return new VulkanPass(
+                passIndex,
+                source.m_State.m_Name,
+                tags.GetValueOrDefault("LightMode", "Always"),
+                source.m_State,
+                names,
+                programs,
+                frozenDeclared) { HasLightModeTag = tags.ContainsKey("LightMode") };
+
+            static void AddKeywordsToSet(HashSet<string> target, string[] kws)
+            {
+                for (int k = 0; k < kws.Length; k++)
+                {
+                    target.Add(kws[k]);
+                }
+            }
+        }
+
+        private static int PackVulkanSlot(int set, int index)
+        {
+            if ((uint)set > 32 || (uint)index > ushort.MaxValue)
+            {
+                throw new InvalidDataException($"Invalid descriptor set {set}, binding {index}.");
+            }
+            return (set << 16) | index;
+        }
+
         private static ShaderPreviewStage NativeStage(ExtractedShaderStageIr stage)
         {
             if (stage.Format != ShaderIrFormat.SpirV || string.IsNullOrWhiteSpace(stage.EntryPoint))
-                throw new InvalidDataException("Vulkan requires a SPIR-V module with an entry point.");
-            static int Slot(int set, int index)
             {
-                if ((uint)set > 32 || (uint)index > ushort.MaxValue)
-                    throw new InvalidDataException($"Invalid descriptor set {set}, binding {index}.");
-                return (set << 16) | index;
+                throw new InvalidDataException("Vulkan requires a SPIR-V module with an entry point.");
             }
-            return new ShaderPreviewStage(stage.Payload,
-                stage.Buffers.Where(b => b.Slot >= 0).Select(b => b with { Slot = Slot(b.DescriptorSet, b.Slot) }).ToArray(),
-                stage.Textures.Select(t => t with
+
+            int validBufferCount = 0;
+            for (int i = 0; i < stage.Buffers.Length; i++)
+            {
+                if (stage.Buffers[i].Slot >= 0)
                 {
-                    Slot = Slot(t.DescriptorSet, t.Slot),
-                    SamplerSlot = t.SamplerSlot < 0 ? -1 : Slot(t.DescriptorSet, t.SamplerSlot)
-                }).ToArray())
+                    validBufferCount++;
+                }
+            }
+            ShaderPreviewBuffer[] buffers;
+            if (validBufferCount == 0)
+            {
+                buffers = [];
+            }
+            else
+            {
+                buffers = new ShaderPreviewBuffer[validBufferCount];
+                int dst = 0;
+                for (int i = 0; i < stage.Buffers.Length; i++)
+                {
+                    var b = stage.Buffers[i];
+                    if (b.Slot >= 0)
+                    {
+                        buffers[dst++] = b with { Slot = PackVulkanSlot(b.DescriptorSet, b.Slot) };
+                    }
+                }
+            }
+
+            ShaderPreviewTextureBinding[] textures;
+            if (stage.Textures.Length == 0)
+            {
+                textures = [];
+            }
+            else
+            {
+                textures = new ShaderPreviewTextureBinding[stage.Textures.Length];
+                for (int i = 0; i < stage.Textures.Length; i++)
+                {
+                    var t = stage.Textures[i];
+                    textures[i] = t with
+                    {
+                        Slot = PackVulkanSlot(t.DescriptorSet, t.Slot),
+                        SamplerSlot = t.SamplerSlot < 0 ? -1 : PackVulkanSlot(t.DescriptorSet, t.SamplerSlot)
+                    };
+                }
+            }
+
+            ShaderPreviewStructuredBufferBinding[] structuredBuffers;
+            if (stage.StructuredBuffers.Length == 0)
+            {
+                structuredBuffers = [];
+            }
+            else
+            {
+                structuredBuffers = new ShaderPreviewStructuredBufferBinding[stage.StructuredBuffers.Length];
+                for (int i = 0; i < stage.StructuredBuffers.Length; i++)
+                {
+                    var b = stage.StructuredBuffers[i];
+                    structuredBuffers[i] = b with { Slot = PackVulkanSlot(b.DescriptorSet, b.Slot) };
+                }
+            }
+
+            return new ShaderPreviewStage(stage.Payload, buffers, textures)
             {
                 VertexChannels = stage.VertexChannels,
                 EntryPoint = stage.EntryPoint,
-                StructuredBuffers = stage.StructuredBuffers.Select(b => b with { Slot = Slot(b.DescriptorSet, b.Slot) }).ToArray(),
+                StructuredBuffers = structuredBuffers,
                 InlineSamplers = stage.InlineSamplers,
-                Uavs = stage.Uavs, SpecializationConstants = stage.SpecializationConstants
+                Uavs = stage.Uavs,
+                SpecializationConstants = stage.SpecializationConstants
             };
         }
 
-        protected override IEnumerable<IReadOnlyList<string>> GetVariantKeywords(ShaderPreviewPassDefinition pass, ShaderPreviewProgramKind kind) =>
-            pass is VulkanPass vk ? vk.Programs.Where(p => p.GetStage((ShaderStageKind)(kind switch
+        private static StageCacheKey MakeVulkanStageKey(
+            int passIndex,
+            ShaderPreviewProgramKind kind,
+            MultiIrShaderExtractor.StageCandidate candidate,
+            bool isCombined) =>
+            new(
+                passIndex,
+                kind,
+                candidate.BlobIndex,
+                candidate.ParameterBlobIndex ?? 0u,
+                candidate.ParameterBlobIndex.HasValue,
+                candidate.GpuProgramType,
+                candidate.LegacyVariantIndex,
+                isCombined);
+
+        private List<ExtractedShaderStageIr> DecodeVulkanStages(
+            VulkanPass vk,
+            MultiIrShaderExtractor.StageCandidate candidate,
+            ShaderStageKind expectedStage) =>
+            ReadEntry(candidate.BlobIndex, blobReader =>
+                MultiIrShaderExtractor.ExtractStagesFromReader(
+                    blobReader,
+                    paramIdx => ReadEntry(paramIdx, static paramReader => ReadPlayerBindings(paramReader, decodeVulkanBindings: true)),
+                    candidate,
+                    vk.Names,
+                    ShaderCompilerPlatform.Vulkan,
+                    expectedStage,
+                    decodeVulkanBindings: true,
+                    strict: true));
+
+        private ShaderPreviewStage StoreStage(StageCacheKey key, ShaderPreviewStage stage)
+        {
+            long estimatedBytes = EstimateStageMemoryBytes(stage);
+            if (estimatedBytes <= MaxCachedStageBytesPerReader)
             {
-                ShaderPreviewProgramKind.Vertex => ShaderStageKind.Vertex,
-                ShaderPreviewProgramKind.Pixel => ShaderStageKind.Fragment,
-                ShaderPreviewProgramKind.Geometry => ShaderStageKind.Geometry,
-                ShaderPreviewProgramKind.Domain => ShaderStageKind.Domain,
-                ShaderPreviewProgramKind.Hull => ShaderStageKind.Hull,
-                _ => throw new ArgumentOutOfRangeException(nameof(kind))
-            })) != null).Select(p => p.Keywords) :
-            pass is Pass definition ? definition.GetVariants(kind).Select(variant => variant.Keywords) : [];
+                lock (_memoLock)
+                {
+                    if (_stageCache.TryGetValue(key, out var existing))
+                    {
+                        Promote(_stageCacheLru, existing);
+                        return existing.Value.Stage;
+                    }
+
+                    var node = new LinkedListNode<StageCacheEntry>(new StageCacheEntry(key, stage, estimatedBytes));
+                    _stageCacheLru.AddFirst(node);
+                    _stageCache.Add(key, node);
+                    _stageCacheBytes += estimatedBytes;
+
+                    while ((_stageCache.Count > MaxCachedStagesPerReader || _stageCacheBytes > MaxCachedStageBytesPerReader)
+                        && _stageCacheLru.Last is { } oldest)
+                    {
+                        _stageCacheLru.RemoveLast();
+                        _stageCache.Remove(oldest.Value.Key);
+                        _stageCacheBytes -= oldest.Value.EstimatedBytes;
+                    }
+                }
+            }
+            return stage;
+        }
+
+        private ShaderPreviewStage? TryGetCachedStage(StageCacheKey key)
+        {
+            lock (_memoLock)
+            {
+                if (_stageCache.TryGetValue(key, out var cachedNode))
+                {
+                    Promote(_stageCacheLru, cachedNode);
+                    _stageCacheHits++;
+                    return cachedNode.Value.Stage;
+                }
+                _stageCacheMisses++;
+                return null;
+            }
+        }
+
+        private ShaderPreviewStage ReadVulkanSingleStage(
+            VulkanPass vk,
+            ShaderPreviewProgramKind kind,
+            ShaderStageKind stageKind,
+            MultiIrShaderExtractor.StageCandidate candidate)
+        {
+            var key = MakeVulkanStageKey(vk.PassIndex, kind, candidate, isCombined: false);
+            if (TryGetCachedStage(key) is { } cached)
+            {
+                return cached;
+            }
+
+            var extracted = DecodeVulkanStages(vk, candidate, stageKind);
+            ExtractedShaderStageIr? match = null;
+            for (int i = 0; i < extracted.Count; i++)
+            {
+                if (extracted[i].Stage == stageKind)
+                {
+                    match = extracted[i];
+                    break;
+                }
+            }
+            if (match == null)
+            {
+                throw new InvalidDataException($"Vulkan pass '{vk.DisplayName}' blob {candidate.BlobIndex} does not contain stage {stageKind}.");
+            }
+
+            return StoreStage(key, NativeStage(match));
+        }
+
+        private LegacyShaderPreviewPass PrepareVulkanPass(
+            VulkanPass vk,
+            IReadOnlySet<string> enabledKeywords,
+            IReadOnlyDictionary<string, NumericsVector4> values)
+        {
+            string keywordsKey = BuildSelectionKeywordsKey(vk.DeclaredKeywordsSet, enabledKeywords);
+            var selectionKey = new SelectionCacheKey(vk.PassIndex, keywordsKey);
+            SelectedVulkanPass? selected = null;
+
+            lock (_memoLock)
+            {
+                if (_selectionCache.TryGetValue(selectionKey, out var cachedNode))
+                {
+                    Promote(_selectionCacheLru, cachedNode);
+                    _selectionCacheHits++;
+                    selected = (SelectedVulkanPass)cachedNode.Value.Selection;
+                }
+                else
+                {
+                    _selectionCacheMisses++;
+                }
+            }
+
+            if (selected == null)
+            {
+                VulkanProgramHeader? program = null;
+                for (int i = 0; i < vk.Programs.Length; i++)
+                {
+                    var candidate = vk.Programs[i];
+                    if (!string.Equals(candidate.CanonicalKeywordsKey, keywordsKey, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (program == null || candidate.HardwareTier > program.HardwareTier)
+                    {
+                        program = candidate;
+                    }
+                }
+                if (program == null)
+                {
+                    string requestedText = keywordsKey.Length == 0 ? string.Empty : keywordsKey.Replace("\0", ", ");
+                    throw new NotSupportedException($"No matching Vulkan variant for '{vk.DisplayName}' ({requestedText}).");
+                }
+
+                selected = new SelectedVulkanPass(
+                    program,
+                    program.Keywords,
+                    ArrayContainsOrdinal(program.Keywords, "DECALS_4RT"));
+                StoreSelection(selectionKey, selected);
+            }
+
+            int targets = vk.LightMode is "DBufferMesh" or "DBufferProjector"
+                ? (selected.HasDecals4Rt ? 4 : 3)
+                : 1;
+            var state = SerializedShaderPreviewState.ReadPassState(vk.State, values, targets);
+            var header = selected.Program;
+
+            if (!header.IsCombined)
+            {
+                var vs = ReadVulkanSingleStage(vk, ShaderPreviewProgramKind.Vertex, ShaderStageKind.Vertex, header.Vertex);
+                var fs = ReadVulkanSingleStage(vk, ShaderPreviewProgramKind.Pixel, ShaderStageKind.Fragment, header.Fragment!);
+                var gs = header.Geometry == null ? null : ReadVulkanSingleStage(vk, ShaderPreviewProgramKind.Geometry, ShaderStageKind.Geometry, header.Geometry);
+                var hs = header.Hull == null ? null : ReadVulkanSingleStage(vk, ShaderPreviewProgramKind.Hull, ShaderStageKind.Hull, header.Hull);
+                var ds = header.Domain == null ? null : ReadVulkanSingleStage(vk, ShaderPreviewProgramKind.Domain, ShaderStageKind.Domain, header.Domain);
+                return new LegacyShaderPreviewPass(Name, vk.Name, vk.LightMode, selected.Keywords, state, vs, fs)
+                {
+                    Geometry = gs,
+                    Hull = hs,
+                    Domain = ds
+                };
+            }
+
+            var vsKey = MakeVulkanStageKey(vk.PassIndex, ShaderPreviewProgramKind.Vertex, header.Vertex, isCombined: true);
+            var fsKey = MakeVulkanStageKey(vk.PassIndex, ShaderPreviewProgramKind.Pixel, header.Vertex, isCombined: true);
+            var gsKey = MakeVulkanStageKey(vk.PassIndex, ShaderPreviewProgramKind.Geometry, header.Vertex, isCombined: true);
+            var hsKey = MakeVulkanStageKey(vk.PassIndex, ShaderPreviewProgramKind.Hull, header.Vertex, isCombined: true);
+            var dsKey = MakeVulkanStageKey(vk.PassIndex, ShaderPreviewProgramKind.Domain, header.Vertex, isCombined: true);
+
+            int optMask = header.OptionalStageMask;
+            if ((optMask & VulkanOptionalStageKnown) != 0)
+            {
+                bool needGs = (optMask & VulkanOptionalGeometry) != 0;
+                bool needHs = (optMask & VulkanOptionalHull) != 0;
+                bool needDs = (optMask & VulkanOptionalDomain) != 0;
+
+                ShaderPreviewStage? cachedVs = null;
+                ShaderPreviewStage? cachedFs = null;
+                ShaderPreviewStage? cachedGs = null;
+                ShaderPreviewStage? cachedHs = null;
+                ShaderPreviewStage? cachedDs = null;
+                bool allHit;
+
+                lock (_memoLock)
+                {
+                    allHit = TryGetStageLocked(vsKey, out cachedVs)
+                        && TryGetStageLocked(fsKey, out cachedFs)
+                        && (!needGs || TryGetStageLocked(gsKey, out cachedGs))
+                        && (!needHs || TryGetStageLocked(hsKey, out cachedHs))
+                        && (!needDs || TryGetStageLocked(dsKey, out cachedDs));
+                    if (allHit)
+                    {
+                        int hitCount = 2 + (needGs ? 1 : 0) + (needHs ? 1 : 0) + (needDs ? 1 : 0);
+                        _stageCacheHits += hitCount;
+                    }
+                    else
+                    {
+                        _stageCacheMisses++;
+                    }
+                }
+
+                if (allHit)
+                {
+                    return new LegacyShaderPreviewPass(Name, vk.Name, vk.LightMode, selected.Keywords, state, cachedVs!, cachedFs!)
+                    {
+                        Geometry = cachedGs,
+                        Hull = cachedHs,
+                        Domain = cachedDs
+                    };
+                }
+            }
+            else
+            {
+                lock (_memoLock)
+                {
+                    _stageCacheMisses++;
+                }
+            }
+
+            var extractedStages = DecodeVulkanStages(vk, header.Vertex, ShaderStageKind.Vertex);
+            ShaderPreviewStage? decodedVs = null;
+            ShaderPreviewStage? decodedFs = null;
+            ShaderPreviewStage? decodedGs = null;
+            ShaderPreviewStage? decodedHs = null;
+            ShaderPreviewStage? decodedDs = null;
+            int computedMask = VulkanOptionalStageKnown;
+
+            for (int i = 0; i < extractedStages.Count; i++)
+            {
+                var item = extractedStages[i];
+                switch (item.Stage)
+                {
+                    case ShaderStageKind.Vertex:
+                        decodedVs ??= StoreStage(vsKey, NativeStage(item));
+                        break;
+                    case ShaderStageKind.Fragment:
+                        decodedFs ??= StoreStage(fsKey, NativeStage(item));
+                        break;
+                    case ShaderStageKind.Geometry:
+                        if (decodedGs == null)
+                        {
+                            decodedGs = StoreStage(gsKey, NativeStage(item));
+                            computedMask |= VulkanOptionalGeometry;
+                        }
+                        break;
+                    case ShaderStageKind.Hull:
+                        if (decodedHs == null)
+                        {
+                            decodedHs = StoreStage(hsKey, NativeStage(item));
+                            computedMask |= VulkanOptionalHull;
+                        }
+                        break;
+                    case ShaderStageKind.Domain:
+                        if (decodedDs == null)
+                        {
+                            decodedDs = StoreStage(dsKey, NativeStage(item));
+                            computedMask |= VulkanOptionalDomain;
+                        }
+                        break;
+                }
+            }
+
+            if (decodedVs == null || decodedFs == null)
+            {
+                throw new InvalidDataException($"Vulkan pass '{vk.DisplayName}' blob {header.Vertex.BlobIndex} is missing a vertex or fragment SPIR-V stage.");
+            }
+
+            header.SetOptionalStageMask(computedMask);
+            return new LegacyShaderPreviewPass(Name, vk.Name, vk.LightMode, selected.Keywords, state, decodedVs, decodedFs)
+            {
+                Geometry = decodedGs,
+                Hull = decodedHs,
+                Domain = decodedDs
+            };
+
+            bool TryGetStageLocked(StageCacheKey key, out ShaderPreviewStage? stage)
+            {
+                if (_stageCache.TryGetValue(key, out var node))
+                {
+                    Promote(_stageCacheLru, node);
+                    stage = node.Value.Stage;
+                    return true;
+                }
+                stage = null;
+                return false;
+            }
+        }
+
+        protected override IEnumerable<IReadOnlyList<string>> GetVariantKeywords(ShaderPreviewPassDefinition pass, ShaderPreviewProgramKind kind)
+        {
+            if (pass is VulkanPass vk)
+            {
+                return GetVulkanVariantKeywords(vk, kind);
+            }
+            if (pass is Pass definition)
+            {
+                return definition.GetVariants(kind).Select(variant => variant.Keywords);
+            }
+            return [];
+        }
+
+        private static IEnumerable<IReadOnlyList<string>> GetVulkanVariantKeywords(VulkanPass vk, ShaderPreviewProgramKind kind)
+        {
+            for (int i = 0; i < vk.Programs.Length; i++)
+            {
+                var p = vk.Programs[i];
+                bool hasStage = kind switch
+                {
+                    ShaderPreviewProgramKind.Vertex => true,
+                    ShaderPreviewProgramKind.Pixel => p.IsCombined || p.Fragment != null,
+                    ShaderPreviewProgramKind.Geometry => p.Geometry != null,
+                    ShaderPreviewProgramKind.Hull => p.Hull != null,
+                    ShaderPreviewProgramKind.Domain => p.Domain != null,
+                    _ => throw new ArgumentOutOfRangeException(nameof(kind))
+                };
+                if (hasStage)
+                {
+                    yield return p.Keywords;
+                }
+            }
+        }
 
         public override LegacyShaderPreviewPass PreparePass(ShaderPreviewSubShader subShader, ShaderPreviewPassDefinition pass,
             IReadOnlySet<string> enabledKeywords, IReadOnlyDictionary<string, NumericsVector4> values)
         {
             if (pass is VulkanPass vk)
             {
-                var declared = GetDeclaredKeywords(pass);
-                var requested = enabledKeywords.Where(declared.Contains).ToHashSet(StringComparer.Ordinal);
-                var program = vk.Programs.Where(p => requested.SetEquals(p.Keywords))
-                    .OrderByDescending(p => p.Vertex!.HardwareTier).FirstOrDefault()
-                    ?? throw new NotSupportedException($"No matching Vulkan variant for '{pass.DisplayName}' ({string.Join(", ", requested)}).");
-                int targets = pass.LightMode is "DBufferMesh" or "DBufferProjector" ? (requested.Contains("DECALS_4RT") ? 4 : 3) : 1;
-                return new LegacyShaderPreviewPass(Name, pass.Name, pass.LightMode, program.Keywords,
-                    SerializedShaderPreviewState.ReadPassState(vk.State, values, targets),
-                    NativeStage(program.Vertex!), NativeStage(program.Fragment!))
-                {
-                    Geometry = program.Geometry is { } gs ? NativeStage(gs) : null,
-                    Hull = program.Hull is { } hs ? NativeStage(hs) : null,
-                    Domain = program.Domain is { } ds ? NativeStage(ds) : null
-                };
+                return PrepareVulkanPass(vk, enabledKeywords, values);
             }
             if (pass is not Pass { HasDirect3D11: true } definition)
             {
@@ -659,7 +1216,7 @@ namespace AssetStudio
                 throw new InvalidDataException($"Pass '{pass.DisplayName}' has an incomplete Direct3D 11 hull/domain program pair.");
             }
 
-            var selectionKey = new SelectionCacheKey(definition.PassIndex, BuildSelectionKeywordsKey(definition, enabledKeywords));
+            var selectionKey = new SelectionCacheKey(definition.PassIndex, BuildSelectionKeywordsKey(definition.DeclaredKeywordsSet, enabledKeywords));
             SelectedPassVariants? selected = null;
             ShaderPreviewStage? preloadedVertexStage = null;
 
@@ -669,7 +1226,7 @@ namespace AssetStudio
                 {
                     Promote(_selectionCacheLru, cachedNode);
                     _selectionCacheHits++;
-                    selected = cachedNode.Value.Selection;
+                    selected = (SelectedPassVariants)cachedNode.Value.Selection;
                 }
                 else
                 {
@@ -733,7 +1290,7 @@ namespace AssetStudio
 
             int renderTargetCount = pass.LightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase)
                 || pass.LightMode.Equals("DBufferProjector", StringComparison.OrdinalIgnoreCase)
-                    ? (selected.Keywords.Contains("DECALS_4RT") ? 4 : 3)
+                    ? (ArrayContainsOrdinal(selected.Keywords, "DECALS_4RT") ? 4 : 3)
                     : 1;
 
             return new LegacyShaderPreviewPass(Name, pass.Name, pass.LightMode, selected.Keywords,
@@ -773,19 +1330,109 @@ namespace AssetStudio
             }
         }
 
-        private static string BuildSelectionKeywordsKey(Pass definition, IReadOnlySet<string> enabledKeywords)
+        internal static string BuildCanonicalKeywordsKey(IReadOnlyList<string> keywords, out string[] sortedUnique)
         {
-            if (enabledKeywords.Count == 0 || definition.DeclaredKeywordsSet.Count == 0)
+            int count = keywords.Count;
+            if (count == 0)
+            {
+                sortedUnique = [];
+                return string.Empty;
+            }
+            if (count == 1)
+            {
+                string single = keywords[0];
+                sortedUnique = keywords as string[] ?? [single];
+                return single;
+            }
+
+            bool orderedAndUnique = true;
+            for (int i = 1; i < count; i++)
+            {
+                if (string.CompareOrdinal(keywords[i - 1], keywords[i]) >= 0)
+                {
+                    orderedAndUnique = false;
+                    break;
+                }
+            }
+
+            if (orderedAndUnique)
+            {
+                if (keywords is string[] arr)
+                {
+                    sortedUnique = arr;
+                }
+                else
+                {
+                    var copy = new string[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        copy[i] = keywords[i];
+                    }
+                    sortedUnique = copy;
+                }
+                return string.Join('\0', sortedUnique);
+            }
+
+            var work = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                work[i] = keywords[i];
+            }
+            Array.Sort(work, StringComparer.Ordinal);
+            int write = 1;
+            for (int i = 1; i < count; i++)
+            {
+                if (!string.Equals(work[write - 1], work[i], StringComparison.Ordinal))
+                {
+                    work[write++] = work[i];
+                }
+            }
+            if (write < count)
+            {
+                Array.Resize(ref work, write);
+            }
+            sortedUnique = work;
+            return write == 1 ? work[0] : string.Join('\0', work);
+        }
+
+        internal static string BuildCanonicalKeywordsKey(List<string>? keywords)
+        {
+            if (keywords == null || keywords.Count == 0)
+            {
+                return string.Empty;
+            }
+            if (keywords.Count == 1)
+            {
+                return keywords[0];
+            }
+            return BuildCanonicalKeywordsKey(keywords, out _);
+        }
+
+        private static bool ArrayContainsOrdinal(string[] array, string value)
+        {
+            for (int i = 0; i < array.Length; i++)
+            {
+                if (string.Equals(array[i], value, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string BuildSelectionKeywordsKey(FrozenSet<string> declaredKeywords, IReadOnlySet<string> enabledKeywords)
+        {
+            if (enabledKeywords.Count == 0 || declaredKeywords.Count == 0)
             {
                 return string.Empty;
             }
 
             List<string>? matched = null;
-            if (enabledKeywords.Count <= definition.DeclaredKeywordsSet.Count)
+            if (enabledKeywords.Count <= declaredKeywords.Count)
             {
                 foreach (string kw in enabledKeywords)
                 {
-                    if (definition.DeclaredKeywordsSet.Contains(kw))
+                    if (declaredKeywords.Contains(kw))
                     {
                         (matched ??= new List<string>(4)).Add(kw);
                     }
@@ -793,7 +1440,7 @@ namespace AssetStudio
             }
             else
             {
-                foreach (string kw in definition.DeclaredKeywordsSet)
+                foreach (string kw in declaredKeywords)
                 {
                     if (enabledKeywords.Contains(kw))
                     {
@@ -816,7 +1463,7 @@ namespace AssetStudio
             return string.Join('\0', matched);
         }
 
-        private void StoreSelection(SelectionCacheKey key, SelectedPassVariants selection)
+        private void StoreSelection(SelectionCacheKey key, CachedSelection selection)
         {
             long estimatedBytes = 128L
                 + (long)key.EnabledDeclaredKeywordsKey.Length * 2L
@@ -860,19 +1507,48 @@ namespace AssetStudio
                 return false;
             }
 
-            var tierCandidates = allVertex.Where(variant => variant.Tier is 0 or PreviewHardwareTier).ToArray();
-            if (tierCandidates.Length == 0)
+            var tierCandidates = new List<Variant>(allVertex.Length);
+            int bestTier = int.MinValue;
+            for (int i = 0; i < allVertex.Length; i++)
             {
-                int bestTier = allVertex.Max(variant => variant.Tier);
-                tierCandidates = allVertex.Where(variant => variant.Tier == bestTier).ToArray();
+                var variant = allVertex[i];
+                if (variant.Tier > bestTier)
+                {
+                    bestTier = variant.Tier;
+                }
+                if (variant.Tier is 0 or PreviewHardwareTier)
+                {
+                    tierCandidates.Add(variant);
+                }
+            }
+            if (tierCandidates.Count == 0)
+            {
+                for (int i = 0; i < allVertex.Length; i++)
+                {
+                    if (allVertex[i].Tier == bestTier)
+                    {
+                        tierCandidates.Add(allVertex[i]);
+                    }
+                }
             }
 
-            var expected = new HashSet<string>(allVertex.SelectMany(variant => variant.Keywords), StringComparer.Ordinal);
-            expected.IntersectWith(enabledKeywords);
+            var expected = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < allVertex.Length; i++)
+            {
+                var kws = allVertex[i].Keywords;
+                for (int k = 0; k < kws.Length; k++)
+                {
+                    string kw = kws[k];
+                    if (enabledKeywords.Contains(kw))
+                    {
+                        expected.Add(kw);
+                    }
+                }
+            }
 
             int minExtra = int.MaxValue;
             var minimal = new List<Variant>();
-            for (int i = 0; i < tierCandidates.Length; i++)
+            for (int i = 0; i < tierCandidates.Count; i++)
             {
                 var candidate = tierCandidates[i];
                 if (!expected.IsSubsetOf(candidate.Keywords))
@@ -919,21 +1595,26 @@ namespace AssetStudio
                 return false;
             }
 
-            // Require at least two distinct extra-keyword combinations whose compiled vertex bytecode and
-            // parameter layout are byte-for-byte identical, proving the vertex stage does not branch on them.
             var distinctKeywordSets = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < minimal.Count; i++)
             {
-                distinctKeywordSets.Add(string.Join('\0', minimal[i].Keywords.Order(StringComparer.Ordinal)));
+                distinctKeywordSets.Add(BuildCanonicalKeywordsKey(minimal[i].Keywords, out _));
             }
             if (distinctKeywordSets.Count < 2)
             {
                 return false;
             }
 
-            var uniquePrograms = minimal
-                .DistinctBy(variant => (variant.BlobIndex, variant.ParameterIndex, variant.ProgramType, variant.LegacyProgram))
-                .ToArray();
+            var seenPrograms = new HashSet<(uint, uint?, ShaderGpuProgramType, SerializedSubProgram?)>();
+            var uniquePrograms = new List<Variant>(minimal.Count);
+            for (int i = 0; i < minimal.Count; i++)
+            {
+                var candidate = minimal[i];
+                if (seenPrograms.Add((candidate.BlobIndex, candidate.ParameterIndex, candidate.ProgramType, candidate.LegacyProgram)))
+                {
+                    uniquePrograms.Add(candidate);
+                }
+            }
 
             ShaderPreviewStage firstStage;
             try
@@ -945,7 +1626,7 @@ namespace AssetStudio
                 return false;
             }
 
-            for (int i = 1; i < uniquePrograms.Length; i++)
+            for (int i = 1; i < uniquePrograms.Count; i++)
             {
                 ShaderPreviewStage otherStage;
                 try
@@ -965,13 +1646,189 @@ namespace AssetStudio
 
             selected = uniquePrograms[0];
             stage = firstStage;
-            reportedKeywords = expected.Order(StringComparer.Ordinal).ToArray();
+            if (expected.Count == 0)
+            {
+                reportedKeywords = [];
+            }
+            else
+            {
+                reportedKeywords = expected.ToArray();
+                if (reportedKeywords.Length > 1)
+                {
+                    Array.Sort(reportedKeywords, StringComparer.Ordinal);
+                }
+            }
             return true;
         }
 
         private static bool IsExcludedVertexFallbackKeyword(string keyword) =>
             keyword is "INSTANCING_ON" or "DOTS_INSTANCING_ON" or "PROCEDURAL_INSTANCING_ON" or "UNITY_SINGLE_PASS_STEREO"
             || keyword.StartsWith("STEREO_", StringComparison.Ordinal);
+
+        private static readonly Comparison<ShaderPreviewBuffer> BufferComparison = static (x, y) =>
+        {
+            int cmp = x.Slot.CompareTo(y.Slot);
+            if (cmp != 0) return cmp;
+            cmp = x.DescriptorSet.CompareTo(y.DescriptorSet);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static readonly Comparison<ShaderPreviewParameter> ParameterComparison = static (x, y) =>
+        {
+            int cmp = x.Offset.CompareTo(y.Offset);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static readonly Comparison<ShaderPreviewInstancedArray> InstancedArrayComparison = static (x, y) =>
+        {
+            int cmp = x.BaseOffset.CompareTo(y.BaseOffset);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static readonly Comparison<ShaderPreviewTextureBinding> TextureComparison = static (x, y) =>
+        {
+            int cmp = x.Slot.CompareTo(y.Slot);
+            if (cmp != 0) return cmp;
+            cmp = x.DescriptorSet.CompareTo(y.DescriptorSet);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static readonly Comparison<ShaderPreviewStructuredBufferBinding> StructuredBufferComparison = static (x, y) =>
+        {
+            int cmp = x.Slot.CompareTo(y.Slot);
+            if (cmp != 0) return cmp;
+            cmp = x.DescriptorSet.CompareTo(y.DescriptorSet);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static readonly Comparison<ShaderPreviewSamplerBinding> SamplerComparison = static (x, y) =>
+        {
+            int cmp = x.Slot.CompareTo(y.Slot);
+            if (cmp != 0) return cmp;
+            cmp = x.Filter.CompareTo(y.Filter);
+            if (cmp != 0) return cmp;
+            cmp = x.WrapU.CompareTo(y.WrapU);
+            if (cmp != 0) return cmp;
+            cmp = x.WrapV.CompareTo(y.WrapV);
+            if (cmp != 0) return cmp;
+            cmp = x.WrapW.CompareTo(y.WrapW);
+            return cmp != 0 ? cmp : x.CompareMode.CompareTo(y.CompareMode);
+        };
+
+        private static readonly Comparison<ShaderPreviewUavBinding> UavComparison = static (x, y) =>
+        {
+            int cmp = x.Slot.CompareTo(y.Slot);
+            if (cmp != 0) return cmp;
+            cmp = x.DescriptorSet.CompareTo(y.DescriptorSet);
+            if (cmp != 0) return cmp;
+            cmp = x.OriginalSlot.CompareTo(y.OriginalSlot);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static readonly Comparison<ShaderPreviewSpecializationConstant> SpecConstantComparison = static (x, y) =>
+        {
+            int cmp = x.Slot.CompareTo(y.Slot);
+            if (cmp != 0) return cmp;
+            cmp = x.EncodedData.CompareTo(y.EncodedData);
+            return cmp != 0 ? cmp : string.CompareOrdinal(x.Name, y.Name);
+        };
+
+        private static bool AreUnorderedEqual<T>(T[] a, T[] b, Comparison<T> comparison)
+        {
+            int len = a.Length;
+            if (len != b.Length)
+            {
+                return false;
+            }
+            if (len == 0)
+            {
+                return true;
+            }
+            var comparer = EqualityComparer<T>.Default;
+            if (len == 1)
+            {
+                return comparer.Equals(a[0], b[0]);
+            }
+
+            bool orderedEqual = true;
+            for (int i = 0; i < len; i++)
+            {
+                if (!comparer.Equals(a[i], b[i]))
+                {
+                    orderedEqual = false;
+                    break;
+                }
+            }
+            if (orderedEqual)
+            {
+                return true;
+            }
+
+            var sortedA = (T[])a.Clone();
+            var sortedB = (T[])b.Clone();
+            Array.Sort(sortedA, comparison);
+            Array.Sort(sortedB, comparison);
+            for (int i = 0; i < len; i++)
+            {
+                if (!comparer.Equals(sortedA[i], sortedB[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool AreBuffersEqual(ShaderPreviewBuffer[] a, ShaderPreviewBuffer[] b)
+        {
+            int len = a.Length;
+            if (len != b.Length)
+            {
+                return false;
+            }
+            if (len == 0)
+            {
+                return true;
+            }
+            if (len == 1)
+            {
+                return AreBufferItemsEqual(a[0], b[0]);
+            }
+
+            bool orderedEqual = true;
+            for (int i = 0; i < len; i++)
+            {
+                if (!AreBufferItemsEqual(a[i], b[i]))
+                {
+                    orderedEqual = false;
+                    break;
+                }
+            }
+            if (orderedEqual)
+            {
+                return true;
+            }
+
+            var sortedA = (ShaderPreviewBuffer[])a.Clone();
+            var sortedB = (ShaderPreviewBuffer[])b.Clone();
+            Array.Sort(sortedA, BufferComparison);
+            Array.Sort(sortedB, BufferComparison);
+            for (int i = 0; i < len; i++)
+            {
+                if (!AreBufferItemsEqual(sortedA[i], sortedB[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+
+            static bool AreBufferItemsEqual(ShaderPreviewBuffer ba, ShaderPreviewBuffer bb) =>
+                ba.Slot == bb.Slot
+                && ba.Size == bb.Size
+                && ba.DescriptorSet == bb.DescriptorSet
+                && string.Equals(ba.Name, bb.Name, StringComparison.Ordinal)
+                && AreUnorderedEqual(ba.Parameters, bb.Parameters, ParameterComparison)
+                && AreInstancedArraysEqual(ba.InstancedArrays, bb.InstancedArrays);
+        }
 
         internal static bool AreStagesIdentical(ShaderPreviewStage a, ShaderPreviewStage b)
         {
@@ -986,56 +1843,20 @@ namespace AssetStudio
                 return false;
             }
 
-            var buffersA = a.Buffers.OrderBy(buf => buf.Slot).ThenBy(buf => buf.DescriptorSet).ThenBy(buf => buf.Name, StringComparer.Ordinal).ToArray();
-            var buffersB = b.Buffers.OrderBy(buf => buf.Slot).ThenBy(buf => buf.DescriptorSet).ThenBy(buf => buf.Name, StringComparer.Ordinal).ToArray();
-            for (int i = 0; i < buffersA.Length; i++)
-            {
-                var ba = buffersA[i];
-                var bb = buffersB[i];
-                if (ba.Slot != bb.Slot || ba.Size != bb.Size || ba.DescriptorSet != bb.DescriptorSet ||
-                    !string.Equals(ba.Name, bb.Name, StringComparison.Ordinal) ||
-                    ba.Parameters.Length != bb.Parameters.Length ||
-                    !AreInstancedArraysEqual(ba.InstancedArrays, bb.InstancedArrays))
-                {
-                    return false;
-                }
-                var paramsA = ba.Parameters.OrderBy(p => p.Offset).ThenBy(p => p.Name, StringComparer.Ordinal);
-                var paramsB = bb.Parameters.OrderBy(p => p.Offset).ThenBy(p => p.Name, StringComparer.Ordinal);
-                if (!paramsA.SequenceEqual(paramsB))
-                {
-                    return false;
-                }
-            }
-
-            if (!a.Textures.OrderBy(t => t.Slot).ThenBy(t => t.DescriptorSet).ThenBy(t => t.Name, StringComparer.Ordinal)
-                .SequenceEqual(b.Textures.OrderBy(t => t.Slot).ThenBy(t => t.DescriptorSet).ThenBy(t => t.Name, StringComparer.Ordinal)))
-            {
-                return false;
-            }
-            if (!a.StructuredBuffers.OrderBy(s => s.Slot).ThenBy(s => s.DescriptorSet).ThenBy(s => s.Name, StringComparer.Ordinal)
-                .SequenceEqual(b.StructuredBuffers.OrderBy(s => s.Slot).ThenBy(s => s.DescriptorSet).ThenBy(s => s.Name, StringComparer.Ordinal)))
-            {
-                return false;
-            }
-            if (!a.InlineSamplers.OrderBy(s => s.Slot).ThenBy(s => s.Filter).ThenBy(s => s.WrapU).ThenBy(s => s.WrapV).ThenBy(s => s.WrapW).ThenBy(s => s.CompareMode)
-                .SequenceEqual(b.InlineSamplers.OrderBy(s => s.Slot).ThenBy(s => s.Filter).ThenBy(s => s.WrapU).ThenBy(s => s.WrapV).ThenBy(s => s.WrapW).ThenBy(s => s.CompareMode)))
-            {
-                return false;
-            }
-            if (!a.Uavs.OrderBy(u => u.Slot).ThenBy(u => u.DescriptorSet).ThenBy(u => u.OriginalSlot).ThenBy(u => u.Name, StringComparer.Ordinal)
-                .SequenceEqual(b.Uavs.OrderBy(u => u.Slot).ThenBy(u => u.DescriptorSet).ThenBy(u => u.OriginalSlot).ThenBy(u => u.Name, StringComparer.Ordinal)))
-            {
-                return false;
-            }
-            return a.SpecializationConstants.OrderBy(c => c.Slot).ThenBy(c => c.EncodedData).ThenBy(c => c.Name, StringComparer.Ordinal)
-                .SequenceEqual(b.SpecializationConstants.OrderBy(c => c.Slot).ThenBy(c => c.EncodedData).ThenBy(c => c.Name, StringComparer.Ordinal));
+            return AreBuffersEqual(a.Buffers, b.Buffers)
+                && AreUnorderedEqual(a.Textures, b.Textures, TextureComparison)
+                && AreUnorderedEqual(a.StructuredBuffers, b.StructuredBuffers, StructuredBufferComparison)
+                && AreUnorderedEqual(a.InlineSamplers, b.InlineSamplers, SamplerComparison)
+                && AreUnorderedEqual(a.Uavs, b.Uavs, UavComparison)
+                && AreUnorderedEqual(a.SpecializationConstants, b.SpecializationConstants, SpecConstantComparison);
         }
 
         private ProgramTable ReadProgramTable()
         {
+            string apiLabel = _isVulkan ? "Vulkan" : "Direct3D 11";
             if (!_hasProgramBlobData || _compressedBlob is not { })
             {
-                throw CreateFatalProgramBlobException("Missing serialized Direct3D 11 program data.");
+                throw CreateFatalProgramBlobException($"Missing serialized {apiLabel} program data.");
             }
             int entrySize = ShaderSubProgramEntry.SerializedSize(_version);
             if (_segmentOffsets.Length == 0
@@ -1043,7 +1864,7 @@ namespace AssetStudio
                 || _segmentDecompressedLengths.Length != _segmentOffsets.Length
                 || (entrySize == 2 * sizeof(int) && _segmentOffsets.Length != 1))
             {
-                throw CreateFatalProgramBlobException("Invalid serialized Direct3D 11 program segment table.");
+                throw CreateFatalProgramBlobException($"Invalid serialized {apiLabel} program segment table.");
             }
 
             ReadSegment(0, out byte[] tableBytes, out int tableLength, out bool rented);
@@ -1051,7 +1872,7 @@ namespace AssetStudio
             {
                 if (tableLength < sizeof(int))
                 {
-                    throw CreateFatalProgramBlobException("Truncated serialized Direct3D 11 program table.");
+                    throw CreateFatalProgramBlobException($"Truncated serialized {apiLabel} program table.");
                 }
                 int count = BinaryPrimitives.ReadInt32LittleEndian(tableBytes.AsSpan(0, tableLength));
                 if (count < 0 || count > (tableLength - sizeof(int)) / entrySize)
@@ -1075,83 +1896,162 @@ namespace AssetStudio
             }
         }
 
+        internal static void ReadProgramEntry(
+            byte[] entryTableBytes,
+            int tableOffset,
+            int entrySize,
+            out int offset,
+            out int length,
+            out int segment)
+        {
+            var span = entryTableBytes.AsSpan(tableOffset, entrySize);
+            offset = BinaryPrimitives.ReadInt32LittleEndian(span);
+            length = BinaryPrimitives.ReadInt32LittleEndian(span[4..]);
+            segment = entrySize >= 12 ? BinaryPrimitives.ReadInt32LittleEndian(span[8..]) : 0;
+        }
+
+        private static SegmentCacheKey ComputeSegmentCacheKey(
+            ReadOnlySpan<byte> compressedSlice,
+            uint decompressedLength,
+            int segmentIndex)
+        {
+            Span<byte> digest = stackalloc byte[32];
+            SHA256.HashData(compressedSlice, digest);
+            return new SegmentCacheKey(
+                BinaryPrimitives.ReadUInt64LittleEndian(digest[0..8]),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest[8..16]),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest[16..24]),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest[24..32]),
+                (uint)compressedSlice.Length,
+                decompressedLength,
+                segmentIndex);
+        }
+
+        internal static byte[] DecodeSegmentShared(
+            byte[] compressed,
+            uint offset,
+            uint compressedLength,
+            uint decompressedLength,
+            int segmentIndex,
+            SegmentCacheKey? precomputedKey = null)
+        {
+            if (decompressedLength == 0
+                || decompressedLength > (uint)Array.MaxLength
+                || compressedLength == 0
+                || (ulong)offset + compressedLength > (ulong)compressed.Length
+                || (ulong)decompressedLength > (ulong)compressedLength * 256UL + 64UL)
+            {
+                throw CreateFatalProgramBlobException($"Invalid bounds for serialized shader program segment {segmentIndex}.");
+            }
+
+            int expectedSize = (int)decompressedLength;
+            if (expectedSize > SharedSegmentCacheMaxBytes)
+            {
+                var uncached = new byte[expectedSize];
+                if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), uncached) != expectedSize)
+                {
+                    throw CreateFatalProgramBlobException($"Serialized shader program segment {segmentIndex} could not be decompressed.");
+                }
+                return uncached;
+            }
+
+            var cacheKey = precomputedKey
+                ?? ComputeSegmentCacheKey(compressed.AsSpan((int)offset, (int)compressedLength), decompressedLength, segmentIndex);
+            lock (s_segmentCacheLock)
+            {
+                if (s_sharedSegments.TryGetValue(cacheKey, out var cachedNode))
+                {
+                    Promote(s_sharedSegmentLru, cachedNode);
+                    return cachedNode.Value.Bytes;
+                }
+            }
+
+            var decoded = new byte[expectedSize];
+            if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), decoded) != expectedSize)
+            {
+                throw CreateFatalProgramBlobException($"Serialized shader program segment {segmentIndex} could not be decompressed.");
+            }
+
+            lock (s_segmentCacheLock)
+            {
+                if (s_sharedSegments.TryGetValue(cacheKey, out var existing))
+                {
+                    Promote(s_sharedSegmentLru, existing);
+                    return existing.Value.Bytes;
+                }
+
+                var node = new LinkedListNode<SegmentCacheEntry>(new SegmentCacheEntry(cacheKey, decoded));
+                s_sharedSegmentLru.AddFirst(node);
+                s_sharedSegments.Add(cacheKey, node);
+                s_sharedSegmentBytes += decoded.LongLength;
+
+                while ((s_sharedSegments.Count > SharedSegmentCacheMaxEntries || s_sharedSegmentBytes > SharedSegmentCacheMaxBytes)
+                    && s_sharedSegmentLru.Last is { } oldest)
+                {
+                    s_sharedSegmentLru.RemoveLast();
+                    s_sharedSegments.Remove(oldest.Value.Key);
+                    s_sharedSegmentBytes -= oldest.Value.Bytes.LongLength;
+                }
+            }
+
+            return decoded;
+        }
+
         private void ReadSegment(int segment, out byte[] buffer, out int length, out bool rented)
         {
             if (_compressedBlob is not { } compressed)
             {
-                throw CreateFatalProgramBlobException("Missing serialized Direct3D 11 program data.");
+                throw CreateFatalProgramBlobException($"Missing serialized {(_isVulkan ? "Vulkan" : "Direct3D 11")} program data.");
             }
 
             uint offset = _segmentOffsets[segment];
             uint compressedLength = _segmentCompressedLengths[segment];
             uint size = _segmentDecompressedLengths[segment];
-            // Validate structural bounds without imposing an artificial size ceiling on valid monolithic
-            // pre-2019.3 shader blobs, while rejecting impossible LZ4 expansion ratios from corrupt headers.
             if (size == 0
                 || size > (uint)Array.MaxLength
                 || compressedLength == 0
                 || (ulong)offset + compressedLength > (ulong)compressed.Length
                 || (ulong)size > (ulong)compressedLength * 256UL + 64UL)
             {
-                throw CreateFatalProgramBlobException($"Invalid bounds for serialized Direct3D 11 program segment {segment}.");
-            }
-
-            var cacheKey = new SegmentCacheKey(_readerId, segment);
-            lock (s_segmentCacheLock)
-            {
-                if (s_sharedSegments.TryGetValue(cacheKey, out var cachedNode))
-                {
-                    Promote(s_sharedSegmentLru, cachedNode);
-                    buffer = cachedNode.Value.Bytes;
-                    length = buffer.Length;
-                    rented = false;
-                    return;
-                }
+                throw CreateFatalProgramBlobException($"Invalid bounds for serialized {(_isVulkan ? "Vulkan" : "Direct3D 11")} program segment {segment}.");
             }
 
             int expectedSize = (int)size;
             if (expectedSize <= SharedSegmentCacheMaxBytes)
             {
-                var decoded = new byte[expectedSize];
-                if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), decoded) != decoded.Length)
+                SegmentCacheKey cacheKey;
+                bool hasCachedKey;
+                lock (_memoLock)
                 {
-                    throw CreateFatalProgramBlobException($"Serialized Direct3D 11 program segment {segment} could not be decompressed.");
-                }
-
-                lock (s_segmentCacheLock)
-                {
-                    if (s_sharedSegments.TryGetValue(cacheKey, out var existing))
+                    if (_segmentCacheKeys[segment] is { } existingKey)
                     {
-                        Promote(s_sharedSegmentLru, existing);
-                        buffer = existing.Value.Bytes;
-                        length = buffer.Length;
-                        rented = false;
-                        return;
+                        cacheKey = existingKey;
+                        hasCachedKey = true;
                     }
-
-                    var node = new LinkedListNode<SegmentCacheEntry>(new SegmentCacheEntry(cacheKey, decoded));
-                    s_sharedSegmentLru.AddFirst(node);
-                    s_sharedSegments.Add(cacheKey, node);
-                    s_sharedSegmentBytes += decoded.LongLength;
-
-                    while ((s_sharedSegments.Count > SharedSegmentCacheMaxEntries || s_sharedSegmentBytes > SharedSegmentCacheMaxBytes)
-                        && s_sharedSegmentLru.Last is { } oldest)
+                    else
                     {
-                        s_sharedSegmentLru.RemoveLast();
-                        s_sharedSegments.Remove(oldest.Value.Key);
-                        s_sharedSegmentBytes -= oldest.Value.Bytes.LongLength;
+                        cacheKey = default;
+                        hasCachedKey = false;
+                    }
+                }
+                if (!hasCachedKey)
+                {
+                    cacheKey = ComputeSegmentCacheKey(compressed.AsSpan((int)offset, (int)compressedLength), size, segment);
+                    lock (_memoLock)
+                    {
+                        _segmentCacheKeys[segment] ??= cacheKey;
                     }
                 }
 
-                buffer = decoded;
+                buffer = DecodeSegmentShared(compressed, offset, compressedLength, size, segment, cacheKey);
                 length = expectedSize;
                 rented = false;
                 return;
             }
 
-            // Large segments (> SharedSegmentCacheMaxBytes, e.g., monolithic Unity 5.5-2018.x blobs) bypass the
-            // strong shared LRU to keep its byte budget bounded, while using a per-reader WeakReference so
-            // consecutive stage/table reads on the same shader avoid repeated full-segment LZ4 decodes.
+            // Large segments (> SharedSegmentCacheMaxBytes) bypass the strong shared LRU to keep its byte
+            // budget bounded, while using a per-reader WeakReference so consecutive reads on the same
+            // shader avoid repeated full-segment LZ4 decodes.
             lock (_memoLock)
             {
                 if (_lastLargeSegmentIndex == segment
@@ -1169,7 +2069,7 @@ namespace AssetStudio
             var decodedLarge = new byte[expectedSize];
             if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), decodedLarge) != expectedSize)
             {
-                throw CreateFatalProgramBlobException($"Serialized Direct3D 11 program segment {segment} could not be decompressed.");
+                throw CreateFatalProgramBlobException($"Serialized {(_isVulkan ? "Vulkan" : "Direct3D 11")} program segment {segment} could not be decompressed.");
             }
 
             lock (_memoLock)
@@ -1191,26 +2091,22 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid serialized GPU program index {index}.");
             }
             int entryOffset = (int)index * programs.EntrySize;
-            ShaderSubProgramEntry entry;
-            using (var entryReader = new BinaryReader(new ReadOnlyMemoryStream(programs.EntryTableBytes.AsMemory(entryOffset, programs.EntrySize))))
+            ReadProgramEntry(programs.EntryTableBytes, entryOffset, programs.EntrySize, out int offset, out int length, out int segment);
+            if ((uint)segment >= (uint)programs.SegmentCount)
             {
-                entry = new ShaderSubProgramEntry(entryReader, _version);
-            }
-            if ((uint)entry.Segment >= (uint)programs.SegmentCount)
-            {
-                throw new InvalidDataException($"Invalid segment {entry.Segment} for serialized GPU program {index}.");
+                throw new InvalidDataException($"Invalid segment {segment} for serialized GPU program {index}.");
             }
 
-            ReadSegment(entry.Segment, out byte[] bytes, out int segmentLength, out bool rented);
+            ReadSegment(segment, out byte[] bytes, out int segmentLength, out bool rented);
             try
             {
-                int minOffset = entry.Segment == 0 ? programs.TableEnd : 0;
-                if (entry.Offset < minOffset || (entry.Offset & 3) != 0 ||
-                    entry.Length <= 0 || entry.Offset > segmentLength - entry.Length)
+                int minOffset = segment == 0 ? programs.TableEnd : 0;
+                if (offset < minOffset || (offset & 3) != 0 ||
+                    length <= 0 || offset > segmentLength - length)
                 {
                     throw new InvalidDataException($"Invalid bounds for serialized GPU program {index}.");
                 }
-                using var stream = new ReadOnlyMemoryStream(bytes.AsMemory(entry.Offset, entry.Length));
+                using var stream = new ReadOnlyMemoryStream(bytes.AsMemory(offset, length));
                 using var reader = new BinaryReader(stream);
                 return read(reader);
             }
@@ -1234,46 +2130,13 @@ namespace AssetStudio
                 variant.ProgramType,
                 variant.LegacyVariantIndex);
 
-            lock (_memoLock)
+            if (TryGetCachedStage(key) is { } cached)
             {
-                if (_stageCache.TryGetValue(key, out var cachedNode))
-                {
-                    Promote(_stageCacheLru, cachedNode);
-                    _stageCacheHits++;
-                    return cachedNode.Value.Stage;
-                }
-                _stageCacheMisses++;
+                return cached;
             }
 
             var stage = ReadStageUncached(variant, definition.Names);
-            long estimatedBytes = EstimateStageMemoryBytes(stage);
-
-            if (estimatedBytes <= MaxCachedStageBytesPerReader)
-            {
-                lock (_memoLock)
-                {
-                    if (_stageCache.TryGetValue(key, out var existing))
-                    {
-                        Promote(_stageCacheLru, existing);
-                        return existing.Value.Stage;
-                    }
-
-                    var node = new LinkedListNode<StageCacheEntry>(new StageCacheEntry(key, stage, estimatedBytes));
-                    _stageCacheLru.AddFirst(node);
-                    _stageCache.Add(key, node);
-                    _stageCacheBytes += estimatedBytes;
-
-                    while ((_stageCache.Count > MaxCachedStagesPerReader || _stageCacheBytes > MaxCachedStageBytesPerReader)
-                        && _stageCacheLru.Last is { } oldest)
-                    {
-                        _stageCacheLru.RemoveLast();
-                        _stageCache.Remove(oldest.Value.Key);
-                        _stageCacheBytes -= oldest.Value.EstimatedBytes;
-                    }
-                }
-            }
-
-            return stage;
+            return StoreStage(key, stage);
         }
 
         private static long EstimateStageMemoryBytes(ShaderPreviewStage stage)
@@ -1711,22 +2574,44 @@ namespace AssetStudio
             {
                 return true;
             }
-            var orderedA = a!.OrderBy(x => x.BaseOffset).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
-            var orderedB = b!.OrderBy(x => x.BaseOffset).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
+            if (lenA == 1)
+            {
+                return AreInstancedArrayItemsEqual(a![0], b![0]);
+            }
+
+            bool orderedEqual = true;
             for (int i = 0; i < lenA; i++)
             {
-                var ia = orderedA[i];
-                var ib = orderedB[i];
-                if (!string.Equals(ia.Name, ib.Name, StringComparison.Ordinal) ||
-                    ia.BaseOffset != ib.BaseOffset ||
-                    ia.ElementStride != ib.ElementStride ||
-                    ia.MaxInstances != ib.MaxInstances ||
-                    !ia.Members.SequenceEqual(ib.Members))
+                if (!AreInstancedArrayItemsEqual(a![i], b![i]))
+                {
+                    orderedEqual = false;
+                    break;
+                }
+            }
+            if (orderedEqual)
+            {
+                return true;
+            }
+
+            var orderedA = (ShaderPreviewInstancedArray[])a!.Clone();
+            var orderedB = (ShaderPreviewInstancedArray[])b!.Clone();
+            Array.Sort(orderedA, InstancedArrayComparison);
+            Array.Sort(orderedB, InstancedArrayComparison);
+            for (int i = 0; i < lenA; i++)
+            {
+                if (!AreInstancedArrayItemsEqual(orderedA[i], orderedB[i]))
                 {
                     return false;
                 }
             }
             return true;
+
+            static bool AreInstancedArrayItemsEqual(ShaderPreviewInstancedArray ia, ShaderPreviewInstancedArray ib) =>
+                string.Equals(ia.Name, ib.Name, StringComparison.Ordinal)
+                && ia.BaseOffset == ib.BaseOffset
+                && ia.ElementStride == ib.ElementStride
+                && ia.MaxInstances == ib.MaxInstances
+                && ia.Members.AsSpan().SequenceEqual(ib.Members);
         }
 
         private static string FormatStructMemberName(string structName, string memberName, int arrayCount, int elementIndex)

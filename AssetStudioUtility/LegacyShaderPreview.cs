@@ -116,6 +116,93 @@ namespace AssetStudio
         public int OffsetUnits { get; init; }
         public ShaderPreviewStencil? Stencil { get; init; }
         public bool AlphaToMask { get; init; }
+
+        public bool Equals(ShaderPreviewState? other)
+        {
+            if (ReferenceEquals(this, other))
+            {
+                return true;
+            }
+            if (other is null)
+            {
+                return false;
+            }
+
+            return Cull == other.Cull
+                && ZTest == other.ZTest
+                && ZWrite == other.ZWrite
+                && ZClip == other.ZClip
+                && Blend == other.Blend
+                && Source == other.Source
+                && Destination == other.Destination
+                && SourceAlpha == other.SourceAlpha
+                && DestinationAlpha == other.DestinationAlpha
+                && Operation == other.Operation
+                && AlphaOperation == other.AlphaOperation
+                && ColorMask == other.ColorMask
+                && OffsetFactor.Equals(other.OffsetFactor)
+                && OffsetUnits == other.OffsetUnits
+                && EqualityComparer<ShaderPreviewStencil?>.Default.Equals(Stencil, other.Stencil)
+                && AlphaToMask == other.AlphaToMask
+                && ColorTargetBlendsEqual(ColorTargetBlends, other.ColorTargetBlends);
+        }
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(Cull);
+            hash.Add(ZTest);
+            hash.Add(ZWrite);
+            hash.Add(ZClip);
+            hash.Add(Blend);
+            hash.Add(Source);
+            hash.Add(Destination);
+            hash.Add(SourceAlpha);
+            hash.Add(DestinationAlpha);
+            hash.Add(Operation);
+            hash.Add(AlphaOperation);
+            hash.Add(ColorMask);
+            hash.Add(OffsetFactor);
+            hash.Add(OffsetUnits);
+            hash.Add(Stencil);
+            hash.Add(AlphaToMask);
+            if (ColorTargetBlends is null)
+            {
+                hash.Add(-1);
+            }
+            else
+            {
+                int count = ColorTargetBlends.Count;
+                hash.Add(count);
+                for (int i = 0; i < count; i++)
+                {
+                    hash.Add(ColorTargetBlends[i]);
+                }
+            }
+            return hash.ToHashCode();
+        }
+
+        private static bool ColorTargetBlendsEqual(
+            IReadOnlyList<PreviewRenderTargetBlendDesc>? left,
+            IReadOnlyList<PreviewRenderTargetBlendDesc>? right)
+        {
+            if (ReferenceEquals(left, right))
+            {
+                return true;
+            }
+            if (left is null || right is null || left.Count != right.Count)
+            {
+                return false;
+            }
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (left[i] != right[i])
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     public record ShaderPreviewPassDefinition(PassType Type, string Name, string LightMode,
