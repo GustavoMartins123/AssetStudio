@@ -3,6 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Threading;
+using AssetStudio.Storage;
 
 namespace AssetStudio.Editing;
 
@@ -36,7 +37,8 @@ public static class TextAssetEditor
         SerializedFileObjectPatcher.PatchSingleObjectFile(sourcePath, outputPath, pathId, ClassIDType.TextAsset,
             ctx =>
             {
-                var staged = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                var staged = new FileStream(
+                    TempStorageRouter.Default.ResolveTempFilePath("assetstudio_text_edit", ".tmp", content.CanSeek ? Math.Max(0L, content.Length) : 0L),
                     FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, UnityFsBundleRepacker.DefaultChunkSize,
                     FileOptions.DeleteOnClose | FileOptions.SequentialScan);
                 try

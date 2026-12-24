@@ -290,7 +290,9 @@ namespace AssetStudio
 
         public ExportBinaryBlobStore(string? tempDirectory = null)
         {
-            var dir = !string.IsNullOrWhiteSpace(tempDirectory) ? tempDirectory : Path.GetTempPath();
+            var dir = !string.IsNullOrWhiteSpace(tempDirectory)
+                ? tempDirectory
+                : AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
             Directory.CreateDirectory(dir);
             TempFilePath = Path.Combine(dir, $"as_export_blob_{Guid.NewGuid():N}.tmp");
             _stream = new FileStream(

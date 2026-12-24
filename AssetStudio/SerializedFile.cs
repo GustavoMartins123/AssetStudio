@@ -514,7 +514,17 @@ namespace AssetStudio
             int[] VersionComponents,
             EngineVariant Variant);
 
-        private static readonly ConcurrentDictionary<string, ParsedUnityVersionInfo> ParsedVersionCache = new(StringComparer.Ordinal);
+        private sealed class VersionSlruCache
+        {
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ParsedUnityVersionInfo> _map = new(StringComparer.Ordinal);
+
+            public ParsedUnityVersionInfo GetOrAdd(string key, Func<string, ParsedUnityVersionInfo> factory)
+            {
+                return _map.GetOrAdd(key, factory);
+            }
+        }
+
+        private static readonly VersionSlruCache ParsedVersionCache = new();
 
         private void ReadModernObjectTableBulk(
             int objectCount,
@@ -611,16 +621,7 @@ namespace AssetStudio
                 string sanitized = SanitizeUnityVersion(stringVersion);
                 if (sanitized != strippedVersion)
                 {
-                    if (!ParsedVersionCache.TryGetValue(sanitized, out var parsed))
-                    {
-                        parsed = ParseUnityVersionNoRegex(sanitized);
-                        if (ParsedVersionCache.Count >= 512)
-                        {
-                            ParsedVersionCache.Clear();
-                        }
-
-                        ParsedVersionCache.TryAdd(sanitized, parsed);
-                    }
+                    var parsed = ParsedVersionCache.GetOrAdd(sanitized, static v => ParseUnityVersionNoRegex(v));
 
                     unityVersion = parsed.CanonicalVersion;
                     buildType = parsed.BuildType;

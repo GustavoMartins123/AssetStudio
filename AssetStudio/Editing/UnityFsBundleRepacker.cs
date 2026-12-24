@@ -313,7 +313,7 @@ public static partial class UnityFsBundleRepacker
         cancellationToken.ThrowIfCancellationRequested();
         ValidateCompressionAndChunkSize(compression, chunkSize);
         var streamMutations = ConvertToStreamMutations(mutations);
-        string tempDir = Path.Combine(Path.GetTempPath(), "AssetStudioRepack");
+        string tempDir = AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(subFolder: "AssetStudioRepack", requireFreeSpace: false);
         Directory.CreateDirectory(tempDir);
         string tempOut = Path.Combine(tempDir, $"{Guid.NewGuid():N}.bundle");
         try

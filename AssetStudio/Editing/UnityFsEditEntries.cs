@@ -119,7 +119,9 @@ internal static class UnityFsEditEntries
     internal static string ExtractEntryToTempFile(BundleFile bundle, BundleFile.Node node,
         string? tempDirectory = null, CancellationToken cancellationToken = default)
     {
-        string targetDir = string.IsNullOrWhiteSpace(tempDirectory) ? Path.GetTempPath() : Path.GetFullPath(tempDirectory);
+        string targetDir = string.IsNullOrWhiteSpace(tempDirectory)
+            ? AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requiredBytes: Math.Max(0L, node.size), requireFreeSpace: node.size > 0)
+            : Path.GetFullPath(tempDirectory);
         Directory.CreateDirectory(targetDir);
         string tempPath = Path.Combine(targetDir, $"as-entry-{Guid.NewGuid():N}.tmp");
         ExtractEntryToFile(bundle, node, tempPath, overwrite: false, cancellationToken);

@@ -987,15 +987,40 @@ namespace AssetStudio
             }
             pending.AddRange(references);
 
-            foreach (var reference in pending)
+            const int batchSize = 4096;
+            var unresolved = new List<AssetContainerReference>();
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (projection.TryResolve(reference, out var key, out var container))
+                int offset = 0;
+                while (offset < pending.Count)
                 {
-                    if (!arena.ApplyContainer(key, container))
-                    {
-                        pendingAssetContainers.Enqueue(reference);
-                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int end = Math.Min(offset + batchSize, pending.Count);
+                    arena.ExecuteWriteLocked(
+                        (Projection: projection, Pending: pending, Unresolved: unresolved, Start: offset, End: end, Token: cancellationToken),
+                        static (writer, ctx) =>
+                        {
+                            for (int i = ctx.Start; i < ctx.End; i++)
+                            {
+                                ctx.Token.ThrowIfCancellationRequested();
+                                var reference = ctx.Pending[i];
+                                if (ctx.Projection.TryResolve(reference, out var key, out var container))
+                                {
+                                    if (!writer.ApplyContainer(key, container))
+                                    {
+                                        ctx.Unresolved.Add(reference);
+                                    }
+                                }
+                            }
+                        });
+                    offset = end;
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < unresolved.Count; i++)
+                {
+                    pendingAssetContainers.Enqueue(unresolved[i]);
                 }
             }
         }
@@ -1120,20 +1145,34 @@ namespace AssetStudio
             {
                 public readonly AssetHandle Handle;
                 public long EstimatedBytes;
+                public bool IsProtected;
+                public WeakReference<Object>? CachedObjectRef;
+                public LinkedListNode<LruEntry>? Node;
 
-                public LruEntry(AssetHandle handle, long estimatedBytes)
+                public LruEntry(AssetHandle handle, long estimatedBytes, Object? liveObject)
                 {
                     Handle = handle;
                     EstimatedBytes = estimatedBytes;
+                    if (liveObject != null)
+                    {
+                        CachedObjectRef = new WeakReference<Object>(liveObject);
+                    }
                 }
             }
 
             private int maxCapacity;
             private long maxByteBudget;
+            private int probationMaxCapacity;
+            private int protectedMaxCapacity;
+            private long probationMaxByteBudget;
+            private long protectedMaxByteBudget;
             private bool hasExplicitByteBudget;
             private long currentEstimatedBytes;
-            private readonly LinkedList<LruEntry> list = new LinkedList<LruEntry>();
-            private readonly Dictionary<string, LinkedListNode<LruEntry>> map = new Dictionary<string, LinkedListNode<LruEntry>>(StringComparer.Ordinal);
+            private long probationBytes;
+            private long protectedBytes;
+            private readonly LinkedList<LruEntry> probationList = new LinkedList<LruEntry>();
+            private readonly LinkedList<LruEntry> protectedList = new LinkedList<LruEntry>();
+            private readonly Dictionary<string, LruEntry> map = new Dictionary<string, LruEntry>(StringComparer.Ordinal);
             private readonly Dictionary<string, int> pinCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             private readonly object cacheLock = new object();
             private int evictionSuspendCount;
@@ -1160,6 +1199,37 @@ namespace AssetStudio
             {
                 maxCapacity = capacity <= 0 ? int.MaxValue : capacity;
                 this.maxByteBudget = Math.Max(0, maxByteBudget);
+                RecomputeSegmentBudgetsUnlocked();
+            }
+
+            private void RecomputeSegmentBudgetsUnlocked()
+            {
+                if (maxCapacity == int.MaxValue)
+                {
+                    probationMaxCapacity = int.MaxValue;
+                    protectedMaxCapacity = int.MaxValue;
+                }
+                else if (maxCapacity <= 1)
+                {
+                    probationMaxCapacity = maxCapacity;
+                    protectedMaxCapacity = 0;
+                }
+                else
+                {
+                    probationMaxCapacity = Math.Clamp((int)Math.Round(maxCapacity * 0.25), 1, maxCapacity - 1);
+                    protectedMaxCapacity = maxCapacity - probationMaxCapacity;
+                }
+
+                if (maxByteBudget <= 1)
+                {
+                    probationMaxByteBudget = maxByteBudget;
+                    protectedMaxByteBudget = 0;
+                }
+                else
+                {
+                    probationMaxByteBudget = Math.Clamp((long)Math.Round(maxByteBudget * 0.25), 1L, maxByteBudget - 1L);
+                    protectedMaxByteBudget = maxByteBudget - probationMaxByteBudget;
+                }
             }
 
             public int MaxCapacity
@@ -1173,14 +1243,19 @@ namespace AssetStudio
                 }
                 set
                 {
+                    int evictedCount = 0;
+                    long reclaimedBytes = 0;
                     lock (cacheLock)
                     {
                         maxCapacity = value <= 0 ? int.MaxValue : value;
+                        RecomputeSegmentBudgetsUnlocked();
                         if (evictionSuspendCount == 0)
                         {
-                            EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                            EvictOverBudgetUnlocked(keepAtLeastOne: false, out evictedCount, out reclaimedBytes);
                         }
                     }
+
+                    EmitBatchedEvictionsAndDelta(evictedCount, reclaimedBytes);
                 }
             }
 
@@ -1190,7 +1265,7 @@ namespace AssetStudio
                 {
                     lock (cacheLock)
                     {
-                        return list.Count;
+                        return map.Count;
                     }
                 }
             }
@@ -1206,20 +1281,27 @@ namespace AssetStudio
                 }
                 set
                 {
+                    int evictedCount = 0;
+                    long reclaimedBytes = 0;
                     lock (cacheLock)
                     {
                         Volatile.Write(ref hasExplicitByteBudget, true);
                         maxByteBudget = Math.Max(0, value);
+                        RecomputeSegmentBudgetsUnlocked();
                         if (evictionSuspendCount == 0)
                         {
-                            EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                            EvictOverBudgetUnlocked(keepAtLeastOne: false, out evictedCount, out reclaimedBytes);
                         }
                     }
+
+                    EmitBatchedEvictionsAndDelta(evictedCount, reclaimedBytes);
                 }
             }
 
             internal void ApplyAdaptiveByteBudget(long byteBudget)
             {
+                int evictedCount = 0;
+                long reclaimedBytes = 0;
                 lock (cacheLock)
                 {
                     if (Volatile.Read(ref hasExplicitByteBudget))
@@ -1227,11 +1309,14 @@ namespace AssetStudio
                         return;
                     }
                     maxByteBudget = Math.Max(0, byteBudget);
+                    RecomputeSegmentBudgetsUnlocked();
                     if (evictionSuspendCount == 0)
                     {
-                        EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                        EvictOverBudgetUnlocked(keepAtLeastOne: false, out evictedCount, out reclaimedBytes);
                     }
                 }
+
+                EmitBatchedEvictionsAndDelta(evictedCount, reclaimedBytes);
             }
 
             public long EstimatedBytes
@@ -1403,7 +1488,13 @@ namespace AssetStudio
                     }
                 }
 
-                long estimatedBytes = EstimateHandleBytes(handle);
+                Object? liveObject = requireExpectedObject ? expectedObject : handle.RealObject;
+                bool isHit = false;
+                bool needsEstimate = false;
+                long residentDelta = 0;
+                int evictedCount = 0;
+                long evictedBytes = 0;
+
                 lock (cacheLock)
                 {
                     if (requireExpectedObject && !ReferenceEquals(handle.RealObject, expectedObject))
@@ -1411,31 +1502,196 @@ namespace AssetStudio
                         return;
                     }
 
-                    if (map.TryGetValue(handle.UniqueID, out var node))
+                    if (map.TryGetValue(handle.UniqueID, out var entry))
                     {
-                        currentEstimatedBytes = Math.Max(0L, currentEstimatedBytes - node.Value.EstimatedBytes);
-                        node.Value.EstimatedBytes = estimatedBytes;
-                        currentEstimatedBytes = AddSaturating(currentEstimatedBytes, estimatedBytes);
-                        list.Remove(node);
-                        list.AddFirst(node);
+                        if (entry.CachedObjectRef != null
+                            && entry.CachedObjectRef.TryGetTarget(out var prevObj)
+                            && ReferenceEquals(prevObj, liveObject))
+                        {
+                            isHit = true;
+                            PromoteOrTouchUnlocked(entry);
+                            if (evictionSuspendCount == 0)
+                            {
+                                EvictOverBudgetUnlocked(keepAtLeastOne: true, out evictedCount, out evictedBytes);
+                            }
+                        }
+                        else
+                        {
+                            needsEstimate = true;
+                        }
                     }
                     else
                     {
-                        var newNode = new LinkedListNode<LruEntry>(new LruEntry(handle, estimatedBytes));
-                        list.AddFirst(newNode);
-                        map[handle.UniqueID] = newNode;
-                        currentEstimatedBytes = AddSaturating(currentEstimatedBytes, estimatedBytes);
-                    }
-
-                    if (evictionSuspendCount == 0)
-                    {
-                        EvictOverBudgetUnlocked(keepAtLeastOne: true);
+                        needsEstimate = true;
                     }
                 }
+
+                if (needsEstimate)
+                {
+                    long estimatedBytes = EstimateHandleBytes(handle);
+                    lock (cacheLock)
+                    {
+                        if (requireExpectedObject && !ReferenceEquals(handle.RealObject, expectedObject))
+                        {
+                            return;
+                        }
+
+                        if (map.TryGetValue(handle.UniqueID, out var entry))
+                        {
+                            isHit = true;
+                            long oldBytes = entry.EstimatedBytes;
+                            entry.EstimatedBytes = estimatedBytes;
+                            if (liveObject != null)
+                            {
+                                entry.CachedObjectRef = new WeakReference<Object>(liveObject);
+                            }
+                            else
+                            {
+                                entry.CachedObjectRef = null;
+                            }
+
+                            if (entry.IsProtected)
+                            {
+                                protectedBytes = AddSaturating(Math.Max(0L, protectedBytes - oldBytes), estimatedBytes);
+                            }
+                            else
+                            {
+                                probationBytes = AddSaturating(Math.Max(0L, probationBytes - oldBytes), estimatedBytes);
+                            }
+
+                            currentEstimatedBytes = AddSaturating(Math.Max(0L, currentEstimatedBytes - oldBytes), estimatedBytes);
+                            residentDelta = estimatedBytes - oldBytes;
+                            PromoteOrTouchUnlocked(entry);
+                        }
+                        else
+                        {
+                            var newEntry = new LruEntry(handle, estimatedBytes, liveObject);
+                            newEntry.Node = probationList.AddFirst(newEntry);
+                            map[handle.UniqueID] = newEntry;
+                            probationBytes = AddSaturating(probationBytes, estimatedBytes);
+                            currentEstimatedBytes = AddSaturating(currentEstimatedBytes, estimatedBytes);
+                            residentDelta = estimatedBytes;
+                        }
+
+                        if (evictionSuspendCount == 0)
+                        {
+                            EvictOverBudgetUnlocked(keepAtLeastOne: true, out evictedCount, out evictedBytes);
+                        }
+                    }
+                }
+
+                if (isHit)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.MaterializedObject);
+                }
+                else
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.MaterializedObject);
+                }
+
+                long netResidentDelta = residentDelta - evictedBytes;
+                if (evictedCount > 0)
+                {
+                    EmitBatchedEvictions(evictedCount, evictedBytes);
+                }
+
+                if (netResidentDelta != 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.MaterializedObject, null, netResidentDelta);
+                }
+            }
+
+            private void PromoteOrTouchUnlocked(LruEntry entry)
+            {
+                if (entry.Node == null)
+                {
+                    return;
+                }
+
+                if (entry.IsProtected)
+                {
+                    if (!ReferenceEquals(protectedList.First, entry.Node))
+                    {
+                        protectedList.Remove(entry.Node);
+                        protectedList.AddFirst(entry.Node);
+                    }
+
+                    DemoteProtectedOverflowUnlocked(entry);
+                    return;
+                }
+
+                bool canPromote = protectedMaxCapacity > 0
+                    && (maxByteBudget <= 0 || (protectedMaxByteBudget > 0 && entry.EstimatedBytes <= protectedMaxByteBudget));
+                if (canPromote)
+                {
+                    probationList.Remove(entry.Node);
+                    probationBytes = Math.Max(0L, probationBytes - entry.EstimatedBytes);
+                    entry.IsProtected = true;
+                    entry.Node = protectedList.AddFirst(entry);
+                    protectedBytes = AddSaturating(protectedBytes, entry.EstimatedBytes);
+                    DemoteProtectedOverflowUnlocked(entry);
+                }
+                else if (!ReferenceEquals(probationList.First, entry.Node))
+                {
+                    probationList.Remove(entry.Node);
+                    probationList.AddFirst(entry.Node);
+                }
+            }
+
+            private void DemoteProtectedOverflowUnlocked(LruEntry? keepProtected)
+            {
+                while ((protectedList.Count > protectedMaxCapacity
+                        || (maxByteBudget > 0 && protectedBytes > protectedMaxByteBudget))
+                       && protectedList.Last != null)
+                {
+                    var demoted = protectedList.Last.Value;
+                    if (ReferenceEquals(demoted, keepProtected))
+                    {
+                        if (maxByteBudget > 0 && protectedBytes > protectedMaxByteBudget && demoted.EstimatedBytes > protectedMaxByteBudget)
+                        {
+                            protectedList.RemoveLast();
+                            protectedBytes = Math.Max(0L, protectedBytes - demoted.EstimatedBytes);
+                            demoted.IsProtected = false;
+                            demoted.Node = probationList.AddFirst(demoted);
+                            probationBytes = AddSaturating(probationBytes, demoted.EstimatedBytes);
+                        }
+                        break;
+                    }
+
+                    protectedList.RemoveLast();
+                    protectedBytes = Math.Max(0L, protectedBytes - demoted.EstimatedBytes);
+                    demoted.IsProtected = false;
+                    demoted.Node = probationList.AddFirst(demoted);
+                    probationBytes = AddSaturating(probationBytes, demoted.EstimatedBytes);
+                }
+            }
+
+            private void RemoveEntryUnlocked(LruEntry entry)
+            {
+                if (entry.Node != null)
+                {
+                    if (entry.IsProtected)
+                    {
+                        protectedList.Remove(entry.Node);
+                        protectedBytes = Math.Max(0L, protectedBytes - entry.EstimatedBytes);
+                    }
+                    else
+                    {
+                        probationList.Remove(entry.Node);
+                        probationBytes = Math.Max(0L, probationBytes - entry.EstimatedBytes);
+                    }
+
+                    entry.Node = null;
+                }
+
+                map.Remove(entry.Handle.UniqueID);
+                currentEstimatedBytes = Math.Max(0L, currentEstimatedBytes - entry.EstimatedBytes);
             }
 
             public void EvictToBudget(bool keepAtLeastOne = false)
             {
+                int evictedCount = 0;
+                long reclaimedBytes = 0;
                 lock (cacheLock)
                 {
                     if (evictionSuspendCount != 0)
@@ -1443,12 +1699,16 @@ namespace AssetStudio
                         return;
                     }
 
-                    EvictOverBudgetUnlocked(keepAtLeastOne: keepAtLeastOne);
+                    EvictOverBudgetUnlocked(keepAtLeastOne: keepAtLeastOne, out evictedCount, out reclaimedBytes);
                 }
+
+                EmitBatchedEvictionsAndDelta(evictedCount, reclaimedBytes);
             }
 
             public int EvictOversizedEntriesExcept(string? protectedUniqueId)
             {
+                int evicted = 0;
+                long reclaimedBytes = 0;
                 lock (cacheLock)
                 {
                     if (evictionSuspendCount != 0 || maxByteBudget <= 0)
@@ -1465,40 +1725,52 @@ namespace AssetStudio
                         }
                     }
 
-                    int evicted = 0;
-                    var node = list.Last;
-                    while (node != null && currentEstimatedBytes > maxByteBudget)
+                    evicted += EvictOversizedFromSegmentUnlocked(probationList, protectedUniqueId, ref reclaimedBytes);
+                    if (currentEstimatedBytes > maxByteBudget)
                     {
-                        var prev = node.Previous;
-                        var entry = node.Value;
-                        if ((!string.IsNullOrEmpty(protectedUniqueId)
-                                && string.Equals(entry.Handle.UniqueID, protectedUniqueId, StringComparison.Ordinal))
-                            || IsEntryPinnedUnlocked(entry.Handle))
-                        {
-                            node = prev;
-                            continue;
-                        }
-
-                        if (!EvictHandle(entry.Handle))
-                        {
-                            node = prev;
-                            continue;
-                        }
-
-                        list.Remove(node);
-                        map.Remove(entry.Handle.UniqueID);
-                        currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
-                        evicted++;
-                        node = prev;
+                        evicted += EvictOversizedFromSegmentUnlocked(protectedList, protectedUniqueId, ref reclaimedBytes);
                     }
 
                     if (evicted >= 4096 || (evicted > 0 && map.Count == 0))
                     {
                         map.TrimExcess();
                     }
-
-                    return evicted;
                 }
+
+                EmitBatchedEvictionsAndDelta(evicted, reclaimedBytes);
+                return evicted;
+            }
+
+            private int EvictOversizedFromSegmentUnlocked(LinkedList<LruEntry> segment, string? protectedUniqueId, ref long reclaimedBytes)
+            {
+                int evicted = 0;
+                var node = segment.Last;
+                while (node != null && currentEstimatedBytes > maxByteBudget)
+                {
+                    var prev = node.Previous;
+                    var entry = node.Value;
+                    if ((!string.IsNullOrEmpty(protectedUniqueId)
+                            && string.Equals(entry.Handle.UniqueID, protectedUniqueId, StringComparison.Ordinal))
+                        || IsEntryPinnedUnlocked(entry.Handle))
+                    {
+                        node = prev;
+                        continue;
+                    }
+
+                    if (!EvictHandle(entry.Handle))
+                    {
+                        node = prev;
+                        continue;
+                    }
+
+                    long entryBytes = entry.EstimatedBytes;
+                    RemoveEntryUnlocked(entry);
+                    reclaimedBytes += entryBytes;
+                    evicted++;
+                    node = prev;
+                }
+
+                return evicted;
             }
 
             public IDisposable SuspendEviction()
@@ -1513,6 +1785,8 @@ namespace AssetStudio
 
             private void ResumeEviction()
             {
+                int evictedCount = 0;
+                long reclaimedBytes = 0;
                 lock (cacheLock)
                 {
                     if (evictionSuspendCount > 0)
@@ -1522,9 +1796,11 @@ namespace AssetStudio
 
                     if (evictionSuspendCount == 0)
                     {
-                        EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                        EvictOverBudgetUnlocked(keepAtLeastOne: false, out evictedCount, out reclaimedBytes);
                     }
                 }
+
+                EmitBatchedEvictionsAndDelta(evictedCount, reclaimedBytes);
             }
 
             private static long AddSaturating(long left, long right)
@@ -1542,29 +1818,44 @@ namespace AssetStudio
 
             private void RecomputeEstimatedBytesUnlocked()
             {
-                long total = 0;
-                var node = list.First;
+                long probTotal = 0;
+                var node = probationList.First;
                 while (node != null)
                 {
                     long est = EstimateHandleBytes(node.Value.Handle);
                     node.Value.EstimatedBytes = est;
-                    total = AddSaturating(total, est);
+                    probTotal = AddSaturating(probTotal, est);
                     node = node.Next;
                 }
-                currentEstimatedBytes = total;
+
+                long protTotal = 0;
+                node = protectedList.First;
+                while (node != null)
+                {
+                    long est = EstimateHandleBytes(node.Value.Handle);
+                    node.Value.EstimatedBytes = est;
+                    protTotal = AddSaturating(protTotal, est);
+                    node = node.Next;
+                }
+
+                probationBytes = probTotal;
+                protectedBytes = protTotal;
+                currentEstimatedBytes = AddSaturating(probTotal, protTotal);
             }
 
-            private void EvictOverBudgetUnlocked(bool keepAtLeastOne)
+            private void EvictOverBudgetUnlocked(bool keepAtLeastOne, out int evicted, out long reclaimedBytes)
             {
                 int minRemaining = keepAtLeastOne ? 1 : 0;
-                int evicted = 0;
-                while (list.Count > maxCapacity
-                    || (maxByteBudget > 0 && currentEstimatedBytes > maxByteBudget && list.Count > minRemaining))
+                evicted = 0;
+                reclaimedBytes = 0;
+                while (map.Count > maxCapacity
+                    || (maxByteBudget > 0 && currentEstimatedBytes > maxByteBudget && map.Count > minRemaining))
                 {
-                    if (!EvictLastUnlocked())
+                    if (!EvictLastUnlocked(out long entryBytes))
                     {
                         break;
                     }
+                    reclaimedBytes += entryBytes;
                     evicted++;
                 }
 
@@ -1634,9 +1925,11 @@ namespace AssetStudio
                 }
 
                 double clamped = Math.Clamp(retentionFraction, 0.0, 1.0);
+                int evicted = 0;
+                long reclaimedBytes = 0;
                 lock (cacheLock)
                 {
-                    if (evictionSuspendCount != 0 || list.Count == 0)
+                    if (evictionSuspendCount != 0 || map.Count == 0)
                     {
                         return 0;
                     }
@@ -1646,48 +1939,62 @@ namespace AssetStudio
                         RecomputeEstimatedBytesUnlocked();
                     }
                     long targetBytes = (long)Math.Floor(currentEstimatedBytes * clamped);
-                    int targetCount = (int)Math.Floor(list.Count * clamped);
-                    int evicted = 0;
+                    int targetCount = (int)Math.Floor(map.Count * clamped);
 
-                    var node = list.Last;
-                    while (node != null)
-                    {
-                        bool withinBudget = clamped <= 0.0
-                            ? false
-                            : (currentEstimatedBytes > 0 ? currentEstimatedBytes <= targetBytes : list.Count <= targetCount);
-                        if (withinBudget)
-                        {
-                            break;
-                        }
-
-                        var prev = node.Previous;
-                        var entry = node.Value;
-                        if (IsEntryPinnedUnlocked(entry.Handle))
-                        {
-                            node = prev;
-                            continue;
-                        }
-
-                        if (!EvictHandle(entry.Handle))
-                        {
-                            node = prev;
-                            continue;
-                        }
-
-                        list.Remove(node);
-                        map.Remove(entry.Handle.UniqueID);
-                        currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
-                        evicted++;
-                        node = prev;
-                    }
+                    evicted += TrimSegmentToBudgetUnlocked(probationList, clamped, targetBytes, targetCount, ref reclaimedBytes);
+                    evicted += TrimSegmentToBudgetUnlocked(protectedList, clamped, targetBytes, targetCount, ref reclaimedBytes);
 
                     if (evicted >= 1024 || (evicted > 0 && map.Count == 0))
                     {
                         map.TrimExcess();
                     }
-
-                    return evicted;
                 }
+
+                EmitBatchedEvictionsAndDelta(evicted, reclaimedBytes);
+                return evicted;
+            }
+
+            private int TrimSegmentToBudgetUnlocked(
+                LinkedList<LruEntry> segment,
+                double clamped,
+                long targetBytes,
+                int targetCount,
+                ref long reclaimedBytes)
+            {
+                int evicted = 0;
+                var node = segment.Last;
+                while (node != null)
+                {
+                    bool withinBudget = clamped <= 0.0
+                        ? false
+                        : (currentEstimatedBytes > 0 ? currentEstimatedBytes <= targetBytes : map.Count <= targetCount);
+                    if (withinBudget)
+                    {
+                        break;
+                    }
+
+                    var prev = node.Previous;
+                    var entry = node.Value;
+                    if (IsEntryPinnedUnlocked(entry.Handle))
+                    {
+                        node = prev;
+                        continue;
+                    }
+
+                    if (!EvictHandle(entry.Handle))
+                    {
+                        node = prev;
+                        continue;
+                    }
+
+                    long entryBytes = entry.EstimatedBytes;
+                    RemoveEntryUnlocked(entry);
+                    reclaimedBytes += entryBytes;
+                    evicted++;
+                    node = prev;
+                }
+
+                return evicted;
             }
 
             private bool IsEntryPinnedUnlocked(AssetHandle handle)
@@ -1715,9 +2022,15 @@ namespace AssetStudio
                 }
             }
 
-            private bool EvictLastUnlocked()
+            private bool EvictLastUnlocked(out long reclaimedBytes)
             {
-                var node = list.Last;
+                return EvictLastFromSegmentUnlocked(probationList, out reclaimedBytes)
+                    || EvictLastFromSegmentUnlocked(protectedList, out reclaimedBytes);
+            }
+
+            private bool EvictLastFromSegmentUnlocked(LinkedList<LruEntry> segment, out long reclaimedBytes)
+            {
+                var node = segment.Last;
                 while (node != null)
                 {
                     var prev = node.Previous;
@@ -1734,20 +2047,27 @@ namespace AssetStudio
                         continue;
                     }
 
-                    list.Remove(node);
-                    map.Remove(entry.Handle.UniqueID);
-                    currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
+                    reclaimedBytes = entry.EstimatedBytes;
+                    RemoveEntryUnlocked(entry);
                     return true;
                 }
 
+                reclaimedBytes = 0;
                 return false;
             }
 
             public void EvictLeastRecentlyUsed()
             {
+                bool evicted;
+                long reclaimedBytes;
                 lock (cacheLock)
                 {
-                    EvictLastUnlocked();
+                    evicted = EvictLastUnlocked(out reclaimedBytes);
+                }
+
+                if (evicted)
+                {
+                    EmitBatchedEvictionsAndDelta(1, reclaimedBytes);
                 }
             }
 
@@ -1758,6 +2078,8 @@ namespace AssetStudio
                     return;
                 }
 
+                int evicted = 0;
+                long reclaimedBytes = 0;
                 lock (cacheLock)
                 {
                     if (evictionSuspendCount != 0)
@@ -1765,13 +2087,13 @@ namespace AssetStudio
                         return;
                     }
 
-                    int evicted = 0;
-                    for (int i = 0; i < count && list.Count > 0; i++)
+                    for (int i = 0; i < count && map.Count > 0; i++)
                     {
-                        if (!EvictLastUnlocked())
+                        if (!EvictLastUnlocked(out long entryBytes))
                         {
                             break;
                         }
+                        reclaimedBytes += entryBytes;
                         evicted++;
                     }
 
@@ -1780,38 +2102,86 @@ namespace AssetStudio
                         map.TrimExcess();
                     }
                 }
+
+                EmitBatchedEvictionsAndDelta(evicted, reclaimedBytes);
+            }
+
+            private static void EmitBatchedEvictions(int evictedCount, long reclaimedBytes)
+            {
+                var registry = AssetStudio.Caching.CacheCoordinatorRegistry.Default;
+                for (int i = 0; i < evictedCount; i++)
+                {
+                    registry.RecordEviction(AssetStudio.Caching.CacheCategory.MaterializedObject, null, i == 0 ? reclaimedBytes : 0);
+                }
+            }
+
+            private static void EmitBatchedEvictionsAndDelta(int evictedCount, long reclaimedBytes)
+            {
+                if (evictedCount > 0)
+                {
+                    EmitBatchedEvictions(evictedCount, reclaimedBytes);
+                }
+
+                if (reclaimedBytes > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.MaterializedObject, null, -reclaimedBytes);
+                }
             }
 
             public void Clear()
             {
+                long freed;
                 lock (cacheLock)
                 {
-                    list.Clear();
+                    freed = currentEstimatedBytes;
+                    probationList.Clear();
+                    protectedList.Clear();
                     map.Clear();
                     map.TrimExcess();
+                    probationBytes = 0;
+                    protectedBytes = 0;
                     currentEstimatedBytes = 0;
+                }
+
+                if (freed > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.MaterializedObject, null, -freed);
                 }
             }
 
             public void RemoveUnloaded()
             {
+                long freed = 0;
                 lock (cacheLock)
                 {
-                    var node = list.First;
-                    while (node != null)
-                    {
-                        var next = node.Next;
-                        var entry = node.Value;
-                        var handle = entry.Handle;
-                        if (handle.RealObject == null || handle.SourceFile == null)
-                        {
-                            list.Remove(node);
-                            map.Remove(handle.UniqueID);
-                            currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
-                        }
-                        node = next;
-                    }
+                    freed += RemoveUnloadedFromSegmentUnlocked(probationList);
+                    freed += RemoveUnloadedFromSegmentUnlocked(protectedList);
                 }
+
+                if (freed > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.MaterializedObject, null, -freed);
+                }
+            }
+
+            private long RemoveUnloadedFromSegmentUnlocked(LinkedList<LruEntry> segment)
+            {
+                long freed = 0;
+                var node = segment.First;
+                while (node != null)
+                {
+                    var next = node.Next;
+                    var entry = node.Value;
+                    var handle = entry.Handle;
+                    if (handle.RealObject == null || handle.SourceFile == null)
+                    {
+                        freed += entry.EstimatedBytes;
+                        RemoveEntryUnlocked(entry);
+                    }
+                    node = next;
+                }
+
+                return freed;
             }
 
             internal void RemoveForSourceFile(SerializedFile file)
@@ -1821,35 +2191,49 @@ namespace AssetStudio
                     return;
                 }
 
+                long freed = 0;
                 lock (cacheLock)
                 {
-                    if (list.Count == 0)
+                    if (map.Count == 0)
                     {
                         return;
                     }
 
                     int removed = 0;
-                    var node = list.First;
-                    while (node != null)
-                    {
-                        var next = node.Next;
-                        var entry = node.Value;
-                        var handle = entry.Handle;
-                        if (ReferenceEquals(handle.SourceFile, file) || handle.RealObject == null)
-                        {
-                            list.Remove(node);
-                            map.Remove(handle.UniqueID);
-                            currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
-                            removed++;
-                        }
-                        node = next;
-                    }
+                    removed += RemoveForSourceFileFromSegmentUnlocked(probationList, file, ref freed);
+                    removed += RemoveForSourceFileFromSegmentUnlocked(protectedList, file, ref freed);
 
                     if (removed >= 1024 || (removed > 0 && map.Count == 0))
                     {
                         map.TrimExcess();
                     }
                 }
+
+                if (freed > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.MaterializedObject, null, -freed);
+                }
+            }
+
+            private int RemoveForSourceFileFromSegmentUnlocked(LinkedList<LruEntry> segment, SerializedFile file, ref long freed)
+            {
+                int removed = 0;
+                var node = segment.First;
+                while (node != null)
+                {
+                    var next = node.Next;
+                    var entry = node.Value;
+                    var handle = entry.Handle;
+                    if (ReferenceEquals(handle.SourceFile, file) || handle.RealObject == null)
+                    {
+                        freed += entry.EstimatedBytes;
+                        RemoveEntryUnlocked(entry);
+                        removed++;
+                    }
+                    node = next;
+                }
+
+                return removed;
             }
 
             private bool EvictHandle(AssetHandle handle)

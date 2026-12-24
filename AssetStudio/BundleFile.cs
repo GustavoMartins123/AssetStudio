@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Scheduling;
 using AssetStudio.Security;
+using AssetStudio.Storage;
 
 namespace AssetStudio
 {
@@ -1196,7 +1197,10 @@ namespace AssetStudio
                 try
                 {
                     var fileInfo = new FileInfo(path);
-                    var cachedFileName = CreatePersistentBlocksCacheFileName(path, fileInfo.Length);
+                    var sourceLength = fileInfo.Length;
+                    var sourceLastWriteUtcTicks = fileInfo.LastWriteTimeUtc.Ticks;
+                    var sourceSignature = ComputeSourceContentSignature(path, sourceLength);
+                    var cachedFileName = CreatePersistentBlocksCacheFileName(path, sourceLength, sourceLastWriteUtcTicks, sourceSignature);
                     var cachedFilePath = Path.Combine(effectiveCacheDir, cachedFileName);
 
                     Directory.CreateDirectory(effectiveCacheDir);
@@ -1218,6 +1222,32 @@ namespace AssetStudio
                             catch
                             {
                                 // Ignore if locked
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var legacyFileName = CreateLegacyPersistentBlocksCacheFileName(path, sourceLength, sourceSignature);
+                        var legacyFilePath = Path.Combine(effectiveCacheDir, legacyFileName);
+                        if (File.Exists(legacyFilePath))
+                        {
+                            var legacyFileInfo = new FileInfo(legacyFilePath);
+                            if (legacyFileInfo.Length == uncompressedSizeSum
+                                && legacyFileInfo.LastWriteTimeUtc.Ticks >= sourceLastWriteUtcTicks)
+                            {
+                                var pathToOpen = legacyFilePath;
+                                try
+                                {
+                                    File.Move(legacyFilePath, cachedFilePath, overwrite: true);
+                                    pathToOpen = cachedFilePath;
+                                }
+                                catch
+                                {
+                                    // Open legacy cache in place when migration is blocked.
+                                }
+
+                                isCached = true;
+                                return new FileStream(pathToOpen, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                             }
                         }
                     }
@@ -1243,8 +1273,8 @@ namespace AssetStudio
             {
                 /*var memoryMappedFile = MemoryMappedFile.CreateNew(null, uncompressedSizeSum);
                 assetsDataStream = memoryMappedFile.CreateViewStream();*/
-                EnsureFreeDiskSpace(GetTemporaryDirectory(), uncompressedSizeSum, path, suggestTemporaryDirectory: true);
-                blocksStream = CreateTemporaryStream(path, "blocks");
+                var tempDirectory = ResolveTemporaryDirectoryForAllocation(uncompressedSizeSum, path);
+                blocksStream = CreateTemporaryStreamInDirectory(tempDirectory, path, "blocks");
             }
             else
             {
@@ -1416,13 +1446,18 @@ namespace AssetStudio
 
         internal static FileStream CreateTemporaryStream(string sourcePath, string kind, long requiredBytes)
         {
-            EnsureFreeDiskSpace(GetTemporaryDirectory(), requiredBytes, sourcePath, suggestTemporaryDirectory: true);
-            return CreateTemporaryStream(sourcePath, kind);
+            var tempDirectory = ResolveTemporaryDirectoryForAllocation(requiredBytes, sourcePath);
+            return CreateTemporaryStreamInDirectory(tempDirectory, sourcePath, kind);
         }
 
         internal static FileStream CreateTemporaryStream(string sourcePath, string kind)
         {
             var tempDirectory = GetTemporaryDirectory();
+            return CreateTemporaryStreamInDirectory(tempDirectory, sourcePath, kind);
+        }
+
+        private static FileStream CreateTemporaryStreamInDirectory(string tempDirectory, string sourcePath, string kind)
+        {
             Directory.CreateDirectory(tempDirectory);
             var fileName = $"{SanitizeTempFilePart(ArchiveContainerReader.GetVirtualFileName(sourcePath))}.{SanitizeTempFilePart(kind)}.{Guid.NewGuid():N}.tmp";
             var tempPath = Path.Combine(tempDirectory, fileName);
@@ -1437,24 +1472,59 @@ namespace AssetStudio
 
         private static string GetTemporaryDirectory()
         {
-            if (!string.IsNullOrWhiteSpace(TemporaryDirectory))
-            {
-                return TemporaryDirectory;
-            }
+            string? preferredRoot = !string.IsNullOrWhiteSpace(TemporaryDirectory)
+                ? TemporaryDirectory
+                : null;
+            using IDisposable? scopedProbe = AvailableDiskSpaceOverride is { } diskOverride
+                ? TempStorageRouter.Default.BeginScopedFreeSpaceProbe(diskOverride)
+                : null;
+            return TempStorageRouter.Default.ResolveTempDirectory(
+                requiredBytes: 0,
+                preferredRoot: preferredRoot,
+                requireFreeSpace: false);
+        }
 
-            var environmentPath = Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIR");
-            if (!string.IsNullOrWhiteSpace(environmentPath))
+        private static string ResolveTemporaryDirectoryForAllocation(long requiredBytes, string? sourcePath)
+        {
+            string? preferredRoot = !string.IsNullOrWhiteSpace(TemporaryDirectory)
+                ? TemporaryDirectory
+                : null;
+            using IDisposable? scopedProbe = AvailableDiskSpaceOverride is { } diskOverride
+                ? TempStorageRouter.Default.BeginScopedFreeSpaceProbe(diskOverride)
+                : null;
+            try
             {
-                return environmentPath;
+                return TempStorageRouter.Default.ResolveTempDirectory(
+                    requiredBytes: requiredBytes,
+                    preferredRoot: preferredRoot,
+                    requireFreeSpace: requiredBytes > 0);
             }
-
-            var localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrWhiteSpace(localData))
+            catch (IOException routerEx)
             {
-                return Path.Combine(localData, "AssetStudio", "Temp");
-            }
+                var fileName = string.IsNullOrEmpty(sourcePath) ? "bundle" : ArchiveContainerReader.GetVirtualFileName(sourcePath);
+                string fallbackDir = preferredRoot
+                    ?? Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIR")
+                    ?? Path.Combine(Path.GetTempPath(), "AssetStudio");
+                long? available;
+                try
+                {
+                    available = (AvailableDiskSpaceOverride ?? ProbeAvailableDiskSpace)(fallbackDir);
+                }
+                catch
+                {
+                    available = null;
+                }
 
-            return Path.Combine(Path.GetTempPath(), "AssetStudio");
+                string freeInfo = available is long freeBytes
+                    ? $"only {FormatByteSize(freeBytes)} is free there"
+                    : "no volume had sufficient space";
+                var message = $"Not enough free disk space to decompress '{fileName}': it needs {FormatByteSize(requiredBytes)} in '{fallbackDir}', but {freeInfo}. Details: {routerEx.Message} Free up space on that drive or set the ASSETSTUDIO_TEMP_DIR / ASSETSTUDIO_TEMP_DIRS environment variables to folders on drives with more room.";
+                throw AssetLimitViolation.CreateIOException(
+                    AssetDiagnosticCode.DiskSpaceInsufficient,
+                    AssetOperationStage.Decompression,
+                    message,
+                    sourcePath);
+            }
         }
 
         private void ValidateBlocksBeforeFullDecompression(FileReader reader)
@@ -1948,9 +2018,21 @@ namespace AssetStudio
             return new string(chars);
         }
 
-        private static string CreatePersistentBlocksCacheFileName(string path, long sourceLength)
+        private static string CreatePersistentBlocksCacheFileName(string path, long sourceLength, long sourceLastWriteUtcTicks)
         {
             var sourceSignature = ComputeSourceContentSignature(path, sourceLength);
+            return CreatePersistentBlocksCacheFileName(path, sourceLength, sourceLastWriteUtcTicks, sourceSignature);
+        }
+
+        private static string CreatePersistentBlocksCacheFileName(string path, long sourceLength, long sourceLastWriteUtcTicks, string sourceSignature)
+        {
+            var keyHash = FastHash64.Combine(PersistentCacheHashSeed, (ulong)sourceLength);
+            keyHash = FastHash64.Combine(keyHash, (ulong)sourceLastWriteUtcTicks);
+            return $"{SanitizeTempFilePart(Path.GetFileName(path))}_{sourceLength}_{sourceLastWriteUtcTicks}_{sourceSignature}_{keyHash:x16}.blocks";
+        }
+
+        private static string CreateLegacyPersistentBlocksCacheFileName(string path, long sourceLength, string sourceSignature)
+        {
             return $"{SanitizeTempFilePart(Path.GetFileName(path))}_{sourceLength}_{sourceSignature}.blocks";
         }
 

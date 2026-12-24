@@ -1654,7 +1654,7 @@ public static class AudioClipEditor
                     if (replacement.IsLegacyFileBacked)
                     {
                         var staged = new FileStream(
-                            Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                            AssetStudio.Storage.TempStorageRouter.Default.ResolveTempFilePath("assetstudio_audio_edit", ".tmp", Math.Max(0L, legacyPayloadLength)),
                             FileMode.CreateNew,
                             FileAccess.ReadWrite,
                             FileShare.None,
@@ -1759,7 +1759,7 @@ public static class AudioClipEditor
                 if (replacement.IsFileBacked)
                 {
                     var staged = new FileStream(
-                        Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                        AssetStudio.Storage.TempStorageRouter.Default.ResolveTempFilePath("assetstudio_audio_edit", ".tmp", Math.Max(0L, replacement.PayloadLength)),
                         FileMode.CreateNew,
                         FileAccess.ReadWrite,
                         FileShare.None,

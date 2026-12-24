@@ -126,6 +126,9 @@ namespace AssetStudio
                 }
 
                 int cleared = _semanticTrees.Count + _canonicalNodes.Count + _blobToCanonicalTree.Count;
+                long prevBytes = Volatile.Read(ref _estimatedMemoryBytes)
+                    + Volatile.Read(ref _estimatedBlobIndexBytes)
+                    + Math.Max(0L, Volatile.Read(ref _estimatedWritePlanBytes));
                 _blobToCanonicalTree.Clear();
                 _semanticTrees.Clear();
                 _canonicalNodes.Clear();
@@ -143,6 +146,10 @@ namespace AssetStudio
                 Interlocked.Exchange(ref _estimatedMemoryBytes, 0);
                 Interlocked.Exchange(ref _estimatedBlobIndexBytes, 0);
                 Interlocked.Exchange(ref _estimatedWritePlanBytes, 0);
+                if (prevBytes > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, -prevBytes);
+                }
                 return cleared;
             }
         }
@@ -172,7 +179,13 @@ namespace AssetStudio
                     _sessionStrings.Compact();
                 }
 
-                return freedBlobBytes + freedWritePlanBytes;
+                long freedTotal = freedBlobBytes + freedWritePlanBytes;
+                if (freedTotal > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, -freedTotal);
+                }
+
+                return freedTotal;
             }
         }
 
@@ -181,6 +194,7 @@ namespace AssetStudio
             if (delta != 0)
             {
                 Interlocked.Add(ref _estimatedWritePlanBytes, delta);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, delta);
             }
         }
 
@@ -249,6 +263,7 @@ namespace AssetStudio
                 Interlocked.Increment(ref _cacheHits);
                 Interlocked.Add(ref _savedNodeAllocations, numberOfNodes);
                 Interlocked.Add(ref _savedStringBufferBytes, stringBufferSize);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.TypeTree);
                 return cached;
             }
 
@@ -261,6 +276,7 @@ namespace AssetStudio
                 Interlocked.Increment(ref _semanticDeduplicationHits);
                 Interlocked.Add(ref _savedNodeAllocations, numberOfNodes);
                 Interlocked.Add(ref _savedStringBufferBytes, stringBufferSize);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.TypeTree);
 
                 lock (_mutationGate)
                 {
@@ -270,6 +286,7 @@ namespace AssetStudio
                         && _blobToCanonicalTree.TryAdd(blobKey, existingSemantic))
                     {
                         Interlocked.Add(ref _estimatedBlobIndexBytes, 88L);
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, 88L);
                     }
                 }
 
@@ -305,14 +322,19 @@ namespace AssetStudio
                 }
 
                 Interlocked.Increment(ref _cacheMisses);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.TypeTree);
                 CanonicalMetadataTable.AddOrUpdate(parsed, metadata);
                 _semanticTrees[semanticKey] = parsed;
+                long addedBytes = 0;
                 if (_blobToCanonicalTree.TryAdd(blobKey, parsed))
                 {
                     Interlocked.Add(ref _estimatedBlobIndexBytes, 88L);
+                    addedBytes += 88L;
                 }
                 long listBytes = 64L + (long)numberOfNodes * IntPtr.Size + readPlan.EstimateMemoryBytes();
                 Interlocked.Add(ref _estimatedMemoryBytes, listBytes);
+                addedBytes += listBytes;
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, addedBytes);
                 return parsed;
             }
         }
@@ -336,6 +358,7 @@ namespace AssetStudio
                 Interlocked.Increment(ref _cacheHits);
                 Interlocked.Increment(ref _semanticDeduplicationHits);
                 Interlocked.Add(ref _savedNodeAllocations, nodes.Count);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.TypeTree);
                 return existing;
             }
 
@@ -363,10 +386,12 @@ namespace AssetStudio
                 }
 
                 Interlocked.Increment(ref _cacheMisses);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.TypeTree);
                 CanonicalMetadataTable.AddOrUpdate(canonicalized, metadata);
                 _semanticTrees[semanticKey] = canonicalized;
                 long listBytes = 64L + (long)canonicalized.Count * IntPtr.Size + readPlan.EstimateMemoryBytes();
                 Interlocked.Add(ref _estimatedMemoryBytes, listBytes);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, listBytes);
                 return canonicalized;
             }
         }
@@ -432,6 +457,7 @@ namespace AssetStudio
 
                 _canonicalNodes[key] = canonical;
                 Interlocked.Add(ref _estimatedMemoryBytes, 64L);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, 64L);
                 return canonical;
             }
         }
@@ -506,6 +532,7 @@ namespace AssetStudio
 
                 _canonicalNodes[key] = canonical;
                 Interlocked.Add(ref _estimatedMemoryBytes, 64L);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(AssetStudio.Caching.CacheCategory.TypeTree, null, 64L);
                 return canonical;
             }
         }

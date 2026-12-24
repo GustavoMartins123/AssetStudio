@@ -24,6 +24,8 @@ namespace AssetStudio
             public int BlockIndex;
             public long SegmentStart;
             public long LastUsedTick;
+            public int AccessCount;
+            public bool IsProtected;
             public int PinCount;
             public bool Evicted;
             public bool Returned;
@@ -126,6 +128,8 @@ namespace AssetStudio
         private Stream? _ownedSourceStream;
         private IDisposable? _ownedDisposable;
         private LinkedListNode<IGlobalBlockCacheOwner>? _globalLruNode;
+        private bool _globalIsProtected;
+        private int _globalAccessCount;
         [ThreadStatic]
         private static int t_activeSourceOpDepth;
         private bool _drainSignaled;
@@ -146,6 +150,7 @@ namespace AssetStudio
         private int _sourceResourcesReleased;
 
         internal BundleBlockIndex BlockIndex => _blockIndex;
+        private bool UseSlru => _slots.Length >= 8;
         internal long DecompressedBlockReadCount => Volatile.Read(ref _decompressedBlockReadCount);
         internal long CacheHitCount => Volatile.Read(ref _cacheHitCount);
         internal long CoalescedRequestCount => Volatile.Read(ref _coalescedRequestCount);
@@ -508,12 +513,13 @@ namespace AssetStudio
                 InFlightLoad? newLoad = null;
                 int streak = 0;
                 ResidentBlockEntry? hitEntry = null;
+                bool recordCacheHit = false;
 
                 lock (_stateLock)
                 {
                     streak = UpdateSequentialStreakLocked(blockIndex);
 
-                    hitEntry = FindAndPinSlotLocked(key, isForegroundAccess: true);
+                    hitEntry = FindAndPinSlotLocked(key, isForegroundAccess: true, out recordCacheHit);
                     if (hitEntry == null)
                     {
                         if (_inFlight.TryGetValue(key, out existingLoad))
@@ -535,6 +541,11 @@ namespace AssetStudio
                             _blockIndex.SetResidencyState(blockIndex, BundleBlockResidencyState.Loading);
                         }
                     }
+                }
+
+                if (recordCacheHit)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.DecompressedBundle);
                 }
 
                 if (hitEntry != null)
@@ -569,12 +580,13 @@ namespace AssetStudio
                 InFlightLoad? newLoad = null;
                 int streak = 0;
                 ResidentBlockEntry? hitEntry = null;
+                bool recordCacheHit = false;
 
                 lock (_stateLock)
                 {
                     streak = UpdateSequentialStreakLocked(blockIndex);
 
-                    hitEntry = FindAndPinSlotLocked(key, isForegroundAccess: true);
+                    hitEntry = FindAndPinSlotLocked(key, isForegroundAccess: true, out recordCacheHit);
                     if (hitEntry == null)
                     {
                         if (_inFlight.TryGetValue(key, out existingLoad))
@@ -596,6 +608,11 @@ namespace AssetStudio
                             _blockIndex.SetResidencyState(blockIndex, BundleBlockResidencyState.Loading);
                         }
                     }
+                }
+
+                if (recordCacheHit)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.DecompressedBundle);
                 }
 
                 if (hitEntry != null)
@@ -670,19 +687,27 @@ namespace AssetStudio
             return _sequentialStreak;
         }
 
-        private ResidentBlockEntry? FindAndPinSlotLocked(BlockCacheKey key, bool isForegroundAccess)
+        private ResidentBlockEntry? FindAndPinSlotLocked(BlockCacheKey key, bool isForegroundAccess, out bool recordCacheHit)
         {
+            recordCacheHit = false;
             for (int i = 0; i < _slots.Length; i++)
             {
                 var slot = _slots[i];
                 if (slot != null && slot.BlockIndex == key.BlockIndex && slot.SegmentStart == key.SegmentStart && !slot.Evicted && slot.Buffer != null)
                 {
                     slot.PinCount++;
+                    slot.AccessCount++;
                     slot.LastUsedTick = ++_lruTick;
+                    if (UseSlru && slot.AccessCount >= 2 && !slot.IsProtected)
+                    {
+                        slot.IsProtected = true;
+                        DemoteExcessProtectedSlotsLocked(slot);
+                    }
                     UnityFsBlockStream.TouchGlobalLru(this, ref _globalLruNode, _residentBytes);
                     if (isForegroundAccess)
                     {
                         Interlocked.Increment(ref _cacheHitCount);
+                        recordCacheHit = true;
                         if (slot.IsPrefetched && !slot.PrefetchConsumed)
                         {
                             slot.PrefetchConsumed = true;
@@ -803,6 +828,9 @@ namespace AssetStudio
             List<byte[]>? buffersToReturn = null;
             ResidentBlockEntry? installedEntry = null;
             Exception? capturedException = null;
+            long residentDelta = 0;
+            int evictedCount = 0;
+            long evictedBytes = 0;
 
             try
             {
@@ -850,6 +878,7 @@ namespace AssetStudio
 
                 Interlocked.Increment(ref _decompressedBlockReadCount);
                 Interlocked.Add(ref _totalDecompressedBytes, uncompressedSize);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.DecompressedBundle);
 
                 lock (_stateLock)
                 {
@@ -876,12 +905,14 @@ namespace AssetStudio
                                 BlockIndex = blockIndex,
                                 SegmentStart = segmentStart,
                                 LastUsedTick = ++_lruTick,
+                                AccessCount = 1,
                                 PinCount = totalPins,
                                 Evicted = true,
                                 IsPrefetched = inFlight.IsPrefetch,
                                 PrefetchConsumed = false
                             };
-                            UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, rentedBuffer.Length);
+                            UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, rentedBuffer.Length, emitTelemetry: false);
+                            residentDelta += rentedBuffer.Length;
                             bufferTransferred = true;
                             installedEntry = detachedEntry;
                             inFlight.ResultEntry = detachedEntry;
@@ -920,7 +951,8 @@ namespace AssetStudio
                                     IsPrefetched = inFlight.IsPrefetch,
                                     PrefetchConsumed = false
                                 };
-                                UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, rentedBuffer.Length);
+                                UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, rentedBuffer.Length, emitTelemetry: false);
+                                residentDelta += rentedBuffer.Length;
                                 bufferTransferred = true;
                                 installedEntry = detachedEntry;
                                 inFlight.ResultEntry = detachedEntry;
@@ -935,7 +967,12 @@ namespace AssetStudio
                             if (evictedSlot != null)
                             {
                                 _slots[slotIndex] = null;
-                                singleEvictedBuffer = EvictSingleEntryLocked(evictedSlot);
+                                singleEvictedBuffer = EvictSingleEntryLocked(evictedSlot, adjustGlobal: false);
+                                if (singleEvictedBuffer != null)
+                                {
+                                    evictedCount++;
+                                    evictedBytes += singleEvictedBuffer.Length;
+                                }
                             }
 
                             var newEntry = new ResidentBlockEntry
@@ -945,12 +982,15 @@ namespace AssetStudio
                                 BlockIndex = blockIndex,
                                 SegmentStart = segmentStart,
                                 LastUsedTick = ++_lruTick,
+                                AccessCount = 1,
                                 PinCount = totalPins,
                                 Evicted = false,
                                 IsPrefetched = inFlight.IsPrefetch,
                                 PrefetchConsumed = false
                             };
-                            UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, rentedBuffer.Length);
+                            long slotDelta = rentedBuffer.Length - evictedBytes;
+                            UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, slotDelta, emitTelemetry: false);
+                            residentDelta += slotDelta;
                             bufferTransferred = true;
                             _slots[slotIndex] = newEntry;
                             _inFlight.Remove(inFlight.Key);
@@ -963,7 +1003,13 @@ namespace AssetStudio
                             long globalLimit = UnityFsBlockStream.GlobalMaxCachedBytes;
                             if (_residentBytes > globalLimit)
                             {
-                                TrimSelfExcessLocked(slotIndex, globalLimit, ref buffersToReturn);
+                                long trimmedBytes = TrimSelfExcessLocked(slotIndex, globalLimit, ref buffersToReturn, out int trimmedCount);
+                                if (trimmedCount > 0)
+                                {
+                                    evictedCount += trimmedCount;
+                                    evictedBytes += trimmedBytes;
+                                    residentDelta -= trimmedBytes;
+                                }
                             }
                         }
                     }
@@ -1003,6 +1049,7 @@ namespace AssetStudio
                 }
 
                 ReturnBuffersOutsideLock(buffersToReturn);
+                EmitEvictionsAndResidentDelta(evictedCount, evictedBytes, residentDelta);
                 inFlight.Completion?.TrySetResult(true);
             }
 
@@ -1360,12 +1407,44 @@ namespace AssetStudio
             }
         }
 
+        private void DemoteExcessProtectedSlotsLocked(ResidentBlockEntry promoted)
+        {
+            int maxProtected = Math.Max(1, _slots.Length - Math.Max(1, _slots.Length / 4));
+            int protectedCount = 0;
+            ResidentBlockEntry? oldestProtected = null;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                var slot = _slots[i];
+                if (slot != null && !slot.Evicted && slot.IsProtected)
+                {
+                    protectedCount++;
+                    if (!ReferenceEquals(slot, promoted)
+                        && (oldestProtected == null || slot.LastUsedTick < oldestProtected.LastUsedTick))
+                    {
+                        oldestProtected = slot;
+                    }
+                }
+            }
+
+            if (protectedCount > maxProtected && oldestProtected != null)
+            {
+                oldestProtected.IsProtected = false;
+            }
+        }
+
         private int FindSlotForForegroundLocked()
         {
-            int oldestUnpinnedIndex = -1;
-            long oldestUnpinnedTick = long.MaxValue;
+            int oldestProbationUnpinnedIndex = -1;
+            long oldestProbationUnpinnedTick = long.MaxValue;
+            int oldestProtectedUnpinnedIndex = -1;
+            long oldestProtectedUnpinnedTick = long.MaxValue;
+            int oldestUnconsumedPrefetchUnpinnedIndex = -1;
+            long oldestUnconsumedPrefetchUnpinnedTick = long.MaxValue;
+            int oldestActiveSequentialUnpinnedIndex = -1;
+            long oldestActiveSequentialUnpinnedTick = long.MaxValue;
             int oldestAnyIndex = 0;
             long oldestAnyTick = long.MaxValue;
+            int activeSequentialBlock = _sequentialStreak >= 1 ? _lastSequentialBlockIndex : -1;
 
             for (int i = 0; i < _slots.Length; i++)
             {
@@ -1375,10 +1454,40 @@ namespace AssetStudio
                     return i;
                 }
 
-                if (slot.PinCount == 0 && slot.LastUsedTick < oldestUnpinnedTick)
+                if (slot.PinCount == 0)
                 {
-                    oldestUnpinnedTick = slot.LastUsedTick;
-                    oldestUnpinnedIndex = i;
+                    bool isUnconsumedPrefetch = slot.IsPrefetched && !slot.PrefetchConsumed;
+                    bool isActiveSequentialMru = activeSequentialBlock >= 0 && slot.BlockIndex == activeSequentialBlock;
+
+                    if (isActiveSequentialMru)
+                    {
+                        if (slot.LastUsedTick < oldestActiveSequentialUnpinnedTick)
+                        {
+                            oldestActiveSequentialUnpinnedTick = slot.LastUsedTick;
+                            oldestActiveSequentialUnpinnedIndex = i;
+                        }
+                    }
+                    else if (isUnconsumedPrefetch)
+                    {
+                        if (slot.LastUsedTick < oldestUnconsumedPrefetchUnpinnedTick)
+                        {
+                            oldestUnconsumedPrefetchUnpinnedTick = slot.LastUsedTick;
+                            oldestUnconsumedPrefetchUnpinnedIndex = i;
+                        }
+                    }
+                    else if (!slot.IsProtected)
+                    {
+                        if (slot.LastUsedTick < oldestProbationUnpinnedTick)
+                        {
+                            oldestProbationUnpinnedTick = slot.LastUsedTick;
+                            oldestProbationUnpinnedIndex = i;
+                        }
+                    }
+                    else if (slot.LastUsedTick < oldestProtectedUnpinnedTick)
+                    {
+                        oldestProtectedUnpinnedTick = slot.LastUsedTick;
+                        oldestProtectedUnpinnedIndex = i;
+                    }
                 }
 
                 if (slot.LastUsedTick < oldestAnyTick)
@@ -1388,7 +1497,22 @@ namespace AssetStudio
                 }
             }
 
-            return oldestUnpinnedIndex >= 0 ? oldestUnpinnedIndex : oldestAnyIndex;
+            if (oldestProbationUnpinnedIndex >= 0)
+            {
+                return oldestProbationUnpinnedIndex;
+            }
+
+            if (oldestProtectedUnpinnedIndex >= 0)
+            {
+                return oldestProtectedUnpinnedIndex;
+            }
+
+            if (oldestUnconsumedPrefetchUnpinnedIndex >= 0)
+            {
+                return oldestUnconsumedPrefetchUnpinnedIndex;
+            }
+
+            return oldestActiveSequentialUnpinnedIndex >= 0 ? oldestActiveSequentialUnpinnedIndex : oldestAnyIndex;
         }
 
         private int FindSlotForPrefetchLocked(int incomingBufferLength)
@@ -1479,6 +1603,10 @@ namespace AssetStudio
             if (bufferToReturn != null)
             {
                 BigArrayPool<byte>.Shared.Return(bufferToReturn);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                    AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                    null,
+                    -bufferToReturn.Length);
             }
         }
 
@@ -1497,12 +1625,12 @@ namespace AssetStudio
                 entry.Buffer = null;
                 if (bufferToReturn != null)
                 {
-                    UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -bufferToReturn.Length);
+                    UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -bufferToReturn.Length, emitTelemetry: false);
                 }
             }
         }
 
-        private byte[]? EvictSingleEntryLocked(ResidentBlockEntry entry)
+        private byte[]? EvictSingleEntryLocked(ResidentBlockEntry entry, bool adjustGlobal = true)
         {
             entry.Evicted = true;
             if (_blockIndex.GetResidencyState(entry.BlockIndex) == BundleBlockResidencyState.Resident
@@ -1519,7 +1647,11 @@ namespace AssetStudio
                 entry.Buffer = null;
                 if (buf != null)
                 {
-                    UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -buf.Length);
+                    if (adjustGlobal)
+                    {
+                        UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -buf.Length, emitTelemetry: false);
+                    }
+
                     return buf;
                 }
             }
@@ -1527,9 +1659,9 @@ namespace AssetStudio
             return null;
         }
 
-        private long EvictEntryLocked(ResidentBlockEntry entry, ref List<byte[]>? buffersToReturn)
+        private long EvictEntryLocked(ResidentBlockEntry entry, ref List<byte[]>? buffersToReturn, bool adjustGlobal = true)
         {
-            var buf = EvictSingleEntryLocked(entry);
+            var buf = EvictSingleEntryLocked(entry, adjustGlobal);
             if (buf != null)
             {
                 buffersToReturn ??= new List<byte[]>(_slots.Length);
@@ -1553,9 +1685,12 @@ namespace AssetStudio
             return false;
         }
 
-        private void TrimSelfExcessLocked(int protectedSlotIndex, long targetMaxBytes, ref List<byte[]>? buffersToReturn)
+        private long TrimSelfExcessLocked(int protectedSlotIndex, long targetMaxBytes, ref List<byte[]>? buffersToReturn, out int evictedCount)
         {
-            while (_residentBytes > targetMaxBytes)
+            long freed = 0;
+            evictedCount = 0;
+            long remainingBytes = _residentBytes;
+            while (remainingBytes > targetMaxBytes)
             {
                 int evictIndex = -1;
                 long oldestTick = long.MaxValue;
@@ -1580,14 +1715,28 @@ namespace AssetStudio
 
                 var evicted = _slots[evictIndex]!;
                 _slots[evictIndex] = null;
-                EvictEntryLocked(evicted, ref buffersToReturn);
+                long bytes = EvictEntryLocked(evicted, ref buffersToReturn, adjustGlobal: false);
+                if (bytes > 0)
+                {
+                    freed += bytes;
+                    remainingBytes = Math.Max(0, remainingBytes - bytes);
+                    evictedCount++;
+                }
             }
+
+            if (freed > 0)
+            {
+                UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -freed, emitTelemetry: false);
+            }
+
+            return freed;
         }
 
-        private long EvictAllSlotsLocked(out List<byte[]>? buffersToReturn)
+        private long EvictAllSlotsLocked(out List<byte[]>? buffersToReturn, out int evictedCount)
         {
             buffersToReturn = null;
             long freed = 0;
+            evictedCount = 0;
             for (int i = 0; i < _slots.Length; i++)
             {
                 var slot = _slots[i];
@@ -1596,9 +1745,40 @@ namespace AssetStudio
                     continue;
                 }
                 _slots[i] = null;
-                freed += EvictEntryLocked(slot, ref buffersToReturn);
+                long bytes = EvictEntryLocked(slot, ref buffersToReturn, adjustGlobal: false);
+                if (bytes > 0)
+                {
+                    freed += bytes;
+                    evictedCount++;
+                }
             }
+
+            if (freed > 0)
+            {
+                UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -freed, emitTelemetry: false);
+            }
+
             return freed;
+        }
+
+        private static void EmitEvictionsAndResidentDelta(int evictedCount, long evictedBytes, long residentDelta)
+        {
+            if (evictedCount > 0)
+            {
+                var registry = AssetStudio.Caching.CacheCoordinatorRegistry.Default;
+                for (int i = 0; i < evictedCount; i++)
+                {
+                    registry.RecordEviction(AssetStudio.Caching.CacheCategory.DecompressedBundle, null, i == 0 ? evictedBytes : 0);
+                }
+            }
+
+            if (residentDelta != 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                    AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                    null,
+                    residentDelta);
+            }
         }
 
         private static void ReturnBuffersOutsideLock(List<byte[]>? buffers)
@@ -1614,6 +1794,18 @@ namespace AssetStudio
             }
         }
 
+        public bool GlobalIsProtected
+        {
+            get => _globalIsProtected;
+            set => _globalIsProtected = value;
+        }
+
+        public int GlobalAccessCount
+        {
+            get => _globalAccessCount;
+            set => _globalAccessCount = value;
+        }
+
         long IGlobalBlockCacheOwner.TryEvictCachedBlocks() => TryEvictCachedBlocks();
 
         internal long TryEvictCachedBlocks()
@@ -1625,9 +1817,10 @@ namespace AssetStudio
 
             List<byte[]>? buffersToReturn;
             long freed;
+            int evictedCount;
             try
             {
-                freed = EvictAllSlotsLocked(out buffersToReturn);
+                freed = EvictAllSlotsLocked(out buffersToReturn, out evictedCount);
             }
             finally
             {
@@ -1635,6 +1828,7 @@ namespace AssetStudio
             }
 
             ReturnBuffersOutsideLock(buffersToReturn);
+            EmitEvictionsAndResidentDelta(evictedCount, freed, -freed);
             return freed;
         }
 
@@ -1642,12 +1836,14 @@ namespace AssetStudio
         {
             List<byte[]>? buffersToReturn;
             long freed;
+            int evictedCount;
             lock (_stateLock)
             {
-                freed = EvictAllSlotsLocked(out buffersToReturn);
+                freed = EvictAllSlotsLocked(out buffersToReturn, out evictedCount);
             }
 
             ReturnBuffersOutsideLock(buffersToReturn);
+            EmitEvictionsAndResidentDelta(evictedCount, freed, -freed);
             return freed;
         }
 

@@ -672,7 +672,53 @@ namespace AssetStudio.Containers
 
             string tempRoot = Path.GetFullPath(Path.GetTempPath())
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            return string.Equals(norm, tempRoot, SafePathValidator.PathComparison);
+            if (string.Equals(norm, tempRoot, SafePathValidator.PathComparison))
+            {
+                return true;
+            }
+
+            try
+            {
+                var options = AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions();
+                if (options.ConfiguredTempDirectories != null)
+                {
+                    for (int i = 0; i < options.ConfiguredTempDirectories.Count; i++)
+                    {
+                        string configured = options.ConfiguredTempDirectories[i];
+                        if (!string.IsNullOrWhiteSpace(configured)
+                            && string.Equals(norm, AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(configured), SafePathValidator.PathComparison))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                string? envTempDirs = Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIRS");
+                if (!string.IsNullOrWhiteSpace(envTempDirs))
+                {
+                    string[] split = envTempDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    for (int i = 0; i < split.Length; i++)
+                    {
+                        if (!string.IsNullOrWhiteSpace(split[i])
+                            && string.Equals(norm, AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(split[i]), SafePathValidator.PathComparison))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                string? envTempDir = Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIR");
+                if (!string.IsNullOrWhiteSpace(envTempDir)
+                    && string.Equals(norm, AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(envTempDir), SafePathValidator.PathComparison))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
         }
 
         private static bool IsHexString(string? value, int expectedLength)

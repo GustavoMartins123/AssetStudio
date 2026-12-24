@@ -117,11 +117,17 @@ namespace AssetStudio
 
         private static long s_lastUtcTicks;
 
-        private readonly Dictionary<string, RefCountedSemaphore> _keyedLocks = new(StringComparer.OrdinalIgnoreCase);
-        private readonly object _keyedLocksGate = new();
+        private const int LockStripeCount = 64;
+        private const long DiskTouchThrottleTicks = 60L * TimeSpan.TicksPerSecond;
+
+        private static readonly StringComparer s_lockKeyComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        private static readonly SemaphoreSlim[] s_lockStripes = CreateLockStripes();
         private readonly object _evictionLock = new();
         private readonly object _manifestCacheTrimLock = new();
         private readonly ConcurrentDictionary<string, long> _lastAccessTicks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, long> _lastDiskTouchTicks = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, ValidatedManifestCacheEntry> _validatedManifestCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, CachedEntryState> _entries = new(StringComparer.OrdinalIgnoreCase);
         private bool _indexInitialized;
@@ -176,15 +182,32 @@ namespace AssetStudio
         public long EvictedBytes => Interlocked.Read(ref _evictedBytes);
         public long DiskEnumerationCount => Interlocked.Read(ref _diskEnumerations);
 
+        public static DecompressedBundleCache CreateWithConfiguredBudget(
+            string? cacheBaseDirectory = null,
+            string? gameScopePath = null)
+        {
+            long configuredBudget = AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions().DecompressedCacheBytes;
+            long budget = configuredBudget > 0 ? configuredBudget : DefaultMaxTotalBytes;
+            return new DecompressedBundleCache(cacheBaseDirectory, budget, gameScopePath);
+        }
+
         public static string GetDefaultCacheBaseDirectory()
         {
+            var primaryRoot = AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions().PrimaryCacheRoot;
+            if (!string.IsNullOrWhiteSpace(primaryRoot))
+            {
+                return AssetStudio.Storage.TempStorageRouter.Default.ResolveCacheRoot("DecompressedCache");
+            }
+
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!string.IsNullOrWhiteSpace(localAppData))
             {
                 return Path.Combine(localAppData, "AssetStudio", "DecompressedCache");
             }
 
-            return Path.Combine(Path.GetTempPath(), "AssetStudio", "DecompressedCache");
+            return Path.Combine(
+                AssetStudio.Storage.TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false),
+                "DecompressedCache");
         }
 
         public string GetBundleCacheDirectory(string sourceBundlePath, string? gameScopePath = null)
@@ -263,6 +286,7 @@ namespace AssetStudio
                     out var actualBlocksLength))
                 {
                     Interlocked.Increment(ref _cacheHits);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.DecompressedBundle);
                     TouchAccessTimestamp(bundleDir, readyPath);
                     var hitNodes = existingNodes ?? (directoryNodes != null ? (IReadOnlyList<CachedBundleNode>)new List<CachedBundleNode>(directoryNodes) : new List<CachedBundleNode>());
                     return new DecompressedBundleEntry(
@@ -275,6 +299,7 @@ namespace AssetStudio
                 }
 
                 Interlocked.Increment(ref _cacheMisses);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.DecompressedBundle);
                 Directory.CreateDirectory(bundleDir);
 
                 var uniqueSuffix = Guid.NewGuid().ToString("N");
@@ -414,6 +439,7 @@ namespace AssetStudio
                 }
 
                 Interlocked.Increment(ref _cacheHits);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.DecompressedBundle);
                 TouchAccessTimestamp(bundleDir, readyPath);
                 streamFiles = CreateStreamFiles(blocksPath, actualBlocksLength, existingNodes);
                 return true;
@@ -572,8 +598,99 @@ namespace AssetStudio
             _validatedManifestCache.Clear();
         }
 
+        public bool TryEvictBundleDirectory(string bundleDirectory, out long reclaimedBytes)
+        {
+            reclaimedBytes = 0;
+            if (string.IsNullOrWhiteSpace(bundleDirectory))
+            {
+                return false;
+            }
+
+            string normalizedTarget;
+            try
+            {
+                normalizedTarget = AssetStudio.Storage.StoragePathProtection.NormalizeFullPath(bundleDirectory);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!AssetStudio.Storage.StoragePathProtection.IsStrictlyInsideRoot(CacheBaseDirectory, normalizedTarget)
+                || AssetStudio.Storage.StoragePathProtection.IsProtectedPath(normalizedTarget))
+            {
+                return false;
+            }
+
+            using var lease = TryAcquireBundleLockImmediate(normalizedTarget);
+            if (lease == null)
+            {
+                return false;
+            }
+
+            long deletedBytes = 0;
+            try
+            {
+                if (Directory.Exists(normalizedTarget))
+                {
+                    foreach (var file in Directory.EnumerateFiles(normalizedTarget, "*", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            deletedBytes += new FileInfo(file).Length;
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    Directory.Delete(normalizedTarget, recursive: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed lock-safe eviction of decompressed bundle directory '{normalizedTarget}': {ex.Message}");
+                return false;
+            }
+
+            lock (_evictionLock)
+            {
+                if (_entries.Remove(normalizedTarget, out var existing))
+                {
+                    _trackedTotalBytes = Math.Max(0L, _trackedTotalBytes - existing.TotalBytes);
+                    if (deletedBytes == 0)
+                    {
+                        deletedBytes = existing.TotalBytes;
+                    }
+                }
+            }
+
+            _lastAccessTicks.TryRemove(normalizedTarget, out _);
+            _validatedManifestCache.TryRemove(normalizedTarget, out _);
+
+            var parentDir = Path.GetDirectoryName(normalizedTarget);
+            if (!string.IsNullOrEmpty(parentDir)
+                && !string.Equals(parentDir, CacheBaseDirectory, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteEmptyDirectory(parentDir);
+            }
+
+            reclaimedBytes = deletedBytes;
+            Interlocked.Increment(ref _evictionCount);
+            if (deletedBytes > 0)
+            {
+                Interlocked.Add(ref _evictedBytes, deletedBytes);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(AssetStudio.Caching.CacheCategory.DecompressedBundle, null, deletedBytes);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(AssetStudio.Caching.CacheCategory.DecompressedBundle, null, -deletedBytes);
+            }
+
+            return true;
+        }
+
         private void RecordWrittenEntryAndEvictIfNeeded(string bundleDir, long entryBytes, long accessTicks)
         {
+            long persistedDelta = entryBytes;
+            DecompressedBundleEvictionResult? evictionResult = null;
             var maxBytes = MaxTotalBytes;
             lock (_evictionLock)
             {
@@ -581,22 +698,35 @@ namespace AssetStudio
                 if (_entries.TryGetValue(bundleDir, out var existing))
                 {
                     _trackedTotalBytes -= existing.TotalBytes;
+                    persistedDelta = entryBytes - existing.TotalBytes;
                 }
 
                 _entries[bundleDir] = new CachedEntryState(entryBytes, accessTicks);
                 _trackedTotalBytes += entryBytes;
 
-                if (_trackedTotalBytes <= maxBytes)
+                if (_trackedTotalBytes > maxBytes)
                 {
-                    return;
+                    evictionResult = EvictLocked(maxBytes, protectedBundleDirectory: bundleDir);
                 }
+            }
 
-                EvictLocked(maxBytes, protectedBundleDirectory: bundleDir);
+            if (persistedDelta != 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                    AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                    null,
+                    persistedDelta);
+            }
+
+            if (evictionResult != null)
+            {
+                EmitEvictionTelemetry(evictionResult);
             }
         }
 
         private DecompressedBundleEvictionResult EvictInternal(long maxBytes, string? protectedBundleDirectory, bool refreshFromDisk)
         {
+            DecompressedBundleEvictionResult result;
             lock (_evictionLock)
             {
                 if (refreshFromDisk || !_indexInitialized)
@@ -604,7 +734,30 @@ namespace AssetStudio
                     ReloadIndexFromDiskLocked();
                 }
 
-                return EvictLocked(maxBytes, protectedBundleDirectory);
+                result = EvictLocked(maxBytes, protectedBundleDirectory);
+            }
+
+            EmitEvictionTelemetry(result);
+            return result;
+        }
+
+        private void EmitEvictionTelemetry(DecompressedBundleEvictionResult result)
+        {
+            if (result.EvictedBundleCount > 0)
+            {
+                Interlocked.Add(ref _evictionCount, result.EvictedBundleCount);
+                Interlocked.Add(ref _evictedBytes, result.EvictedBytes);
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(
+                    AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                    null,
+                    result.EvictedBytes);
+                if (result.EvictedBytes > 0)
+                {
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordPersistedBytesDelta(
+                        AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                        null,
+                        -result.EvictedBytes);
+                }
             }
         }
 
@@ -690,6 +843,7 @@ namespace AssetStudio
 
                     _entries.Remove(candidate.DirectoryPath);
                     _lastAccessTicks.TryRemove(candidate.DirectoryPath, out _);
+                    _lastDiskTouchTicks.TryRemove(candidate.DirectoryPath, out _);
                     _validatedManifestCache.TryRemove(candidate.DirectoryPath, out _);
                     evictedCount++;
                     evictedBytes += candidate.TotalBytes;
@@ -709,12 +863,6 @@ namespace AssetStudio
                     failedDeletes++;
                     Logger.Warning($"Failed to evict cached bundle directory '{candidate.DirectoryPath}': {ex.Message}");
                 }
-            }
-
-            if (evictedCount > 0)
-            {
-                Interlocked.Add(ref _evictionCount, evictedCount);
-                Interlocked.Add(ref _evictedBytes, evictedBytes);
             }
 
             return new DecompressedBundleEvictionResult(
@@ -971,11 +1119,19 @@ namespace AssetStudio
                 ticks,
                 (_, current) => ticks > current ? ticks : current);
 
+            if (explicitTicks == null
+                && _lastDiskTouchTicks.TryGetValue(bundleDir, out long lastDiskTicks)
+                && ticks - lastDiskTicks < DiskTouchThrottleTicks)
+            {
+                return;
+            }
+
             try
             {
                 if (File.Exists(readyPath))
                 {
                     File.SetLastWriteTimeUtc(readyPath, new DateTime(ticks, DateTimeKind.Utc));
+                    _lastDiskTouchTicks[bundleDir] = ticks;
                 }
             }
             catch
@@ -1078,98 +1234,42 @@ namespace AssetStudio
             }
         }
 
-        private IDisposable AcquireBundleLock(string lockKey, CancellationToken cancellationToken = default)
+        private static SemaphoreSlim[] CreateLockStripes()
         {
-            RefCountedSemaphore entry;
-            lock (_keyedLocksGate)
+            var stripes = new SemaphoreSlim[LockStripeCount];
+            for (int i = 0; i < stripes.Length; i++)
             {
-                if (!_keyedLocks.TryGetValue(lockKey, out entry!))
-                {
-                    entry = new RefCountedSemaphore();
-                    _keyedLocks[lockKey] = entry;
-                }
-
-                entry.RefCount++;
+                stripes[i] = new SemaphoreSlim(1, 1);
             }
 
-            try
-            {
-                entry.Semaphore.Wait(cancellationToken);
-            }
-            catch
-            {
-                ReleaseRef(lockKey, entry);
-                throw;
-            }
-
-            return new BundleLockLease(this, lockKey, entry);
+            return stripes;
         }
 
-        private IDisposable? TryAcquireBundleLockImmediate(string lockKey)
+        private static IDisposable AcquireBundleLock(string lockKey, CancellationToken cancellationToken = default)
         {
-            RefCountedSemaphore entry;
-            lock (_keyedLocksGate)
-            {
-                if (!_keyedLocks.TryGetValue(lockKey, out entry!))
-                {
-                    entry = new RefCountedSemaphore();
-                    _keyedLocks[lockKey] = entry;
-                }
-
-                entry.RefCount++;
-            }
-
-            if (!entry.Semaphore.Wait(0))
-            {
-                ReleaseRef(lockKey, entry);
-                return null;
-            }
-
-            return new BundleLockLease(this, lockKey, entry);
+            var semaphore = s_lockStripes[s_lockKeyComparer.GetHashCode(lockKey) & (LockStripeCount - 1)];
+            semaphore.Wait(cancellationToken);
+            return new BundleLockLease(semaphore);
         }
 
-        private void ReleaseBundleLock(string lockKey, RefCountedSemaphore entry)
+        private static IDisposable? TryAcquireBundleLockImmediate(string lockKey)
         {
-            entry.Semaphore.Release();
-            ReleaseRef(lockKey, entry);
-        }
-
-        private void ReleaseRef(string lockKey, RefCountedSemaphore entry)
-        {
-            lock (_keyedLocksGate)
-            {
-                entry.RefCount--;
-                if (entry.RefCount == 0)
-                {
-                    _keyedLocks.Remove(lockKey);
-                    entry.Semaphore.Dispose();
-                }
-            }
-        }
-
-        private sealed class RefCountedSemaphore
-        {
-            public readonly SemaphoreSlim Semaphore = new(1, 1);
-            public int RefCount;
+            var semaphore = s_lockStripes[s_lockKeyComparer.GetHashCode(lockKey) & (LockStripeCount - 1)];
+            return semaphore.Wait(0) ? new BundleLockLease(semaphore) : null;
         }
 
         private sealed class BundleLockLease : IDisposable
         {
-            private DecompressedBundleCache? _owner;
-            private readonly string _lockKey;
-            private readonly RefCountedSemaphore _entry;
+            private SemaphoreSlim? _semaphore;
 
-            public BundleLockLease(DecompressedBundleCache owner, string lockKey, RefCountedSemaphore entry)
+            public BundleLockLease(SemaphoreSlim semaphore)
             {
-                _owner = owner;
-                _lockKey = lockKey;
-                _entry = entry;
+                _semaphore = semaphore;
             }
 
             public void Dispose()
             {
-                var owner = Interlocked.Exchange(ref _owner, null);
-                owner?.ReleaseBundleLock(_lockKey, _entry);
+                Interlocked.Exchange(ref _semaphore, null)?.Release();
             }
         }
 

@@ -1407,6 +1407,18 @@ namespace AssetStudio
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override void Flush() { }
 
+        bool IGlobalBlockCacheOwner.GlobalIsProtected
+        {
+            get => _engine.GlobalIsProtected;
+            set => _engine.GlobalIsProtected = value;
+        }
+
+        int IGlobalBlockCacheOwner.GlobalAccessCount
+        {
+            get => _engine.GlobalAccessCount;
+            set => _engine.GlobalAccessCount = value;
+        }
+
         long IGlobalBlockCacheOwner.TryEvictCachedBlocks() => TryEvictCachedBlocks();
 
         internal long TryEvictCachedBlocks() => _engine.TryEvictCachedBlocks();

@@ -10,6 +10,8 @@ namespace AssetStudio
 {
     internal interface IGlobalBlockCacheOwner
     {
+        bool GlobalIsProtected { get; set; }
+        int GlobalAccessCount { get; set; }
         long TryEvictCachedBlocks();
     }
 
@@ -28,7 +30,8 @@ namespace AssetStudio
         internal const int DirectZeroCopyReadThresholdBytes = 32 * 1024;
 
         private static readonly object s_globalCacheLock = new();
-        private static readonly LinkedList<IGlobalBlockCacheOwner> s_globalLru = new();
+        private static readonly LinkedList<IGlobalBlockCacheOwner> s_globalProbation = new();
+        private static readonly LinkedList<IGlobalBlockCacheOwner> s_globalProtected = new();
         private static long s_globalMaxCachedBytes = DefaultGlobalMaxCachedBytes;
         private static long s_globalCachedBytes;
         private static IGlobalBlockCacheOwner? s_lastTouchedStream;
@@ -368,24 +371,89 @@ namespace AssetStudio
 
             lock (s_globalCacheLock)
             {
-                if (globalLruNode == null)
-                {
-                    globalLruNode = s_globalLru.AddFirst(owner);
-                }
-                else if (globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, globalLruNode))
-                {
-                    s_globalLru.Remove(globalLruNode);
-                    s_globalLru.AddFirst(globalLruNode);
-                }
+                TouchGlobalSlruLocked(owner, ref globalLruNode);
                 Volatile.Write(ref s_lastTouchedStream, owner);
             }
+        }
+
+        private static void TouchGlobalSlruLocked(
+            IGlobalBlockCacheOwner owner,
+            ref LinkedListNode<IGlobalBlockCacheOwner>? globalLruNode)
+        {
+            owner.GlobalAccessCount++;
+
+            if (globalLruNode == null)
+            {
+                owner.GlobalAccessCount = 1;
+                owner.GlobalIsProtected = false;
+                globalLruNode = s_globalProbation.AddFirst(owner);
+                return;
+            }
+
+            if (owner.GlobalIsProtected)
+            {
+                if (globalLruNode.List == s_globalProtected && !ReferenceEquals(s_globalProtected.First, globalLruNode))
+                {
+                    s_globalProtected.Remove(globalLruNode);
+                    s_globalProtected.AddFirst(globalLruNode);
+                }
+
+                return;
+            }
+
+            if (owner.GlobalAccessCount >= 2)
+            {
+                if (globalLruNode.List == s_globalProbation)
+                {
+                    s_globalProbation.Remove(globalLruNode);
+                }
+
+                owner.GlobalIsProtected = true;
+                globalLruNode = s_globalProtected.AddFirst(owner);
+
+                int totalCount = s_globalProbation.Count + s_globalProtected.Count;
+                int maxProtected = Math.Max(1, totalCount - Math.Max(1, totalCount / 4));
+                while (s_globalProtected.Count > maxProtected && s_globalProtected.Last != null)
+                {
+                    var demoted = s_globalProtected.Last;
+                    s_globalProtected.RemoveLast();
+                    demoted.Value.GlobalIsProtected = false;
+                    demoted.Value.GlobalAccessCount = 1;
+                    s_globalProbation.AddFirst(demoted);
+                }
+            }
+            else if (globalLruNode.List == s_globalProbation && !ReferenceEquals(s_globalProbation.First, globalLruNode))
+            {
+                s_globalProbation.Remove(globalLruNode);
+                s_globalProbation.AddFirst(globalLruNode);
+            }
+        }
+
+        private static void RemoveGlobalSlruNodeLocked(ref LinkedListNode<IGlobalBlockCacheOwner>? globalLruNode)
+        {
+            if (globalLruNode == null)
+            {
+                return;
+            }
+
+            if (globalLruNode.List == s_globalProbation)
+            {
+                s_globalProbation.Remove(globalLruNode);
+            }
+            else if (globalLruNode.List == s_globalProtected)
+            {
+                s_globalProtected.Remove(globalLruNode);
+            }
+
+            globalLruNode = null;
         }
 
         internal static void AdjustGlobalResidentBytes(
             IGlobalBlockCacheOwner owner,
             ref LinkedListNode<IGlobalBlockCacheOwner>? globalLruNode,
             ref long residentBytes,
-            long deltaBytes)
+            long deltaBytes,
+            bool emitTelemetry = true)
         {
             if (deltaBytes == 0)
             {
@@ -399,29 +467,25 @@ namespace AssetStudio
                 Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
                 if (residentBytes > 0)
                 {
-                    if (globalLruNode == null)
-                    {
-                        globalLruNode = s_globalLru.AddFirst(owner);
-                    }
-                    else if (globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, globalLruNode))
-                    {
-                        s_globalLru.Remove(globalLruNode);
-                        s_globalLru.AddFirst(globalLruNode);
-                    }
+                    TouchGlobalSlruLocked(owner, ref globalLruNode);
                     Volatile.Write(ref s_lastTouchedStream, owner);
                 }
                 else if (globalLruNode != null)
                 {
-                    if (globalLruNode.List == s_globalLru)
-                    {
-                        s_globalLru.Remove(globalLruNode);
-                    }
-                    globalLruNode = null;
+                    RemoveGlobalSlruNodeLocked(ref globalLruNode);
                     if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), owner))
                     {
                         Volatile.Write(ref s_lastTouchedStream, null);
                     }
                 }
+            }
+
+            if (emitTelemetry)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                    AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                    null,
+                    deltaBytes);
             }
         }
 
@@ -441,14 +505,7 @@ namespace AssetStudio
                         long updated = s_globalCachedBytes - freed;
                         Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
                     }
-                    if (globalLruNode != null)
-                    {
-                        if (globalLruNode.List == s_globalLru)
-                        {
-                            s_globalLru.Remove(globalLruNode);
-                        }
-                        globalLruNode = null;
-                    }
+                    RemoveGlobalSlruNodeLocked(ref globalLruNode);
                     if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), owner))
                     {
                         Volatile.Write(ref s_lastTouchedStream, null);
@@ -456,7 +513,27 @@ namespace AssetStudio
                 }
             }
 
+            if (freed > 0)
+            {
+                AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordResidentBytesDelta(
+                    AssetStudio.Caching.CacheCategory.DecompressedBundle,
+                    null,
+                    -freed);
+            }
+
             return freed;
+        }
+
+        bool IGlobalBlockCacheOwner.GlobalIsProtected
+        {
+            get => _engine.GlobalIsProtected;
+            set => _engine.GlobalIsProtected = value;
+        }
+
+        int IGlobalBlockCacheOwner.GlobalAccessCount
+        {
+            get => _engine.GlobalAccessCount;
+            set => _engine.GlobalAccessCount = value;
         }
 
         long IGlobalBlockCacheOwner.TryEvictCachedBlocks() => TryEvictCachedBlocks();
@@ -487,7 +564,19 @@ namespace AssetStudio
                     int count = 0;
                     lock (s_globalCacheLock)
                     {
-                        var node = s_globalLru.Last;
+                        var node = s_globalProbation.Last;
+                        while (node != null && count < victims.Length)
+                        {
+                            var candidate = node.Value;
+                            node = node.Previous;
+                            if (exclude != null && ReferenceEquals(candidate, exclude))
+                            {
+                                continue;
+                            }
+                            victims[count++] = candidate;
+                        }
+
+                        node = s_globalProtected.Last;
                         while (node != null && count < victims.Length)
                         {
                             var candidate = node.Value;

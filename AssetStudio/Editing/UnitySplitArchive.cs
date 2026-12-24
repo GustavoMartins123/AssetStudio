@@ -8,6 +8,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Storage;
 
 namespace AssetStudio.Editing;
 
@@ -19,7 +20,7 @@ public sealed class UnitySplitArchive : IDisposable
 {
     private sealed record Fragment(string Path, long Size, string Sha256);
     private readonly List<Fragment> _parts = new();
-    private readonly DirectoryInfo _temporaryDirectory;
+    private readonly TempWorkspaceLease _tempWorkspace;
     private int _disposed;
     public string LogicalPath { get; }
     public string FirstPart => _parts[0].Path;
@@ -78,8 +79,21 @@ public sealed class UnitySplitArchive : IDisposable
 
     private UnitySplitArchive(string name, IEnumerable<string> orderedParts)
     {
-        _temporaryDirectory = Directory.CreateTempSubdirectory("AssetStudio-Split-");
-        LogicalPath = Path.Combine(_temporaryDirectory.FullName, name);
+        var partList = orderedParts as IList<string> ?? orderedParts.ToList();
+        long estimatedBytes = 0;
+        foreach (string partPath in partList)
+        {
+            try
+            {
+                estimatedBytes += new FileInfo(partPath).Length;
+            }
+            catch
+            {
+            }
+        }
+
+        _tempWorkspace = TempStorageRouter.Default.CreateTempWorkspace("AssetStudio-Split", estimatedBytes);
+        LogicalPath = Path.Combine(_tempWorkspace.DirectoryPath, name);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamCopyHelper.DefaultBufferSize);
         try
         {
@@ -87,7 +101,7 @@ public sealed class UnitySplitArchive : IDisposable
                 StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
             using var all = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var part = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            foreach (string path in orderedParts)
+            foreach (string path in partList)
             {
                 using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
                     StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
@@ -125,8 +139,7 @@ public sealed class UnitySplitArchive : IDisposable
         }
         try
         {
-            if (_temporaryDirectory.Exists)
-                _temporaryDirectory.Delete(recursive: true);
+            _tempWorkspace.Dispose();
         }
         catch
         {

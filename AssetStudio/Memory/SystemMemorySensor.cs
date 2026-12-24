@@ -131,7 +131,7 @@ namespace AssetStudio
             }
 
             long otherAppsBytes = Math.Max(0L, totalPhys - availPhys - workingSet);
-            long? availableTempDiskBytes = TryReadAvailableDiskBytes(tempSpillDirectory ?? _defaultTempDirectory ?? Path.GetTempPath());
+            long? availableTempDiskBytes = TryResolveAvailableTempDiskBytes(tempSpillDirectory ?? _defaultTempDirectory);
 
             long? gpuUsageBytes = null;
             long? gpuBudgetBytes = null;
@@ -344,6 +344,59 @@ namespace AssetStudio
             {
                 return Math.Max(0L, Environment.WorkingSet);
             }
+        }
+
+        private static long? TryResolveAvailableTempDiskBytes(string? explicitDirectory)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitDirectory))
+            {
+                return TryReadAvailableDiskBytes(explicitDirectory);
+            }
+
+            try
+            {
+                var options = AssetStudio.Storage.TempStorageRouter.Default.GetCurrentOptions();
+                if (options.ConfiguredTempDirectories != null)
+                {
+                    for (int i = 0; i < options.ConfiguredTempDirectories.Count; i++)
+                    {
+                        string candidate = options.ConfiguredTempDirectories[i];
+                        if (!string.IsNullOrWhiteSpace(candidate))
+                        {
+                            if (AssetStudio.Storage.TempStorageRouter.Default.TryGetAvailableFreeSpace(candidate, out long probed))
+                            {
+                                return probed;
+                            }
+                        }
+                    }
+                }
+
+                string? envDirs = Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIRS");
+                if (!string.IsNullOrWhiteSpace(envDirs))
+                {
+                    string[] split = envDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    for (int i = 0; i < split.Length; i++)
+                    {
+                        if (AssetStudio.Storage.TempStorageRouter.Default.TryGetAvailableFreeSpace(split[i], out long probed))
+                        {
+                            return probed;
+                        }
+                    }
+                }
+
+                string? envDir = Environment.GetEnvironmentVariable("ASSETSTUDIO_TEMP_DIR");
+                if (!string.IsNullOrWhiteSpace(envDir)
+                    && AssetStudio.Storage.TempStorageRouter.Default.TryGetAvailableFreeSpace(envDir, out long envProbed))
+                {
+                    return envProbed;
+                }
+            }
+            catch
+            {
+                // Fall back to OS temp volume probe below.
+            }
+
+            return TryReadAvailableDiskBytes(Path.GetTempPath());
         }
 
         private static long? TryReadAvailableDiskBytes(string? directory)

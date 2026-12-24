@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using AssetStudio.Storage;
 
 namespace AssetStudio
 {
@@ -75,6 +76,17 @@ namespace AssetStudio
 
             var stagingRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_SplitStaging");
             TryDeleteDirectoryIfEmpty(stagingRoot);
+
+            try
+            {
+                var routedTemp = TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
+                TryDeleteEmptySubdirectoriesAndRoot(Path.Combine(routedTemp, "SplitMerge"));
+                TryDeleteDirectoryIfEmpty(Path.Combine(routedTemp, "SplitStaging"));
+            }
+            catch
+            {
+                // Ignore best-effort cleanup failure when no temp root is available.
+            }
         }
 
         public static bool TryGetMergedSplitFallbackPath(string destFull, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? fallbackPath)
@@ -305,14 +317,29 @@ namespace AssetStudio
                 StorageVolumeProfiler.GetProfileForPath(targetPath).SequentialBufferBytes,
                 MinSplitCopyBufferSize,
                 MaxSplitCopyBufferSize);
-            var tempStagingDir = Path.Combine(Path.GetTempPath(), "AssetStudio_SplitStaging");
+            long totalPartBytes = 0;
+            for (int i = 0; i < orderedParts.Count; i++)
+            {
+                try
+                {
+                    totalPartBytes += new FileInfo(orderedParts[i]).Length;
+                }
+                catch
+                {
+                }
+            }
+
+            string tempStagingDir;
             try
             {
-                Directory.CreateDirectory(tempStagingDir);
+                tempStagingDir = TempStorageRouter.Default.ResolveTempDirectory(
+                    requiredBytes: totalPartBytes,
+                    subFolder: "SplitStaging",
+                    requireFreeSpace: totalPartBytes > 0);
             }
             catch
             {
-                tempStagingDir = Path.GetTempPath();
+                tempStagingDir = TempStorageRouter.Default.ResolveTempDirectory(requireFreeSpace: false);
             }
             var tmpPath = Path.Combine(tempStagingDir, Path.GetFileName(targetPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
             bool moved = false;
@@ -404,7 +431,9 @@ namespace AssetStudio
             var normalizedDir = NormalizeSplitPathKey(destPath);
             var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedDir));
             var dirHash = Convert.ToHexStringLower(hashBytes.AsSpan(0, 8));
-            var fallbackDir = Path.Combine(Path.GetTempPath(), "AssetStudio", "SplitMerge", dirHash);
+            var fallbackDir = TempStorageRouter.Default.ResolveTempDirectory(
+                subFolder: Path.Combine("SplitMerge", dirHash),
+                requireFreeSpace: false);
             return Path.Combine(fallbackDir, destFile);
         }
 

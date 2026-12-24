@@ -233,6 +233,7 @@ namespace AssetStudio
                 {
                     entry.ActiveReads++;
                     PromoteToMruLocked(entry);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordHit(AssetStudio.Caching.CacheCategory.Metadata);
                     return new HandleLease(this, entry, entry.Handle);
                 }
             }
@@ -349,6 +350,7 @@ namespace AssetStudio
                         entry.ActiveReads++;
                         Interlocked.Increment(ref _openHandleCount);
                         leasedHandle = opened;
+                        AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordMiss(AssetStudio.Caching.CacheCategory.Metadata);
 
                         EvictExcessIdleLocked(protectedEntry: entry, ref handlesToDispose);
                     }
@@ -536,6 +538,7 @@ namespace AssetStudio
                     candidate.Handle = null;
                     Interlocked.Decrement(ref _openHandleCount);
                     Interlocked.Increment(ref _evictionCount);
+                    AssetStudio.Caching.CacheCoordinatorRegistry.Default.RecordEviction(AssetStudio.Caching.CacheCategory.Metadata);
                     handlesToDispose ??= new List<SafeFileHandle>(4);
                     handlesToDispose.Add(evicted);
 
