@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Models;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -87,6 +88,14 @@ public sealed class GalleryThumbnailScheduler : IDisposable
     private const double MinOffsetMovementPx = 0.5;
     private const double PauseResetThresholdSeconds = 0.5;
     private const int BackgroundPausePollIntervalMs = 150;
+    private static readonly WorkloadDescriptor VisibleThumbnailWorkload = new(
+        WorkloadKind.LatencySensitive,
+        WorkloadPriority.Interactive,
+        Source: "GalleryThumbnail.Visible");
+    private static readonly WorkloadDescriptor PrefetchThumbnailWorkload = new(
+        WorkloadKind.Background,
+        WorkloadPriority.Speculative,
+        Source: "GalleryThumbnail.Prefetch");
 
     private enum JobState
     {
@@ -1274,7 +1283,11 @@ public sealed class GalleryThumbnailScheduler : IDisposable
             }
             else
             {
-                result = await job.WorkFactory(job.Cts.Token).ConfigureAwait(false);
+                var descriptor = isPrefetch ? PrefetchThumbnailWorkload : VisibleThumbnailWorkload;
+                result = await GlobalWorkloadCoordinator.Default.RunAsync(
+                    descriptor,
+                    token => job.WorkFactory(token),
+                    job.Cts.Token).ConfigureAwait(false);
                 if (job.CancelRequested || job.Cts.IsCancellationRequested)
                 {
                     cancelled = true;

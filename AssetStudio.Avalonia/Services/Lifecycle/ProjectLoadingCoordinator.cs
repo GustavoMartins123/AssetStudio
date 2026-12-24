@@ -15,6 +15,7 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Export;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Indexing;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services.Lifecycle;
 
@@ -145,6 +146,42 @@ internal interface IProjectLoadingHost
 
 internal sealed class ProjectLoadingCoordinator : IDisposable
 {
+    private static readonly WorkloadDescriptor BackgroundLoadingWorkload = new(
+        WorkloadKind.Background,
+        WorkloadPriority.Background,
+        Source: "ProjectLoading");
+
+    private static Task RunBackgroundAsync(Action work, CancellationToken token = default) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(BackgroundLoadingWorkload, _ =>
+        {
+            work();
+            return Task.CompletedTask;
+        }, token), token);
+
+    private static Task<T> RunBackgroundAsync<T>(Func<T> work, CancellationToken token = default) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(BackgroundLoadingWorkload, _ => Task.FromResult(work()), token), token);
+
+    private static Task RunBackgroundAsync(Func<CancellationToken, Task> work, CancellationToken token = default) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(BackgroundLoadingWorkload, work, token), token);
+
+    private static Task<T> RunBackgroundAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken token = default) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(BackgroundLoadingWorkload, work, token), token);
+
+    private static void YieldBackgroundWork(IProjectLoadingHost host, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            host.WaitForUserInteractionPriorityToClearAsync(cancellationToken).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
     private readonly object _progressiveScanGate = new();
     private CancellationTokenSource? _progressiveScanCts;
     private bool _disposed;
@@ -301,7 +338,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
         host.AssetsManager.ConfirmExternalCascadeCallback = allowPrompt ? host.PromptConfirmExternalCascade : null;
         try
         {
-            await Task.Run(() => host.AssetsManager.LoadFiles(filePaths));
+            await RunBackgroundAsync(() => host.AssetsManager.LoadFiles(filePaths));
         }
         catch (MemoryPressureException ex)
         {
@@ -455,7 +492,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
         var loadToken = loadScope?.CancellationToken ?? sessionCancellationToken;
         try
         {
-            await Task.Run(() => host.AssetsManager.LoadFolderAsync(folderPath, loadToken), loadToken);
+            await RunBackgroundAsync(ct => host.AssetsManager.LoadFolderAsync(folderPath, ct), loadToken);
             loadScope?.Complete($"Loaded folder: {folderPath}");
         }
         catch (OperationCanceledException) when (loadToken.IsCancellationRequested)
@@ -625,7 +662,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                 }
             });
 
-            var scanResult = await Task.Run(() => ProjectScanner.ScanFolder(folderPath, token, scanProgress), token);
+            var scanResult = await RunBackgroundAsync(() => ProjectScanner.ScanFolder(folderPath, token, scanProgress), token);
             if (!token.IsCancellationRequested && !host.IsWindowClosingOrClosed)
             {
                 var encryptedPart = scanResult.EncryptedFileCount > 0
@@ -742,7 +779,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                     var signature = host.SqliteCache.GetFolderSignature(scanResultSnapshot);
 
                     host.StatusStripUpdate("Loading project index from cache...");
-                    var warmResult = await Task.Run(() =>
+                    var warmResult = await RunBackgroundAsync(() =>
                     {
                         if (previousIndexingState != null
                             && (string.Equals(previousIndexingState.Status, "running", StringComparison.OrdinalIgnoreCase)
@@ -909,7 +946,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                 var incScanSnapshot = host.CurrentScanResult;
 
                 host.StatusStripUpdate("Checking incremental index cache delta...");
-                var coldPlanResult = await Task.Run(() =>
+                var coldPlanResult = await RunBackgroundAsync(() =>
                 {
                     SQLiteProjectIndexCache.IncrementalProjectDeltaPlan? plan = null;
                     List<SourceFileMetadata>? unchangedSources = null;
@@ -1052,7 +1089,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                         try
                         {
                             host.StatusStripUpdate($"Updating index cache incrementally ({coldPlanResult.DeltaPlan.DeletedFilePaths.Count:N0} removed file(s))...");
-                            await Task.Run(() => ProjectLoadingService.SaveIncrementalIndexDelta(
+                            await RunBackgroundAsync(() => ProjectLoadingService.SaveIncrementalIndexDelta(
                                 host.SqliteCache,
                                 host.AssetsManager,
                                 folderPath,
@@ -1623,13 +1660,14 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
 
             if (host.AssetsManager.LazyLoading)
             {
-                var lazyResult = await Task.Run(() =>
+                var lazySessionCt = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
+                var lazyResult = await RunBackgroundAsync(() =>
                 {
                     PublishStructureStage(1, "Collecting containers and arena indices");
                     var localContainers = new List<AssetContainerReference>();
                     foreach (var assetsFile in filesListSnapshot)
                     {
-                        host.YieldBackgroundWorkForUserInteraction();
+                        YieldBackgroundWork(host, lazySessionCt);
 
                         foreach (var asset in assetsFile.SnapshotObjects())
                         {
@@ -1648,8 +1686,8 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                     var projectIndex = host.AssetsManager.ProjectIndex;
                     var arena = projectIndex.Arena;
                     _ = projectIndex.DrainPendingIndices();
-                    var (localExportable, localBitset, localTypes) = BuildExportableArenaSnapshot(arena, displayAllChecked, CancellationToken.None);
-                    AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(CancellationToken.None);
+                    var (localExportable, localBitset, localTypes) = BuildExportableArenaSnapshot(arena, displayAllChecked, lazySessionCt);
+                    AvaloniaAdaptiveMemoryBridge.TryEvaluateActivePressure(lazySessionCt);
 
                     PublishStructureStage(4, "Building class structures");
                     List<AssetClassItem> localAssetClassItems;
@@ -1664,7 +1702,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                         var seen = new HashSet<string>(StringComparer.Ordinal);
                         foreach (var assetsFile in filesListSnapshot)
                         {
-                            host.YieldBackgroundWorkForUserInteraction();
+                            YieldBackgroundWork(host, lazySessionCt);
                             ProjectLoadingService.AddSerializedTypesBackground(assetsFile, assetsFile.m_Types, "Native", objectCounts, seen, localAssetClassItems);
                             ProjectLoadingService.AddSerializedTypesBackground(assetsFile, assetsFile.m_RefTypes, "Reference", objectCounts, seen, localAssetClassItems);
                         }
@@ -1743,7 +1781,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
 
                 PublishStructureStage(6, "Saving project metadata");
                 var finalExportableCount = host.ExportableAssetCount;
-                await Task.Run(() => host.SaveCurrentProjectAfterLoad(null, lazyObjCount, finalExportableCount));
+                await RunBackgroundAsync(() => host.SaveCurrentProjectAfterLoad(null, lazyObjCount, finalExportableCount));
                 if (IsStructureAborted()) return;
 
                 if (publishStructureProgress)
@@ -1763,7 +1801,8 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                 return;
             }
 
-            var result = await Task.Run(() =>
+            var eagerLoadCt = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
+            var result = await RunBackgroundAsync(() =>
             {
                 PublishStructureStage(1, "Collecting containers and asset items");
                 string? localProductName = null;
@@ -1806,25 +1845,39 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                 var localAnimationClipTransformBindingsCache = new Dictionary<AnimationClip, HashSet<uint>>();
 
                 PublishStructureStage(3, "Building reference indexes");
-                Parallel.Invoke(
-                    ProjectLoadingService.CreateStructureBuildParallelOptions(),
-                    () => SemanticGraphService.BuildAssetReferenceIndexesBackground(
-                        filesListSnapshot,
-                        localExportableAssets,
-                        out localObjectToAssetItemCache,
-                        out localMeshToMaterialsCache,
-                        out localMeshAssociatedRenderersCache,
-                        out localMeshSourceTypesCache,
-                        out localMaterialMainTextureCache,
-                        out localMaterialPreviewMaterialCache,
-                        out localMaterialTextureSlotsCache,
-                        out localSemanticRelations),
-                    () => SemanticGraphService.BuildAnimationPreviewIndexesBackground(
-                        filesListSnapshot,
-                        out localAnimationClipAvatarCache,
-                        out localAvatarMeshCache,
-                        out localMeshAvatarCache,
-                        out localAnimationClipTransformBindingsCache));
+                var structureParallelOptions = ProjectLoadingService.CreateStructureBuildParallelOptions();
+                GlobalWorkloadCoordinator.Default.RunParallelFor(
+                    0,
+                    2,
+                    BackgroundLoadingWorkload,
+                    branch =>
+                    {
+                        if (branch == 0)
+                        {
+                            SemanticGraphService.BuildAssetReferenceIndexesBackground(
+                                filesListSnapshot,
+                                localExportableAssets,
+                                out localObjectToAssetItemCache,
+                                out localMeshToMaterialsCache,
+                                out localMeshAssociatedRenderersCache,
+                                out localMeshSourceTypesCache,
+                                out localMaterialMainTextureCache,
+                                out localMaterialPreviewMaterialCache,
+                                out localMaterialTextureSlotsCache,
+                                out localSemanticRelations);
+                        }
+                        else
+                        {
+                            SemanticGraphService.BuildAnimationPreviewIndexesBackground(
+                                filesListSnapshot,
+                                out localAnimationClipAvatarCache,
+                                out localAvatarMeshCache,
+                                out localMeshAvatarCache,
+                                out localAnimationClipTransformBindingsCache);
+                        }
+                    },
+                    maxDegreeOfParallelism: structureParallelOptions.MaxDegreeOfParallelism,
+                    cancellationToken: structureParallelOptions.CancellationToken);
 
                 PublishStructureStage(4, "Building class structures");
                 var localAssetClassItems = new List<AssetClassItem>();
@@ -1836,7 +1889,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var assetsFile in filesListSnapshot)
                 {
-                    host.YieldBackgroundWorkForUserInteraction();
+                    YieldBackgroundWork(host, eagerLoadCt);
                     ProjectLoadingService.AddSerializedTypesBackground(assetsFile, assetsFile.m_Types, "Native", objectCounts, seen, localAssetClassItems);
                     ProjectLoadingService.AddSerializedTypesBackground(assetsFile, assetsFile.m_RefTypes, "Reference", objectCounts, seen, localAssetClassItems);
                 }
@@ -1928,9 +1981,9 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
 
             PublishStructureStage(6, "Saving project metadata");
             var eagerExportableCount = host.ExportableAssetCount;
-            await Task.Run(() => host.SaveCurrentProjectAfterLoad(result.ProductName, m_ObjectsCount, eagerExportableCount));
+            await RunBackgroundAsync(() => host.SaveCurrentProjectAfterLoad(result.ProductName, m_ObjectsCount, eagerExportableCount));
             if (IsStructureAborted()) return;
-            await Task.Run(() => ProjectLoadingService.TrySaveSemanticRelations(
+            await RunBackgroundAsync(() => ProjectLoadingService.TrySaveSemanticRelations(
                 host.SqliteCache,
                 GetCurrentCacheFolderPath(host.AppSettings, host.AssetsManager),
                 host.CurrentScanResult,
@@ -2113,7 +2166,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
         try
         {
             host.StatusStripUpdate("Preparing connection build...");
-            var allCandidatePaths = await Task.Run(() => SemanticGraphService.GetLazyConnectionSourcePaths(
+            var allCandidatePaths = await RunBackgroundAsync(() => SemanticGraphService.GetLazyConnectionSourcePaths(
                 host.AssetsManager.ProjectIndex,
                 host.RememberLazyHandleSourcePath,
                 host.ResolveLazyHandleSourcePath));
@@ -2187,14 +2240,14 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
             PublishLazyConnectionProgress(host, folderPath, scanResult, "connecting", 0, sourcePaths.Count, string.Empty, string.Empty);
 
             var signature = host.SqliteCache.GetFolderSignature(scanResult);
-            using var stagingSession = await Task.Run(() => host.SqliteCache.BeginSemanticStagingSession(folderPath, signature));
+            using var stagingSession = await RunBackgroundAsync(() => host.SqliteCache.BeginSemanticStagingSession(folderPath, signature));
             if (IsConnectionAborted())
             {
                 stagingSession.Abort();
                 return;
             }
 
-            var buildResult = await Task.Run(async () => await BuildLazySemanticRelationsForSourcesAsync(
+            var buildResult = await RunBackgroundAsync(_ => BuildLazySemanticRelationsForSourcesAsync(
                 host,
                 sourcePaths,
                 (processedFiles, currentSourcePath) =>
@@ -2259,7 +2312,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
                 return;
             }
 
-            var saved = await Task.Run(() => ProjectLoadingService.TryCommitSemanticStagingSession(
+            var saved = await RunBackgroundAsync(() => ProjectLoadingService.TryCommitSemanticStagingSession(
                 host.SqliteCache,
                 folderPath,
                 scanResult,
@@ -2689,7 +2742,7 @@ internal sealed class ProjectLoadingCoordinator : IDisposable
             canCancel: false);
         try
         {
-            var exportedCount = await Task.Run(() =>
+            var exportedCount = await RunBackgroundAsync(() =>
             {
                 var exportItems = itemsSnapshot.Select(item => (
                     item.UnityVersion,

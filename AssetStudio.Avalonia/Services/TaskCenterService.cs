@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -563,14 +564,36 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         var token = cts.Token;
 
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lane = descriptor.Lane;
+        var priority = descriptor.Priority;
+        var isInteractive = priority == WorkPriority.Interactive;
+        var interactiveHintActive = isInteractive ? 1 : 0;
+        if (isInteractive)
+        {
+            GlobalWorkloadCoordinator.Default.AdjustExternalInteractiveWaiters(1);
+        }
+
+        void ReleaseInteractiveHint()
+        {
+            if (Interlocked.Exchange(ref interactiveHintActive, 0) != 0)
+            {
+                GlobalWorkloadCoordinator.Default.AdjustExternalInteractiveWaiters(-1);
+            }
+        }
+
         var record = CreateRecord(id, sequence, descriptor, now, nowTimestamp, TaskCenterState.Queued, cts);
-        record.CancelQueuedCompletion = () => tcs.TrySetCanceled(token);
+        record.CancelQueuedCompletion = () =>
+        {
+            ReleaseInteractiveHint();
+            tcs.TrySetCanceled(token);
+        };
 
         bool isNotifyOwner;
         lock (_syncRoot)
         {
             if (_disposed)
             {
+                ReleaseInteractiveHint();
                 DisposeQuietly(cts);
                 throw new ObjectDisposedException(nameof(TaskCenterService));
             }
@@ -587,22 +610,23 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 
         if (token.IsCancellationRequested)
         {
+            ReleaseInteractiveHint();
             tcs.TrySetCanceled(token);
             MarkTaskCancelled(id, detail: "Cancelled before execution.");
             return tcs.Task;
         }
 
         var handle = new TaskCenterTaskHandle(this, id, token);
-        var lane = descriptor.Lane;
-        var priority = descriptor.Priority;
+        var globalDescriptor = MapToGlobalDescriptor(lane, priority, "TaskCenter.Queued");
 
         var workItem = new QueuedWorkItem(
             record,
             lane,
             priority,
-            async preAcquiredLease =>
+            async (preAcquiredLease, preAcquiredGlobalLease) =>
             {
                 ConcurrencyLease? laneLease = preAcquiredLease;
+                WorkloadLease? globalLease = preAcquiredGlobalLease;
                 try
                 {
                     if (!TryTransitionQueuedToRunning(record))
@@ -612,14 +636,38 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                     }
 
                     token.ThrowIfCancellationRequested();
-                    if (laneLease == null)
+                    if (isInteractive)
                     {
-                        var tracker = _budgetTracker;
-                        if (tracker != null)
+                        if (laneLease == null)
                         {
-                            laneLease = lane == ConcurrencyLane.Io
-                                ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
-                                : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                            var tracker = _budgetTracker;
+                            if (tracker != null)
+                            {
+                                laneLease = lane == ConcurrencyLane.Io
+                                    ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
+                                    : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                            }
+                        }
+
+                        ReleaseInteractiveHint();
+                    }
+                    else
+                    {
+                        if (globalLease == null && laneLease == null)
+                        {
+                            globalLease = await GlobalWorkloadCoordinator.Default.AcquireLeaseAsync(globalDescriptor, token).ConfigureAwait(false);
+                        }
+
+                        token.ThrowIfCancellationRequested();
+                        if (laneLease == null)
+                        {
+                            var tracker = _budgetTracker;
+                            if (tracker != null)
+                            {
+                                laneLease = lane == ConcurrencyLane.Io
+                                    ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
+                                    : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                            }
                         }
                     }
 
@@ -649,12 +697,15 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 finally
                 {
                     laneLease?.Dispose();
+                    globalLease?.Dispose();
+                    ReleaseInteractiveHint();
                     DispatchAvailableWork();
                 }
             });
 
         if (!TryEnqueueWorkItem(workItem))
         {
+            ReleaseInteractiveHint();
             tcs.TrySetCanceled(token);
             MarkTaskCancelled(id, detail: "Task queue closed.");
         }
@@ -762,10 +813,33 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         }
 
         var handle = new TaskCenterTaskHandle(this, id, token);
+        var isInteractive = descriptor.Priority == WorkPriority.Interactive;
+        var interactiveHintActive = isInteractive ? 1 : 0;
+        var globalDescriptor = MapToGlobalDescriptor(descriptor.Lane, descriptor.Priority, "TaskCenter.Run");
         ConcurrencyLease? laneLease = null;
+        WorkloadLease? globalLease = null;
+
+        void ReleaseInteractiveHint()
+        {
+            if (Interlocked.Exchange(ref interactiveHintActive, 0) != 0)
+            {
+                GlobalWorkloadCoordinator.Default.AdjustExternalInteractiveWaiters(-1);
+            }
+        }
+
+        if (isInteractive)
+        {
+            GlobalWorkloadCoordinator.Default.AdjustExternalInteractiveWaiters(1);
+        }
 
         try
         {
+            token.ThrowIfCancellationRequested();
+            if (!isInteractive)
+            {
+                globalLease = await GlobalWorkloadCoordinator.Default.AcquireLeaseAsync(globalDescriptor, token).ConfigureAwait(false);
+            }
+
             token.ThrowIfCancellationRequested();
             var tracker = _budgetTracker;
             if (tracker != null)
@@ -775,6 +849,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                     : await tracker.AcquireCpuSlotAsync(descriptor.Priority, token).ConfigureAwait(false);
             }
 
+            ReleaseInteractiveHint();
             token.ThrowIfCancellationRequested();
             var result = await work(handle, token).ConfigureAwait(false);
             if (token.IsCancellationRequested)
@@ -799,8 +874,22 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         finally
         {
             laneLease?.Dispose();
+            globalLease?.Dispose();
+            ReleaseInteractiveHint();
             DispatchAvailableWork();
         }
+    }
+
+    private static WorkloadDescriptor MapToGlobalDescriptor(ConcurrencyLane lane, WorkPriority priority, string source)
+    {
+        if (priority == WorkPriority.Interactive)
+        {
+            return new WorkloadDescriptor(WorkloadKind.LatencySensitive, WorkloadPriority.Interactive, Source: source);
+        }
+
+        return lane == ConcurrencyLane.Io
+            ? new WorkloadDescriptor(WorkloadKind.IoBound, WorkloadPriority.Background, Source: source)
+            : new WorkloadDescriptor(WorkloadKind.Background, WorkloadPriority.Background, Source: source);
     }
 
     public Task RunOperationAsync(
@@ -1875,6 +1964,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
     {
         List<CancellationTokenSource> ctsToDispose;
         List<ConcurrencyLease> readyLeasesToDispose;
+        List<WorkloadLease> readyGlobalLeasesToDispose;
         List<Action> cancelQueuedCallbacks;
         List<TaskCompletionSource<ReadyWorkItem?>> idleWaiters;
         Task[]? workers;
@@ -1925,12 +2015,18 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             _interactiveQueue.Clear();
             _batchQueue.Clear();
             readyLeasesToDispose = new List<ConcurrencyLease>(_readyQueue.Count);
+            readyGlobalLeasesToDispose = new List<WorkloadLease>(_readyQueue.Count);
             while (_readyQueue.Count > 0)
             {
                 var ready = _readyQueue.Dequeue();
                 if (ready.LaneLease != null)
                 {
                     readyLeasesToDispose.Add(ready.LaneLease);
+                }
+
+                if (ready.GlobalLease != null)
+                {
+                    readyGlobalLeasesToDispose.Add(ready.GlobalLease);
                 }
             }
 
@@ -1952,6 +2048,11 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         for (var i = 0; i < readyLeasesToDispose.Count; i++)
         {
             readyLeasesToDispose[i].Dispose();
+        }
+
+        for (var i = 0; i < readyGlobalLeasesToDispose.Count; i++)
+        {
+            readyGlobalLeasesToDispose[i].Dispose();
         }
 
         lock (_notifyLock)
@@ -2290,11 +2391,13 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             if (!waiter.TrySetResult(ready))
             {
                 ConcurrencyLease? leaseToDispose = null;
+                WorkloadLease? globalLeaseToDispose = null;
                 lock (_syncRoot)
                 {
                     if (_disposed)
                     {
                         leaseToDispose = ready.LaneLease;
+                        globalLeaseToDispose = ready.GlobalLease;
                     }
                     else
                     {
@@ -2303,6 +2406,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 }
 
                 leaseToDispose?.Dispose();
+                globalLeaseToDispose?.Dispose();
             }
         }
     }
@@ -2397,8 +2501,31 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 || candidate.Record.Cts.IsCancellationRequested)
             {
                 queue.Remove(node);
-                readyItem = new ReadyWorkItem(candidate, laneLease: null);
+                readyItem = new ReadyWorkItem(candidate, laneLease: null, globalLease: null);
                 return true;
+            }
+
+            // Enforce GlobalWorkloadCoordinator -> MemoryBudgetTracker ordering for batch work;
+            // interactive work does not acquire a global coordinator lease.
+            var currentNode = node;
+            WorkloadLease? globalLease = null;
+            if (candidate.Priority == WorkPriority.Batch)
+            {
+                var globalDescriptor = MapToGlobalDescriptor(candidate.Lane, candidate.Priority, "TaskCenter.Queued");
+                try
+                {
+                    if (!GlobalWorkloadCoordinator.Default.TryAcquireLease(globalDescriptor, out globalLease))
+                    {
+                        node = next;
+                        continue;
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    queue.Remove(currentNode);
+                    readyItem = new ReadyWorkItem(candidate, laneLease: null, globalLease: null);
+                    return true;
+                }
             }
 
             ConcurrencyLease? lease = null;
@@ -2411,18 +2538,20 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
             }
             catch (ObjectDisposedException)
             {
-                queue.Remove(node);
-                readyItem = new ReadyWorkItem(candidate, laneLease: null);
+                globalLease?.Dispose();
+                queue.Remove(currentNode);
+                readyItem = new ReadyWorkItem(candidate, laneLease: null, globalLease: null);
                 return true;
             }
 
             if (acquired)
             {
-                queue.Remove(node);
-                readyItem = new ReadyWorkItem(candidate, lease);
+                queue.Remove(currentNode);
+                readyItem = new ReadyWorkItem(candidate, lease, globalLease);
                 return true;
             }
 
+            globalLease?.Dispose();
             node = next;
         }
 
@@ -2430,41 +2559,23 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         return false;
     }
 
-    private bool TryDequeueItemForLaneLocked(ConcurrencyLane lane, out QueuedWorkItem item)
+    private bool TryDequeueItemForLaneAndPriorityLocked(ConcurrencyLane lane, WorkPriority priority, out QueuedWorkItem item)
     {
-        var preferInteractive = _interactiveQueue.Count > 0
-            && (_batchQueue.Count == 0 || _consecutiveInteractiveDequeues < _interactiveBurstFairnessLimit);
-
-        if (preferInteractive)
+        var targetQueue = priority == WorkPriority.Interactive ? _interactiveQueue : _batchQueue;
+        if (TryRemoveFirstLiveForLaneLocked(targetQueue, lane, out item))
         {
-            if (TryRemoveFirstLiveForLaneLocked(_interactiveQueue, lane, out item))
+            if (priority == WorkPriority.Interactive)
             {
                 _consecutiveInteractiveDequeues++;
-                return true;
             }
-
-            if (TryRemoveFirstLiveForLaneLocked(_batchQueue, lane, out item))
+            else
             {
                 _consecutiveInteractiveDequeues = 0;
-                return true;
-            }
-        }
-        else
-        {
-            if (TryRemoveFirstLiveForLaneLocked(_batchQueue, lane, out item))
-            {
-                _consecutiveInteractiveDequeues = 0;
-                return true;
             }
 
-            if (TryRemoveFirstLiveForLaneLocked(_interactiveQueue, lane, out item))
-            {
-                _consecutiveInteractiveDequeues++;
-                return true;
-            }
+            return true;
         }
 
-        item = default;
         return false;
     }
 
@@ -2622,10 +2733,17 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 
     private async Task WatchLaneSlotAsync(PendingWatcher watcher)
     {
+        WorkloadLease? globalLease = null;
         ConcurrencyLease? lease = null;
-        var leaseTransferred = false;
+        var leasesTransferred = false;
         try
         {
+            if (watcher.Priority == WorkPriority.Batch)
+            {
+                var globalDescriptor = MapToGlobalDescriptor(watcher.Lane, watcher.Priority, "TaskCenter.Watcher");
+                globalLease = await GlobalWorkloadCoordinator.Default.AcquireLeaseAsync(globalDescriptor, watcher.Token).ConfigureAwait(false);
+            }
+
             lease = watcher.Lane == ConcurrencyLane.Io
                 ? await watcher.Tracker.AcquireIoSlotAsync(watcher.Priority, watcher.Token).ConfigureAwait(false)
                 : await watcher.Tracker.AcquireCpuSlotAsync(watcher.Priority, watcher.Token).ConfigureAwait(false);
@@ -2639,10 +2757,10 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 if (!_disposed
                     && ReferenceEquals(_budgetTracker, watcher.Tracker)
                     && _idleWorkerWaiters.Count > 0
-                    && TryDequeueItemForLaneLocked(watcher.Lane, out var item))
+                    && TryDequeueItemForLaneAndPriorityLocked(watcher.Lane, watcher.Priority, out var item))
                 {
-                    var ready = new ReadyWorkItem(item, lease);
-                    leaseTransferred = true;
+                    var ready = new ReadyWorkItem(item, lease, globalLease);
+                    leasesTransferred = true;
                     dispatches = new List<(TaskCompletionSource<ReadyWorkItem?>, ReadyWorkItem)>(1)
                     {
                         (_idleWorkerWaiters.Dequeue(), ready)
@@ -2668,9 +2786,10 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         }
         finally
         {
-            if (!leaseTransferred)
+            if (!leasesTransferred)
             {
                 lease?.Dispose();
+                globalLease?.Dispose();
             }
 
             lock (_syncRoot)
@@ -2720,7 +2839,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 
                 try
                 {
-                    await next.Value.Item.ExecuteAsync(next.Value.LaneLease).ConfigureAwait(false);
+                    await next.Value.Item.ExecuteAsync(next.Value.LaneLease, next.Value.GlobalLease).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -3080,7 +3199,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
 
     private readonly struct QueuedWorkItem
     {
-        public QueuedWorkItem(TaskRecord record, ConcurrencyLane lane, WorkPriority priority, Func<ConcurrencyLease?, Task> executeAsync)
+        public QueuedWorkItem(TaskRecord record, ConcurrencyLane lane, WorkPriority priority, Func<ConcurrencyLease?, WorkloadLease?, Task> executeAsync)
         {
             Record = record;
             Lane = lane;
@@ -3091,19 +3210,21 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         public TaskRecord Record { get; }
         public ConcurrencyLane Lane { get; }
         public WorkPriority Priority { get; }
-        public Func<ConcurrencyLease?, Task> ExecuteAsync { get; }
+        public Func<ConcurrencyLease?, WorkloadLease?, Task> ExecuteAsync { get; }
     }
 
     private readonly struct ReadyWorkItem
     {
-        public ReadyWorkItem(QueuedWorkItem item, ConcurrencyLease? laneLease)
+        public ReadyWorkItem(QueuedWorkItem item, ConcurrencyLease? laneLease, WorkloadLease? globalLease)
         {
             Item = item;
             LaneLease = laneLease;
+            GlobalLease = globalLease;
         }
 
         public QueuedWorkItem Item { get; }
         public ConcurrencyLease? LaneLease { get; }
+        public WorkloadLease? GlobalLease { get; }
     }
 
     private readonly struct PendingWatcher

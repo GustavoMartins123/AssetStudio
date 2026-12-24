@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services.Export;
 
@@ -28,12 +29,35 @@ public class ExportProgressTracker : AssetStudio.Modding.ExportProgressTracker
 
 public sealed class ExportCoordinator
 {
+    private static readonly WorkloadDescriptor BackgroundExportWorkload = new(
+        WorkloadKind.Background,
+        WorkloadPriority.Background,
+        Source: "ExportCoordinator");
+
     private readonly AssetExportService _exportService = new();
     private readonly ExportHostContext _host;
     private readonly ExportPreparationService _preparation;
     private readonly ExportPresetCoordinator _presets;
     private readonly ExportValidationCoordinator _validation;
     private readonly AsyncLocal<ExecutionContextToken> _activeExportToken = new();
+    private readonly AsyncLocal<CancellationToken> _activeExportCancellationToken = new();
+
+    private CancellationToken CurrentExportCancellationToken =>
+        _activeExportCancellationToken.Value.CanBeCanceled
+            ? _activeExportCancellationToken.Value
+            : (SessionCancellationTokenProvider?.Invoke() ?? CancellationToken.None);
+
+    private IDisposable PushActiveExportCancellationToken(CancellationToken token)
+    {
+        var previous = _activeExportCancellationToken.Value;
+        _activeExportCancellationToken.Value = token;
+        return new ExportCancellationTokenScope(_activeExportCancellationToken, previous);
+    }
+
+    private sealed class ExportCancellationTokenScope(AsyncLocal<CancellationToken> slot, CancellationToken previous) : IDisposable
+    {
+        public void Dispose() => slot.Value = previous;
+    }
 
     internal ExportCoordinator(
         ExportHostContext host,
@@ -292,20 +316,24 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 try
                 {
-                    using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
-                        ResourceAccessCoordinator.ExportFileKey(filename),
-                        cancellationToken).ConfigureAwait(false);
-                    var exportedCount = ExportPreparationService.WriteArenaAssetsXml(arena, arenaIndices, filename, cancellationToken);
-                    var status = _validation.FormatXmlExportSummary(exportedCount);
-                    if (manageVmState) exportState.CompleteForGeneration(vmGeneration, exportedCount, statusText: status);
-                    opScope?.Complete(status);
-                    _host.StatusUpdate(status);
-                    if (exportOptions.OpenAfterExport)
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        OpenFolder(savePath!);
-                    }
+                        using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
+                            ResourceAccessCoordinator.ExportFileKey(filename),
+                            ct).ConfigureAwait(false);
+                        var exportedCount = ExportPreparationService.WriteArenaAssetsXml(arena, arenaIndices, filename, ct);
+                        var status = _validation.FormatXmlExportSummary(exportedCount);
+                        if (manageVmState) exportState.CompleteForGeneration(vmGeneration, exportedCount, statusText: status);
+                        opScope?.Complete(status);
+                        _host.StatusUpdate(status);
+                        if (exportOptions.OpenAfterExport)
+                        {
+                            OpenFolder(savePath!);
+                        }
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -399,6 +427,7 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 var toExport = ExportPreparationService.MaterializeArenaItemsForExport(arena, arenaIndices, mode);
                 if (toExport.Count == 0)
                 {
@@ -521,31 +550,35 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(effectiveToken);
                 try
                 {
-                    using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
-                        ResourceAccessCoordinator.ExportFileKey(errorReportPath!),
-                        effectiveToken).ConfigureAwait(false);
-                    using (var writer = new StreamWriter(errorReportPath!, false, Encoding.UTF8))
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        writer.WriteLine("AssetStudio error report");
-                        writer.WriteLine($"Created at: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-                        writer.WriteLine();
-
-                        writer.WriteLine($"Logged errors ({loadErrors.Length})");
-                        writer.WriteLine(new string('=', 80));
-                        for (int i = 0; i < loadErrors.Length; i++)
+                        using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
+                            ResourceAccessCoordinator.ExportFileKey(errorReportPath!),
+                            ct).ConfigureAwait(false);
+                        using (var writer = new StreamWriter(errorReportPath!, false, Encoding.UTF8))
                         {
-                            effectiveToken.ThrowIfCancellationRequested();
-                            writer.WriteLine($"[{i + 1}]");
-                            writer.WriteLine(loadErrors[i]);
+                            writer.WriteLine("AssetStudio error report");
+                            writer.WriteLine($"Created at: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
                             writer.WriteLine();
-                        }
-                    }
 
-                    var status = _validation.FormatErrorLogSavedStatus(errorReportPath!);
-                    opScope?.Complete(status);
-                    _host.DispatchToUi(() => _host.StatusUpdate(status));
+                            writer.WriteLine($"Logged errors ({loadErrors.Length})");
+                            writer.WriteLine(new string('=', 80));
+                            for (int i = 0; i < loadErrors.Length; i++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                writer.WriteLine($"[{i + 1}]");
+                                writer.WriteLine(loadErrors[i]);
+                                writer.WriteLine();
+                            }
+                        }
+
+                        var status = _validation.FormatErrorLogSavedStatus(errorReportPath!);
+                        opScope?.Complete(status);
+                        _host.DispatchToUi(() => _host.StatusUpdate(status));
+                    }, effectiveToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
                 {
@@ -622,20 +655,24 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 try
                 {
-                    using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
-                        ResourceAccessCoordinator.ExportFileKey(filename),
-                        cancellationToken).ConfigureAwait(false);
-                    var exportedCount = AssetExportService.WriteAssetsXml(toExport, filename, cancellationToken);
-                    var status = _validation.FormatXmlExportSummary(exportedCount);
-                    if (manageVmState) exportState.CompleteForGeneration(vmGeneration, exportedCount, statusText: status);
-                    opScope?.Complete(status);
-                    _host.StatusUpdate(status);
-                    if (exportOptions.OpenAfterExport)
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        OpenFolder(savePath!);
-                    }
+                        using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
+                            ResourceAccessCoordinator.ExportFileKey(filename),
+                            ct).ConfigureAwait(false);
+                        var exportedCount = AssetExportService.WriteAssetsXml(toExport, filename, ct);
+                        var status = _validation.FormatXmlExportSummary(exportedCount);
+                        if (manageVmState) exportState.CompleteForGeneration(vmGeneration, exportedCount, statusText: status);
+                        opScope?.Complete(status);
+                        _host.StatusUpdate(status);
+                        if (exportOptions.OpenAfterExport)
+                        {
+                            OpenFolder(savePath!);
+                        }
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -771,6 +808,7 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: savePath, orderedToExport, out var allSourceFilesLocked);
                 using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
                     .ConfigureAwait(false);
@@ -952,37 +990,41 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 try
                 {
-                    var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: exportPath, selectedAssets, out _);
-                    using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
-                        .ConfigureAwait(false);
-                    using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
-                    try
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        var trackItem = initialResolution.PrimaryModelAsset ?? initialResolution.SelectedClipAssets.FirstOrDefault();
-                        if (trackItem != null)
+                        var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: exportPath, selectedAssets, out _);
+                        using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, ct)
+                            .ConfigureAwait(false);
+                        using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
+                        try
                         {
-                            _validation.WriteCurrentExportMarker(currentExportPath, trackItem, 1, 1);
-                        }
+                            var trackItem = initialResolution.PrimaryModelAsset ?? initialResolution.SelectedClipAssets.FirstOrDefault();
+                            if (trackItem != null)
+                            {
+                                _validation.WriteCurrentExportMarker(currentExportPath, trackItem, 1, 1);
+                            }
 
-                        success = ExportSelectionWithAnimationClipsCore(
-                            selectedAssets,
-                            exportPath,
-                            exportOptions,
-                            ReportStage,
-                            out exportedPrimaryFile,
-                            out var errorMsg,
-                            exportedFiles);
-                        if (!success && !string.IsNullOrWhiteSpace(errorMsg))
-                        {
-                            exportErrors.Add(errorMsg);
+                            success = ExportSelectionWithAnimationClipsCore(
+                                selectedAssets,
+                                exportPath,
+                                exportOptions,
+                                ReportStage,
+                                out exportedPrimaryFile,
+                                out var errorMsg,
+                                exportedFiles);
+                            if (!success && !string.IsNullOrWhiteSpace(errorMsg))
+                            {
+                                exportErrors.Add(errorMsg);
+                            }
                         }
-                    }
-                    finally
-                    {
-                        _validation.ClearCurrentExport(exportPath);
-                    }
+                        finally
+                        {
+                            _validation.ClearCurrentExport(exportPath);
+                        }
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -1322,7 +1364,7 @@ public sealed class ExportCoordinator
                 if (resolvedCandidate != null)
                 {
                     var groupMeshes = resolvedCandidate.IsModelGroup
-                        ? _host.ResolveModelGroupMeshesForPreview(resolvedCandidate, CancellationToken.None)
+                        ? _host.ResolveModelGroupMeshesForPreview(resolvedCandidate, CurrentExportCancellationToken)
                         : resolvedCandidate.ModelGroupMeshes;
                     var groupTransforms = resolvedCandidate.IsModelGroup
                         ? _host.ResolveModelGroupTransformsForPreview(resolvedCandidate, groupMeshes.Count)
@@ -1661,60 +1703,64 @@ public sealed class ExportCoordinator
 
         await Task.Run(async () =>
         {
+            using var ctScope = PushActiveExportCancellationToken(ctsToken);
             var markerWritten = false;
             try
             {
-                using var resourceLease = await ResourceAccessCoordinator.Shared.AcquireManyAsync(
-                    resourceLocks,
-                    ctsToken).ConfigureAwait(false);
-                using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(
-                    resourceLocks.Select(static l => l.Key));
-                ctsToken.ThrowIfCancellationRequested();
-
-                using var exportMemoryScope = _host.BeginSceneExportMemoryScope();
-                using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
-                using var textureResolverScope = ModelConverter.PushTextureResolver(_preparation.ResolveTextureForModelConverter);
-                using var compositeBakerScope = _preparation.PushCompositeAlbedoBakerScope(ctsToken);
-
-                _validation.WriteMergedModelCurrentExportMarker(exportFolder, exportFile!, gameObjects.Count);
-                markerWritten = true;
-
-                var seedFiles = _preparation.CollectSeedFilesAndLinkComponents(gameObjects);
-                var resolverHandle = _host.CreateSceneExportResolverHandle();
-                try
+                await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                 {
-                    using var convert = clips != null
-                        ? (gameObjects.Count == 1
-                            ? _preparation.CreateModelConverter(
-                                gameObjects[0],
-                                clips,
-                                meshResolver: resolverHandle.ResolveMesh,
-                                materialResolver: resolverHandle.ResolveMaterial)
-                            : _preparation.CreateModelConverter(
+                    using var resourceLease = await ResourceAccessCoordinator.Shared.AcquireManyAsync(
+                        resourceLocks,
+                        ct).ConfigureAwait(false);
+                    using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(
+                        resourceLocks.Select(static l => l.Key));
+                    ct.ThrowIfCancellationRequested();
+
+                    using var exportMemoryScope = _host.BeginSceneExportMemoryScope();
+                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                    using var textureResolverScope = ModelConverter.PushTextureResolver(_preparation.ResolveTextureForModelConverter);
+                    using var compositeBakerScope = _preparation.PushCompositeAlbedoBakerScope(ct);
+
+                    _validation.WriteMergedModelCurrentExportMarker(exportFolder, exportFile!, gameObjects.Count);
+                    markerWritten = true;
+
+                    var seedFiles = _preparation.CollectSeedFilesAndLinkComponents(gameObjects);
+                    var resolverHandle = _host.CreateSceneExportResolverHandle();
+                    try
+                    {
+                        using var convert = clips != null
+                            ? (gameObjects.Count == 1
+                                ? _preparation.CreateModelConverter(
+                                    gameObjects[0],
+                                    clips,
+                                    meshResolver: resolverHandle.ResolveMesh,
+                                    materialResolver: resolverHandle.ResolveMaterial)
+                                : _preparation.CreateModelConverter(
+                                    Path.GetFileNameWithoutExtension(exportFile!),
+                                    gameObjects,
+                                    clips,
+                                    meshResolver: resolverHandle.ResolveMesh,
+                                    materialResolver: resolverHandle.ResolveMaterial))
+                            : _preparation.BuildMergedObjectsSceneModelConverter(
                                 Path.GetFileNameWithoutExtension(exportFile!),
                                 gameObjects,
-                                clips,
-                                meshResolver: resolverHandle.ResolveMesh,
-                                materialResolver: resolverHandle.ResolveMaterial))
-                        : _preparation.BuildMergedObjectsSceneModelConverter(
-                            Path.GetFileNameWithoutExtension(exportFile!),
-                            gameObjects,
-                            resolverHandle.ResolveMesh,
-                            resolverHandle.ResolveMaterial,
-                            ctsToken);
-                    ctsToken.ThrowIfCancellationRequested();
-                    SceneGlbExporter.ReleaseProcessedSceneMeshes(gameObjects, seedFiles);
-                    resolverHandle.Clear();
-                    SkiaSharp.SKGraphics.PurgeAllCaches();
-                    ExportFbx(convert, exportFile!);
-                    success = true;
-                }
-                finally
-                {
-                    resolverHandle.Clear();
-                    exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
-                    SkiaSharp.SKGraphics.PurgeAllCaches();
-                }
+                                resolverHandle.ResolveMesh,
+                                resolverHandle.ResolveMaterial,
+                                ct);
+                        ct.ThrowIfCancellationRequested();
+                        SceneGlbExporter.ReleaseProcessedSceneMeshes(gameObjects, seedFiles);
+                        resolverHandle.Clear();
+                        SkiaSharp.SKGraphics.PurgeAllCaches();
+                        ExportFbx(convert, exportFile!);
+                        success = true;
+                    }
+                    finally
+                    {
+                        resolverHandle.Clear();
+                        exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
+                        SkiaSharp.SKGraphics.PurgeAllCaches();
+                    }
+                }, ctsToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ctsToken.IsCancellationRequested)
             {
@@ -1843,6 +1889,7 @@ public sealed class ExportCoordinator
         {
             summary = await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 using var dirLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
                     ResourceAccessCoordinator.ExportDirectoryKey(exportRoot),
                     cancellationToken).ConfigureAwait(false);
@@ -2031,34 +2078,38 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 try
                 {
-                    var lockKeys = BuildExportResourceLocks(exportFile!, outputDirectoryPath: null, previewSourceAssets, out _, previewSourceFiles);
-                    using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
-                        .ConfigureAwait(false);
-                    using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
-                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
-                    using var textureResolverScope = ModelConverter.PushTextureResolver(_preparation.ResolveTextureForModelConverter);
-                    using var compositeBakerScope = _preparation.PushCompositeAlbedoBakerScope(cancellationToken);
-
-                    if (target.SelectedAsset != null && target.SelectedAsset.Asset == null)
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        ReportStage(10, $"Loading asset data for {target.SuggestedBaseName}...");
-                        _host.EnsureLazyAssetsLoadedForExport(new List<AssetItem> { target.SelectedAsset });
-                    }
+                        var lockKeys = BuildExportResourceLocks(exportFile!, outputDirectoryPath: null, previewSourceAssets, out _, previewSourceFiles);
+                        using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, ct)
+                            .ConfigureAwait(false);
+                        using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
+                        using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                        using var textureResolverScope = ModelConverter.PushTextureResolver(_preparation.ResolveTextureForModelConverter);
+                        using var compositeBakerScope = _preparation.PushCompositeAlbedoBakerScope(ct);
 
-                    AnimationClip[]? clipArg = target.AnimationClip != null
-                        ? new[] { target.AnimationClip }
-                        : (!exportOptions.ExportAnimations ? Array.Empty<AnimationClip>() : null);
+                        if (target.SelectedAsset != null && target.SelectedAsset.Asset == null)
+                        {
+                            ReportStage(10, $"Loading asset data for {target.SuggestedBaseName}...");
+                            _host.EnsureLazyAssetsLoadedForExport(new List<AssetItem> { target.SelectedAsset });
+                        }
 
-                    success = ExportPreviewModelTargetCore(
-                        target,
-                        clipArg,
-                        preferFullModelGroup,
-                        exportFile!,
-                        out actualExportFile,
-                        ReportStage,
-                        exportOptions);
+                        AnimationClip[]? clipArg = target.AnimationClip != null
+                            ? new[] { target.AnimationClip }
+                            : (!exportOptions.ExportAnimations ? Array.Empty<AnimationClip>() : null);
+
+                        success = ExportPreviewModelTargetCore(
+                            target,
+                            clipArg,
+                            preferFullModelGroup,
+                            exportFile!,
+                            out actualExportFile,
+                            ReportStage,
+                            exportOptions);
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -2318,38 +2369,42 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 try
                 {
-                    var lockKeys = BuildExportResourceLocks(outputFilePath, outputDirPath, batchSourceAssets, out _, batchSourceFiles);
-                    using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
-                        .ConfigureAwait(false);
-                    using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
-                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
-                    using var textureResolverScope = ModelConverter.PushTextureResolver(_preparation.ResolveTextureForModelConverter);
-                    using var compositeBakerScope = _preparation.PushCompositeAlbedoBakerScope(cancellationToken);
-
-                    if (target.SelectedAsset != null && target.SelectedAsset.Asset == null)
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        ReportStage(8, $"Loading asset data for {target.SuggestedBaseName}...");
-                        _host.EnsureLazyAssetsLoadedForExport(new List<AssetItem> { target.SelectedAsset });
-                    }
+                        var lockKeys = BuildExportResourceLocks(outputFilePath, outputDirPath, batchSourceAssets, out _, batchSourceFiles);
+                        using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, ct)
+                            .ConfigureAwait(false);
+                        using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
+                        using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                        using var textureResolverScope = ModelConverter.PushTextureResolver(_preparation.ResolveTextureForModelConverter);
+                        using var compositeBakerScope = _preparation.PushCompositeAlbedoBakerScope(ct);
 
-                    var resolvedClips = MaterializeSelectedBatchAnimationClips(result.SelectedClips, ReportStage);
-                    if (resolvedClips.Length == 0)
-                    {
-                        errorMessage = "None of the selected AnimationClips could be loaded.";
-                        return;
-                    }
+                        if (target.SelectedAsset != null && target.SelectedAsset.Asset == null)
+                        {
+                            ReportStage(8, $"Loading asset data for {target.SuggestedBaseName}...");
+                            _host.EnsureLazyAssetsLoadedForExport(new List<AssetItem> { target.SelectedAsset });
+                        }
 
-                    success = ExportPreviewModelTargetCore(
-                        target,
-                        resolvedClips,
-                        preferFullModelGroup,
-                        exportFile,
-                        out actualExportFile,
-                        ReportStage,
-                        effectiveOptions,
-                        exportedFiles);
+                        var resolvedClips = MaterializeSelectedBatchAnimationClips(result.SelectedClips, ReportStage);
+                        if (resolvedClips.Length == 0)
+                        {
+                            errorMessage = "None of the selected AnimationClips could be loaded.";
+                            return;
+                        }
+
+                        success = ExportPreviewModelTargetCore(
+                            target,
+                            resolvedClips,
+                            preferFullModelGroup,
+                            exportFile,
+                            out actualExportFile,
+                            ReportStage,
+                            effectiveOptions,
+                            exportedFiles);
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -3057,7 +3112,7 @@ public sealed class ExportCoordinator
             {
                 if (assetsManager.LazyLoading && mesh.assetsFile != null)
                 {
-                    _host.EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile, CancellationToken.None);
+                    _host.EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile, CurrentExportCancellationToken);
                 }
                 renderer = _host.FindSkinnedRendererForAvatarMesh(avatar, mesh)
                     ?? _preparation.TryFindRendererForMeshFromSemanticCache(mesh)
@@ -3065,7 +3120,7 @@ public sealed class ExportCoordinator
             }
             if (assetsManager.LazyLoading)
             {
-                _host.EnsureLocalHierarchyObjectsLoadedForFile(renderer?.assetsFile ?? mesh.assetsFile, CancellationToken.None);
+                _host.EnsureLocalHierarchyObjectsLoadedForFile(renderer?.assetsFile ?? mesh.assetsFile, CurrentExportCancellationToken);
             }
 
             var materials = _preparation.ResolveExportMaterialsForPart(mesh, renderer, visitedMaterials, visitedTextures, part.RendererAssetId);
@@ -3170,14 +3225,14 @@ public sealed class ExportCoordinator
         {
             if (assetsManager.LazyLoading && mesh.assetsFile != null)
             {
-                _host.EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile, CancellationToken.None);
+                _host.EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile, CurrentExportCancellationToken);
             }
             renderer = _preparation.FindSingleRendererForMeshForExport(mesh);
         }
 
         if (assetsManager.LazyLoading)
         {
-            _host.EnsureLocalHierarchyObjectsLoadedForFile(renderer?.assetsFile ?? mesh.assetsFile, CancellationToken.None);
+            _host.EnsureLocalHierarchyObjectsLoadedForFile(renderer?.assetsFile ?? mesh.assetsFile, CurrentExportCancellationToken);
         }
 
         if (avatar == null)
@@ -3386,84 +3441,88 @@ public sealed class ExportCoordinator
         {
             await Task.Run(async () =>
             {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
                 try
                 {
-                    var lockKeys = BuildExportResourceLocks(exportFile, outputDirectoryPath: null, selectedAssets, out _);
-                    using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
-                        .ConfigureAwait(false);
-                    using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
-
-                    _host.EnsureLazyAssetsLoadedForExport(selectedAssets);
-                    var resolvedClips = clips
-                        .Select(static x => x.Asset as AnimationClip)
-                        .Where(static x => x != null)
-                        .Cast<AnimationClip>()
-                        .ToArray();
-                    var clipArg = resolvedClips.Length > 0 ? resolvedClips : null;
-
-                    switch (primaryAsset.Asset)
+                    await GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, async ct =>
                     {
-                        case Mesh mesh:
-                            if (_preparation.TryFindModelGroupForMesh(mesh, out var meshGroup, out var meshGroupParts)
-                                && meshGroup != null
-                                && meshGroupParts.Count > 0)
-                            {
-                                success = ExportModelGroupFbx(meshGroup, meshGroupParts, exportFile!, clipArg);
-                            }
-                            else if (_preparation.TryBuildEagerModelGroupForMesh(mesh, out var eagerName, out var eagerRoot, out var eagerMeshes, out var eagerRenderers, out var eagerAvatar))
-                            {
-                                success = ExportModelGroupFbx(eagerName, eagerRoot, eagerMeshes, eagerRenderers, eagerAvatar, clipArg, exportFile!);
-                            }
-                            else if (primaryAsset.TreeNode?.GameObject != null)
-                            {
-                                var animator = ExportPreparationService.FindAnimatorForModelExport(primaryAsset);
-                                using var convert = animator != null
-                                    ? new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg)
-                                    : new ModelConverter(primaryAsset.TreeNode.GameObject, exportOptions.ConvertTextureFormat, clipArg);
-                                if (convert.MeshList.Count > 0)
-                                {
-                                    ExportFbx(convert, exportFile!);
-                                    success = true;
-                                }
-                            }
-                            else
-                            {
-                                var fallbackAvatar = _host.FindBestAvatarForMesh(mesh);
-                                success = ExportPreviewSingleMeshCore(mesh, fallbackAvatar, clipArg, exportFile!, out _);
-                            }
-                            break;
+                        var lockKeys = BuildExportResourceLocks(exportFile, outputDirectoryPath: null, selectedAssets, out _);
+                        using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, ct)
+                            .ConfigureAwait(false);
+                        using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
 
-                        case Avatar avatar:
-                            if (_preparation.TryFindModelGroupForAvatar(avatar, out var avatarGroup, out var avatarGroupParts)
-                                && avatarGroup != null
-                                && avatarGroupParts.Count > 0)
-                            {
-                                success = ExportModelGroupFbx(avatarGroup, avatarGroupParts, exportFile!, clipArg);
-                            }
-                            else if (_preparation.TryBuildEagerModelGroupForAvatar(avatar, out var eagerAvatarName, out var eagerAvatarRoot, out var eagerAvatarMeshes, out var eagerAvatarRenderers))
-                            {
-                                success = ExportModelGroupFbx(eagerAvatarName, eagerAvatarRoot, eagerAvatarMeshes, eagerAvatarRenderers, avatar, clipArg, exportFile!);
-                            }
-                            break;
+                        _host.EnsureLazyAssetsLoadedForExport(selectedAssets);
+                        var resolvedClips = clips
+                            .Select(static x => x.Asset as AnimationClip)
+                            .Where(static x => x != null)
+                            .Cast<AnimationClip>()
+                            .ToArray();
+                        var clipArg = resolvedClips.Length > 0 ? resolvedClips : null;
 
-                        case Animator animator:
-                            if (_preparation.TryFindModelGroupForAnimator(animator, out var animGroup, out var animGroupParts)
-                                && animGroup != null
-                                && animGroupParts.Count > 0)
-                            {
-                                success = ExportModelGroupFbx(animGroup, animGroupParts, exportFile!, clipArg);
-                            }
-                            else
-                            {
-                                using var convert = new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg);
-                                if (convert.MeshList.Count > 0)
+                        switch (primaryAsset.Asset)
+                        {
+                            case Mesh mesh:
+                                if (_preparation.TryFindModelGroupForMesh(mesh, out var meshGroup, out var meshGroupParts)
+                                    && meshGroup != null
+                                    && meshGroupParts.Count > 0)
                                 {
-                                    ExportFbx(convert, exportFile!);
-                                    success = true;
+                                    success = ExportModelGroupFbx(meshGroup, meshGroupParts, exportFile!, clipArg);
                                 }
-                            }
-                            break;
-                    }
+                                else if (_preparation.TryBuildEagerModelGroupForMesh(mesh, out var eagerName, out var eagerRoot, out var eagerMeshes, out var eagerRenderers, out var eagerAvatar))
+                                {
+                                    success = ExportModelGroupFbx(eagerName, eagerRoot, eagerMeshes, eagerRenderers, eagerAvatar, clipArg, exportFile!);
+                                }
+                                else if (primaryAsset.TreeNode?.GameObject != null)
+                                {
+                                    var animator = ExportPreparationService.FindAnimatorForModelExport(primaryAsset);
+                                    using var convert = animator != null
+                                        ? new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg)
+                                        : new ModelConverter(primaryAsset.TreeNode.GameObject, exportOptions.ConvertTextureFormat, clipArg);
+                                    if (convert.MeshList.Count > 0)
+                                    {
+                                        ExportFbx(convert, exportFile!);
+                                        success = true;
+                                    }
+                                }
+                                else
+                                {
+                                    var fallbackAvatar = _host.FindBestAvatarForMesh(mesh);
+                                    success = ExportPreviewSingleMeshCore(mesh, fallbackAvatar, clipArg, exportFile!, out _);
+                                }
+                                break;
+
+                            case Avatar avatar:
+                                if (_preparation.TryFindModelGroupForAvatar(avatar, out var avatarGroup, out var avatarGroupParts)
+                                    && avatarGroup != null
+                                    && avatarGroupParts.Count > 0)
+                                {
+                                    success = ExportModelGroupFbx(avatarGroup, avatarGroupParts, exportFile!, clipArg);
+                                }
+                                else if (_preparation.TryBuildEagerModelGroupForAvatar(avatar, out var eagerAvatarName, out var eagerAvatarRoot, out var eagerAvatarMeshes, out var eagerAvatarRenderers))
+                                {
+                                    success = ExportModelGroupFbx(eagerAvatarName, eagerAvatarRoot, eagerAvatarMeshes, eagerAvatarRenderers, avatar, clipArg, exportFile!);
+                                }
+                                break;
+
+                            case Animator animator:
+                                if (_preparation.TryFindModelGroupForAnimator(animator, out var animGroup, out var animGroupParts)
+                                    && animGroup != null
+                                    && animGroupParts.Count > 0)
+                                {
+                                    success = ExportModelGroupFbx(animGroup, animGroupParts, exportFile!, clipArg);
+                                }
+                                else
+                                {
+                                    using var convert = new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg);
+                                    if (convert.MeshList.Count > 0)
+                                    {
+                                        ExportFbx(convert, exportFile!);
+                                        success = true;
+                                    }
+                                }
+                                break;
+                        }
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -3681,7 +3740,12 @@ public sealed class ExportCoordinator
         _host.StatusUpdate(title);
         try
         {
-            await Task.Run(() => write(folder!, token), token);
+            await Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(BackgroundExportWorkload, ct =>
+            {
+                using var ctScope = PushActiveExportCancellationToken(ct);
+                write(folder!, ct);
+                return Task.CompletedTask;
+            }, token), token);
             var status = $"Exported to {folder}";
             exportState.Complete(1, statusText: status);
             _host.StatusUpdate(status);
@@ -3735,7 +3799,11 @@ public sealed class ExportCoordinator
         _host.StatusUpdate("Extracting files...");
         try
         {
-            var extractedCount = await Task.Run(() => ExtractFiles(filePaths, savePath!, cancellationToken));
+            var extractedCount = await Task.Run(() =>
+            {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
+                return ExtractFiles(filePaths, savePath!, cancellationToken);
+            }, cancellationToken);
             var status = _validation.FormatExtractionSummary(extractedCount);
             exportState.Complete(extractedCount, statusText: status);
             _host.StatusUpdate(status);
@@ -3788,7 +3856,11 @@ public sealed class ExportCoordinator
         _host.StatusUpdate("Extracting folder...");
         try
         {
-            var extractedCount = await Task.Run(() => ExtractFolder(sourcePath!, savePath!, cancellationToken));
+            var extractedCount = await Task.Run(() =>
+            {
+                using var ctScope = PushActiveExportCancellationToken(cancellationToken);
+                return ExtractFolder(sourcePath!, savePath!, cancellationToken);
+            }, cancellationToken);
             var status = _validation.FormatExtractionSummary(extractedCount);
             exportState.Complete(extractedCount, statusText: status);
             _host.StatusUpdate(status);

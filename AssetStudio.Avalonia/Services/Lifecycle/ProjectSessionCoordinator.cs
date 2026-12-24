@@ -538,6 +538,12 @@ public sealed class ProjectSessionCoordinator
     public void YieldBackgroundWorkForUserInteraction(
         bool isLazyLoading,
         Func<int> getForegroundLazyLoadCount)
+        => YieldBackgroundWorkForUserInteraction(isLazyLoading, getForegroundLazyLoadCount, CancellationToken.None);
+
+    public void YieldBackgroundWorkForUserInteraction(
+        bool isLazyLoading,
+        Func<int> getForegroundLazyLoadCount,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(getForegroundLazyLoadCount);
 
@@ -546,9 +552,16 @@ public sealed class ProjectSessionCoordinator
             return;
         }
 
-        while (ShouldPauseBackgroundWork(getForegroundLazyLoadCount()))
+        while (!cancellationToken.IsCancellationRequested && ShouldPauseBackgroundWork(getForegroundLazyLoadCount()))
         {
-            Thread.Sleep(DefaultUserInteractionYieldDelayMilliseconds);
+            try
+            {
+                Task.Delay(DefaultUserInteractionYieldDelayMilliseconds, cancellationToken).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
         }
     }
 }

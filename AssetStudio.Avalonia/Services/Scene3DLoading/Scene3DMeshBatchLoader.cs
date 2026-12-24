@@ -5,6 +5,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
@@ -311,10 +312,14 @@ internal sealed class Scene3DMeshBatchLoader
             int sharedGroupCount = 0;
             int sharedSliceCount = 0;
 
-            int effectiveParallelism = maxDegreeOfParallelism > 0
+            int requestedParallelism = maxDegreeOfParallelism > 0
                 ? maxDegreeOfParallelism
                 : Math.Clamp(Environment.ProcessorCount, 1, 8);
-            effectiveParallelism = Math.Min(effectiveParallelism, Math.Max(1, workGroups.Count));
+            requestedParallelism = Math.Min(requestedParallelism, Math.Max(1, workGroups.Count));
+            int effectiveParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.CpuBound,
+                WorkloadPriority.Normal,
+                requestedParallelism);
 
             if (effectiveParallelism <= 1)
             {

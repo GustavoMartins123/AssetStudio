@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using AssetStudio.Scheduling;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -65,14 +66,22 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ArgumentNullException.ThrowIfNull(recordWorker);
         int workers = Math.Max(1, workerCount);
         var recorders = GetRecorders(workers);
+        int dop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.GpuBound,
+            WorkloadPriority.High,
+            workers);
 
-        System.Threading.Tasks.Parallel.For(0, workers, i =>
-        {
-            var lane = recorders[i];
-            lane.Begin(renderPass, framebuffer);
-            recordWorker(i, lane.Command);
-            lane.End();
-        });
+        System.Threading.Tasks.Parallel.For(
+            0,
+            workers,
+            new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = dop },
+            i =>
+            {
+                var lane = recorders[i];
+                lane.Begin(renderPass, framebuffer);
+                recordWorker(i, lane.Command);
+                lane.End();
+            });
 
         nint* commands = stackalloc nint[workers];
         for (int i = 0; i < workers; i++)
@@ -764,19 +773,27 @@ internal sealed unsafe partial class VulkanPreviewDevice
         ulong renderPass, ulong framebuffer, int count, ulong indirectBuffer, ulong indirectOffset)
     {
         var recorders = GetRecorders(workers);
+        int dop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.GpuBound,
+            WorkloadPriority.High,
+            workers);
         // Each pool has one writer. Replay in slice order even when workers finish out of order.
-        System.Threading.Tasks.Parallel.For(0, workers, i =>
-        {
-            int first = (int)((long)count * i / workers);
-            int end = (int)((long)count * (i + 1) / workers);
-            var lane = recorders[i];
-            lane.Begin(renderPass, framebuffer);
-            RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSetCount,
-                dynamicOffsets, dynamicOffsetCount, true, true,
-                end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0,
-                individual: true, useShadowState: false);
-            lane.End();
-        });
+        System.Threading.Tasks.Parallel.For(
+            0,
+            workers,
+            new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = dop },
+            i =>
+            {
+                int first = (int)((long)count * i / workers);
+                int end = (int)((long)count * (i + 1) / workers);
+                var lane = recorders[i];
+                lane.Begin(renderPass, framebuffer);
+                RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSetCount,
+                    dynamicOffsets, dynamicOffsetCount, true, true,
+                    end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0,
+                    individual: true, useShadowState: false);
+                lane.End();
+            });
         nint* commands = stackalloc nint[workers];
         for (int i = 0; i < workers; i++) commands[i] = recorders[i].Command;
         _dev.CmdExecuteCommands(primary, (uint)workers, commands);

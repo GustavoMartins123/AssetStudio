@@ -18,6 +18,7 @@ using AssetStudio.Indexing;
 using AssetStudio.Modding;
 using AssetStudio.Models;
 using AssetStudio.ProjectStorage;
+using AssetStudio.Scheduling;
 using AssetStudio.Scripting;
 using SkiaSharp;
 
@@ -108,6 +109,16 @@ internal sealed class StructuredAssetPreviewHostCallbacks
 
 public sealed class StructuredAssetPreviewCoordinator : IDisposable
 {
+    private static readonly WorkloadDescriptor InteractivePreviewWorkload = new(
+        WorkloadKind.LatencySensitive,
+        WorkloadPriority.Interactive,
+        Source: "StructuredAssetPreview");
+
+    private static Task<T> RunInteractiveAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken token) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(InteractivePreviewWorkload, work, token), token);
+
+    private static Task<T> RunInteractiveAsync<T>(Func<T> work, CancellationToken token) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(InteractivePreviewWorkload, _ => Task.FromResult(work()), token), token);
     private readonly StructuredAssetPreviewHostCallbacks _host;
     private readonly ScriptViewerService _scriptViewerService = new();
     private readonly AssemblyExplorerService _assemblyExplorerService = new();
@@ -275,9 +286,9 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
         var scanSnapshot = _host.GetCurrentScanResult();
         var cacheFolder = _host.GetCurrentCacheFolderPath();
 
-        return Task.Run(async () =>
+        return RunInteractiveAsync(async ct =>
         {
-            token.ThrowIfCancellationRequested();
+            ct.ThrowIfCancellationRequested();
             var (fallbackTypeTree, fallbackSourceFile) = ScriptDecompilerPreviewHelper.TryResolveTypeTreeForScriptBackground(
                 _host.GetAssetsManager(),
                 _host.GetSqliteCache(),
@@ -289,7 +300,7 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
                 scanSnapshot,
                 cacheFolder,
                 _host.EnsureLazyAssetReadyForPreview,
-                token);
+                ct);
             var lookupRequest = BuildScriptLookupRequest(
                 assemblyName: monoScript.m_AssemblyName,
                 ns: monoScript.m_Namespace,
@@ -298,9 +309,9 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
                 fallbackTypeTree: fallbackTypeTree,
                 fallbackTypeTreeSourceFile: fallbackSourceFile);
 
-            token.ThrowIfCancellationRequested();
-            var result = await _scriptViewerService.ResolveScriptAsync(lookupRequest, token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
+            ct.ThrowIfCancellationRequested();
+            var result = await _scriptViewerService.ResolveScriptAsync(lookupRequest, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
 
             var displayCode = PreviewSessionViewModel.TruncatePreviewText(result.SourceCode);
             return new PreparedMonoScriptPreviewResult(result, displayCode);
@@ -370,7 +381,7 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
         try
         {
-            var resolved = await Task.Run(
+            var resolved = await RunInteractiveAsync(
                 () => ResolveScriptForAssetBackground(assetsManager, assetItem, scanSnapshot, cacheFolder, token),
                 token);
 
@@ -542,7 +553,7 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
         try
         {
-            var result = await Task.Run(() =>
+            var result = await RunInteractiveAsync(() =>
             {
                 token.ThrowIfCancellationRequested();
                 var discovered = DiscoverCurrentScriptSources(out _);
@@ -980,7 +991,7 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
             return null;
         }
 
-        return await Task.Run(() =>
+        return await RunInteractiveAsync(() =>
         {
             token.ThrowIfCancellationRequested();
             var fields = monoBehaviour.ToType(tree);

@@ -1825,7 +1825,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
                 key,
                 rowIndex,
                 ThumbnailWorkPriority.Prefetch,
-                ct => ExecuteThumbnailDecodeWorkAsync(item, key, capturedToken, generation, ct),
+                ct => ExecuteThumbnailDecodeWorkAsync(item, key, capturedToken, generation, ct, ThumbnailWorkPriority.Prefetch),
                 onCompleted: null,
                 onFailed: null,
                 onCancelled: null,
@@ -2353,7 +2353,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
             key,
             rowIndex,
             ThumbnailWorkPriority.Visible,
-            ct => ExecuteThumbnailDecodeWorkAsync(assetItem, key, capturedToken, generation, ct),
+            ct => ExecuteThumbnailDecodeWorkAsync(assetItem, key, capturedToken, generation, ct, ThumbnailWorkPriority.Visible),
             onCompleted: raw => OnVisibleThumbnailDecodeCompleted(card, raw, capturedToken, generation),
             onFailed: ex => Logger.Warning($"Gallery thumbnail decode failed for '{key.AssetUniqueId}': {ex.Message}"),
             onCancelled: () =>
@@ -2380,7 +2380,8 @@ public sealed class AssetSelectionCoordinator : IDisposable
         ThumbnailCacheKey key,
         ExecutionContextToken capturedToken,
         long generation,
-        CancellationToken ct)
+        CancellationToken ct,
+        ThumbnailWorkPriority priority = ThumbnailWorkPriority.Visible)
     {
         var acquired = false;
         ConcurrencyLease? budgetCpuLease = null;
@@ -2461,7 +2462,10 @@ public sealed class AssetSelectionCoordinator : IDisposable
             var budgetTracker = _host.GetMemoryBudgetTracker?.Invoke();
             if (budgetTracker != null)
             {
-                budgetCpuLease = await budgetTracker.AcquireCpuSlotAsync(WorkPriority.Batch, ct).ConfigureAwait(false);
+                var budgetPriority = priority == ThumbnailWorkPriority.Visible
+                    ? WorkPriority.Interactive
+                    : WorkPriority.Batch;
+                budgetCpuLease = await budgetTracker.AcquireCpuSlotAsync(budgetPriority, ct).ConfigureAwait(false);
             }
             else
             {

@@ -35,6 +35,8 @@ internal sealed class PersistentShaderDiskCache : IDisposable
     private const int EnvelopePrefixBytes = 4 + 4 + 4 + ShaderContentDigest.ByteSize + ShaderContentDigest.ByteSize + 8;
     private const int EnvelopeHeaderBytes = EnvelopePrefixBytes + ShaderContentDigest.ByteSize;
     private const int WriteLockStripes = 16;
+    private const int DefaultWriteQueueCapacity = 1024;
+    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(5);
 
     private readonly string _rootDirectory;
     private readonly bool _enabled;
@@ -55,6 +57,7 @@ internal sealed class PersistentShaderDiskCache : IDisposable
     private long _diskInvalidations;
     private long _diskCorruptions;
     private long _diskWriteErrors;
+    private long _diskWriteDrops;
 
     internal PersistentShaderDiskCache(
         ShaderDiskCacheOptions? options = null,
@@ -76,10 +79,11 @@ internal sealed class PersistentShaderDiskCache : IDisposable
 
         if (_enabled)
         {
-            _writeChannel = Channel.CreateUnbounded<WriteCommand>(new UnboundedChannelOptions
+            _writeChannel = Channel.CreateBounded<WriteCommand>(new BoundedChannelOptions(DefaultWriteQueueCapacity)
             {
                 SingleReader = true,
-                SingleWriter = false
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
             });
             _writerTask = Task.Run(ProcessWriteQueueAsync);
         }
@@ -94,6 +98,7 @@ internal sealed class PersistentShaderDiskCache : IDisposable
     internal long DiskInvalidations => Interlocked.Read(ref _diskInvalidations);
     internal long DiskCorruptions => Interlocked.Read(ref _diskCorruptions);
     internal long DiskWriteErrors => Interlocked.Read(ref _diskWriteErrors);
+    internal long DiskWriteDrops => Interlocked.Read(ref _diskWriteDrops);
 
     internal static string ResolveCacheDirectory(string? configuredDirectory)
     {
@@ -293,6 +298,16 @@ internal sealed class PersistentShaderDiskCache : IDisposable
                 }
                 _pendingWrites[artifactKey] = state;
             }
+            else
+            {
+                Interlocked.Increment(ref _diskWriteDrops);
+                if (_pendingWrites.TryGetValue(artifactKey, out var state))
+                {
+                    // Advance LatestSequence so any older queued write for this key is skipped as stale.
+                    state.LatestSequence = seq;
+                    _pendingWrites[artifactKey] = state;
+                }
+            }
         }
     }
 
@@ -382,11 +397,32 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         }
 
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_writeChannel.Writer.TryWrite(WriteCommand.ForFlush(tcs)))
+        if (_writeChannel.Writer.TryWrite(WriteCommand.ForFlush(tcs)))
         {
-            return _writerTask;
+            return tcs.Task;
         }
-        return tcs.Task;
+
+        return FlushWithBackpressureAsync(tcs);
+    }
+
+    private async Task FlushWithBackpressureAsync(TaskCompletionSource tcs)
+    {
+        if (_writeChannel == null || _writerTask == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _writeChannel.Writer.WriteAsync(WriteCommand.ForFlush(tcs)).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
+            await _writerTask.ConfigureAwait(false);
+            return;
+        }
+
+        await tcs.Task.ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -405,7 +441,14 @@ internal sealed class PersistentShaderDiskCache : IDisposable
         {
             try
             {
-                _writerTask.GetAwaiter().GetResult();
+                if (!_writerTask.Wait(DisposeDrainTimeout))
+                {
+                    Logger.Warning($"Shader disk cache background writer did not finish draining within {DisposeDrainTimeout.TotalSeconds:0.#}s during dispose.");
+                }
+            }
+            catch (AggregateException agg)
+            {
+                Logger.Warning($"Shader disk cache background writer exited with error: {DiagnosticExceptionClassifier.FormatCompactSummary(agg.Flatten().InnerException ?? agg)}");
             }
             catch (Exception ex)
             {

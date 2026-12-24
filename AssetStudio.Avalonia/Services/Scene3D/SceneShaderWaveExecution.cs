@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services.Scene3D;
 
@@ -54,7 +55,11 @@ internal sealed class SceneShaderWaveExecution(
             return;
         }
 
-        int prepConcurrency = Scene3DShaderWavePlanner.ResolvePrepConcurrency(input.AssetStreamingActive, Environment.ProcessorCount);
+        int plannedConcurrency = Scene3DShaderWavePlanner.ResolvePrepConcurrency(input.AssetStreamingActive, Environment.ProcessorCount);
+        int prepConcurrency = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            input.AssetStreamingActive ? WorkloadKind.Background : WorkloadKind.CpuBound,
+            input.AssetStreamingActive ? WorkloadPriority.Background : WorkloadPriority.Normal,
+            plannedConcurrency);
         var cache = (shaderSceneCacheProvider?.Invoke() ?? ShaderPreviewSceneCache.Shared).CreateScopedView(worker.TryGetUploadedTextureStub);
 
         bool hasMaterials = orderedMaterials.Length > 0;

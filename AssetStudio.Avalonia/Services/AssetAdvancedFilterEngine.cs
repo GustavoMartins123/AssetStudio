@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.ProjectStorage;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -1449,17 +1450,15 @@ public static class AssetAdvancedFilterEngine
             var chunkResults = new int[chunkCount][];
             var capturedView = view;
 
-            var parallelOptions = new ParallelOptions
-            {
-                CancellationToken = state.Token
-            };
+            var dop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                WorkloadKind.LatencySensitive,
+                WorkloadPriority.Interactive,
+                chunkCount);
 
-            Parallel.For<WorkerRegexState?>(
-                0,
-                chunkCount,
-                parallelOptions,
-                () => state.Plan.HasRegex ? new WorkerRegexState(state.Plan) : null,
-                (chunkIdx, _, workerState) =>
+            if (dop <= 1)
+            {
+                using var workerState = state.Plan.HasRegex ? new WorkerRegexState(state.Plan) : null;
+                for (var chunkIdx = 0; chunkIdx < chunkCount; chunkIdx++)
                 {
                     var start = chunkIdx * ParallelChunkSize;
                     var end = Math.Min(state.Count, start + ParallelChunkSize);
@@ -1467,9 +1466,33 @@ public static class AssetAdvancedFilterEngine
                     localMatches.Clear();
                     EvaluateArenaChunk(in capturedView, state.Source, start, end, state.Plan, localMatches, state.Token, workerState);
                     chunkResults[chunkIdx] = localMatches.Count == 0 ? Array.Empty<int>() : localMatches.ToArray();
-                    return workerState;
-                },
-                workerState => workerState?.Dispose());
+                }
+            }
+            else
+            {
+                var parallelOptions = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = dop,
+                    CancellationToken = state.Token
+                };
+
+                Parallel.For<WorkerRegexState?>(
+                    0,
+                    chunkCount,
+                    parallelOptions,
+                    () => state.Plan.HasRegex ? new WorkerRegexState(state.Plan) : null,
+                    (chunkIdx, _, workerState) =>
+                    {
+                        var start = chunkIdx * ParallelChunkSize;
+                        var end = Math.Min(state.Count, start + ParallelChunkSize);
+                        var localMatches = workerState != null ? workerState.Matches : new List<int>();
+                        localMatches.Clear();
+                        EvaluateArenaChunk(in capturedView, state.Source, start, end, state.Plan, localMatches, state.Token, workerState);
+                        chunkResults[chunkIdx] = localMatches.Count == 0 ? Array.Empty<int>() : localMatches.ToArray();
+                        return workerState;
+                    },
+                    workerState => workerState?.Dispose());
+            }
 
             var totalMatches = 0;
             for (var c = 0; c < chunkCount; c++)

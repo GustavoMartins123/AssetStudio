@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -2452,7 +2453,10 @@ public static class Scene3DStreamingSceneAssembler
                     bundleWorkList.Count,
                     new ParallelOptions
                     {
-                        MaxDegreeOfParallelism = Math.Min(maxParallelism, bundleWorkList.Count),
+                        MaxDegreeOfParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                            WorkloadKind.CpuBound,
+                            WorkloadPriority.High,
+                            Math.Min(maxParallelism, bundleWorkList.Count)),
                         CancellationToken = cancellationToken
                     },
                     ProcessCombinedBundle);
@@ -2738,7 +2742,10 @@ public static class Scene3DStreamingSceneAssembler
                         orderedGroups.Count,
                         new ParallelOptions
                         {
-                            MaxDegreeOfParallelism = Math.Min(maxParallelism, orderedGroups.Count),
+                            MaxDegreeOfParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                                WorkloadKind.CpuBound,
+                                WorkloadPriority.High,
+                                Math.Min(maxParallelism, orderedGroups.Count)),
                             CancellationToken = cancellationToken
                         },
                         ProcessVariantGroup);
@@ -2907,7 +2914,10 @@ public static class Scene3DStreamingSceneAssembler
                             orderedShaderGroups.Count,
                             new ParallelOptions
                             {
-                                MaxDegreeOfParallelism = Math.Min(maxParallelism, orderedShaderGroups.Count),
+                                MaxDegreeOfParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+                                    WorkloadKind.CpuBound,
+                                    WorkloadPriority.High,
+                                    Math.Min(maxParallelism, orderedShaderGroups.Count)),
                                 CancellationToken = cancellationToken
                             },
                             ProcessShaderGroup);

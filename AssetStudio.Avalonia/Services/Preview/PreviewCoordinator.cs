@@ -17,6 +17,7 @@ using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
+using AssetStudio.Scheduling;
 using Object = AssetStudio.Object;
 
 namespace AssetStudio.Avalonia.Services.Preview;
@@ -103,6 +104,26 @@ public sealed record Prefab3DPreviewPrepareResult(
 /// </summary>
 public sealed class PreviewCoordinator
 {
+    private static readonly WorkloadDescriptor InteractivePreviewWorkload = new(
+        WorkloadKind.LatencySensitive,
+        WorkloadPriority.Interactive,
+        Source: "PreviewCoordinator");
+
+    private static Task<T> RunInteractiveAsync<T>(Func<T> work, CancellationToken token) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(InteractivePreviewWorkload, _ => Task.FromResult(work()), token), token);
+
+    private static Task<T> RunInteractiveAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken token) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(InteractivePreviewWorkload, work, token), token);
+
+    private static Task RunInteractiveAsync(Action work, CancellationToken token) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(InteractivePreviewWorkload, _ =>
+        {
+            work();
+            return Task.CompletedTask;
+        }, token), token);
+
+    private static Task RunInteractiveAsync(Func<CancellationToken, Task> work, CancellationToken token) =>
+        Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(InteractivePreviewWorkload, work, token), token);
     private sealed class AssemblyPromptFlight
     {
         public readonly object Sync = new();
@@ -462,7 +483,7 @@ public sealed class PreviewCoordinator
 
         try
         {
-            var asset = await Task.Run(() =>
+            var asset = await RunInteractiveAsync(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (assetsManager.LazyLoading && assetItem.Handle != null)
@@ -480,7 +501,7 @@ public sealed class PreviewCoordinator
             }
 
             var dump = await DumpAssetAsync(asset, monoBehaviourToTypeTreeAsync, cancellationToken).ConfigureAwait(false);
-            var truncatedDump = await Task.Run(
+            var truncatedDump = await RunInteractiveAsync(
                 () => PreviewSessionViewModel.TruncatePreviewText(dump, "No Dump Available"),
                 cancellationToken).ConfigureAwait(false);
 
@@ -511,7 +532,7 @@ public sealed class PreviewCoordinator
     {
         if (asset is MonoBehaviour monoBehaviour)
         {
-            var dump = await Task.Run(() =>
+            var dump = await RunInteractiveAsync(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 return monoBehaviour.Dump();
@@ -520,7 +541,7 @@ public sealed class PreviewCoordinator
             if (dump == null)
             {
                 var typeTree = await monoBehaviourToTypeTreeAsync(monoBehaviour, cancellationToken).ConfigureAwait(false);
-                dump = await Task.Run(() =>
+                dump = await RunInteractiveAsync(() =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     return monoBehaviour.Dump(typeTree);
@@ -530,7 +551,7 @@ public sealed class PreviewCoordinator
             return dump;
         }
 
-        return await Task.Run(() =>
+        return await RunInteractiveAsync(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             return asset.Dump();
@@ -765,7 +786,7 @@ public sealed class PreviewCoordinator
     {
         await ensureAssemblyLoaderReadyAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        return await Task.Run(() =>
+        return await RunInteractiveAsync(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             lock (assemblyLoader)
@@ -794,7 +815,7 @@ public sealed class PreviewCoordinator
                 async context =>
                 {
                     prioritizeUserInteraction();
-                    return await Task.Run(() => resolveAssetForPreview(assetItem), context.CancellationToken).ConfigureAwait(false);
+                    return await RunInteractiveAsync(() => resolveAssetForPreview(assetItem), context.CancellationToken).ConfigureAwait(false);
                 },
                 debounceDelay).ConfigureAwait(false);
 
@@ -832,7 +853,7 @@ public sealed class PreviewCoordinator
         Action<string, string> onError,
         CancellationToken token)
     {
-        return Task.Run(() =>
+        return RunInteractiveAsync(() =>
         {
             try
             {
@@ -865,11 +886,11 @@ public sealed class PreviewCoordinator
         string kindLabel = isPrefab ? "prefab" : "GameObject";
         var fallbackKind = isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Text;
 
-        return Task.Run(async () =>
+        return RunInteractiveAsync(async ct =>
         {
             try
             {
-                var result = await PreparePrefabOrGameObject3DAsync(ctx, token).ConfigureAwait(false);
+                var result = await PreparePrefabOrGameObject3DAsync(ctx, ct).ConfigureAwait(false);
                 if (result.HandledByUiOrParticle)
                 {
                     return;

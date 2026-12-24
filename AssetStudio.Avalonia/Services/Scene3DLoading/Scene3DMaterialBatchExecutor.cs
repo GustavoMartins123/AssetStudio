@@ -6,6 +6,7 @@ using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
 
@@ -165,10 +166,14 @@ internal sealed class Scene3DMaterialBatchExecutor
             groups.Sort(static (a, b) => b.Items.Count.CompareTo(a.Items.Count));
         }
 
-        int effectiveParallelism = maxDegreeOfParallelism > 0
+        int requestedParallelism = maxDegreeOfParallelism > 0
             ? maxDegreeOfParallelism
             : Math.Max(1, Environment.ProcessorCount);
-        effectiveParallelism = Math.Min(effectiveParallelism, Math.Max(1, totalUniqueItems));
+        requestedParallelism = Math.Min(requestedParallelism, Math.Max(1, totalUniqueItems));
+        int effectiveParallelism = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.CpuBound,
+            WorkloadPriority.Normal,
+            requestedParallelism);
 
         var parentMaterialCache = new ConcurrentDictionary<(string FileKey, long PathId), Material>();
         var preparedMaterialCache = new SingleFlightCache<ShaderContentDigest, PreparedScene3DShaderMaterial?>();
@@ -204,11 +209,14 @@ internal sealed class Scene3DMaterialBatchExecutor
             }
             cancellationToken.ThrowIfCancellationRequested();
 
+            var workItem = interleavedItems[itemIdx];
+            PreparedScene3DShaderMaterial? prepared = null;
+            Exception? error = null;
+            bool executed = false;
+
             _bundleStore.ExecuteUnderReadLock(() =>
             {
-                var workItem = interleavedItems[itemIdx];
-                PreparedScene3DShaderMaterial? prepared = null;
-                Exception? error = null;
+                executed = true;
                 try
                 {
                     prepared = _materialPreparer.PrepareMaterialAlreadyLocked(
@@ -228,13 +236,20 @@ internal sealed class Scene3DMaterialBatchExecutor
                 {
                     error = ex;
                 }
-
-                var indices = workItem.RequestIndices;
-                for (int k = 0; k < indices.Count; k++)
-                {
-                    onMaterialCompleted(indices[k], prepared, error);
-                }
             });
+
+            if (!executed)
+            {
+                return;
+            }
+
+            // Invoke completion outside the bundle-store eviction read lock so shader translation
+            // and GPU upload backpressure waits cannot stall bundle eviction writers.
+            var indices = workItem.RequestIndices;
+            for (int k = 0; k < indices.Count; k++)
+            {
+                onMaterialCompleted(indices[k], prepared, error);
+            }
         }
 
         if (effectiveParallelism <= 1)

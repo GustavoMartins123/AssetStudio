@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Analysis;
 using AssetStudio.Models;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -41,6 +42,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class GlobalSearchDialogViewModel : ViewModelBase, IDisposable
     {
+        private static readonly WorkloadDescriptor InteractiveSearchWorkload = new(
+            WorkloadKind.LatencySensitive,
+            WorkloadPriority.Interactive,
+            Source: "GlobalSearch");
+
         private static readonly string[] TypeFilterChoices =
         {
             "All Types",
@@ -613,57 +619,60 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             StatusText = useCursorPaging ? "Loading more results..." : "Searching project assets...";
-            var (result, items, streamed) = await Task.Run(() =>
-            {
-                ct.ThrowIfCancellationRequested();
-                if (_searchRunner != null)
+            var (result, items, streamed) = await Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(
+                InteractiveSearchWorkload,
+                token =>
                 {
-                    var searchResult = _searchRunner(query, ct);
-                    if (!string.IsNullOrWhiteSpace(searchResult.ErrorMessage) || searchResult.Hits.Count == 0)
+                    token.ThrowIfCancellationRequested();
+                    if (_searchRunner != null)
                     {
-                        return (searchResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>(), false);
+                        var searchResult = _searchRunner(query, token);
+                        if (!string.IsNullOrWhiteSpace(searchResult.ErrorMessage) || searchResult.Hits.Count == 0)
+                        {
+                            return Task.FromResult((searchResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>(), false));
+                        }
+
+                        var list = new List<GlobalSearchResultItem>(searchResult.Hits.Count);
+                        for (var i = 0; i < searchResult.Hits.Count; i++)
+                        {
+                            list.Add(ToResultItem(searchResult.Hits[i]));
+                        }
+
+                        return Task.FromResult((searchResult, (IReadOnlyList<GlobalSearchResultItem>)list, false));
                     }
 
-                    var list = new List<GlobalSearchResultItem>(searchResult.Hits.Count);
-                    for (var i = 0; i < searchResult.Hits.Count; i++)
+                    var canStreamToUi = uiSyncContext != null;
+                    var streamingResult = GlobalProjectQueryService.SearchAssetsStreaming(
+                        query,
+                        _projectIndex,
+                        _assetsManager,
+                        _sqliteCache,
+                        _folderPath,
+                        _signature,
+                        startAfterArenaIndex: startCursor,
+                        onBatch: canStreamToUi ? EnqueueStreamingBatch : null,
+                        batchSize: 64,
+                        ct: token);
+
+                    if (canStreamToUi)
                     {
-                        list.Add(ToResultItem(searchResult.Hits[i]));
+                        return Task.FromResult((streamingResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>(), true));
                     }
 
-                    return (searchResult, (IReadOnlyList<GlobalSearchResultItem>)list, false);
-                }
+                    if (!string.IsNullOrWhiteSpace(streamingResult.ErrorMessage) || streamingResult.Hits.Count == 0)
+                    {
+                        return Task.FromResult((streamingResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>(), false));
+                    }
 
-                var canStreamToUi = uiSyncContext != null;
-                var streamingResult = GlobalProjectQueryService.SearchAssetsStreaming(
-                    query,
-                    _projectIndex,
-                    _assetsManager,
-                    _sqliteCache,
-                    _folderPath,
-                    _signature,
-                    startAfterArenaIndex: startCursor,
-                    onBatch: canStreamToUi ? EnqueueStreamingBatch : null,
-                    batchSize: 64,
-                    ct: ct);
+                    var materialized = new List<GlobalSearchResultItem>(streamingResult.Hits.Count);
+                    for (var i = 0; i < streamingResult.Hits.Count; i++)
+                    {
+                        materialized.Add(ToResultItem(streamingResult.Hits[i]));
+                    }
 
-                if (canStreamToUi)
-                {
-                    return (streamingResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>(), true);
-                }
-
-                if (!string.IsNullOrWhiteSpace(streamingResult.ErrorMessage) || streamingResult.Hits.Count == 0)
-                {
-                    return (streamingResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>(), false);
-                }
-
-                var materialized = new List<GlobalSearchResultItem>(streamingResult.Hits.Count);
-                for (var i = 0; i < streamingResult.Hits.Count; i++)
-                {
-                    materialized.Add(ToResultItem(streamingResult.Hits[i]));
-                }
-
-                return (streamingResult, (IReadOnlyList<GlobalSearchResultItem>)materialized, false);
-            }, ct);
+                    return Task.FromResult((streamingResult, (IReadOnlyList<GlobalSearchResultItem>)materialized, false));
+                },
+                ct), ct);
 
             if (!IsRequestCurrent())
             {
@@ -814,50 +823,53 @@ namespace AssetStudio.Avalonia.ViewModels
             var targetName = _graphTargetName;
 
             StatusText = "Querying semantic usage graph...";
-            var (usage, items) = await Task.Run(() =>
-            {
-                ct.ThrowIfCancellationRequested();
-                var graphResult = (_sqliteCache == null || string.IsNullOrWhiteSpace(_folderPath) || string.IsNullOrWhiteSpace(_signature))
-                    ? GlobalProjectQueryService.FindWhoUsesAsset(_sqliteCache, _folderPath, _signature, input, targetType, targetName)
-                    : modeIdx switch
-                    {
-                        1 => _sqliteCache.FindMaterialsUsingShader(_folderPath, _signature, input, ct),
-                        2 => _sqliteCache.FindUsagesOfTexture(_folderPath, _signature, input, ct),
-                        3 => _sqliteCache.FindModelsUsingMaterial(_folderPath, _signature, input, ct),
-                        4 => _sqliteCache.FindAnimationsForAvatarOrRig(_folderPath, _signature, input, ct),
-                        _ => _sqliteCache.GetAssetUsageSummary(_folderPath, _signature, input, targetType, targetName, ct)
-                    };
-
-                ct.ThrowIfCancellationRequested();
-                if (graphResult.Items.Count == 0)
+            var (usage, items) = await Task.Run(() => GlobalWorkloadCoordinator.Default.RunAsync(
+                InteractiveSearchWorkload,
+                token =>
                 {
-                    return (graphResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>());
-                }
+                    token.ThrowIfCancellationRequested();
+                    var graphResult = (_sqliteCache == null || string.IsNullOrWhiteSpace(_folderPath) || string.IsNullOrWhiteSpace(_signature))
+                        ? GlobalProjectQueryService.FindWhoUsesAsset(_sqliteCache, _folderPath, _signature, input, targetType, targetName)
+                        : modeIdx switch
+                        {
+                            1 => _sqliteCache.FindMaterialsUsingShader(_folderPath, _signature, input, token),
+                            2 => _sqliteCache.FindUsagesOfTexture(_folderPath, _signature, input, token),
+                            3 => _sqliteCache.FindModelsUsingMaterial(_folderPath, _signature, input, token),
+                            4 => _sqliteCache.FindAnimationsForAvatarOrRig(_folderPath, _signature, input, token),
+                            _ => _sqliteCache.GetAssetUsageSummary(_folderPath, _signature, input, targetType, targetName, token)
+                        };
 
-                var list = new List<GlobalSearchResultItem>(graphResult.Items.Count);
-                for (var i = 0; i < graphResult.Items.Count; i++)
-                {
-                    var item = graphResult.Items[i];
-                    var detailText = string.IsNullOrWhiteSpace(item.Detail)
-                        ? item.Relation
-                        : $"{item.Relation} — {item.Detail}";
-                    list.Add(new GlobalSearchResultItem
+                    token.ThrowIfCancellationRequested();
+                    if (graphResult.Items.Count == 0)
                     {
-                        AssetUniqueId = item.AssetUniqueId,
-                        AssetType = item.AssetType,
-                        TypeName = item.TypeName,
-                        Name = item.Name,
-                        Container = item.Relation,
-                        SourceFile = item.SerializedFileName,
-                        OriginalPath = item.OriginalPath,
-                        Detail = detailText,
-                        MatchReason = graphResult.QueryKind,
-                        PathId = item.PathId
-                    });
-                }
+                        return Task.FromResult((graphResult, (IReadOnlyList<GlobalSearchResultItem>)Array.Empty<GlobalSearchResultItem>()));
+                    }
 
-                return (graphResult, (IReadOnlyList<GlobalSearchResultItem>)list);
-            }, ct);
+                    var list = new List<GlobalSearchResultItem>(graphResult.Items.Count);
+                    for (var i = 0; i < graphResult.Items.Count; i++)
+                    {
+                        var item = graphResult.Items[i];
+                        var detailText = string.IsNullOrWhiteSpace(item.Detail)
+                            ? item.Relation
+                            : $"{item.Relation} — {item.Detail}";
+                        list.Add(new GlobalSearchResultItem
+                        {
+                            AssetUniqueId = item.AssetUniqueId,
+                            AssetType = item.AssetType,
+                            TypeName = item.TypeName,
+                            Name = item.Name,
+                            Container = item.Relation,
+                            SourceFile = item.SerializedFileName,
+                            OriginalPath = item.OriginalPath,
+                            Detail = detailText,
+                            MatchReason = graphResult.QueryKind,
+                            PathId = item.PathId
+                        });
+                    }
+
+                    return Task.FromResult((graphResult, (IReadOnlyList<GlobalSearchResultItem>)list));
+                },
+                ct), ct);
 
             if (_disposed
                 || startedMode != SelectedMode

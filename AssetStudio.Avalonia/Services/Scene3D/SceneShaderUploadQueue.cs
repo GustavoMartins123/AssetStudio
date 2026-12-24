@@ -14,6 +14,7 @@ using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services.Scene3D;
 
@@ -42,6 +43,10 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
         Scene3DShaderViewSessionState.MaxInFlightMaterialBatches);
     private int _stagedMaterialCount;
     private const int FastFirstFrameMaterialFlushCount = 4;
+    private static readonly WorkloadDescriptor ShaderPrewarmWorkload = new(
+        WorkloadKind.GpuBound,
+        WorkloadPriority.Normal,
+        Source: "SceneShaderUploadQueue.Prewarm");
 
     public SceneShaderUploadQueue(
         Scene3DShaderViewSessionState state,
@@ -65,7 +70,10 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
 
     public void StagePreparedMaterial(Scene3DShaderMaterialPrepWork work, PreparedScene3DShaderMaterial prepared)
     {
-        PrewarmMaterialShaderArtifacts(prepared.Scene, _worker, _prepToken);
+        using (GlobalWorkloadCoordinator.Default.AcquireLease(ShaderPrewarmWorkload, _prepToken))
+        {
+            PrewarmMaterialShaderArtifacts(prepared.Scene, _worker, _prepToken);
+        }
 
         int stagedIndex = Interlocked.Increment(ref _stagedMaterialCount);
         int flushThreshold = stagedIndex <= FastFirstFrameMaterialFlushCount

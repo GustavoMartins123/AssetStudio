@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Threading.Tasks;
+using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -610,24 +611,55 @@ internal sealed class Scene3DGpuSkinningBufferSet : IDisposable
         nint outNormPtr = (nint)outNormals;
         nint outTangPtr = (nint)outTangents;
         int chunkCount = (vertexCount + ParallelSkinningChunkSize - 1) / ParallelSkinningChunkSize;
+        int dop = GlobalWorkloadCoordinator.Default.GetRecommendedDegreeOfParallelism(
+            WorkloadKind.CpuBound,
+            WorkloadPriority.High,
+            chunkCount);
 
-        Parallel.For(0, chunkCount, chunk =>
+        if (dop <= 1)
         {
-            int startV = chunk * ParallelSkinningChunkSize;
-            int endV = Math.Min(startV + ParallelSkinningChunkSize, vertexCount);
-            SkinVertexRange(
-                startV,
-                endV,
-                activeBones,
-                useHistory,
-                forceScalar,
-                (float*)morphPosPtr,
-                (float*)morphNormPtr,
-                (float*)morphTangPtr,
-                (float*)outPosPtr,
-                (float*)outNormPtr,
-                (float*)outTangPtr);
-        });
+            for (int chunk = 0; chunk < chunkCount; chunk++)
+            {
+                int startV = chunk * ParallelSkinningChunkSize;
+                int endV = Math.Min(startV + ParallelSkinningChunkSize, vertexCount);
+                SkinVertexRange(
+                    startV,
+                    endV,
+                    activeBones,
+                    useHistory,
+                    forceScalar,
+                    (float*)morphPosPtr,
+                    (float*)morphNormPtr,
+                    (float*)morphTangPtr,
+                    (float*)outPosPtr,
+                    (float*)outNormPtr,
+                    (float*)outTangPtr);
+            }
+        }
+        else
+        {
+            Parallel.For(
+                0,
+                chunkCount,
+                new ParallelOptions { MaxDegreeOfParallelism = dop },
+                chunk =>
+                {
+                    int startV = chunk * ParallelSkinningChunkSize;
+                    int endV = Math.Min(startV + ParallelSkinningChunkSize, vertexCount);
+                    SkinVertexRange(
+                        startV,
+                        endV,
+                        activeBones,
+                        useHistory,
+                        forceScalar,
+                        (float*)morphPosPtr,
+                        (float*)morphNormPtr,
+                        (float*)morphTangPtr,
+                        (float*)outPosPtr,
+                        (float*)outNormPtr,
+                        (float*)outTangPtr);
+                });
+        }
     }
 
     private void CopyDeformedOutputs(
