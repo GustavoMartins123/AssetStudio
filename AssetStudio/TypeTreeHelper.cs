@@ -261,7 +261,7 @@ namespace AssetStudio
         }
 
         private static void ReadManagedReferencesRegistryV1String(
-            StringBuilder sb,
+            TextWriter writer,
             List<TypeTreeNode> nodes,
             int[] nextSibling,
             int protoRefIdx,
@@ -297,15 +297,36 @@ namespace AssetStudio
                     break;
                 }
 
-                sb.Append('\t', refLevel + levelOffset).Append("ReferencedObject ")
-                    .Append(entryIndex.ToString("D8", CultureInfo.InvariantCulture)).Append("\r\n");
-                sb.Append('\t', typeLevel + levelOffset).Append("ReferencedManagedType ").Append(typeFieldName).Append("\r\n");
-                sb.Append('\t', typeLevel + levelOffset + 1).Append("string class = \"").Append(className).Append("\"\r\n");
-                sb.Append('\t', typeLevel + levelOffset + 1).Append("string ns = \"").Append(nsName).Append("\"\r\n");
-                sb.Append('\t', typeLevel + levelOffset + 1).Append("string asm = \"").Append(asmName).Append("\"\r\n");
+                WriteIndent(writer, refLevel + levelOffset);
+                writer.Write("ReferencedObject ");
+                WriteFormattedInt32(writer, entryIndex, "D8");
+                writer.Write("\r\n");
+
+                WriteIndent(writer, typeLevel + levelOffset);
+                writer.Write("ReferencedManagedType ");
+                writer.Write(typeFieldName);
+                writer.Write("\r\n");
+
+                WriteIndent(writer, typeLevel + levelOffset + 1);
+                writer.Write("string class = \"");
+                writer.Write(className);
+                writer.Write("\"\r\n");
+
+                WriteIndent(writer, typeLevel + levelOffset + 1);
+                writer.Write("string ns = \"");
+                writer.Write(nsName);
+                writer.Write("\"\r\n");
+
+                WriteIndent(writer, typeLevel + levelOffset + 1);
+                writer.Write("string asm = \"");
+                writer.Write(asmName);
+                writer.Write("\"\r\n");
 
                 int dumpDataLevel = dataLevel + levelOffset;
-                sb.Append('\t', dumpDataLevel).Append("ReferencedObjectData ").Append(dataFieldName).Append("\r\n");
+                WriteIndent(writer, dumpDataLevel);
+                writer.Write("ReferencedObjectData ");
+                writer.Write(dataFieldName);
+                writer.Write("\r\n");
                 if (!string.IsNullOrEmpty(className))
                 {
                     var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
@@ -319,7 +340,7 @@ namespace AssetStudio
                                 r = refNextSibling[r] - 1;
                                 continue;
                             }
-                            ReadStringValue(sb, refNodes, refNextSibling, reader, ref r, depth + 2, dumpDataLevel);
+                            ReadStringValueTo(writer, refNodes, refNextSibling, reader, ref r, depth + 2, dumpDataLevel);
                         }
                         if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
                         {
@@ -504,6 +525,156 @@ namespace AssetStudio
             public void Dispose() => currentReferencedTypeResolver = previous;
         }
 
+        private const string Tabs64 = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+
+        private sealed class PooledCharTextWriter : TextWriter
+        {
+            private char[] _buffer;
+            private int _length;
+            private bool _disposed;
+
+            public PooledCharTextWriter(int initialCapacity) : base(CultureInfo.InvariantCulture)
+            {
+                _buffer = BigArrayPool<char>.Shared.Rent(Math.Max(256, initialCapacity));
+            }
+
+            public override Encoding Encoding => Encoding.Unicode;
+
+            private void EnsureCapacity(int additional)
+            {
+                int required = checked(_length + additional);
+                if (required <= _buffer.Length)
+                {
+                    return;
+                }
+
+                long doubled = (long)_buffer.Length * 2L;
+                long target = Math.Max(doubled, required);
+                if (target > Array.MaxLength)
+                {
+                    if (required > Array.MaxLength)
+                    {
+                        throw new OutOfMemoryException();
+                    }
+                    target = required;
+                }
+
+                char[] expanded = BigArrayPool<char>.Shared.Rent((int)target);
+                _buffer.AsSpan(0, _length).CopyTo(expanded);
+                BigArrayPool<char>.Shared.Return(_buffer);
+                _buffer = expanded;
+            }
+
+            public override void Write(char value)
+            {
+                EnsureCapacity(1);
+                _buffer[_length++] = value;
+            }
+
+            public override void Write(string? value)
+            {
+                if (string.IsNullOrEmpty(value))
+                {
+                    return;
+                }
+
+                EnsureCapacity(value.Length);
+                value.AsSpan().CopyTo(_buffer.AsSpan(_length));
+                _length += value.Length;
+            }
+
+            public override void Write(ReadOnlySpan<char> buffer)
+            {
+                if (buffer.IsEmpty)
+                {
+                    return;
+                }
+
+                EnsureCapacity(buffer.Length);
+                buffer.CopyTo(_buffer.AsSpan(_length));
+                _length += buffer.Length;
+            }
+
+            public override void Write(char[] buffer, int index, int count)
+            {
+                if (count <= 0)
+                {
+                    return;
+                }
+
+                EnsureCapacity(count);
+                buffer.AsSpan(index, count).CopyTo(_buffer.AsSpan(_length));
+                _length += count;
+            }
+
+            public override string ToString() => new string(_buffer, 0, _length);
+
+            protected override void Dispose(bool disposing)
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    var toReturn = _buffer;
+                    _buffer = Array.Empty<char>();
+                    _length = 0;
+                    if (toReturn.Length > 0)
+                    {
+                        BigArrayPool<char>.Shared.Return(toReturn);
+                    }
+                }
+
+                base.Dispose(disposing);
+            }
+        }
+
+        private static void WriteIndent(TextWriter writer, int count)
+        {
+            while (count >= Tabs64.Length)
+            {
+                writer.Write(Tabs64.AsSpan());
+                count -= Tabs64.Length;
+            }
+
+            if (count > 0)
+            {
+                writer.Write(Tabs64.AsSpan(0, count));
+            }
+        }
+
+        private static void WriteNodePrefix(TextWriter writer, int level, string varTypeStr, string varNameStr)
+        {
+            WriteIndent(writer, level);
+            writer.Write(varTypeStr);
+            writer.Write(' ');
+            writer.Write(varNameStr);
+        }
+
+        private static void WriteFormattedInt32(TextWriter writer, int value, ReadOnlySpan<char> format)
+        {
+            Span<char> buffer = stackalloc char[32];
+            if (value.TryFormat(buffer, out int written, format, CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer.Slice(0, written));
+            }
+            else
+            {
+                writer.Write(value.ToString(format.ToString(), CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static void WriteFormattedValue<T>(TextWriter writer, T value, ReadOnlySpan<char> format) where T : ISpanFormattable
+        {
+            Span<char> buffer = stackalloc char[64];
+            if (value.TryFormat(buffer, out int written, format, CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer.Slice(0, written));
+            }
+            else
+            {
+                writer.Write(value.ToString(format.IsEmpty ? null : format.ToString(), CultureInfo.InvariantCulture));
+            }
+        }
+
         public static string ReadTypeString(TypeTree m_Type, ObjectReader reader)
         {
             return ReadTypeString(m_Type, reader, limits: null);
@@ -511,10 +682,24 @@ namespace AssetStudio
 
         public static string ReadTypeString(TypeTree m_Type, ObjectReader reader, AssetReaderLimits? limits)
         {
+            ArgumentNullException.ThrowIfNull(m_Type);
+            ArgumentNullException.ThrowIfNull(reader);
+
+            int initialCapacity = (int)Math.Clamp((long)reader.byteSize * 4L, 256L, 64L * 1024L);
+            using var writer = new PooledCharTextWriter(initialCapacity);
+            ReadTypeStringTo(writer, m_Type, reader, limits);
+            return writer.ToString();
+        }
+
+        public static void ReadTypeStringTo(TextWriter writer, TypeTree m_Type, ObjectReader reader, AssetReaderLimits? limits = null)
+        {
+            ArgumentNullException.ThrowIfNull(writer);
+            ArgumentNullException.ThrowIfNull(m_Type);
+            ArgumentNullException.ThrowIfNull(reader);
+
             using var limitsScope = new ReaderLimitsScope(limits, reader);
             using var resolverScope = new ReferencedTypeResolverScope(m_Type);
             reader.Reset();
-            var sb = new StringBuilder();
             var m_Nodes = m_Type.m_Nodes;
             var nextSibling = GetNextSiblingTable(m_Nodes);
             int previousDumpBudget = remainingZeroByteCollectionDumpCharacters;
@@ -522,7 +707,7 @@ namespace AssetStudio
             try
             {
                 for (int i = 0; i < m_Nodes.Count; i++)
-                    ReadStringValue(sb, m_Nodes, nextSibling, reader, ref i, depth: 0, levelOffset: 0);
+                    ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref i, depth: 0, levelOffset: 0);
             }
             finally
             {
@@ -535,10 +720,15 @@ namespace AssetStudio
                     throw new InvalidDataException($"TypeTree consumed {readed} of {reader.byteSize} bytes for PathID {reader.m_PathID}.");
                 Logger.Info($"Error while read type, read {readed} bytes but expected {reader.byteSize} bytes");
             }
-            return sb.ToString();
         }
 
         private static void ReadStringValue(StringBuilder sb, List<TypeTreeNode> m_Nodes, int[] nextSibling, ObjectReader reader, ref int i, int depth, int levelOffset = 0)
+        {
+            using var writer = new StringWriter(sb, CultureInfo.InvariantCulture);
+            ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref i, depth, levelOffset);
+        }
+
+        private static void ReadStringValueTo(TextWriter writer, List<TypeTreeNode> m_Nodes, int[] nextSibling, ObjectReader reader, ref int i, int depth, int levelOffset = 0)
         {
             ValidateDepth(depth);
             var m_Node = m_Nodes[i];
@@ -548,74 +738,118 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid TypeTree node level: {level}.");
             }
             if (HasRegistryFrame(reader, m_Node))
-                ReadRegistryFrame(reader, depth, sb, level);
+            {
+                var frameSb = new StringBuilder();
+                ReadRegistryFrame(reader, depth, frameSb, level);
+                foreach (var chunk in frameSb.GetChunks())
+                {
+                    writer.Write(chunk.Span);
+                }
+            }
             var varTypeStr = m_Node.m_Type;
             var varNameStr = m_Node.m_Name;
-            string? formattedValue = null;
-            var append = true;
             var align = (m_Node.m_MetaFlag & 0x4000) != 0;
             switch (varTypeStr)
             {
                 case "SInt8":
                     CheckObjectBytesAvailable(reader, 1);
-                    formattedValue = reader.ReadSByte().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadSByte(), default);
+                    writer.Write("\r\n");
                     break;
                 case "UInt8":
                     CheckObjectBytesAvailable(reader, 1);
-                    formattedValue = reader.ReadByte().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadByte(), default);
+                    writer.Write("\r\n");
                     break;
                 case "char":
-                    formattedValue = ReadCharValue(reader, m_Node.m_ByteSize).ToString();
-                    break;
+                    {
+                        char ch = ReadCharValue(reader, m_Node.m_ByteSize);
+                        WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                        writer.Write(" = ");
+                        writer.Write(ch);
+                        writer.Write("\r\n");
+                        break;
+                    }
                 case "short":
                 case "SInt16":
                     CheckObjectBytesAvailable(reader, 2);
-                    formattedValue = reader.ReadInt16().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadInt16(), default);
+                    writer.Write("\r\n");
                     break;
                 case "UInt16":
                 case "unsigned short":
                     CheckObjectBytesAvailable(reader, 2);
-                    formattedValue = reader.ReadUInt16().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadUInt16(), default);
+                    writer.Write("\r\n");
                     break;
                 case "int":
                 case "SInt32":
                     CheckObjectBytesAvailable(reader, 4);
-                    formattedValue = reader.ReadInt32().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadInt32(), default);
+                    writer.Write("\r\n");
                     break;
                 case "UInt32":
                 case "unsigned int":
                 case "Type*":
                     CheckObjectBytesAvailable(reader, 4);
-                    formattedValue = reader.ReadUInt32().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadUInt32(), default);
+                    writer.Write("\r\n");
                     break;
                 case "long long":
                 case "SInt64":
                     CheckObjectBytesAvailable(reader, 8);
-                    formattedValue = reader.ReadInt64().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadInt64(), default);
+                    writer.Write("\r\n");
                     break;
                 case "UInt64":
                 case "unsigned long long":
                 case "FileSize":
                     CheckObjectBytesAvailable(reader, 8);
-                    formattedValue = reader.ReadUInt64().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadUInt64(), default);
+                    writer.Write("\r\n");
                     break;
                 case "float":
                     CheckObjectBytesAvailable(reader, 4);
-                    formattedValue = reader.ReadSingle().ToString("G9", CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadSingle(), "G9");
+                    writer.Write("\r\n");
                     break;
                 case "double":
                     CheckObjectBytesAvailable(reader, 8);
-                    formattedValue = reader.ReadDouble().ToString("G17", CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = ");
+                    WriteFormattedValue(writer, reader.ReadDouble(), "G17");
+                    writer.Write("\r\n");
                     break;
                 case "bool":
                     CheckObjectBytesAvailable(reader, 1);
-                    formattedValue = reader.ReadBoolean().ToString(CultureInfo.InvariantCulture);
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(reader.ReadBoolean() ? " = True\r\n" : " = False\r\n");
                     break;
                 case "string":
-                    append = false;
                     CheckObjectBytesAvailable(reader, 4);
                     var str = reader.ReadAlignedString();
-                    sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append(" = \"").Append(str).Append("\"\r\n");
+                    WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                    writer.Write(" = \"");
+                    writer.Write(str);
+                    writer.Write("\"\r\n");
                     i = nextSibling[i] - 1;
                     break;
                 case "map":
@@ -624,9 +858,10 @@ namespace AssetStudio
                         if (i + 1 < mapEnd && (m_Nodes[i + 1].m_MetaFlag & 0x4000) != 0)
                             align = true;
                         bool pairAlign = i + 3 < mapEnd && (m_Nodes[i + 3].m_MetaFlag & 0x4000) != 0;
-                        append = false;
-                        sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
-                        sb.Append('\t', level + 1).Append("Array Array\r\n");
+                        WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                        writer.Write("\r\n");
+                        WriteIndent(writer, level + 1);
+                        writer.Write("Array Array\r\n");
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
                         int firstIndex = i + 4;
@@ -641,7 +876,10 @@ namespace AssetStudio
                         }
                         bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
                             firstIndex, secondIndex, depth + 1, out bool alignElements);
-                        sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                        WriteIndent(writer, level + 1);
+                        writer.Write("int size = ");
+                        WriteFormattedValue(writer, size, default);
+                        writer.Write("\r\n");
                         i = mapEnd - 1;
                         if (zeroByteElements)
                         {
@@ -652,12 +890,16 @@ namespace AssetStudio
                         for (int j = 0; j < size; j++)
                         {
                             long posBefore = reader.Position;
-                            sb.Append('\t', level + 2).Append('[').Append(j.ToString(CultureInfo.InvariantCulture)).Append("]\r\n");
-                            sb.Append('\t', level + 2).Append("pair data\r\n");
+                            WriteIndent(writer, level + 2);
+                            writer.Write('[');
+                            WriteFormattedValue(writer, j, default);
+                            writer.Write("]\r\n");
+                            WriteIndent(writer, level + 2);
+                            writer.Write("pair data\r\n");
                             int tmp1 = firstIndex;
                             int tmp2 = secondIndex;
-                            ReadStringValue(sb, m_Nodes, nextSibling, reader, ref tmp1, depth + 1, levelOffset);
-                            ReadStringValue(sb, m_Nodes, nextSibling, reader, ref tmp2, depth + 1, levelOffset);
+                            ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref tmp1, depth + 1, levelOffset);
+                            ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref tmp2, depth + 1, levelOffset);
                             if (pairAlign)
                             {
                                 reader.AlignStream();
@@ -669,42 +911,46 @@ namespace AssetStudio
                     }
                 case "TypelessData":
                     {
-                        append = false;
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
                         ValidateCollectionCount(reader, size, 1, "TypelessData", packed: true);
                         AdvanceObjectBytes(reader, size);
                         i = nextSibling[i] - 1;
-                        sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
-                        sb.Append('\t', level).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                        WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                        writer.Write("\r\n");
+                        WriteIndent(writer, level);
+                        writer.Write("int size = ");
+                        WriteFormattedValue(writer, size, default);
+                        writer.Write("\r\n");
                         break;
                     }
                 case "ManagedReferencesRegistry":
                     {
                         if (TryGetManagedReferencesRegistryV1Layout(m_Nodes, nextSibling, i, out int versionIdx, out int protoRefIdx))
                         {
-                            append = false;
-                            sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
+                            WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                            writer.Write("\r\n");
                             int regEnd = nextSibling[i];
                             i = regEnd - 1;
                             CheckObjectBytesAvailable(reader, 4);
                             int regVersion = reader.ReadInt32();
-                            sb.Append('\t', m_Nodes[versionIdx].m_Level + levelOffset)
-                                .Append(m_Nodes[versionIdx].m_Type).Append(' ').Append(m_Nodes[versionIdx].m_Name)
-                                .Append(" = ").Append(regVersion.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                            WriteNodePrefix(writer, m_Nodes[versionIdx].m_Level + levelOffset, m_Nodes[versionIdx].m_Type, m_Nodes[versionIdx].m_Name);
+                            writer.Write(" = ");
+                            WriteFormattedValue(writer, regVersion, default);
+                            writer.Write("\r\n");
                             if ((m_Nodes[versionIdx].m_MetaFlag & 0x4000) != 0)
                             {
                                 reader.AlignStream();
                             }
                             if (regVersion == 1)
                             {
-                                ReadManagedReferencesRegistryV1String(sb, m_Nodes, nextSibling, protoRefIdx, reader, depth, levelOffset);
+                                ReadManagedReferencesRegistryV1String(writer, m_Nodes, nextSibling, protoRefIdx, reader, depth, levelOffset);
                             }
                             else
                             {
                                 for (int j = nextSibling[versionIdx]; j < regEnd; j++)
                                 {
-                                    ReadStringValue(sb, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
+                                    ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
                                 }
                             }
                             break;
@@ -713,8 +959,8 @@ namespace AssetStudio
                     }
                 case "ReferencedObject":
                     {
-                        append = false;
-                        sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
+                        WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                        writer.Write("\r\n");
                         int childStart = i + 1;
                         int childEnd = nextSibling[i];
                         i = childEnd - 1;
@@ -732,15 +978,25 @@ namespace AssetStudio
                                 CheckObjectBytesAvailable(reader, 12);
                                 bool typeAlign = (childNode.m_MetaFlag & 0x4000) != 0;
                                 int typeLevel = childNode.m_Level + levelOffset;
-                                sb.Append('\t', typeLevel).Append(childNode.m_Type).Append(' ').Append(childNode.m_Name).Append("\r\n");
+                                WriteNodePrefix(writer, typeLevel, childNode.m_Type, childNode.m_Name);
+                                writer.Write("\r\n");
                                 className = reader.ReadAlignedString();
-                                sb.Append('\t', typeLevel + 1).Append("string class = \"").Append(className).Append("\"\r\n");
+                                WriteIndent(writer, typeLevel + 1);
+                                writer.Write("string class = \"");
+                                writer.Write(className);
+                                writer.Write("\"\r\n");
                                 CheckObjectBytesAvailable(reader, 4);
                                 nsName = reader.ReadAlignedString();
-                                sb.Append('\t', typeLevel + 1).Append("string ns = \"").Append(nsName).Append("\"\r\n");
+                                WriteIndent(writer, typeLevel + 1);
+                                writer.Write("string ns = \"");
+                                writer.Write(nsName);
+                                writer.Write("\"\r\n");
                                 CheckObjectBytesAvailable(reader, 4);
                                 asmName = reader.ReadAlignedString();
-                                sb.Append('\t', typeLevel + 1).Append("string asm = \"").Append(asmName).Append("\"\r\n");
+                                WriteIndent(writer, typeLevel + 1);
+                                writer.Write("string asm = \"");
+                                writer.Write(asmName);
+                                writer.Write("\"\r\n");
                                 if (typeAlign)
                                 {
                                     reader.AlignStream();
@@ -751,7 +1007,8 @@ namespace AssetStudio
                             {
                                 bool dataAlign = (childNode.m_MetaFlag & 0x4000) != 0;
                                 int dataLevel = childNode.m_Level + levelOffset;
-                                sb.Append('\t', dataLevel).Append(childNode.m_Type).Append(' ').Append(childNode.m_Name).Append("\r\n");
+                                WriteNodePrefix(writer, dataLevel, childNode.m_Type, childNode.m_Name);
+                                writer.Write("\r\n");
                                 if (!string.IsNullOrEmpty(className) && rid != -2)
                                 {
                                     var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
@@ -765,7 +1022,7 @@ namespace AssetStudio
                                                 r = refNextSibling[r] - 1;
                                                 continue;
                                             }
-                                            ReadStringValue(sb, refNodes, refNextSibling, reader, ref r, depth + 2, dataLevel);
+                                            ReadStringValueTo(writer, refNodes, refNextSibling, reader, ref r, depth + 2, dataLevel);
                                         }
                                         if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
                                         {
@@ -783,7 +1040,10 @@ namespace AssetStudio
                             {
                                 CheckObjectBytesAvailable(reader, 8);
                                 rid = reader.ReadInt64();
-                                sb.Append('\t', childNode.m_Level + levelOffset).Append(childNode.m_Type).Append(" rid = ").Append(rid.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                                WriteNodePrefix(writer, childNode.m_Level + levelOffset, childNode.m_Type, "rid");
+                                writer.Write(" = ");
+                                WriteFormattedValue(writer, rid, default);
+                                writer.Write("\r\n");
                                 if ((childNode.m_MetaFlag & 0x4000) != 0)
                                 {
                                     reader.AlignStream();
@@ -791,7 +1051,7 @@ namespace AssetStudio
                             }
                             else
                             {
-                                ReadStringValue(sb, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
+                                ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
                             }
                         }
                         break;
@@ -803,9 +1063,10 @@ namespace AssetStudio
                             int arrayEnd = nextSibling[i];
                             if ((m_Nodes[i + 1].m_MetaFlag & 0x4000) != 0)
                                 align = true;
-                            append = false;
-                            sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
-                            sb.Append('\t', level + 1).Append("Array Array\r\n");
+                            WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                            writer.Write("\r\n");
+                            WriteIndent(writer, level + 1);
+                            writer.Write("Array Array\r\n");
                             CheckObjectBytesAvailable(reader, 4);
                             var size = reader.ReadInt32();
                             int elemIndex = i + 3;
@@ -819,7 +1080,10 @@ namespace AssetStudio
                             }
                             bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
                                 elemIndex, secondIndex: null, depth + 1, out bool alignElements);
-                            sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                            WriteIndent(writer, level + 1);
+                            writer.Write("int size = ");
+                            WriteFormattedValue(writer, size, default);
+                            writer.Write("\r\n");
                             i = arrayEnd - 1;
                             if (zeroByteElements)
                             {
@@ -830,9 +1094,12 @@ namespace AssetStudio
                             for (int j = 0; j < size; j++)
                             {
                                 long posBefore = reader.Position;
-                                sb.Append('\t', level + 2).Append('[').Append(j.ToString(CultureInfo.InvariantCulture)).Append("]\r\n");
+                                WriteIndent(writer, level + 2);
+                                writer.Write('[');
+                                WriteFormattedValue(writer, j, default);
+                                writer.Write("]\r\n");
                                 int tmp = elemIndex;
-                                ReadStringValue(sb, m_Nodes, nextSibling, reader, ref tmp, depth + 1, levelOffset);
+                                ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref tmp, depth + 1, levelOffset);
                                 if (!zeroByteElements && j == 0 && reader.Position == posBefore)
                                     ValidateEmptyCollectionCount(size, "Array");
                             }
@@ -840,21 +1107,19 @@ namespace AssetStudio
                         }
                         else //Class
                         {
-                            append = false;
-                            sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
+                            WriteNodePrefix(writer, level, varTypeStr, varNameStr);
+                            writer.Write("\r\n");
                             int childStart = i + 1;
                             int childEnd = nextSibling[i];
                             i = childEnd - 1;
                             for (int j = childStart; j < childEnd; j++)
                             {
-                                ReadStringValue(sb, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
+                                ReadStringValueTo(writer, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
                             }
                             break;
                         }
                     }
             }
-            if (append)
-                sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append(" = ").Append(formattedValue).Append("\r\n");
             if (align)
                 reader.AlignStream();
         }

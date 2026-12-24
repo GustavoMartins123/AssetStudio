@@ -1,11 +1,12 @@
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AssetStudio.BatchExport;
 
 namespace AssetStudio.SpecializedExport
 {
@@ -202,24 +203,48 @@ namespace AssetStudio.SpecializedExport
             string header = string.Create(
                 CultureInfo.InvariantCulture,
                 $"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n");
-            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
-            stream.Write(headerBytes, 0, headerBytes.Length);
-
-            var rowBuffer = new byte[checked(width * 4)];
-            for (int y = 0; y < height; y++)
+            Span<byte> headerBytes = stackalloc byte[128];
+            if (Encoding.ASCII.TryGetBytes(header, headerBytes, out int headerByteCount))
             {
-                int rowFloatBase = y * width * 4;
-                for (int x = 0; x < width; x++)
+                stream.Write(headerBytes.Slice(0, headerByteCount));
+            }
+            else
+            {
+                byte[] rentedHeader = ArrayPool<byte>.Shared.Rent(Encoding.ASCII.GetByteCount(header));
+                try
                 {
-                    int fIdx = rowFloatBase + x * 4;
-                    float r = MathF.Max(0f, float.IsFinite(rgbaFloats[fIdx]) ? rgbaFloats[fIdx] : 0f);
-                    float g = MathF.Max(0f, float.IsFinite(rgbaFloats[fIdx + 1]) ? rgbaFloats[fIdx + 1] : 0f);
-                    float b = MathF.Max(0f, float.IsFinite(rgbaFloats[fIdx + 2]) ? rgbaFloats[fIdx + 2] : 0f);
-
-                    int bIdx = x * 4;
-                    EncodeRgbe(r, g, b, rowBuffer.AsSpan(bIdx, 4));
+                    int written = Encoding.ASCII.GetBytes(header, rentedHeader);
+                    stream.Write(rentedHeader, 0, written);
                 }
-                stream.Write(rowBuffer, 0, rowBuffer.Length);
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rentedHeader);
+                }
+            }
+
+            int rowBytes = checked(width * 4);
+            byte[] rowBuffer = ArrayPool<byte>.Shared.Rent(rowBytes);
+            try
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    int rowFloatBase = y * width * 4;
+                    for (int x = 0; x < width; x++)
+                    {
+                        int fIdx = rowFloatBase + x * 4;
+                        float r = MathF.Max(0f, float.IsFinite(rgbaFloats[fIdx]) ? rgbaFloats[fIdx] : 0f);
+                        float g = MathF.Max(0f, float.IsFinite(rgbaFloats[fIdx + 1]) ? rgbaFloats[fIdx + 1] : 0f);
+                        float b = MathF.Max(0f, float.IsFinite(rgbaFloats[fIdx + 2]) ? rgbaFloats[fIdx + 2] : 0f);
+
+                        int bIdx = x * 4;
+                        EncodeRgbe(r, g, b, rowBuffer.AsSpan(bIdx, 4));
+                    }
+                    stream.Write(rowBuffer, 0, rowBytes);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rowBuffer);
             }
         }
 
@@ -237,20 +262,23 @@ namespace AssetStudio.SpecializedExport
                 return false;
             }
 
+            byte[] readBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            byte[]? rowBuffer = null;
+            byte[]? lineBuffer = null;
             try
             {
-                using var ms = new MemoryStream();
-                stream.CopyTo(ms);
-                byte[] data = ms.ToArray();
-                int pos = 0;
+                int bufPos = 0;
+                int bufCount = 0;
+                lineBuffer = ArrayPool<byte>.Shared.Rent(256);
 
-                if (!TryReadAsciiLine(data, ref pos, out string magic) || !magic.StartsWith("#?RADIANCE", StringComparison.Ordinal))
+                if (!TryReadAsciiLineStreaming(stream, readBuffer, ref bufPos, ref bufCount, ref lineBuffer, out string magic)
+                    || !magic.StartsWith("#?RADIANCE", StringComparison.Ordinal))
                 {
                     return false;
                 }
 
                 bool hasFormat = false;
-                while (TryReadAsciiLine(data, ref pos, out string line))
+                while (TryReadAsciiLineStreaming(stream, readBuffer, ref bufPos, ref bufCount, ref lineBuffer, out string line))
                 {
                     if (line.Length == 0)
                     {
@@ -262,7 +290,7 @@ namespace AssetStudio.SpecializedExport
                     }
                 }
 
-                if (!hasFormat || !TryReadAsciiLine(data, ref pos, out string resLine))
+                if (!hasFormat || !TryReadAsciiLineStreaming(stream, readBuffer, ref bufPos, ref bufCount, ref lineBuffer, out string resLine))
                 {
                     return false;
                 }
@@ -276,38 +304,69 @@ namespace AssetStudio.SpecializedExport
                     || width <= 0
                     || height <= 0)
                 {
+                    width = 0;
+                    height = 0;
                     return false;
                 }
 
-                long pixelBytes = (long)width * height * 4L;
-                if (pos + pixelBytes > data.Length)
+                long rgbCountLong = (long)width * height * 3L;
+                if (rgbCountLong <= 0 || rgbCountLong > Array.MaxLength)
                 {
+                    width = 0;
+                    height = 0;
                     return false;
                 }
 
-                rgbFloats = new float[checked(width * height * 3)];
+                long requiredPixelBytes = (long)width * height * 4L;
+                if (stream.CanSeek)
+                {
+                    long remainingBytes = stream.Length - stream.Position + (bufCount - bufPos);
+                    if (remainingBytes < requiredPixelBytes)
+                    {
+                        width = 0;
+                        height = 0;
+                        return false;
+                    }
+                }
+
+                int rowBytes = checked(width * 4);
+                rowBuffer = ArrayPool<byte>.Shared.Rent(rowBytes);
+                var decoded = new float[(int)rgbCountLong];
                 int outIdx = 0;
-                for (int i = 0; i < width * height; i++)
+
+                for (int y = 0; y < height; y++)
                 {
-                    byte r = data[pos++];
-                    byte g = data[pos++];
-                    byte b = data[pos++];
-                    byte e = data[pos++];
-                    if (e == 0)
+                    if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, rowBuffer.AsSpan(0, rowBytes)))
                     {
-                        rgbFloats[outIdx++] = 0f;
-                        rgbFloats[outIdx++] = 0f;
-                        rgbFloats[outIdx++] = 0f;
+                        width = 0;
+                        height = 0;
+                        return false;
                     }
-                    else
+
+                    for (int x = 0; x < width; x++)
                     {
-                        float scale = MathF.ScaleB(1f, e - (128 + 8));
-                        rgbFloats[outIdx++] = (r + 0.5f) * scale;
-                        rgbFloats[outIdx++] = (g + 0.5f) * scale;
-                        rgbFloats[outIdx++] = (b + 0.5f) * scale;
+                        int p = x * 4;
+                        byte r = rowBuffer[p];
+                        byte g = rowBuffer[p + 1];
+                        byte b = rowBuffer[p + 2];
+                        byte e = rowBuffer[p + 3];
+                        if (e == 0)
+                        {
+                            decoded[outIdx++] = 0f;
+                            decoded[outIdx++] = 0f;
+                            decoded[outIdx++] = 0f;
+                        }
+                        else
+                        {
+                            float scale = MathF.ScaleB(1f, e - (128 + 8));
+                            decoded[outIdx++] = (r + 0.5f) * scale;
+                            decoded[outIdx++] = (g + 0.5f) * scale;
+                            decoded[outIdx++] = (b + 0.5f) * scale;
+                        }
                     }
                 }
 
+                rgbFloats = decoded;
                 return true;
             }
             catch
@@ -316,6 +375,18 @@ namespace AssetStudio.SpecializedExport
                 height = 0;
                 rgbFloats = Array.Empty<float>();
                 return false;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(readBuffer);
+                if (rowBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rowBuffer);
+                }
+                if (lineBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(lineBuffer);
+                }
             }
         }
 
@@ -326,8 +397,8 @@ namespace AssetStudio.SpecializedExport
             TextureMetadataDescriptor metadata,
             List<ExportLossEntry> losses)
         {
-            byte[]? rawBytes = texture.image_data?.GetData();
-            if (rawBytes == null || rawBytes.Length == 0)
+            var resource = texture.image_data;
+            if (resource == null || resource.LongSize <= 0)
             {
                 return new TextureExportResult
                 {
@@ -339,11 +410,58 @@ namespace AssetStudio.SpecializedExport
             }
 
             string payloadPath = Path.Combine(fullDir, $"{safeBase}.rawtex");
-            File.WriteAllBytes(payloadPath, rawBytes);
+            var (writtenBytes, sha256Hex) = HashingWriteStream.WriteAtomicWithHash(payloadPath, outStream =>
+            {
+                using var session = resource.OpenReadSession();
+                long totalSize = session.Size;
+                if (totalSize <= 0)
+                {
+                    return;
+                }
 
-            byte[] hash = SHA256.HashData(rawBytes);
-            metadata.RawPayloadSizeBytes = rawBytes.Length;
-            metadata.RawPayloadSha256 = Convert.ToHexString(hash).ToLowerInvariant();
+                const int ChunkBytes = 64 * 1024;
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(ChunkBytes);
+                try
+                {
+                    long offset = 0;
+                    while (offset < totalSize)
+                    {
+                        int toRead = (int)Math.Min(ChunkBytes, totalSize - offset);
+                        session.ReadSegment(offset, buffer, 0, toRead);
+                        outStream.Write(buffer, 0, toRead);
+                        offset += toRead;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            });
+
+            if (writtenBytes <= 0)
+            {
+                try
+                {
+                    if (File.Exists(payloadPath))
+                    {
+                        File.Delete(payloadPath);
+                    }
+                }
+                catch
+                {
+                }
+
+                return new TextureExportResult
+                {
+                    Success = false,
+                    Metadata = metadata,
+                    LossEntries = losses,
+                    ErrorMessage = $"Texture '{texture.m_Name}' has no raw image payload available."
+                };
+            }
+
+            metadata.RawPayloadSizeBytes = writtenBytes;
+            metadata.RawPayloadSha256 = sha256Hex;
             metadata.ExportMode = TextureExportMode.RawPayload.ToString();
             metadata.OutputFormat = "RawPayload";
             metadata.LossEntries = losses;
@@ -374,34 +492,44 @@ namespace AssetStudio.SpecializedExport
 
             if (IsHdrTargetFormat(format))
             {
-                if (!HdrTextureExporter.TryDecodeLinearRgbaFloat(
+                if (!HdrTextureExporter.TryDecodeLinearRgbaFloatPooled(
                     texture,
-                    out var rgbaFloats,
+                    out float[]? rgbaFloats,
+                    out int floatCount,
                     out int width,
                     out int height,
                     out _,
                     options.FlipVertical,
-                    mipLevel))
+                    mipLevel)
+                    || rgbaFloats == null)
                 {
                     error = $"Failed to decode texture '{texture.m_Name}' ({texture.m_TextureFormat}, mip {mipLevel}) to linear RGBA float.";
                     return false;
                 }
 
-                using var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                switch (format)
+                try
                 {
-                    case TextureTargetFormat.ExrHalf:
-                        HdrTextureExporter.WriteExr(fs, rgbaFloats, width, height, ExrPixelFormat.HalfFloat);
-                        return true;
-                    case TextureTargetFormat.ExrFloat32:
-                        HdrTextureExporter.WriteExr(fs, rgbaFloats, width, height, ExrPixelFormat.Float32);
-                        return true;
-                    case TextureTargetFormat.Float32Tiff:
-                        HdrTextureExporter.WriteFloat32Tiff(fs, rgbaFloats, width, height);
-                        return true;
-                    case TextureTargetFormat.RadianceHdr:
-                        WriteRadianceHdr(fs, rgbaFloats, width, height);
-                        return true;
+                    var floatSpan = rgbaFloats.AsSpan(0, floatCount);
+                    using var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
+                    switch (format)
+                    {
+                        case TextureTargetFormat.ExrHalf:
+                            HdrTextureExporter.WriteExr(fs, floatSpan, width, height, ExrPixelFormat.HalfFloat);
+                            return true;
+                        case TextureTargetFormat.ExrFloat32:
+                            HdrTextureExporter.WriteExr(fs, floatSpan, width, height, ExrPixelFormat.Float32);
+                            return true;
+                        case TextureTargetFormat.Float32Tiff:
+                            HdrTextureExporter.WriteFloat32Tiff(fs, floatSpan, width, height);
+                            return true;
+                        case TextureTargetFormat.RadianceHdr:
+                            WriteRadianceHdr(fs, floatSpan, width, height);
+                            return true;
+                    }
+                }
+                finally
+                {
+                    BigArrayPool<float>.Shared.Return(rgbaFloats);
                 }
             }
 
@@ -590,32 +718,89 @@ namespace AssetStudio.SpecializedExport
             dst[3] = (byte)Math.Clamp(exp + 128, 0, 255);
         }
 
-        private static bool TryReadAsciiLine(byte[] data, ref int pos, out string line)
+        private static bool TryReadAsciiLineStreaming(
+            Stream stream,
+            byte[] readBuffer,
+            ref int bufPos,
+            ref int bufCount,
+            ref byte[] lineBuffer,
+            out string line)
         {
             line = string.Empty;
-            if (pos >= data.Length)
+            int lineLen = 0;
+            bool readAny = false;
+
+            while (true)
             {
-                return false;
+                if (bufPos >= bufCount)
+                {
+                    bufPos = 0;
+                    bufCount = stream.Read(readBuffer, 0, readBuffer.Length);
+                    if (bufCount <= 0)
+                    {
+                        if (!readAny)
+                        {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+
+                byte b = readBuffer[bufPos++];
+                readAny = true;
+                if (b == (byte)'\n')
+                {
+                    break;
+                }
+
+                if (lineLen == lineBuffer.Length)
+                {
+                    int newSize = checked(lineBuffer.Length * 2);
+                    byte[] expanded = ArrayPool<byte>.Shared.Rent(newSize);
+                    Buffer.BlockCopy(lineBuffer, 0, expanded, 0, lineLen);
+                    ArrayPool<byte>.Shared.Return(lineBuffer);
+                    lineBuffer = expanded;
+                }
+
+                lineBuffer[lineLen++] = b;
             }
 
-            int start = pos;
-            while (pos < data.Length && data[pos] != (byte)'\n')
+            if (lineLen > 0 && lineBuffer[lineLen - 1] == (byte)'\r')
             {
-                pos++;
+                lineLen--;
             }
 
-            int end = pos;
-            if (end > start && data[end - 1] == (byte)'\r')
+            line = Encoding.ASCII.GetString(lineBuffer, 0, lineLen);
+            return true;
+        }
+
+        private static bool TryReadExactBuffered(
+            Stream stream,
+            byte[] readBuffer,
+            ref int bufPos,
+            ref int bufCount,
+            Span<byte> destination)
+        {
+            int copied = 0;
+            int available = bufCount - bufPos;
+            if (available > 0)
             {
-                end--;
+                int fromBuf = Math.Min(available, destination.Length);
+                readBuffer.AsSpan(bufPos, fromBuf).CopyTo(destination);
+                bufPos += fromBuf;
+                copied += fromBuf;
             }
 
-            if (pos < data.Length && data[pos] == (byte)'\n')
+            while (copied < destination.Length)
             {
-                pos++;
+                int read = stream.Read(destination.Slice(copied));
+                if (read <= 0)
+                {
+                    return false;
+                }
+                copied += read;
             }
 
-            line = Encoding.ASCII.GetString(data, start, end - start);
             return true;
         }
 

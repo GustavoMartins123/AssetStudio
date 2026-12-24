@@ -3,11 +3,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using AssetStudio.BatchExport;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio
@@ -339,15 +339,21 @@ namespace AssetStudio
                             string? imageSha256 = null;
                             try
                             {
-                                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
                                 {
-                                    bitmap.WriteToStream(fs, options.ImageFormat, options.WebpQuality, options.WebpLossless);
-                                    fs.Flush();
-                                }
+                                    if (options.ComputeImageChecksums)
+                                    {
+                                        using var hashingStream = new HashingWriteStream(fs, leaveOpen: true);
+                                        bitmap.WriteToStream(hashingStream, options.ImageFormat, options.WebpQuality, options.WebpLossless);
+                                        hashingStream.Flush();
+                                        imageSha256 = hashingStream.CompleteHashHex();
+                                    }
+                                    else
+                                    {
+                                        bitmap.WriteToStream(fs, options.ImageFormat, options.WebpQuality, options.WebpLossless);
+                                    }
 
-                                if (options.ComputeImageChecksums)
-                                {
-                                    imageSha256 = ComputeFileSha256(tmpPath);
+                                    fs.Flush();
                                 }
 
                                 File.Move(tmpPath, targetPath, overwrite: true);
@@ -450,12 +456,6 @@ namespace AssetStudio
                 TryDeleteFile(tmpPath);
                 throw;
             }
-        }
-
-        private static string ComputeFileSha256(string filePath)
-        {
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
-            return Convert.ToHexStringLower(SHA256.HashData(fs));
         }
 
         private static void TryDeleteFile(string path)

@@ -423,7 +423,8 @@ namespace AssetStudio
 
         public static MemoryStream ConvertToStream(this SKBitmap image, ImageFormat imageFormat)
         {
-            var stream = new MemoryStream();
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            var stream = new MemoryStream(EstimateInitialStreamCapacity(image, imageFormat));
             image.WriteToStream(stream, imageFormat);
             return stream;
         }
@@ -431,7 +432,7 @@ namespace AssetStudio
         public static MemoryStream ConvertToStream(this SKBitmap image, ImageFormat imageFormat, int webpQuality, bool webpLossless = false)
         {
             if (image == null) throw new ArgumentNullException(nameof(image));
-            var stream = new MemoryStream();
+            var stream = new MemoryStream(EstimateInitialStreamCapacity(image, imageFormat));
             if (imageFormat == ImageFormat.Webp)
             {
                 WriteWebp(image, stream, webpQuality, webpLossless);
@@ -441,6 +442,17 @@ namespace AssetStudio
                 image.WriteToStream(stream, imageFormat);
             }
             return stream;
+        }
+
+        private static int EstimateInitialStreamCapacity(SKBitmap image, ImageFormat imageFormat)
+        {
+            long pixelCount = (long)Math.Max(0, image.Width) * Math.Max(0, image.Height);
+            return imageFormat switch
+            {
+                ImageFormat.Bmp => pixelCount > 0 && 54L + pixelCount * 4L <= int.MaxValue ? (int)(54L + pixelCount * 4L) : 4096,
+                ImageFormat.Tga => pixelCount > 0 && 18L + pixelCount * 4L <= int.MaxValue ? (int)(18L + pixelCount * 4L) : 4096,
+                _ => (int)Math.Clamp(pixelCount, 4096L, 64L * 1024L)
+            };
         }
 
         private static void WriteWebp(SKBitmap image, Stream stream, int quality = 90, bool lossless = false)
@@ -467,13 +479,13 @@ namespace AssetStudio
                 }
 
                 var compression = lossless ? SKWebpEncoderCompression.Lossless : SKWebpEncoderCompression.Lossy;
-                using var data = pixmap.Encode(new SKWebpEncoderOptions(compression, clampedQuality));
-                if (data == null)
+                using var wstream = new SKManagedWStream(stream);
+                if (!pixmap.Encode(wstream, new SKWebpEncoderOptions(compression, clampedQuality)))
                 {
                     throw new InvalidOperationException("Failed to encode bitmap as WebP.");
                 }
 
-                data.SaveTo(stream);
+                wstream.Flush();
                 GC.KeepAlive(source);
             }
             finally
@@ -507,13 +519,14 @@ namespace AssetStudio
                 throw new InvalidOperationException("Failed to access bitmap pixels for PNG encoding.");
             }
 
-            using var data = pixmap.Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, zLibLevel: 1));
-            if (data == null)
+            using var wstream = new SKManagedWStream(stream);
+            if (!pixmap.Encode(wstream, new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, zLibLevel: 1)))
             {
                 throw new InvalidOperationException("Failed to encode bitmap as PNG.");
             }
 
-            data.SaveTo(stream);
+            wstream.Flush();
+            GC.KeepAlive(image);
         }
 
         private static void WriteJpeg(SKBitmap image, Stream stream)
@@ -525,13 +538,13 @@ namespace AssetStudio
             }
 
             using var opaquePixmap = new SKPixmap(pixmap.Info.WithAlphaType(SKAlphaType.Opaque), pixmap.GetPixels(), pixmap.RowBytes);
-            using var data = opaquePixmap.Encode(SKEncodedImageFormat.Jpeg, 95);
-            if (data == null)
+            using var wstream = new SKManagedWStream(stream);
+            if (!opaquePixmap.Encode(wstream, SKEncodedImageFormat.Jpeg, 95))
             {
                 throw new InvalidOperationException("Failed to encode bitmap as JPEG.");
             }
 
-            data.SaveTo(stream);
+            wstream.Flush();
             GC.KeepAlive(image);
         }
 

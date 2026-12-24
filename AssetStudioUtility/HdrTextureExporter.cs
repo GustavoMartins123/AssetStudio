@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -191,6 +192,87 @@ namespace AssetStudio
 
             rgbaFloats = output;
             return true;
+        }
+
+        internal static bool TryDecodeLinearRgbaFloatPooled(
+            Texture2D? texture,
+            out float[]? rentedBuffer,
+            out int floatCount,
+            out int width,
+            out int height,
+            out HdrDecodeMetadata? metadata,
+            bool flipVertical = true,
+            int mipLevel = 0)
+        {
+            rentedBuffer = null;
+            floatCount = 0;
+            width = 0;
+            height = 0;
+            metadata = null;
+
+            if (texture == null || texture.m_Width <= 0 || texture.m_Height <= 0 || mipLevel < 0)
+            {
+                return false;
+            }
+
+            var rawBytes = ReadLinearMipRawBytes(texture, mipLevel, out var mipInfo);
+            if (rawBytes == null || mipInfo.Width <= 0 || mipInfo.Height <= 0)
+            {
+                return false;
+            }
+
+            width = mipInfo.Width;
+            height = mipInfo.Height;
+
+            long floatCountLong = (long)width * height * 4L;
+            if (floatCountLong <= 0 || floatCountLong > Array.MaxLength)
+            {
+                width = 0;
+                height = 0;
+                return false;
+            }
+
+            int count = (int)floatCountLong;
+            var rented = BigArrayPool<float>.Shared.Rent(count);
+            bool success = false;
+            try
+            {
+                var output = rented.AsSpan(0, count);
+                if (!DecodeFormatInto(
+                    texture,
+                    rawBytes,
+                    output,
+                    width,
+                    height,
+                    flipVertical,
+                    out bool preservedTrueFloatRange))
+                {
+                    width = 0;
+                    height = 0;
+                    return false;
+                }
+
+                ComputeRangeMetadata(
+                    output,
+                    texture.m_TextureFormat,
+                    mipLevel,
+                    width,
+                    height,
+                    preservedTrueFloatRange,
+                    out metadata);
+
+                rentedBuffer = rented;
+                floatCount = count;
+                success = true;
+                return true;
+            }
+            finally
+            {
+                if (!success)
+                {
+                    BigArrayPool<float>.Shared.Return(rented);
+                }
+            }
         }
 
         private static bool DecodeFormatInto(
@@ -399,45 +481,53 @@ namespace AssetStudio
             }
 
             // Scanline blocks (y = 0 .. height - 1), planar channel order: A, B, G, R
-            var scanlineBuffer = new byte[8 + scanlinePixelDataSize];
+            int scanlineBlockLength = 8 + scanlinePixelDataSize;
+            byte[] scanlineBuffer = BigArrayPool<byte>.Shared.Rent(scanlineBlockLength);
             int planeBytes = width * bytesPerSample;
             int offsetA = 8;
             int offsetB = offsetA + planeBytes;
             int offsetG = offsetB + planeBytes;
             int offsetR = offsetG + planeBytes;
 
-            for (int y = 0; y < height; y++)
+            try
             {
-                BinaryPrimitives.WriteInt32LittleEndian(scanlineBuffer.AsSpan(0, 4), y);
-                BinaryPrimitives.WriteInt32LittleEndian(scanlineBuffer.AsSpan(4, 4), scanlinePixelDataSize);
-
-                int rowFloatBase = y * width * 4;
-                if (pixelFormat == ExrPixelFormat.HalfFloat)
+                for (int y = 0; y < height; y++)
                 {
-                    for (int x = 0; x < width; x++)
-                    {
-                        int p = rowFloatBase + x * 4;
-                        int xOff = x * 2;
-                        BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetA + xOff, 2), (Half)rgbaFloats[p + 3]);
-                        BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetB + xOff, 2), (Half)rgbaFloats[p + 2]);
-                        BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetG + xOff, 2), (Half)rgbaFloats[p + 1]);
-                        BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetR + xOff, 2), (Half)rgbaFloats[p]);
-                    }
-                }
-                else
-                {
-                    for (int x = 0; x < width; x++)
-                    {
-                        int p = rowFloatBase + x * 4;
-                        int xOff = x * 4;
-                        BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetA + xOff, 4), rgbaFloats[p + 3]);
-                        BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetB + xOff, 4), rgbaFloats[p + 2]);
-                        BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetG + xOff, 4), rgbaFloats[p + 1]);
-                        BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetR + xOff, 4), rgbaFloats[p]);
-                    }
-                }
+                    BinaryPrimitives.WriteInt32LittleEndian(scanlineBuffer.AsSpan(0, 4), y);
+                    BinaryPrimitives.WriteInt32LittleEndian(scanlineBuffer.AsSpan(4, 4), scanlinePixelDataSize);
 
-                stream.Write(scanlineBuffer, 0, scanlineBuffer.Length);
+                    int rowFloatBase = y * width * 4;
+                    if (pixelFormat == ExrPixelFormat.HalfFloat)
+                    {
+                        for (int x = 0; x < width; x++)
+                        {
+                            int p = rowFloatBase + x * 4;
+                            int xOff = x * 2;
+                            BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetA + xOff, 2), (Half)rgbaFloats[p + 3]);
+                            BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetB + xOff, 2), (Half)rgbaFloats[p + 2]);
+                            BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetG + xOff, 2), (Half)rgbaFloats[p + 1]);
+                            BinaryPrimitives.WriteHalfLittleEndian(scanlineBuffer.AsSpan(offsetR + xOff, 2), (Half)rgbaFloats[p]);
+                        }
+                    }
+                    else
+                    {
+                        for (int x = 0; x < width; x++)
+                        {
+                            int p = rowFloatBase + x * 4;
+                            int xOff = x * 4;
+                            BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetA + xOff, 4), rgbaFloats[p + 3]);
+                            BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetB + xOff, 4), rgbaFloats[p + 2]);
+                            BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetG + xOff, 4), rgbaFloats[p + 1]);
+                            BinaryPrimitives.WriteSingleLittleEndian(scanlineBuffer.AsSpan(offsetR + xOff, 4), rgbaFloats[p]);
+                        }
+                    }
+
+                    stream.Write(scanlineBuffer, 0, scanlineBlockLength);
+                }
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(scanlineBuffer);
             }
         }
 
@@ -456,42 +546,42 @@ namespace AssetStudio
                 return false;
             }
 
+            byte[] readBuffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            byte[]? attrBuffer = null;
+            byte[]? nameBuffer = null;
+            byte[]? offsetBytes = null;
+            ulong[]? offsets = null;
+            byte[]? scanlineBuffer = null;
+            (ulong Offset, int Row)[]? orderedRows = null;
+
             try
             {
-                byte[] data;
-                if (stream is MemoryStream ms && ms.TryGetBuffer(out var seg))
-                {
-                    int start = (int)ms.Position;
-                    int remaining = seg.Count - start;
-                    if (remaining < 8)
-                    {
-                        return false;
-                    }
-                    data = new byte[remaining];
-                    Buffer.BlockCopy(seg.Array!, seg.Offset + start, data, 0, remaining);
-                }
-                else
-                {
-                    using var copy = new MemoryStream();
-                    stream.CopyTo(copy);
-                    data = copy.ToArray();
-                }
-
-                if (data.Length < 16)
+                bool canSeek = stream.CanSeek;
+                long streamStart = canSeek ? stream.Position : 0L;
+                long streamLength = canSeek ? stream.Length : long.MaxValue;
+                if (canSeek && streamLength - streamStart < 16)
                 {
                     return false;
                 }
 
-                int pos = 0;
-                uint magic = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4));
-                pos += 4;
+                int bufPos = 0;
+                int bufCount = 0;
+                long relativePos = 0L;
+                nameBuffer = ArrayPool<byte>.Shared.Rent(256);
+
+                Span<byte> fixedHeader = stackalloc byte[8];
+                if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, fixedHeader))
+                {
+                    return false;
+                }
+
+                uint magic = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(0, 4));
                 if (magic != ExrMagicNumber)
                 {
                     return false;
                 }
 
-                uint versionField = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4));
-                pos += 4;
+                uint versionField = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(4, 4));
                 if ((versionField & 0xFFu) != 2u || (versionField & ~0xFFu) != 0u)
                 {
                     return false;
@@ -502,46 +592,63 @@ namespace AssetStudio
                 (int XMin, int YMin, int XMax, int YMax)? dataWindow = null;
                 bool hasDisplayWindow = false;
                 bool hasLineOrder = false;
+                Span<byte> sizeScratch = stackalloc byte[4];
+                Span<byte> singleByte = stackalloc byte[1];
+                Span<byte> boxScratch = stackalloc byte[16];
 
-                while (pos < data.Length)
+                while (true)
                 {
-                    if (data[pos] == 0)
+                    if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, singleByte))
                     {
-                        pos++;
+                        return false;
+                    }
+
+                    if (singleByte[0] == 0)
+                    {
                         break;
                     }
 
-                    if (!TryReadNullTerminatedAscii(data, ref pos, out string attrName)
-                        || !TryReadNullTerminatedAscii(data, ref pos, out string attrType)
-                        || pos + 4 > data.Length)
+                    if (!TryReadNullTerminatedAsciiStreaming(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, singleByte[0], ref nameBuffer, out string attrName)
+                        || !TryReadNullTerminatedAsciiStreaming(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, null, ref nameBuffer, out string attrType)
+                        || !TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, sizeScratch))
                     {
                         return false;
                     }
 
-                    int attrSize = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4));
-                    pos += 4;
-                    if (attrSize < 0 || pos > data.Length - attrSize)
+                    int attrSize = BinaryPrimitives.ReadInt32LittleEndian(sizeScratch);
+                    if (attrSize < 0 || (canSeek && attrSize > streamLength - streamStart - relativePos))
                     {
                         return false;
                     }
-
-                    int valueStart = pos;
-                    int valueEnd = pos + attrSize;
 
                     if (attrName == "channels" && attrType == "chlist")
                     {
-                        channels = new List<(string Name, int PixelType)>();
-                        int cPos = valueStart;
-                        string? prevName = null;
-                        while (cPos < valueEnd)
+                        if (attrBuffer == null || attrBuffer.Length < attrSize)
                         {
-                            if (data[cPos] == 0)
+                            if (attrBuffer != null)
+                            {
+                                ArrayPool<byte>.Shared.Return(attrBuffer);
+                            }
+                            attrBuffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, attrSize));
+                        }
+
+                        if (attrSize > 0 && !TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, attrBuffer.AsSpan(0, attrSize)))
+                        {
+                            return false;
+                        }
+
+                        channels = new List<(string Name, int PixelType)>();
+                        int cPos = 0;
+                        string? prevName = null;
+                        while (cPos < attrSize)
+                        {
+                            if (attrBuffer[cPos] == 0)
                             {
                                 cPos++;
                                 break;
                             }
 
-                            if (!TryReadNullTerminatedAscii(data, ref cPos, out string chName) || cPos + 16 > valueEnd)
+                            if (!TryReadNullTerminatedAscii(attrBuffer, attrSize, ref cPos, out string chName) || cPos + 16 > attrSize)
                             {
                                 return false;
                             }
@@ -552,9 +659,9 @@ namespace AssetStudio
                             }
                             prevName = chName;
 
-                            int pixelType = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(cPos, 4));
-                            int xSampling = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(cPos + 8, 4));
-                            int ySampling = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(cPos + 12, 4));
+                            int pixelType = BinaryPrimitives.ReadInt32LittleEndian(attrBuffer.AsSpan(cPos, 4));
+                            int xSampling = BinaryPrimitives.ReadInt32LittleEndian(attrBuffer.AsSpan(cPos + 8, 4));
+                            int ySampling = BinaryPrimitives.ReadInt32LittleEndian(attrBuffer.AsSpan(cPos + 12, 4));
                             cPos += 16;
 
                             if (xSampling != 1 || ySampling != 1 || (pixelType != 1 && pixelType != 2))
@@ -567,26 +674,47 @@ namespace AssetStudio
                     }
                     else if (attrName == "compression" && attrSize == 1)
                     {
-                        compression = data[valueStart];
+                        if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, singleByte))
+                        {
+                            return false;
+                        }
+                        compression = singleByte[0];
                     }
                     else if (attrName == "dataWindow" && attrType == "box2i" && attrSize == 16)
                     {
+                        if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, boxScratch))
+                        {
+                            return false;
+                        }
                         dataWindow = (
-                            BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(valueStart, 4)),
-                            BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(valueStart + 4, 4)),
-                            BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(valueStart + 8, 4)),
-                            BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(valueStart + 12, 4)));
+                            BinaryPrimitives.ReadInt32LittleEndian(boxScratch.Slice(0, 4)),
+                            BinaryPrimitives.ReadInt32LittleEndian(boxScratch.Slice(4, 4)),
+                            BinaryPrimitives.ReadInt32LittleEndian(boxScratch.Slice(8, 4)),
+                            BinaryPrimitives.ReadInt32LittleEndian(boxScratch.Slice(12, 4)));
                     }
                     else if (attrName == "displayWindow" && attrType == "box2i" && attrSize == 16)
                     {
+                        if (!TrySkipBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, attrSize))
+                        {
+                            return false;
+                        }
                         hasDisplayWindow = true;
                     }
                     else if (attrName == "lineOrder" && attrSize == 1)
                     {
+                        if (!TrySkipBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, attrSize))
+                        {
+                            return false;
+                        }
                         hasLineOrder = true;
                     }
-
-                    pos = valueEnd;
+                    else
+                    {
+                        if (!TrySkipBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, attrSize))
+                        {
+                            return false;
+                        }
+                    }
                 }
 
                 if (channels == null || channels.Count == 0 || compression != 0 || dataWindow == null || !hasDisplayWindow || !hasLineOrder)
@@ -611,15 +739,22 @@ namespace AssetStudio
                 }
 
                 long offsetTableBytes = (long)parsedH * 8L;
-                if (pos > data.Length - offsetTableBytes)
+                if (offsetTableBytes > int.MaxValue || (canSeek && offsetTableBytes > streamLength - streamStart - relativePos))
                 {
                     return false;
                 }
 
-                var offsets = new ulong[parsedH];
+                int offsetTableLen = (int)offsetTableBytes;
+                offsetBytes = ArrayPool<byte>.Shared.Rent(offsetTableLen);
+                if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, offsetBytes.AsSpan(0, offsetTableLen)))
+                {
+                    return false;
+                }
+
+                offsets = ArrayPool<ulong>.Shared.Rent(parsedH);
                 for (int y = 0; y < parsedH; y++)
                 {
-                    offsets[y] = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(pos + y * 8, 8));
+                    offsets[y] = BinaryPrimitives.ReadUInt64LittleEndian(offsetBytes.AsSpan(y * 8, 8));
                 }
 
                 int expectedScanlineBytes = 0;
@@ -629,6 +764,11 @@ namespace AssetStudio
                     expectedScanlineBytes = checked(expectedScanlineBytes + parsedW * bps);
                 }
 
+                if (canSeek && streamLength - streamStart - relativePos < 8L + expectedScanlineBytes)
+                {
+                    return false;
+                }
+
                 var pixels = new float[(int)floatCountLong];
                 // Default alpha to 1.0f in case an EXR has no A channel
                 for (int i = 3; i < pixels.Length; i += 4)
@@ -636,67 +776,78 @@ namespace AssetStudio
                     pixels[i] = 1.0f;
                 }
 
-                for (int row = 0; row < parsedH; row++)
+                scanlineBuffer = BigArrayPool<byte>.Shared.Rent(Math.Max(1, expectedScanlineBytes));
+                Span<byte> blockHeader = stackalloc byte[8];
+
+                if (canSeek)
                 {
-                    if (offsets[row] > (ulong)(data.Length - 8))
+                    long availableStreamBytes = streamLength - streamStart;
+                    for (int row = 0; row < parsedH; row++)
                     {
-                        return false;
-                    }
-
-                    int blockOffset = (int)offsets[row];
-                    int scanlineY = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(blockOffset, 4));
-                    int dataSize = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(blockOffset + 4, 4));
-                    if (dataSize != expectedScanlineBytes || scanlineY < dw.YMin || scanlineY > dw.YMax)
-                    {
-                        return false;
-                    }
-
-                    int pixelStart = blockOffset + 8;
-                    if (pixelStart > data.Length - dataSize)
-                    {
-                        return false;
-                    }
-
-                    int dstRow = scanlineY - dw.YMin;
-                    int dstRowBase = dstRow * parsedW * 4;
-                    int chCursor = pixelStart;
-
-                    for (int c = 0; c < channels.Count; c++)
-                    {
-                        var (chName, pixelType) = channels[c];
-                        int targetChannel = chName switch
+                        if (availableStreamBytes < 8 || offsets[row] > (ulong)(availableStreamBytes - 8))
                         {
-                            "R" => 0,
-                            "G" => 1,
-                            "B" => 2,
-                            "A" => 3,
-                            _ => -1
-                        };
-
-                        if (pixelType == 1)
-                        {
-                            if (targetChannel >= 0)
-                            {
-                                for (int x = 0; x < parsedW; x++)
-                                {
-                                    pixels[dstRowBase + x * 4 + targetChannel] =
-                                        (float)BinaryPrimitives.ReadHalfLittleEndian(data.AsSpan(chCursor + x * 2, 2));
-                                }
-                            }
-                            chCursor += parsedW * 2;
+                            return false;
                         }
-                        else
+
+                        stream.Position = streamStart + (long)offsets[row];
+                        stream.ReadExactly(blockHeader);
+                        int scanlineY = BinaryPrimitives.ReadInt32LittleEndian(blockHeader.Slice(0, 4));
+                        int dataSize = BinaryPrimitives.ReadInt32LittleEndian(blockHeader.Slice(4, 4));
+                        if (dataSize != expectedScanlineBytes || scanlineY < dw.YMin || scanlineY > dw.YMax)
                         {
-                            if (targetChannel >= 0)
-                            {
-                                for (int x = 0; x < parsedW; x++)
-                                {
-                                    pixels[dstRowBase + x * 4 + targetChannel] =
-                                        BinaryPrimitives.ReadSingleLittleEndian(data.AsSpan(chCursor + x * 4, 4));
-                                }
-                            }
-                            chCursor += parsedW * 4;
+                            return false;
                         }
+
+                        if (dataSize > streamLength - stream.Position)
+                        {
+                            return false;
+                        }
+
+                        stream.ReadExactly(scanlineBuffer, 0, dataSize);
+                        DecodeExrScanline(scanlineBuffer.AsSpan(0, dataSize), channels, parsedW, scanlineY - dw.YMin, pixels);
+                    }
+                }
+                else
+                {
+                    orderedRows = ArrayPool<(ulong Offset, int Row)>.Shared.Rent(parsedH);
+                    for (int row = 0; row < parsedH; row++)
+                    {
+                        orderedRows[row] = (offsets[row], row);
+                    }
+                    Array.Sort(orderedRows, 0, parsedH, Comparer<(ulong Offset, int Row)>.Create(static (a, b) => a.Offset.CompareTo(b.Offset)));
+
+                    for (int i = 0; i < parsedH; i++)
+                    {
+                        ulong blockOffset = orderedRows[i].Offset;
+                        if (blockOffset < (ulong)relativePos)
+                        {
+                            return false;
+                        }
+
+                        ulong gap = blockOffset - (ulong)relativePos;
+                        if (gap > long.MaxValue || !TrySkipBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, (long)gap))
+                        {
+                            return false;
+                        }
+
+                        if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, blockHeader))
+                        {
+                            return false;
+                        }
+
+                        int scanlineY = BinaryPrimitives.ReadInt32LittleEndian(blockHeader.Slice(0, 4));
+                        int dataSize = BinaryPrimitives.ReadInt32LittleEndian(blockHeader.Slice(4, 4));
+                        if (dataSize != expectedScanlineBytes || scanlineY < dw.YMin || scanlineY > dw.YMax)
+                        {
+                            return false;
+                        }
+
+                        if (!TryReadExactBuffered(stream, readBuffer, ref bufPos, ref bufCount, ref relativePos, scanlineBuffer.AsSpan(0, dataSize)))
+                        {
+                            return false;
+                        }
+
+                        DecodeExrScanline(scanlineBuffer.AsSpan(0, dataSize), channels, parsedW, scanlineY - dw.YMin, pixels);
                     }
                 }
 
@@ -711,6 +862,65 @@ namespace AssetStudio
                 height = 0;
                 rgbaFloats = Array.Empty<float>();
                 return false;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(readBuffer);
+                if (attrBuffer != null) ArrayPool<byte>.Shared.Return(attrBuffer);
+                if (nameBuffer != null) ArrayPool<byte>.Shared.Return(nameBuffer);
+                if (offsetBytes != null) ArrayPool<byte>.Shared.Return(offsetBytes);
+                if (offsets != null) ArrayPool<ulong>.Shared.Return(offsets);
+                if (scanlineBuffer != null) BigArrayPool<byte>.Shared.Return(scanlineBuffer);
+                if (orderedRows != null) ArrayPool<(ulong Offset, int Row)>.Shared.Return(orderedRows);
+            }
+        }
+
+        private static void DecodeExrScanline(
+            ReadOnlySpan<byte> scanlineData,
+            List<(string Name, int PixelType)> channels,
+            int parsedW,
+            int dstRow,
+            float[] pixels)
+        {
+            int dstRowBase = dstRow * parsedW * 4;
+            int chCursor = 0;
+
+            for (int c = 0; c < channels.Count; c++)
+            {
+                var (chName, pixelType) = channels[c];
+                int targetChannel = chName switch
+                {
+                    "R" => 0,
+                    "G" => 1,
+                    "B" => 2,
+                    "A" => 3,
+                    _ => -1
+                };
+
+                if (pixelType == 1)
+                {
+                    if (targetChannel >= 0)
+                    {
+                        for (int x = 0; x < parsedW; x++)
+                        {
+                            pixels[dstRowBase + x * 4 + targetChannel] =
+                                (float)BinaryPrimitives.ReadHalfLittleEndian(scanlineData.Slice(chCursor + x * 2, 2));
+                        }
+                    }
+                    chCursor += parsedW * 2;
+                }
+                else
+                {
+                    if (targetChannel >= 0)
+                    {
+                        for (int x = 0; x < parsedW; x++)
+                        {
+                            pixels[dstRowBase + x * 4 + targetChannel] =
+                                BinaryPrimitives.ReadSingleLittleEndian(scanlineData.Slice(chCursor + x * 4, 4));
+                        }
+                    }
+                    chCursor += parsedW * 4;
+                }
             }
         }
 
@@ -791,20 +1001,28 @@ namespace AssetStudio
             stream.Write(headerAndIfd);
 
             // Uncompressed IEEE-754 float32 RGBA pixel strip (row-by-row to avoid huge temp allocations)
-            var rowBuffer = new byte[checked(width * 16)];
-            for (int y = 0; y < height; y++)
+            int rowBytes = checked(width * 16);
+            byte[] rowBuffer = BigArrayPool<byte>.Shared.Rent(rowBytes);
+            try
             {
-                int rowFloatBase = y * width * 4;
-                for (int x = 0; x < width; x++)
+                for (int y = 0; y < height; y++)
                 {
-                    int fIdx = rowFloatBase + x * 4;
-                    int bIdx = x * 16;
-                    BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx, 4), rgbaFloats[fIdx]);
-                    BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx + 4, 4), rgbaFloats[fIdx + 1]);
-                    BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx + 8, 4), rgbaFloats[fIdx + 2]);
-                    BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx + 12, 4), rgbaFloats[fIdx + 3]);
+                    int rowFloatBase = y * width * 4;
+                    for (int x = 0; x < width; x++)
+                    {
+                        int fIdx = rowFloatBase + x * 4;
+                        int bIdx = x * 16;
+                        BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx, 4), rgbaFloats[fIdx]);
+                        BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx + 4, 4), rgbaFloats[fIdx + 1]);
+                        BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx + 8, 4), rgbaFloats[fIdx + 2]);
+                        BinaryPrimitives.WriteSingleLittleEndian(rowBuffer.AsSpan(bIdx + 12, 4), rgbaFloats[fIdx + 3]);
+                    }
+                    stream.Write(rowBuffer, 0, rowBytes);
                 }
-                stream.Write(rowBuffer, 0, rowBuffer.Length);
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(rowBuffer);
             }
         }
 
@@ -821,7 +1039,8 @@ namespace AssetStudio
                 return new HdrExportResult { Success = false, ErrorMessage = "Output path cannot be empty." };
             }
 
-            if (!TryDecodeLinearRgbaFloat(texture, out var rgbaFloats, out int width, out int height, out var metadata, flipVertical, mipLevel))
+            if (!TryDecodeLinearRgbaFloatPooled(texture, out float[]? rgbaFloats, out int floatCount, out int width, out int height, out var metadata, flipVertical, mipLevel)
+                || rgbaFloats == null)
             {
                 return new HdrExportResult
                 {
@@ -840,8 +1059,8 @@ namespace AssetStudio
                     Directory.CreateDirectory(dir);
                 }
 
-                using var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                WriteExr(fs, rgbaFloats, width, height, pixelFormat);
+                using var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
+                WriteExr(fs, rgbaFloats.AsSpan(0, floatCount), width, height, pixelFormat);
 
                 return new HdrExportResult
                 {
@@ -860,6 +1079,10 @@ namespace AssetStudio
                     Metadata = metadata,
                     ErrorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
                 };
+            }
+            finally
+            {
+                BigArrayPool<float>.Shared.Return(rgbaFloats);
             }
         }
 
@@ -875,7 +1098,8 @@ namespace AssetStudio
                 return new HdrExportResult { Success = false, ErrorMessage = "Output path cannot be empty." };
             }
 
-            if (!TryDecodeLinearRgbaFloat(texture, out var rgbaFloats, out int width, out int height, out var metadata, flipVertical, mipLevel))
+            if (!TryDecodeLinearRgbaFloatPooled(texture, out float[]? rgbaFloats, out int floatCount, out int width, out int height, out var metadata, flipVertical, mipLevel)
+                || rgbaFloats == null)
             {
                 return new HdrExportResult
                 {
@@ -894,8 +1118,8 @@ namespace AssetStudio
                     Directory.CreateDirectory(dir);
                 }
 
-                using var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                WriteFloat32Tiff(fs, rgbaFloats, width, height);
+                using var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
+                WriteFloat32Tiff(fs, rgbaFloats.AsSpan(0, floatCount), width, height);
 
                 return new HdrExportResult
                 {
@@ -914,6 +1138,10 @@ namespace AssetStudio
                     Metadata = metadata,
                     ErrorMessage = $"[{classified.Code}] {DiagnosticExceptionClassifier.FormatCompactSummary(ex)}"
                 };
+            }
+            finally
+            {
+                BigArrayPool<float>.Shared.Return(rgbaFloats);
             }
         }
 
@@ -1224,44 +1452,52 @@ namespace AssetStudio
                 return false;
             }
 
-            var bgra = new byte[(int)bgraBytesLong];
-            if (!converter.DecodeTexture2D(bgra))
+            int bgraLength = (int)bgraBytesLong;
+            byte[] bgra = BigArrayPool<byte>.Shared.Rent(bgraLength);
+            try
             {
-                return false;
-            }
-
-            bool isSrgb = texture.m_ColorSpace == 1 && !IsHdrFormat(texture.m_TextureFormat);
-            const float inv255 = 1.0f / 255.0f;
-
-            for (int y = 0; y < height; y++)
-            {
-                int dstY = flipVertical ? (height - 1 - y) : y;
-                int srcRow = y * width * 4;
-                int dstRow = dstY * width * 4;
-                for (int x = 0; x < width; x++)
+                if (!converter.DecodeTexture2D(bgra.AsSpan(0, bgraLength)))
                 {
-                    int s = srcRow + x * 4;
-                    int d = dstRow + x * 4;
-                    float b = bgra[s] * inv255;
-                    float g = bgra[s + 1] * inv255;
-                    float r = bgra[s + 2] * inv255;
-                    float a = bgra[s + 3] * inv255;
-
-                    if (isSrgb)
-                    {
-                        r = SrgbToLinear(r);
-                        g = SrgbToLinear(g);
-                        b = SrgbToLinear(b);
-                    }
-
-                    dst[d] = r;
-                    dst[d + 1] = g;
-                    dst[d + 2] = b;
-                    dst[d + 3] = a;
+                    return false;
                 }
-            }
 
-            return true;
+                bool isSrgb = texture.m_ColorSpace == 1 && !IsHdrFormat(texture.m_TextureFormat);
+                const float inv255 = 1.0f / 255.0f;
+
+                for (int y = 0; y < height; y++)
+                {
+                    int dstY = flipVertical ? (height - 1 - y) : y;
+                    int srcRow = y * width * 4;
+                    int dstRow = dstY * width * 4;
+                    for (int x = 0; x < width; x++)
+                    {
+                        int s = srcRow + x * 4;
+                        int d = dstRow + x * 4;
+                        float b = bgra[s] * inv255;
+                        float g = bgra[s + 1] * inv255;
+                        float r = bgra[s + 2] * inv255;
+                        float a = bgra[s + 3] * inv255;
+
+                        if (isSrgb)
+                        {
+                            r = SrgbToLinear(r);
+                            g = SrgbToLinear(g);
+                            b = SrgbToLinear(b);
+                        }
+
+                        dst[d] = r;
+                        dst[d + 1] = g;
+                        dst[d + 2] = b;
+                        dst[d + 3] = a;
+                    }
+                }
+
+                return true;
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(bgra);
+            }
         }
 
         private static float SrgbToLinear(float c)
@@ -1777,15 +2013,15 @@ namespace AssetStudio
             stream.WriteByte(0);
         }
 
-        private static bool TryReadNullTerminatedAscii(byte[] data, ref int pos, out string value)
+        private static bool TryReadNullTerminatedAscii(byte[] data, int end, ref int pos, out string value)
         {
             int start = pos;
-            while (pos < data.Length && data[pos] != 0)
+            while (pos < end && data[pos] != 0)
             {
                 pos++;
             }
 
-            if (pos >= data.Length)
+            if (pos >= end)
             {
                 value = string.Empty;
                 return false;
@@ -1793,6 +2029,126 @@ namespace AssetStudio
 
             value = Encoding.ASCII.GetString(data, start, pos - start);
             pos++; // consume NUL
+            return true;
+        }
+
+        private static bool TryReadNullTerminatedAsciiStreaming(
+            Stream stream,
+            byte[] readBuffer,
+            ref int bufPos,
+            ref int bufCount,
+            ref long relativePos,
+            byte? firstByte,
+            ref byte[] nameBuffer,
+            out string value)
+        {
+            value = string.Empty;
+            int length = 0;
+            if (firstByte.HasValue)
+            {
+                if (firstByte.Value == 0)
+                {
+                    return true;
+                }
+                nameBuffer[length++] = firstByte.Value;
+            }
+
+            while (true)
+            {
+                if (bufPos >= bufCount)
+                {
+                    bufPos = 0;
+                    bufCount = stream.Read(readBuffer, 0, readBuffer.Length);
+                    if (bufCount <= 0)
+                    {
+                        return false;
+                    }
+                }
+
+                byte b = readBuffer[bufPos++];
+                relativePos++;
+                if (b == 0)
+                {
+                    value = Encoding.ASCII.GetString(nameBuffer, 0, length);
+                    return true;
+                }
+
+                if (length == nameBuffer.Length)
+                {
+                    int newSize = checked(nameBuffer.Length * 2);
+                    byte[] expanded = ArrayPool<byte>.Shared.Rent(newSize);
+                    Buffer.BlockCopy(nameBuffer, 0, expanded, 0, length);
+                    ArrayPool<byte>.Shared.Return(nameBuffer);
+                    nameBuffer = expanded;
+                }
+
+                nameBuffer[length++] = b;
+            }
+        }
+
+        private static bool TryReadExactBuffered(
+            Stream stream,
+            byte[] readBuffer,
+            ref int bufPos,
+            ref int bufCount,
+            ref long relativePos,
+            Span<byte> destination)
+        {
+            int copied = 0;
+            int available = bufCount - bufPos;
+            if (available > 0)
+            {
+                int fromBuf = Math.Min(available, destination.Length);
+                readBuffer.AsSpan(bufPos, fromBuf).CopyTo(destination);
+                bufPos += fromBuf;
+                copied += fromBuf;
+                relativePos += fromBuf;
+            }
+
+            while (copied < destination.Length)
+            {
+                int read = stream.Read(destination.Slice(copied));
+                if (read <= 0)
+                {
+                    return false;
+                }
+                copied += read;
+                relativePos += read;
+            }
+
+            return true;
+        }
+
+        private static bool TrySkipBuffered(
+            Stream stream,
+            byte[] readBuffer,
+            ref int bufPos,
+            ref int bufCount,
+            ref long relativePos,
+            long byteCount)
+        {
+            long remaining = byteCount;
+            int available = bufCount - bufPos;
+            if (available > 0)
+            {
+                int fromBuf = (int)Math.Min(available, remaining);
+                bufPos += fromBuf;
+                remaining -= fromBuf;
+                relativePos += fromBuf;
+            }
+
+            while (remaining > 0)
+            {
+                int chunk = (int)Math.Min(readBuffer.Length, remaining);
+                int read = stream.Read(readBuffer, 0, chunk);
+                if (read <= 0)
+                {
+                    return false;
+                }
+                remaining -= read;
+                relativePos += read;
+            }
+
             return true;
         }
 

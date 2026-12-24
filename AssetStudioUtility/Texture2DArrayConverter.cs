@@ -3,6 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Texture2DDecoder;
 
 namespace AssetStudio
@@ -291,43 +292,98 @@ namespace AssetStudio
         public List<SKBitmap> ConvertAllSlicesToImages(bool flip = true)
         {
             var results = new List<SKBitmap>();
+            ForEachDecodedSlice(flip, (_, bitmap) =>
+            {
+                if (bitmap != null)
+                {
+                    results.Add(bitmap);
+                }
+            });
+            return results;
+        }
+
+        /// <summary>
+        /// Decodes slices sequentially and invokes <paramref name="onSlice"/> once per slice.
+        /// Crunched multi-face containers are unpacked once and sliced using a pooled buffer or span view.
+        /// The callback takes ownership of any non-null <see cref="SKBitmap"/> passed to it.
+        /// </summary>
+        public void ForEachDecodedSlice(bool flip, Action<int, SKBitmap?> onSlice, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(onSlice);
             if (!TryGetLayout(out long totalBytes, out long sliceStride, out long mip0Bytes, out long outputSize))
             {
-                return results;
+                return;
             }
 
+            if (IsCrunchedFormat(Format))
+            {
+                DecodeCrunchedSlicesStreaming((int)mip0Bytes, (int)outputSize, flip, onSlice, cancellationToken);
+                return;
+            }
+
+            int maxAvailableSlices = sliceStride > 0
+                ? (int)Math.Min(SliceCount, totalBytes / sliceStride)
+                : 0;
+            if (maxAvailableSlices <= 0)
+            {
+                return;
+            }
+
+            long requiredPerSlice = mip0Bytes > 0 ? mip0Bytes : sliceStride;
+            if (requiredPerSlice <= 0 || requiredPerSlice > int.MaxValue)
+            {
+                return;
+            }
+
+            int bytesPerSlice = (int)requiredPerSlice;
+            ResourceReader.ReadSession? session = null;
+            byte[]? sliceBuffer = null;
             try
             {
-                if (IsCrunchedFormat(Format))
+                try
                 {
-                    return DecodeAllCrunchedSlices((int)mip0Bytes, (int)outputSize, flip);
+                    session = data.OpenReadSession();
+                    sliceBuffer = BigArrayPool<byte>.Shared.Rent(bytesPerSlice);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+                {
+                    Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
+                    return;
                 }
 
-                int maxAvailableSlices = sliceStride > 0
-                    ? (int)Math.Min(SliceCount, totalBytes / sliceStride)
-                    : 0;
-                if (maxAvailableSlices <= 0)
-                {
-                    return results;
-                }
-
-                using var session = data.OpenReadSession();
-                results.EnsureCapacity(Math.Min(maxAvailableSlices, 4096));
                 for (int slice = 0; slice < maxAvailableSlices; slice++)
                 {
-                    var bitmap = DecodeSingleSlice(session, slice, totalBytes, sliceStride, mip0Bytes, outputSize, flip);
-                    if (bitmap != null)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SKBitmap? bitmap;
+                    try
                     {
-                        results.Add(bitmap);
+                        bitmap = DecodeSingleSliceWithBuffer(session, sliceBuffer, slice, totalBytes, sliceStride, mip0Bytes, outputSize, flip);
                     }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+                    {
+                        Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
+                        return;
+                    }
+
+                    onSlice(slice, bitmap);
                 }
             }
-            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+            finally
             {
-                Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
+                if (sliceBuffer != null)
+                {
+                    BigArrayPool<byte>.Shared.Return(sliceBuffer);
+                }
+                session?.Dispose();
             }
-
-            return results;
         }
 
         private bool TryGetLayout(out long totalBytes, out long sliceStride, out long mip0Bytes, out long outputSize)
@@ -463,6 +519,40 @@ namespace AssetStudio
             return DecodeSingleSliceMip(session, sliceOffset, bytesToRead, Width, Height, Format, (int)outputSize, flip);
         }
 
+        private SKBitmap? DecodeSingleSliceWithBuffer(
+            ResourceReader.ReadSession session,
+            byte[] sliceBuffer,
+            int sliceIndex,
+            long totalBytes,
+            long sliceStride,
+            long mip0Bytes,
+            long outputSize,
+            bool flip)
+        {
+            if (sliceStride <= 0 || sliceIndex < 0 || sliceIndex > long.MaxValue / sliceStride)
+            {
+                return null;
+            }
+            long sliceOffset = (long)sliceIndex * sliceStride;
+            long requiredBytes = mip0Bytes > 0 ? mip0Bytes : sliceStride;
+            if (sliceOffset < 0 || requiredBytes <= 0 || sliceOffset > totalBytes - requiredBytes)
+            {
+                return null;
+            }
+
+            long bytesToReadLong = mip0Bytes > 0
+                ? mip0Bytes
+                : Math.Min(sliceStride, totalBytes - sliceOffset);
+            if (bytesToReadLong <= 0 || bytesToReadLong > sliceBuffer.Length)
+            {
+                return null;
+            }
+
+            int bytesToRead = (int)bytesToReadLong;
+            session.ReadSegment(sliceOffset, sliceBuffer, 0, bytesToRead);
+            return DecodeRawSliceBytes(sliceBuffer, 0, bytesToRead, Width, Height, Format, (int)outputSize, flip);
+        }
+
         private SKBitmap? DecodeSingleSliceMip(
             ResourceReader.ReadSession session,
             long byteOffset,
@@ -477,7 +567,7 @@ namespace AssetStudio
             try
             {
                 session.ReadSegment(byteOffset, sliceBytes, 0, bytesToRead);
-                return DecodeRawSliceBytes(sliceBytes, bytesToRead, width, height, decodeFormat, outputSize, flip);
+                return DecodeRawSliceBytes(sliceBytes, 0, bytesToRead, width, height, decodeFormat, outputSize, flip);
             }
             finally
             {
@@ -494,87 +584,15 @@ namespace AssetStudio
             }
 
             TextureFormat uncrunchedFormat = GetUncrunchedFormat(Format);
-            if (!TryUnpackCrunchedSlice(rawPayload, sliceIndex, SliceCount, faceMip0Bytes, out var sliceBytes)
-                || sliceBytes == null)
-            {
-                return null;
-            }
-
-            return DecodeRawSliceBytes(sliceBytes, uncrunchedFormat, outputSize, flip);
-        }
-
-        private List<SKBitmap> DecodeAllCrunchedSlices(int faceMip0Bytes, int outputSize, bool flip)
-        {
-            var results = new List<SKBitmap>();
-            var rawPayload = data.GetData();
-            if (rawPayload == null || rawPayload.Length < CrunchMinHeaderStructSize)
-            {
-                return results;
-            }
-
-            TextureFormat uncrunchedFormat = GetUncrunchedFormat(Format);
             if (TryUnpackMultiFaceCrunch(rawPayload, SliceCount, faceMip0Bytes, out var allFaces) && allFaces != null)
-            {
-                int available = Math.Min(SliceCount, allFaces.Length / faceMip0Bytes);
-                results.EnsureCapacity(available);
-                for (int slice = 0; slice < available; slice++)
-                {
-                    var sliceBytes = new byte[faceMip0Bytes];
-                    Buffer.BlockCopy(allFaces, slice * faceMip0Bytes, sliceBytes, 0, faceMip0Bytes);
-                    var bmp = DecodeRawSliceBytes(sliceBytes, uncrunchedFormat, outputSize, flip);
-                    if (bmp != null)
-                    {
-                        results.Add(bmp);
-                    }
-                }
-                return results;
-            }
-
-            int pos = 0;
-            for (int slice = 0; slice < SliceCount && pos + CrunchMinHeaderStructSize <= rawPayload.Length; slice++)
-            {
-                if (!TryReadCrunchHeader(rawPayload.AsSpan(pos), out _, out uint crnDataSize, out _, out _, out byte faces)
-                    || faces != 1
-                    || crnDataSize == 0
-                    || (long)pos + crnDataSize > rawPayload.Length)
-                {
-                    break;
-                }
-
-                var unpacked = UnpackCrunchContainer(rawPayload.AsSpan(pos, (int)crnDataSize));
-                if (unpacked != null && unpacked.Length >= faceMip0Bytes)
-                {
-                    var bmp = DecodeRawSliceBytes(unpacked, uncrunchedFormat, outputSize, flip);
-                    if (bmp != null)
-                    {
-                        results.Add(bmp);
-                    }
-                }
-                pos += (int)crnDataSize;
-            }
-
-            return results;
-        }
-
-        private bool TryUnpackCrunchedSlice(
-            byte[] rawPayload,
-            int sliceIndex,
-            int expectedSlices,
-            int faceMip0Bytes,
-            out byte[]? sliceBytes)
-        {
-            sliceBytes = null;
-            if (TryUnpackMultiFaceCrunch(rawPayload, expectedSlices, faceMip0Bytes, out var allFaces) && allFaces != null)
             {
                 long offset = (long)sliceIndex * faceMip0Bytes;
                 if (offset < 0 || offset + faceMip0Bytes > allFaces.Length)
                 {
-                    return false;
+                    return null;
                 }
 
-                sliceBytes = new byte[faceMip0Bytes];
-                Buffer.BlockCopy(allFaces, (int)offset, sliceBytes, 0, faceMip0Bytes);
-                return true;
+                return DecodeRawSliceBytes(allFaces, (int)offset, faceMip0Bytes, Width, Height, uncrunchedFormat, outputSize, flip);
             }
 
             int pos = 0;
@@ -585,7 +603,7 @@ namespace AssetStudio
                     || crnDataSize == 0
                     || (long)pos + crnDataSize > rawPayload.Length)
                 {
-                    return false;
+                    return null;
                 }
 
                 if (i == sliceIndex)
@@ -593,16 +611,114 @@ namespace AssetStudio
                     var unpacked = UnpackCrunchContainer(rawPayload.AsSpan(pos, (int)crnDataSize));
                     if (unpacked == null || unpacked.Length < faceMip0Bytes)
                     {
-                        return false;
+                        return null;
                     }
-                    sliceBytes = unpacked;
-                    return true;
+
+                    return DecodeRawSliceBytes(unpacked, 0, unpacked.Length, Width, Height, uncrunchedFormat, outputSize, flip);
                 }
 
                 pos += (int)crnDataSize;
             }
 
-            return false;
+            return null;
+        }
+
+        private void DecodeCrunchedSlicesStreaming(
+            int faceMip0Bytes,
+            int outputSize,
+            bool flip,
+            Action<int, SKBitmap?> onSlice,
+            CancellationToken cancellationToken)
+        {
+            byte[]? rawPayload;
+            byte[]? allFaces = null;
+            bool isMultiFace;
+            TextureFormat uncrunchedFormat = GetUncrunchedFormat(Format);
+            try
+            {
+                rawPayload = data.GetData();
+                if (rawPayload == null || rawPayload.Length < CrunchMinHeaderStructSize)
+                {
+                    return;
+                }
+
+                isMultiFace = TryUnpackMultiFaceCrunch(rawPayload, SliceCount, faceMip0Bytes, out allFaces) && allFaces != null;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+            {
+                Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
+                return;
+            }
+
+            if (isMultiFace && allFaces != null)
+            {
+                int available = Math.Min(SliceCount, allFaces.Length / faceMip0Bytes);
+                for (int slice = 0; slice < available; slice++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SKBitmap? bmp;
+                    try
+                    {
+                        bmp = DecodeRawSliceBytes(allFaces, slice * faceMip0Bytes, faceMip0Bytes, Width, Height, uncrunchedFormat, outputSize, flip);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+                    {
+                        Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
+                        return;
+                    }
+
+                    onSlice(slice, bmp);
+                }
+                return;
+            }
+
+            int pos = 0;
+            for (int slice = 0; slice < SliceCount && pos + CrunchMinHeaderStructSize <= rawPayload.Length; slice++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                SKBitmap? bmp = null;
+                bool hasDecodedSlice = false;
+                try
+                {
+                    if (!TryReadCrunchHeader(rawPayload.AsSpan(pos), out _, out uint crnDataSize, out _, out _, out byte faces)
+                        || faces != 1
+                        || crnDataSize == 0
+                        || (long)pos + crnDataSize > rawPayload.Length)
+                    {
+                        break;
+                    }
+
+                    var unpacked = UnpackCrunchContainer(rawPayload.AsSpan(pos, (int)crnDataSize));
+                    if (unpacked != null && unpacked.Length >= faceMip0Bytes)
+                    {
+                        bmp = DecodeRawSliceBytes(unpacked, 0, unpacked.Length, Width, Height, uncrunchedFormat, outputSize, flip);
+                        hasDecodedSlice = true;
+                    }
+                    pos += (int)crnDataSize;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
+                {
+                    Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
+                    return;
+                }
+
+                if (hasDecodedSlice)
+                {
+                    onSlice(slice, bmp);
+                }
+            }
         }
 
         /// <summary>
@@ -647,14 +763,25 @@ namespace AssetStudio
             }
 
             // Copy only the exact Crunch container bytes (some Unity builds pad image_data to faces * crnDataSize).
-            var patched = new byte[crnDataSize];
-            Buffer.BlockCopy(rawPayload, 0, patched, 0, (int)crnDataSize);
-            BinaryPrimitives.WriteUInt16BigEndian(patched.AsSpan(14, 2), (ushort)stackedHeight);
-            patched[17] = 1;
-            ushort newHeaderCrc = ComputeCrunchCrc16(patched.AsSpan(6, headerSize - 6));
-            BinaryPrimitives.WriteUInt16BigEndian(patched.AsSpan(4, 2), newHeaderCrc);
+            int containerLength = (int)crnDataSize;
+            byte[] patched = BigArrayPool<byte>.Shared.Rent(containerLength);
+            byte[]? unpacked;
+            try
+            {
+                Buffer.BlockCopy(rawPayload, 0, patched, 0, containerLength);
+                var patchedSpan = patched.AsSpan(0, containerLength);
+                BinaryPrimitives.WriteUInt16BigEndian(patchedSpan.Slice(14, 2), (ushort)stackedHeight);
+                patchedSpan[17] = 1;
+                ushort newHeaderCrc = ComputeCrunchCrc16(patchedSpan.Slice(6, headerSize - 6));
+                BinaryPrimitives.WriteUInt16BigEndian(patchedSpan.Slice(4, 2), newHeaderCrc);
 
-            var unpacked = UnpackCrunchContainer(patched);
+                unpacked = UnpackCrunchContainer(patchedSpan);
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(patched);
+            }
+
             long requiredBytes = (long)faceMip0Bytes * faces;
             if (unpacked == null || unpacked.Length < requiredBytes)
             {
@@ -755,12 +882,9 @@ namespace AssetStudio
             _ => format
         };
 
-        private SKBitmap? DecodeRawSliceBytes(byte[] sliceBytes, TextureFormat decodeFormat, int outputSize, bool flip)
-            => DecodeRawSliceBytes(sliceBytes, sliceBytes.Length, Width, Height, decodeFormat, outputSize, flip);
-
-        private SKBitmap? DecodeRawSliceBytes(byte[] sliceBytes, int validLength, int width, int height, TextureFormat decodeFormat, int outputSize, bool flip)
+        private SKBitmap? DecodeRawSliceBytes(byte[] sliceBytes, int offset, int validLength, int width, int height, TextureFormat decodeFormat, int outputSize, bool flip)
         {
-            using var ms = new MemoryStream(sliceBytes, 0, validLength, writable: false, publiclyVisible: true);
+            using var ms = new MemoryStream(sliceBytes, offset, validLength, writable: false, publiclyVisible: true);
             using var br = new BinaryReader(ms);
             var sliceReader = new ResourceReader(br, 0, validLength);
             var converter = new Texture2DConverter(

@@ -825,10 +825,34 @@ public sealed partial class UnityProjectExporterService
         var spritesDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(assetsDir, "Sprites"));
         WriteFolderMeta(state.RootDirWithSep, Path.Combine(assetsDir, "Sprites.meta"), "Sprites");
 
+        // Group sprites by parent SpriteAtlas or Texture2D to maximize SpriteHelper LRU atlas cache hits.
+        var groupOrder = new Dictionary<(string SourceFile, bool IsAtlas, long PathId), int>();
+        var ordered = new (int Group, int Index, ExportedSpriteAsset Asset)[total];
+        for (int i = 0; i < total; i++)
+        {
+            var asset = state.SpritesToExport[i];
+            var key = GetSpriteGroupingKey(asset.Sprite);
+            if (!groupOrder.TryGetValue(key, out int group))
+            {
+                group = groupOrder.Count;
+                groupOrder.Add(key, group);
+            }
+            ordered[i] = (group, i, asset);
+        }
+
+        if (groupOrder.Count < total)
+        {
+            Array.Sort(ordered, static (a, b) =>
+            {
+                int cmp = a.Group.CompareTo(b.Group);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+        }
+
         for (int i = 0; i < total; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var asset = state.SpritesToExport[i];
+            var asset = ordered[i].Asset;
             var pngPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(spritesDir, asset.SafeName + ".png"));
             var metaPath = EnsureConfinedPath(state.RootDirWithSep, pngPath + ".meta");
 
@@ -848,7 +872,7 @@ public sealed partial class UnityProjectExporterService
                     continue;
                 }
 
-                using (var fs = new FileStream(pngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
+                using (var fs = new FileStream(pngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize, FileOptions.SequentialScan))
                 {
                     bmp.WriteToStream(fs, ImageFormat.Png);
                 }
@@ -874,7 +898,9 @@ public sealed partial class UnityProjectExporterService
             }
             finally
             {
-                if ((i & 3) == 3)
+                var memInfo = GC.GetGCMemoryInfo();
+                if (memInfo.HighMemoryLoadThresholdBytes > 0
+                    && memInfo.MemoryLoadBytes >= memInfo.HighMemoryLoadThresholdBytes - (memInfo.HighMemoryLoadThresholdBytes / 10L))
                 {
                     SkiaSharp.SKGraphics.PurgeAllCaches();
                 }
@@ -882,6 +908,21 @@ public sealed partial class UnityProjectExporterService
         }
 
         SkiaSharp.SKGraphics.PurgeAllCaches();
+    }
+
+    private static (string SourceFile, bool IsAtlas, long PathId) GetSpriteGroupingKey(Sprite sprite)
+    {
+        if (sprite.m_SpriteAtlas != null && !sprite.m_SpriteAtlas.IsNull)
+        {
+            return (ResolvePPtrFileName(sprite.assetsFile, sprite.m_SpriteAtlas.m_FileID), true, sprite.m_SpriteAtlas.m_PathID);
+        }
+
+        if (sprite.m_RD?.texture != null && !sprite.m_RD.texture.IsNull)
+        {
+            return (ResolvePPtrFileName(sprite.assetsFile, sprite.m_RD.texture.m_FileID), false, sprite.m_RD.texture.m_PathID);
+        }
+
+        return (sprite.assetsFile?.fileName ?? string.Empty, false, 0L);
     }
 
     private static SkiaSharp.SKBitmap? DecodeSpriteBitmapForUnityExport(Sprite sprite, ExportState state)
@@ -1037,7 +1078,10 @@ public sealed partial class UnityProjectExporterService
             var metaPath = EnsureConfinedPath(state.RootDirWithSep, fontPath + ".meta");
             try
             {
-                File.WriteAllBytes(fontPath, asset.Font.m_FontData);
+                using (var fs = new FileStream(fontPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize, FileOptions.SequentialScan))
+                {
+                    fs.Write(asset.Font.m_FontData, 0, asset.Font.m_FontData.Length);
+                }
                 WriteFontMetaFile(metaPath, asset);
                 asset.Exported = true;
             }

@@ -72,121 +72,194 @@ namespace AssetStudio
             string targetFilePath,
             ImageFormat textureFormat)
         {
+            return ExportMaterialToFile(material, fallbackName, exportPath, targetFilePath, textureFormat, textureGuidCache: null);
+        }
+
+        public static bool ExportMaterialToFile(
+            Material material,
+            string fallbackName,
+            string exportPath,
+            string targetFilePath,
+            ImageFormat textureFormat,
+            IDictionary<string, string>? textureGuidCache)
+        {
             var exportName = string.IsNullOrEmpty(material.m_Name) ? fallbackName : material.m_Name;
             EnsureParentDirectory(targetFilePath);
-            WriteTextFileAtomic(targetFilePath, BuildUnityMaterial(material, exportName, exportPath, textureFormat));
+            WriteStreamedTextFileAtomic(
+                targetFilePath,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                writer => WriteUnityMaterial(writer, material, exportName, exportPath, textureFormat, textureGuidCache),
+                bufferSize: 16 * 1024);
             return true;
         }
 
         private static string BuildUnityMaterial(Material material, string materialName, string exportPath, ImageFormat textureFormat)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("%YAML 1.1");
-            sb.AppendLine("%TAG !u! tag:unity3d.com,2011:");
-            sb.AppendLine("--- !u!21 &2100000");
-            sb.AppendLine("Material:");
-            sb.AppendLine("  serializedVersion: 8");
-            sb.AppendLine("  m_ObjectHideFlags: 0");
-            sb.AppendLine("  m_CorrespondingSourceObject: {fileID: 0}");
-            sb.AppendLine("  m_PrefabInstance: {fileID: 0}");
-            sb.AppendLine("  m_PrefabAsset: {fileID: 0}");
-            sb.AppendLine($"  m_Name: {YamlString(materialName)}");
-            sb.AppendLine($"  m_Shader: {GetShaderReference(material, exportPath)}");
-            sb.AppendLine("  m_Parent: {fileID: 0}");
-            sb.AppendLine("  m_ModifiedSerializedProperties: 0");
-            sb.AppendLine("  m_ValidKeywords: []");
-            sb.AppendLine("  m_InvalidKeywords: []");
-            sb.AppendLine("  m_LightmapFlags: 4");
-            sb.AppendLine("  m_EnableInstancingVariants: 0");
-            sb.AppendLine("  m_DoubleSidedGI: 0");
-            sb.AppendLine("  m_CustomRenderQueue: -1");
-            sb.AppendLine("  stringTagMap: {}");
-            sb.AppendLine("  disabledShaderPasses: []");
-            sb.AppendLine("  m_LockedProperties: ");
-            sb.AppendLine("  m_SavedProperties:");
-            sb.AppendLine("    serializedVersion: 3");
+            using var writer = new StringWriter(CultureInfo.InvariantCulture);
+            WriteUnityMaterial(writer, material, materialName, exportPath, textureFormat, textureGuidCache: null);
+            return writer.ToString();
+        }
+
+        private static void WriteUnityMaterial(
+            TextWriter writer,
+            Material material,
+            string materialName,
+            string exportPath,
+            ImageFormat textureFormat,
+            IDictionary<string, string>? textureGuidCache)
+        {
+            Span<char> numBuf = stackalloc char[32];
+            writer.WriteLine("%YAML 1.1");
+            writer.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+            writer.WriteLine("--- !u!21 &2100000");
+            writer.WriteLine("Material:");
+            writer.WriteLine("  serializedVersion: 8");
+            writer.WriteLine("  m_ObjectHideFlags: 0");
+            writer.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+            writer.WriteLine("  m_PrefabInstance: {fileID: 0}");
+            writer.WriteLine("  m_PrefabAsset: {fileID: 0}");
+            writer.Write("  m_Name: ");
+            writer.WriteLine(YamlString(materialName));
+            writer.Write("  m_Shader: ");
+            writer.WriteLine(GetShaderReference(material, exportPath));
+            writer.WriteLine("  m_Parent: {fileID: 0}");
+            writer.WriteLine("  m_ModifiedSerializedProperties: 0");
+            writer.WriteLine("  m_ValidKeywords: []");
+            writer.WriteLine("  m_InvalidKeywords: []");
+            writer.WriteLine("  m_LightmapFlags: 4");
+            writer.WriteLine("  m_EnableInstancingVariants: 0");
+            writer.WriteLine("  m_DoubleSidedGI: 0");
+            writer.WriteLine("  m_CustomRenderQueue: -1");
+            writer.WriteLine("  stringTagMap: {}");
+            writer.WriteLine("  disabledShaderPasses: []");
+            writer.WriteLine("  m_LockedProperties: ");
+            writer.WriteLine("  m_SavedProperties:");
+            writer.WriteLine("    serializedVersion: 3");
 
             var texEnvs = material.m_SavedProperties?.m_TexEnvs;
             if (texEnvs == null || texEnvs.Length == 0)
             {
-                sb.AppendLine("    m_TexEnvs: []");
+                writer.WriteLine("    m_TexEnvs: []");
             }
             else
             {
-                sb.AppendLine("    m_TexEnvs:");
+                writer.WriteLine("    m_TexEnvs:");
                 foreach (var texEnv in texEnvs)
                 {
-                    AppendTextureEnv(sb, texEnv.Key, texEnv.Value, exportPath, textureFormat);
+                    WriteTextureEnv(writer, texEnv.Key, texEnv.Value, exportPath, textureFormat, textureGuidCache, numBuf);
                 }
             }
 
             var ints = material.m_SavedProperties?.m_Ints;
             if (ints == null || ints.Length == 0)
             {
-                sb.AppendLine("    m_Ints: []");
+                writer.WriteLine("    m_Ints: []");
             }
             else
             {
-                sb.AppendLine("    m_Ints:");
+                writer.WriteLine("    m_Ints:");
                 foreach (var value in ints)
                 {
-                    sb.AppendLine($"    - {value.Key}: {value.Value}");
+                    writer.Write("    - ");
+                    writer.Write(value.Key);
+                    writer.Write(": ");
+                    if (value.Value.TryFormat(numBuf, out int written, default, CultureInfo.InvariantCulture))
+                    {
+                        writer.Write(numBuf.Slice(0, written));
+                    }
+                    else
+                    {
+                        writer.Write(value.Value);
+                    }
+                    writer.WriteLine();
                 }
             }
 
             var floats = material.m_SavedProperties?.m_Floats;
             if (floats == null || floats.Length == 0)
             {
-                sb.AppendLine("    m_Floats: []");
+                writer.WriteLine("    m_Floats: []");
             }
             else
             {
-                sb.AppendLine("    m_Floats:");
+                writer.WriteLine("    m_Floats:");
                 foreach (var value in floats)
                 {
-                    sb.AppendLine($"    - {value.Key}: {F(value.Value)}");
+                    writer.Write("    - ");
+                    writer.Write(value.Key);
+                    writer.Write(": ");
+                    WriteFloat(writer, value.Value, numBuf);
+                    writer.WriteLine();
                 }
             }
 
             var colors = material.m_SavedProperties?.m_Colors;
             if (colors == null || colors.Length == 0)
             {
-                sb.AppendLine("    m_Colors: []");
+                writer.WriteLine("    m_Colors: []");
             }
             else
             {
-                sb.AppendLine("    m_Colors:");
+                writer.WriteLine("    m_Colors:");
                 foreach (var value in colors)
                 {
-                    sb.AppendLine($"    - {value.Key}: {{r: {F(value.Value.R)}, g: {F(value.Value.G)}, b: {F(value.Value.B)}, a: {F(value.Value.A)}}}");
+                    writer.Write("    - ");
+                    writer.Write(value.Key);
+                    writer.Write(": {r: ");
+                    WriteFloat(writer, value.Value.R, numBuf);
+                    writer.Write(", g: ");
+                    WriteFloat(writer, value.Value.G, numBuf);
+                    writer.Write(", b: ");
+                    WriteFloat(writer, value.Value.B, numBuf);
+                    writer.Write(", a: ");
+                    WriteFloat(writer, value.Value.A, numBuf);
+                    writer.WriteLine('}');
                 }
             }
 
-            sb.AppendLine("  m_BuildTextureStacks: []");
-            sb.AppendLine("  m_AllowLocking: 1");
-            AppendRenderPipelineAssetVersion(sb, material);
-            return sb.ToString();
+            writer.WriteLine("  m_BuildTextureStacks: []");
+            writer.WriteLine("  m_AllowLocking: 1");
+            WriteRenderPipelineAssetVersion(writer, material);
         }
 
-        private static void AppendTextureEnv(StringBuilder sb, string property, UnityTexEnv texEnv, string exportPath, ImageFormat textureFormat)
+        private static void WriteTextureEnv(
+            TextWriter writer,
+            string property,
+            UnityTexEnv texEnv,
+            string exportPath,
+            ImageFormat textureFormat,
+            IDictionary<string, string>? textureGuidCache,
+            Span<char> numBuf)
         {
-            sb.AppendLine($"    - {property}:");
-            sb.Append("        m_Texture: ");
+            writer.Write("    - ");
+            writer.Write(property);
+            writer.WriteLine(':');
+            writer.Write("        m_Texture: ");
             if (texEnv != null
                 && texEnv.m_Texture.TryGet<Texture2D>(out var texture)
-                && TryGetExportedTextureGuid(exportPath, texture, textureFormat, out var guid))
+                && TryGetExportedTextureGuid(exportPath, texture, textureFormat, textureGuidCache, out var guid))
             {
-                sb.AppendLine($"{{fileID: 2800000, guid: {guid}, type: 3}}");
+                writer.Write("{fileID: 2800000, guid: ");
+                writer.Write(guid);
+                writer.WriteLine(", type: 3}");
             }
             else
             {
-                sb.AppendLine("{fileID: 0}");
+                writer.WriteLine("{fileID: 0}");
             }
 
             var scale = texEnv?.m_Scale ?? new Vector2(1, 1);
             var offset = texEnv?.m_Offset ?? Vector2.Zero;
-            sb.AppendLine($"        m_Scale: {{x: {F(scale.X)}, y: {F(scale.Y)}}}");
-            sb.AppendLine($"        m_Offset: {{x: {F(offset.X)}, y: {F(offset.Y)}}}");
+            writer.Write("        m_Scale: {x: ");
+            WriteFloat(writer, scale.X, numBuf);
+            writer.Write(", y: ");
+            WriteFloat(writer, scale.Y, numBuf);
+            writer.WriteLine('}');
+            writer.Write("        m_Offset: {x: ");
+            WriteFloat(writer, offset.X, numBuf);
+            writer.Write(", y: ");
+            WriteFloat(writer, offset.Y, numBuf);
+            writer.WriteLine('}');
         }
 
         private static string GetShaderReference(Material material, string exportPath)
@@ -210,21 +283,58 @@ namespace AssetStudio
 
         private static string? InferShaderName(Material material)
         {
-            var texEnvNames = material.m_SavedProperties?.m_TexEnvs?.Select(x => x.Key) ?? Enumerable.Empty<string>();
-            var floatNames = material.m_SavedProperties?.m_Floats?.Select(x => x.Key) ?? Enumerable.Empty<string>();
-            var colorNames = material.m_SavedProperties?.m_Colors?.Select(x => x.Key) ?? Enumerable.Empty<string>();
-            var names = new HashSet<string>(texEnvNames.Concat(floatNames).Concat(colorNames));
+            var props = material.m_SavedProperties;
+            if (props == null)
+            {
+                return null;
+            }
 
-            if (names.Contains("_BaseMap")
-                && (names.Contains("_WorkflowMode")
-                    || names.Contains("_MetallicGlossMap")
-                    || names.Contains("_SpecGlossMap")
-                    || names.Contains("_BumpMap")))
+            bool hasBaseMap = false;
+            bool hasUrpProp = false;
+            bool hasStandardProp = false;
+
+            static void Inspect(string? key, ref bool baseMap, ref bool urpProp, ref bool standardProp)
+            {
+                switch (key)
+                {
+                    case "_BaseMap":
+                        baseMap = true;
+                        break;
+                    case "_WorkflowMode":
+                    case "_MetallicGlossMap":
+                    case "_SpecGlossMap":
+                    case "_BumpMap":
+                        urpProp = true;
+                        break;
+                    case "_MainTex":
+                    case "_Color":
+                        standardProp = true;
+                        break;
+                }
+            }
+
+            if (props.m_TexEnvs != null)
+            {
+                for (int i = 0; i < props.m_TexEnvs.Length; i++)
+                    Inspect(props.m_TexEnvs[i].Key, ref hasBaseMap, ref hasUrpProp, ref hasStandardProp);
+            }
+            if (props.m_Floats != null)
+            {
+                for (int i = 0; i < props.m_Floats.Length; i++)
+                    Inspect(props.m_Floats[i].Key, ref hasBaseMap, ref hasUrpProp, ref hasStandardProp);
+            }
+            if (props.m_Colors != null)
+            {
+                for (int i = 0; i < props.m_Colors.Length; i++)
+                    Inspect(props.m_Colors[i].Key, ref hasBaseMap, ref hasUrpProp, ref hasStandardProp);
+            }
+
+            if (hasBaseMap && hasUrpProp)
             {
                 return "Universal Render Pipeline/Lit";
             }
 
-            if (names.Contains("_MainTex") || names.Contains("_Color"))
+            if (hasStandardProp)
             {
                 return "Standard";
             }
@@ -232,7 +342,7 @@ namespace AssetStudio
             return null;
         }
 
-        private static void AppendRenderPipelineAssetVersion(StringBuilder sb, Material material)
+        private static void WriteRenderPipelineAssetVersion(TextWriter writer, Material material)
         {
             var shaderName = material.m_Shader.TryGet(out var shader)
                 ? shader.m_ParsedForm?.m_Name ?? shader.m_Name
@@ -243,30 +353,45 @@ namespace AssetStudio
                 return;
             }
 
-            sb.AppendLine("--- !u!114 &8810925001771847065");
-            sb.AppendLine("MonoBehaviour:");
-            sb.AppendLine("  m_ObjectHideFlags: 11");
-            sb.AppendLine("  m_CorrespondingSourceObject: {fileID: 0}");
-            sb.AppendLine("  m_PrefabInstance: {fileID: 0}");
-            sb.AppendLine("  m_PrefabAsset: {fileID: 0}");
-            sb.AppendLine("  m_GameObject: {fileID: 0}");
-            sb.AppendLine("  m_Enabled: 1");
-            sb.AppendLine("  m_EditorHideFlags: 0");
-            sb.AppendLine("  m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}");
-            sb.AppendLine("  m_Name: ");
-            sb.AppendLine("  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Editor::UnityEditor.Rendering.Universal.AssetVersion");
-            sb.AppendLine("  version: 10");
+            writer.WriteLine("--- !u!114 &8810925001771847065");
+            writer.WriteLine("MonoBehaviour:");
+            writer.WriteLine("  m_ObjectHideFlags: 11");
+            writer.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+            writer.WriteLine("  m_PrefabInstance: {fileID: 0}");
+            writer.WriteLine("  m_PrefabAsset: {fileID: 0}");
+            writer.WriteLine("  m_GameObject: {fileID: 0}");
+            writer.WriteLine("  m_Enabled: 1");
+            writer.WriteLine("  m_EditorHideFlags: 0");
+            writer.WriteLine("  m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}");
+            writer.WriteLine("  m_Name: ");
+            writer.WriteLine("  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Editor::UnityEditor.Rendering.Universal.AssetVersion");
+            writer.WriteLine("  version: 10");
         }
 
-        private static bool TryGetExportedTextureGuid(string materialExportPath, Texture2D texture, ImageFormat textureFormat, [NotNullWhen(true)] out string? guid)
+        private static bool TryGetExportedTextureGuid(
+            string materialExportPath,
+            Texture2D texture,
+            ImageFormat textureFormat,
+            IDictionary<string, string>? textureGuidCache,
+            [NotNullWhen(true)] out string? guid)
         {
             guid = null;
             var textureFolder = GetTextureExportFolder(materialExportPath);
             var extension = "." + textureFormat.ToString().ToLowerInvariant();
             var texturePath = Path.Combine(textureFolder, FixFileName(texture.m_Name) + extension);
             var metaPath = texturePath + ".meta";
+            if (textureGuidCache != null && textureGuidCache.TryGetValue(metaPath, out var cachedGuid) && !string.IsNullOrEmpty(cachedGuid))
+            {
+                guid = cachedGuid;
+                return true;
+            }
+
             if (File.Exists(metaPath) && TryReadGuid(metaPath, out guid))
             {
+                if (textureGuidCache != null)
+                {
+                    textureGuidCache[metaPath] = guid;
+                }
                 return true;
             }
             guid = GenerateStableGuid(texture);
@@ -287,7 +412,8 @@ namespace AssetStudio
                 return false;
             }
 
-            var shaderFileName = shaderName.Split('/').Last() + ".shader.meta";
+            int slash = shaderName.LastIndexOf('/');
+            var shaderFileName = (slash >= 0 ? shaderName.Substring(slash + 1) : shaderName) + ".shader.meta";
             var lazyIndex = ShaderGuidCacheByProjectRoot.GetOrAdd(
                 projectRoot,
                 root => new Lazy<Dictionary<string, string>>(
@@ -349,7 +475,10 @@ namespace AssetStudio
             guid = null;
             try
             {
-                foreach (var line in File.ReadLines(metaPath))
+                using var fs = new FileStream(metaPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024, FileOptions.SequentialScan);
+                using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024);
+                string? line;
+                while ((line = sr.ReadLine()) != null)
                 {
                     if (line.StartsWith("guid: ", StringComparison.Ordinal))
                     {
@@ -421,7 +550,12 @@ namespace AssetStudio
             }
 
             SafePathValidator.ValidateWritableOutputFilePath(metaPath);
-            File.WriteAllText(metaPath, BuildTextureMeta(GenerateStableGuid(obj), obj, isNormalMap), Encoding.UTF8);
+            string guid = GenerateStableGuid(obj);
+            WriteStreamedTextFileAtomic(
+                metaPath,
+                Encoding.UTF8,
+                writer => WriteTextureMeta(writer, guid, obj, isNormalMap),
+                bufferSize: 4096);
         }
 
         public static string GenerateStableGuid(Object? obj)
@@ -474,6 +608,13 @@ namespace AssetStudio
         }
 
         private static string BuildTextureMeta(string guid, Object? obj = null, bool isNormalMap = false)
+        {
+            using var writer = new StringWriter(CultureInfo.InvariantCulture);
+            WriteTextureMeta(writer, guid, obj, isNormalMap);
+            return writer.ToString();
+        }
+
+        private static void WriteTextureMeta(TextWriter writer, string guid, Object? obj = null, bool isNormalMap = false)
         {
             int enableMipMap = 1;
             int sRGBTexture = 1;
@@ -532,55 +673,100 @@ namespace AssetStudio
                 linearTexture = 1;
             }
 
-            return $@"fileFormatVersion: 2
-guid: {guid}
-TextureImporter:
-  internalIDToNameTable: []
-  externalObjects: {{}}
-  serializedVersion: 13
-  mipmaps:
-    mipMapMode: 0
-    enableMipMap: {enableMipMap}
-    sRGBTexture: {sRGBTexture}
-    linearTexture: {linearTexture}
-    fadeOut: 0
-    borderMipMap: 0
-    mipMapsPreserveCoverage: 0
-    alphaTestReferenceValue: 0.5
-    mipMapFadeDistanceStart: 1
-    mipMapFadeDistanceEnd: 3
-  textureSettings:
-    serializedVersion: 2
-    filterMode: {filterMode}
-    aniso: {aniso}
-    mipBias: {F(mipBias)}
-    wrapU: {wrapU}
-    wrapV: {wrapV}
-    wrapW: {wrapW}
-  textureType: {textureType}
-  textureShape: 1
-  platformSettings: []
-  spriteSheet:
-    serializedVersion: 2
-    sprites: []
-    outline: []
-    physicsShape: []
-    bones: []
-    spriteID: 
-    internalID: 0
-    vertices: []
-    indices: 
-    edges: []
-    weights: []
-  userData: 
-  assetBundleName: 
-  assetBundleVariant: 
-";
+            Span<char> numBuf = stackalloc char[32];
+            writer.WriteLine("fileFormatVersion: 2");
+            writer.Write("guid: ");
+            writer.WriteLine(guid);
+            writer.WriteLine("TextureImporter:");
+            writer.WriteLine("  internalIDToNameTable: []");
+            writer.WriteLine("  externalObjects: {}");
+            writer.WriteLine("  serializedVersion: 13");
+            writer.WriteLine("  mipmaps:");
+            writer.WriteLine("    mipMapMode: 0");
+            writer.Write("    enableMipMap: ");
+            WriteInt(writer, enableMipMap, numBuf);
+            writer.WriteLine();
+            writer.Write("    sRGBTexture: ");
+            WriteInt(writer, sRGBTexture, numBuf);
+            writer.WriteLine();
+            writer.Write("    linearTexture: ");
+            WriteInt(writer, linearTexture, numBuf);
+            writer.WriteLine();
+            writer.WriteLine("    fadeOut: 0");
+            writer.WriteLine("    borderMipMap: 0");
+            writer.WriteLine("    mipMapsPreserveCoverage: 0");
+            writer.WriteLine("    alphaTestReferenceValue: 0.5");
+            writer.WriteLine("    mipMapFadeDistanceStart: 1");
+            writer.WriteLine("    mipMapFadeDistanceEnd: 3");
+            writer.WriteLine("  textureSettings:");
+            writer.WriteLine("    serializedVersion: 2");
+            writer.Write("    filterMode: ");
+            WriteInt(writer, filterMode, numBuf);
+            writer.WriteLine();
+            writer.Write("    aniso: ");
+            WriteInt(writer, aniso, numBuf);
+            writer.WriteLine();
+            writer.Write("    mipBias: ");
+            WriteFloat(writer, mipBias, numBuf);
+            writer.WriteLine();
+            writer.Write("    wrapU: ");
+            WriteInt(writer, wrapU, numBuf);
+            writer.WriteLine();
+            writer.Write("    wrapV: ");
+            WriteInt(writer, wrapV, numBuf);
+            writer.WriteLine();
+            writer.Write("    wrapW: ");
+            WriteInt(writer, wrapW, numBuf);
+            writer.WriteLine();
+            writer.Write("  textureType: ");
+            WriteInt(writer, textureType, numBuf);
+            writer.WriteLine();
+            writer.WriteLine("  textureShape: 1");
+            writer.WriteLine("  platformSettings: []");
+            writer.WriteLine("  spriteSheet:");
+            writer.WriteLine("    serializedVersion: 2");
+            writer.WriteLine("    sprites: []");
+            writer.WriteLine("    outline: []");
+            writer.WriteLine("    physicsShape: []");
+            writer.WriteLine("    bones: []");
+            writer.WriteLine("    spriteID: ");
+            writer.WriteLine("    internalID: 0");
+            writer.WriteLine("    vertices: []");
+            writer.WriteLine("    indices: ");
+            writer.WriteLine("    edges: []");
+            writer.WriteLine("    weights: []");
+            writer.WriteLine("  userData: ");
+            writer.WriteLine("  assetBundleName: ");
+            writer.WriteLine("  assetBundleVariant: ");
         }
 
         private static string F(float value)
         {
             return value.ToString("0.########", CultureInfo.InvariantCulture);
+        }
+
+        private static void WriteFloat(TextWriter writer, float value, Span<char> buffer)
+        {
+            if (value.TryFormat(buffer, out int written, "0.########", CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer.Slice(0, written));
+            }
+            else
+            {
+                writer.Write(F(value));
+            }
+        }
+
+        private static void WriteInt(TextWriter writer, int value, Span<char> buffer)
+        {
+            if (value.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer.Slice(0, written));
+            }
+            else
+            {
+                writer.Write(value.ToString(CultureInfo.InvariantCulture));
+            }
         }
 
 
@@ -841,13 +1027,13 @@ TextureImporter:
                 writer => writer.Write(content));
         }
 
-        private static void WriteStreamedTextFileAtomic(string filePath, Encoding encoding, Action<StreamWriter> writeAction)
+        private static void WriteStreamedTextFileAtomic(string filePath, Encoding encoding, Action<StreamWriter> writeAction, int bufferSize = 64 * 1024)
         {
             var tempPath = filePath + ".tmp." + Guid.NewGuid().ToString("N");
             try
             {
-                using (var file = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
-                using (var writer = new StreamWriter(file, encoding, 64 * 1024))
+                using (var file = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize, FileOptions.SequentialScan))
+                using (var writer = new StreamWriter(file, encoding, bufferSize))
                 {
                     writeAction(writer);
                 }
@@ -1354,8 +1540,13 @@ TextureImporter:
             guid ??= GenerateStableGuid(obj);
             var resolvedAvatar = avatar ?? obj as Avatar ?? (imported as ModelConverter)?.SourceAvatar;
             int animType = DetermineModelAnimationType(imported, resolvedAvatar, isAnimationClipFbx: false);
-            var metaContent = BuildModelMeta(guid, animType, importAnimation: imported?.AnimationList?.Count > 0, isAnimationClipFbx: false, resolvedAvatar);
-            File.WriteAllText(stageOutputPath?.Invoke(metaPath) ?? metaPath, metaContent, Encoding.UTF8);
+            bool importAnimation = imported?.AnimationList?.Count > 0;
+            var targetMetaPath = stageOutputPath?.Invoke(metaPath) ?? metaPath;
+            WriteStreamedTextFileAtomic(
+                targetMetaPath,
+                Encoding.UTF8,
+                writer => WriteModelMeta(writer, guid, animType, importAnimation, isAnimationClipFbx: false, resolvedAvatar),
+                bufferSize: 4096);
         }
 
         public static void WriteAnimationMetaIfMissing(string animFbxPath, Object? obj = null)
@@ -1371,8 +1562,12 @@ TextureImporter:
             guid ??= GenerateStableGuid(obj);
             var resolvedAvatar = avatar ?? obj as Avatar ?? (imported as ModelConverter)?.SourceAvatar;
             int animType = DetermineModelAnimationType(imported, resolvedAvatar, isAnimationClipFbx: true);
-            var metaContent = BuildModelMeta(guid, animType, importAnimation: true, isAnimationClipFbx: true, resolvedAvatar);
-            File.WriteAllText(stageOutputPath?.Invoke(metaPath) ?? metaPath, metaContent, Encoding.UTF8);
+            var targetMetaPath = stageOutputPath?.Invoke(metaPath) ?? metaPath;
+            WriteStreamedTextFileAtomic(
+                targetMetaPath,
+                Encoding.UTF8,
+                writer => WriteModelMeta(writer, guid, animType, importAnimation: true, isAnimationClipFbx: true, resolvedAvatar),
+                bufferSize: 4096);
         }
 
         public static bool IsHumanoidAvatar(Avatar? avatar)
@@ -1420,144 +1615,181 @@ TextureImporter:
 
         private static string BuildModelMeta(string guid, int animationType, bool importAnimation, bool isAnimationClipFbx, Avatar? avatar)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("fileFormatVersion: 2");
-            sb.AppendLine($"guid: {guid}");
-            sb.AppendLine("ModelImporter:");
-            sb.AppendLine("  serializedVersion: 24501");
-            sb.AppendLine("  internalIDToNameTable: []");
-            sb.AppendLine("  externalObjects: {}");
-            sb.AppendLine("  materials:");
-            sb.AppendLine($"    materialImportMode: {(isAnimationClipFbx ? 0 : 2)}");
-            sb.AppendLine("    materialName: 0");
-            sb.AppendLine("    materialSearch: 1");
-            sb.AppendLine("    materialLocation: 1");
-            sb.AppendLine("    searchTexturesGlobally: 0");
-            sb.AppendLine("  animations:");
-            sb.AppendLine("    legacyGenerateAnimations: 4");
-            sb.AppendLine("    bakeSimulation: 0");
-            sb.AppendLine("    resampleCurves: 1");
-            sb.AppendLine("    optimizeGameObjects: 0");
-            sb.AppendLine("    removeConstantScaleCurves: 0");
-            sb.AppendLine("    motionNodeName: ");
-            sb.AppendLine("    animationImportErrors: ");
-            sb.AppendLine("    animationImportWarnings: ");
-            sb.AppendLine("    animationRetargetingWarnings: ");
-            sb.AppendLine("    animationDoRetargetingWarnings: 0");
-            sb.AppendLine("    importAnimatedCustomProperties: 0");
-            sb.AppendLine("    importConstraints: 0");
-            sb.AppendLine($"    animationCompression: {(isAnimationClipFbx ? 1 : 3)}");
-            sb.AppendLine("    animationRotationError: 0.5");
-            sb.AppendLine("    animationPositionError: 0.5");
-            sb.AppendLine("    animationScaleError: 0.5");
-            sb.AppendLine("    animationWrapMode: 0");
-            sb.AppendLine("    extraExposedTransformPaths: []");
-            sb.AppendLine("    extraUserProperties: []");
-            sb.AppendLine("    clipAnimations: []");
-            sb.AppendLine("    isReadable: 0");
-            sb.AppendLine("  meshes:");
-            sb.AppendLine("    lODScreenPercentages: []");
-            sb.AppendLine("    globalScale: 1");
-            sb.AppendLine("    meshCompression: 0");
-            sb.AppendLine("    addColliders: 0");
-            sb.AppendLine("    useSRGBMaterialColor: 1");
-            sb.AppendLine("    sortHierarchyByName: 1");
-            sb.AppendLine("    importPhysicalCameras: 1");
-            sb.AppendLine("    importVisibility: 1");
-            sb.AppendLine("    importBlendShapes: 1");
-            sb.AppendLine("    importCameras: 1");
-            sb.AppendLine("    importLights: 1");
-            sb.AppendLine("    nodeNameCollisionStrategy: 1");
-            sb.AppendLine("    fileIdsGeneration: 2");
-            sb.AppendLine("    swapUVChannels: 0");
-            sb.AppendLine("    generateSecondaryUV: 0");
-            sb.AppendLine("    useFileUnits: 1");
-            sb.AppendLine("    keepQuads: 0");
-            sb.AppendLine("    weldVertices: 1");
-            sb.AppendLine("    bakeAxisConversion: 0");
-            sb.AppendLine("    preserveHierarchy: 0");
-            sb.AppendLine("    skinWeightsMode: 0");
-            sb.AppendLine("    maxBonesPerVertex: 4");
-            sb.AppendLine("    minBoneWeight: 0.001");
-            sb.AppendLine("    optimizeBones: 1");
-            sb.AppendLine("    generateMeshLods: 0");
-            sb.AppendLine("    meshLodGenerationFlags: 0");
-            sb.AppendLine("    maximumMeshLod: -1");
-            sb.AppendLine("    importUVs: -1");
-            sb.AppendLine("    importVertexColors: 1");
-            sb.AppendLine("    meshOptimizationFlags: -1");
-            sb.AppendLine("    indexFormat: 0");
-            sb.AppendLine("    secondaryUVAngleDistortion: 8");
-            sb.AppendLine("    secondaryUVAreaDistortion: 15.000001");
-            sb.AppendLine("    secondaryUVHardAngle: 88");
-            sb.AppendLine("    secondaryUVMarginMethod: 1");
-            sb.AppendLine("    secondaryUVMinLightmapResolution: 40");
-            sb.AppendLine("    secondaryUVMinObjectScale: 1");
-            sb.AppendLine("    secondaryUVPackMargin: 4");
-            sb.AppendLine("    useFileScale: 1");
-            sb.AppendLine("    strictVertexDataChecks: 0");
-            sb.AppendLine("  tangentSpace:");
-            sb.AppendLine("    normalSmoothAngle: 60");
-            sb.AppendLine("    normalImportMode: 0");
-            sb.AppendLine("    tangentImportMode: 3");
-            sb.AppendLine("    normalCalculationMode: 4");
-            sb.AppendLine("    legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes: 0");
-            sb.AppendLine("    blendShapeNormalImportMode: 1");
-            sb.AppendLine("    normalSmoothingSource: 0");
-            sb.AppendLine("    calculateBlendshapeNormalsDeltaFromImportedNormals: 0");
-            sb.AppendLine("  referencedClips: []");
-            sb.AppendLine($"  importAnimation: {(importAnimation ? 1 : 0)}");
-            sb.AppendLine("  humanDescription:");
-            sb.AppendLine("    serializedVersion: 3");
-            AppendHumanDescriptionYaml(sb, animationType == 3 ? avatar : null);
-            sb.AppendLine("  lastHumanDescriptionAvatarSource: {instanceID: 0}");
-            sb.AppendLine("  autoGenerateAvatarMappingIfUnspecified: 1");
-            sb.AppendLine($"  animationType: {animationType}");
-            sb.AppendLine("  humanoidOversampling: 1");
-            sb.AppendLine($"  avatarSetup: {(animationType == 0 ? 0 : 1)}");
-            sb.AppendLine("  addHumanoidExtraRootOnlyWhenUsingAvatar: 1");
-            sb.AppendLine("  importBlendShapeDeformPercent: 1");
-            sb.AppendLine("  remapMaterialsIfMaterialImportModeIsNone: 0");
-            sb.AppendLine("  additionalBone: 0");
-            sb.AppendLine("  userData: ");
-            sb.AppendLine("  assetBundleName: ");
-            sb.AppendLine("  assetBundleVariant: ");
-            return sb.ToString();
+            using var writer = new StringWriter(CultureInfo.InvariantCulture);
+            WriteModelMeta(writer, guid, animationType, importAnimation, isAnimationClipFbx, avatar);
+            return writer.ToString();
         }
 
-        private static void AppendHumanDescriptionYaml(StringBuilder sb, Avatar? avatar)
+        private static void WriteModelMeta(TextWriter writer, string guid, int animationType, bool importAnimation, bool isAnimationClipFbx, Avatar? avatar)
+        {
+            Span<char> numBuf = stackalloc char[32];
+            writer.WriteLine("fileFormatVersion: 2");
+            writer.Write("guid: ");
+            writer.WriteLine(guid);
+            writer.WriteLine("ModelImporter:");
+            writer.WriteLine("  serializedVersion: 24501");
+            writer.WriteLine("  internalIDToNameTable: []");
+            writer.WriteLine("  externalObjects: {}");
+            writer.WriteLine("  materials:");
+            writer.Write("    materialImportMode: ");
+            writer.WriteLine(isAnimationClipFbx ? '0' : '2');
+            writer.WriteLine("    materialName: 0");
+            writer.WriteLine("    materialSearch: 1");
+            writer.WriteLine("    materialLocation: 1");
+            writer.WriteLine("    searchTexturesGlobally: 0");
+            writer.WriteLine("  animations:");
+            writer.WriteLine("    legacyGenerateAnimations: 4");
+            writer.WriteLine("    bakeSimulation: 0");
+            writer.WriteLine("    resampleCurves: 1");
+            writer.WriteLine("    optimizeGameObjects: 0");
+            writer.WriteLine("    removeConstantScaleCurves: 0");
+            writer.WriteLine("    motionNodeName: ");
+            writer.WriteLine("    animationImportErrors: ");
+            writer.WriteLine("    animationImportWarnings: ");
+            writer.WriteLine("    animationRetargetingWarnings: ");
+            writer.WriteLine("    animationDoRetargetingWarnings: 0");
+            writer.WriteLine("    importAnimatedCustomProperties: 0");
+            writer.WriteLine("    importConstraints: 0");
+            writer.Write("    animationCompression: ");
+            writer.WriteLine(isAnimationClipFbx ? '1' : '3');
+            writer.WriteLine("    animationRotationError: 0.5");
+            writer.WriteLine("    animationPositionError: 0.5");
+            writer.WriteLine("    animationScaleError: 0.5");
+            writer.WriteLine("    animationWrapMode: 0");
+            writer.WriteLine("    extraExposedTransformPaths: []");
+            writer.WriteLine("    extraUserProperties: []");
+            writer.WriteLine("    clipAnimations: []");
+            writer.WriteLine("    isReadable: 0");
+            writer.WriteLine("  meshes:");
+            writer.WriteLine("    lODScreenPercentages: []");
+            writer.WriteLine("    globalScale: 1");
+            writer.WriteLine("    meshCompression: 0");
+            writer.WriteLine("    addColliders: 0");
+            writer.WriteLine("    useSRGBMaterialColor: 1");
+            writer.WriteLine("    sortHierarchyByName: 1");
+            writer.WriteLine("    importPhysicalCameras: 1");
+            writer.WriteLine("    importVisibility: 1");
+            writer.WriteLine("    importBlendShapes: 1");
+            writer.WriteLine("    importCameras: 1");
+            writer.WriteLine("    importLights: 1");
+            writer.WriteLine("    nodeNameCollisionStrategy: 1");
+            writer.WriteLine("    fileIdsGeneration: 2");
+            writer.WriteLine("    swapUVChannels: 0");
+            writer.WriteLine("    generateSecondaryUV: 0");
+            writer.WriteLine("    useFileUnits: 1");
+            writer.WriteLine("    keepQuads: 0");
+            writer.WriteLine("    weldVertices: 1");
+            writer.WriteLine("    bakeAxisConversion: 0");
+            writer.WriteLine("    preserveHierarchy: 0");
+            writer.WriteLine("    skinWeightsMode: 0");
+            writer.WriteLine("    maxBonesPerVertex: 4");
+            writer.WriteLine("    minBoneWeight: 0.001");
+            writer.WriteLine("    optimizeBones: 1");
+            writer.WriteLine("    generateMeshLods: 0");
+            writer.WriteLine("    meshLodGenerationFlags: 0");
+            writer.WriteLine("    maximumMeshLod: -1");
+            writer.WriteLine("    importUVs: -1");
+            writer.WriteLine("    importVertexColors: 1");
+            writer.WriteLine("    meshOptimizationFlags: -1");
+            writer.WriteLine("    indexFormat: 0");
+            writer.WriteLine("    secondaryUVAngleDistortion: 8");
+            writer.WriteLine("    secondaryUVAreaDistortion: 15.000001");
+            writer.WriteLine("    secondaryUVHardAngle: 88");
+            writer.WriteLine("    secondaryUVMarginMethod: 1");
+            writer.WriteLine("    secondaryUVMinLightmapResolution: 40");
+            writer.WriteLine("    secondaryUVMinObjectScale: 1");
+            writer.WriteLine("    secondaryUVPackMargin: 4");
+            writer.WriteLine("    useFileScale: 1");
+            writer.WriteLine("    strictVertexDataChecks: 0");
+            writer.WriteLine("  tangentSpace:");
+            writer.WriteLine("    normalSmoothAngle: 60");
+            writer.WriteLine("    normalImportMode: 0");
+            writer.WriteLine("    tangentImportMode: 3");
+            writer.WriteLine("    normalCalculationMode: 4");
+            writer.WriteLine("    legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes: 0");
+            writer.WriteLine("    blendShapeNormalImportMode: 1");
+            writer.WriteLine("    normalSmoothingSource: 0");
+            writer.WriteLine("    calculateBlendshapeNormalsDeltaFromImportedNormals: 0");
+            writer.WriteLine("  referencedClips: []");
+            writer.Write("  importAnimation: ");
+            writer.WriteLine(importAnimation ? '1' : '0');
+            writer.WriteLine("  humanDescription:");
+            writer.WriteLine("    serializedVersion: 3");
+            WriteHumanDescriptionYaml(writer, animationType == 3 ? avatar : null, numBuf);
+            writer.WriteLine("  lastHumanDescriptionAvatarSource: {instanceID: 0}");
+            writer.WriteLine("  autoGenerateAvatarMappingIfUnspecified: 1");
+            writer.Write("  animationType: ");
+            WriteInt(writer, animationType, numBuf);
+            writer.WriteLine();
+            writer.WriteLine("  humanoidOversampling: 1");
+            writer.Write("  avatarSetup: ");
+            writer.WriteLine(animationType == 0 ? '0' : '1');
+            writer.WriteLine("  addHumanoidExtraRootOnlyWhenUsingAvatar: 1");
+            writer.WriteLine("  importBlendShapeDeformPercent: 1");
+            writer.WriteLine("  remapMaterialsIfMaterialImportModeIsNone: 0");
+            writer.WriteLine("  additionalBone: 0");
+            writer.WriteLine("  userData: ");
+            writer.WriteLine("  assetBundleName: ");
+            writer.WriteLine("  assetBundleVariant: ");
+        }
+
+        private static void WriteHumanDescriptionYaml(TextWriter writer, Avatar? avatar, Span<char> numBuf)
         {
             var desc = avatar?.m_HumanDescription;
             if (desc?.m_Human != null && desc.m_Human.Length > 0)
             {
-                sb.AppendLine("    human:");
+                writer.WriteLine("    human:");
                 foreach (var hb in desc.m_Human)
                 {
-                    sb.AppendLine($"    - boneName: {YamlString(hb.m_BoneName)}");
-                    sb.AppendLine($"      humanName: {YamlString(hb.m_HumanName)}");
+                    writer.Write("    - boneName: ");
+                    writer.WriteLine(YamlString(hb.m_BoneName));
+                    writer.Write("      humanName: ");
+                    writer.WriteLine(YamlString(hb.m_HumanName));
                     var l = hb.m_Limit;
                     if (l != null)
                     {
-                        sb.AppendLine($"      limit: {{min: {{x: {F(l.m_Min.X)}, y: {F(l.m_Min.Y)}, z: {F(l.m_Min.Z)}}}, max: {{x: {F(l.m_Max.X)}, y: {F(l.m_Max.Y)}, z: {F(l.m_Max.Z)}}}, value: {{x: {F(l.m_Value.X)}, y: {F(l.m_Value.Y)}, z: {F(l.m_Value.Z)}}}, length: {F(l.m_Length)}, modified: {(l.m_Modified ? 1 : 0)}}}");
+                        writer.Write("      limit: {min: {x: ");
+                        WriteFloat(writer, l.m_Min.X, numBuf);
+                        writer.Write(", y: ");
+                        WriteFloat(writer, l.m_Min.Y, numBuf);
+                        writer.Write(", z: ");
+                        WriteFloat(writer, l.m_Min.Z, numBuf);
+                        writer.Write("}, max: {x: ");
+                        WriteFloat(writer, l.m_Max.X, numBuf);
+                        writer.Write(", y: ");
+                        WriteFloat(writer, l.m_Max.Y, numBuf);
+                        writer.Write(", z: ");
+                        WriteFloat(writer, l.m_Max.Z, numBuf);
+                        writer.Write("}, value: {x: ");
+                        WriteFloat(writer, l.m_Value.X, numBuf);
+                        writer.Write(", y: ");
+                        WriteFloat(writer, l.m_Value.Y, numBuf);
+                        writer.Write(", z: ");
+                        WriteFloat(writer, l.m_Value.Z, numBuf);
+                        writer.Write("}, length: ");
+                        WriteFloat(writer, l.m_Length, numBuf);
+                        writer.Write(", modified: ");
+                        writer.Write(l.m_Modified ? '1' : '0');
+                        writer.WriteLine('}');
                     }
                     else
                     {
-                        sb.AppendLine("      limit: {min: {x: 0, y: 0, z: 0}, max: {x: 0, y: 0, z: 0}, value: {x: 0, y: 0, z: 0}, length: 0, modified: 0}");
+                        writer.WriteLine("      limit: {min: {x: 0, y: 0, z: 0}, max: {x: 0, y: 0, z: 0}, value: {x: 0, y: 0, z: 0}, length: 0, modified: 0}");
                     }
                 }
-                sb.AppendLine("    skeleton: []");
-                sb.AppendLine($"    armTwist: {F(desc.m_ArmTwist)}");
-                sb.AppendLine($"    foreArmTwist: {F(desc.m_ForeArmTwist)}");
-                sb.AppendLine($"    upperLegTwist: {F(desc.m_UpperLegTwist)}");
-                sb.AppendLine($"    legTwist: {F(desc.m_LegTwist)}");
-                sb.AppendLine($"    armStretch: {F(desc.m_ArmStretch)}");
-                sb.AppendLine($"    legStretch: {F(desc.m_LegStretch)}");
-                sb.AppendLine($"    feetSpacing: {F(desc.m_FeetSpacing)}");
-                sb.AppendLine("    globalScale: 1");
-                sb.AppendLine($"    rootMotionBoneName: {YamlString(desc.m_RootMotionBoneName)}");
-                sb.AppendLine($"    hasTranslationDoF: {(desc.m_HasTranslationDoF ? 1 : 0)}");
-                sb.AppendLine($"    hasExtraRoot: {(desc.m_HasExtraRoot ? 1 : 0)}");
-                sb.AppendLine($"    skeletonHasParents: {(desc.m_SkeletonHasParents ? 1 : 0)}");
+                writer.WriteLine("    skeleton: []");
+                writer.Write("    armTwist: "); WriteFloat(writer, desc.m_ArmTwist, numBuf); writer.WriteLine();
+                writer.Write("    foreArmTwist: "); WriteFloat(writer, desc.m_ForeArmTwist, numBuf); writer.WriteLine();
+                writer.Write("    upperLegTwist: "); WriteFloat(writer, desc.m_UpperLegTwist, numBuf); writer.WriteLine();
+                writer.Write("    legTwist: "); WriteFloat(writer, desc.m_LegTwist, numBuf); writer.WriteLine();
+                writer.Write("    armStretch: "); WriteFloat(writer, desc.m_ArmStretch, numBuf); writer.WriteLine();
+                writer.Write("    legStretch: "); WriteFloat(writer, desc.m_LegStretch, numBuf); writer.WriteLine();
+                writer.Write("    feetSpacing: "); WriteFloat(writer, desc.m_FeetSpacing, numBuf); writer.WriteLine();
+                writer.WriteLine("    globalScale: 1");
+                writer.Write("    rootMotionBoneName: "); writer.WriteLine(YamlString(desc.m_RootMotionBoneName));
+                writer.Write("    hasTranslationDoF: "); writer.WriteLine(desc.m_HasTranslationDoF ? '1' : '0');
+                writer.Write("    hasExtraRoot: "); writer.WriteLine(desc.m_HasExtraRoot ? '1' : '0');
+                writer.Write("    skeletonHasParents: "); writer.WriteLine(desc.m_SkeletonHasParents ? '1' : '0');
                 return;
             }
 
@@ -1579,7 +1811,6 @@ TextureImporter:
                     return slash >= 0 ? path.Substring(slash + 1) : path;
                 }
 
-                // Hips
                 var hipsLeaf = ResolveLeafBoneName(human.m_HumanBoneIndex[0]);
                 if (!string.IsNullOrEmpty(hipsLeaf))
                 {
@@ -1627,32 +1858,34 @@ TextureImporter:
 
             if (mappedBones.Count == 0)
             {
-                sb.AppendLine("    human: []");
+                writer.WriteLine("    human: []");
             }
             else
             {
-                sb.AppendLine("    human:");
+                writer.WriteLine("    human:");
                 foreach (var (boneName, humanName) in mappedBones)
                 {
-                    sb.AppendLine($"    - boneName: {YamlString(boneName)}");
-                    sb.AppendLine($"      humanName: {YamlString(humanName)}");
-                    sb.AppendLine("      limit: {min: {x: 0, y: 0, z: 0}, max: {x: 0, y: 0, z: 0}, value: {x: 0, y: 0, z: 0}, length: 0, modified: 0}");
+                    writer.Write("    - boneName: ");
+                    writer.WriteLine(YamlString(boneName));
+                    writer.Write("      humanName: ");
+                    writer.WriteLine(YamlString(humanName));
+                    writer.WriteLine("      limit: {min: {x: 0, y: 0, z: 0}, max: {x: 0, y: 0, z: 0}, value: {x: 0, y: 0, z: 0}, length: 0, modified: 0}");
                 }
             }
 
-            sb.AppendLine("    skeleton: []");
-            sb.AppendLine($"    armTwist: {F(human?.m_ArmTwist ?? 0.5f)}");
-            sb.AppendLine($"    foreArmTwist: {F(human?.m_ForeArmTwist ?? 0.5f)}");
-            sb.AppendLine($"    upperLegTwist: {F(human?.m_UpperLegTwist ?? 0.5f)}");
-            sb.AppendLine($"    legTwist: {F(human?.m_LegTwist ?? 0.5f)}");
-            sb.AppendLine($"    armStretch: {F(human?.m_ArmStretch ?? 0.05f)}");
-            sb.AppendLine($"    legStretch: {F(human?.m_LegStretch ?? 0.05f)}");
-            sb.AppendLine($"    feetSpacing: {F(human?.m_FeetSpacing ?? 0f)}");
-            sb.AppendLine("    globalScale: 1");
-            sb.AppendLine("    rootMotionBoneName: ");
-            sb.AppendLine($"    hasTranslationDoF: {(human?.m_HasTDoF == true ? 1 : 0)}");
-            sb.AppendLine("    hasExtraRoot: 0");
-            sb.AppendLine("    skeletonHasParents: 1");
+            writer.WriteLine("    skeleton: []");
+            writer.Write("    armTwist: "); WriteFloat(writer, human?.m_ArmTwist ?? 0.5f, numBuf); writer.WriteLine();
+            writer.Write("    foreArmTwist: "); WriteFloat(writer, human?.m_ForeArmTwist ?? 0.5f, numBuf); writer.WriteLine();
+            writer.Write("    upperLegTwist: "); WriteFloat(writer, human?.m_UpperLegTwist ?? 0.5f, numBuf); writer.WriteLine();
+            writer.Write("    legTwist: "); WriteFloat(writer, human?.m_LegTwist ?? 0.5f, numBuf); writer.WriteLine();
+            writer.Write("    armStretch: "); WriteFloat(writer, human?.m_ArmStretch ?? 0.05f, numBuf); writer.WriteLine();
+            writer.Write("    legStretch: "); WriteFloat(writer, human?.m_LegStretch ?? 0.05f, numBuf); writer.WriteLine();
+            writer.Write("    feetSpacing: "); WriteFloat(writer, human?.m_FeetSpacing ?? 0f, numBuf); writer.WriteLine();
+            writer.WriteLine("    globalScale: 1");
+            writer.WriteLine("    rootMotionBoneName: ");
+            writer.Write("    hasTranslationDoF: "); writer.WriteLine(human?.m_HasTDoF == true ? '1' : '0');
+            writer.WriteLine("    hasExtraRoot: 0");
+            writer.WriteLine("    skeletonHasParents: 1");
         }
 
         public static void ExportUnityAnimationClip(ImportedKeyframedAnimation anim, string outputPath)

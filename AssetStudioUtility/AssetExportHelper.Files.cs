@@ -34,6 +34,82 @@ namespace AssetStudio
             return asset.Dump() ?? throw new InvalidDataException($"No TypeTree dump available for {asset.type} {asset.m_PathID}.");
         }
 
+        public static void DumpAssetToWriter(Object asset, TextWriter writer, AssemblyLoader? assemblies = null)
+        {
+            ArgumentNullException.ThrowIfNull(asset);
+            ArgumentNullException.ThrowIfNull(writer);
+
+            TypeTree? tree = asset.serializedType?.m_Type;
+            if (asset is MonoBehaviour behaviour && tree == null && assemblies != null)
+            {
+                lock (assemblies)
+                {
+                    tree = behaviour.ConvertToTypeTree(assemblies);
+                }
+                if (tree == null)
+                {
+                    throw new InvalidDataException($"No assembly type for MonoBehaviour {asset.m_PathID}.");
+                }
+            }
+
+            if (tree == null)
+            {
+                throw new InvalidDataException($"No TypeTree dump available for {asset.type} {asset.m_PathID}.");
+            }
+
+            var assetsFile = asset.assetsFile ?? throw new InvalidDataException($"Cannot dump {asset.type} {asset.m_PathID}: missing serialized file.");
+            var info = ResolveObjectInfoForDump(asset, assetsFile);
+            using var source = assetsFile.reader.Clone();
+            var objectReader = new ObjectReader(source, assetsFile, info);
+            TypeTreeHelper.ReadTypeStringTo(writer, tree, objectReader);
+        }
+
+        public static void ExportDumpToFile(Object asset, string path, AssemblyLoader? assemblies = null)
+        {
+            ArgumentNullException.ThrowIfNull(asset);
+            SafePathValidator.ValidateWritableOutputFilePath(path);
+            EnsureParentDirectory(path);
+            WriteStreamedTextFileAtomic(
+                path,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                writer => DumpAssetToWriter(asset, writer, assemblies));
+        }
+
+        private static ObjectInfo ResolveObjectInfoForDump(Object asset, SerializedFile assetsFile)
+        {
+            if (assetsFile.TryGetObjectMetadata(asset.m_PathID, out long metaByteStart, out uint metaByteSize, out int metaClassId, out int metaTypeId))
+            {
+                if (asset.serializedType != null
+                    || assetsFile.header == null
+                    || assetsFile.header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex)
+                {
+                    return new ObjectInfo
+                    {
+                        byteStart = metaByteStart,
+                        byteSize = metaByteSize,
+                        classID = metaClassId,
+                        typeID = metaTypeId,
+                        m_PathID = asset.m_PathID,
+                        serializedType = asset.serializedType
+                    };
+                }
+
+                if (assetsFile.ObjectInfoDic != null && assetsFile.ObjectInfoDic.TryGetValue(asset.m_PathID, out var legacyInfo) && legacyInfo != null)
+                {
+                    return legacyInfo;
+                }
+            }
+
+            return new ObjectInfo
+            {
+                byteStart = asset.reader.byteStart,
+                byteSize = asset.byteSize,
+                classID = (int)asset.type,
+                m_PathID = asset.m_PathID,
+                serializedType = asset.serializedType
+            };
+        }
+
         public static string GetTextAssetExtension(string? name, string? container, Func<byte[]?> readData, bool restoreExtension)
         {
             if (restoreExtension)
@@ -160,7 +236,29 @@ namespace AssetStudio
 
             int headerLen = (int)Math.Min(64L, resource.LongSize);
             byte[] header = new byte[headerLen];
-            resource.ReadSegment(0, header, 0, headerLen);
+            int headerRead = 0;
+            using (var session = resource.OpenReadSession())
+            {
+                while (headerRead < headerLen)
+                {
+                    int read = session.ReadSegment(headerRead, header, headerRead, headerLen - headerRead);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+                    headerRead += read;
+                }
+            }
+
+            if (headerRead == 0)
+            {
+                return false;
+            }
+
+            if (headerRead < headerLen)
+            {
+                Array.Resize(ref header, headerRead);
+            }
 
             string extension = GetAudioExportExtension(clip, header, mode);
             string? path = reservePath(extension);
@@ -1197,30 +1295,58 @@ namespace AssetStudio
             bool dryRun = false, Action<string>? fileExported = null, CancellationToken cancellationToken = default)
         {
             int exported = 0;
-            for (int slice = 0; slice < converter.SliceCount; slice++)
+            if (dryRun)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                using var image = dryRun ? null : converter.ConvertSliceToImage(slice, flip: true);
-                if (!dryRun && image == null) throw new InvalidDataException($"Could not decode '{name}' slice {slice}.");
-                string? path = reservePath(converter.GetSliceName(name, slice));
-                if (path == null) continue;
-                if (!dryRun)
+                for (int slice = 0; slice < converter.SliceCount; slice++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string? path = reservePath(converter.GetSliceName(name, slice));
+                    if (path == null) continue;
+                    fileExported?.Invoke(path);
+                    exported++;
+                }
+                return exported;
+            }
+
+            int nextExpectedSlice = 0;
+            converter.ForEachDecodedSlice(flip: true, (slice, image) =>
+            {
+                using (image)
+                {
+                    if (slice != nextExpectedSlice)
+                    {
+                        throw new InvalidDataException($"Could not decode '{name}' slice {nextExpectedSlice}.");
+                    }
+
+                    if (image == null)
+                    {
+                        throw new InvalidDataException($"Could not decode '{name}' slice {slice}.");
+                    }
+
+                    nextExpectedSlice++;
+                    string? path = reservePath(converter.GetSliceName(name, slice));
+                    if (path == null) return;
                     SafePathValidator.ValidateWritableOutputFilePath(path);
                     try
                     {
-                        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-                        image!.WriteToStream(file, format, webpQuality, webpLossless);
+                        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
+                        image.WriteToStream(file, format, webpQuality, webpLossless);
                     }
                     catch
                     {
                         TryDeletePartialExport(path);
                         throw;
                     }
+                    fileExported?.Invoke(path);
+                    exported++;
                 }
-                fileExported?.Invoke(path);
-                exported++;
+            }, cancellationToken);
+
+            if (nextExpectedSlice < converter.SliceCount)
+            {
+                throw new InvalidDataException($"Could not decode '{name}' slice {nextExpectedSlice}.");
             }
+
             return exported;
         }
 
