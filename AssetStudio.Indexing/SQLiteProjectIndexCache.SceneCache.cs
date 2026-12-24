@@ -508,6 +508,47 @@ namespace AssetStudio.Indexing
             }
         }
 
+        internal bool ExecuteProjectWriteTransaction(
+            string folderPath,
+            string signature,
+            Action<SqliteConnection, SqliteTransaction, long> writeAction)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || writeAction == null)
+            {
+                return false;
+            }
+
+            EnsureInitialized(folderPath);
+            var dbPath = GetDbPath(folderPath);
+
+            using (AcquireDbWriteLock(dbPath))
+            {
+                using var writeLease = RentWriteConnection(dbPath);
+                var conn = writeLease.Connection;
+                try
+                {
+                    var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
+                    if (projectId == null)
+                    {
+                        return false;
+                    }
+
+                    using var tx = conn.BeginTransaction();
+                    writeAction(conn, tx, projectId.Value);
+                    tx.Commit();
+                    NotifyDatabaseMutated(dbPath);
+                    return true;
+                }
+                catch
+                {
+                    writeLease.MarkUnhealthy();
+                    throw;
+                }
+            }
+        }
+
         internal static byte[] SerializeSceneHierarchyBlob(
             IReadOnlyList<GameObjectNode> rootChildren,
             int totalGameObjects,
@@ -571,7 +612,9 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            using var ms = new MemoryStream(Math.Max(256, flatNodes.Count * 36));
+            long estimatedHierarchyBytes = (long)flatNodes.Count * 36L;
+            int initialHierarchyCapacity = (int)Math.Clamp(estimatedHierarchyBytes, 256L, Array.MaxLength);
+            using var ms = new MemoryStream(initialHierarchyCapacity);
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
                 bw.Write(SceneHierarchyMagic);
@@ -876,7 +919,9 @@ namespace AssetStudio.Indexing
                 InternFileName(preProbes[i].SourceFileName);
             }
 
-            using var ms = new MemoryStream(Math.Max(1024, snapshot.Items.Count * 192 + snapshot.UniqueMeshes.Count * 64));
+            long estimatedLayoutBytes = (long)snapshot.Items.Count * 192L + (long)snapshot.UniqueMeshes.Count * 64L;
+            int initialLayoutCapacity = (int)Math.Clamp(estimatedLayoutBytes, 1024L, Array.MaxLength);
+            using var ms = new MemoryStream(initialLayoutCapacity);
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
                 bw.Write(Scene3DLayoutMagic);

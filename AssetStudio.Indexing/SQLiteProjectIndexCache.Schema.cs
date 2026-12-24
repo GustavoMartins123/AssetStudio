@@ -590,10 +590,55 @@ namespace AssetStudio.Indexing
                     FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
                 ) WITHOUT ROWID;
 
+                CREATE TABLE IF NOT EXISTS Scene3DSpatialRegions (
+                    ProjectId INTEGER NOT NULL,
+                    SceneKey TEXT NOT NULL,
+                    RegionX INTEGER NOT NULL,
+                    RegionZ INTEGER NOT NULL,
+                    IsOutlier INTEGER NOT NULL DEFAULT 0,
+                    MinX REAL NOT NULL,
+                    MinY REAL NOT NULL,
+                    MinZ REAL NOT NULL,
+                    MaxX REAL NOT NULL,
+                    MaxY REAL NOT NULL,
+                    MaxZ REAL NOT NULL,
+                    ItemCount INTEGER NOT NULL DEFAULT 0,
+                    EstimatedBytes INTEGER NOT NULL DEFAULT 0,
+                    LodMask INTEGER NOT NULL DEFAULT 0,
+                    HasColliders INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (ProjectId, SceneKey, RegionX, RegionZ, IsOutlier),
+                    FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS Scene3DSpatialBounds (
+                    ProjectId INTEGER NOT NULL,
+                    SceneKey TEXT NOT NULL,
+                    RegionX INTEGER NOT NULL,
+                    RegionZ INTEGER NOT NULL,
+                    IsOutlier INTEGER NOT NULL DEFAULT 0,
+                    ItemIndex INTEGER NOT NULL,
+                    GameObjectPathId INTEGER NOT NULL DEFAULT 0,
+                    MeshKey INTEGER NOT NULL DEFAULT -1,
+                    MaterialKey INTEGER NOT NULL DEFAULT -1,
+                    MinX REAL NOT NULL,
+                    MinY REAL NOT NULL,
+                    MinZ REAL NOT NULL,
+                    MaxX REAL NOT NULL,
+                    MaxY REAL NOT NULL,
+                    MaxZ REAL NOT NULL,
+                    LodMask INTEGER NOT NULL DEFAULT 0,
+                    Flags INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (ProjectId, SceneKey, RegionX, RegionZ, IsOutlier, ItemIndex),
+                    FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+
                 DROP INDEX IF EXISTS idx_source_externals_lookup;
                 CREATE INDEX IF NOT EXISTS idx_source_externals_name_nocase ON SourceFileExternals(ProjectId, ExternalFileName COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_scenes_project_build ON Scenes(ProjectId, BuildIndex, Name);
-                CREATE INDEX IF NOT EXISTS idx_scene_hierarchy_source_file ON SceneHierarchyCache(ProjectId, SerializedFileName) WHERE SerializedFileName <> '';";
+                CREATE INDEX IF NOT EXISTS idx_scene_hierarchy_source_file ON SceneHierarchyCache(ProjectId, SerializedFileName) WHERE SerializedFileName <> '';
+                CREATE INDEX IF NOT EXISTS idx_scene3d_spatial_regions_aabb ON Scene3DSpatialRegions(ProjectId, SceneKey, IsOutlier, MinX, MaxX, MinZ, MaxZ, MinY, MaxY, ItemCount, EstimatedBytes, LodMask, HasColliders);
+                CREATE INDEX IF NOT EXISTS idx_scene3d_spatial_bounds_item ON Scene3DSpatialBounds(ProjectId, SceneKey, ItemIndex);
+                CREATE INDEX IF NOT EXISTS idx_scene3d_spatial_bounds_outliers ON Scene3DSpatialBounds(ProjectId, SceneKey, IsOutlier) WHERE IsOutlier <> 0;";
             cmd.ExecuteNonQuery();
 
             string? existingSceneEntryIdxSql;
@@ -1077,6 +1122,8 @@ namespace AssetStudio.Indexing
                 PRAGMA foreign_keys = OFF;
                 DROP TABLE IF EXISTS IndexingReadFiles;
                 DROP TABLE IF EXISTS ProjectIndexingState;
+                DROP TABLE IF EXISTS Scene3DSpatialBounds;
+                DROP TABLE IF EXISTS Scene3DSpatialRegions;
                 DROP TABLE IF EXISTS Scene3DLayoutCache;
                 DROP TABLE IF EXISTS SceneHierarchyCache;
                 DROP TABLE IF EXISTS Scenes;
@@ -1099,6 +1146,8 @@ namespace AssetStudio.Indexing
                 : @"
                 DROP TABLE IF EXISTS IndexingReadFiles;
                 DROP TABLE IF EXISTS ProjectIndexingState;
+                DROP TABLE IF EXISTS Scene3DSpatialBounds;
+                DROP TABLE IF EXISTS Scene3DSpatialRegions;
                 DROP TABLE IF EXISTS Scene3DLayoutCache;
                 DROP TABLE IF EXISTS SceneHierarchyCache;
                 DROP TABLE IF EXISTS Scenes;
@@ -1131,6 +1180,8 @@ namespace AssetStudio.Indexing
                     PRAGMA foreign_keys = OFF;
                     DROP TABLE IF EXISTS IndexingReadFiles;
                     DROP TABLE IF EXISTS ProjectIndexingState;
+                    DROP TABLE IF EXISTS Scene3DSpatialBounds;
+                    DROP TABLE IF EXISTS Scene3DSpatialRegions;
                     DROP TABLE IF EXISTS Scene3DLayoutCache;
                     DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;
@@ -1155,6 +1206,8 @@ namespace AssetStudio.Indexing
                     : @"
                     DROP TABLE IF EXISTS IndexingReadFiles;
                     DROP TABLE IF EXISTS ProjectIndexingState;
+                    DROP TABLE IF EXISTS Scene3DSpatialBounds;
+                    DROP TABLE IF EXISTS Scene3DSpatialRegions;
                     DROP TABLE IF EXISTS Scene3DLayoutCache;
                     DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;
@@ -1593,6 +1646,8 @@ namespace AssetStudio.Indexing
             dropCmd.CommandText = includeSemanticTables
                 ? @"
                     DROP VIEW IF EXISTS AssetHandles;
+                    DROP TABLE IF EXISTS Scene3DSpatialBounds;
+                    DROP TABLE IF EXISTS Scene3DSpatialRegions;
                     DROP TABLE IF EXISTS Scene3DLayoutCache;
                     DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;
@@ -1612,6 +1667,8 @@ namespace AssetStudio.Indexing
                     DROP TABLE IF EXISTS SourceFiles;"
                 : @"
                     DROP VIEW IF EXISTS AssetHandles;
+                    DROP TABLE IF EXISTS Scene3DSpatialBounds;
+                    DROP TABLE IF EXISTS Scene3DSpatialRegions;
                     DROP TABLE IF EXISTS Scene3DLayoutCache;
                     DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;

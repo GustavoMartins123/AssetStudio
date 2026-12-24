@@ -44,7 +44,7 @@ public struct Scene3DLbvhNode
 }
 
 /// <summary>
-/// Flat 30-bit Morton LBVH (<c>32 B/node</c>, leaf size 16) with zero-allocation stack-based
+/// Flat 63-bit Morton LBVH (<c>32 B/node</c>, leaf size 16) with zero-allocation stack-based
 /// ortho-box, sphere, and frustum queries. Usable both by <see cref="Scene3DCullingAccelerator"/>
 /// and directly by shadow renderers over arbitrary right-handed or left-handed AABB sets.
 /// </summary>
@@ -247,19 +247,23 @@ public sealed class Scene3DFlatLbvh
             _orderedSlots = new int[standardCount];
         }
 
-        var mortonCodes = ArrayPool<uint>.Shared.Rent(standardCount);
-        var scratchCodes = ArrayPool<uint>.Shared.Rent(standardCount);
+        var mortonCodes = ArrayPool<ulong>.Shared.Rent(standardCount);
+        var scratchCodes = ArrayPool<ulong>.Shared.Rent(standardCount);
         var scratchSlots = ArrayPool<int>.Shared.Rent(standardCount);
         try
         {
-            float extX = cMaxX - cMinX;
-            float extY = cMaxY - cMinY;
-            float extZ = cMaxZ - cMinZ;
-            float invX = float.IsFinite(extX) && extX > 1e-6f ? 1023f / extX : 0f;
-            float invY = float.IsFinite(extY) && extY > 1e-6f ? 1023f / extY : 0f;
-            float invZ = float.IsFinite(extZ) && extZ > 1e-6f ? 1023f / extZ : 0f;
+            const double MaxQuant = 2097151.0;
+            const long MaxQuantLong = 2097151L;
+            double extX = (double)cMaxX - (double)cMinX;
+            double extY = (double)cMaxY - (double)cMinY;
+            double extZ = (double)cMaxZ - (double)cMinZ;
+            double invX = double.IsFinite(extX) && extX > 1e-9 ? MaxQuant / extX : 0.0;
+            double invY = double.IsFinite(extY) && extY > 1e-9 ? MaxQuant / extY : 0.0;
+            double invZ = double.IsFinite(extZ) && extZ > 1e-9 ? MaxQuant / extZ : 0.0;
 
             int write = 0;
+            ulong firstCode = 0UL;
+            ulong anyDiff = 0UL;
             for (int s = 0; s < count; s++)
             {
                 if ((flags[s] & Scene3DCullingAccelerator.FlagNonStandardBounds) != 0)
@@ -275,16 +279,26 @@ public sealed class Scene3DFlatLbvh
                     continue;
                 }
 
-                uint qx = (uint)Math.Clamp((int)((cx - cMinX) * invX), 0, 1023);
-                uint qy = (uint)Math.Clamp((int)((cy - cMinY) * invY), 0, 1023);
-                uint qz = (uint)Math.Clamp((int)((cz - cMinZ) * invZ), 0, 1023);
-                mortonCodes[write] = (ExpandBits10(qx) << 2) | (ExpandBits10(qy) << 1) | ExpandBits10(qz);
+                ulong qx = (ulong)Math.Clamp((long)(((double)cx - cMinX) * invX), 0L, MaxQuantLong);
+                ulong qy = (ulong)Math.Clamp((long)(((double)cy - cMinY) * invY), 0L, MaxQuantLong);
+                ulong qz = (ulong)Math.Clamp((long)(((double)cz - cMinZ) * invZ), 0L, MaxQuantLong);
+                ulong code = (ExpandBits21(qx) << 2) | (ExpandBits21(qy) << 1) | ExpandBits21(qz);
+                if (write == 0)
+                {
+                    firstCode = code;
+                }
+                else
+                {
+                    anyDiff |= code ^ firstCode;
+                }
+
+                mortonCodes[write] = code;
                 _orderedSlots[write] = s;
                 write++;
             }
 
-            // 3-pass 10-bit LSD radix sort (30-bit Morton codes -> O(N), zero comparisons).
-            RadixSortMorton30(mortonCodes, _orderedSlots, scratchCodes, scratchSlots, standardCount);
+            // 6-pass 11-bit LSD radix sort (63-bit Morton codes, skipping constant/all-zero digits).
+            RadixSortMorton63(mortonCodes, _orderedSlots, scratchCodes, scratchSlots, standardCount, anyDiff);
 
             // Max nodes for a binary tree over ceil(standardCount / leafSize) leaves is 2 * leafCount - 1 (plus headroom for uneven Morton splits).
             int maxNodes = Math.Max(4, standardCount * 2);
@@ -298,8 +312,8 @@ public sealed class Scene3DFlatLbvh
         }
         finally
         {
-            ArrayPool<uint>.Shared.Return(mortonCodes, clearArray: false);
-            ArrayPool<uint>.Shared.Return(scratchCodes, clearArray: false);
+            ArrayPool<ulong>.Shared.Return(mortonCodes, clearArray: false);
+            ArrayPool<ulong>.Shared.Return(scratchCodes, clearArray: false);
             ArrayPool<int>.Shared.Return(scratchSlots, clearArray: false);
         }
     }
@@ -678,7 +692,7 @@ public sealed class Scene3DFlatLbvh
         return true;
     }
 
-    private int BuildNodeRecursive(uint[] mortonCodes, int first, int count, int leafSize)
+    private int BuildNodeRecursive(ulong[] mortonCodes, int first, int count, int leafSize)
     {
         int nodeIdx = _nodeCount++;
         if (nodeIdx >= _nodes.Length)
@@ -1427,7 +1441,8 @@ public sealed class Scene3DFlatLbvh
         bool includeTriggers = true,
         bool includeShadowsOnly = false,
         ulong visibleLayerMask = ulong.MaxValue,
-        ReadOnlySpan<uint> activeLodMasks = default)
+        ReadOnlySpan<uint> activeLodMasks = default,
+        bool rejectOutOfRangeLayers = false)
     {
         ArgumentNullException.ThrowIfNull(outIndices);
         var p0 = frustum.Left;
@@ -1486,7 +1501,7 @@ public sealed class Scene3DFlatLbvh
                             for (int i = node.FirstOrRight; i < end; i++)
                             {
                                 int slot = ordered[i];
-                                if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask)
+                                if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, rejectOutOfRangeLayers)
                                     && (!filterLod || MatchesLodFilter(slot, activeLodMasks)))
                                 {
                                     outIndices.Add(origArr[slot]);
@@ -1498,7 +1513,7 @@ public sealed class Scene3DFlatLbvh
                             for (int i = node.FirstOrRight; i < end; i++)
                             {
                                 int slot = ordered[i];
-                                if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                                if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, rejectOutOfRangeLayers))
                                 {
                                     continue;
                                 }
@@ -1543,7 +1558,7 @@ public sealed class Scene3DFlatLbvh
             for (int i = 0; i < _nonStandardSlots.Length; i++)
             {
                 int slot = _nonStandardSlots[i];
-                if (!MatchesFrustumQueryFilter(_flags[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                if (!MatchesFrustumQueryFilter(_flags[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, rejectOutOfRangeLayers))
                 {
                     continue;
                 }
@@ -1570,7 +1585,8 @@ public sealed class Scene3DFlatLbvh
         bool includeTriggers = true,
         bool includeShadowsOnly = false,
         ulong visibleLayerMask = ulong.MaxValue,
-        ReadOnlySpan<uint> activeLodMasks = default)
+        ReadOnlySpan<uint> activeLodMasks = default,
+        bool rejectOutOfRangeLayers = false)
     {
         ArgumentNullException.ThrowIfNull(outSlots);
 
@@ -1628,7 +1644,7 @@ public sealed class Scene3DFlatLbvh
                             for (int i = node.FirstOrRight; i < end; i++)
                             {
                                 int slot = ordered[i];
-                                if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask)
+                                if (MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, rejectOutOfRangeLayers)
                                     && (!filterLod || MatchesLodFilter(slot, activeLodMasks)))
                                 {
                                     outSlots.Add(slot);
@@ -1640,7 +1656,7 @@ public sealed class Scene3DFlatLbvh
                             for (int i = node.FirstOrRight; i < end; i++)
                             {
                                 int slot = ordered[i];
-                                if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                                if (!MatchesFrustumQueryFilter(flagsArr[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, rejectOutOfRangeLayers))
                                 {
                                     continue;
                                 }
@@ -1685,7 +1701,7 @@ public sealed class Scene3DFlatLbvh
             for (int i = 0; i < _nonStandardSlots.Length; i++)
             {
                 int slot = _nonStandardSlots[i];
-                if (!MatchesFrustumQueryFilter(_flags[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask))
+                if (!MatchesFrustumQueryFilter(_flags[slot], includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, rejectOutOfRangeLayers))
                 {
                     continue;
                 }
@@ -1764,7 +1780,8 @@ public sealed class Scene3DFlatLbvh
         bool includeColliders,
         bool includeTriggers,
         bool includeShadowsOnly,
-        ulong visibleLayerMask)
+        ulong visibleLayerMask,
+        bool rejectOutOfRangeLayers)
     {
         if ((flags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0 && !includeShadowsOnly)
         {
@@ -1780,6 +1797,11 @@ public sealed class Scene3DFlatLbvh
         else if (!includeRenderers)
         {
             return false;
+        }
+
+        if ((flags & Scene3DCullingAccelerator.FlagOutOfRangeLayer) != 0)
+        {
+            return !rejectOutOfRangeLayers;
         }
 
         if (visibleLayerMask != ulong.MaxValue)
@@ -1924,57 +1946,80 @@ public sealed class Scene3DFlatLbvh
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint ExpandBits10(uint v)
+    private static ulong ExpandBits21(ulong v)
     {
-        v = (v | (v << 16)) & 0x030000FFu;
-        v = (v | (v << 8)) & 0x0300F00Fu;
-        v = (v | (v << 4)) & 0x030C30C3u;
-        v = (v | (v << 2)) & 0x09249249u;
+        v &= 0x00000000001FFFFFul;
+        v = (v | (v << 32)) & 0x001F00000000FFFFul;
+        v = (v | (v << 16)) & 0x001F0000FF0000FFul;
+        v = (v | (v << 8)) & 0x100F00F00F00F00Ful;
+        v = (v | (v << 4)) & 0x10C30C30C30C30C3ul;
+        v = (v | (v << 2)) & 0x1249249249249249ul;
         return v;
     }
 
-    private static void RadixSortMorton30(
-        uint[] keys,
+    private static void RadixSortMorton63(
+        ulong[] keys,
         int[] values,
-        uint[] tempKeys,
+        ulong[] tempKeys,
         int[] tempValues,
-        int count)
+        int count,
+        ulong anyDiff)
     {
-        if (count <= 1)
+        if (count <= 1 || anyDiff == 0UL)
         {
             return;
         }
 
-        Span<int> counts = stackalloc int[1024];
+        const int RadixBits = 11;
+        const int RadixBuckets = 1 << RadixBits;
+        const ulong RadixMask = RadixBuckets - 1;
+        Span<int> counts = stackalloc int[RadixBuckets];
 
-        // Pass 0: bits 0..9 (keys/values -> tempKeys/tempValues)
-        RadixPass10(keys, values, tempKeys, tempValues, count, 0, counts);
-        // Pass 1: bits 10..19 (tempKeys/tempValues -> keys/values)
-        RadixPass10(tempKeys, tempValues, keys, values, count, 10, counts);
-        // Pass 2: bits 20..29 (keys/values -> tempKeys/tempValues)
-        RadixPass10(keys, values, tempKeys, tempValues, count, 20, counts);
+        ulong[] srcKeys = keys;
+        int[] srcValues = values;
+        ulong[] dstKeys = tempKeys;
+        int[] dstValues = tempValues;
+        bool inTemp = false;
 
-        Array.Copy(tempKeys, 0, keys, 0, count);
-        Array.Copy(tempValues, 0, values, 0, count);
+        for (int shift = 0; shift < 63; shift += RadixBits)
+        {
+            if (((anyDiff >> shift) & RadixMask) == 0UL)
+            {
+                continue;
+            }
+
+            RadixPass11(srcKeys, srcValues, dstKeys, dstValues, count, shift, counts);
+            (srcKeys, dstKeys) = (dstKeys, srcKeys);
+            (srcValues, dstValues) = (dstValues, srcValues);
+            inTemp = !inTemp;
+        }
+
+        if (inTemp)
+        {
+            Array.Copy(srcKeys, 0, keys, 0, count);
+            Array.Copy(srcValues, 0, values, 0, count);
+        }
     }
 
-    private static void RadixPass10(
-        uint[] srcKeys,
+    private static void RadixPass11(
+        ulong[] srcKeys,
         int[] srcValues,
-        uint[] dstKeys,
+        ulong[] dstKeys,
         int[] dstValues,
         int count,
         int shift,
         Span<int> counts)
     {
+        const int RadixBuckets = 2048;
+        const ulong RadixMask = 2047UL;
         counts.Clear();
         for (int i = 0; i < count; i++)
         {
-            counts[(int)((srcKeys[i] >> shift) & 1023u)]++;
+            counts[(int)((srcKeys[i] >> shift) & RadixMask)]++;
         }
 
         int sum = 0;
-        for (int b = 0; b < 1024; b++)
+        for (int b = 0; b < RadixBuckets; b++)
         {
             int c = counts[b];
             counts[b] = sum;
@@ -1983,17 +2028,17 @@ public sealed class Scene3DFlatLbvh
 
         for (int i = 0; i < count; i++)
         {
-            uint k = srcKeys[i];
-            int dst = counts[(int)((k >> shift) & 1023u)]++;
+            ulong k = srcKeys[i];
+            int dst = counts[(int)((k >> shift) & RadixMask)]++;
             dstKeys[dst] = k;
             dstValues[dst] = srcValues[i];
         }
     }
 
-    private static int FindMortonSplit(uint[] mortonCodes, int first, int last)
+    private static int FindMortonSplit(ulong[] mortonCodes, int first, int last)
     {
-        uint firstCode = mortonCodes[first];
-        uint lastCode = mortonCodes[last];
+        ulong firstCode = mortonCodes[first];
+        ulong lastCode = mortonCodes[last];
         if (firstCode == lastCode)
         {
             return (first + last + 1) >> 1;
@@ -2009,7 +2054,7 @@ public sealed class Scene3DFlatLbvh
             int newSplit = split + step;
             if (newSplit < last)
             {
-                uint splitCode = mortonCodes[newSplit];
+                ulong splitCode = mortonCodes[newSplit];
                 int splitPrefix = BitOperations.LeadingZeroCount(firstCode ^ splitCode);
                 if (splitPrefix > commonPrefix)
                 {
@@ -2174,12 +2219,37 @@ public sealed class Scene3DCullingAccelerator
         public int[] TotalShadowsOnlyByMesh = Array.Empty<int>();
     }
 
+    internal readonly record struct LodMaskBucket(
+        uint LodMask,
+        byte Layer,
+        bool IsShadowsOnly,
+        int ActiveAllCount,
+        int TotalAllCount,
+        int ActiveValidMeshCount,
+        int TotalValidMeshCount);
+
+    internal sealed class LayerAndLodTelemetry
+    {
+        public int[] ActiveNonShadowsByLayer = new int[65];
+        public int[] ActiveShadowsOnlyByLayer = new int[65];
+        public int[] TotalNonShadowsByLayer = new int[65];
+        public int[] TotalShadowsOnlyByLayer = new int[65];
+        public int[] ActiveNonShadowsValidMeshByLayer = new int[65];
+        public int[] ActiveShadowsOnlyValidMeshByLayer = new int[65];
+        public int[] TotalNonShadowsValidMeshByLayer = new int[65];
+        public int[] TotalShadowsOnlyValidMeshByLayer = new int[65];
+        public int[] LodGroupBucketOffsets = Array.Empty<int>();
+        public LodMaskBucket[] LodBuckets = Array.Empty<LodMaskBucket>();
+    }
+
     // Lazy O(1) lookup indexes (zero cost when unused)
     private Dictionary<long, int[]>? _slotsByGameObjectPathId;
     private Dictionary<int, int>? _slotByLogicalItemIndex;
     private RendererTelemetryCounts? _rendererTelemetryCounts;
+    private LayerAndLodTelemetry? _layerAndLodTelemetry;
     private Scene3DFlatLbvh? _activeLbvh;
     private Scene3DFlatLbvh? _fullLbvh;
+    private Scene3DSpatialIndex? _spatialIndex;
 
     public Scene3DPreviewSnapshot Snapshot => _snapshot;
     public int ActiveCount => _activeCount;
@@ -2765,6 +2835,7 @@ public sealed class Scene3DCullingAccelerator
     }
 
     internal int InactiveInvalidMeshRendererCount => _inactiveInvalidMeshRendererCount;
+    internal int UniqueMeshCount => _uniqueMeshCount;
 
     /// <summary>
     /// Resolves active <see cref="Scene3DLiveTransformOverride"/> entries to their SoA slot indices in
@@ -3013,6 +3084,35 @@ public sealed class Scene3DCullingAccelerator
         }
     }
 
+    public Scene3DSpatialIndex GetOrBuildSpatialIndex(float regionSize = Scene3DSpatialIndex.DefaultRegionSize)
+    {
+        float safeSize = float.IsFinite(regionSize) && regionSize > 0f
+            ? regionSize
+            : Scene3DSpatialIndex.DefaultRegionSize;
+
+        var existing = Volatile.Read(ref _spatialIndex);
+        if (existing != null && MathF.Abs(existing.RegionSize - safeSize) <= 1e-4f)
+        {
+            return existing;
+        }
+
+        var built = new Scene3DSpatialIndex(safeSize);
+        built.BuildFromSoA(_totalCount, _minX, _minY, _minZ, _maxX, _maxY, _maxZ, _originalItemIndex);
+
+        if (existing == null)
+        {
+            var winner = Interlocked.CompareExchange(ref _spatialIndex, built, null);
+            if (winner == null)
+            {
+                return built;
+            }
+
+            return MathF.Abs(winner.RegionSize - safeSize) <= 1e-4f ? winner : built;
+        }
+
+        return built;
+    }
+
     /// <summary>
     /// Returns the lazily constructed flat LBVH over active items (<paramref name="includeInactive"/> == false)
     /// or over all items (<paramref name="includeInactive"/> == true).
@@ -3239,10 +3339,11 @@ public sealed class Scene3DCullingAccelerator
         bool includeTriggers = true,
         bool includeShadowsOnly = false,
         ulong visibleLayerMask = ulong.MaxValue,
-        ReadOnlySpan<uint> activeLodMasks = default)
+        ReadOnlySpan<uint> activeLodMasks = default,
+        bool rejectOutOfRangeLayers = false)
     {
         GetOrBuildLbvh(includeInactive).QueryFrustum(
-            in frustum, outIndices, includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, activeLodMasks);
+            in frustum, outIndices, includeRenderers, includeColliders, includeTriggers, includeShadowsOnly, visibleLayerMask, activeLodMasks, rejectOutOfRangeLayers);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3890,5 +3991,118 @@ public sealed class Scene3DCullingAccelerator
         }
 
         return Interlocked.CompareExchange(ref _rendererTelemetryCounts, built, null) ?? built;
+    }
+
+    internal LayerAndLodTelemetry GetOrBuildLayerAndLodTelemetry()
+    {
+        var existing = Volatile.Read(ref _layerAndLodTelemetry);
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        var built = new LayerAndLodTelemetry();
+        Dictionary<(uint LodMask, byte Layer, bool IsShadowsOnly), (int ActiveAll, int TotalAll, int ActiveValid, int TotalValid)>?[]? groupMaps =
+            _lodGroupCount > 0 ? new Dictionary<(uint, byte, bool), (int, int, int, int)>?[_lodGroupCount] : null;
+
+        for (int slot = 0; slot < _totalCount; slot++)
+        {
+            uint flags = _packedFlagsAndLayer[slot];
+            if ((flags & FlagIsCollider) != 0)
+            {
+                continue;
+            }
+
+            bool isActive = slot < _activeCount;
+            bool isShadowsOnly = (flags & FlagIsShadowsOnly) != 0;
+            byte layer = (flags & FlagOutOfRangeLayer) != 0 ? (byte)64 : (byte)(flags & LayerMask);
+            bool hasValidMesh = (uint)_meshIndex[slot] < (uint)_uniqueMeshCount;
+
+            if (isShadowsOnly)
+            {
+                built.TotalShadowsOnlyByLayer[layer]++;
+                if (isActive) built.ActiveShadowsOnlyByLayer[layer]++;
+                if (hasValidMesh)
+                {
+                    built.TotalShadowsOnlyValidMeshByLayer[layer]++;
+                    if (isActive) built.ActiveShadowsOnlyValidMeshByLayer[layer]++;
+                }
+            }
+            else
+            {
+                built.TotalNonShadowsByLayer[layer]++;
+                if (isActive) built.ActiveNonShadowsByLayer[layer]++;
+                if (hasValidMesh)
+                {
+                    built.TotalNonShadowsValidMeshByLayer[layer]++;
+                    if (isActive) built.ActiveNonShadowsValidMeshByLayer[layer]++;
+                }
+            }
+
+            if (groupMaps != null)
+            {
+                int groupIdx = _itemLodGroupIndex[slot];
+                if (groupIdx >= 0)
+                {
+                    var map = groupMaps[groupIdx];
+                    if (map == null)
+                    {
+                        map = new Dictionary<(uint, byte, bool), (int, int, int, int)>(4);
+                        groupMaps[groupIdx] = map;
+                    }
+
+                    var key = (_itemLodMask[slot], layer, isShadowsOnly);
+                    map.TryGetValue(key, out var counts);
+                    counts.Item2++;
+                    if (isActive) counts.Item1++;
+                    if (hasValidMesh)
+                    {
+                        counts.Item4++;
+                        if (isActive) counts.Item3++;
+                    }
+                    map[key] = counts;
+                }
+            }
+        }
+
+        if (groupMaps != null)
+        {
+            var offsets = new int[_lodGroupCount + 1];
+            int totalBuckets = 0;
+            for (int g = 0; g < _lodGroupCount; g++)
+            {
+                offsets[g] = totalBuckets;
+                var map = groupMaps[g];
+                if (map != null)
+                {
+                    totalBuckets += map.Count;
+                }
+            }
+            offsets[_lodGroupCount] = totalBuckets;
+
+            var buckets = totalBuckets > 0 ? new LodMaskBucket[totalBuckets] : Array.Empty<LodMaskBucket>();
+            int cursor = 0;
+            for (int g = 0; g < _lodGroupCount; g++)
+            {
+                var map = groupMaps[g];
+                if (map == null) continue;
+                foreach (var kvp in map)
+                {
+                    buckets[cursor++] = new LodMaskBucket(
+                        kvp.Key.LodMask,
+                        kvp.Key.Layer,
+                        kvp.Key.IsShadowsOnly,
+                        kvp.Value.ActiveAll,
+                        kvp.Value.TotalAll,
+                        kvp.Value.ActiveValid,
+                        kvp.Value.TotalValid);
+                }
+            }
+
+            built.LodGroupBucketOffsets = offsets;
+            built.LodBuckets = buckets;
+        }
+
+        return Interlocked.CompareExchange(ref _layerAndLodTelemetry, built, null) ?? built;
     }
 }
