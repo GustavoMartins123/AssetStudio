@@ -128,7 +128,8 @@ internal sealed class SceneShaderWaveExecution(
             input.EffectiveFogMode,
             input.Uses2DRenderer,
             prepToken: prepToken,
-            materialMeshIndex: acc.BuiltMaterialMeshIndex);
+            materialMeshIndex: acc.BuiltMaterialMeshIndex,
+            priorityController: _state.StreamingPriority);
 
         acc.NextIndex = selection.NextIndex;
         acc.ConsumedUrgentUpgrades = selection.ConsumedUrgentMeshUpgrades;

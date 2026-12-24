@@ -13,6 +13,53 @@ using NumericsVector2 = System.Numerics.Vector2;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
+public enum Scene3DRepresentationKind
+{
+    FullQuality = 0,
+    CoarseLod = 1,
+    SimplifiedProxy = 2,
+    BoundsPlaceholder = 3,
+    ReducedMipTexture = 4
+}
+
+public static class Scene3DRepresentationGuard
+{
+    public static bool IsTemporary(Scene3DRepresentationKind kind) => kind != Scene3DRepresentationKind.FullQuality;
+
+    public static void EnsureExportable(Scene3DRepresentationKind kind, string context)
+    {
+        if (IsTemporary(kind))
+            throw new InvalidOperationException($"Temporary preview representation '{kind}' cannot be exported ({context}).");
+    }
+}
+
+public readonly record struct WalkCollisionEnvelope(
+    NumericsVector3 Origin,
+    NumericsVector3 Velocity,
+    float CoreRadius,
+    float LookAheadSeconds,
+    NumericsVector3 BoundsMin,
+    NumericsVector3 BoundsMax,
+    bool IsActive);
+
+public sealed record Scene3DTerrainColliderInfo(
+    string Name,
+    string HierarchyPath,
+    string SourceFileName,
+    long GameObjectPathId,
+    int Layer,
+    bool IsActive,
+    bool IsEnabled,
+    bool IsTrigger,
+    bool EnableTreeColliders,
+    Matrix4x4 WorldMatrix,
+    NumericsVector3 WorldMin,
+    NumericsVector3 WorldMax,
+    string TerrainDataSourceFileName,
+    string? TerrainDataOriginalPath,
+    long TerrainDataPathId,
+    string TerrainDataId);
+
 /// <summary>
 /// Compact right-handed GPU-ready vertex/index payload and position-only occluder mesh.
 /// Holds zero references to <see cref="Mesh"/>, <see cref="SerializedFile"/>, or bundle streams,
@@ -31,6 +78,8 @@ public sealed class Scene3DMeshGeometryPayload
     public Mesh? SourceMesh { get; set; }
     public int FirstSubMesh { get; init; }
     public int SubMeshCount { get; init; }
+    public Scene3DRepresentationKind RepresentationKind { get; init; } = Scene3DRepresentationKind.FullQuality;
+    public bool IsTemporaryRepresentation => Scene3DRepresentationGuard.IsTemporary(RepresentationKind);
     public bool IsValid => InterleavedPosNormUv.Length >= VertexFloatStride && Indices.Length >= 3;
     public long EstimatedCpuBytes =>
         (long)InterleavedPosNormUv.Length * sizeof(float)
@@ -63,6 +112,8 @@ public sealed class Scene3DUniqueMesh
     public int SubMeshCount { get; init; } // <= 0 means all submeshes
     public System.Numerics.Vector3 LocalMin { get; init; }
     public System.Numerics.Vector3 LocalMax { get; init; }
+    public Scene3DRepresentationKind RepresentationKind { get; init; } = Scene3DRepresentationKind.FullQuality;
+    public bool IsTemporaryRepresentation => Scene3DRepresentationGuard.IsTemporary(RepresentationKind);
 }
 
 public enum Scene3DShadingMode
@@ -1296,7 +1347,11 @@ public sealed record Scene3DTextureRef(
     string AssetUniqueId,
     bool PreserveAlpha,
     bool IsNormalMap = false,
-    int TerrainMeshIndex = -1);
+    int TerrainMeshIndex = -1,
+    Scene3DRepresentationKind RepresentationKind = Scene3DRepresentationKind.FullQuality)
+{
+    public bool IsTemporaryRepresentation => Scene3DRepresentationGuard.IsTemporary(RepresentationKind);
+}
 
 public sealed record Scene3DResolvedSurface(
     System.Numerics.Vector4 BaseColor,
@@ -1388,6 +1443,8 @@ public sealed class Scene3DRenderItem
     public uint LodMask { get; init; }
     public long GameObjectPathId { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
+    public Scene3DRepresentationKind RepresentationKind { get; init; } = Scene3DRepresentationKind.FullQuality;
+    public bool IsTemporaryRepresentation => Scene3DRepresentationGuard.IsTemporary(RepresentationKind);
 }
 
 public sealed record Scene3DLodGroupInfo(
@@ -1424,6 +1481,7 @@ public sealed class Scene3DPreviewSnapshot
     public IReadOnlyList<Scene3DLightmapEntry> Lightmaps { get; init; } = Array.Empty<Scene3DLightmapEntry>();
     public IReadOnlyList<Scene3DReflectionProbeInfo> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeInfo>();
     public IReadOnlyList<Scene3DLodGroupInfo>? LodGroups { get; init; }
+    public IReadOnlyList<Scene3DTerrainColliderInfo> TerrainColliders { get; init; } = Array.Empty<Scene3DTerrainColliderInfo>();
     public System.Numerics.Vector3 BoundsMin { get; init; }
     public System.Numerics.Vector3 BoundsMax { get; init; }
     /// <summary>

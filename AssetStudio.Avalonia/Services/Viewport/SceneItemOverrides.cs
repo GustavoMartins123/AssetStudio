@@ -74,6 +74,7 @@ internal static class SceneItemOverrides
 
     internal static bool PassesFilterWithOverride(Scene3DRenderItem item, Scene3DFilterOptions filters, bool effectiveIsActive)
     {
+        if (item.IsShadowsOnly) return false;
         if (!effectiveIsActive && !filters.ShowInactiveObjects) return false;
         if (item.IsCollider)
         {

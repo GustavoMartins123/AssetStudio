@@ -136,6 +136,9 @@ internal sealed class SceneExportCandidateService
         return false;
     }
 
+    public static void EnsureExportableRepresentation(Scene3DRepresentationKind representationKind, string context) =>
+        Scene3DRepresentationGuard.EnsureExportable(representationKind, context);
+
     public List<GameObject> HydrateSceneNodeForExport(
         GameObjectNode? targetNode,
         CancellationToken cancellationToken = default)
@@ -504,7 +507,7 @@ internal sealed class SceneExportCandidateService
             for (var i = 0; i < sceneHierarchyNodes.Count; i++)
             {
                 var node = sceneHierarchyNodes[i];
-                if (node != null && seenHierarchyRoots.Add(node))
+                if (node != null && !node.IsPlaceholder && seenHierarchyRoots.Add(node))
                 {
                     hierarchyRoots.Add(node);
                 }
@@ -516,7 +519,7 @@ internal sealed class SceneExportCandidateService
             for (var i = 0; i < codeBehindNodes.Count; i++)
             {
                 var node = codeBehindNodes[i];
-                if (node != null && seenHierarchyRoots.Add(node))
+                if (node != null && !node.IsPlaceholder && seenHierarchyRoots.Add(node))
                 {
                     hierarchyRoots.Add(node);
                 }
@@ -566,7 +569,13 @@ internal sealed class SceneExportCandidateService
             {
                 for (var i = 0; i < previewSnapshot.Items.Count; i++)
                 {
-                    var sfName = previewSnapshot.Items[i]?.SourceFileName;
+                    var item = previewSnapshot.Items[i];
+                    if (item == null || item.IsTemporaryRepresentation)
+                    {
+                        continue;
+                    }
+
+                    var sfName = item.SourceFileName;
                     if (!string.IsNullOrWhiteSpace(sfName))
                     {
                         activePreviewSourceFile = sfName;
@@ -651,7 +660,7 @@ internal sealed class SceneExportCandidateService
         for (var i = 0; i < hierarchyRoots.Count; i++)
         {
             var rootNode = hierarchyRoots[i];
-            if (rootNode == null)
+            if (rootNode == null || rootNode.IsPlaceholder)
             {
                 continue;
             }

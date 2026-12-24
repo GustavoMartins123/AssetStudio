@@ -2,6 +2,7 @@ using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Export;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Models;
 using Avalonia.Threading;
 using System;
 using System.Collections.Concurrent;
@@ -119,6 +120,12 @@ public partial class MainWindow
             SetDiskPathCacheRoot = root => Volatile.Write(ref _sceneDependencyDiskPathCacheRoot, root)
         });
     }
+
+    internal static void ValidateExportableSnapshotItem(Scene3DRenderItem? item, string context) =>
+        ExportPreparationService.EnsureExportableRenderItem(item, context);
+
+    internal static void ValidateExportableUniqueMesh(Scene3DUniqueMesh? uniqueMesh, string context) =>
+        ExportPreparationService.EnsureExportableUniqueMesh(uniqueMesh, context);
 
     private SceneExportMemoryCleanupScope BeginSceneExportMemoryScope() =>
         GetSceneExportCoordinator().BeginSceneExportMemoryScope();
@@ -298,8 +305,15 @@ public partial class MainWindow
             : null;
     }
 
-    private void SetCachedMaterialMainTexture(Material material, Texture2D? texture)
+    private void SetCachedMaterialMainTexture(Material material, Texture2D? texture) =>
+        SetCachedMaterialMainTexture(material, texture, Scene3DRepresentationKind.FullQuality);
+
+    internal void SetCachedMaterialMainTexture(
+        Material material,
+        Texture2D? texture,
+        Scene3DRepresentationKind representationKind)
     {
+        Scene3DRepresentationGuard.EnsureExportable(representationKind, nameof(SetCachedMaterialMainTexture));
         if (previewCacheLock == null)
         {
             return;

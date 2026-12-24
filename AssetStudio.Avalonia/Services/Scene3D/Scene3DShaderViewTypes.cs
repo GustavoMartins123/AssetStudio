@@ -30,11 +30,73 @@ internal enum Scene3DUiDispatchPriority
 
 internal static class Scene3DShaderKeyCodec
 {
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int SessionShaderMeshKey(int meshIndex) => -(meshIndex + 1);
+    private const int MaxPartitionedMeshIndex = (int.MaxValue - 2) / 2;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int AnimatedShaderMeshKey(int itemIndex) => -(1_000_000 + itemIndex);
+    public static int SessionShaderMeshKey(int meshIndex)
+    {
+        if ((uint)meshIndex > (uint)MaxPartitionedMeshIndex)
+        {
+            throw new ArgumentOutOfRangeException(nameof(meshIndex), meshIndex, "Mesh index exceeds partitioned negative Int32 key space.");
+        }
+        return -((meshIndex << 1) + 1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AnimatedShaderMeshKey(int itemIndex)
+    {
+        if ((uint)itemIndex > (uint)MaxPartitionedMeshIndex)
+        {
+            throw new ArgumentOutOfRangeException(nameof(itemIndex), itemIndex, "Item index exceeds partitioned negative Int32 key space.");
+        }
+        return -((itemIndex << 1) + 2);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsSessionShaderMeshKey(int key) => key < 0 && ((-(long)key) & 1L) == 1L;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsAnimatedShaderMeshKey(int key) => key < 0 && ((-(long)key) & 1L) == 0L;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryDecodeSessionShaderMeshKey(int key, out int meshIndex)
+    {
+        if (key < 0)
+        {
+            long mag = -(long)key;
+            if ((mag & 1L) == 1L)
+            {
+                long decoded = (mag - 1L) >> 1;
+                if (decoded <= MaxPartitionedMeshIndex)
+                {
+                    meshIndex = (int)decoded;
+                    return true;
+                }
+            }
+        }
+        meshIndex = -1;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryDecodeAnimatedShaderMeshKey(int key, out int itemIndex)
+    {
+        if (key < 0)
+        {
+            long mag = -(long)key;
+            if ((mag & 1L) == 0L && mag >= 2L)
+            {
+                long decoded = (mag - 2L) >> 1;
+                if (decoded <= MaxPartitionedMeshIndex)
+                {
+                    itemIndex = (int)decoded;
+                    return true;
+                }
+            }
+        }
+        itemIndex = -1;
+        return false;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int LiveOverrideFallbackMaterialKey(int itemIndex) => -(itemIndex + 1);
@@ -140,9 +202,200 @@ internal sealed class Scene3DShaderWaveSelectionResult(
     public bool HasMore { get; } = hasMore;
 }
 
+internal sealed class Scene3DPagedTable<T>
+{
+    public const int PageSize = 16384;
+    private const int PageShift = 14;
+    private const int PageMask = PageSize - 1;
+
+    private readonly object _allocLock = new();
+    private readonly T _defaultValue;
+    private readonly bool _hasNonDefaultFill;
+    private T[]?[] _pages;
+
+    public Scene3DPagedTable(int initialPageCapacity = 0, T defaultValue = default!, bool fillNewPages = false)
+    {
+        _defaultValue = defaultValue;
+        _hasNonDefaultFill = fillNewPages;
+        _pages = initialPageCapacity > 0 ? new T[]?[initialPageCapacity] : Array.Empty<T[]?>();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public T Get(int index)
+    {
+        if (index < 0)
+        {
+            return _defaultValue;
+        }
+        var pages = Volatile.Read(ref _pages);
+        int pageIndex = index >> PageShift;
+        if ((uint)pageIndex >= (uint)pages.Length)
+        {
+            return _defaultValue;
+        }
+        var page = Volatile.Read(ref pages[pageIndex]);
+        return page != null ? page[index & PageMask] : _defaultValue;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Set(int index, T value)
+    {
+        if (index < 0)
+        {
+            return;
+        }
+        int pageIndex = index >> PageShift;
+        var pages = Volatile.Read(ref _pages);
+        T[]? page = (uint)pageIndex < (uint)pages.Length ? Volatile.Read(ref pages[pageIndex]) : null;
+        if (page == null)
+        {
+            page = EnsurePage(pageIndex);
+        }
+        page[index & PageMask] = value;
+    }
+
+    private T[] EnsurePage(int pageIndex)
+    {
+        lock (_allocLock)
+        {
+            var pages = _pages;
+            if (pageIndex >= pages.Length)
+            {
+                int nextSize = Math.Max(pageIndex + 1, pages.Length == 0 ? 4 : pages.Length * 2);
+                var resized = new T[]?[nextSize];
+                if (pages.Length > 0)
+                {
+                    Array.Copy(pages, resized, pages.Length);
+                }
+                pages = resized;
+                Volatile.Write(ref _pages, resized);
+            }
+
+            var page = pages[pageIndex];
+            if (page == null)
+            {
+                page = new T[PageSize];
+                if (_hasNonDefaultFill)
+                {
+                    Array.Fill(page, _defaultValue);
+                }
+                Volatile.Write(ref pages[pageIndex], page);
+            }
+            return page;
+        }
+    }
+}
+
+internal sealed class Scene3DPagedByteFlags
+{
+    public const int PageSize = 16384;
+    private const int PageShift = 14;
+    private const int PageMask = PageSize - 1;
+
+    private byte[]?[] _pages = Array.Empty<byte[]?>();
+
+    public void OrFlag(int index, byte flag)
+    {
+        if (index < 0)
+        {
+            return;
+        }
+        int pageIndex = index >> PageShift;
+        if (pageIndex >= _pages.Length)
+        {
+            int nextSize = Math.Max(pageIndex + 1, _pages.Length == 0 ? 4 : _pages.Length * 2);
+            Array.Resize(ref _pages, nextSize);
+        }
+        var page = _pages[pageIndex];
+        if (page == null)
+        {
+            page = new byte[PageSize];
+            _pages[pageIndex] = page;
+        }
+        page[index & PageMask] |= flag;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public byte Get(int index)
+    {
+        if (index < 0)
+        {
+            return 0;
+        }
+        var pages = _pages;
+        int pageIndex = index >> PageShift;
+        if ((uint)pageIndex >= (uint)pages.Length)
+        {
+            return 0;
+        }
+        var page = pages[pageIndex];
+        return page != null ? page[index & PageMask] : (byte)0;
+    }
+}
+
+internal sealed class Scene3DPagedBitSet
+{
+    public const int BitsPerPage = 16384;
+    private const int PageShift = 14;
+    private const int PageMask = BitsPerPage - 1;
+    private const int WordsPerPage = BitsPerPage / 64;
+
+    private ulong[]?[] _pages = Array.Empty<ulong[]?>();
+
+    public void Set(int index)
+    {
+        if (index < 0)
+        {
+            return;
+        }
+        int pageIndex = index >> PageShift;
+        if (pageIndex >= _pages.Length)
+        {
+            int nextSize = Math.Max(pageIndex + 1, _pages.Length == 0 ? 4 : _pages.Length * 2);
+            Array.Resize(ref _pages, nextSize);
+        }
+        var page = _pages[pageIndex];
+        if (page == null)
+        {
+            page = new ulong[WordsPerPage];
+            _pages[pageIndex] = page;
+        }
+        int offset = index & PageMask;
+        page[offset >> 6] |= 1UL << (offset & 63);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Contains(int index)
+    {
+        if (index < 0)
+        {
+            return false;
+        }
+        var pages = _pages;
+        int pageIndex = index >> PageShift;
+        if ((uint)pageIndex >= (uint)pages.Length)
+        {
+            return false;
+        }
+        var page = pages[pageIndex];
+        if (page == null)
+        {
+            return false;
+        }
+        int offset = index & PageMask;
+        return (page[offset >> 6] & (1UL << (offset & 63))) != 0UL;
+    }
+}
+
 internal sealed class Scene3DShaderItemDenseCache
 {
     public const int UncachedProbe = -2;
+    private const int ContiguousFlatArrayLimit = 1_048_576;
+    private static readonly Scene3DDualReflectionProbeSelection UncachedSelection = new(UncachedProbe, -1, 1f);
+
+    private readonly Scene3DPagedTable<int>? _pagedMaterialKeys;
+    private readonly Scene3DPagedTable<Scene3DDualReflectionProbeSelection>? _pagedProbesNoRot;
+    private readonly Scene3DPagedTable<Scene3DDualReflectionProbeSelection>? _pagedProbesWithRot;
 
     public Scene3DShaderItemDenseCache(
         Scene3DPreviewSnapshot snapshot,
@@ -168,15 +421,23 @@ internal sealed class Scene3DShaderItemDenseCache
             }
         }
 
-        int length = maxIndex >= 0 && maxIndex < 1_048_576 ? maxIndex + 1 : 0;
-        RealMaterialKeys = length > 0 ? new int[length] : Array.Empty<int>();
-        StaticDualProbesNoRot = length > 0 ? new Scene3DDualReflectionProbeSelection[length] : Array.Empty<Scene3DDualReflectionProbeSelection>();
-        StaticDualProbesWithRot = length > 0 ? new Scene3DDualReflectionProbeSelection[length] : Array.Empty<Scene3DDualReflectionProbeSelection>();
-        if (length > 0)
+        if (maxIndex >= 0 && maxIndex < ContiguousFlatArrayLimit)
         {
-            var uncached = new Scene3DDualReflectionProbeSelection(UncachedProbe, -1, 1f);
-            Array.Fill(StaticDualProbesNoRot, uncached);
-            Array.Fill(StaticDualProbesWithRot, uncached);
+            int length = maxIndex + 1;
+            RealMaterialKeys = new int[length];
+            StaticDualProbesNoRot = new Scene3DDualReflectionProbeSelection[length];
+            StaticDualProbesWithRot = new Scene3DDualReflectionProbeSelection[length];
+            Array.Fill(StaticDualProbesNoRot, UncachedSelection);
+            Array.Fill(StaticDualProbesWithRot, UncachedSelection);
+        }
+        else
+        {
+            RealMaterialKeys = Array.Empty<int>();
+            StaticDualProbesNoRot = Array.Empty<Scene3DDualReflectionProbeSelection>();
+            StaticDualProbesWithRot = Array.Empty<Scene3DDualReflectionProbeSelection>();
+            _pagedMaterialKeys = new Scene3DPagedTable<int>();
+            _pagedProbesNoRot = new Scene3DPagedTable<Scene3DDualReflectionProbeSelection>(defaultValue: UncachedSelection, fillNewPages: true);
+            _pagedProbesWithRot = new Scene3DPagedTable<Scene3DDualReflectionProbeSelection>(defaultValue: UncachedSelection, fillNewPages: true);
         }
     }
 
@@ -188,11 +449,75 @@ internal sealed class Scene3DShaderItemDenseCache
     public int[] RealMaterialKeys { get; }
     public Scene3DDualReflectionProbeSelection[] StaticDualProbesNoRot { get; }
     public Scene3DDualReflectionProbeSelection[] StaticDualProbesWithRot { get; }
+    public bool UsesPagedTables => _pagedMaterialKeys != null;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int GetRealMaterialKey(int itemIndex)
+    {
+        if (itemIndex < 0)
+        {
+            return 0;
+        }
+        var flat = RealMaterialKeys;
+        if ((uint)itemIndex < (uint)flat.Length)
+        {
+            return flat[itemIndex];
+        }
+        return _pagedMaterialKeys != null ? _pagedMaterialKeys.Get(itemIndex) : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void SetRealMaterialKey(int itemIndex, int materialKey)
+    {
+        if (itemIndex < 0)
+        {
+            return;
+        }
+        var flat = RealMaterialKeys;
+        if ((uint)itemIndex < (uint)flat.Length)
+        {
+            flat[itemIndex] = materialKey;
+            return;
+        }
+        _pagedMaterialKeys?.Set(itemIndex, materialKey);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Scene3DDualReflectionProbeSelection GetStaticDualProbe(int itemIndex, bool useProbeRotation)
+    {
+        if (itemIndex < 0)
+        {
+            return UncachedSelection;
+        }
+        var flat = useProbeRotation ? StaticDualProbesWithRot : StaticDualProbesNoRot;
+        if ((uint)itemIndex < (uint)flat.Length)
+        {
+            return flat[itemIndex];
+        }
+        var paged = useProbeRotation ? _pagedProbesWithRot : _pagedProbesNoRot;
+        return paged != null ? paged.Get(itemIndex) : UncachedSelection;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void SetStaticDualProbe(int itemIndex, bool useProbeRotation, Scene3DDualReflectionProbeSelection selection)
+    {
+        if (itemIndex < 0)
+        {
+            return;
+        }
+        var flat = useProbeRotation ? StaticDualProbesWithRot : StaticDualProbesNoRot;
+        if ((uint)itemIndex < (uint)flat.Length)
+        {
+            flat[itemIndex] = selection;
+            return;
+        }
+        var paged = useProbeRotation ? _pagedProbesWithRot : _pagedProbesNoRot;
+        paged?.Set(itemIndex, selection);
+    }
 }
 
 internal sealed class Scene3DShaderDrawStateSnapshot
 {
-    private const int DenseKeyLimit = 65536;
     public const byte MaterialFlagReady = 1;
     public const byte MaterialFlagAnimated = 2;
     public const byte MaterialFlagFullMesh = 4;
@@ -215,10 +540,10 @@ internal sealed class Scene3DShaderDrawStateSnapshot
         FrozenDictionary<int, Scene3DLightmapEntry>.Empty,
         Array.Empty<Scene3DReflectionProbeBounds>());
 
-    private readonly byte[] _materialFlagsDense;
-    private readonly byte[] _meshFlagsDense;
-    private readonly bool[] _uploadedAnimatedMeshesDense;
-    private readonly bool[] _validLightmapsDense;
+    private readonly Scene3DPagedByteFlags _materialFlagsPaged;
+    private readonly Scene3DPagedByteFlags _meshFlagsPaged;
+    private readonly Scene3DPagedBitSet _uploadedAnimatedMeshesPaged;
+    private readonly Scene3DPagedBitSet _validLightmapsPaged;
 
     public Scene3DShaderDrawStateSnapshot(
         Dictionary<int, Scene3DShaderAssetState> materialStates,
@@ -254,126 +579,91 @@ internal sealed class Scene3DShaderDrawStateSnapshot
             || readyLiveOverrideMaterials.Count > 0)
             && (readyMeshes.Count > 0 || uploadedSessionMeshes.Count > 0 || uploadedAnimatedMeshes.Count > 0);
 
-        _materialFlagsDense = BuildDenseMaterialFlags(materialStates, animatedMaterials, fullMeshMaterials);
-        _meshFlagsDense = BuildDenseMeshFlags(readyMeshes, fastUploadedMeshes, uploadedSessionMeshes);
-        _uploadedAnimatedMeshesDense = BuildDenseBoolTable(uploadedAnimatedMeshes, DenseKeyLimit);
-        _validLightmapsDense = BuildDenseBoolTable(validLightmaps, 4096);
+        _materialFlagsPaged = BuildPagedMaterialFlags(materialStates, animatedMaterials, fullMeshMaterials);
+        _meshFlagsPaged = BuildPagedMeshFlags(readyMeshes, fastUploadedMeshes, uploadedSessionMeshes);
+        _uploadedAnimatedMeshesPaged = BuildPagedBitSet(uploadedAnimatedMeshes);
+        _validLightmapsPaged = BuildPagedBitSet(validLightmaps);
     }
 
-    private static byte[] BuildDenseMaterialFlags(
+    private static Scene3DPagedByteFlags BuildPagedMaterialFlags(
         Dictionary<int, Scene3DShaderAssetState> materialStates,
         HashSet<int> animatedMaterials,
         HashSet<int> fullMeshMaterials)
     {
-        int maxMatKey = -1;
+        var flags = new Scene3DPagedByteFlags();
         foreach (var kvp in materialStates)
         {
-            if (kvp.Key >= 0 && kvp.Key < DenseKeyLimit && kvp.Key > maxMatKey)
+            if (kvp.Key >= 0 && kvp.Value == Scene3DShaderAssetState.Ready)
             {
-                maxMatKey = kvp.Key;
-            }
-        }
-        if (maxMatKey < 0)
-        {
-            return Array.Empty<byte>();
-        }
-
-        var flags = new byte[maxMatKey + 1];
-        foreach (var kvp in materialStates)
-        {
-            if (kvp.Value == Scene3DShaderAssetState.Ready && (uint)kvp.Key < (uint)flags.Length)
-            {
-                flags[kvp.Key] |= MaterialFlagReady;
+                flags.OrFlag(kvp.Key, MaterialFlagReady);
             }
         }
         foreach (int key in animatedMaterials)
         {
-            if ((uint)key < (uint)flags.Length)
+            if (key >= 0)
             {
-                flags[key] |= MaterialFlagAnimated;
+                flags.OrFlag(key, MaterialFlagAnimated);
             }
         }
         foreach (int key in fullMeshMaterials)
         {
-            if ((uint)key < (uint)flags.Length)
+            if (key >= 0)
             {
-                flags[key] |= MaterialFlagFullMesh;
+                flags.OrFlag(key, MaterialFlagFullMesh);
             }
         }
         return flags;
     }
 
-    private static byte[] BuildDenseMeshFlags(
+    private static Scene3DPagedByteFlags BuildPagedMeshFlags(
         HashSet<int> readyMeshes,
         HashSet<int> fastUploadedMeshes,
         HashSet<int> uploadedSessionMeshes)
     {
-        int maxMeshKey = -1;
+        var meshFlags = new Scene3DPagedByteFlags();
         foreach (int key in readyMeshes)
         {
-            if (key >= 0 && key < DenseKeyLimit && key > maxMeshKey) maxMeshKey = key;
+            if (key >= 0)
+            {
+                meshFlags.OrFlag(key, MeshFlagReady);
+            }
         }
         foreach (int key in fastUploadedMeshes)
         {
-            if (key >= 0 && key < DenseKeyLimit && key > maxMeshKey) maxMeshKey = key;
+            if (key >= 0)
+            {
+                meshFlags.OrFlag(key, MeshFlagFastUploaded);
+            }
         }
         foreach (int key in uploadedSessionMeshes)
         {
-            if (key >= 0 && key < DenseKeyLimit && key > maxMeshKey) maxMeshKey = key;
-        }
-        if (maxMeshKey < 0)
-        {
-            return Array.Empty<byte>();
-        }
-
-        var meshFlags = new byte[maxMeshKey + 1];
-        foreach (int key in readyMeshes)
-        {
-            if ((uint)key < (uint)meshFlags.Length) meshFlags[key] |= MeshFlagReady;
-        }
-        foreach (int key in fastUploadedMeshes)
-        {
-            if ((uint)key < (uint)meshFlags.Length) meshFlags[key] |= MeshFlagFastUploaded;
-        }
-        foreach (int key in uploadedSessionMeshes)
-        {
-            if ((uint)key < (uint)meshFlags.Length) meshFlags[key] |= MeshFlagSessionUploaded;
+            if (key >= 0)
+            {
+                meshFlags.OrFlag(key, MeshFlagSessionUploaded);
+            }
         }
         return meshFlags;
     }
 
-    private static bool[] BuildDenseBoolTable(HashSet<int> indices, int limit)
+    private static Scene3DPagedBitSet BuildPagedBitSet(HashSet<int> indices)
     {
-        if (indices.Count == 0)
-        {
-            return Array.Empty<bool>();
-        }
-
-        int maxIdx = -1;
+        var set = new Scene3DPagedBitSet();
         foreach (int idx in indices)
         {
-            if (idx >= 0 && idx < limit && idx > maxIdx) maxIdx = idx;
+            if (idx >= 0)
+            {
+                set.Set(idx);
+            }
         }
-        if (maxIdx < 0)
-        {
-            return Array.Empty<bool>();
-        }
-
-        var dense = new bool[maxIdx + 1];
-        foreach (int idx in indices)
-        {
-            if ((uint)idx < (uint)dense.Length) dense[idx] = true;
-        }
-        return dense;
+        return set;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte GetMaterialFlags(int materialKey)
     {
-        var dense = _materialFlagsDense;
-        if ((uint)materialKey < (uint)dense.Length)
+        if (materialKey >= 0)
         {
-            return dense[materialKey];
+            return _materialFlagsPaged.Get(materialKey);
         }
         byte flags = 0;
         if (MaterialStates.TryGetValue(materialKey, out var state) && state == Scene3DShaderAssetState.Ready)
@@ -389,9 +679,8 @@ internal sealed class Scene3DShaderDrawStateSnapshot
     public bool HasUploadedAnimatedMesh(int itemIndex)
     {
         if (UploadedAnimatedMeshes.Count == 0) return false;
-        var dense = _uploadedAnimatedMeshesDense;
-        return (uint)itemIndex < (uint)dense.Length
-            ? dense[itemIndex]
+        return itemIndex >= 0
+            ? _uploadedAnimatedMeshesPaged.Contains(itemIndex)
             : UploadedAnimatedMeshes.Contains(itemIndex);
     }
 
@@ -403,10 +692,9 @@ internal sealed class Scene3DShaderDrawStateSnapshot
             meshKey = Scene3DShaderKeyCodec.AnimatedShaderMeshKey(itemIndex);
             return true;
         }
-        var dense = _meshFlagsDense;
-        if ((uint)meshIndex < (uint)dense.Length)
+        if (meshIndex >= 0)
         {
-            byte f = dense[meshIndex];
+            byte f = _meshFlagsPaged.Get(meshIndex);
             if ((f & MeshFlagSessionUploaded) != 0)
             {
                 meshKey = Scene3DShaderKeyCodec.SessionShaderMeshKey(meshIndex);
@@ -438,9 +726,8 @@ internal sealed class Scene3DShaderDrawStateSnapshot
     public bool IsFastUploadedMesh(int meshKey)
     {
         if (FastUploadedMeshes.Count == 0) return false;
-        var dense = _meshFlagsDense;
-        return (uint)meshKey < (uint)dense.Length
-            ? (dense[meshKey] & MeshFlagFastUploaded) != 0
+        return meshKey >= 0
+            ? (_meshFlagsPaged.Get(meshKey) & MeshFlagFastUploaded) != 0
             : FastUploadedMeshes.Contains(meshKey);
     }
 
@@ -448,10 +735,7 @@ internal sealed class Scene3DShaderDrawStateSnapshot
     public bool IsValidLightmap(int lightmapIndex)
     {
         if (lightmapIndex < 0 || ValidLightmaps.Count == 0) return false;
-        var dense = _validLightmapsDense;
-        return (uint)lightmapIndex < (uint)dense.Length
-            ? dense[lightmapIndex]
-            : ValidLightmaps.Contains(lightmapIndex);
+        return _validLightmapsPaged.Contains(lightmapIndex);
     }
 
     public Dictionary<int, Scene3DShaderAssetState> MaterialStates { get; }
@@ -871,7 +1155,10 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
         return null;
     }
 
-    public TerrainData? ResolveTerrainData(string sourceFileName, long pathId)
+    public TerrainData? ResolveTerrainData(string sourceFileName, long pathId) =>
+        ResolveTerrainData(sourceFileName, originalPath: null, pathId);
+
+    public TerrainData? ResolveTerrainData(string sourceFileName, string? originalPath, long pathId)
     {
         if (string.IsNullOrWhiteSpace(sourceFileName)
             || pathId == 0
@@ -884,7 +1171,7 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
         var activeSession = _getActiveAssetSession();
         if (activeSession != null && !activeSession.IsDisposed)
         {
-            var resolved = activeSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, _cancellationToken);
+            var resolved = activeSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath, pathId, _cancellationToken);
             if (resolved != null)
             {
                 return resolved;
@@ -907,7 +1194,7 @@ internal sealed class Scene3DScopedLazyResolveSession : IDisposable
             var scoped = GetOrCreateEphemeralSession(withTerrainCache: true);
             if (scoped != null)
             {
-                return scoped.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, _cancellationToken);
+                return scoped.TryReadTerrainDataEphemeral(sourceFileName, originalPath, pathId, _cancellationToken);
             }
         }
 

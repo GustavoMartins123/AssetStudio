@@ -43,6 +43,56 @@ internal sealed class SceneGlTextureStore
         Revision++;
     }
 
+    public bool EvictTexture(int textureIndex)
+    {
+        var ids = Ids;
+        var metadata = _metadata;
+        if (ids == null || metadata == null || (uint)textureIndex >= (uint)ids.Length)
+        {
+            return false;
+        }
+
+        int texId = ids[textureIndex];
+        long previousBytes = metadata[textureIndex].ByteSize;
+        if (texId == 0 && previousBytes == 0L)
+        {
+            return false;
+        }
+
+        ids[textureIndex] = 0;
+        if (Alpha != null)
+        {
+            Alpha[textureIndex] = false;
+        }
+        metadata[textureIndex] = default;
+        _totalTextureBytes = Math.Max(0L, _totalTextureBytes - previousBytes);
+        Revision++;
+        if (texId != 0)
+        {
+            GL.DeleteTexture(texId);
+        }
+        return true;
+    }
+
+    public bool UpgradeTexture(int textureIndex, byte[] rgba, int width, int height, bool preserveAlpha)
+    {
+        ArgumentNullException.ThrowIfNull(rgba);
+        if (textureIndex < 0 || width <= 0 || height <= 0)
+        {
+            return false;
+        }
+
+        EnsureCapacity(textureIndex + 1);
+        try
+        {
+            return UploadOrUpgradeSlot(textureIndex, rgba, width, height, preserveAlpha, rejectDowngrade: true);
+        }
+        finally
+        {
+            GL.BindTexture(TextureTarget.Texture2D, 0);
+        }
+    }
+
     internal void Release()
     {
         var ids = Ids;
@@ -84,93 +134,109 @@ internal sealed class SceneGlTextureStore
                     continue;
                 }
 
-                int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(item.Width, item.Height);
-                long estimatedBytes = EstimateRgba8MipChainBytes(item.Width, item.Height, mipCount);
-                int existingId = Ids[item.TextureIndex];
-                var existingMeta = _metadata[item.TextureIndex];
-
-                if (existingId != 0
-                    && existingMeta.Width == item.Width
-                    && existingMeta.Height == item.Height
-                    && existingMeta.MipLevels == mipCount
-                    && existingMeta.Format == PixelInternalFormat.Rgba8)
-                {
-                    DrainGlErrors();
-                    GL.BindTexture(TextureTarget.Texture2D, existingId);
-                    GL.TexSubImage2D(
-                        TextureTarget.Texture2D,
-                        0,
-                        0,
-                        0,
-                        item.Width,
-                        item.Height,
-                        PixelFormat.Rgba,
-                        PixelType.UnsignedByte,
-                        item.Rgba);
-                    GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
-                    CheckGlError("SceneGlTextureStore.Upload.SubImage", estimatedBytes);
-
-                    Alpha![item.TextureIndex] = item.PreserveAlpha && MeshPreviewControl.HasTransparentPixels(item.Rgba);
-                    Revision++;
-                    continue;
-                }
-
-                int texId = 0;
-                try
-                {
-                    ExecuteWithGlOomRetry(() =>
-                    {
-                        if (texId == 0)
-                        {
-                            texId = GL.GenTexture();
-                        }
-                        DrainGlErrors();
-                        GL.BindTexture(TextureTarget.Texture2D, texId);
-                        GL.TexImage2D(
-                            TextureTarget.Texture2D,
-                            0,
-                            PixelInternalFormat.Rgba8,
-                            item.Width,
-                            item.Height,
-                            0,
-                            PixelFormat.Rgba,
-                            PixelType.UnsignedByte,
-                            item.Rgba);
-                        GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
-                        CheckGlError("SceneGlTextureStore.Upload", estimatedBytes);
-                    });
-
-                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.LinearMipmapLinear);
-                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
-                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
-                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
-                    bool alpha = item.PreserveAlpha && MeshPreviewControl.HasTransparentPixels(item.Rgba);
-                    int previous = Ids[item.TextureIndex];
-                    long previousBytes = existingMeta.ByteSize;
-                    Ids[item.TextureIndex] = texId;
-                    Alpha![item.TextureIndex] = alpha;
-                    _metadata[item.TextureIndex] = new TextureSlotMetadata
-                    {
-                        Width = item.Width,
-                        Height = item.Height,
-                        MipLevels = mipCount,
-                        Format = PixelInternalFormat.Rgba8,
-                        ByteSize = estimatedBytes
-                    };
-                    _totalTextureBytes = Math.Max(0L, SaturatingAdd(_totalTextureBytes - previousBytes, estimatedBytes));
-                    Revision++;
-                    texId = 0;
-                    if (previous != 0) GL.DeleteTexture(previous);
-                }
-                finally
-                {
-                    if (texId != 0) GL.DeleteTexture(texId);
-                }
+                UploadOrUpgradeSlot(item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha, rejectDowngrade: false);
             }
         }
         finally
         {
             GL.BindTexture(TextureTarget.Texture2D, 0);
+        }
+    }
+
+    private bool UploadOrUpgradeSlot(int textureIndex, byte[] rgba, int width, int height, bool preserveAlpha, bool rejectDowngrade)
+    {
+        if (Ids == null || _metadata == null || (uint)textureIndex >= (uint)Ids.Length)
+        {
+            return false;
+        }
+
+        int mipCount = PreviewTextureFormatInfo.ComputeFullMipCount(width, height);
+        long estimatedBytes = EstimateRgba8MipChainBytes(width, height, mipCount);
+        int existingId = Ids[textureIndex];
+        var existingMeta = _metadata[textureIndex];
+
+        if (rejectDowngrade && existingId != 0 && (width < existingMeta.Width || height < existingMeta.Height))
+        {
+            return false;
+        }
+
+        if (existingId != 0
+            && existingMeta.Width == width
+            && existingMeta.Height == height
+            && existingMeta.MipLevels == mipCount
+            && existingMeta.Format == PixelInternalFormat.Rgba8)
+        {
+            DrainGlErrors();
+            GL.BindTexture(TextureTarget.Texture2D, existingId);
+            GL.TexSubImage2D(
+                TextureTarget.Texture2D,
+                0,
+                0,
+                0,
+                width,
+                height,
+                PixelFormat.Rgba,
+                PixelType.UnsignedByte,
+                rgba);
+            GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            CheckGlError("SceneGlTextureStore.Upload.SubImage", estimatedBytes);
+
+            Alpha![textureIndex] = preserveAlpha && MeshPreviewControl.HasTransparentPixels(rgba);
+            Revision++;
+            return true;
+        }
+
+        int texId = 0;
+        try
+        {
+            ExecuteWithGlOomRetry(() =>
+            {
+                if (texId == 0)
+                {
+                    texId = GL.GenTexture();
+                }
+                DrainGlErrors();
+                GL.BindTexture(TextureTarget.Texture2D, texId);
+                GL.TexImage2D(
+                    TextureTarget.Texture2D,
+                    0,
+                    PixelInternalFormat.Rgba8,
+                    width,
+                    height,
+                    0,
+                    PixelFormat.Rgba,
+                    PixelType.UnsignedByte,
+                    rgba);
+                GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+                CheckGlError("SceneGlTextureStore.Upload", estimatedBytes);
+            });
+
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.LinearMipmapLinear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            bool alpha = preserveAlpha && MeshPreviewControl.HasTransparentPixels(rgba);
+            int previous = Ids[textureIndex];
+            long previousBytes = existingMeta.ByteSize;
+            Ids[textureIndex] = texId;
+            Alpha![textureIndex] = alpha;
+            _metadata[textureIndex] = new TextureSlotMetadata
+            {
+                Width = width,
+                Height = height,
+                MipLevels = mipCount,
+                Format = PixelInternalFormat.Rgba8,
+                ByteSize = estimatedBytes
+            };
+            _totalTextureBytes = Math.Max(0L, SaturatingAdd(_totalTextureBytes - previousBytes, estimatedBytes));
+            Revision++;
+            texId = 0;
+            if (previous != 0) GL.DeleteTexture(previous);
+            return true;
+        }
+        finally
+        {
+            if (texId != 0) GL.DeleteTexture(texId);
         }
     }
 

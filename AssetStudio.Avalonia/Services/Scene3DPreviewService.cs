@@ -2982,6 +2982,7 @@ public static class Scene3DSceneBuilder
         var layerCounts = new int[32];
         var collectedLights = new List<Scene3DLightInfo>(32);
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
+        var terrainColliderInfos = new List<Scene3DTerrainColliderInfo>();
         var seenSceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
         if (explicitSceneFiles != null)
         {
@@ -3087,16 +3088,27 @@ public static class Scene3DSceneBuilder
 
             // Detect colliders, lights, and reflection probes only if needed; skip GameObjects with none of them.
             List<Component>? colliders = null;
+            List<AssetStudio.Object>? terrainColliderObjects = null;
             List<Light>? lights = null;
             List<ReflectionProbe>? probes = null;
             Terrain? terrain = null;
+            Terrain? terrainAnyDrawMode = null;
             if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
                 {
                     if (!components[c].TryGet(out var comp)) continue;
-                    if (comp is Terrain { m_DrawHeightmap: true, IsTruncated: false } tile) terrain = tile;
-                    if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
+                    if (comp is Terrain { IsTruncated: false } anyTerrain)
+                    {
+                        terrainAnyDrawMode = anyTerrain;
+                        if (anyTerrain.m_DrawHeightmap) terrain = anyTerrain;
+                    }
+                    if (comp.type == ClassIDType.TerrainCollider)
+                    {
+                        terrainColliderObjects ??= new List<AssetStudio.Object>(1);
+                        terrainColliderObjects.Add(comp);
+                    }
+                    else if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
                     {
                         colliders ??= new List<Component>(2);
                         colliders.Add(comp);
@@ -3114,7 +3126,7 @@ public static class Scene3DSceneBuilder
                 }
             }
 
-            if (renderer == null && colliders == null && lights == null && probes == null && terrain == null)
+            if (renderer == null && colliders == null && terrainColliderObjects == null && lights == null && probes == null && terrain == null)
             {
                 continue;
             }
@@ -3142,6 +3154,85 @@ public static class Scene3DSceneBuilder
                     ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
                 layerCounts[layer] += added;
                 rendererCount += added;
+            }
+
+            if (terrainColliderObjects != null)
+            {
+                for (int tci = 0; tci < terrainColliderObjects.Count; tci++)
+                {
+                    var tcObj = terrainColliderObjects[tci];
+                    try
+                    {
+                        if (!Scene3DStreamingSceneAssembler.TryExtractTerrainColliderProperties(tcObj, out var tcProps))
+                        {
+                            continue;
+                        }
+
+                        var ownerFile = tcObj.assetsFile;
+                        int tdFileId = tcProps.TerrainDataFileId;
+                        long tdPathId = tcProps.TerrainDataPathId;
+                        if (tdPathId == 0 && terrainAnyDrawMode != null && !terrainAnyDrawMode.m_TerrainData.IsNull)
+                        {
+                            ownerFile = terrainAnyDrawMode.assetsFile;
+                            tdFileId = terrainAnyDrawMode.m_TerrainData.m_FileID;
+                            tdPathId = terrainAnyDrawMode.m_TerrainData.m_PathID;
+                        }
+
+                        if (ownerFile == null || tdPathId == 0)
+                        {
+                            continue;
+                        }
+
+                        var tdPtr = new PPtr<TerrainData>(tdFileId, tdPathId, ownerFile);
+                        TerrainData? td = null;
+                        if (tdPtr.TryGet(out var resolvedTd))
+                        {
+                            td = resolvedTd;
+                        }
+
+                        var tdRefKey = ownerFile.assetsManager != null
+                            ? Scene3DStreamingSceneAssembler.ResolvePPtrRef(
+                                ownerFile, tdFileId, tdPathId, ownerFile.assetsManager, ClassIDType.TerrainData)
+                            : default;
+                        string tdSourceFile = td?.assetsFile?.fileName
+                            ?? (!string.IsNullOrWhiteSpace(tdRefKey.FileName) ? tdRefKey.FileName : ownerFile.fileName);
+                        string? tdOriginalPath = td?.assetsFile?.originalPath ?? tdRefKey.OriginalPath;
+                        long effectiveTdPathId = td?.m_PathID ?? (tdRefKey.PathId != 0 ? tdRefKey.PathId : tdPathId);
+                        if (string.IsNullOrWhiteSpace(tdSourceFile) || effectiveTdPathId == 0)
+                        {
+                            continue;
+                        }
+
+                        var info = Scene3DStreamingSceneAssembler.BuildTerrainColliderInfo(
+                            go.m_Name ?? string.Empty,
+                            path,
+                            sourceFile,
+                            go.m_PathID,
+                            layer,
+                            effectiveActive,
+                            tcProps.Enabled,
+                            tcProps.IsTrigger,
+                            tcProps.EnableTreeColliders,
+                            world,
+                            stringPool.Intern(tdSourceFile),
+                            stringPool.InternNullable(tdOriginalPath),
+                            effectiveTdPathId,
+                            td);
+                        terrainColliderInfos.Add(info);
+                        if (info.IsActive && info.IsEnabled && !info.IsTrigger && info.WorldMin != info.WorldMax)
+                        {
+                            ExpandSceneBounds(info.WorldMin, info.WorldMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Skipped TerrainCollider on '{path}': {ex.Message}");
+                    }
+                }
             }
 
             if (lights != null)
@@ -3658,6 +3749,7 @@ public static class Scene3DSceneBuilder
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,
             LodGroups = lodExtraction.LodGroups.Count > 0 ? lodExtraction.LodGroups : null,
+            TerrainColliders = terrainColliderInfos.Count > 0 ? terrainColliderInfos : Array.Empty<Scene3DTerrainColliderInfo>(),
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,

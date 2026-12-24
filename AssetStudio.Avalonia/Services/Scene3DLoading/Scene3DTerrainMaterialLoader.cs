@@ -103,7 +103,9 @@ internal sealed class Scene3DTerrainMaterialLoader
     public bool TryGetCachedTerrainData(string fileName, string fullDiskPath, long pathId, out TerrainData? cached)
     {
         var passCache = Volatile.Read(ref _terrainDataCacheScopeDepth) > 0 ? _terrainDataPassCache : null;
-        if (passCache != null && passCache.TryGetValue(new TerrainDataCacheKey(fileName, fullDiskPath, pathId), out var hit))
+        if (passCache != null
+            && passCache.TryGetValue(new TerrainDataCacheKey(fileName, fullDiskPath, pathId), out var hit)
+            && !hit.IsTruncated)
         {
             cached = hit;
             return true;
@@ -116,13 +118,20 @@ internal sealed class Scene3DTerrainMaterialLoader
     public void RecordTerrainDataDecoded(string fileName, string fullDiskPath, long pathId, TerrainData data)
     {
         Interlocked.Increment(ref _totalTerrainDataDecodeCount);
+        if (data.IsTruncated)
+        {
+            return;
+        }
+
         var passCache = Volatile.Read(ref _terrainDataCacheScopeDepth) > 0 ? _terrainDataPassCache : null;
         passCache?.TryAdd(new TerrainDataCacheKey(fileName, fullDiskPath, pathId), data);
     }
 
     public TerrainData ReadTerrainData(string fileName, string? originalPath, long pathId, CancellationToken token)
     {
-        string? diskPath = originalPath ?? _diskPathResolver.ResolveDiskPathForSerializedFileName(fileName);
+        string? diskPath = !string.IsNullOrWhiteSpace(originalPath) && File.Exists(originalPath)
+            ? originalPath
+            : _diskPathResolver.ResolveDiskPathForSerializedFileName(fileName);
         string normalizedDiskPath = !string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath)
             ? Path.GetFullPath(diskPath)
             : string.Empty;
@@ -161,20 +170,31 @@ internal sealed class Scene3DTerrainMaterialLoader
             try
             {
                 string effectiveFile = fileName;
-                string? effectiveOriginalPath = originalPath;
-                if (string.IsNullOrWhiteSpace(effectiveOriginalPath))
+                string? effectiveOriginalPath = !string.IsNullOrWhiteSpace(originalPath) ? originalPath : null;
+                if (effectiveOriginalPath == null || !File.Exists(effectiveOriginalPath))
                 {
-                    _diskPathResolver.TryResolveIndexedOriginForAsset(fileName, pathId, ClassIDType.TerrainData, out var originSf, out effectiveOriginalPath);
-                    if (!string.IsNullOrWhiteSpace(originSf))
+                    if (_diskPathResolver.TryResolveIndexedOriginForAsset(fileName, pathId, ClassIDType.TerrainData, out var originSf, out var resolvedOriginPath))
                     {
-                        effectiveFile = originSf;
+                        if (!string.IsNullOrWhiteSpace(originSf))
+                        {
+                            effectiveFile = originSf;
+                        }
+                        if (!string.IsNullOrWhiteSpace(resolvedOriginPath))
+                        {
+                            effectiveOriginalPath = resolvedOriginPath;
+                        }
                     }
                 }
 
                 return ReadTerrainData(effectiveFile, effectiveOriginalPath, pathId, token);
             }
-            catch
+            catch (OperationCanceledException)
             {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to read ephemeral TerrainData '{fileName}#{pathId}' (path='{originalPath ?? string.Empty}'): {ex.Message}");
                 return null;
             }
         }, disposedValue: null);

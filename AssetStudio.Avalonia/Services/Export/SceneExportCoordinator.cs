@@ -117,6 +117,9 @@ internal sealed class SceneExportCoordinator
             cancellationToken);
     }
 
+    public static void EnsureExportableRepresentation(Scene3DRepresentationKind representationKind, string context) =>
+        Scene3DRepresentationGuard.EnsureExportable(representationKind, context);
+
     public SceneDependencyClosureResult? PrepareDependenciesAndMaterializeForGameObjects(
         IReadOnlyList<GameObject> rootGameObjects,
         HashSet<ClassIDType> requiredObjectTypes,
@@ -701,9 +704,13 @@ internal sealed class SceneExportCoordinator
         if (!meshPtr.TryGet(out resolved) && _host.GetAssetsManager().LazyLoading)
         {
             var meshHandle = FindMeshHandleForPPtr(meshOwner, meshPtr);
-            if (meshHandle != null)
+            if (meshHandle != null && meshHandle.Type == ClassIDType.Mesh)
             {
-                resolved = _host.ResolveSemanticRelationHandleForPreview(meshHandle) as Mesh;
+                var resolvedObj = _host.ResolveSemanticRelationHandleForPreview(meshHandle);
+                if (resolvedObj is Mesh canonicalMesh && canonicalMesh.m_PathID == meshPtr.m_PathID)
+                {
+                    resolved = canonicalMesh;
+                }
             }
         }
 
@@ -749,10 +756,8 @@ internal sealed class SceneExportCoordinator
     {
         var lastOptions = _host.GetLastSceneExportOptions();
         var exportOpts = _host.GetExportOptions();
-        var previewVm = _host.GetScene3DPreview();
         var hasActiveRoot = gameObjects.Any(static go => go != null && go.m_IsActive);
-        var scenePreviewShowsInactive = previewVm?.IsSceneModeActive == true && previewVm.ShowInactiveObjects;
-        var effectiveIncludeInactive = lastOptions.IncludeInactive || scenePreviewShowsInactive || !hasActiveRoot;
+        var effectiveIncludeInactive = lastOptions.IncludeInactive || !hasActiveRoot;
         resolverContext ??= new SceneExportResolverContext();
 
         var sceneOptions = new SceneConversionOptions
@@ -1147,10 +1152,8 @@ internal sealed class SceneExportCoordinator
         try
         {
             var lastSceneOpts = _host.GetLastSceneExportOptions();
-            var previewVm = _host.GetScene3DPreview();
-            var scenePreviewShowsInactive = previewVm?.IsSceneModeActive == true && previewVm.ShowInactiveObjects;
             var effectiveIncludeInactive = SceneExportPlan.IncludeInactiveRoots(
-                rootGameObjects, lastSceneOpts.IncludeInactive || scenePreviewShowsInactive);
+                rootGameObjects, lastSceneOpts.IncludeInactive);
 
             await Task.Run(() =>
             {

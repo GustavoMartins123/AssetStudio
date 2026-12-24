@@ -229,6 +229,27 @@ internal sealed class SceneGlMeshStore
         }
     }
 
+    public bool EvictMesh(int meshIndex)
+    {
+        var slots = Meshes;
+        if (slots == null || (uint)meshIndex >= (uint)slots.Length)
+        {
+            return false;
+        }
+
+        var mesh = slots[meshIndex];
+        if (mesh == null)
+        {
+            return false;
+        }
+
+        slots[meshIndex] = null!;
+        RemoveMeshBytes(mesh);
+        Revision++;
+        Delete(mesh);
+        return true;
+    }
+
     internal void Release()
     {
         var meshes = Meshes;
@@ -264,12 +285,43 @@ internal sealed class SceneGlMeshStore
     internal static void Delete(SceneUniqueGpuMesh mesh)
     {
         mesh.IsResidentInStore = false;
-        if (mesh.Vao != 0) GL.DeleteVertexArray(mesh.Vao);
-        if (mesh.VertexVbo != 0) GL.DeleteBuffer(mesh.VertexVbo);
-        if (mesh.ElementEbo != 0) GL.DeleteBuffer(mesh.ElementEbo);
-        if (mesh.WireframeEbo != 0) GL.DeleteBuffer(mesh.WireframeEbo);
+        if (mesh.Vao != 0)
+        {
+            GL.DeleteVertexArray(mesh.Vao);
+            mesh.Vao = 0;
+        }
+        if (mesh.VertexVbo != 0)
+        {
+            GL.DeleteBuffer(mesh.VertexVbo);
+            mesh.VertexVbo = 0;
+        }
+        if (mesh.ElementEbo != 0)
+        {
+            GL.DeleteBuffer(mesh.ElementEbo);
+            mesh.ElementEbo = 0;
+        }
+        if (mesh.WireframeEbo != 0)
+        {
+            GL.DeleteBuffer(mesh.WireframeEbo);
+            mesh.WireframeEbo = 0;
+        }
+        mesh.WireframeIndexCount = 0;
         mesh.WireframeSourceIndices = null;
-        if (mesh.DebugAttrVbo != 0) GL.DeleteBuffer(mesh.DebugAttrVbo);
+        if (mesh.DebugAttrVbo != 0)
+        {
+            GL.DeleteBuffer(mesh.DebugAttrVbo);
+            mesh.DebugAttrVbo = 0;
+        }
+        mesh.DebugAttrPopulated = false;
+        mesh.DebugAttrMode = Scene3DMeshDebugMode.None;
+        mesh.VertexVboCapacityBytes = 0L;
+        mesh.VertexVboLogicalBytes = 0L;
+        mesh.ElementEboCapacityBytes = 0L;
+        mesh.ElementEboLogicalBytes = 0L;
+        mesh.WireframeEboCapacityBytes = 0L;
+        mesh.WireframeEboLogicalBytes = 0L;
+        mesh.DebugAttrVboCapacityBytes = 0L;
+        mesh.DebugAttrVboLogicalBytes = 0L;
     }
 
     internal void UploadInstances(float[] data, int writeCursor)

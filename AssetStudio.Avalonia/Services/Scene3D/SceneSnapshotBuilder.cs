@@ -414,7 +414,7 @@ internal sealed class SceneSnapshotBuilder(ISceneSnapshotHost _host)
             resolveSourcePathByFileName: _host.ResolveDiskPath,
             beforeLoadFile: _host.RemovePendingFileFromProgressiveQueue,
             maxDepth: 4,
-            maxAdditionalFiles: 2048,
+            maxAdditionalFiles: int.MaxValue,
             cancellationToken: token);
 
         if (!_host.AssetsManager.LazyLoading)
@@ -428,7 +428,7 @@ internal sealed class SceneSnapshotBuilder(ISceneSnapshotHost _host)
             ClassIDType.Mesh, ClassIDType.SpriteRenderer, ClassIDType.Material, ClassIDType.Shader,
             ClassIDType.LODGroup, ClassIDType.Light, ClassIDType.RenderSettings, ClassIDType.LightmapSettings,
             ClassIDType.ReflectionProbe, ClassIDType.BoxCollider, ClassIDType.SphereCollider,
-            ClassIDType.CapsuleCollider, ClassIDType.MeshCollider
+            ClassIDType.CapsuleCollider, ClassIDType.MeshCollider, ClassIDType.TerrainCollider
         };
         for (int fi = 0; fi < closure.AllLoadedFiles.Count; fi++)
         {

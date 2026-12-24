@@ -219,6 +219,16 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     public void TrimToCapacity() => _bundleStore.TrimToCapacity();
 
+    internal void SetProtectedBundlePaths(IReadOnlyCollection<string>? bundlePaths)
+    {
+        if (_bundleStore is null || _bundleStore.IsDisposed)
+        {
+            return;
+        }
+
+        _bundleStore.SetProtectedBundlePaths(bundlePaths);
+    }
+
     /// <summary>
     /// Releases all standalone FileStream-backed <c>.assets</c> file headers (such as large <c>resources.assets</c>
     /// object tables exempted by <see cref="StandaloneFileStreamAssetsLruFloor"/> during active prep waves)

@@ -37,8 +37,13 @@ internal static class Scene3DShaderWavePlanner
         int meshKey,
         int itemMeshIndex,
         bool materialRequiresFullMesh,
-        Scene3DShaderMeshTier meshTier)
+        Scene3DShaderMeshTier meshTier,
+        bool allowTemporaryRender = false)
     {
+        if (allowTemporaryRender)
+        {
+            return false;
+        }
         return meshKey == itemMeshIndex
             && materialRequiresFullMesh
             && meshTier == Scene3DShaderMeshTier.FastUploaded;
@@ -492,7 +497,8 @@ internal static class Scene3DShaderWavePlanner
         int materialWaveLimit = Scene3DShaderViewSessionState.PrepWaveLimit,
         int meshWaveLimit = Scene3DShaderViewSessionState.MeshWaveLimit,
         CancellationToken prepToken = default,
-        Scene3DShaderMaterialMeshIndex? materialMeshIndex = null)
+        Scene3DShaderMaterialMeshIndex? materialMeshIndex = null,
+        SceneStreamingPriorityController? priorityController = null)
     {
         var context = new WaveSelectionContext(
             snapshot,
@@ -512,9 +518,12 @@ internal static class Scene3DShaderWavePlanner
             meshWaveLimit,
             startIndex,
             prepToken,
-            materialMeshIndex);
+            materialMeshIndex,
+            priorityController);
 
-        var orderedVisible = OrderVisibleShaderItems(currentVisibleItems);
+        var orderedVisible = priorityController != null
+            ? priorityController.OrderVisibleShaderItems(currentVisibleItems)
+            : OrderVisibleShaderItems(currentVisibleItems);
         context.SelectUrgentUpgrades(orderedVisible);
         context.SelectVisibleItems(orderedVisible);
         int nextIndex = context.SelectOrderedItems(startIndex);
@@ -636,6 +645,7 @@ internal static class Scene3DShaderWavePlanner
         private readonly bool _uses2DRenderer;
         private readonly CancellationToken _prepToken;
         private readonly Scene3DShaderMaterialMeshIndex? _materialMeshIndex;
+        private readonly Action<List<int>, Scene3DPreviewSnapshot>? _sortUrgentMeshIndices;
         private readonly bool _firstPair;
         private readonly int _materialLimit;
         private readonly int _meshLimit;
@@ -673,7 +683,8 @@ internal static class Scene3DShaderWavePlanner
             int meshWaveLimit,
             int startIndex,
             CancellationToken prepToken,
-            Scene3DShaderMaterialMeshIndex? materialMeshIndex)
+            Scene3DShaderMaterialMeshIndex? materialMeshIndex,
+            SceneStreamingPriorityController? priorityController)
         {
             _snapshot = snapshot;
             _orderedItems = orderedItems;
@@ -690,6 +701,7 @@ internal static class Scene3DShaderWavePlanner
             _uses2DRenderer = uses2DRenderer;
             _prepToken = prepToken;
             _materialMeshIndex = materialMeshIndex;
+            _sortUrgentMeshIndices = priorityController != null ? priorityController.SortMeshIndicesByPriority : null;
             _slicesBySourceMesh = materialMeshIndex?.SlicesBySourceMesh;
             _activeMeshSet = materialMeshIndex?.ActiveMeshIndices;
 
@@ -739,17 +751,30 @@ internal static class Scene3DShaderWavePlanner
                 return;
             }
 
-            // The session freezes a sorted snapshot once per change. Iterating a wave
-            // stops at its budget without copying or ordering the remaining requests.
-            foreach (int meshIdx in _urgentFullMeshUpgrades.ToImmutableSortedSet())
+            // Order urgent mesh upgrades using live priority signals (Walk-protected, visible, selected, near/look-ahead, coarse-first).
+            var urgentCandidates = new List<int>(_urgentFullMeshUpgrades.Count);
+            foreach (int meshIdx in _urgentFullMeshUpgrades)
+            {
+                if (!_waveMeshIndices.Contains(meshIdx))
+                {
+                    urgentCandidates.Add(meshIdx);
+                }
+            }
+            if (urgentCandidates.Count > 1)
+            {
+                if (_sortUrgentMeshIndices != null)
+                {
+                    _sortUrgentMeshIndices(urgentCandidates, _snapshot);
+                }
+                else
+                {
+                    urgentCandidates.Sort();
+                }
+            }
+            for (int i = 0; i < urgentCandidates.Count; i++)
             {
                 _prepToken.ThrowIfCancellationRequested();
-                if (_waveMeshIndices.Contains(meshIdx))
-                {
-                    continue;
-                }
-
-                if (!TryScheduleUrgentMesh(meshIdx, $"Mesh#{meshIdx}"))
+                if (!TryScheduleUrgentMesh(urgentCandidates[i], $"Mesh#{urgentCandidates[i]}"))
                 {
                     break;
                 }

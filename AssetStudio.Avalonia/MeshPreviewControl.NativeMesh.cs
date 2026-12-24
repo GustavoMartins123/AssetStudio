@@ -324,6 +324,10 @@ public partial class MeshPreviewControl
                 {
                     presented = await surface.Vulkan.PresentMeshAsync(packet, vk, ring).ConfigureAwait(true);
                 }
+                catch (VulkanCompositionSurface.VulkanPresentDeferredTimeoutException)
+                {
+                    throw;
+                }
                 catch
                 {
                     TryDiscardNativeMeshVulkanPacket(vk, ring, in packet);

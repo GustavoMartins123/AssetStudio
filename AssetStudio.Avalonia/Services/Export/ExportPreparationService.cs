@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.Services.Export;
 
@@ -173,6 +174,90 @@ public sealed class ExportPreparationService
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _presetCoordinator = presetCoordinator ?? throw new ArgumentNullException(nameof(presetCoordinator));
+    }
+
+    public static bool IsExportableRepresentation(Scene3DRepresentationKind representationKind)
+        => !Scene3DRepresentationGuard.IsTemporary(representationKind);
+
+    public static void EnsureExportableRepresentation(Scene3DRepresentationKind representationKind, string context)
+        => Scene3DRepresentationGuard.EnsureExportable(representationKind, context);
+
+    public static void EnsureExportableUniqueMesh(Scene3DUniqueMesh? uniqueMesh, string context)
+    {
+        if (uniqueMesh == null)
+        {
+            return;
+        }
+
+        Scene3DRepresentationGuard.EnsureExportable(uniqueMesh.RepresentationKind, context);
+        if (uniqueMesh.PreparedGeometry != null)
+        {
+            Scene3DRepresentationGuard.EnsureExportable(uniqueMesh.PreparedGeometry.RepresentationKind, context);
+        }
+    }
+
+    public static void EnsureExportableMeshPayload(Scene3DMeshGeometryPayload? payload, string context)
+    {
+        if (payload == null)
+        {
+            return;
+        }
+
+        Scene3DRepresentationGuard.EnsureExportable(payload.RepresentationKind, context);
+    }
+
+    public static void EnsureExportableTextureRef(Scene3DTextureRef? textureRef, string context)
+    {
+        if (textureRef == null)
+        {
+            return;
+        }
+
+        Scene3DRepresentationGuard.EnsureExportable(textureRef.RepresentationKind, context);
+    }
+
+    public static void EnsureExportableRenderItem(Scene3DRenderItem? renderItem, string context)
+    {
+        if (renderItem == null)
+        {
+            return;
+        }
+
+        Scene3DRepresentationGuard.EnsureExportable(renderItem.RepresentationKind, context);
+    }
+
+    public static IReadOnlyList<Scene3DRenderItem> FilterExportableRenderItems(IReadOnlyList<Scene3DRenderItem>? items)
+    {
+        if (items == null || items.Count == 0)
+        {
+            return Array.Empty<Scene3DRenderItem>();
+        }
+
+        List<Scene3DRenderItem>? filtered = null;
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null || item.IsTemporaryRepresentation)
+            {
+                filtered ??= new List<Scene3DRenderItem>(items.Count - 1);
+                if (filtered.Count == 0 && i > 0)
+                {
+                    for (var j = 0; j < i; j++)
+                    {
+                        var prior = items[j];
+                        if (prior != null && !prior.IsTemporaryRepresentation)
+                        {
+                            filtered.Add(prior);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            filtered?.Add(item);
+        }
+
+        return filtered ?? items;
     }
 
     public static List<AssetItem> FilterAndOrderAssetsForExport(IReadOnlyList<AssetItem> items, ExportMode mode)
@@ -411,6 +496,11 @@ public sealed class ExportPreparationService
 
     public static GameObjectNode? FindNodeByName(GameObjectNode node, string name)
     {
+        if (node == null || node.IsPlaceholder)
+        {
+            return null;
+        }
+
         if (node.GameObject != null && string.Equals(node.Name, name, StringComparison.OrdinalIgnoreCase))
         {
             return node;
@@ -1065,9 +1155,7 @@ public sealed class ExportPreparationService
         var exportOptions = _host.GetExportOptions();
         var lastSceneExportOptions = _host.GetLastSceneExportOptions();
         var hasActiveRoot = gameObjects.Any(static go => go != null && go.m_IsActive);
-        var effectiveIncludeInactive = lastSceneExportOptions.IncludeInactive
-            || _host.GetShowInactiveObjectsInScenePreview()
-            || !hasActiveRoot;
+        var effectiveIncludeInactive = lastSceneExportOptions.IncludeInactive || !hasActiveRoot;
         var sceneOptions = _presetCoordinator.BuildSceneConversionOptions(lastSceneExportOptions);
 
         var sceneName = gameObjects.Count == 1 && !string.IsNullOrWhiteSpace(gameObjects[0].m_Name)

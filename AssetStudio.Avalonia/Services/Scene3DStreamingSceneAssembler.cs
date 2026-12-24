@@ -59,7 +59,7 @@ public static class Scene3DStreamingSceneAssembler
         Func<bool> shouldWait,
         Func<bool>? shouldCancel,
         CancellationToken cancellationToken,
-        int maxWaitMs = 2500)
+        int maxWaitMs = Timeout.Infinite)
     {
         if (cancellationToken.IsCancellationRequested || (shouldCancel != null && shouldCancel()))
         {
@@ -76,7 +76,10 @@ public static class Scene3DStreamingSceneAssembler
             })
             : default;
 
-        long deadlineTicks = Stopwatch.GetTimestamp() + (long)(maxWaitMs * (Stopwatch.Frequency / 1000.0));
+        bool hasDeadline = maxWaitMs >= 0;
+        long deadlineTicks = hasDeadline
+            ? Stopwatch.GetTimestamp() + (long)(maxWaitMs * (Stopwatch.Frequency / 1000.0))
+            : 0L;
         while (!cancellationToken.IsCancellationRequested
             && (shouldCancel == null || !shouldCancel()))
         {
@@ -86,14 +89,22 @@ public static class Scene3DStreamingSceneAssembler
                 break;
             }
 
-            long remainingTicks = deadlineTicks - Stopwatch.GetTimestamp();
-            if (remainingTicks <= 0)
+            int waitMs;
+            if (hasDeadline)
             {
-                break;
+                long remainingTicks = deadlineTicks - Stopwatch.GetTimestamp();
+                if (remainingTicks <= 0)
+                {
+                    break;
+                }
+                int remainingMs = (int)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency);
+                waitMs = shouldCancel != null ? Math.Min(remainingMs, 50) : remainingMs;
+            }
+            else
+            {
+                waitMs = shouldCancel != null ? 50 : 250;
             }
 
-            int remainingMs = (int)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency);
-            int waitMs = shouldCancel != null ? Math.Min(remainingMs, 50) : remainingMs;
             lock (UploadBackpressureLock)
             {
                 if (cancellationToken.IsCancellationRequested
@@ -200,6 +211,270 @@ public static class Scene3DStreamingSceneAssembler
         public string SourceFileName = string.Empty;
     }
 
+    internal readonly record struct ExtractedTerrainColliderData(
+        bool Enabled,
+        bool IsTrigger,
+        bool EnableTreeColliders,
+        int TerrainDataFileId,
+        long TerrainDataPathId);
+
+    private sealed class PendingTerrainColliderRecord
+    {
+        public string Name = string.Empty;
+        public string HierarchyPath = string.Empty;
+        public int Layer;
+        public bool EffectiveActive;
+        public bool Enabled = true;
+        public bool IsTrigger;
+        public bool EnableTreeColliders = true;
+        public Matrix4x4 WorldMatrix;
+        public AssetRefKey TerrainDataRef;
+        public long GameObjectPathId;
+        public string SourceFileName = string.Empty;
+    }
+
+    internal static bool TryExtractTerrainColliderProperties(
+        AssetStudio.Object? comp,
+        out ExtractedTerrainColliderData data)
+    {
+        data = default;
+        if (comp == null || comp.type != ClassIDType.TerrainCollider)
+        {
+            return false;
+        }
+
+        if (comp.serializedType?.m_Type?.m_Nodes is { Count: > 0 })
+        {
+            try
+            {
+                var dict = comp.ToType(comp.serializedType.m_Type);
+                if (dict != null)
+                {
+                    bool enabled = !dict.Contains("m_Enabled") || ReadTerrainColliderBool(dict["m_Enabled"], defaultValue: true);
+                    bool isTrigger = dict.Contains("m_IsTrigger") && ReadTerrainColliderBool(dict["m_IsTrigger"], defaultValue: false);
+                    bool enableTrees = !dict.Contains("m_EnableTreeColliders") || ReadTerrainColliderBool(dict["m_EnableTreeColliders"], defaultValue: true);
+                    int tdFileId = 0;
+                    long tdPathId = 0;
+                    if (dict.Contains("m_TerrainData") && dict["m_TerrainData"] is System.Collections.IDictionary tdDict)
+                    {
+                        if (tdDict.Contains("m_FileID") && tdDict["m_FileID"] != null)
+                        {
+                            tdFileId = Convert.ToInt32(tdDict["m_FileID"], System.Globalization.CultureInfo.InvariantCulture);
+                        }
+                        if (tdDict.Contains("m_PathID") && tdDict["m_PathID"] != null)
+                        {
+                            tdPathId = Convert.ToInt64(tdDict["m_PathID"], System.Globalization.CultureInfo.InvariantCulture);
+                        }
+                    }
+
+                    data = new ExtractedTerrainColliderData(enabled, isTrigger, enableTrees, tdFileId, tdPathId);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"TerrainCollider TypeTree read failed for pathID={comp.m_PathID} in '{comp.assetsFile?.fileName}': {ex.Message}");
+            }
+        }
+
+        return TryExtractTerrainColliderBinary(comp, out data);
+    }
+
+    private static bool ReadTerrainColliderBool(object? value, bool defaultValue) => value switch
+    {
+        bool b => b,
+        byte by => by != 0,
+        sbyte sb => sb != 0,
+        int i => i != 0,
+        uint ui => ui != 0,
+        long l => l != 0,
+        _ => defaultValue
+    };
+
+    private static bool TryExtractTerrainColliderBinary(
+        AssetStudio.Object comp,
+        out ExtractedTerrainColliderData data)
+    {
+        data = default;
+        byte[]? raw = null;
+        try
+        {
+            if (comp.assetsFile?.reader != null && comp.byteSize > 0)
+            {
+                raw = comp.GetRawData();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"TerrainCollider raw binary read failed for pathID={comp.m_PathID} in '{comp.assetsFile?.fileName}': {ex.Message}");
+            return false;
+        }
+
+        if (raw == null || raw.Length == 0)
+        {
+            return false;
+        }
+
+        var endian = comp.reader != null
+            ? comp.reader.Endian
+            : (comp.assetsFile?.header?.m_Endianess == 0 ? EndianType.LittleEndian : EndianType.BigEndian);
+        var version = comp.assetsFile?.header?.m_Version
+            ?? comp.reader?.m_Version
+            ?? SerializedFileFormatVersion.LargeFilesSupport;
+        int pptrSize = version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+        bool is2022_2OrUp = comp.version is { Length: >= 2 }
+            && (comp.version[0] > 2022 || (comp.version[0] == 2022 && comp.version[1] >= 2));
+
+        using var reader = new EndianBinaryReader(new MemoryStream(raw, writable: false), endian);
+        long end = raw.Length;
+        if (comp.platform == BuildTarget.NoTarget)
+        {
+            if (reader.Position + 4 > end) return false;
+            reader.Position += 4;
+        }
+
+        if (reader.Position + pptrSize * 2 > end) return false;
+        reader.Position += pptrSize * 2;
+
+        if (is2022_2OrUp)
+        {
+            if (reader.Position + 12 > end) return false;
+            reader.Position += 12;
+        }
+
+        long flagsStart = reader.Position;
+
+        bool TryReadLayout(bool hasIsTrigger, bool hasProvidesContacts, bool alignAfterFlags, out ExtractedTerrainColliderData parsed)
+        {
+            parsed = default;
+            reader.Position = flagsStart;
+            bool isTrigger = false;
+            if (hasIsTrigger)
+            {
+                if (reader.Position + 1 > end) return false;
+                byte trigByte = reader.ReadByte();
+                if (trigByte > 1) return false;
+                isTrigger = trigByte != 0;
+            }
+            if (hasProvidesContacts)
+            {
+                if (reader.Position + 1 > end) return false;
+                byte pcByte = reader.ReadByte();
+                if (pcByte > 1) return false;
+                if (alignAfterFlags) reader.AlignStream();
+            }
+            if (reader.Position + 1 > end) return false;
+            byte enByte = reader.ReadByte();
+            if (enByte > 1) return false;
+            reader.AlignStream();
+
+            if (reader.Position + pptrSize > end) return false;
+            int fileId = reader.ReadInt32();
+            long pathId = pptrSize == 12 ? reader.ReadInt64() : reader.ReadInt32();
+            if (fileId < 0) return false;
+
+            bool enableTrees = true;
+            long remaining = end - reader.Position;
+            if (remaining == 4)
+            {
+                byte treeByte = reader.ReadByte();
+                if (treeByte > 1) return false;
+                enableTrees = treeByte != 0;
+                reader.AlignStream();
+            }
+            else if (remaining != 0)
+            {
+                return false;
+            }
+
+            parsed = new ExtractedTerrainColliderData(enByte != 0, isTrigger, enableTrees, fileId, pathId);
+            return true;
+        }
+
+        if (is2022_2OrUp)
+        {
+            if (TryReadLayout(hasIsTrigger: false, hasProvidesContacts: true, alignAfterFlags: true, out data)
+                || TryReadLayout(hasIsTrigger: true, hasProvidesContacts: true, alignAfterFlags: true, out data)
+                || TryReadLayout(hasIsTrigger: false, hasProvidesContacts: true, alignAfterFlags: false, out data)
+                || TryReadLayout(hasIsTrigger: true, hasProvidesContacts: true, alignAfterFlags: false, out data))
+            {
+                return true;
+            }
+        }
+
+        return TryReadLayout(hasIsTrigger: false, hasProvidesContacts: false, alignAfterFlags: false, out data)
+            || TryReadLayout(hasIsTrigger: true, hasProvidesContacts: false, alignAfterFlags: false, out data);
+    }
+
+    internal static Scene3DTerrainColliderInfo BuildTerrainColliderInfo(
+        string name,
+        string hierarchyPath,
+        string sourceFileName,
+        long gameObjectPathId,
+        int layer,
+        bool isActive,
+        bool isEnabled,
+        bool isTrigger,
+        bool enableTreeColliders,
+        Matrix4x4 worldMatrix,
+        string terrainDataSourceFileName,
+        string? terrainDataOriginalPath,
+        long terrainDataPathId,
+        TerrainData? terrainData)
+    {
+        string terrainDataId = AssetHandle.BuildUniqueID(terrainDataSourceFileName, terrainDataOriginalPath, terrainDataPathId);
+        System.Numerics.Vector3 worldMin = worldMatrix.Translation;
+        System.Numerics.Vector3 worldMax = worldMatrix.Translation;
+
+        if (terrainData is { HasValidHeightmap: true, IsTruncated: false })
+        {
+            var map = terrainData.m_Heightmap;
+            int cellsX = Math.Max(0, map.EffectiveWidth - 1);
+            int cellsZ = Math.Max(0, map.EffectiveHeight - 1);
+            float unit = TerrainMeshConverter.HeightUnit(map);
+            short minH = short.MaxValue;
+            short maxH = 0;
+            var heights = map.m_Heights;
+            if (heights != null && heights.Length > 0)
+            {
+                for (int i = 0; i < heights.Length; i++)
+                {
+                    short h = heights[i];
+                    if (h < minH) minH = h;
+                    if (h > maxH) maxH = h;
+                }
+            }
+            else
+            {
+                minH = 0;
+            }
+
+            float y0 = Math.Max((short)0, minH) * unit;
+            float y1 = Math.Max((short)0, maxH) * unit;
+            var localMin = new System.Numerics.Vector3(-cellsX * map.m_Scale.X, Math.Min(y0, y1), 0f);
+            var localMax = new System.Numerics.Vector3(0f, Math.Max(y0, y1), cellsZ * map.m_Scale.Z);
+            Scene3DSceneBuilder.TransformAabb(localMin, localMax, worldMatrix, out worldMin, out worldMax);
+        }
+
+        return new Scene3DTerrainColliderInfo(
+            Name: string.IsNullOrWhiteSpace(name) ? "TerrainCollider" : name,
+            HierarchyPath: hierarchyPath,
+            SourceFileName: sourceFileName,
+            GameObjectPathId: gameObjectPathId,
+            Layer: Math.Clamp(layer, 0, 31),
+            IsActive: isActive,
+            IsEnabled: isEnabled,
+            IsTrigger: isTrigger,
+            EnableTreeColliders: enableTreeColliders,
+            WorldMatrix: worldMatrix,
+            WorldMin: worldMin,
+            WorldMax: worldMax,
+            TerrainDataSourceFileName: terrainDataSourceFileName,
+            TerrainDataOriginalPath: terrainDataOriginalPath,
+            TerrainDataPathId: terrainDataPathId,
+            TerrainDataId: terrainDataId);
+    }
+
     private sealed class PendingMeshColliderRecord
     {
         public string Name = string.Empty;
@@ -279,6 +554,7 @@ public static class Scene3DStreamingSceneAssembler
 
         var pendingRenderers = new List<PendingRendererRecord>(512);
         var terrains = new List<Scene3DTerrainPlacement>();
+        var pendingTerrainColliders = new List<PendingTerrainColliderRecord>();
         var pendingPrimitiveColliders = new List<PendingPrimitiveColliderRecord>(64);
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
         var collectedLights = new List<Scene3DLightInfo>(32);
@@ -415,6 +691,7 @@ public static class Scene3DStreamingSceneAssembler
                     mainAssetsManager,
                     pendingRenderers,
                     terrains,
+                    pendingTerrainColliders,
                     pendingPrimitiveColliders,
                     pendingMeshColliders,
                     collectedLights,
@@ -501,6 +778,7 @@ public static class Scene3DStreamingSceneAssembler
                         mainAssetsManager,
                         pendingRenderers,
                         terrains,
+                        pendingTerrainColliders,
                         pendingPrimitiveColliders,
                         pendingMeshColliders,
                         collectedLights,
@@ -539,7 +817,7 @@ public static class Scene3DStreamingSceneAssembler
                 }
             }
 
-            if (terrains.Count == 0 && pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
+            if (terrains.Count == 0 && pendingTerrainColliders.Count == 0 && pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
             {
                 return new Scene3DPreviewSnapshot
                 {
@@ -624,6 +902,7 @@ public static class Scene3DStreamingSceneAssembler
                 sceneTitle,
                 pendingRenderers,
                 terrains,
+                pendingTerrainColliders,
                 resolveDiskPathByFileName,
                 pendingPrimitiveColliders,
                 pendingMeshColliders,
@@ -660,6 +939,7 @@ public static class Scene3DStreamingSceneAssembler
         sceneGraphTypes.Add(ClassIDType.SphereCollider);
         sceneGraphTypes.Add(ClassIDType.CapsuleCollider);
         sceneGraphTypes.Add(ClassIDType.MeshCollider);
+        sceneGraphTypes.Add(ClassIDType.TerrainCollider);
         return sceneGraphTypes;
     }
 
@@ -678,7 +958,10 @@ public static class Scene3DStreamingSceneAssembler
         long maxPendingUploadBytes = DefaultMaxPendingMeshUploadBytes,
         CancellationToken cancellationToken = default,
         Func<int, bool>? meshIndexFilter = null,
-        Func<Scene3DUniqueMesh, GpuResidencySignals>? residencySignalSelector = null)
+        Func<Scene3DUniqueMesh, GpuResidencySignals>? residencySignalSelector = null,
+        Func<bool>? shouldCancel = null,
+        Action<int>? onMeshAttempted = null,
+        Func<bool>? shouldReprioritize = null)
     {
         ArgumentNullException.ThrowIfNull(mainAssetsManager);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -736,6 +1019,11 @@ public static class Scene3DStreamingSceneAssembler
         long lazyBlockReads = 0;
         long lazyDecompressedBytes = 0;
 
+        bool ShouldStopLoop() =>
+            cancellationToken.IsCancellationRequested
+            || (shouldCancel != null && shouldCancel())
+            || (shouldReprioritize != null && shouldReprioritize());
+
         void WaitForBackpressure()
         {
             if (getPendingUploadBytes == null || maxPendingUploadBytes <= 0)
@@ -745,12 +1033,12 @@ public static class Scene3DStreamingSceneAssembler
 
             WaitForUploadCapacity(
                 shouldWait: () => getPendingUploadBytes() >= maxPendingUploadBytes,
-                shouldCancel: null,
+                shouldCancel: ShouldStopLoop,
                 cancellationToken: cancellationToken,
-                maxWaitMs: 2500);
+                maxWaitMs: Timeout.Infinite);
         }
 
-        void FlushBatch(bool force)
+        void FlushBatch(bool force, bool allowDuringReprioritize = false)
         {
             if (pendingBatch.Count == 0)
             {
@@ -767,8 +1055,19 @@ public static class Scene3DStreamingSceneAssembler
                 return;
             }
 
-            WaitForBackpressure();
+            if (!allowDuringReprioritize)
+            {
+                WaitForBackpressure();
+            }
             cancellationToken.ThrowIfCancellationRequested();
+            if (shouldCancel != null && shouldCancel())
+            {
+                return;
+            }
+            if (!allowDuringReprioritize && shouldReprioritize != null && shouldReprioritize())
+            {
+                return;
+            }
 
             var batchCopy = pendingBatch.ToArray();
             pendingBatch.Clear();
@@ -782,6 +1081,10 @@ public static class Scene3DStreamingSceneAssembler
         for (int bIdx = 0; bIdx < orderedBundles.Count; bIdx++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (ShouldStopLoop())
+            {
+                break;
+            }
             var bundleGroup = orderedBundles[bIdx];
             var diskPath = bundleGroup.DiskPath;
             var entries = bundleGroup.Entries;
@@ -799,6 +1102,10 @@ public static class Scene3DStreamingSceneAssembler
             {
                 if (scope == null)
                 {
+                    if (onMeshAttempted != null)
+                    {
+                        for (int i = 0; i < entries.Count; i++) onMeshAttempted(entries[i].MeshIndex);
+                    }
                     continue;
                 }
 
@@ -842,6 +1149,10 @@ public static class Scene3DStreamingSceneAssembler
                 for (int mIdx = 0; mIdx < orderedMeshEntries.Count; mIdx++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (ShouldStopLoop())
+                    {
+                        break;
+                    }
                     var (meshKey, slices, _, _) = orderedMeshEntries[mIdx];
                     if (slices[0].TerrainPatch.HasValue)
                     {
@@ -850,6 +1161,7 @@ public static class Scene3DStreamingSceneAssembler
                         foreach (var entry in slices)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
+                            if (ShouldStopLoop()) break;
                             Queue(entry, Scene3DTerrainGeometry.Build(data, entry.TerrainPatch!.Value));
                         }
                         continue;
@@ -858,6 +1170,10 @@ public static class Scene3DStreamingSceneAssembler
                     var mesh = scope.MaterializeObject<Mesh>(meshKey.FileName, meshKey.PathId, cacheInSerializedFile: false);
                     if (mesh == null)
                     {
+                        if (onMeshAttempted != null)
+                        {
+                            for (int s = 0; s < slices.Count; s++) onMeshAttempted(slices[s].MeshIndex);
+                        }
                         continue;
                     }
 
@@ -868,7 +1184,14 @@ public static class Scene3DStreamingSceneAssembler
                     {
                         var um = slices[s];
                         var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount, sharedDirectReadCtx, cacheBuffersForMultiSlice: multiSlice);
-                        Queue(um, payload);
+                        if (payload.IsValid)
+                        {
+                            Queue(um, payload);
+                        }
+                        else
+                        {
+                            onMeshAttempted?.Invoke(um.MeshIndex);
+                        }
                     }
                     if (multiSlice)
                     {
@@ -911,6 +1234,10 @@ public static class Scene3DStreamingSceneAssembler
         for (int i = 0; i < inMemoryFallback.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (ShouldStopLoop())
+            {
+                break;
+            }
             var um = inMemoryFallback[i];
             if (um.TerrainPatch is { } patch)
             {
@@ -941,14 +1268,24 @@ public static class Scene3DStreamingSceneAssembler
 
             if (mesh == null)
             {
+                onMeshAttempted?.Invoke(um.MeshIndex);
                 continue;
             }
 
             var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount);
-            Queue(um, payload);
+            if (payload.IsValid)
+            {
+                Queue(um, payload);
+            }
+            else
+            {
+                onMeshAttempted?.Invoke(um.MeshIndex);
+            }
         }
 
-        FlushBatch(force: true);
+        FlushBatch(
+            force: true,
+            allowDuringReprioritize: shouldReprioritize != null && shouldReprioritize() && (shouldCancel == null || !shouldCancel()));
         return new Scene3DMeshStreamStats(
             streamedCount,
             openedBundleCount,
@@ -1083,6 +1420,7 @@ public static class Scene3DStreamingSceneAssembler
         AssetsManager mainAssetsManager,
         List<PendingRendererRecord> pendingRenderers,
         List<Scene3DTerrainPlacement> terrains,
+        List<PendingTerrainColliderRecord> pendingTerrainColliders,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
@@ -1279,16 +1617,27 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             List<Component>? colliders = null;
+            List<AssetStudio.Object>? terrainColliderObjects = null;
             List<Light>? lights = null;
             List<ReflectionProbe>? probes = null;
             Terrain? terrain = null;
+            Terrain? terrainAnyDrawMode = null;
             if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
                 {
                     if (!components[c].TryGet(out var comp)) continue;
-                    if (comp is Terrain { m_DrawHeightmap: true, IsTruncated: false } tile) terrain = tile;
-                    if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
+                    if (comp is Terrain { IsTruncated: false } anyTerrain)
+                    {
+                        terrainAnyDrawMode = anyTerrain;
+                        if (anyTerrain.m_DrawHeightmap) terrain = anyTerrain;
+                    }
+                    if (comp.type == ClassIDType.TerrainCollider)
+                    {
+                        terrainColliderObjects ??= new List<AssetStudio.Object>(1);
+                        terrainColliderObjects.Add(comp);
+                    }
+                    else if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
                     {
                         colliders ??= new List<Component>(2);
                         colliders.Add(comp);
@@ -1306,7 +1655,7 @@ public static class Scene3DStreamingSceneAssembler
                 }
             }
 
-            if (renderer == null && colliders == null && lights == null && probes == null && terrain == null)
+            if (renderer == null && colliders == null && terrainColliderObjects == null && lights == null && probes == null && terrain == null)
             {
                 continue;
             }
@@ -1326,6 +1675,52 @@ public static class Scene3DStreamingSceneAssembler
             string internedGoName = stringPool.Intern(go.m_Name);
             if (terrain != null && !terrain.m_TerrainData.IsNull)
                 terrains.Add(Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, mainAssetsManager));
+
+            if (terrainColliderObjects != null)
+            {
+                for (int tci = 0; tci < terrainColliderObjects.Count; tci++)
+                {
+                    var tcObj = terrainColliderObjects[tci];
+                    if (!TryExtractTerrainColliderProperties(tcObj, out var tcProps))
+                    {
+                        continue;
+                    }
+
+                    AssetRefKey tdRef = default;
+                    if (tcProps.TerrainDataPathId != 0)
+                    {
+                        tdRef = ResolvePPtrCached(tcObj.assetsFile, tcProps.TerrainDataFileId, tcProps.TerrainDataPathId, ClassIDType.TerrainData);
+                    }
+                    else if (terrainAnyDrawMode != null && !terrainAnyDrawMode.m_TerrainData.IsNull)
+                    {
+                        tdRef = ResolvePPtrCached(
+                            terrainAnyDrawMode.assetsFile,
+                            terrainAnyDrawMode.m_TerrainData.m_FileID,
+                            terrainAnyDrawMode.m_TerrainData.m_PathID,
+                            ClassIDType.TerrainData);
+                    }
+
+                    if (!tdRef.IsValid)
+                    {
+                        continue;
+                    }
+
+                    pendingTerrainColliders.Add(new PendingTerrainColliderRecord
+                    {
+                        Name = internedGoName,
+                        HierarchyPath = path,
+                        Layer = layer,
+                        EffectiveActive = effectiveActive,
+                        Enabled = tcProps.Enabled,
+                        IsTrigger = tcProps.IsTrigger,
+                        EnableTreeColliders = tcProps.EnableTreeColliders,
+                        WorldMatrix = world,
+                        TerrainDataRef = tdRef,
+                        GameObjectPathId = go.m_PathID,
+                        SourceFileName = sourceFile
+                    });
+                }
+            }
 
             if (lights != null)
             {
@@ -3631,6 +4026,7 @@ public static class Scene3DStreamingSceneAssembler
         string sceneTitle,
         List<PendingRendererRecord> pendingRenderers,
         List<Scene3DTerrainPlacement> terrains,
+        List<PendingTerrainColliderRecord> pendingTerrainColliders,
         Func<string, string?> resolveDiskPathByFileName,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
@@ -4018,7 +4414,10 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
-        if (terrains.Count > 0)
+        var terrainColliderInfos = pendingTerrainColliders.Count > 0
+            ? new List<Scene3DTerrainColliderInfo>(pendingTerrainColliders.Count)
+            : null;
+        if (terrains.Count > 0 || pendingTerrainColliders.Count > 0)
         {
             using var assets = new Scene3DShaderAssetSession(mainAssetsManager, resolveDiskPathByFileName);
             using var terrainScope = assets.BeginTerrainDataCacheScope();
@@ -4032,6 +4431,48 @@ public static class Scene3DStreamingSceneAssembler
                     ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
                 layerCounts[tile.Layer] += added;
                 rendererCount += added;
+            }
+
+            for (int tci = 0; tci < pendingTerrainColliders.Count; tci++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var tc = pendingTerrainColliders[tci];
+                try
+                {
+                    var data = assets.TryReadTerrainDataEphemeral(
+                        tc.TerrainDataRef.FileName,
+                        tc.TerrainDataRef.OriginalPath,
+                        tc.TerrainDataRef.PathId,
+                        cancellationToken);
+                    var info = BuildTerrainColliderInfo(
+                        tc.Name,
+                        tc.HierarchyPath,
+                        tc.SourceFileName,
+                        tc.GameObjectPathId,
+                        tc.Layer,
+                        tc.EffectiveActive,
+                        tc.Enabled,
+                        tc.IsTrigger,
+                        tc.EnableTreeColliders,
+                        tc.WorldMatrix,
+                        tc.TerrainDataRef.FileName,
+                        tc.TerrainDataRef.OriginalPath,
+                        tc.TerrainDataRef.PathId,
+                        data);
+                    terrainColliderInfos!.Add(info);
+                    if (info.IsActive && info.IsEnabled && !info.IsTrigger && info.WorldMin != info.WorldMax)
+                    {
+                        Scene3DSceneBuilder.ExpandSceneBounds(info.WorldMin, info.WorldMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Skipped TerrainCollider on '{tc.HierarchyPath}' ({tc.TerrainDataRef.FileName}#{tc.TerrainDataRef.PathId}): {ex.Message}");
+                }
             }
         }
 
@@ -4163,6 +4604,7 @@ public static class Scene3DStreamingSceneAssembler
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,
             LodGroups = lodGroups is { Count: > 0 } ? lodGroups : null,
+            TerrainColliders = terrainColliderInfos is { Count: > 0 } ? terrainColliderInfos : Array.Empty<Scene3DTerrainColliderInfo>(),
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,

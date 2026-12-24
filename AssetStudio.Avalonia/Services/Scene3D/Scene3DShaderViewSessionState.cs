@@ -39,7 +39,8 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public const int StatusThrottleMs = 250;
     public const int AnimatedIdleIntervalMs = 33;
     public const int MaxSilentSharedBusyFrames = 8;
-    public const long MaxPendingFastMeshBytes = 64L * 1024 * 1024;
+    public const long DefaultPendingFastMeshSoftBudgetBytes = 64L * 1024 * 1024;
+    public const long MaxPendingFastMeshBytes = DefaultPendingFastMeshSoftBudgetBytes;
     public const long WaveLohTrimAllocationIntervalBytes = 512L * 1024 * 1024;
 
     private readonly object _executionTokenLock = new();
@@ -91,6 +92,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
 
     public Scene3DShaderTransitionGate TransitionGate { get; } = new();
     public Scene3DShaderResizeDebouncer ResizeDebouncer { get; } = new();
+    public SceneStreamingPriorityController StreamingPriority { get; } = new();
     public Stopwatch Clock { get; } = new();
 
     public bool DeferShaderViewStartDuringSceneLoad { get; set; }
@@ -152,8 +154,33 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     }
 
     public Dictionary<int, Scene3DMeshGeometryPayload> PendingFastMeshes { get; } = new();
+    public HashSet<int> DeferredPendingFastMeshIndices { get; } = new();
     public long PendingFastMeshBytes;
+    private long _pendingFastMeshSoftBudgetBytes = ResolveDynamicPendingFastMeshSoftBudgetBytes();
+    public long PendingFastMeshSoftBudgetBytes
+    {
+        get => Math.Max(1L, Volatile.Read(ref _pendingFastMeshSoftBudgetBytes));
+        set => Volatile.Write(ref _pendingFastMeshSoftBudgetBytes, Math.Max(1L, value));
+    }
+    public bool IsPendingFastMeshUnderPressure => Interlocked.Read(ref PendingFastMeshBytes) >= PendingFastMeshSoftBudgetBytes;
     public int FallbackTextureSeq;
+
+    public static long ResolveDynamicPendingFastMeshSoftBudgetBytes()
+    {
+        try
+        {
+            long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            if (available > 0)
+            {
+                long eighth = available / 8L;
+                return Math.Max(DefaultPendingFastMeshSoftBudgetBytes, eighth);
+            }
+        }
+        catch
+        {
+        }
+        return DefaultPendingFastMeshSoftBudgetBytes;
+    }
 
     public FrozenDictionary<int, Scene3DLightmapEntry> Lightmaps { get; set; } = FrozenDictionary<int, Scene3DLightmapEntry>.Empty;
     public HashSet<int> LoadedLightmapIndices { get; } = new();
@@ -304,6 +331,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
 
             var built = BuildStreamTextureUsageMap(snapshot);
             PendingFastMeshes.Clear();
+            DeferredPendingFastMeshIndices.Clear();
             PendingFastMeshBytes = 0;
             _streamUsageMap = built;
             return built;
@@ -355,6 +383,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> entries)
     {
+        long softBudget = PendingFastMeshSoftBudgetBytes;
         lock (StreamCacheLock)
         {
             if (!ReferenceEquals(_streamUsageMap?.Snapshot, snapshot))
@@ -367,16 +396,40 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
                 var entry = entries[i];
                 if (PendingFastMeshes.ContainsKey(entry.MeshIndex))
                 {
+                    DeferredPendingFastMeshIndices.Remove(entry.MeshIndex);
                     continue;
                 }
 
-                long bytes = entry.Payload.EstimatedCpuBytes;
-                if (PendingFastMeshBytes + bytes <= MaxPendingFastMeshBytes)
+                long bytes = Math.Max(0L, entry.Payload.EstimatedCpuBytes);
+                bool allowImmediateStage = PendingFastMeshes.Count == 0
+                    || PendingFastMeshBytes + bytes <= softBudget;
+                if (allowImmediateStage)
                 {
                     PendingFastMeshes[entry.MeshIndex] = entry.Payload;
                     PendingFastMeshBytes += bytes;
+                    DeferredPendingFastMeshIndices.Remove(entry.MeshIndex);
+                }
+                else
+                {
+                    DeferredPendingFastMeshIndices.Add(entry.MeshIndex);
                 }
             }
+        }
+    }
+
+    public int[] DrainDeferredPendingFastMeshIndices(Scene3DPreviewSnapshot snapshot)
+    {
+        lock (StreamCacheLock)
+        {
+            if (!ReferenceEquals(_streamUsageMap?.Snapshot, snapshot) || DeferredPendingFastMeshIndices.Count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            var drained = new int[DeferredPendingFastMeshIndices.Count];
+            DeferredPendingFastMeshIndices.CopyTo(drained);
+            DeferredPendingFastMeshIndices.Clear();
+            return drained;
         }
     }
 
@@ -397,13 +450,20 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
 
     public void RemovePendingFastMesh(Scene3DPreviewSnapshot snapshot, int meshIndex)
     {
+        bool notifyDrained = false;
+        long softBudget = PendingFastMeshSoftBudgetBytes;
         lock (StreamCacheLock)
         {
             if (ReferenceEquals(_streamUsageMap?.Snapshot, snapshot)
                 && PendingFastMeshes.Remove(meshIndex, out var removedPayload))
             {
                 PendingFastMeshBytes = Math.Max(0L, PendingFastMeshBytes - removedPayload.EstimatedCpuBytes);
+                notifyDrained = PendingFastMeshes.Count == 0 || PendingFastMeshBytes < softBudget;
             }
+        }
+        if (notifyDrained)
+        {
+            Scene3DStreamingSceneAssembler.NotifyUploadQueueDrained();
         }
     }
 
@@ -416,6 +476,8 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
             return;
         }
 
+        bool notifyDrained = false;
+        long softBudget = PendingFastMeshSoftBudgetBytes;
         lock (StreamCacheLock)
         {
             if (!ReferenceEquals(_streamUsageMap?.Snapshot, snapshot) || PendingFastMeshes.Count == 0)
@@ -430,6 +492,11 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
                     PendingFastMeshBytes = Math.Max(0L, PendingFastMeshBytes - removedPayload.EstimatedCpuBytes);
                 }
             }
+            notifyDrained = PendingFastMeshes.Count == 0 || PendingFastMeshBytes < softBudget;
+        }
+        if (notifyDrained)
+        {
+            Scene3DStreamingSceneAssembler.NotifyUploadQueueDrained();
         }
     }
 
@@ -487,8 +554,10 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
             {
                 _streamUsageMap = null;
                 PendingFastMeshes.Clear();
+                DeferredPendingFastMeshIndices.Clear();
                 PendingFastMeshBytes = 0;
             }
+            StreamingPriority.BindSnapshot(null);
         }
 
         DrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
@@ -552,6 +621,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         try { session?.Dispose(); } catch { }
 
         ClearSceneState(clearStreamCaches: true);
+        StreamingPriority.Dispose();
         Clock.Reset();
         FastMeshConvertGate.Dispose();
     }
