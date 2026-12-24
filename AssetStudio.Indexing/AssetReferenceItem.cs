@@ -1,12 +1,6 @@
 #nullable enable
 using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.Collections.Specialized;
 using System.Globalization;
-using System.Linq;
-using System.Threading;
-using AssetStudio;
 
 namespace AssetStudio.Indexing;
 
@@ -16,6 +10,25 @@ public enum AssetReferenceDirection
     References = 1
 }
 
+public enum AssetReferenceEvidenceKind : byte
+{
+    Unknown = 0,
+    DirectPPtr = 1,
+    ExternalFile = 2,
+    Addressables = 3,
+    TypeTree = 4,
+    Heuristic = 5,
+    Container = 6
+}
+
+public enum AssetReferenceResolutionStatus : byte
+{
+    Resolved = 0,
+    Missing = 1,
+    Ambiguous = 2,
+    Incompatible = 3,
+    Circular = 4
+}
 
 public sealed class AssetReferenceItem
 {
@@ -27,6 +40,15 @@ public sealed class AssetReferenceItem
     public long PathId { get; init; }
     public string SerializedFileName { get; init; } = string.Empty;
     public AssetReferenceDirection Direction { get; init; }
+    public AssetReferenceEvidenceKind EvidenceKind { get; init; } = AssetReferenceEvidenceKind.Unknown;
+    public AssetReferenceResolutionStatus ResolutionStatus { get; init; } = AssetReferenceResolutionStatus.Resolved;
+    public bool IsResolved { get; init; } = true;
+    public float Confidence { get; init; } = 1.0f;
+
+    public bool IsProven =>
+        EvidenceKind != AssetReferenceEvidenceKind.Heuristic
+        && ResolutionStatus == AssetReferenceResolutionStatus.Resolved
+        && IsResolved;
 
     public string PathIdText => PathId != 0
         ? PathId.ToString(CultureInfo.InvariantCulture)

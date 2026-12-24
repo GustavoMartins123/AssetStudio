@@ -25,6 +25,9 @@ namespace AssetStudio
         private Dictionary<long, int>? _objectListIndexByPathId;
         public CompactObjectInfoDictionary ObjectInfoDic;
         private readonly object objectCollectionLock = new object();
+        private long _objectsVersion;
+
+        public long ObjectsVersion => System.Threading.Interlocked.Read(ref _objectsVersion);
         private long materializedClearEpoch;
 
         internal long MaterializedClearEpoch => System.Threading.Interlocked.Read(ref materializedClearEpoch);
@@ -1259,6 +1262,7 @@ namespace AssetStudio
                 Objects.Add(obj);
                 ObjectsDic.Add(obj.m_PathID, obj);
                 (_objectListIndexByPathId ??= new Dictionary<long, int>())[obj.m_PathID] = index;
+                System.Threading.Interlocked.Increment(ref _objectsVersion);
             }
         }
 
@@ -1292,6 +1296,7 @@ namespace AssetStudio
             Objects.Add(obj);
             ObjectsDic.Add(obj.m_PathID, obj);
             (_objectListIndexByPathId ??= new Dictionary<long, int>())[obj.m_PathID] = index;
+            System.Threading.Interlocked.Increment(ref _objectsVersion);
             existing = obj;
             return true;
         }
@@ -1431,6 +1436,8 @@ namespace AssetStudio
                     return;
                 }
 
+                System.Threading.Interlocked.Increment(ref _objectsVersion);
+
                 if (Objects.Count == 0)
                 {
                     Objects.TrimExcess();
@@ -1487,6 +1494,7 @@ namespace AssetStudio
                 ObjectsDic.TrimExcess();
             }
             _objectListIndexByPathId = null;
+            System.Threading.Interlocked.Increment(ref _objectsVersion);
             return cleared;
         }
 

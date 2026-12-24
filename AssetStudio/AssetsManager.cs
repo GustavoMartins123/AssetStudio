@@ -439,6 +439,14 @@ namespace AssetStudio
         public readonly object loadLock = new object();
         private int disposed;
 
+        public SerializedFile[] SnapshotLoadedFiles()
+        {
+            lock (loadLock)
+            {
+                return assetsFileList.Count == 0 ? Array.Empty<SerializedFile>() : assetsFileList.ToArray();
+            }
+        }
+
         internal bool IsDisposed => Volatile.Read(ref disposed) != 0;
 
         internal string? CatalogProjectRoot => ReferenceEquals(ProjectRoot, inferredFileProjectRoot) ? null : ProjectRoot;

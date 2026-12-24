@@ -283,11 +283,7 @@ namespace AssetStudio.Modding
             t_activeFileLookupContext = lookupContext;
             try
             {
-                AssetStudio.Object[] objectsSnapshot;
-                lock (file)
-                {
-                    objectsSnapshot = file.Objects.ToArray();
-                }
+                var objectsSnapshot = file.SnapshotObjects();
 
                 var containerReferences = new List<(string Container, List<PPtr<AssetStudio.Object>> References)>();
                 var meshFiltersByGameObjectId = BuildMeshFilterBindingsByGameObject(file, objectsSnapshot);
@@ -2291,13 +2287,14 @@ namespace AssetStudio.Modding
             var count = arena.Count;
             var rememberedOriginIds = rememberHandleSourcePath != null ? new HashSet<int>() : null;
             var resolvedOriginIds = new HashSet<int>();
+            var emptyOriginIds = new HashSet<int>();
 
             for (var i = 0; i < count; i++)
             {
                 var origin = arena.GetOrigin(i);
                 var originId = origin.OriginId;
 
-                var alreadyResolved = resolvedOriginIds.Contains(originId);
+                var alreadyResolved = resolvedOriginIds.Contains(originId) || emptyOriginIds.Contains(originId);
                 if (alreadyResolved && (rememberedOriginIds == null || rememberedOriginIds.Contains(originId)))
                 {
                     continue;
@@ -2327,6 +2324,10 @@ namespace AssetStudio.Modding
                 if (!string.IsNullOrWhiteSpace(origin.OriginalPath) || !string.IsNullOrWhiteSpace(sourcePath))
                 {
                     resolvedOriginIds.Add(originId);
+                }
+                else
+                {
+                    emptyOriginIds.Add(originId);
                 }
 
                 if (string.IsNullOrWhiteSpace(sourcePath))
@@ -2426,7 +2427,13 @@ namespace AssetStudio.Modding
             for (var i = 0; i < sourcePaths.Count; i += batchSize)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var batch = sourcePaths.Skip(i).Take(batchSize).ToList();
+                var batchCount = Math.Min(batchSize, sourcePaths.Count - i);
+                var batch = new string[batchCount];
+                for (var b = 0; b < batchCount; b++)
+                {
+                    batch[b] = sourcePaths[i + b];
+                }
+
                 diagnostics.BatchCount++;
                 try
                 {
@@ -2436,14 +2443,14 @@ namespace AssetStudio.Modding
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     AssetsManager.ThrowIfMemoryPressureTooHigh("building lazy connections");
-                    await assetsManager.LoadFilesForConnectionsAsync(batch.ToArray(), cancellationToken).ConfigureAwait(false);
+                    await assetsManager.LoadFilesForConnectionsAsync(batch, cancellationToken).ConfigureAwait(false);
 
                     var filesBySource = ResolveLoadedFilesForConnectionBatch(assetsManager, batch);
-                    var materializationResults = new SourceConnectionMaterializationResult?[batch.Count];
-                    var sourceRelations = new SemanticAssetRelations?[batch.Count];
-                    var sourceExceptions = new Exception?[batch.Count];
+                    var materializationResults = new SourceConnectionMaterializationResult?[batch.Length];
+                    var sourceRelations = new SemanticAssetRelations?[batch.Length];
+                    var sourceExceptions = new Exception?[batch.Length];
 
-                    Parallel.For(0, batch.Count, parallelOptions, j =>
+                    Parallel.For(0, batch.Length, parallelOptions, j =>
                     {
                         var filesForSource = filesBySource[j];
                         if (filesForSource.Count == 0)
@@ -2465,8 +2472,8 @@ namespace AssetStudio.Modding
                         }
                     });
 
-                    var flattenedFiles = new List<(int SourceIndex, SerializedFile File)>(batch.Count);
-                    for (var j = 0; j < batch.Count; j++)
+                    var flattenedFiles = new List<(int SourceIndex, SerializedFile File)>(batch.Length);
+                    for (var j = 0; j < batch.Length; j++)
                     {
                         if (sourceExceptions[j] != null)
                         {
@@ -2530,7 +2537,7 @@ namespace AssetStudio.Modding
                     var keepFileCallback = assetsManager.ShouldKeepFileCallback;
                     if (keepFileCallback != null)
                     {
-                        for (var j = 0; j < batch.Count; j++)
+                        for (var j = 0; j < batch.Length; j++)
                         {
                             var filesForSource = filesBySource[j];
                             if (filesForSource.Count == 0)
@@ -2562,7 +2569,7 @@ namespace AssetStudio.Modding
                         }
                     }
 
-                    for (var j = 0; j < batch.Count; j++)
+                    for (var j = 0; j < batch.Length; j++)
                     {
                         var sourcePath = batch[j];
                         var overallIndex = i + j;
@@ -2651,7 +2658,7 @@ namespace AssetStudio.Modding
                         Logger.Warning(
                             $"[{classified.Code}] Failed to load/build connections for {Path.GetFileName(sourcePath)} in batch: {summary}");
                     }
-                    for (var j = 0; j < batch.Count; j++)
+                    for (var j = 0; j < batch.Length; j++)
                     {
                         var sourcePath = batch[j];
                         var overallIndex = i + j;
@@ -2931,29 +2938,58 @@ namespace AssetStudio.Modding
         {
             lock (assetsManager.loadLock)
             {
-                var directMatches = assetsManager.assetsFileList
-                    .Where(file => file != null
+                var directMatches = new List<SerializedFile>();
+                var loadedFiles = assetsManager.assetsFileList;
+                for (var i = 0; i < loadedFiles.Count; i++)
+                {
+                    var file = loadedFiles[i];
+                    if (file != null
                         && (IsSameSemanticSource(file.originalPath, sourcePath)
                             || IsSameSemanticSource(file.fullName, sourcePath)))
-                    .ToList();
+                    {
+                        directMatches.Add(file);
+                    }
+                }
+
                 if (directMatches.Count > 0)
                 {
                     return directMatches;
                 }
 
-                var expectedSerializedFileNames = assetsManager.ProjectIndex.GetHandles()
-                    .Where(handle => handle != null && IsSameSemanticSource(handle.OriginalPath, sourcePath))
-                    .Select(handle => handle.SerializedFileName)
-                    .Where(name => !string.IsNullOrWhiteSpace(name))
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                if (expectedSerializedFileNames.Count == 0)
+                var arena = assetsManager.ProjectIndex?.Arena;
+                if (arena == null)
                 {
                     return directMatches;
                 }
 
-                return assetsManager.assetsFileList
-                    .Where(file => file != null && expectedSerializedFileNames.Contains(file.fileName))
-                    .ToList();
+                for (var i = 0; i < loadedFiles.Count; i++)
+                {
+                    var file = loadedFiles[i];
+                    if (file == null || string.IsNullOrWhiteSpace(file.fileName))
+                    {
+                        continue;
+                    }
+
+                    var indices = arena.GetIndicesForFile(file.fileName);
+                    var lastOriginId = -1;
+                    for (var k = 0; k < indices.Length; k++)
+                    {
+                        var origin = arena.GetOrigin(indices[k]);
+                        if (origin.OriginId == lastOriginId)
+                        {
+                            continue;
+                        }
+
+                        lastOriginId = origin.OriginId;
+                        if (IsSameSemanticSource(origin.OriginalPath, sourcePath))
+                        {
+                            directMatches.Add(file);
+                            break;
+                        }
+                    }
+                }
+
+                return directMatches;
             }
         }
 

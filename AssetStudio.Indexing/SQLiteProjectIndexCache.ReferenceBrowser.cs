@@ -23,30 +23,194 @@ public partial class SQLiteProjectIndexCache
         cmd.ExecuteNonQuery();
     }
 
-    // Each declaration defines both directions. Only the selected node's immediate
-    // neighbors are copied. No scan of all project objects or recursive tree expansion.
-    private static readonly (string Table, string Source, string Target, string Label)[] ReferenceRelations =
+    // Each declaration defines both directions with explicit classification metadata.
+    // Derived cache tables only supply rows absent from their primary raw table.
+    private sealed record ReferenceRelationSpec(
+        string Table,
+        string Source,
+        string Target,
+        string Label,
+        string EvidenceKindExpr,
+        string ResolutionStatusExpr,
+        string IsResolvedExpr,
+        string ConfidenceExpr,
+        string ExtraPredicate = "");
+
+    private static readonly ReferenceRelationSpec[] ReferenceRelations =
     {
-        ("AssetEdges e", "e.SourceAssetUniqueID", "e.TargetAssetUniqueID", "ref_relation(e.EdgeKind,e.SlotName,e.SlotIndex)"),
-        ("MaterialTextures e", "e.MaterialAssetUniqueID", "e.TextureAssetUniqueID",
-            "ref_relation(CASE WHEN e.IsMainTexture THEN 'Main Texture' ELSE 'Texture' END,e.SlotName,-1)"),
-        ("MaterialCache e", "e.MaterialAssetUniqueID", "e.MainTextureAssetUniqueID", "ref_relation('Main Texture',e.MainTextureSlotName,-1)"),
-        ("MaterialCache e", "e.MaterialAssetUniqueID", "e.ParentMaterialAssetUniqueID", "'Parent material'"),
-        ("MeshMaterials e", "e.MeshAssetUniqueID", "e.MaterialAssetUniqueID", "'SubMesh ' || e.SubMeshIndex || ' Material'"),
-        ("MeshMaterialResolvedCache e", "e.MeshAssetUniqueID", "e.MaterialAssetUniqueID", "'SubMesh ' || e.SubMeshIndex || ' Material'"),
-        ("MeshRenderers e", "e.RendererAssetUniqueID", "e.MeshAssetUniqueID", "'Mesh Renderer'"),
-        ("MeshRenderers e", "e.GameObjectAssetUniqueID", "e.MeshAssetUniqueID", "'via ' || e.RendererType"),
-        ("AnimationClipTargets e", "e.ClipAssetUniqueID", "e.AvatarAssetUniqueID", "ref_relation('Target Avatar',e.RelationKind,e.MatchScore)"),
-        ("AnimationClipTargets e", "e.ClipAssetUniqueID", "e.MeshAssetUniqueID", "ref_relation('Target Mesh',e.RelationKind,e.MatchScore)"),
-        ("AnimationClipTargets e", "e.ClipAssetUniqueID", "e.AnimatorAssetUniqueID", "ref_relation('Target Animator',e.RelationKind,e.MatchScore)"),
-        ("CompositeAssets e", "e.AnimatorAssetUniqueID", "e.AvatarAssetUniqueID", "'Animator (' || e.DisplayName || ')'"),
-        ("CompositeAssets e", "e.RootGameObjectAssetUniqueID", "e.AvatarAssetUniqueID", "'ModelGroup Root (' || e.DisplayName || ')'"),
-        (CompositeParts, "e.AvatarAssetUniqueID", "p.MeshAssetUniqueID", "'ModelGroup Part (' || e.DisplayName || ')'"),
-        (CompositeParts, "e.AnimatorAssetUniqueID", "p.MeshAssetUniqueID", "'ModelGroup Part (' || e.DisplayName || ')'"),
-        (CompositeParts, "e.RootGameObjectAssetUniqueID", "p.MeshAssetUniqueID", "'ModelGroup Part (' || e.DisplayName || ')'"),
-        (ModelParts, "e.AvatarAssetUniqueID", "p.MeshAssetUniqueID", "'ModelGroup Part (' || e.GroupName || ')'"),
-        (ModelParts, "e.AnimatorAssetUniqueID", "p.MeshAssetUniqueID", "'ModelGroup Part (' || e.GroupName || ')'"),
-        (ModelParts, "e.RootGameObjectAssetUniqueID", "p.MeshAssetUniqueID", "'ModelGroup Part (' || e.GroupName || ')'")
+        new(
+            "AssetEdges e",
+            "e.SourceAssetUniqueID",
+            "e.TargetAssetUniqueID",
+            "ref_relation(e.EdgeKind,e.SlotName,e.SlotIndex)",
+            "1",
+            "CASE WHEN e.IsResolved<>0 THEN 0 ELSE 1 END",
+            "CASE WHEN e.IsResolved<>0 THEN 1 ELSE 0 END",
+            "CASE WHEN e.IsResolved<>0 THEN 1.0 ELSE 0.0 END"),
+        new(
+            "MaterialTextures e",
+            "e.MaterialAssetUniqueID",
+            "e.TextureAssetUniqueID",
+            "ref_relation(CASE WHEN e.IsMainTexture THEN 'Main Texture' ELSE 'Texture' END,e.SlotName,-1)",
+            "1",
+            "CASE WHEN e.IsResolved<>0 THEN 0 ELSE 1 END",
+            "CASE WHEN e.IsResolved<>0 THEN 1 ELSE 0 END",
+            "CASE WHEN e.IsResolved<>0 THEN 1.0 ELSE 0.0 END"),
+        new(
+            "MaterialCache e",
+            "e.MaterialAssetUniqueID",
+            "e.MainTextureAssetUniqueID",
+            "ref_relation('Main Texture',e.MainTextureSlotName,-1)",
+            "1",
+            "0",
+            "1",
+            "1.0",
+            " AND NOT EXISTS (SELECT 1 FROM MaterialTextures mt WHERE mt.ProjectId=e.ProjectId AND mt.MaterialAssetUniqueID=e.MaterialAssetUniqueID AND mt.TextureAssetUniqueID=e.MainTextureAssetUniqueID AND mt.IsMainTexture<>0)"),
+        new(
+            "MaterialCache e",
+            "e.MaterialAssetUniqueID",
+            "e.ParentMaterialAssetUniqueID",
+            "'Parent material'",
+            "1",
+            "0",
+            "1",
+            "1.0"),
+        new(
+            "MeshMaterials e",
+            "e.MeshAssetUniqueID",
+            "e.MaterialAssetUniqueID",
+            "'SubMesh ' || e.SubMeshIndex || ' Material'",
+            "CASE WHEN e.RendererType='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "1.0"),
+        new(
+            "MeshMaterialResolvedCache e",
+            "e.MeshAssetUniqueID",
+            "e.MaterialAssetUniqueID",
+            "'SubMesh ' || e.SubMeshIndex || ' Material'",
+            "CASE WHEN e.RendererType='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "1.0",
+            " AND NOT EXISTS (SELECT 1 FROM MeshMaterials mm WHERE mm.ProjectId=e.ProjectId AND mm.MeshAssetUniqueID=e.MeshAssetUniqueID AND mm.MaterialAssetUniqueID=e.MaterialAssetUniqueID AND mm.SubMeshIndex=e.SubMeshIndex)"),
+        new(
+            "MeshRenderers e",
+            "e.RendererAssetUniqueID",
+            "e.MeshAssetUniqueID",
+            "'Mesh Renderer'",
+            "1",
+            "0",
+            "1",
+            "1.0"),
+        new(
+            "MeshRenderers e",
+            "e.GameObjectAssetUniqueID",
+            "e.MeshAssetUniqueID",
+            "'via ' || e.RendererType",
+            "1",
+            "0",
+            "1",
+            "1.0"),
+        new(
+            "AnimationClipTargets e",
+            "e.ClipAssetUniqueID",
+            "e.AvatarAssetUniqueID",
+            "ref_relation('Target Avatar',e.RelationKind,e.MatchScore)",
+            "CASE WHEN e.RelationKind COLLATE NOCASE IN ('AnimatorController','AnimatorOverrideController','LegacyAnimation','Animation') THEN 1 WHEN e.RelationKind='Container' COLLATE NOCASE THEN 6 ELSE 5 END",
+            "0",
+            "1",
+            "CASE WHEN e.MatchScore<=0 THEN 0.0 WHEN e.MatchScore>=10000 THEN 1.0 ELSE e.MatchScore/10000.0 END"),
+        new(
+            "AnimationClipTargets e",
+            "e.ClipAssetUniqueID",
+            "e.MeshAssetUniqueID",
+            "ref_relation('Target Mesh',e.RelationKind,e.MatchScore)",
+            "CASE WHEN e.RelationKind COLLATE NOCASE IN ('AnimatorController','AnimatorOverrideController','LegacyAnimation','Animation') THEN 1 WHEN e.RelationKind='Container' COLLATE NOCASE THEN 6 ELSE 5 END",
+            "0",
+            "1",
+            "CASE WHEN e.MatchScore<=0 THEN 0.0 WHEN e.MatchScore>=10000 THEN 1.0 ELSE e.MatchScore/10000.0 END"),
+        new(
+            "AnimationClipTargets e",
+            "e.ClipAssetUniqueID",
+            "e.AnimatorAssetUniqueID",
+            "ref_relation('Target Animator',e.RelationKind,e.MatchScore)",
+            "CASE WHEN e.RelationKind COLLATE NOCASE IN ('AnimatorController','AnimatorOverrideController','LegacyAnimation','Animation') THEN 1 WHEN e.RelationKind='Container' COLLATE NOCASE THEN 6 ELSE 5 END",
+            "0",
+            "1",
+            "CASE WHEN e.MatchScore<=0 THEN 0.0 WHEN e.MatchScore>=10000 THEN 1.0 ELSE e.MatchScore/10000.0 END"),
+        new(
+            "CompositeAssets e",
+            "e.AnimatorAssetUniqueID",
+            "e.AvatarAssetUniqueID",
+            "'Animator (' || e.DisplayName || ')'",
+            "CASE WHEN e.CompositeKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN e.Confidence<=0 THEN 0.0 WHEN e.Confidence>=100 THEN 1.0 ELSE e.Confidence/100.0 END"),
+        new(
+            "CompositeAssets e",
+            "e.RootGameObjectAssetUniqueID",
+            "e.AvatarAssetUniqueID",
+            "'ModelGroup Root (' || e.DisplayName || ')'",
+            "CASE WHEN e.CompositeKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN e.Confidence<=0 THEN 0.0 WHEN e.Confidence>=100 THEN 1.0 ELSE e.Confidence/100.0 END"),
+        new(
+            CompositeParts,
+            "e.AvatarAssetUniqueID",
+            "p.MeshAssetUniqueID",
+            "'ModelGroup Part (' || e.DisplayName || ')'",
+            "CASE WHEN e.CompositeKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN p.Confidence<=0 THEN 0.0 WHEN p.Confidence>=100 THEN 1.0 ELSE p.Confidence/100.0 END"),
+        new(
+            CompositeParts,
+            "e.AnimatorAssetUniqueID",
+            "p.MeshAssetUniqueID",
+            "'ModelGroup Part (' || e.DisplayName || ')'",
+            "CASE WHEN e.CompositeKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN p.Confidence<=0 THEN 0.0 WHEN p.Confidence>=100 THEN 1.0 ELSE p.Confidence/100.0 END"),
+        new(
+            CompositeParts,
+            "e.RootGameObjectAssetUniqueID",
+            "p.MeshAssetUniqueID",
+            "'ModelGroup Part (' || e.DisplayName || ')'",
+            "CASE WHEN e.CompositeKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN p.Confidence<=0 THEN 0.0 WHEN p.Confidence>=100 THEN 1.0 ELSE p.Confidence/100.0 END"),
+        new(
+            ModelParts,
+            "e.AvatarAssetUniqueID",
+            "p.MeshAssetUniqueID",
+            "'ModelGroup Part (' || e.GroupName || ')'",
+            "CASE WHEN e.GroupKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN p.Confidence<=0 THEN 0.0 WHEN p.Confidence>=100 THEN 1.0 ELSE p.Confidence/100.0 END"),
+        new(
+            ModelParts,
+            "e.AnimatorAssetUniqueID",
+            "p.MeshAssetUniqueID",
+            "'ModelGroup Part (' || e.GroupName || ')'",
+            "CASE WHEN e.GroupKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN p.Confidence<=0 THEN 0.0 WHEN p.Confidence>=100 THEN 1.0 ELSE p.Confidence/100.0 END"),
+        new(
+            ModelParts,
+            "e.RootGameObjectAssetUniqueID",
+            "p.MeshAssetUniqueID",
+            "'ModelGroup Part (' || e.GroupName || ')'",
+            "CASE WHEN e.GroupKind='Container' COLLATE NOCASE THEN 6 ELSE 1 END",
+            "0",
+            "1",
+            "CASE WHEN p.Confidence<=0 THEN 0.0 WHEN p.Confidence>=100 THEN 1.0 ELSE p.Confidence/100.0 END")
     };
 
     private const string CompositeParts = "CompositeAssets e JOIN CompositeAssetParts p ON p.ProjectId=e.ProjectId AND p.CompositeAssetUniqueID=e.CompositeAssetUniqueID";
@@ -59,15 +223,38 @@ public partial class SQLiteProjectIndexCache
         var statements = new string[ReferenceRelations.Length];
         for (int i = 0; i < ReferenceRelations.Length; i++)
         {
-            var (table, source, target, label) = ReferenceRelations[i];
+            var spec = ReferenceRelations[i];
+            var rankSql = AssetReferenceBrowser.BuildLinkRankSql(
+                spec.EvidenceKindExpr,
+                spec.ResolutionStatusExpr,
+                spec.IsResolvedExpr,
+                spec.ConfidenceExpr);
             // Names and expressions come exclusively from the static declaration array above.
             statements[i] = $"""
-                INSERT OR IGNORE INTO temp.Links
-                SELECT 0, {source}, {label} FROM {table}
-                WHERE e.ProjectId=$project AND {target}=$asset AND {source}<>'' AND {source}<>$asset
-                UNION ALL
-                SELECT 1, {target}, {label} FROM {table}
-                WHERE e.ProjectId=$project AND {source}=$asset AND {target}<>'' AND {target}<>$asset
+                INSERT INTO temp.Links
+                    (Direction, Id, Relation, EvidenceKind, ResolutionStatus, IsResolved, Confidence, RankKey)
+                SELECT * FROM (
+                    SELECT 0 AS Direction, {spec.Source} AS Id, {spec.Label} AS Relation,
+                           {spec.EvidenceKindExpr} AS EvidenceKind, {spec.ResolutionStatusExpr} AS ResolutionStatus,
+                           {spec.IsResolvedExpr} AS IsResolved, {spec.ConfidenceExpr} AS Confidence,
+                           {rankSql} AS RankKey
+                    FROM {spec.Table}
+                    WHERE e.ProjectId=$project AND {spec.Target}=$asset AND {spec.Source}<>'' AND {spec.Source}<>$asset{spec.ExtraPredicate}
+                    UNION ALL
+                    SELECT 1 AS Direction, {spec.Target} AS Id, {spec.Label} AS Relation,
+                           {spec.EvidenceKindExpr} AS EvidenceKind, {spec.ResolutionStatusExpr} AS ResolutionStatus,
+                           {spec.IsResolvedExpr} AS IsResolved, {spec.ConfidenceExpr} AS Confidence,
+                           {rankSql} AS RankKey
+                    FROM {spec.Table}
+                    WHERE e.ProjectId=$project AND {spec.Source}=$asset AND {spec.Target}<>'' AND {spec.Target}<>$asset{spec.ExtraPredicate}
+                ) WHERE true
+                ON CONFLICT(Direction, Id, Relation) DO UPDATE SET
+                    EvidenceKind = excluded.EvidenceKind,
+                    ResolutionStatus = excluded.ResolutionStatus,
+                    IsResolved = excluded.IsResolved,
+                    Confidence = excluded.Confidence,
+                    RankKey = excluded.RankKey
+                WHERE excluded.RankKey < Links.RankKey
                 """;
         }
 
@@ -109,15 +296,26 @@ public partial class SQLiteProjectIndexCache
                 cmd.ExecuteNonQuery();
             }
 
-            // Group by exact, file-scoped ID before pagination. Preserve all distinct slots.
+            // Group by exact, file-scoped ID before pagination, preserving the full classification tuple of the winning link.
             cmd.CommandText = """
+                WITH Grouped AS (
+                    SELECT Direction, Id, IFNULL(group_concat(Relation, ', '), '') AS Relation
+                    FROM temp.Links
+                    GROUP BY Direction, Id
+                ),
+                Ranked AS (
+                    SELECT Direction, Id, EvidenceKind, ResolutionStatus, IsResolved, Confidence,
+                           ROW_NUMBER() OVER (PARTITION BY Direction, Id ORDER BY RankKey ASC, Relation ASC) AS rn
+                    FROM temp.Links
+                )
                 INSERT INTO temp.Neighbors
-                SELECT l.Direction, l.Id, IFNULL(a.Name,''), IFNULL(a.Type,0), IFNULL(a.PathID,0),
-                       IFNULL(f.SerializedFileName,''), IFNULL(group_concat(l.Relation, ', '),'')
-                FROM temp.Links l
-                LEFT JOIN Assets a ON a.ProjectId=$project AND a.UniqueID=l.Id
-                LEFT JOIN SourceFiles f ON f.ProjectId=$project AND f.Id=a.SourceFileId
-                GROUP BY l.Direction, l.Id;
+                SELECT g.Direction, g.Id, IFNULL(a.Name,''), IFNULL(a.Type,0), IFNULL(a.PathID,0),
+                       IFNULL(f.SerializedFileName,''), g.Relation,
+                       r.EvidenceKind, r.ResolutionStatus, r.IsResolved, r.Confidence
+                FROM Grouped g
+                INNER JOIN Ranked r ON r.Direction = g.Direction AND r.Id = g.Id AND r.rn = 1
+                LEFT JOIN Assets a ON a.ProjectId=$project AND a.UniqueID=g.Id
+                LEFT JOIN SourceFiles f ON f.ProjectId=$project AND f.Id=a.SourceFileId;
                 """;
             cmd.Prepare();
             cmd.ExecuteNonQuery();

@@ -148,7 +148,8 @@ namespace AssetStudio.Modding
                     avatarPathId,
                     primaryMeshId,
                     groupId,
-                    depth: 0);
+                    depth: 0,
+                    visitedControllers: new HashSet<RuntimeAnimatorController>());
             }
 
             // Emit exact Animator-relative Transform path hashes for Avatar-less (Generic) rigs,
@@ -634,9 +635,16 @@ namespace AssetStudio.Modding
             long avatarPathId,
             string primaryMeshId,
             string groupId,
-            int depth)
+            int depth,
+            HashSet<RuntimeAnimatorController>? visitedControllers = null)
         {
             if (depth > 4 || controller == null)
+            {
+                return;
+            }
+
+            visitedControllers ??= new HashSet<RuntimeAnimatorController>();
+            if (!visitedControllers.Add(controller))
             {
                 return;
             }
@@ -762,7 +770,8 @@ namespace AssetStudio.Modding
                         avatarPathId,
                         primaryMeshId,
                         groupId,
-                        depth + 1);
+                        depth + 1,
+                        visitedControllers);
                 }
             }
         }
@@ -1552,15 +1561,13 @@ namespace AssetStudio.Modding
 
                         var leafHash = ComputeUnityBonePathHash(pathSegments[0]);
                         pathSegments.Reverse();
-                        var fullPath = string.Join("/", pathSegments);
-                        var fullHash = ComputeUnityBonePathHash(fullPath);
+                        var fullHash = ComputeUnityBonePathHashFromSegments(pathSegments, 0);
 
                         // Prioritize root-relative paths (strip=1, strip=2) and full path across ALL bones first,
                         // keeping leaf names as secondary so large rigs are not truncated before reaching all bones.
                         for (var strip = 1; strip < pathSegments.Count - 1 && strip <= 2; strip++)
                         {
-                            var relPath = string.Join("/", pathSegments.Skip(strip));
-                            var relHash = ComputeUnityBonePathHash(relPath);
+                            var relHash = ComputeUnityBonePathHashFromSegments(pathSegments, strip);
                             if (relHash != 0)
                             {
                                 primaryHashes.Add(relHash);
@@ -1611,6 +1618,121 @@ namespace AssetStudio.Modding
                         selectedHashes[i]));
                 }
             }
+        }
+
+        private static uint ComputeUnityBonePathHashFromSegments(List<string> segments, int startIndex)
+        {
+            if (startIndex >= segments.Count)
+            {
+                return 0;
+            }
+
+            var table = SevenZip.CRC.Table;
+            uint crc = 0xFFFFFFFFu;
+            var started = false;
+            var pendingSlashes = 0;
+            Span<byte> utf8Scratch = stackalloc byte[256];
+
+            static void FeedSlashRun(int count, ref uint crcState, uint[] crcTable)
+            {
+                for (var s = 0; s < count; s++)
+                {
+                    crcState = crcTable[((byte)crcState) ^ (byte)'/'] ^ (crcState >> 8);
+                }
+            }
+
+            static void FeedCharSpan(ReadOnlySpan<char> chars, ref uint crcState, uint[] crcTable, Span<byte> scratch)
+            {
+                if (chars.IsEmpty)
+                {
+                    return;
+                }
+
+                var maxBytes = System.Text.Encoding.UTF8.GetByteCount(chars);
+                if (maxBytes <= scratch.Length)
+                {
+                    var written = System.Text.Encoding.UTF8.GetBytes(chars, scratch);
+                    for (var b = 0; b < written; b++)
+                    {
+                        crcState = crcTable[((byte)crcState) ^ scratch[b]] ^ (crcState >> 8);
+                    }
+                }
+                else
+                {
+                    var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes);
+                    try
+                    {
+                        var written = System.Text.Encoding.UTF8.GetBytes(chars, rented);
+                        for (var b = 0; b < written; b++)
+                        {
+                            crcState = crcTable[((byte)crcState) ^ rented[b]] ^ (crcState >> 8);
+                        }
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+                    }
+                }
+            }
+
+            for (var i = startIndex; i < segments.Count; i++)
+            {
+                if (i > startIndex && started)
+                {
+                    pendingSlashes++;
+                }
+
+                var segment = segments[i];
+                if (string.IsNullOrEmpty(segment))
+                {
+                    continue;
+                }
+
+                var span = segment.AsSpan();
+                var runStart = -1;
+                for (var c = 0; c < span.Length; c++)
+                {
+                    var ch = span[c];
+                    if (ch == '/' || ch == '\\')
+                    {
+                        if (runStart >= 0)
+                        {
+                            if (pendingSlashes > 0)
+                            {
+                                FeedSlashRun(pendingSlashes, ref crc, table);
+                                pendingSlashes = 0;
+                            }
+
+                            FeedCharSpan(span.Slice(runStart, c - runStart), ref crc, table, utf8Scratch);
+                            runStart = -1;
+                            started = true;
+                        }
+
+                        if (started)
+                        {
+                            pendingSlashes++;
+                        }
+                    }
+                    else if (runStart < 0)
+                    {
+                        runStart = c;
+                    }
+                }
+
+                if (runStart >= 0)
+                {
+                    if (pendingSlashes > 0)
+                    {
+                        FeedSlashRun(pendingSlashes, ref crc, table);
+                        pendingSlashes = 0;
+                    }
+
+                    FeedCharSpan(span.Slice(runStart), ref crc, table, utf8Scratch);
+                    started = true;
+                }
+            }
+
+            return started ? (crc ^ 0xFFFFFFFFu) : 0;
         }
 
         public static uint ComputeUnityBonePathHash(string? path)
@@ -1696,12 +1818,41 @@ namespace AssetStudio.Modding
             out Dictionary<Mesh, Avatar?> meshAvatarCacheOut,
             out Dictionary<AnimationClip, HashSet<uint>> animationClipTransformBindingsCacheOut)
         {
-            var clips = assetsFileList.SelectMany(f => f.Objects).OfType<AnimationClip>().ToArray();
-            var avatars = assetsFileList.SelectMany(f => f.Objects).OfType<Avatar>().ToArray();
-            var meshes = assetsFileList.SelectMany(f => f.Objects).OfType<Mesh>()
-                .Where(m => m.m_BoneNameHashes != null && m.m_BoneNameHashes.Length > 0
-                    && m.m_BindPose != null && m.m_BindPose.Length > 0)
-                .ToArray();
+            var clipList = new List<AnimationClip>();
+            var avatarList = new List<Avatar>();
+            var meshList = new List<Mesh>();
+            for (var f = 0; f < assetsFileList.Count; f++)
+            {
+                var file = assetsFileList[f];
+                if (file?.Objects == null)
+                {
+                    continue;
+                }
+
+                var objects = file.Objects;
+                for (var i = 0; i < objects.Count; i++)
+                {
+                    var obj = objects[i];
+                    if (obj is AnimationClip clip)
+                    {
+                        clipList.Add(clip);
+                    }
+                    else if (obj is Avatar avatar)
+                    {
+                        avatarList.Add(avatar);
+                    }
+                    else if (obj is Mesh mesh
+                        && mesh.m_BoneNameHashes != null && mesh.m_BoneNameHashes.Length > 0
+                        && mesh.m_BindPose != null && mesh.m_BindPose.Length > 0)
+                    {
+                        meshList.Add(mesh);
+                    }
+                }
+            }
+
+            var clips = clipList.ToArray();
+            var avatars = avatarList.ToArray();
+            var meshes = meshList.ToArray();
 
             var avatarIndexByTosHash = new Dictionary<uint, List<int>>();
             var avatarIndexBySkelHash = new Dictionary<uint, List<int>>();

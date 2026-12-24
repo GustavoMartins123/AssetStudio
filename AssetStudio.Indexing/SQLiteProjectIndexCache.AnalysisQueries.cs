@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Indexing.Graph;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Indexing
@@ -2936,30 +2937,145 @@ namespace AssetStudio.Indexing
                 .Replace("_", "\\_", StringComparison.Ordinal);
         }
 
-        private static readonly (string TableName, string SelectColumn, string FilterColumn)[] UsingTermColumns =
+        internal void ExecuteSidecarRead(
+            string folderPath,
+            string signature,
+            CancellationToken cancellationToken,
+            Action<SqliteConnection, SqliteTransaction, long> query)
         {
-            ("AssetEdges", "SourceAssetUniqueID", "TargetAssetUniqueID"),
-            ("MaterialTextures", "MaterialAssetUniqueID", "TextureAssetUniqueID"),
-            ("MaterialCache", "MaterialAssetUniqueID", "MainTextureAssetUniqueID"),
-            ("MaterialCache", "MaterialAssetUniqueID", "ParentMaterialAssetUniqueID"),
-            ("MeshMaterials", "MeshAssetUniqueID", "MaterialAssetUniqueID"),
-            ("MeshMaterialResolvedCache", "MeshAssetUniqueID", "MaterialAssetUniqueID"),
-            ("AnimationClipTargets", "ClipAssetUniqueID", "AvatarAssetUniqueID"),
-            ("AnimationClipTargets", "ClipAssetUniqueID", "MeshAssetUniqueID"),
-            ("AnimationClipTargets", "ClipAssetUniqueID", "AnimatorAssetUniqueID")
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "compact semantic graph sidecar", cancellationToken, query);
+        }
+
+        internal static bool IsProjectIndexCompleted(SqliteConnection conn, SqliteTransaction? transaction, long projectId)
+        {
+            var status = LoadProjectIndexingStatusFast(conn, transaction, projectId);
+            return !IsIncompleteIndexCacheStatus(status);
+        }
+
+        internal bool TryPrepareRelationQueryContext(
+            string folderPath,
+            string signature,
+            out bool hasCompletedIndex,
+            out long completedAssetCount,
+            out CompactSemanticGraphSidecar? sidecar,
+            CancellationToken cancellationToken = default)
+        {
+            return CompactSemanticGraphSidecar.TryLoadOrBuildWithStatus(
+                this,
+                folderPath,
+                signature,
+                out hasCompletedIndex,
+                out completedAssetCount,
+                out sidecar,
+                cancellationToken);
+        }
+
+        internal bool TryLoadOrBuildCompactSemanticGraphSidecar(
+            string folderPath,
+            string signature,
+            out CompactSemanticGraphSidecar? sidecar,
+            CancellationToken cancellationToken = default)
+        {
+            return CompactSemanticGraphSidecar.TryLoadOrBuild(this, folderPath, signature, out sidecar, cancellationToken);
+        }
+
+        internal HashSet<string> FindMaterialUniqueIdsByShaderName(
+            string folderPath,
+            string signature,
+            string shaderTerm,
+            CancellationToken cancellationToken = default)
+        {
+            var results = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(shaderTerm)
+                || !File.Exists(GetDbPath(folderPath)))
+            {
+                return results;
+            }
+
+            string likePattern = $"%{EscapeLikePattern(shaderTerm.Trim())}%";
+            ExecuteProjectReadQueryCancelable(folderPath, signature, "materials by shader term", cancellationToken, (conn, transaction, projectId) =>
+            {
+                CollectMaterialUniqueIdsByShaderName(conn, transaction, projectId, likePattern, results, cancellationToken);
+            });
+            return results;
+        }
+
+        private static void CollectMaterialUniqueIdsByShaderName(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            string likePattern,
+            HashSet<string> results,
+            CancellationToken cancellationToken)
+        {
+            using var shaderCmd = conn.CreateCommand();
+            shaderCmd.Transaction = transaction;
+            shaderCmd.CommandText = @"
+                SELECT MaterialAssetUniqueID
+                FROM MaterialCache
+                WHERE ProjectId = @projectId
+                  AND MaterialAssetUniqueID <> ''
+                  AND ShaderName <> ''
+                  AND LOWER(ShaderName) LIKE LOWER(@likePattern) ESCAPE '\'";
+            shaderCmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
+            shaderCmd.Parameters.Add("@likePattern", SqliteType.Text).Value = likePattern;
+            using var cancelReg = RegisterCommandCancellation(shaderCmd, cancellationToken);
+            using var reader = ExecuteReaderCancelable(shaderCmd, cancellationToken);
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AddNonEmpty(results, reader.GetString(0));
+            }
+        }
+
+        private readonly record struct TermRelationColumnSpec(
+            string TableName,
+            string SelectColumn,
+            string FilterColumn,
+            string ExtraPredicate = "");
+
+        private static readonly TermRelationColumnSpec[] UsingTermColumns =
+        {
+            new("AssetEdges", "SourceAssetUniqueID", "TargetAssetUniqueID"),
+            new("MaterialTextures", "MaterialAssetUniqueID", "TextureAssetUniqueID"),
+            new(
+                "MaterialCache",
+                "MaterialAssetUniqueID",
+                "MainTextureAssetUniqueID",
+                " AND NOT EXISTS (SELECT 1 FROM MaterialTextures mt WHERE mt.ProjectId = MaterialCache.ProjectId AND mt.MaterialAssetUniqueID = MaterialCache.MaterialAssetUniqueID AND mt.TextureAssetUniqueID = MaterialCache.MainTextureAssetUniqueID AND mt.IsMainTexture <> 0)"),
+            new("MaterialCache", "MaterialAssetUniqueID", "ParentMaterialAssetUniqueID"),
+            new("MeshMaterials", "MeshAssetUniqueID", "MaterialAssetUniqueID"),
+            new(
+                "MeshMaterialResolvedCache",
+                "MeshAssetUniqueID",
+                "MaterialAssetUniqueID",
+                " AND NOT EXISTS (SELECT 1 FROM MeshMaterials mm WHERE mm.ProjectId = MeshMaterialResolvedCache.ProjectId AND mm.MeshAssetUniqueID = MeshMaterialResolvedCache.MeshAssetUniqueID AND mm.MaterialAssetUniqueID = MeshMaterialResolvedCache.MaterialAssetUniqueID AND mm.SubMeshIndex = MeshMaterialResolvedCache.SubMeshIndex)"),
+            new("AnimationClipTargets", "ClipAssetUniqueID", "AvatarAssetUniqueID"),
+            new("AnimationClipTargets", "ClipAssetUniqueID", "MeshAssetUniqueID"),
+            new("AnimationClipTargets", "ClipAssetUniqueID", "AnimatorAssetUniqueID")
         };
 
-        private static readonly (string TableName, string SelectColumn, string FilterColumn)[] UsedByTermColumns =
+        private static readonly TermRelationColumnSpec[] UsedByTermColumns =
         {
-            ("AssetEdges", "TargetAssetUniqueID", "SourceAssetUniqueID"),
-            ("MaterialTextures", "TextureAssetUniqueID", "MaterialAssetUniqueID"),
-            ("MaterialCache", "MainTextureAssetUniqueID", "MaterialAssetUniqueID"),
-            ("MaterialCache", "ParentMaterialAssetUniqueID", "MaterialAssetUniqueID"),
-            ("MeshMaterials", "MaterialAssetUniqueID", "MeshAssetUniqueID"),
-            ("MeshMaterialResolvedCache", "MaterialAssetUniqueID", "MeshAssetUniqueID"),
-            ("AnimationClipTargets", "AvatarAssetUniqueID", "ClipAssetUniqueID"),
-            ("AnimationClipTargets", "MeshAssetUniqueID", "ClipAssetUniqueID"),
-            ("AnimationClipTargets", "AnimatorAssetUniqueID", "ClipAssetUniqueID")
+            new("AssetEdges", "TargetAssetUniqueID", "SourceAssetUniqueID"),
+            new("MaterialTextures", "TextureAssetUniqueID", "MaterialAssetUniqueID"),
+            new(
+                "MaterialCache",
+                "MainTextureAssetUniqueID",
+                "MaterialAssetUniqueID",
+                " AND NOT EXISTS (SELECT 1 FROM MaterialTextures mt WHERE mt.ProjectId = MaterialCache.ProjectId AND mt.MaterialAssetUniqueID = MaterialCache.MaterialAssetUniqueID AND mt.TextureAssetUniqueID = MaterialCache.MainTextureAssetUniqueID AND mt.IsMainTexture <> 0)"),
+            new("MaterialCache", "ParentMaterialAssetUniqueID", "MaterialAssetUniqueID"),
+            new("MeshMaterials", "MaterialAssetUniqueID", "MeshAssetUniqueID"),
+            new(
+                "MeshMaterialResolvedCache",
+                "MaterialAssetUniqueID",
+                "MeshAssetUniqueID",
+                " AND NOT EXISTS (SELECT 1 FROM MeshMaterials mm WHERE mm.ProjectId = MeshMaterialResolvedCache.ProjectId AND mm.MeshAssetUniqueID = MeshMaterialResolvedCache.MeshAssetUniqueID AND mm.MaterialAssetUniqueID = MeshMaterialResolvedCache.MaterialAssetUniqueID AND mm.SubMeshIndex = MeshMaterialResolvedCache.SubMeshIndex)"),
+            new("AnimationClipTargets", "AvatarAssetUniqueID", "ClipAssetUniqueID"),
+            new("AnimationClipTargets", "MeshAssetUniqueID", "ClipAssetUniqueID"),
+            new("AnimationClipTargets", "AnimatorAssetUniqueID", "ClipAssetUniqueID")
         };
 
         public HashSet<string> FindAssetUniqueIdsUsingTerm(
@@ -2968,7 +3084,8 @@ namespace AssetStudio.Indexing
             string targetTerm,
             CancellationToken cancellationToken = default)
         {
-            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds: null, cancellationToken);
+            var all = CompactEdgeFilter.All;
+            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds: null, in all, cancellationToken);
         }
 
         internal HashSet<string> FindAssetUniqueIdsUsingTerm(
@@ -2979,7 +3096,19 @@ namespace AssetStudio.Indexing
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(preMatchedAssetIds);
-            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds, cancellationToken);
+            var all = CompactEdgeFilter.All;
+            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds, in all, cancellationToken);
+        }
+
+        internal HashSet<string> FindAssetUniqueIdsUsingTerm(
+            string folderPath,
+            string signature,
+            string targetTerm,
+            IReadOnlyCollection<string>? preMatchedAssetIds,
+            in CompactEdgeFilter edgeFilter,
+            CancellationToken cancellationToken = default)
+        {
+            return FindAssetUniqueIdsUsingTermCore(folderPath, signature, targetTerm, preMatchedAssetIds, in edgeFilter, cancellationToken);
         }
 
         private HashSet<string> FindAssetUniqueIdsUsingTermCore(
@@ -2987,6 +3116,7 @@ namespace AssetStudio.Indexing
             string signature,
             string targetTerm,
             IReadOnlyCollection<string>? preMatchedAssetIds,
+            in CompactEdgeFilter edgeFilter,
             CancellationToken cancellationToken)
         {
             var results = new HashSet<string>(StringComparer.Ordinal);
@@ -3001,41 +3131,71 @@ namespace AssetStudio.Indexing
             string trimmed = targetTerm.Trim();
             string likePattern = $"%{EscapeLikePattern(trimmed)}%";
             bool hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedPathId);
+            var filterCopy = edgeFilter;
+
+            CompactSemanticGraphSidecar? sidecar = null;
+            CompactSemanticGraphSidecar.TryLoadOrBuild(this, folderPath, signature, out sidecar, cancellationToken);
+
+            List<string>? matchedTargets = preMatchedAssetIds != null
+                ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
+                : null;
+
+            if (sidecar != null && matchedTargets != null)
+            {
+                var generationMismatch = false;
+                if (filterCopy.IncludeProven)
+                {
+                    ExecuteProjectReadQueryCancelable(folderPath, signature, "materials by shader term", cancellationToken, (conn, transaction, projectId) =>
+                    {
+                        var currentGen = ReadCommitGeneration(conn, transaction);
+                        if (currentGen != sidecar.CommitGeneration)
+                        {
+                            generationMismatch = true;
+                            CollectMaterialUniqueIdsByShaderName(conn, transaction, projectId, likePattern, results, cancellationToken);
+                            if (matchedTargets.Count > 0)
+                            {
+                                CollectRelationMatches(conn, transaction, projectId, UsingTermColumns, matchedTargets, in filterCopy, results, cancellationToken);
+                            }
+
+                            return;
+                        }
+
+                        CollectMaterialUniqueIdsByShaderName(conn, transaction, projectId, likePattern, results, cancellationToken);
+                    });
+                }
+
+                if (!generationMismatch && matchedTargets.Count > 0)
+                {
+                    var fromSidecar = sidecar.CollectIncomingUniqueIds(matchedTargets, in filterCopy, coreQueryPartitionOnly: true, cancellationToken);
+                    results.UnionWith(fromSidecar);
+                }
+
+                return results;
+            }
 
             ExecuteProjectReadQueryCancelable(folderPath, signature, "assets using term", cancellationToken, (conn, transaction, projectId) =>
             {
-                var matchedTargets = preMatchedAssetIds != null
-                    ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
-                    : new List<string>(ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken));
+                var targets = matchedTargets
+                    ?? new List<string>(ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken));
 
-                // MaterialCache ShaderName match (built-in or named shaders not present as Assets rows).
-                using (var shaderCmd = conn.CreateCommand())
+                if (filterCopy.IncludeProven)
                 {
-                    shaderCmd.Transaction = transaction;
-                    shaderCmd.CommandText = @"
-                        SELECT MaterialAssetUniqueID
-                        FROM MaterialCache
-                        WHERE ProjectId = @projectId
-                          AND MaterialAssetUniqueID <> ''
-                          AND ShaderName <> ''
-                          AND LOWER(ShaderName) LIKE LOWER(@likePattern) ESCAPE '\'";
-                    shaderCmd.Parameters.Add("@projectId", SqliteType.Integer).Value = projectId;
-                    shaderCmd.Parameters.Add("@likePattern", SqliteType.Text).Value = likePattern;
-                    using var cancelReg = RegisterCommandCancellation(shaderCmd, cancellationToken);
-                    using var reader = ExecuteReaderCancelable(shaderCmd, cancellationToken);
-                    while (reader.Read())
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        AddNonEmpty(results, reader.GetString(0));
-                    }
+                    CollectMaterialUniqueIdsByShaderName(conn, transaction, projectId, likePattern, results, cancellationToken);
                 }
 
-                if (matchedTargets.Count == 0)
+                if (targets.Count == 0)
                 {
                     return;
                 }
 
-                CollectRelationMatches(conn, transaction, projectId, UsingTermColumns, matchedTargets, results, cancellationToken);
+                if (sidecar != null && ReadCommitGeneration(conn, transaction) == sidecar.CommitGeneration)
+                {
+                    var fromSidecar = sidecar.CollectIncomingUniqueIds(targets, in filterCopy, coreQueryPartitionOnly: true, cancellationToken);
+                    results.UnionWith(fromSidecar);
+                    return;
+                }
+
+                CollectRelationMatches(conn, transaction, projectId, UsingTermColumns, targets, in filterCopy, results, cancellationToken);
             });
 
             return results;
@@ -3047,7 +3207,8 @@ namespace AssetStudio.Indexing
             string sourceTerm,
             CancellationToken cancellationToken = default)
         {
-            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds: null, cancellationToken);
+            var all = CompactEdgeFilter.All;
+            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds: null, in all, cancellationToken);
         }
 
         internal HashSet<string> FindAssetUniqueIdsUsedByTerm(
@@ -3058,7 +3219,19 @@ namespace AssetStudio.Indexing
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(preMatchedAssetIds);
-            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds, cancellationToken);
+            var all = CompactEdgeFilter.All;
+            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds, in all, cancellationToken);
+        }
+
+        internal HashSet<string> FindAssetUniqueIdsUsedByTerm(
+            string folderPath,
+            string signature,
+            string sourceTerm,
+            IReadOnlyCollection<string>? preMatchedAssetIds,
+            in CompactEdgeFilter edgeFilter,
+            CancellationToken cancellationToken = default)
+        {
+            return FindAssetUniqueIdsUsedByTermCore(folderPath, signature, sourceTerm, preMatchedAssetIds, in edgeFilter, cancellationToken);
         }
 
         private HashSet<string> FindAssetUniqueIdsUsedByTermCore(
@@ -3066,6 +3239,7 @@ namespace AssetStudio.Indexing
             string signature,
             string sourceTerm,
             IReadOnlyCollection<string>? preMatchedAssetIds,
+            in CompactEdgeFilter edgeFilter,
             CancellationToken cancellationToken)
         {
             var results = new HashSet<string>(StringComparer.Ordinal);
@@ -3080,18 +3254,42 @@ namespace AssetStudio.Indexing
             string trimmed = sourceTerm.Trim();
             string likePattern = $"%{EscapeLikePattern(trimmed)}%";
             bool hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedPathId);
+            var filterCopy = edgeFilter;
+
+            CompactSemanticGraphSidecar? sidecar = null;
+            CompactSemanticGraphSidecar.TryLoadOrBuild(this, folderPath, signature, out sidecar, cancellationToken);
+
+            List<string>? matchedSources = preMatchedAssetIds != null
+                ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
+                : null;
+
+            if (sidecar != null && matchedSources != null)
+            {
+                if (matchedSources.Count == 0)
+                {
+                    return results;
+                }
+
+                return sidecar.CollectOutgoingUniqueIds(matchedSources, in filterCopy, coreQueryPartitionOnly: true, cancellationToken);
+            }
 
             ExecuteProjectReadQueryCancelable(folderPath, signature, "assets used by term", cancellationToken, (conn, transaction, projectId) =>
             {
-                var matchedSources = preMatchedAssetIds != null
-                    ? BuildTargetListFromPreMatched(preMatchedAssetIds, trimmed)
-                    : new List<string>(ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken));
-                if (matchedSources.Count == 0)
+                var sources = matchedSources
+                    ?? new List<string>(ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken));
+                if (sources.Count == 0)
                 {
                     return;
                 }
 
-                CollectRelationMatches(conn, transaction, projectId, UsedByTermColumns, matchedSources, results, cancellationToken);
+                if (sidecar != null && ReadCommitGeneration(conn, transaction) == sidecar.CommitGeneration)
+                {
+                    var fromSidecar = sidecar.CollectOutgoingUniqueIds(sources, in filterCopy, coreQueryPartitionOnly: true, cancellationToken);
+                    results.UnionWith(fromSidecar);
+                    return;
+                }
+
+                CollectRelationMatches(conn, transaction, projectId, UsedByTermColumns, sources, in filterCopy, results, cancellationToken);
             });
 
             return results;
@@ -3121,15 +3319,22 @@ namespace AssetStudio.Indexing
             SqliteConnection conn,
             SqliteTransaction transaction,
             long projectId,
-            (string TableName, string SelectColumn, string FilterColumn)[] specs,
+            TermRelationColumnSpec[] specs,
             List<string> filterValues,
+            in CompactEdgeFilter edgeFilter,
             HashSet<string> results,
             CancellationToken cancellationToken)
         {
             const int chunkSize = 200;
             for (var s = 0; s < specs.Length; s++)
             {
-                var (tableName, selectColumn, filterColumn) = specs[s];
+                var spec = specs[s];
+                var classificationPredicate = BuildTermClassificationPredicate(spec.TableName, in edgeFilter);
+                if (classificationPredicate == null)
+                {
+                    continue;
+                }
+
                 SqliteCommand? fullChunkCmd = null;
                 SqliteParameter[]? fullChunkParams = null;
                 try
@@ -3142,7 +3347,7 @@ namespace AssetStudio.Indexing
                         {
                             if (fullChunkCmd == null)
                             {
-                                fullChunkCmd = CreateColumnMatchCommand(conn, transaction, projectId, tableName, selectColumn, filterColumn, chunkSize, out fullChunkParams);
+                                fullChunkCmd = CreateColumnMatchCommand(conn, transaction, projectId, spec, classificationPredicate, chunkSize, out fullChunkParams);
                                 fullChunkCmd.Prepare();
                             }
 
@@ -3155,7 +3360,7 @@ namespace AssetStudio.Indexing
                         }
                         else
                         {
-                            using var tailCmd = CreateColumnMatchCommand(conn, transaction, projectId, tableName, selectColumn, filterColumn, chunkCount, out var tailParams);
+                            using var tailCmd = CreateColumnMatchCommand(conn, transaction, projectId, spec, classificationPredicate, chunkCount, out var tailParams);
                             for (var i = 0; i < chunkCount; i++)
                             {
                                 tailParams[i].Value = filterValues[offset + i];
@@ -3172,13 +3377,63 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private static string? BuildTermClassificationPredicate(string tableName, in CompactEdgeFilter edgeFilter)
+        {
+            if (edgeFilter == CompactEdgeFilter.All)
+            {
+                return string.Empty;
+            }
+
+            if (string.Equals(tableName, "AssetEdges", StringComparison.Ordinal)
+                || string.Equals(tableName, "MaterialTextures", StringComparison.Ordinal))
+            {
+                if (edgeFilter.IncludeProven && edgeFilter.IncludeMissing)
+                {
+                    return string.Empty;
+                }
+
+                if (edgeFilter.IncludeProven)
+                {
+                    return " AND IsResolved <> 0";
+                }
+
+                if (edgeFilter.IncludeMissing)
+                {
+                    return " AND IsResolved = 0";
+                }
+
+                return null;
+            }
+
+            if (string.Equals(tableName, "AnimationClipTargets", StringComparison.Ordinal))
+            {
+                if (edgeFilter.IncludeProven && edgeFilter.IncludeHeuristic)
+                {
+                    return string.Empty;
+                }
+
+                if (edgeFilter.IncludeProven)
+                {
+                    return " AND RelationKind COLLATE NOCASE IN ('AnimatorController','AnimatorOverrideController','LegacyAnimation','Animation','Container')";
+                }
+
+                if (edgeFilter.IncludeHeuristic)
+                {
+                    return " AND RelationKind COLLATE NOCASE NOT IN ('AnimatorController','AnimatorOverrideController','LegacyAnimation','Animation','Container')";
+                }
+
+                return null;
+            }
+
+            return edgeFilter.IncludeProven ? string.Empty : null;
+        }
+
         private static SqliteCommand CreateColumnMatchCommand(
             SqliteConnection conn,
             SqliteTransaction transaction,
             long projectId,
-            string tableName,
-            string selectColumn,
-            string filterColumn,
+            TermRelationColumnSpec spec,
+            string classificationPredicate,
             int paramCount,
             out SqliteParameter[] valueParams)
         {
@@ -3195,11 +3450,11 @@ namespace AssetStudio.Indexing
             }
 
             cmd.CommandText = $@"
-                SELECT {selectColumn}
-                FROM {tableName}
+                SELECT {spec.SelectColumn}
+                FROM {spec.TableName}
                 WHERE ProjectId = @projectId
-                  AND {filterColumn} IN ({string.Join(",", placeholders)})
-                  AND {selectColumn} <> ''";
+                  AND {spec.FilterColumn} IN ({string.Join(",", placeholders)})
+                  AND {spec.SelectColumn} <> ''{spec.ExtraPredicate}{classificationPredicate}";
             return cmd;
         }
 

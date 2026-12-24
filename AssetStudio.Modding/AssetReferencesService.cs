@@ -4,8 +4,11 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Indexing;
+using AssetStudio.Indexing.Graph;
 
 namespace AssetStudio.Modding
 {
@@ -27,10 +30,580 @@ namespace AssetStudio.Modding
         public ProjectIndex? ProjectIndex { get; init; }
         public Action<string, List<AssetReferenceItem>, List<AssetReferenceItem>, int>? SemanticCacheLoader { get; init; }
         public int MaxItemsPerDirection { get; init; } = int.MaxValue;
+        public LoadedReferencesCompactIndex? CompactIndex { get; init; }
+    }
+
+    public sealed class LoadedReferencesCompactIndex
+    {
+        internal const int EdgeKindPlain = 0;
+        internal const int EdgeKindMeshFilterMesh = 1;
+        internal const int EdgeKindSkinnedMesh = 2;
+        internal const int EdgeKindSkinnedMaterial = 3;
+        internal const int EdgeKindMeshRendererMaterial = 4;
+        internal const int EdgeKindAnimatorAvatar = 5;
+        internal const int EdgeKindAnimatorController = 6;
+        internal const int EdgeKindClipReferencingController = 7;
+
+        private readonly WeakReference<SerializedFile>[] _weakFiles;
+        private readonly long[] _fileObjectVersions;
+        private readonly int _fileCount;
+        private readonly ConditionalWeakTable<SerializedFile, ScopeBox> _scopeByFile;
+        private readonly CompactNodeIdTable _nodeTable;
+        private readonly CompactStringTable _labelTable;
+        private readonly CompactDirectedGraph _graph;
+
+        private sealed class ScopeBox
+        {
+            public readonly int ScopeId;
+            public ScopeBox(int scopeId) => ScopeId = scopeId;
+        }
+
+        private LoadedReferencesCompactIndex(
+            WeakReference<SerializedFile>[] weakFiles,
+            long[] fileObjectVersions,
+            int fileCount,
+            ConditionalWeakTable<SerializedFile, ScopeBox> scopeByFile,
+            CompactNodeIdTable nodeTable,
+            CompactStringTable labelTable,
+            CompactDirectedGraph graph)
+        {
+            _weakFiles = weakFiles;
+            _fileObjectVersions = fileObjectVersions;
+            _fileCount = fileCount;
+            _scopeByFile = scopeByFile;
+            _nodeTable = nodeTable;
+            _labelTable = labelTable;
+            _graph = graph;
+        }
+
+        public int NodeCount => _graph.NodeCount;
+
+        public int EdgeCount => _graph.EdgeCount;
+
+        public CompactDirectedGraph Graph => _graph;
+
+        public bool IsValidFor(IReadOnlyList<SerializedFile> loadedFiles)
+        {
+            if (loadedFiles == null || loadedFiles.Count != _fileCount)
+            {
+                return false;
+            }
+
+            try
+            {
+                for (var i = 0; i < _fileCount; i++)
+                {
+                    var current = loadedFiles[i];
+                    if (current == null)
+                    {
+                        if (_weakFiles[i].TryGetTarget(out _) || _fileObjectVersions[i] != -1)
+                        {
+                            return false;
+                        }
+
+                        continue;
+                    }
+
+                    if (!_weakFiles[i].TryGetTarget(out var cached)
+                        || !ReferenceEquals(cached, current)
+                        || current.ObjectsVersion != _fileObjectVersions[i])
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        internal bool ContainsFile(SerializedFile file) => _scopeByFile.TryGetValue(file, out _);
+
+        internal bool TryGetNodeId(SerializedFile file, long pathId, out int nodeId)
+        {
+            if (!_scopeByFile.TryGetValue(file, out var box))
+            {
+                nodeId = -1;
+                return false;
+            }
+
+            return _nodeTable.TryGetNodeId(box.ScopeId, pathId, out nodeId);
+        }
+
+        internal bool TryResolveFile(int scopeId, out SerializedFile? file)
+        {
+            if ((uint)scopeId >= (uint)_weakFiles.Length)
+            {
+                file = null;
+                return false;
+            }
+
+            return _weakFiles[scopeId].TryGetTarget(out file) && file != null;
+        }
+
+        internal string GetLabel(int labelId) => _labelTable.GetString(labelId);
+
+        internal (int ScopeId, long PathId) GetNodeKey(int nodeId) => _nodeTable.GetKey(nodeId);
+
+        public static LoadedReferencesCompactIndex Build(
+            IReadOnlyList<SerializedFile> loadedFiles,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(loadedFiles);
+
+            var fileCount = loadedFiles.Count;
+            var weakFiles = new WeakReference<SerializedFile>[fileCount];
+            var fileObjectVersions = new long[fileCount];
+            var scopeByFile = new ConditionalWeakTable<SerializedFile, ScopeBox>();
+            var scopeMap = new Dictionary<SerializedFile, int>(fileCount);
+            var uniqueFiles = new List<SerializedFile>(fileCount);
+
+            for (var i = 0; i < fileCount; i++)
+            {
+                var file = loadedFiles[i];
+                if (file == null)
+                {
+                    weakFiles[i] = new WeakReference<SerializedFile>(null!);
+                    fileObjectVersions[i] = -1;
+                    continue;
+                }
+
+                weakFiles[i] = new WeakReference<SerializedFile>(file);
+                fileObjectVersions[i] = file.ObjectsVersion;
+
+                if (!scopeMap.ContainsKey(file))
+                {
+                    scopeMap.Add(file, i);
+                    scopeByFile.Add(file, new ScopeBox(i));
+                    uniqueFiles.Add(file);
+                }
+            }
+
+            var nodeTable = new CompactNodeIdTable(1024);
+            var labelTable = new CompactStringTable(StringComparer.Ordinal, 32);
+            var builder = new CompactDirectedGraphBuilder(initialEdgeCapacity: 0, trackPartitions: false);
+            var seenTargets = new HashSet<int>();
+            var seenSecondaryTargets = new HashSet<int>();
+
+            int AddNode(int scopeId, long pathId) => nodeTable.GetOrAdd(scopeId, pathId);
+
+            bool TryResolveTargetNode<T>(PPtr<T>? pptr, out int targetNode) where T : AssetStudio.Object
+            {
+                targetNode = -1;
+                if (pptr == null || pptr.IsNull)
+                {
+                    return false;
+                }
+
+                if (!pptr.TryGetAssetsFile(out var targetFile)
+                    || targetFile == null
+                    || !scopeMap.TryGetValue(targetFile, out var targetScopeId))
+                {
+                    return false;
+                }
+
+                targetNode = AddNode(targetScopeId, pptr.m_PathID);
+                return true;
+            }
+
+            void EmitEdge(int srcNode, int dstNode, string label, int auxKind = EdgeKindPlain, int slotIndex = -1)
+            {
+                if (srcNode == dstNode)
+                {
+                    return;
+                }
+
+                var labelId = labelTable.GetOrAdd(label);
+                var flags = auxKind != EdgeKindPlain ? CompactEdgeFlags.HasAuxData : CompactEdgeFlags.None;
+                builder.AddEdge(new CompactEdgeRecord(
+                    srcNode,
+                    dstNode,
+                    labelId,
+                    CompactEvidenceKind.SerializedPPtr,
+                    CompactResolutionStatus.Resolved,
+                    slotIndex,
+                    auxKind,
+                    flags,
+                    CompactEdgeRecord.DefaultConfidenceBasisPoints));
+            }
+
+            for (var f = 0; f < uniqueFiles.Count; f++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var file = uniqueFiles[f];
+                var scopeId = scopeMap[file];
+                var objectsSnapshot = file.SnapshotObjects();
+
+                for (var i = 0; i < objectsSnapshot.Length; i++)
+                {
+                    if ((i & 0xFF) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var candidate = objectsSnapshot[i];
+                    if (candidate == null)
+                    {
+                        continue;
+                    }
+
+                    var srcFile = candidate.assetsFile;
+                    var srcScopeId = scopeId;
+                    if (srcFile != null && !ReferenceEquals(srcFile, file))
+                    {
+                        if (!scopeMap.TryGetValue(srcFile, out srcScopeId))
+                        {
+                            continue;
+                        }
+                    }
+
+                    var srcNode = AddNode(srcScopeId, candidate.m_PathID);
+
+                    switch (candidate)
+                    {
+                        case Material mat:
+                            if (TryResolveTargetNode(mat.m_Shader, out var dst))
+                            {
+                                EmitEdge(srcNode, dst, "Shader");
+                            }
+                            if (TryResolveTargetNode(mat.m_Parent, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Child Material");
+                            }
+                            if (mat.m_SavedProperties?.m_TexEnvs != null)
+                            {
+                                foreach (var kv in mat.m_SavedProperties.m_TexEnvs)
+                                {
+                                    if (TryResolveTargetNode(kv.Value?.m_Texture, out dst))
+                                    {
+                                        var slot = string.IsNullOrWhiteSpace(kv.Key) ? "Texture" : kv.Key;
+                                        EmitEdge(srcNode, dst, $"Material ({slot})");
+                                    }
+                                }
+                            }
+                            break;
+
+                        case Sprite sprite:
+                            if (TryResolveTargetNode(sprite.m_SpriteAtlas, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "SpriteAtlas");
+                            }
+                            if (sprite.m_RD != null)
+                            {
+                                if (TryResolveTargetNode(sprite.m_RD.texture, out dst))
+                                {
+                                    EmitEdge(srcNode, dst, "Sprite Texture");
+                                }
+                                if (TryResolveTargetNode(sprite.m_RD.alphaTexture, out dst))
+                                {
+                                    EmitEdge(srcNode, dst, "Sprite Alpha Texture");
+                                }
+                                if (sprite.m_RD.secondaryTextures != null)
+                                {
+                                    foreach (var sec in sprite.m_RD.secondaryTextures)
+                                    {
+                                        if (TryResolveTargetNode(sec?.texture, out dst))
+                                        {
+                                            EmitEdge(srcNode, dst, string.IsNullOrWhiteSpace(sec?.name) ? "Sprite Secondary Texture" : $"Sprite ({sec!.name})");
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+
+                        case SpriteAtlas atlas:
+                            if (atlas.m_PackedSprites != null)
+                            {
+                                seenTargets.Clear();
+                                for (var s = 0; s < atlas.m_PackedSprites.Length; s++)
+                                {
+                                    if (TryResolveTargetNode(atlas.m_PackedSprites[s], out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "Packed in SpriteAtlas");
+                                    }
+                                }
+                            }
+                            if (atlas.m_RenderDataMap != null)
+                            {
+                                seenTargets.Clear();
+                                foreach (var data in atlas.m_RenderDataMap.Values)
+                                {
+                                    if (TryResolveTargetNode(data.texture, out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "SpriteAtlas Texture");
+                                    }
+                                    if (TryResolveTargetNode(data.alphaTexture, out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "SpriteAtlas Texture");
+                                    }
+                                }
+                            }
+                            break;
+
+                        case AssetStudio.Font font:
+                            if (TryResolveTargetNode(font.m_Texture, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Font Atlas");
+                            }
+                            if (TryResolveTargetNode(font.m_DefaultMaterial, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Font Default Material");
+                            }
+                            break;
+
+                        case MeshFilter mf:
+                            if (TryResolveTargetNode(mf.m_Mesh, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "MeshFilter", EdgeKindMeshFilterMesh);
+                            }
+                            if (TryResolveTargetNode(mf.m_GameObject, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Component");
+                            }
+                            break;
+
+                        case SkinnedMeshRenderer smr:
+                            if (TryResolveTargetNode(smr.m_Mesh, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "SkinnedMeshRenderer", EdgeKindSkinnedMesh);
+                            }
+                            if (smr.m_Materials != null)
+                            {
+                                seenTargets.Clear();
+                                for (var m = 0; m < smr.m_Materials.Length; m++)
+                                {
+                                    if (TryResolveTargetNode(smr.m_Materials[m], out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, $"Material[{m}]", EdgeKindSkinnedMaterial, m);
+                                    }
+                                }
+                            }
+                            if (TryResolveTargetNode(smr.m_GameObject, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Component");
+                            }
+                            break;
+
+                        case MeshRenderer mr:
+                            if (mr.m_Materials != null)
+                            {
+                                seenTargets.Clear();
+                                for (var m = 0; m < mr.m_Materials.Length; m++)
+                                {
+                                    if (TryResolveTargetNode(mr.m_Materials[m], out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, $"Material[{m}]", EdgeKindMeshRendererMaterial, m);
+                                    }
+                                }
+                            }
+                            if (TryResolveTargetNode(mr.m_GameObject, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Component");
+                            }
+                            break;
+
+                        case Animator animator:
+                            if (TryResolveTargetNode(animator.m_Avatar, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Animator Avatar", EdgeKindAnimatorAvatar);
+                            }
+                            if (TryResolveTargetNode(animator.m_Controller, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Animator Controller", EdgeKindAnimatorController);
+                            }
+                            if (TryResolveTargetNode(animator.m_GameObject, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Component");
+                            }
+                            break;
+
+                        case AnimatorController controller:
+                            if (controller.m_AnimationClips != null)
+                            {
+                                seenTargets.Clear();
+                                for (var c = 0; c < controller.m_AnimationClips.Length; c++)
+                                {
+                                    if (TryResolveTargetNode(controller.m_AnimationClips[c], out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "AnimatorController Clip", EdgeKindClipReferencingController);
+                                    }
+                                }
+                            }
+                            if (controller.m_StateMachineBehaviours != null)
+                            {
+                                seenSecondaryTargets.Clear();
+                                for (var b = 0; b < controller.m_StateMachineBehaviours.Length; b++)
+                                {
+                                    if (TryResolveTargetNode(controller.m_StateMachineBehaviours[b], out dst) && seenSecondaryTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "StateMachineBehaviour", EdgeKindClipReferencingController);
+                                    }
+                                }
+                            }
+                            break;
+
+                        case AnimatorOverrideController overrideController:
+                            if (TryResolveTargetNode(overrideController.m_Controller, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Override Controller", EdgeKindClipReferencingController);
+                            }
+                            if (overrideController.m_Clips != null)
+                            {
+                                seenTargets.Clear();
+                                foreach (var pair in overrideController.m_Clips)
+                                {
+                                    if (TryResolveTargetNode(pair?.m_OriginalClip, out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "Original Clip", EdgeKindClipReferencingController);
+                                    }
+                                    if (TryResolveTargetNode(pair?.m_OverrideClip, out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "Override Clip", EdgeKindClipReferencingController);
+                                    }
+                                }
+                            }
+                            break;
+
+                        case Animation legacyAnim:
+                            if (legacyAnim.m_Animations != null)
+                            {
+                                seenTargets.Clear();
+                                for (var c = 0; c < legacyAnim.m_Animations.Length; c++)
+                                {
+                                    if (TryResolveTargetNode(legacyAnim.m_Animations[c], out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "Legacy Animation");
+                                    }
+                                }
+                            }
+                            break;
+
+                        case AnimationClip otherClip:
+                            if (otherClip.m_PPtrCurves != null)
+                            {
+                                seenTargets.Clear();
+                                foreach (var curve in otherClip.m_PPtrCurves)
+                                {
+                                    if (curve?.curve == null)
+                                    {
+                                        continue;
+                                    }
+
+                                    var label = string.IsNullOrWhiteSpace(curve.attribute) ? "PPtr Curve" : $"Animation ({curve.attribute})";
+                                    foreach (var keyframe in curve.curve)
+                                    {
+                                        if (TryResolveTargetNode(keyframe?.value, out dst) && seenTargets.Add(dst))
+                                        {
+                                            EmitEdge(srcNode, dst, label);
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+
+                        case GameObject go:
+                            if (go.m_Components != null)
+                            {
+                                seenTargets.Clear();
+                                for (var c = 0; c < go.m_Components.Length; c++)
+                                {
+                                    if (TryResolveTargetNode(go.m_Components[c], out dst) && seenTargets.Add(dst))
+                                    {
+                                        EmitEdge(srcNode, dst, "Owning GameObject");
+                                    }
+                                }
+                            }
+                            break;
+
+                        case VideoPlayer vp:
+                            if (TryResolveTargetNode(vp.m_VideoClip, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "VideoPlayer");
+                            }
+                            break;
+
+                        case MonoBehaviour mb:
+                            if (TryResolveTargetNode(mb.m_Script, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Script Instance");
+                            }
+                            if (TryResolveTargetNode(mb.m_GameObject, out dst))
+                            {
+                                EmitEdge(srcNode, dst, "Component");
+                            }
+                            break;
+                    }
+                }
+            }
+
+            nodeTable.TrimExcess();
+            labelTable.TrimExcess();
+            var graph = builder.Build(nodeTable.Count);
+            return new LoadedReferencesCompactIndex(weakFiles, fileObjectVersions, fileCount, scopeByFile, nodeTable, labelTable, graph);
+        }
     }
 
     public static class AssetReferencesService
     {
+        private static readonly ConditionalWeakTable<IReadOnlyList<SerializedFile>, LoadedReferencesCompactIndex> s_loadedIndexCache = new();
+
+        public static LoadedReferencesCompactIndex GetOrBuildCompactIndex(
+            IReadOnlyList<SerializedFile> loadedFiles,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(loadedFiles);
+            if (s_loadedIndexCache.TryGetValue(loadedFiles, out var existing) && existing.IsValidFor(loadedFiles))
+            {
+                return existing;
+            }
+
+            var built = LoadedReferencesCompactIndex.Build(loadedFiles, cancellationToken);
+            s_loadedIndexCache.AddOrUpdate(loadedFiles, built);
+            return built;
+        }
+
+        public static GraphPageResult<AssetReferenceItem> BuildReferencesPage(
+            AssetItem? selectedItem,
+            AssetStudio.Object? resolvedObject,
+            AssetReferenceDirection direction,
+            GraphPageRequest page,
+            AssetReferencesQueryContext? context = null,
+            CancellationToken cancellationToken = default)
+        {
+            var uncappedContext = context == null
+                ? null
+                : context.MaxItemsPerDirection == int.MaxValue
+                    ? context
+                    : new AssetReferencesQueryContext
+                    {
+                        LoadedFiles = context.LoadedFiles,
+                        ProjectIndex = context.ProjectIndex,
+                        SemanticCacheLoader = context.SemanticCacheLoader,
+                        MaxItemsPerDirection = int.MaxValue,
+                        CompactIndex = context.CompactIndex
+                    };
+            var snapshot = BuildReferences(selectedItem, resolvedObject, uncappedContext, cancellationToken);
+            var list = direction == AssetReferenceDirection.ReferencedBy
+                ? snapshot.ReferencedBy
+                : snapshot.References;
+            var total = list.Count;
+            if (page.Offset >= total || page.Limit == 0)
+            {
+                return new GraphPageResult<AssetReferenceItem>(Array.Empty<AssetReferenceItem>(), page.Offset, page.Limit, total);
+            }
+
+            var take = Math.Min(page.Limit, total - page.Offset);
+            var items = new AssetReferenceItem[take];
+            for (var i = 0; i < take; i++)
+            {
+                items[i] = list[page.Offset + i];
+            }
+
+            return new GraphPageResult<AssetReferenceItem>(items, page.Offset, page.Limit, total);
+        }
         public static AssetReferencesSnapshot BuildReferences(
             AssetItem? selectedItem,
             AssetStudio.Object? resolvedObject,
@@ -56,14 +629,14 @@ namespace AssetStudio.Modding
             var rawReferencedBy = new List<AssetReferenceItem>();
             var rawReferences = new List<AssetReferenceItem>();
 
-            // 1) SQLite v15 semantic graph cache (O(log N) indexed queries; safe in Lazy Mode without loading files).
+            // Indexed semantic graph cache lookup (safe in lazy mode without loading files).
             if (context?.SemanticCacheLoader != null && !string.IsNullOrWhiteSpace(targetUniqueId))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 context.SemanticCacheLoader(targetUniqueId, rawReferencedBy, rawReferences, maxItems);
             }
 
-            // 2) Direct outgoing references from the currently materialized object in memory.
+            // Direct outgoing references from the currently materialized object in memory.
             if (resolvedObject != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -75,13 +648,18 @@ namespace AssetStudio.Modding
                     cancellationToken);
             }
 
-            // 3) Incoming back-references from currently loaded SerializedFiles in memory
-            // (covers Eager Mode completely and enriches Lazy Mode without triggering any disk loads).
+            // Incoming back-references from currently loaded SerializedFiles via compact CSR when available.
             var loadedFiles = context?.LoadedFiles;
             if (loadedFiles != null && loadedFiles.Count > 0 && targetPathId != 0)
             {
-                CollectIncomingReferencesFromLoadedFiles(
-                    loadedFiles,
+                var compactIndex = context?.CompactIndex;
+                if (compactIndex == null || !compactIndex.IsValidFor(loadedFiles))
+                {
+                    compactIndex = GetOrBuildCompactIndex(loadedFiles, cancellationToken);
+                }
+
+                if (!TryCollectIncomingReferencesFromCompactIndex(
+                    compactIndex,
                     targetUniqueId,
                     targetFile,
                     targetPathId,
@@ -89,7 +667,19 @@ namespace AssetStudio.Modding
                     context?.ProjectIndex,
                     rawReferencedBy.Add,
                     rawReferences.Add,
-                    cancellationToken);
+                    cancellationToken))
+                {
+                    CollectIncomingReferencesFromLoadedFiles(
+                        loadedFiles,
+                        targetUniqueId,
+                        targetFile,
+                        targetPathId,
+                        resolvedObject,
+                        context?.ProjectIndex,
+                        rawReferencedBy.Add,
+                        rawReferences.Add,
+                        cancellationToken);
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -112,11 +702,32 @@ namespace AssetStudio.Modding
             ProjectIndex? projectIndex, CancellationToken cancellationToken = default)
         {
             var uid = ResolveTargetUniqueId(item, source);
+            var compactIndex = loadedFiles != null && loadedFiles.Count > 0
+                ? GetOrBuildCompactIndex(loadedFiles, cancellationToken)
+                : null;
             return AssetReferenceBrowser.FromLoadedAssets(emit =>
             {
                 CollectOutgoingReferencesFromObject(source, uid, projectIndex, emit, cancellationToken);
-                CollectIncomingReferencesFromLoadedFiles(loadedFiles, uid, source.assetsFile, source.m_PathID,
-                    source, projectIndex, emit, emit, cancellationToken);
+                if (compactIndex != null
+                    && TryCollectIncomingReferencesFromCompactIndex(
+                        compactIndex,
+                        uid,
+                        source.assetsFile,
+                        source.m_PathID,
+                        source,
+                        projectIndex,
+                        emit,
+                        emit,
+                        cancellationToken))
+                {
+                    return;
+                }
+
+                if (loadedFiles != null && loadedFiles.Count > 0)
+                {
+                    CollectIncomingReferencesFromLoadedFiles(loadedFiles, uid, source.assetsFile, source.m_PathID,
+                        source, projectIndex, emit, emit, cancellationToken);
+                }
             }, cancellationToken);
         }
 
@@ -384,6 +995,218 @@ namespace AssetStudio.Modding
             }
         }
 
+        private static bool TryCollectIncomingReferencesFromCompactIndex(
+            LoadedReferencesCompactIndex compactIndex,
+            string targetUniqueId,
+            SerializedFile? targetFile,
+            long targetPathId,
+            AssetStudio.Object? targetObj,
+            ProjectIndex? projectIndex,
+            Action<AssetReferenceItem> referencedByOut,
+            Action<AssetReferenceItem> referencesOut,
+            CancellationToken cancellationToken)
+        {
+            if (targetFile == null || !compactIndex.ContainsFile(targetFile))
+            {
+                return false;
+            }
+
+            if (!compactIndex.TryGetNodeId(targetFile, targetPathId, out var targetNode))
+            {
+                return true;
+            }
+
+            var meshTarget = targetObj as Mesh;
+            var avatarTarget = targetObj as Avatar;
+            var clipTarget = targetObj as AnimationClip;
+            HashSet<int>? referencingControllerNodes = null;
+            var graph = compactIndex.Graph;
+            var incoming = graph.GetIncomingEdgeIds(targetNode);
+
+            void AddUsedBy(AssetStudio.Object source, string relation)
+            {
+                var item = BuildReferenceItemFromObject(source, relation, AssetReferenceDirection.ReferencedBy);
+                if (!string.Equals(item.AssetUniqueId, targetUniqueId, StringComparison.Ordinal))
+                {
+                    referencedByOut(item);
+                }
+            }
+
+            void AddUses(AssetStudio.Object target, string relation)
+            {
+                var item = BuildReferenceItemFromObject(target, relation, AssetReferenceDirection.References);
+                if (!string.Equals(item.AssetUniqueId, targetUniqueId, StringComparison.Ordinal))
+                {
+                    referencesOut(item);
+                }
+            }
+
+            for (var i = 0; i < incoming.Length; i++)
+            {
+                if ((i & 0xFF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                ref readonly var edge = ref graph.GetEdge(incoming[i]);
+                if (edge.SourceNode == targetNode)
+                {
+                    continue;
+                }
+
+                var (srcScopeId, srcPathId) = compactIndex.GetNodeKey(edge.SourceNode);
+                if (!compactIndex.TryResolveFile(srcScopeId, out var srcFile)
+                    || srcFile == null
+                    || !srcFile.TryGetObject(srcPathId, out var srcObj)
+                    || srcObj == null
+                    || ReferenceEquals(srcObj, targetObj))
+                {
+                    continue;
+                }
+
+                var relation = compactIndex.GetLabel(edge.LabelId);
+                AddUsedBy(srcObj, relation);
+
+                if (edge.HasAuxData)
+                {
+                    switch (edge.AuxIndex)
+                    {
+                        case LoadedReferencesCompactIndex.EdgeKindMeshFilterMesh when srcObj is MeshFilter mf:
+                            if (TryGetLoadedGameObject(mf.m_GameObject, out var mfGo))
+                            {
+                                AddUsedBy(mfGo, "GameObject (via MeshFilter)");
+                                if (meshTarget != null && mfGo.m_MeshRenderer?.m_Materials != null)
+                                {
+                                    for (var m = 0; m < mfGo.m_MeshRenderer.m_Materials.Length; m++)
+                                    {
+                                        var matPtr = mfGo.m_MeshRenderer.m_Materials[m];
+                                        var matItem = BuildReferenceItemFromPPtr(
+                                            mfGo.m_MeshRenderer.assetsFile,
+                                            matPtr.m_FileID,
+                                            matPtr.m_PathID,
+                                            $"SubMesh {m} Material",
+                                            AssetReferenceDirection.References,
+                                            ClassIDType.Material,
+                                            projectIndex);
+                                        if (matItem != null)
+                                        {
+                                            referencesOut(matItem);
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+
+                        case LoadedReferencesCompactIndex.EdgeKindSkinnedMesh when srcObj is SkinnedMeshRenderer smr:
+                            if (TryGetLoadedGameObject(smr.m_GameObject, out var smrGo))
+                            {
+                                AddUsedBy(smrGo, "GameObject (via SkinnedMeshRenderer)");
+                            }
+                            if (meshTarget != null && smr.m_Materials != null)
+                            {
+                                for (var m = 0; m < smr.m_Materials.Length; m++)
+                                {
+                                    var matPtr = smr.m_Materials[m];
+                                    var matItem = BuildReferenceItemFromPPtr(
+                                        smr.assetsFile,
+                                        matPtr.m_FileID,
+                                        matPtr.m_PathID,
+                                        $"SubMesh {m} Material",
+                                        AssetReferenceDirection.References,
+                                        ClassIDType.Material,
+                                        projectIndex);
+                                    if (matItem != null)
+                                    {
+                                        referencesOut(matItem);
+                                    }
+                                }
+                            }
+                            break;
+
+                        case LoadedReferencesCompactIndex.EdgeKindSkinnedMaterial when srcObj is SkinnedMeshRenderer smrMat:
+                            if (TryGetLoadedObject(smrMat.m_Mesh, out var smrMesh))
+                            {
+                                AddUsedBy(smrMesh, $"Mesh (SubMesh {edge.LabelSlotIndex})");
+                            }
+                            break;
+
+                        case LoadedReferencesCompactIndex.EdgeKindMeshRendererMaterial when srcObj is MeshRenderer mr:
+                            if (TryGetLoadedGameObject(mr.m_GameObject, out var mrGo)
+                                && mrGo.m_MeshFilter != null
+                                && TryGetLoadedObject(mrGo.m_MeshFilter.m_Mesh, out var mrMesh))
+                            {
+                                AddUsedBy(mrMesh, $"Mesh (SubMesh {edge.LabelSlotIndex})");
+                            }
+                            break;
+
+                        case LoadedReferencesCompactIndex.EdgeKindAnimatorAvatar when srcObj is Animator animator:
+                            if (TryGetLoadedGameObject(animator.m_GameObject, out var animGo))
+                            {
+                                AddUsedBy(animGo, "Animator GameObject");
+                                if (avatarTarget != null)
+                                {
+                                    var subtreeMeshes = new List<Mesh>();
+                                    var subtreeRenderers = new List<Renderer>();
+                                    AssetExportService.CollectSubtreeMeshesAndRenderers(animGo, subtreeMeshes, subtreeRenderers);
+                                    foreach (var subMesh in subtreeMeshes)
+                                    {
+                                        AddUses(subMesh, "Rig Mesh");
+                                    }
+                                }
+                            }
+                            break;
+
+                        case LoadedReferencesCompactIndex.EdgeKindClipReferencingController when clipTarget != null:
+                            (referencingControllerNodes ??= new HashSet<int>()).Add(edge.SourceNode);
+                            break;
+                    }
+                }
+            }
+
+            if (clipTarget != null && referencingControllerNodes != null)
+            {
+                foreach (var controllerNode in referencingControllerNodes)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var ctrlIncoming = graph.GetIncomingEdgeIds(controllerNode);
+                    for (var c = 0; c < ctrlIncoming.Length; c++)
+                    {
+                        ref readonly var ctrlEdge = ref graph.GetEdge(ctrlIncoming[c]);
+                        if (!ctrlEdge.HasAuxData || ctrlEdge.AuxIndex != LoadedReferencesCompactIndex.EdgeKindAnimatorController)
+                        {
+                            continue;
+                        }
+
+                        var (animScopeId, animPathId) = compactIndex.GetNodeKey(ctrlEdge.SourceNode);
+                        if (!compactIndex.TryResolveFile(animScopeId, out var animFile)
+                            || animFile == null
+                            || !animFile.TryGetObject(animPathId, out var animObj)
+                            || animObj is not Animator anim
+                            || anim.m_Avatar == null
+                            || anim.m_Avatar.IsNull)
+                        {
+                            continue;
+                        }
+
+                        var avatarItem = BuildReferenceItemFromPPtr(
+                            anim.assetsFile,
+                            anim.m_Avatar.m_FileID,
+                            anim.m_Avatar.m_PathID,
+                            "Target Avatar (via Controller)",
+                            AssetReferenceDirection.References,
+                            ClassIDType.Avatar,
+                            projectIndex);
+                        if (avatarItem != null)
+                        {
+                            referencesOut(avatarItem);
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+
         private static void CollectIncomingReferencesFromLoadedFiles(
             IReadOnlyList<SerializedFile> loadedFiles,
             string targetUniqueId,
@@ -398,7 +1221,8 @@ namespace AssetStudio.Modding
             var meshTarget = targetObj as Mesh;
             var avatarTarget = targetObj as Avatar;
             var clipTarget = targetObj as AnimationClip;
-            var referencingControllerIds = new HashSet<string>(StringComparer.Ordinal);
+            var referencingControllerIds = clipTarget != null ? new HashSet<string>(StringComparer.Ordinal) : null;
+            var animatorCandidates = clipTarget != null ? new List<Animator>() : null;
 
             for (var f = 0; f < loadedFiles.Count; f++)
             {
@@ -424,12 +1248,14 @@ namespace AssetStudio.Modding
                         continue;
                     }
 
-                    var candidateUniqueId = candidate.assetsFile != null
-                        ? AssetHandle.BuildUniqueID(candidate.assetsFile, candidate.m_PathID)
-                        : $"runtime:{candidate.type}:{candidate.m_PathID.ToString(CultureInfo.InvariantCulture)}";
-                    if (string.Equals(candidateUniqueId, targetUniqueId, StringComparison.Ordinal))
+                    if (animatorCandidates != null
+                        && candidate is Animator clipAnimator
+                        && clipAnimator.m_Controller != null
+                        && !clipAnimator.m_Controller.IsNull
+                        && clipAnimator.m_Avatar != null
+                        && !clipAnimator.m_Avatar.IsNull)
                     {
-                        continue;
+                        animatorCandidates.Add(clipAnimator);
                     }
 
                     bool MatchesPPtr<T>(PPtr<T>? pptr) where T : AssetStudio.Object
@@ -448,7 +1274,7 @@ namespace AssetStudio.Modding
                         var item = BuildReferenceItemFromObject(source, relation, AssetReferenceDirection.ReferencedBy);
                         if (!string.Equals(item.AssetUniqueId, targetUniqueId, StringComparison.Ordinal))
                         {
-                            if (clipTarget != null && item.AssetType is ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController)
+                            if (referencingControllerIds != null && item.AssetType is ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController)
                                 referencingControllerIds.Add(item.AssetUniqueId);
                             referencedByOut(item);
                         }
@@ -805,44 +1631,76 @@ namespace AssetStudio.Modding
                 }
             }
 
-            // Eager enrichment: if target is an AnimationClip, also discover Avatars via AnimatorController -> Animator in loaded files.
-            if (clipTarget != null && loadedFiles.Count > 0)
+            // Single-pass enrichment: resolve target Avatars from Animator candidates gathered during the scan above.
+            if (referencingControllerIds != null && referencingControllerIds.Count > 0 && animatorCandidates != null)
             {
-                if (referencingControllerIds.Count > 0)
+                for (var i = 0; i < animatorCandidates.Count; i++)
                 {
-                    for (var f = 0; f < loadedFiles.Count; f++)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var anim = animatorCandidates[i];
+                    if (anim.m_Controller.TryGetAssetsFile(out var controllerFile)
+                        && referencingControllerIds.Contains(AssetHandle.BuildUniqueID(controllerFile, anim.m_Controller.m_PathID)))
                     {
-                        var file = loadedFiles[f];
-                        if (file == null) continue;
-                        var objs = file.SnapshotObjects();
-
-                        for (var i = 0; i < objs.Length; i++)
+                        var avatarItem = BuildReferenceItemFromPPtr(
+                            anim.assetsFile,
+                            anim.m_Avatar.m_FileID,
+                            anim.m_Avatar.m_PathID,
+                            "Target Avatar (via Controller)",
+                            AssetReferenceDirection.References,
+                            ClassIDType.Avatar,
+                            projectIndex);
+                        if (avatarItem != null)
                         {
-                            if (objs[i] is Animator anim
-                                && anim.m_Controller != null
-                                && !anim.m_Controller.IsNull
-                                && anim.m_Controller.TryGetAssetsFile(out var controllerFile)
-                                && referencingControllerIds.Contains(AssetHandle.BuildUniqueID(controllerFile, anim.m_Controller.m_PathID)))
-                            {
-                                if (anim.m_Avatar != null && !anim.m_Avatar.IsNull)
-                                {
-                                    var avatarItem = BuildReferenceItemFromPPtr(
-                                        anim.assetsFile,
-                                        anim.m_Avatar.m_FileID,
-                                        anim.m_Avatar.m_PathID,
-                                        "Target Avatar (via Controller)",
-                                        AssetReferenceDirection.References,
-                                        ClassIDType.Avatar,
-                                        projectIndex);
-                                    if (avatarItem != null)
-                                    {
-                                        referencesOut(avatarItem);
-                                    }
-                                }
-                            }
+                            referencesOut(avatarItem);
                         }
                     }
                 }
+            }
+        }
+
+        private sealed class PrefixNode
+        {
+            public readonly PrefixNode? Parent;
+            public readonly string Key;
+            public readonly int ArrayIndex;
+
+            public PrefixNode(PrefixNode? parent, string key, int arrayIndex = -1)
+            {
+                Parent = parent;
+                Key = key;
+                ArrayIndex = arrayIndex;
+            }
+
+            public string Format()
+            {
+                var chain = new List<PrefixNode>(8);
+                for (var current = this; current != null; current = current.Parent)
+                {
+                    chain.Add(current);
+                }
+
+                var sb = new System.Text.StringBuilder(chain.Count * 16);
+                for (var i = chain.Count - 1; i >= 0; i--)
+                {
+                    var node = chain[i];
+                    if (node.ArrayIndex >= 0)
+                    {
+                        sb.Append('[');
+                        sb.Append(node.ArrayIndex.ToString(CultureInfo.InvariantCulture));
+                        sb.Append(']');
+                    }
+                    else
+                    {
+                        if (sb.Length > 0)
+                        {
+                            sb.Append('.');
+                        }
+
+                        sb.Append(node.Key);
+                    }
+                }
+
+                return sb.ToString();
             }
         }
 
@@ -855,72 +1713,74 @@ namespace AssetStudio.Modding
             Action<AssetReferenceItem> referencesOut,
             CancellationToken cancellationToken)
         {
-            System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-            cancellationToken.ThrowIfCancellationRequested();
+            var rootPrefix = string.IsNullOrEmpty(prefix) ? null : new PrefixNode(null, prefix);
+            var stack = new Stack<(IDictionary Dict, PrefixNode? Prefix)>();
+            stack.Push((dict, rootPrefix));
 
-            if (TryReadPPtrFields(dict, out var fileId, out var pathId))
+            while (stack.Count > 0)
             {
-                if (pathId != 0)
+                cancellationToken.ThrowIfCancellationRequested();
+                var (currentDict, currentPrefix) = stack.Pop();
+
+                if (TryReadPPtrFields(currentDict, out var fileId, out var pathId))
                 {
-                    var label = string.IsNullOrWhiteSpace(prefix) ? "PPtr" : $"PPtr ({prefix})";
-                    var item = BuildReferenceItemFromPPtr(
-                        sourceFile,
-                        fileId,
-                        pathId,
-                        label,
-                        AssetReferenceDirection.References,
-                        ClassIDType.UnknownType,
-                        projectIndex);
-                    if (item != null && !string.Equals(item.AssetUniqueId, selfUniqueId, StringComparison.Ordinal))
+                    if (pathId != 0)
                     {
-                        referencesOut(item);
+                        var formatted = currentPrefix?.Format();
+                        var label = string.IsNullOrWhiteSpace(formatted) ? "PPtr" : $"PPtr ({formatted})";
+                        var item = BuildReferenceItemFromPPtr(
+                            sourceFile,
+                            fileId,
+                            pathId,
+                            label,
+                            AssetReferenceDirection.References,
+                            ClassIDType.UnknownType,
+                            projectIndex,
+                            AssetReferenceEvidenceKind.TypeTree);
+                        if (item != null && !string.Equals(item.AssetUniqueId, selfUniqueId, StringComparison.Ordinal))
+                        {
+                            referencesOut(item);
+                        }
                     }
-                }
 
-                return;
-            }
-
-            foreach (DictionaryEntry entry in dict)
-            {
-                var key = entry.Key?.ToString() ?? string.Empty;
-                if (key is "m_Script" or "m_GameObject")
-                {
                     continue;
                 }
 
-                var nextPrefix = string.IsNullOrEmpty(prefix) ? key : $"{prefix}.{key}";
-                var value = entry.Value;
-                if (value is IDictionary childDict)
+                var children = new List<(IDictionary Dict, PrefixNode? Prefix)>();
+                foreach (DictionaryEntry entry in currentDict)
                 {
-                    ExtractGenericPPtrsFromDictionary(
-                        childDict,
-                        nextPrefix,
-                        sourceFile,
-                        selfUniqueId,
-                        projectIndex,
-                        referencesOut,
-                        cancellationToken);
-                }
-                else if (value is IEnumerable enumerable and not string)
-                {
-                    var elemIdx = 0;
-                    foreach (var elem in enumerable)
+                    var key = entry.Key?.ToString() ?? string.Empty;
+                    if (key is "m_Script" or "m_GameObject")
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (elem is IDictionary elemDict)
-                        {
-                            ExtractGenericPPtrsFromDictionary(
-                                elemDict,
-                                $"{nextPrefix}[{elemIdx.ToString(CultureInfo.InvariantCulture)}]",
-                                sourceFile,
-                                selfUniqueId,
-                                projectIndex,
-                                referencesOut,
-                                cancellationToken);
-                        }
-
-                        elemIdx++;
+                        continue;
                     }
+
+                    var value = entry.Value;
+                    if (value is IDictionary childDict)
+                    {
+                        children.Add((childDict, new PrefixNode(currentPrefix, key)));
+                    }
+                    else if (value is IEnumerable enumerable and not string)
+                    {
+                        PrefixNode? keyNode = null;
+                        var elemIdx = 0;
+                        foreach (var elem in enumerable)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (elem is IDictionary elemDict)
+                            {
+                                keyNode ??= new PrefixNode(currentPrefix, key);
+                                children.Add((elemDict, new PrefixNode(keyNode, string.Empty, elemIdx)));
+                            }
+
+                            elemIdx++;
+                        }
+                    }
+                }
+
+                for (var c = children.Count - 1; c >= 0; c--)
+                {
+                    stack.Push(children[c]);
                 }
             }
         }
@@ -941,21 +1801,39 @@ namespace AssetStudio.Modding
 
             var rawFile = dict["m_FileID"];
             var rawPath = dict["m_PathID"];
-            fileId = rawFile switch
+            switch (rawFile)
             {
-                int i => i,
-                long l => (int)l,
-                uint ui => unchecked((int)ui),
-                _ => 0
-            };
-            pathId = rawPath switch
+                case int i:
+                    fileId = i;
+                    break;
+                case long l when l >= int.MinValue && l <= int.MaxValue:
+                    fileId = (int)l;
+                    break;
+                case uint ui when ui <= int.MaxValue:
+                    fileId = (int)ui;
+                    break;
+                default:
+                    return false;
+            }
+
+            switch (rawPath)
             {
-                long l => l,
-                int i => i,
-                uint ui => ui,
-                ulong ul => unchecked((long)ul),
-                _ => 0L
-            };
+                case long l:
+                    pathId = l;
+                    break;
+                case int i:
+                    pathId = i;
+                    break;
+                case uint ui:
+                    pathId = ui;
+                    break;
+                case ulong ul when ul <= long.MaxValue:
+                    pathId = (long)ul;
+                    break;
+                default:
+                    return false;
+            }
+
             return true;
         }
 
@@ -966,7 +1844,8 @@ namespace AssetStudio.Modding
             string relation,
             AssetReferenceDirection direction,
             ClassIDType fallbackType,
-            ProjectIndex? projectIndex)
+            ProjectIndex? projectIndex,
+            AssetReferenceEvidenceKind? evidenceOverride = null)
         {
             if (pathId == 0)
             {
@@ -975,6 +1854,7 @@ namespace AssetStudio.Modding
 
             SerializedFile? targetFile = null;
             string serializedFileName = string.Empty;
+            var hasExternalEntry = false;
             if (sourceFile != null)
             {
                 var pointer = new PPtr<AssetStudio.Object>(fileId, pathId, sourceFile);
@@ -983,11 +1863,16 @@ namespace AssetStudio.Modding
                     serializedFileName = targetFile.fileName;
                     if (targetFile.TryGetObject(pathId, out var loadedObj) && loadedObj != null)
                     {
-                        return BuildReferenceItemFromObject(loadedObj, relation, direction);
+                        return BuildReferenceItemFromObject(
+                            loadedObj,
+                            relation,
+                            direction,
+                            evidenceOverride ?? AssetReferenceEvidenceKind.DirectPPtr);
                     }
                 }
                 else if (fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
                 {
+                    hasExternalEntry = true;
                     var ext = sourceFile.m_Externals[fileId - 1];
                     serializedFileName = NormalizeExternalFileName(ext?.fileName, ext?.pathName);
                 }
@@ -1006,15 +1891,29 @@ namespace AssetStudio.Modding
                     Relation = relation,
                     PathId = handle.PathID,
                     SerializedFileName = handle.SerializedFileName ?? serializedFileName,
-                    Direction = direction
+                    Direction = direction,
+                    EvidenceKind = evidenceOverride ?? AssetReferenceEvidenceKind.DirectPPtr,
+                    ResolutionStatus = AssetReferenceResolutionStatus.Resolved,
+                    IsResolved = true,
+                    Confidence = 1.0f
                 };
             }
 
             var resolvedType = fallbackType;
-            if (targetFile != null && targetFile.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+            var foundInObjectInfo = false;
+            if (targetFile != null && targetFile.ObjectInfoDic != null && targetFile.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
             {
                 resolvedType = (ClassIDType)objInfo.classID;
+                foundInObjectInfo = true;
             }
+
+            var isResolved = foundInObjectInfo;
+            var evidence = evidenceOverride ?? (hasExternalEntry
+                ? AssetReferenceEvidenceKind.ExternalFile
+                : (targetFile != null ? AssetReferenceEvidenceKind.DirectPPtr : AssetReferenceEvidenceKind.Unknown));
+            var status = isResolved
+                ? AssetReferenceResolutionStatus.Resolved
+                : AssetReferenceResolutionStatus.Missing;
 
             var typeName = resolvedType != ClassIDType.UnknownType
                 ? AssetItem.GetCachedTypeString(resolvedType)
@@ -1028,14 +1927,19 @@ namespace AssetStudio.Modding
                 Relation = relation,
                 PathId = pathId,
                 SerializedFileName = serializedFileName,
-                Direction = direction
+                Direction = direction,
+                EvidenceKind = evidence,
+                ResolutionStatus = status,
+                IsResolved = isResolved,
+                Confidence = isResolved ? 1.0f : 0.0f
             };
         }
 
         private static AssetReferenceItem BuildReferenceItemFromObject(
             AssetStudio.Object obj,
             string relation,
-            AssetReferenceDirection direction)
+            AssetReferenceDirection direction,
+            AssetReferenceEvidenceKind evidenceKind = AssetReferenceEvidenceKind.DirectPPtr)
         {
             var uniqueId = obj.assetsFile != null
                 ? AssetHandle.BuildUniqueID(obj.assetsFile, obj.m_PathID)
@@ -1050,7 +1954,11 @@ namespace AssetStudio.Modding
                 Relation = relation,
                 PathId = obj.m_PathID,
                 SerializedFileName = obj.assetsFile?.fileName ?? string.Empty,
-                Direction = direction
+                Direction = direction,
+                EvidenceKind = evidenceKind,
+                ResolutionStatus = AssetReferenceResolutionStatus.Resolved,
+                IsResolved = true,
+                Confidence = 1.0f
             };
         }
 
@@ -1127,8 +2035,9 @@ namespace AssetStudio.Modding
             }
 
             // Group identical targets so e.g. a Material using a Texture in both _MainTex and _EmissionMap
-            // appears once with merged relation "_MainTex, _EmissionMap".
-            var mergedByKey = new Dictionary<string, (AssetReferenceItem Best, List<string> Relations)>(StringComparer.Ordinal);
+            // appears once with merged relation "_MainTex, _EmissionMap", while taking the entire
+            // classification tuple atomically from the single highest-ranked link.
+            var mergedByKey = new Dictionary<string, (AssetReferenceItem Best, AssetReferenceItem ClassificationWinner, long ClassificationRank, List<string> Relations)>(StringComparer.Ordinal);
 
             foreach (var item in items)
             {
@@ -1146,6 +2055,11 @@ namespace AssetStudio.Modding
                 var key = !string.IsNullOrWhiteSpace(item.AssetUniqueId)
                     ? item.AssetUniqueId
                     : $"{item.SerializedFileName}#{item.PathId.ToString(CultureInfo.InvariantCulture)}";
+                var rank = AssetReferenceBrowser.ComputeLinkRankKey(
+                    item.EvidenceKind,
+                    item.ResolutionStatus,
+                    item.IsResolved,
+                    item.Confidence);
 
                 if (!mergedByKey.TryGetValue(key, out var entry))
                 {
@@ -1154,7 +2068,7 @@ namespace AssetStudio.Modding
                     {
                         relations.Add(item.Relation);
                     }
-                    mergedByKey[key] = (item, relations);
+                    mergedByKey[key] = (item, item, rank, relations);
                 }
                 else
                 {
@@ -1167,13 +2081,21 @@ namespace AssetStudio.Modding
                         best = item;
                     }
 
+                    var winner = entry.ClassificationWinner;
+                    var winnerRank = entry.ClassificationRank;
+                    if (rank < winnerRank)
+                    {
+                        winner = item;
+                        winnerRank = rank;
+                    }
+
                     if (!string.IsNullOrWhiteSpace(item.Relation)
                         && !entry.Relations.Contains(item.Relation, StringComparer.OrdinalIgnoreCase))
                     {
                         entry.Relations.Add(item.Relation);
                     }
 
-                    mergedByKey[key] = (best, entry.Relations);
+                    mergedByKey[key] = (best, winner, winnerRank, entry.Relations);
                 }
             }
 
@@ -1181,6 +2103,7 @@ namespace AssetStudio.Modding
             foreach (var entry in mergedByKey.Values)
             {
                 var best = entry.Best;
+                var winner = entry.ClassificationWinner;
                 var relation = entry.Relations.Count > 0 ? string.Join(", ", entry.Relations) : best.Relation;
                 result.Add(new AssetReferenceItem
                 {
@@ -1193,7 +2116,11 @@ namespace AssetStudio.Modding
                     Relation = relation,
                     PathId = best.PathId,
                     SerializedFileName = best.SerializedFileName,
-                    Direction = best.Direction
+                    Direction = best.Direction,
+                    EvidenceKind = winner.EvidenceKind,
+                    ResolutionStatus = winner.ResolutionStatus,
+                    IsResolved = winner.IsResolved,
+                    Confidence = winner.Confidence
                 });
             }
 

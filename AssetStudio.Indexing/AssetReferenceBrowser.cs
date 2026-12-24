@@ -113,12 +113,18 @@ public sealed class AssetReferenceBrowser : IDisposable
                 DROP TABLE IF EXISTS temp.Neighbors;
                 CREATE TEMP TABLE Links (
                     Direction INTEGER NOT NULL, Id TEXT NOT NULL, Relation TEXT NOT NULL,
+                    EvidenceKind INTEGER NOT NULL DEFAULT 0, ResolutionStatus INTEGER NOT NULL DEFAULT 0,
+                    IsResolved INTEGER NOT NULL DEFAULT 1, Confidence REAL NOT NULL DEFAULT 1.0,
+                    RankKey INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (Direction, Id, Relation)
                 ) WITHOUT ROWID;
                 CREATE TEMP TABLE Neighbors (
                     Direction INTEGER NOT NULL, Id TEXT NOT NULL, Name TEXT NOT NULL,
                     Kind INTEGER NOT NULL, PathId INTEGER NOT NULL, FileName TEXT NOT NULL,
-                    Relation TEXT NOT NULL, PRIMARY KEY (Direction, Id)
+                    Relation TEXT NOT NULL,
+                    EvidenceKind INTEGER NOT NULL DEFAULT 0, ResolutionStatus INTEGER NOT NULL DEFAULT 0,
+                    IsResolved INTEGER NOT NULL DEFAULT 1, Confidence REAL NOT NULL DEFAULT 1.0,
+                    PRIMARY KEY (Direction, Id)
                 ) WITHOUT ROWID;
                 """
             : """
@@ -126,12 +132,18 @@ public sealed class AssetReferenceBrowser : IDisposable
                 PRAGMA temp.cache_size = -2048;
                 CREATE TEMP TABLE Links (
                     Direction INTEGER NOT NULL, Id TEXT NOT NULL, Relation TEXT NOT NULL,
+                    EvidenceKind INTEGER NOT NULL DEFAULT 0, ResolutionStatus INTEGER NOT NULL DEFAULT 0,
+                    IsResolved INTEGER NOT NULL DEFAULT 1, Confidence REAL NOT NULL DEFAULT 1.0,
+                    RankKey INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (Direction, Id, Relation)
                 ) WITHOUT ROWID;
                 CREATE TEMP TABLE Neighbors (
                     Direction INTEGER NOT NULL, Id TEXT NOT NULL, Name TEXT NOT NULL,
                     Kind INTEGER NOT NULL, PathId INTEGER NOT NULL, FileName TEXT NOT NULL,
-                    Relation TEXT NOT NULL, PRIMARY KEY (Direction, Id)
+                    Relation TEXT NOT NULL,
+                    EvidenceKind INTEGER NOT NULL DEFAULT 0, ResolutionStatus INTEGER NOT NULL DEFAULT 0,
+                    IsResolved INTEGER NOT NULL DEFAULT 1, Confidence REAL NOT NULL DEFAULT 1.0,
+                    PRIMARY KEY (Direction, Id)
                 ) WITHOUT ROWID;
                 """;
         cmd.ExecuteNonQuery();
@@ -141,6 +153,62 @@ public sealed class AssetReferenceBrowser : IDisposable
     }
 
     internal SqliteConnection Connection => _connection;
+
+    private const string NeighborSelectColumns =
+        "SELECT Id, Name, Kind, PathId, FileName, Relation, EvidenceKind, ResolutionStatus, IsResolved, Confidence";
+
+    internal static string BuildLinkRankSql(
+        string evidenceExpr,
+        string statusExpr,
+        string resolvedExpr,
+        string confidenceExpr)
+    {
+        return $"(CASE " +
+               $"WHEN ({resolvedExpr})<>0 AND ({statusExpr})=0 AND ({evidenceExpr}) IN (1,2,3,4) THEN 0 " +
+               $"WHEN ({resolvedExpr})<>0 AND ({statusExpr})=0 AND ({evidenceExpr})=6 THEN 1000000000000 " +
+               $"WHEN ({resolvedExpr})<>0 AND ({statusExpr})=0 AND ({evidenceExpr})=5 THEN 2000000000000 " +
+               $"WHEN ({resolvedExpr})<>0 AND ({statusExpr})=0 THEN 3000000000000 " +
+               $"ELSE 4000000000000 END) + " +
+               $"(10000 - MIN(10000, MAX(0, CAST(ROUND(({confidenceExpr}) * 10000.0) AS INTEGER)))) * 1000000 + " +
+               $"(CASE ({evidenceExpr}) WHEN 1 THEN 0 WHEN 2 THEN 1 WHEN 3 THEN 2 WHEN 4 THEN 3 WHEN 6 THEN 4 WHEN 5 THEN 5 ELSE 6 END) * 1000 + " +
+               $"({statusExpr}) * 10 + " +
+               $"(CASE WHEN ({resolvedExpr})<>0 THEN 0 ELSE 1 END)";
+    }
+
+    internal static long ComputeLinkRankKey(
+        AssetReferenceEvidenceKind evidenceKind,
+        AssetReferenceResolutionStatus resolutionStatus,
+        bool isResolved,
+        float confidence)
+    {
+        var ev = (int)evidenceKind;
+        var st = (int)resolutionStatus;
+        long tier = (isResolved && st == 0)
+            ? ev switch
+            {
+                1 or 2 or 3 or 4 => 0L,
+                6 => 1_000_000_000_000L,
+                5 => 2_000_000_000_000L,
+                _ => 3_000_000_000_000L
+            }
+            : 4_000_000_000_000L;
+
+        long clamped = !float.IsFinite(confidence)
+            ? (float.IsPositiveInfinity(confidence) ? 10000L : 0L)
+            : (long)Math.Clamp(Math.Round((double)confidence * 10000.0), 0.0, 10000.0);
+        long evRank = ev switch
+        {
+            1 => 0L,
+            2 => 1L,
+            3 => 2L,
+            4 => 3L,
+            6 => 4L,
+            5 => 5L,
+            _ => 6L
+        };
+
+        return tier + ((10000L - clamped) * 1_000_000L) + (evRank * 1_000L) + (st * 10L) + (isResolved ? 0L : 1L);
+    }
 
     /// <summary>Unindexed files are ingested one relation at a time, without a project-sized list.</summary>
     public static AssetReferenceBrowser FromLoadedAssets(
@@ -154,12 +222,34 @@ public sealed class AssetReferenceBrowser : IDisposable
             using var cmd = browser.Connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT OR IGNORE INTO temp.Links VALUES ($dir,$id,$relation);
-                INSERT OR IGNORE INTO temp.Neighbors VALUES ($dir,$id,$name,$kind,$path,$file,'');
+                CREATE TEMP TABLE LoadedMeta (
+                    Direction INTEGER NOT NULL, Id TEXT NOT NULL, Name TEXT NOT NULL,
+                    Kind INTEGER NOT NULL, PathId INTEGER NOT NULL, FileName TEXT NOT NULL,
+                    PRIMARY KEY (Direction, Id)
+                ) WITHOUT ROWID;
+                """;
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = """
+                INSERT INTO temp.Links
+                    (Direction, Id, Relation, EvidenceKind, ResolutionStatus, IsResolved, Confidence, RankKey)
+                    VALUES ($dir,$id,$relation,$ev,$status,$resolved,$conf,$rank)
+                ON CONFLICT(Direction, Id, Relation) DO UPDATE SET
+                    EvidenceKind = excluded.EvidenceKind,
+                    ResolutionStatus = excluded.ResolutionStatus,
+                    IsResolved = excluded.IsResolved,
+                    Confidence = excluded.Confidence,
+                    RankKey = excluded.RankKey
+                WHERE excluded.RankKey < Links.RankKey;
+                INSERT OR IGNORE INTO temp.LoadedMeta VALUES ($dir,$id,$name,$kind,$path,$file);
                 """;
             var dir = cmd.Parameters.Add("$dir", SqliteType.Integer);
             var id = cmd.Parameters.Add("$id", SqliteType.Text);
             var rel = cmd.Parameters.Add("$relation", SqliteType.Text);
+            var ev = cmd.Parameters.Add("$ev", SqliteType.Integer);
+            var status = cmd.Parameters.Add("$status", SqliteType.Integer);
+            var resolved = cmd.Parameters.Add("$resolved", SqliteType.Integer);
+            var conf = cmd.Parameters.Add("$conf", SqliteType.Real);
+            var rank = cmd.Parameters.Add("$rank", SqliteType.Integer);
             var name = cmd.Parameters.Add("$name", SqliteType.Text);
             var kind = cmd.Parameters.Add("$kind", SqliteType.Integer);
             var path = cmd.Parameters.Add("$path", SqliteType.Integer);
@@ -173,6 +263,11 @@ public sealed class AssetReferenceBrowser : IDisposable
                 dir.Value = (int)item.Direction;
                 id.Value = item.AssetUniqueId;
                 rel.Value = item.Relation;
+                ev.Value = (int)item.EvidenceKind;
+                status.Value = (int)item.ResolutionStatus;
+                resolved.Value = item.IsResolved ? 1 : 0;
+                conf.Value = (double)item.Confidence;
+                rank.Value = ComputeLinkRankKey(item.EvidenceKind, item.ResolutionStatus, item.IsResolved, item.Confidence);
                 name.Value = item.Name;
                 kind.Value = (int)item.AssetType;
                 path.Value = item.PathId;
@@ -182,9 +277,24 @@ public sealed class AssetReferenceBrowser : IDisposable
             using var merge = browser.Connection.CreateCommand();
             merge.Transaction = tx;
             merge.CommandText = """
-                UPDATE temp.Neighbors AS n SET Relation = (
-                    SELECT group_concat(Relation, ', ') FROM temp.Links
-                    WHERE Direction = n.Direction AND Id = n.Id);
+                WITH Grouped AS (
+                    SELECT Direction, Id, IFNULL(group_concat(Relation, ', '), '') AS Relation
+                    FROM temp.Links
+                    GROUP BY Direction, Id
+                ),
+                Ranked AS (
+                    SELECT Direction, Id, EvidenceKind, ResolutionStatus, IsResolved, Confidence,
+                           ROW_NUMBER() OVER (PARTITION BY Direction, Id ORDER BY RankKey ASC, Relation ASC) AS rn
+                    FROM temp.Links
+                )
+                INSERT INTO temp.Neighbors
+                SELECT g.Direction, g.Id, IFNULL(m.Name,''), IFNULL(m.Kind,0), IFNULL(m.PathId,0),
+                       IFNULL(m.FileName,''), g.Relation,
+                       r.EvidenceKind, r.ResolutionStatus, r.IsResolved, r.Confidence
+                FROM Grouped g
+                INNER JOIN Ranked r ON r.Direction = g.Direction AND r.Id = g.Id AND r.rn = 1
+                LEFT JOIN temp.LoadedMeta m ON m.Direction = g.Direction AND m.Id = g.Id;
+                DROP TABLE temp.LoadedMeta;
                 """;
             merge.ExecuteNonQuery();
             browser.Finish(tx, token);
@@ -392,7 +502,7 @@ public sealed class AssetReferenceBrowser : IDisposable
 
         if (offset == 0)
         {
-            cmd.CommandText = "SELECT Id, Name, Kind, PathId, FileName, Relation" + from +
+            cmd.CommandText = NeighborSelectColumns + from +
                 " ORDER BY Id COLLATE BINARY ASC LIMIT $size";
         }
         else if (state.LastOffset >= 0
@@ -401,7 +511,7 @@ public sealed class AssetReferenceBrowser : IDisposable
                  && offset == state.LastOffset + PageSize)
         {
             cmd.Parameters.Add("$cursorId", SqliteType.Text).Value = state.LastLastId;
-            cmd.CommandText = "SELECT Id, Name, Kind, PathId, FileName, Relation" + from +
+            cmd.CommandText = NeighborSelectColumns + from +
                 " AND Id > $cursorId ORDER BY Id COLLATE BINARY ASC LIMIT $size";
         }
         else if (state.LastOffset >= PageSize
@@ -410,7 +520,7 @@ public sealed class AssetReferenceBrowser : IDisposable
         {
             reverseOrder = true;
             cmd.Parameters.Add("$cursorId", SqliteType.Text).Value = state.LastFirstId;
-            cmd.CommandText = "SELECT Id, Name, Kind, PathId, FileName, Relation" + from +
+            cmd.CommandText = NeighborSelectColumns + from +
                 " AND Id < $cursorId ORDER BY Id COLLATE BINARY DESC LIMIT $size";
         }
         else if (state.LastOffset == offset
@@ -418,13 +528,13 @@ public sealed class AssetReferenceBrowser : IDisposable
                  && state.LastItemCount > 0)
         {
             cmd.Parameters.Add("$cursorId", SqliteType.Text).Value = state.LastFirstId;
-            cmd.CommandText = "SELECT Id, Name, Kind, PathId, FileName, Relation" + from +
+            cmd.CommandText = NeighborSelectColumns + from +
                 " AND Id >= $cursorId ORDER BY Id COLLATE BINARY ASC LIMIT $size";
         }
         else
         {
             cmd.Parameters.Add("$offset", SqliteType.Integer).Value = offset;
-            cmd.CommandText = "SELECT Id, Name, Kind, PathId, FileName, Relation" + from +
+            cmd.CommandText = NeighborSelectColumns + from +
                 " ORDER BY Id COLLATE BINARY ASC LIMIT $size OFFSET $offset";
         }
 
@@ -443,7 +553,11 @@ public sealed class AssetReferenceBrowser : IDisposable
                 TypeName = AssetItem.GetCachedTypeString(type),
                 PathId = reader.GetInt64(3),
                 SerializedFileName = reader.GetString(4),
-                Relation = reader.GetString(5)
+                Relation = reader.GetString(5),
+                EvidenceKind = (AssetReferenceEvidenceKind)reader.GetInt32(6),
+                ResolutionStatus = (AssetReferenceResolutionStatus)reader.GetInt32(7),
+                IsResolved = reader.GetInt32(8) != 0,
+                Confidence = (float)reader.GetDouble(9)
             });
         }
 
