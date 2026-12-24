@@ -1495,7 +1495,7 @@ namespace AssetStudio.Avalonia.Services
                     return new AudioPreviewResult(AudioPreviewResultStatus.Started, string.Empty);
                 }
 
-                return new AudioPreviewResult(AudioPreviewResultStatus.Unsupported, backend.PlaybackFailureMessage);
+                return new AudioPreviewResult(AudioPreviewResultStatus.Failed, backend.PlaybackFailureMessage);
             }
             finally
             {

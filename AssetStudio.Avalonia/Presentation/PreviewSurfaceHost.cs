@@ -656,6 +656,7 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
             case AudioPreviewPayload audioPayload:
                 if (assetItem != null && audioPayload.AudioClip != null && _adapters.PresentAudioClip != null)
                 {
+                    HideAllVisualSurfaces(hideTextureGl: true, hideGlControl: true, clearImageBitmap: true);
                     previewSession.ActivateSurface(PreviewSurfaceKind.Audio, assetItem, title: presentation.Title, metadataSummary: presentation.MetadataSummary, isLoading: false);
                     _adapters.PresentAudioClip(assetItem, audioPayload.AudioClip);
                     deferredToAsyncHost = true;
@@ -667,6 +668,11 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
             case VideoPreviewPayload videoPayload:
                 if (TryPresentVideoPayload(assetItem, videoPayload))
                 {
+                    if (_adapters.GetPreviewLabel?.Invoke() is { } previewLabel)
+                    {
+                        previewLabel.IsVisible = false;
+                    }
+
                     deferredToAsyncHost = true;
                     return true;
                 }
@@ -880,6 +886,7 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
             var ext = string.IsNullOrWhiteSpace(extPayload.PlayableMediaExtension)
                 ? (Path.GetExtension(diskAudioPath) is { Length: > 0 } fileExt ? fileExt : ".wav")
                 : extPayload.PlayableMediaExtension;
+            HideAllVisualSurfaces(hideTextureGl: true, hideGlControl: true, clearImageBitmap: true);
             _adapters.PresentExternalAudioFile(
                 assetItem,
                 presentation.Title,
@@ -906,6 +913,7 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
                     InfoText: inspectionText,
                     StatusText: $"Loaded external middleware audio ({extPayload.FormatDisplayName}, {ext}): {presentation.Title}",
                     SyntheticClip: syntheticClip);
+                HideAllVisualSurfaces(hideTextureGl: true, hideGlControl: true, clearImageBitmap: true);
                 _adapters.PresentEmbeddedAudioPlan(assetItem, plan);
                 return false;
             }
@@ -1365,6 +1373,7 @@ internal sealed class PreviewSurfaceHost : IPreviewSurfaceHost, IDisposable
             && payload.EmbeddedAudioPlan != null
             && _adapters.PresentEmbeddedAudioPlan != null)
         {
+            HideAllVisualSurfaces(hideTextureGl: true, hideGlControl: true, clearImageBitmap: true);
             _adapters.PresentEmbeddedAudioPlan(assetItem, payload.EmbeddedAudioPlan);
             return false;
         }

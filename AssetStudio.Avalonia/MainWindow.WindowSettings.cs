@@ -291,7 +291,7 @@ public partial class MainWindow
                 : string.Empty;
             PreviewLabel.IsVisible = showInfo
                 && !TextPreviewBox.IsVisible
-                && !PreviewSession.HasDialoguePreview
+                && !PreviewSession.HasDialoguePreview && !MediaPlayback.IsAudioActive && !MediaPlayback.IsVideoActive
                 && (ImagePreviewBox == null || !ImagePreviewBox.IsVisible)
                 && (TextureGLPreview == null || !TextureGLPreview.IsVisible)
                 && (GLPreviewControl == null || !GLPreviewControl.IsVisible);

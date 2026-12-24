@@ -143,6 +143,10 @@
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
 
+    <Style Selector="TextBlock.status-label.status-error">
+        <Setter Property="Foreground" Value="{DynamicResource AppWarningAccentBrush}" />
+    </Style>
+
     <Style Selector="TextBlock.mono-counter">
         <Setter Property="Foreground" Value="{DynamicResource SystemControlForegroundBaseHighBrush}" />
         <Setter Property="FontFamily" Value="{StaticResource AppMonoFontFamily}" />

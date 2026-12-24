@@ -14,6 +14,9 @@ namespace AssetStudio.Avalonia
     public class WinMmAudioPlayer : IAudioPlayer, IStreamingPcmAudioPlayer, IDisposable
     {
         private const int MMSYSERR_NOERROR = 0;
+        private const int MMSYSERR_BADDEVICEID = 2;
+        private const int MMSYSERR_NODRIVER = 6;
+        private const int WAVERR_BADFORMAT = 32;
         private const uint CALLBACK_NULL = 0u;
         private const uint CALLBACK_EVENT = 0x00050000u;
         private const uint WAVE_MAPPER = unchecked((uint)-1);
@@ -122,6 +125,9 @@ namespace AssetStudio.Avalonia
             long TotalBytes,
             long StartByte,
             PlaybackStartup Startup);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutGetNumDevs();
 
         [DllImport("winmm.dll")]
         private static extern int waveOutOpen(out IntPtr phwo, uint uDeviceID, ref WaveFormatEx pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
@@ -1187,7 +1193,14 @@ namespace AssetStudio.Avalonia
 
                 if (result != MMSYSERR_NOERROR || handle == IntPtr.Zero)
                 {
-                    var openError = $"WinMM waveOutOpen failed (MMRESULT={result}, {request.Format.SampleRate} Hz, {request.Format.Channels} ch, {request.Format.BitsPerSample}-bit).";
+                    var noOutputDevice = result == MMSYSERR_BADDEVICEID
+                        || result == MMSYSERR_NODRIVER
+                        || waveOutGetNumDevs() == 0;
+                    var openError = noOutputDevice
+                        ? "No active audio output device is connected."
+                        : result == WAVERR_BADFORMAT
+                            ? $"Audio format ({request.Format.SampleRate} Hz, {request.Format.Channels} ch, {request.Format.BitsPerSample}-bit) is not supported by the active audio output device."
+                            : $"Audio output device could not be opened (MMRESULT={result}, {request.Format.SampleRate} Hz, {request.Format.Channels} ch, {request.Format.BitsPerSample}-bit).";
                     Logger.Warning(openError);
                     lock (_lock)
                     {

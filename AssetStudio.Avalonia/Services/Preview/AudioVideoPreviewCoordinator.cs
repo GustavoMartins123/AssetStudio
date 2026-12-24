@@ -452,8 +452,19 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
             if (!result.IsSuccess)
             {
-                _host.MediaPlayback.SetError(result.Message, "Unsupported");
-                _host.StatusStripUpdate(result.Message);
+                var message = result.Message ?? string.Empty;
+                var statusLabel = message.Contains("No active audio output device", StringComparison.OrdinalIgnoreCase)
+                    ? "No audio device"
+                    : message.Contains("not supported by the active audio output device", StringComparison.OrdinalIgnoreCase)
+                        ? "Unsupported"
+                        : result.Status == AudioPreviewResultStatus.Failed
+                            ? "Playback error"
+                            : "Unsupported";
+                _host.MediaPlayback.SetError(message, statusLabel);
+                if (!string.IsNullOrEmpty(message))
+                {
+                    _host.StatusStripUpdate(message);
+                }
                 return;
             }
 
@@ -693,10 +704,13 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 AudioPreviewResultStatus.Unsupported => "Unsupported",
                 _ => "Error"
             };
-            _host.MediaPlayback.SetError(result.Message, statusLabel);
-            if (!string.IsNullOrEmpty(result.Message))
+            var message = result.Status == AudioPreviewResultStatus.Missing
+                ? FormatMissingAudioMessage(audioClip)
+                : result.Message;
+            _host.MediaPlayback.SetError(message, statusLabel);
+            if (!string.IsNullOrEmpty(message))
             {
-                _host.StatusStripUpdate(result.Message);
+                _host.StatusStripUpdate(message);
             }
             return false;
         }
@@ -840,8 +854,24 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         EnsureAudioPlaybackService();
 
         var infoText = AudioPreviewPreparer.FormatAudioClipCompressionInfo(audioClip);
-        _host.MediaPlayback.SelectAudio(audioClip.m_Name, infoText);
+        var durationSeconds = audioClip.m_Length > 0 && float.IsFinite(audioClip.m_Length) ? audioClip.m_Length : 0;
+        _host.MediaPlayback.SelectAudio(audioClip.m_Name, infoText, durationSeconds);
         _host.StatusStripUpdate($"Loaded audio metadata: {audioClip.m_Name}");
+    }
+
+    private static string FormatMissingAudioMessage(AudioClip audioClip)
+    {
+        if (!string.IsNullOrEmpty(audioClip.m_Source))
+        {
+            return $"External audio resource '{audioClip.m_Source}' could not be read or is missing.";
+        }
+
+        if (audioClip.m_Size == 0 && (audioClip.m_AudioData == null || audioClip.m_AudioData.LongSize == 0))
+        {
+            return "AudioClip is empty in the source asset (0 bytes).";
+        }
+
+        return "AudioClip has no binary data.";
     }
 
     private static long ComputeClampedAudioMs(long durationMs, double sliderValue)

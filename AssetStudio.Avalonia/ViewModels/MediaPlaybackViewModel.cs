@@ -60,6 +60,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _isPreparing;
         private bool _isPlaying;
         private bool _isPaused;
+        private bool _isErrorState;
         private bool _canPlay;
         private bool _canPause;
         private bool _canStop;
@@ -218,6 +219,12 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public bool IsErrorState
+        {
+            get => _isErrorState;
+            private set => SetProperty(ref _isErrorState, value);
+        }
+
         /// <summary>Unified Play/Pause toggle caption shared across Audio and Video transports.</summary>
         public string PlayPauseButtonText => _isPlaying ? "Pause" : "Play";
 
@@ -338,9 +345,9 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         /// <summary>Shows an AudioClip's metadata; nothing is decoded yet (status "Ready", state Stopped).</summary>
-        public void SelectAudio(string title, string infoText = "")
+        public void SelectAudio(string title, string infoText = "", double durationSeconds = 0)
         {
-            Dispatch(() => Select(ActiveMediaKind.Audio, title, infoText, MediaPlaybackState.Stopped, isReady: true));
+            Dispatch(() => Select(ActiveMediaKind.Audio, title, infoText, MediaPlaybackState.Stopped, isReady: true, durationSeconds));
         }
 
         /// <summary>Shows a VideoClip's metadata; nothing is extracted yet (status "Ready", state Stopped).</summary>
@@ -709,7 +716,7 @@ namespace AssetStudio.Avalonia.ViewModels
             RecomputeDerived();
         }
 
-        private void Select(ActiveMediaKind kind, string title, string infoText, MediaPlaybackState state, bool isReady)
+        private void Select(ActiveMediaKind kind, string title, string infoText, MediaPlaybackState state, bool isReady, double durationSeconds = 0)
         {
             MediaKind = kind;
             MediaTitle = title ?? string.Empty;
@@ -719,7 +726,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _errorStatusText = "Error";
             _backendCanSeek = false;
             PositionSeconds = 0;
-            DurationSeconds = 0;
+            DurationSeconds = SanitizeSeconds(durationSeconds);
             IsReady = isReady;
             PlaybackState = state;
             RecomputeDerived();
@@ -761,6 +768,7 @@ namespace AssetStudio.Avalonia.ViewModels
             IsPreparing = state == MediaPlaybackState.Preparing;
             IsPlaying = state == MediaPlaybackState.Playing;
             IsPaused = state == MediaPlaybackState.Paused;
+            IsErrorState = state == MediaPlaybackState.Error;
             CanPlay = hasMedia && state is MediaPlaybackState.Stopped or MediaPlaybackState.Paused;
             CanPause = hasMedia && state == MediaPlaybackState.Playing;
             CanStop = hasMedia && state is MediaPlaybackState.Playing or MediaPlaybackState.Paused;

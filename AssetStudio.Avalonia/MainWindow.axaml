@@ -3735,9 +3735,9 @@
 
                         <Border x:Name="VideoClipPanel" Classes="media-card" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsVisible="{Binding MediaPlayback.IsVideoActive}">
                             <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" RowSpacing="12">
-                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
-                                    <TextBlock x:Name="VideoTitleLabel" Classes="media-title" Text="{Binding MediaPlayback.MediaTitle}"/>
-                                    <TextBlock x:Name="VideoStatusLabel" Grid.Column="1" Classes="status-label" Text="{Binding MediaPlayback.StatusText}"/>
+                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBlock x:Name="VideoTitleLabel" Classes="media-title" Text="{Binding MediaPlayback.MediaTitle}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip.Tip="{Binding MediaPlayback.MediaTitle}"/>
+                                    <TextBlock x:Name="VideoStatusLabel" Grid.Column="1" Classes="status-label" Classes.status-error="{Binding MediaPlayback.IsErrorState}" Text="{Binding MediaPlayback.StatusText}"/>
                                 </Grid>
                                 
                                 <StackPanel Grid.Row="1" Spacing="4">
@@ -3777,9 +3777,9 @@
 
                         <Border x:Name="AudioPanel" Classes="media-card" HorizontalAlignment="Stretch" VerticalAlignment="Center" MaxWidth="460" IsVisible="{Binding MediaPlayback.IsAudioActive}">
                             <Grid RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="12">
-                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
-                                    <TextBlock x:Name="AudioTitleLabel" Classes="media-title" Text="{Binding MediaPlayback.MediaTitle}"/>
-                                    <TextBlock x:Name="AudioStatusLabel" Grid.Column="1" Classes="status-label" Text="{Binding MediaPlayback.StatusText}"/>
+                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBlock x:Name="AudioTitleLabel" Classes="media-title" Text="{Binding MediaPlayback.MediaTitle}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip.Tip="{Binding MediaPlayback.MediaTitle}"/>
+                                    <TextBlock x:Name="AudioStatusLabel" Grid.Column="1" Classes="status-label" Classes.status-error="{Binding MediaPlayback.IsErrorState}" Text="{Binding MediaPlayback.StatusText}"/>
                                 </Grid>
                                 
                                 <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
