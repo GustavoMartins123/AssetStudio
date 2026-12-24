@@ -336,6 +336,7 @@ public sealed class ApplicationScope : CompositionScopeBase
     private readonly object _sharedRenderDeviceLock = new();
     private readonly List<ICompositionScope> _childScopes = new();
     private RefCountedSharedResource<RenderDeviceScope>? _sharedRenderDevice;
+    private WeakReference<SharedPreviewDevicePool>? _sharedPreviewDevicePoolRef;
     private long _sharedRenderDeviceGenerationCounter;
 
     public ApplicationScope(
@@ -543,8 +544,14 @@ public sealed class ApplicationScope : CompositionScopeBase
     internal AvaloniaAdaptiveMemoryBridge AdaptiveMemoryBridge { get; }
     public ResourceAccessCoordinator ResourceAccess { get; }
 
+    internal SharedPreviewDevicePool? SharedPreviewDevicePool =>
+        _sharedPreviewDevicePoolRef != null && _sharedPreviewDevicePoolRef.TryGetTarget(out var pool) ? pool : null;
+
     internal void AttachSharedPreviewDevicePool(SharedPreviewDevicePool? sharedDevicePool)
     {
+        _sharedPreviewDevicePoolRef = sharedDevicePool != null
+            ? new WeakReference<SharedPreviewDevicePool>(sharedDevicePool)
+            : null;
         sharedDevicePool?.AttachTelemetryHub(GpuMemoryTelemetryHub);
         AdaptiveMemoryBridge.AttachSharedDevicePool(sharedDevicePool);
     }
@@ -972,6 +979,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         }
     }
 
+    internal ApplicationScope ApplicationScope => _applicationScope;
     public string SessionId => ScopeId;
     public long SessionGenerationId => GenerationId;
     public long SessionGeneration => Interlocked.Read(ref _sessionGeneration);

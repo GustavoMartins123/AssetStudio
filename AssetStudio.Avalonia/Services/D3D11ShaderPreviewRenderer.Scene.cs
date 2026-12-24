@@ -17,6 +17,7 @@ using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
+using AssetStudio.Performance;
 using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -500,6 +501,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 if (_device is OpenGlPreviewDevice) ClearExternalPresentTarget();
                 LastFrameCpuMilliseconds = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
+                var perfHub = PerformanceMetricsHub.Default;
+                if (perfHub.IsDetailedCollectionEnabled)
+                {
+                    double? gpuFrameMs = LastFrameGpuMetrics is { } gpu
+                        ? gpu.DrawMilliseconds + gpu.PostProcessingMilliseconds + gpu.OutputMilliseconds
+                        : null;
+                    perfHub.RecordFrameTime(
+                        backendName: _device.BackendName,
+                        totalMs: LastFrameCpuMilliseconds,
+                        preparationMs: LastFramePreparationMilliseconds,
+                        drawMs: LastFrameDrawMilliseconds,
+                        postProcessingMs: LastFramePostProcessingMilliseconds,
+                        finalCopyMs: LastFrameFinalCopyMilliseconds,
+                        gpuFrameMs: gpuFrameMs);
+                }
             }
         }
 

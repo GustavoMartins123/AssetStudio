@@ -262,6 +262,59 @@ namespace AssetStudio.Avalonia.Services
             return await dialog.ShowDialog<ViewModels.CSharpProjectExportDialogResult?>(owner);
         }
 
+        public Task ShowPerformanceDiagnosticsWindowAsync(ViewModels.PerformanceDiagnosticsViewModel viewModel)
+        {
+            ArgumentNullException.ThrowIfNull(viewModel);
+
+            var window = _compositionRoot != null
+                ? _compositionRoot.CreatePerformanceDiagnosticsWindow(viewModel)
+                : new PerformanceDiagnosticsWindow(viewModel);
+            var owner = GetOwner();
+            if (owner != null && owner.IsVisible)
+            {
+                window.Show(owner);
+            }
+            else
+            {
+                window.Show();
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task OpenPerformanceDiagnosticsAsync(LocalizationService? localization = null, TaskCenterService? taskCenter = null)
+        {
+            var effectiveLocalization = localization ?? _compositionRoot?.Localization ?? new LocalizationService();
+            var sampler = _compositionRoot != null
+                ? _compositionRoot.PerformanceDiagnosticsSampler
+                : new PerformanceDiagnosticsSampler(taskCenter: taskCenter);
+            var ownsSampler = _compositionRoot == null;
+            var uiDispatcher = _compositionRoot?.UiDispatcher;
+            Action<Action> dispatchToUi = uiDispatcher != null
+                ? action =>
+                {
+                    if (uiDispatcher.CheckAccess())
+                    {
+                        action();
+                    }
+                    else
+                    {
+                        uiDispatcher.Post(action, UiDispatchPriority.Normal);
+                    }
+                }
+                : static action => action();
+
+            var viewModel = new ViewModels.PerformanceDiagnosticsViewModel(
+                sampler: sampler,
+                localization: effectiveLocalization,
+                dialogService: this,
+                ownsSampler: ownsSampler,
+                appVersion: AppVersionInfo.FullBuildVersion,
+                dispatchToUi: dispatchToUi);
+
+            return ShowPerformanceDiagnosticsWindowAsync(viewModel);
+        }
+
         public async Task<bool> CopyTextToClipboardAsync(string text)
         {
             var clipboard = GetTopLevel()?.Clipboard;

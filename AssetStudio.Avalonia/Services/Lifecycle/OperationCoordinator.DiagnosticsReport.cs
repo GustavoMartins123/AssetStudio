@@ -12,6 +12,7 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Diagnostics;
 using AssetStudio.Extensions;
+using AssetStudio.Performance;
 using AssetStudio.UseCases;
 
 namespace AssetStudio.Avalonia.Services.Lifecycle;
@@ -22,7 +23,8 @@ public sealed record DiagnosticReportSnapshotContext(
     ISessionLogStore? SessionLogStore,
     UnexpectedErrorViewModel? UnexpectedErrors,
     UnreadableFilesViewModel? UnreadableFiles,
-    string? ProjectRoot);
+    string? ProjectRoot,
+    Func<bool, PerformanceMetricSnapshot>? PerformanceSnapshotProvider = null);
 
 public sealed partial class OperationCoordinator
 {
@@ -140,6 +142,12 @@ public sealed partial class OperationCoordinator
         DiagnosticSanitizationOptions sanitization = DiagnosticSanitizationOptions.CreateDefault(
             projectRootPath: context.ProjectRoot);
 
+        PerformanceRegressionReport? performanceMetrics = PerformanceMetricsHub.Default.IsDetailedCollectionEnabled
+            ? PerformanceReportExporter.CreateReport(
+                CapturePerformanceSnapshotForReport(context),
+                AppVersionInfo.FullBuildVersion)
+            : null;
+
         var input = new DiagnosticReportInput
         {
             AppVersion = AppVersionInfo.FullBuildVersion,
@@ -151,10 +159,78 @@ public sealed partial class OperationCoordinator
             OmittedErrorCount = omittedErrors,
             OperationDiagnostics = operationDiagnostics,
             UnreadableFiles = unreadableEntries,
-            PluginSummaries = pluginSummaries
+            PluginSummaries = pluginSummaries,
+            PerformanceMetrics = performanceMetrics
         };
 
         return DiagnosticReportUseCases.BuildReport(input, sanitization);
+    }
+
+    private PerformanceMetricSnapshot CapturePerformanceSnapshotForReport(DiagnosticReportSnapshotContext context)
+    {
+        if (context.PerformanceSnapshotProvider != null)
+        {
+            return context.PerformanceSnapshotProvider(true);
+        }
+
+        var sessionScope = ProjectSessionScope;
+        var appScope = sessionScope?.ApplicationScope;
+
+        using var sampler = new PerformanceDiagnosticsSampler(
+            sessionsProvider: () => CaptureReportSessionSources(sessionScope, appScope),
+            adaptiveMemoryProvider: appScope != null ? () => appScope.AdaptiveMemory : null,
+            memoryBudgetProvider: appScope != null ? () => appScope.MemoryBudget : null,
+            gpuTelemetryHubProvider: appScope != null ? () => appScope.GpuMemoryTelemetryHub : null,
+            sharedDevicePoolProvider: appScope != null ? () => appScope.SharedPreviewDevicePool : null,
+            pendingThumbnailWritesProvider: appScope != null ? () => appScope.AdaptiveMemoryBridge.GetPendingThumbnailWriteCount() : null,
+            taskCenter: appScope?.TaskCenterService);
+
+        return sampler.CaptureSnapshot(includeOsProbes: true);
+    }
+
+    private static IReadOnlyList<PerformanceSessionMetricsSource> CaptureReportSessionSources(
+        ProjectSessionScope? sessionScope,
+        ApplicationScope? appScope)
+    {
+        if (appScope != null)
+        {
+            var activeSessions = appScope.ActiveSessionRegistry.GetSnapshot();
+            if (activeSessions.Count > 0)
+            {
+                var result = new List<PerformanceSessionMetricsSource>(activeSessions.Count);
+                for (int i = 0; i < activeSessions.Count; i++)
+                {
+                    var session = activeSessions[i];
+                    if (session.IsTearingDownOrDisposed)
+                    {
+                        continue;
+                    }
+
+                    result.Add(new PerformanceSessionMetricsSource(
+                        AssetsManager: session.AssetsManager,
+                        IndexArena: session.ProjectIndex?.Arena,
+                        SqliteIndexCache: session.SqliteIndexCache));
+                }
+
+                if (result.Count > 0)
+                {
+                    return result;
+                }
+            }
+        }
+
+        if (sessionScope != null && !sessionScope.IsTearingDownOrDisposed)
+        {
+            return new[]
+            {
+                new PerformanceSessionMetricsSource(
+                    AssetsManager: sessionScope.AssetsManager,
+                    IndexArena: sessionScope.ProjectIndex?.Arena,
+                    SqliteIndexCache: sessionScope.SqliteIndexCache)
+            };
+        }
+
+        return Array.Empty<PerformanceSessionMetricsSource>();
     }
 
     private static Dictionary<string, string> CollectSafeActiveSettings(WindowOptionsViewModel options, bool lazyLoading)

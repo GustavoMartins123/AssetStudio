@@ -579,6 +579,14 @@
                         <PathIcon Data="{StaticResource icon_debug}" Width="16" Height="16" />
                     </MenuItem.Icon>
                 </MenuItem>
+                <Separator />
+                <MenuItem x:Name="performanceDiagnosticsMenu"
+                          Header="{Binding Localization.MenuPerformanceDiagnostics}"
+                          Command="{Binding OpenPerformanceDiagnosticsCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_debug}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
             </MenuItem>
             <MenuItem x:Name="helpMenu" Header="{Binding Localization.MenuHelp}">
                 <MenuItem x:Name="checkForUpdatesMenuItem" Header="Check for Updates..." Command="{Binding CheckForUpdatesCommand}">
@@ -858,6 +866,13 @@
                                 Margin="0,0,4,0"
                                 Content="{Binding Localization.TaskCenterCopyDiagnosticsLabel}"
                                 Command="{Binding TaskCenter.CopyDiagnosticsCommand}" />
+                        <Button x:Name="TaskCenterPerformanceDiagnosticsButton"
+                                Classes="toolbar-btn"
+                                Height="24"
+                                Margin="0,0,4,0"
+                                Content="{Binding Localization.PerformanceDiagnosticsLabel}"
+                                ToolTip.Tip="{Binding Localization.PerformanceDiagnosticsTooltip}"
+                                Command="{Binding OpenPerformanceDiagnosticsCommand}" />
                         <Button x:Name="TaskCenterCloseButton"
                                 Classes="toolbar-btn"
                                 Height="24"

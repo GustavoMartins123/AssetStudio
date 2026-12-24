@@ -75,6 +75,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? OpenStructuredInspectorAsync { get; set; }
         public Func<Task>? OpenStructuredEditWorkbenchAsync { get; set; }
         public Func<Task>? ExportSanitizedDiagnosticReportAsync { get; set; }
+        public Func<Task>? OpenPerformanceDiagnosticsAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -219,6 +220,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenStructuredInspectorAsync = null;
             OpenStructuredEditWorkbenchAsync = null;
             ExportSanitizedDiagnosticReportAsync = null;
+            OpenPerformanceDiagnosticsAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -541,6 +543,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenStructuredInspectorCommand = new AsyncRelayCommand(ExecuteOpenStructuredInspectorAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             OpenStructuredEditWorkbenchCommand = new AsyncRelayCommand(ExecuteOpenStructuredEditWorkbenchAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ExportSanitizedDiagnosticReportCommand = new AsyncRelayCommand(ExecuteExportSanitizedDiagnosticReportAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenPerformanceDiagnosticsCommand = new AsyncRelayCommand(ExecuteOpenPerformanceDiagnosticsAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -831,6 +834,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand OpenStructuredInspectorCommand { get; }
         public AsyncRelayCommand OpenStructuredEditWorkbenchCommand { get; }
         public AsyncRelayCommand ExportSanitizedDiagnosticReportCommand { get; }
+        public AsyncRelayCommand OpenPerformanceDiagnosticsCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -2251,6 +2255,23 @@ namespace AssetStudio.Avalonia.ViewModels
         private Task ExecuteExportSanitizedDiagnosticReportAsync() =>
             InvokeHandlerOrStatusAsync(CommandHandlers.ExportSanitizedDiagnosticReportAsync, "Ready to export sanitized diagnostic report.");
 
+        private Task ExecuteOpenPerformanceDiagnosticsAsync()
+        {
+            if (_disposed)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (CommandHandlers.OpenPerformanceDiagnosticsAsync != null)
+            {
+                return InvokeHandlerOrStatusAsync(
+                    CommandHandlers.OpenPerformanceDiagnosticsAsync,
+                    LocalizationService.GetString("PerfDiag.ReadyStatus"));
+            }
+
+            return _dialogService.OpenPerformanceDiagnosticsAsync(LocalizationService, TaskCenterService);
+        }
+
         private Task ExecuteOpenFullScene3DPreviewAsync() =>
             InvokeHandlerOrStatusAsync(CommandHandlers.OpenFullScene3DPreviewAsync, "Ready to open Full-Scene 3D Preview (Free Camera + Frustum Culling).");
 
@@ -3342,6 +3363,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenStructuredInspectorCommand.NotifyCanExecuteChanged();
             OpenStructuredEditWorkbenchCommand.NotifyCanExecuteChanged();
             ExportSanitizedDiagnosticReportCommand.NotifyCanExecuteChanged();
+            OpenPerformanceDiagnosticsCommand.NotifyCanExecuteChanged();
             CheckForUpdatesCommand.NotifyCanExecuteChanged();
             ShowAboutDialogCommand.NotifyCanExecuteChanged();
             ToggleTaskCenterCommand.NotifyCanExecuteChanged();

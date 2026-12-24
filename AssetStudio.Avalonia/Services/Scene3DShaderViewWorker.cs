@@ -8,6 +8,7 @@ using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.Shaders.Caching;
 using AssetStudio.Avalonia.Services.Vulkan;
+using AssetStudio.Performance;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -1300,6 +1301,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         bool canceled = false;
         Exception? failure = null;
+        var perfHub = PerformanceMetricsHub.Default;
+        using var perfOpScope = perfHub.IsDetailedCollectionEnabled
+            ? perfHub.BeginOperationScope(PerformanceOperationKind.Preview)
+            : null;
         try
         {
             var renderer = GetOrCreateRenderer();

@@ -15,18 +15,31 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
     private sealed class ThumbnailStoreBinding : IDisposable
     {
         private readonly AvaloniaAdaptiveMemoryBridge _owner;
+        private readonly WeakReference<MultiLevelThumbnailStore> _storeRef;
         private IDisposable? _participantRegistration;
         private readonly Action<MemoryAdaptiveDirectives>? _onDirectivesUpdated;
         private int _disposed;
 
         public ThumbnailStoreBinding(
             AvaloniaAdaptiveMemoryBridge owner,
+            MultiLevelThumbnailStore store,
             IDisposable participantRegistration,
             Action<MemoryAdaptiveDirectives>? onDirectivesUpdated)
         {
             _owner = owner;
+            _storeRef = new WeakReference<MultiLevelThumbnailStore>(store);
             _participantRegistration = participantRegistration;
             _onDirectivesUpdated = onDirectivesUpdated;
+        }
+
+        public int GetPendingDiskWriteCount()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return 0;
+            }
+
+            return _storeRef.TryGetTarget(out var store) ? Math.Max(0, store.PendingDiskWriteCount) : 0;
         }
 
         public void NotifyDirectives(MemoryAdaptiveDirectives directives)
@@ -166,7 +179,7 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         ArgumentNullException.ThrowIfNull(store);
         store.AttachMemoryLedger(_coordinator.Ledger);
         var participantReg = _coordinator.RegisterRecoveryParticipant(store.CreateRecoveryParticipant());
-        var binding = new ThumbnailStoreBinding(this, participantReg, onDirectivesUpdated);
+        var binding = new ThumbnailStoreBinding(this, store, participantReg, onDirectivesUpdated);
         lock (_gate)
         {
             if (_disposed != 0)
@@ -179,6 +192,25 @@ internal sealed class AvaloniaAdaptiveMemoryBridge : IDisposable
         }
 
         return binding;
+    }
+
+    internal int GetPendingThumbnailWriteCount()
+    {
+        ThumbnailStoreBinding[] bindings;
+        lock (_gate)
+        {
+            bindings = _thumbnailStoreBindings.Count == 0
+                ? Array.Empty<ThumbnailStoreBinding>()
+                : _thumbnailStoreBindings.ToArray();
+        }
+
+        int total = 0;
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            total += bindings[i].GetPendingDiskWriteCount();
+        }
+
+        return total;
     }
 
     private void UnregisterThumbnailStoreBinding(ThumbnailStoreBinding binding)

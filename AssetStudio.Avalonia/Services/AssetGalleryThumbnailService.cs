@@ -1191,6 +1191,11 @@ public sealed class MultiLevelThumbnailStore : IDisposable
         get { lock (_gate) { return _diskCache != null; } }
     }
 
+    public int PendingDiskWriteCount
+    {
+        get { lock (_gate) { return _diskCache?.PendingWriteCount ?? 0; } }
+    }
+
     public void AttachDiskCache(PersistentThumbnailCache? diskCache, bool ownsDiskCache = false)
     {
         PersistentThumbnailCache? previousToDispose = null;

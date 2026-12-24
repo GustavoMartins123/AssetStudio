@@ -129,6 +129,9 @@ internal sealed class ShaderArtifactShareHub : IShaderArtifactShareHub, ICachePa
 
     internal static ShaderArtifactShareHub Default => DefaultLazy.Value;
 
+    internal static ShaderArtifactShareHub? TryGetDefaultIfCreated() =>
+        DefaultLazy.IsValueCreated ? DefaultLazy.Value : null;
+
     internal ShaderArtifactShareHub(
         ShaderDiskCacheOptions? options = null,
         long? spirVTranslationBudgetBytes = null)

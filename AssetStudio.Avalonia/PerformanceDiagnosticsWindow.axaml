@@ -1,0 +1,551 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+        x:Class="AssetStudio.Avalonia.PerformanceDiagnosticsWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:PerformanceDiagnosticsViewModel"
+        Title="{Binding Title}"
+        Icon="/Assets/as.png"
+        Width="980"
+        Height="680"
+        MinWidth="720"
+        MinHeight="480"
+        WindowStartupLocation="CenterOwner"
+        CanResize="True">
+
+    <Grid Margin="16" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="10">
+        <Border Grid.Row="0" Classes="inspector-card">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="{Binding Title}"
+                                   FontSize="17"
+                                   FontWeight="SemiBold" />
+                        <Border Classes="badge-chip">
+                            <TextBlock Text="{Binding DetailedStateBadge}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold" />
+                        </Border>
+                    </StackPanel>
+                    <TextBlock Text="{Binding Subtitle}"
+                               Opacity="0.78"
+                               FontSize="12" />
+                </StackPanel>
+
+                <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ToggleButton x:Name="DetailedCollectionToggle"
+                                  Classes="toolbar-btn"
+                                  Margin="0,0,6,0"
+                                  Content="{Binding DetailedToggleLabel}"
+                                  IsChecked="{Binding IsDetailedCollectionEnabled, Mode=TwoWay}" />
+                    <Button x:Name="RefreshSnapshotButton"
+                            Classes="toolbar-btn"
+                            Margin="0,0,6,0"
+                            Content="{Binding RefreshLabel}"
+                            Command="{Binding RefreshCommand}" />
+                    <Button x:Name="ResetCountersButton"
+                            Classes="toolbar-btn"
+                            Margin="0,0,6,0"
+                            Content="{Binding ResetCountersLabel}"
+                            Command="{Binding ResetCountersCommand}" />
+                    <Button x:Name="CopySummaryButton"
+                            Classes="toolbar-btn"
+                            Margin="0,0,6,0"
+                            Content="{Binding CopySummaryLabel}"
+                            Command="{Binding CopySummaryCommand}" />
+                    <Button x:Name="ExportReportButton"
+                            Classes="toolbar-btn"
+                            Content="{Binding ExportReportLabel}"
+                            Command="{Binding ExportReportCommand}" />
+                </WrapPanel>
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="1"
+                Background="{DynamicResource AppCardBackgroundBrush}"
+                BorderBrush="{DynamicResource AppCardBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,6">
+            <TextBlock Text="{Binding PrivacyNotice}"
+                       FontSize="11.5"
+                       Opacity="0.86"
+                       TextWrapping="Wrap" />
+        </Border>
+
+        <TabControl Grid.Row="2" x:Name="DiagnosticsTabControl">
+            <TabItem Header="{Binding TabOverviewLabel}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="10" Margin="0,8,4,4">
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                            <Border Grid.Column="0" Classes="inspector-card">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding SectionRamLabel}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding RamSummary}" />
+                                    </Grid>
+                                    <ItemsControl ItemsSource="{Binding RamRows}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Column="1" Classes="inspector-card">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding SectionVramLabel}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding VramSummary}" />
+                                    </Grid>
+                                    <ItemsControl ItemsSource="{Binding VramRows}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <ItemsControl ItemsSource="{Binding VramCategoryRows}" IsVisible="{Binding HasVramCategories}" Margin="0,4,0,0">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="8,1,0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="11.5" Opacity="0.72" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding SectionPressureLabel}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding PressureSummary}" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding PressureRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                            <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="{Binding SectionBudgetsLabel}" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding NoEntriesText}" FontSize="11.5" Opacity="0.7" IsVisible="{Binding !HasBudgets}" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" IsVisible="{Binding HasBudgets}">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColCategoryLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColLeasesLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColReservedLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ColRetainedLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="4" Text="{Binding ColPeakLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="5" Text="{Binding ColWaitsLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="6" Text="{Binding ColDeniedLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding BudgetRows}" IsVisible="{Binding HasBudgets}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceBudgetRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding Category}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ActiveLeases}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding ReservedText}" />
+                                                <TextBlock Grid.Column="3" Classes="mono-counter" FontSize="11" Text="{Binding RetainedText}" />
+                                                <TextBlock Grid.Column="4" Classes="mono-counter" FontSize="11" Text="{Binding PeakText}" />
+                                                <TextBlock Grid.Column="5" Classes="mono-counter" FontSize="11" Text="{Binding BackpressureCount}" />
+                                                <TextBlock Grid.Column="6" Classes="mono-counter" FontSize="11" Text="{Binding DeniedCount}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="{Binding TabObjectsResourcesLabel}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="10" Margin="0,8,4,4">
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                            <Border Grid.Column="0" Classes="inspector-card">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding SectionObjectsLabel}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ObjectsSummary}" />
+                                    </Grid>
+                                    <ItemsControl ItemsSource="{Binding ObjectRows}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Column="1" Classes="inspector-card">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding SectionResidentLabel}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ResidentSummary}" />
+                                    </Grid>
+                                    <ItemsControl ItemsSource="{Binding ResidentRows}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Classes="inspector-card" IsVisible="{Binding HasResidentCategories}">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="{Binding SectionResidentBreakdownLabel}" FontWeight="SemiBold" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto" ColumnSpacing="14">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColCategoryLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColResidentLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColPersistedLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding ResidentCategoryRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceResidentCategoryRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto" ColumnSpacing="14" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding Category}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ResidentText}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding PersistedText}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="{Binding TabIoHandlesLabel}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <Grid ColumnDefinitions="*,*" ColumnSpacing="10" Margin="0,8,4,4">
+                        <Border Grid.Column="0" Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding SectionHandlesLabel}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding HandlesSummary}" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding HandleRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                            <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Grid.Column="1" Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding SectionIoLabel}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding IoSummary}" />
+                                </Grid>
+                                <TextBlock Text="{Binding InactiveHint}" FontSize="11" Opacity="0.72" IsVisible="{Binding !IsIoDetailedActive}" />
+                                <ItemsControl ItemsSource="{Binding IoRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                            <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="{Binding TabQueuesOpsLabel}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="10" Margin="0,8,4,4">
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                            <Border Grid.Column="0" Classes="inspector-card">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding SectionQueuesLabel}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding QueuesSummary}" />
+                                    </Grid>
+                                    <ItemsControl ItemsSource="{Binding QueueRows}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Column="1" Classes="inspector-card">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding SectionActiveOpsLabel}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ActiveOpsSummary}" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding NoEntriesText}" FontSize="11.5" Opacity="0.7" IsVisible="{Binding !HasActiveOps}" />
+                                    <ItemsControl ItemsSource="{Binding ActiveOperationRows}" IsVisible="{Binding HasActiveOps}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PerformanceKeyValueRow">
+                                                <Grid ColumnDefinitions="*,Auto" Margin="0,1">
+                                                    <TextBlock Text="{Binding Label}" FontSize="12" Opacity="0.82" />
+                                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11.5" Text="{Binding Value}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Classes="inspector-card" IsVisible="{Binding HasQueueLanes}">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="{Binding SectionWorkloadLanesLabel}" FontWeight="SemiBold" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColLaneLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColActiveLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColInteractiveLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ColNormalLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="4" Text="{Binding ColBackgroundLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="5" Text="{Binding ColLatencyLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="6" Text="{Binding ColAcquiredLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="7" Text="{Binding ColCanceledLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding QueueLaneRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceQueueLaneRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding LaneName}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ActiveCount}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding QueuedInteractive}" />
+                                                <TextBlock Grid.Column="3" Classes="mono-counter" FontSize="11" Text="{Binding QueuedNormal}" />
+                                                <TextBlock Grid.Column="4" Classes="mono-counter" FontSize="11" Text="{Binding QueuedBackground}" />
+                                                <TextBlock Grid.Column="5" Classes="mono-counter" FontSize="11" Text="{Binding ObservedLatencyText}" />
+                                                <TextBlock Grid.Column="6" Classes="mono-counter" FontSize="11" Text="{Binding TotalAcquired}" />
+                                                <TextBlock Grid.Column="7" Classes="mono-counter" FontSize="11" Text="{Binding TotalCancelled}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="{Binding TabCachesLabel}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="10" Margin="0,8,4,4">
+                        <Border Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding SectionCachesLabel}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding CachesSummary}" />
+                                </Grid>
+                                <TextBlock Classes="mono-counter" FontSize="11" Opacity="0.8" Text="{Binding ShaderCacheSummary}" />
+                                <TextBlock Text="{Binding NoEntriesText}" FontSize="11.5" Opacity="0.7" IsVisible="{Binding !HasCaches}" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" IsVisible="{Binding HasCaches}">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColCategoryLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColHitsLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColMissesLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ColRatioLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="4" Text="{Binding ColEvictionsLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="5" Text="{Binding ColResidentLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="6" Text="{Binding ColPersistedLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="7" Text="{Binding ColReclaimedLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding CacheRows}" IsVisible="{Binding HasCaches}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceCacheRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding Category}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding Hits}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding Misses}" />
+                                                <TextBlock Grid.Column="3" Classes="mono-counter" FontSize="11" Text="{Binding HitRatioText}" />
+                                                <TextBlock Grid.Column="4" Classes="mono-counter" FontSize="11" Text="{Binding Evictions}" />
+                                                <TextBlock Grid.Column="5" Classes="mono-counter" FontSize="11" Text="{Binding ResidentText}" />
+                                                <TextBlock Grid.Column="6" Classes="mono-counter" FontSize="11" Text="{Binding PersistedText}" />
+                                                <TextBlock Grid.Column="7" Classes="mono-counter" FontSize="11" Text="{Binding ReclaimedText}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="{Binding TabTimingsLabel}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="10" Margin="0,8,4,4">
+                        <Border Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="{Binding SectionLoadTimesLabel}" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding InactiveHint}" FontSize="11" Opacity="0.72" IsVisible="{Binding !IsLoadingDetailedActive}" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" IsVisible="{Binding HasLoadTimings}">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColStageLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColCountLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColMeanLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ColP50Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="4" Text="{Binding ColP95Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="5" Text="{Binding ColP99Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="6" Text="{Binding ColMaxLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="7" Text="{Binding ColLastLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding LoadingTimingRows}" IsVisible="{Binding HasLoadTimings}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceTimingRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding Stage}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding Count}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding MeanText}" />
+                                                <TextBlock Grid.Column="3" Classes="mono-counter" FontSize="11" Text="{Binding P50Text}" />
+                                                <TextBlock Grid.Column="4" Classes="mono-counter" FontSize="11" Text="{Binding P95Text}" />
+                                                <TextBlock Grid.Column="5" Classes="mono-counter" FontSize="11" Text="{Binding P99Text}" />
+                                                <TextBlock Grid.Column="6" Classes="mono-counter" FontSize="11" Text="{Binding MaxText}" />
+                                                <TextBlock Grid.Column="7" Classes="mono-counter" FontSize="11" Text="{Binding LastText}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding SectionExportTimesLabel}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding ExportedItemsText}" />
+                                </Grid>
+                                <TextBlock Text="{Binding InactiveHint}" FontSize="11" Opacity="0.72" IsVisible="{Binding !IsExportDetailedActive}" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" IsVisible="{Binding HasExportTimings}">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColStageLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColCountLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColMeanLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ColP50Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="4" Text="{Binding ColP95Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="5" Text="{Binding ColP99Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="6" Text="{Binding ColMaxLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="7" Text="{Binding ColLastLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding ExportTimingRows}" IsVisible="{Binding HasExportTimings}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceTimingRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding Stage}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding Count}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding MeanText}" />
+                                                <TextBlock Grid.Column="3" Classes="mono-counter" FontSize="11" Text="{Binding P50Text}" />
+                                                <TextBlock Grid.Column="4" Classes="mono-counter" FontSize="11" Text="{Binding P95Text}" />
+                                                <TextBlock Grid.Column="5" Classes="mono-counter" FontSize="11" Text="{Binding P99Text}" />
+                                                <TextBlock Grid.Column="6" Classes="mono-counter" FontSize="11" Text="{Binding MaxText}" />
+                                                <TextBlock Grid.Column="7" Classes="mono-counter" FontSize="11" Text="{Binding LastText}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Classes="inspector-card">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding SectionFrameTimesLabel}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding FrameTimesSummary}" />
+                                </Grid>
+                                <TextBlock Text="{Binding InactiveHint}" FontSize="11" Opacity="0.72" IsVisible="{Binding !HasFrameTimingData}" />
+                                <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" IsVisible="{Binding HasFrameTimingRows}">
+                                    <TextBlock Grid.Column="0" Text="{Binding ColStageLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ColCountLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ColMeanLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="3" Text="{Binding ColP50Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="4" Text="{Binding ColP95Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="5" Text="{Binding ColP99Label}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="6" Text="{Binding ColMaxLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                    <TextBlock Grid.Column="7" Text="{Binding ColLastLabel}" FontSize="11" FontWeight="SemiBold" Opacity="0.72" />
+                                </Grid>
+                                <ItemsControl ItemsSource="{Binding FrameTimingRows}" IsVisible="{Binding HasFrameTimingRows}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:PerformanceTimingRowViewModel">
+                                            <Grid ColumnDefinitions="2*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" Margin="0,1">
+                                                <TextBlock Grid.Column="0" Text="{Binding Stage}" FontSize="11.5" />
+                                                <TextBlock Grid.Column="1" Classes="mono-counter" FontSize="11" Text="{Binding Count}" />
+                                                <TextBlock Grid.Column="2" Classes="mono-counter" FontSize="11" Text="{Binding MeanText}" />
+                                                <TextBlock Grid.Column="3" Classes="mono-counter" FontSize="11" Text="{Binding P50Text}" />
+                                                <TextBlock Grid.Column="4" Classes="mono-counter" FontSize="11" Text="{Binding P95Text}" />
+                                                <TextBlock Grid.Column="5" Classes="mono-counter" FontSize="11" Text="{Binding P99Text}" />
+                                                <TextBlock Grid.Column="6" Classes="mono-counter" FontSize="11" Text="{Binding MaxText}" />
+                                                <TextBlock Grid.Column="7" Classes="mono-counter" FontSize="11" Text="{Binding LastText}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding StatusMessage}"
+                       FontSize="12"
+                       Opacity="0.84"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Grid.Column="1"
+                       Classes="mono-counter"
+                       FontSize="11"
+                       Opacity="0.72"
+                       Text="{Binding LastCapturedText}" />
+            <Button Grid.Column="2"
+                    x:Name="CloseButton"
+                    Classes="toolbar-btn"
+                    MinWidth="76"
+                    FontWeight="SemiBold"
+                    Content="{Binding CloseLabel}"
+                    Command="{Binding CloseCommand}" />
+        </Grid>
+    </Grid>
+</Window>

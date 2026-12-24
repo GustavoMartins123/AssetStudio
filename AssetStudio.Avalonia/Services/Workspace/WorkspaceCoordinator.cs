@@ -1221,6 +1221,15 @@ public sealed class WorkspaceCoordinator : IDisposable
             },
             new()
             {
+                Id = "tools.performance-diagnostics",
+                Title = viewModel.Localization.GetString("PerfDiag.CommandPaletteTitle"),
+                Category = "Diagnostics",
+                Description = viewModel.Localization.GetString("PerfDiag.CommandPaletteDescription"),
+                Keywords = "performance diagnostics metrics memory ram vram cache queue handles io frame",
+                ExecuteAsync = () => viewModel.OpenPerformanceDiagnosticsCommand.ExecuteAsync()
+            },
+            new()
+            {
                 Id = "tools.plugin-manager",
                 Title = "Plugin Manager",
                 Category = "Tools",

@@ -3,10 +3,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Diagnostics;
+using AssetStudio.Performance;
 using AssetStudio.Scheduling;
 
 namespace AssetStudio.Avalonia.Services;
@@ -1259,6 +1262,52 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
         }
     }
 
+    public IReadOnlyList<PerformanceOperationCountEntry> GetActiveOperationCountsByKind()
+    {
+        var counts = new Dictionary<PerformanceOperationKind, int>();
+        lock (_syncRoot)
+        {
+            for (var i = 0; i < _orderedRecords.Count; i++)
+            {
+                var record = _orderedRecords[i];
+                if (record.State is not (TaskCenterState.Queued or TaskCenterState.Running or TaskCenterState.Cancelling))
+                {
+                    continue;
+                }
+
+                var kind = MapCategoryToOperationKind(record.Category);
+                counts[kind] = counts.TryGetValue(kind, out var existing) ? existing + 1 : 1;
+            }
+        }
+
+        if (counts.Count == 0)
+        {
+            return Array.Empty<PerformanceOperationCountEntry>();
+        }
+
+        var result = new PerformanceOperationCountEntry[counts.Count];
+        var index = 0;
+        foreach (var kv in counts)
+        {
+            result[index++] = new PerformanceOperationCountEntry(kv.Key.ToString(), kv.Value);
+        }
+
+        Array.Sort(result, static (a, b) => string.CompareOrdinal(a.Kind, b.Kind));
+        return result;
+    }
+
+    private static PerformanceOperationKind MapCategoryToOperationKind(TaskCenterCategory category) => category switch
+    {
+        TaskCenterCategory.Loading => PerformanceOperationKind.Load,
+        TaskCenterCategory.Indexing => PerformanceOperationKind.Indexing,
+        TaskCenterCategory.Preview => PerformanceOperationKind.Preview,
+        TaskCenterCategory.Export => PerformanceOperationKind.Export,
+        TaskCenterCategory.Patching => PerformanceOperationKind.Export,
+        TaskCenterCategory.Reconstruction => PerformanceOperationKind.LinkBuild,
+        TaskCenterCategory.Analysis => PerformanceOperationKind.Scan,
+        _ => PerformanceOperationKind.Other
+    };
+
     public string BuildDiagnosticsReport(LocalizationService? localization = null)
     {
         var snapshot = GetSnapshot();
@@ -1311,30 +1360,35 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 ? $"{entry.ProgressPercent.Value.ToString("0.0", CultureInfo.InvariantCulture)}%"
                 : "Indeterminate";
 
-            sb.AppendLine($"[{entry.Id}] [{categoryText}] [{stateText}] {entry.Title} ({progressText}, Elapsed={entry.Elapsed.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}s)");
-            if (!string.IsNullOrWhiteSpace(entry.SessionId) || !string.IsNullOrWhiteSpace(entry.ProjectKey) || !string.IsNullOrWhiteSpace(entry.OperationKind))
+            var entrySanitization = BuildEntrySanitizationOptions(entry.ProjectKey);
+            var safeTitle = DiagnosticReportSanitizer.SanitizeText(entry.Title, entrySanitization);
+            sb.AppendLine($"[{entry.Id}] [{categoryText}] [{stateText}] {safeTitle} ({progressText}, Elapsed={entry.Elapsed.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}s)");
+            var safeSessionId = SanitizeSessionIdForReport(entry.SessionId);
+            if (!string.IsNullOrWhiteSpace(safeSessionId) || !string.IsNullOrWhiteSpace(entry.OperationKind))
             {
-                sb.AppendLine($"  Context: Session={entry.SessionId}, Project={entry.ProjectKey}, Kind={entry.OperationKind}, Outcome={entry.OutcomeKind}, Queue={entry.QueueDuration.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}s");
+                var sessionPart = !string.IsNullOrWhiteSpace(safeSessionId) ? $"Session={safeSessionId}, " : string.Empty;
+                var safeKind = DiagnosticReportSanitizer.SanitizeText(entry.OperationKind, entrySanitization);
+                sb.AppendLine($"  Context: {sessionPart}Kind={safeKind}, Outcome={entry.OutcomeKind}, Queue={entry.QueueDuration.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}s");
             }
 
             if (!string.IsNullOrWhiteSpace(entry.Stage))
             {
-                sb.AppendLine($"  Stage: {entry.Stage}");
+                sb.AppendLine($"  Stage: {DiagnosticReportSanitizer.SanitizeText(entry.Stage, entrySanitization)}");
             }
 
             if (!string.IsNullOrWhiteSpace(entry.Detail))
             {
-                sb.AppendLine($"  Detail: {entry.Detail}");
+                sb.AppendLine($"  Detail: {DiagnosticReportSanitizer.SanitizeText(entry.Detail, entrySanitization)}");
             }
 
             if (!string.IsNullOrWhiteSpace(entry.ResultSummary))
             {
-                sb.AppendLine($"  Result: {entry.ResultSummary}");
+                sb.AppendLine($"  Result: {DiagnosticReportSanitizer.SanitizeText(entry.ResultSummary, entrySanitization)}");
             }
 
             if (!string.IsNullOrWhiteSpace(entry.ErrorSummary))
             {
-                sb.AppendLine($"  Error: {entry.ErrorSummary}");
+                sb.AppendLine($"  Error: {DiagnosticReportSanitizer.SanitizeText(entry.ErrorSummary, entrySanitization)}");
             }
 
             if (!string.IsNullOrWhiteSpace(entry.DiagnosticDetail))
@@ -1342,7 +1396,7 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 sb.AppendLine("  Diagnostics:");
                 foreach (var line in entry.DiagnosticDetail.Split('\n'))
                 {
-                    sb.AppendLine($"    {line.TrimEnd('\r')}");
+                    sb.AppendLine($"    {DiagnosticReportSanitizer.SanitizeText(line.TrimEnd('\r'), entrySanitization)}");
                 }
             }
 
@@ -1351,12 +1405,48 @@ public sealed class TaskCenterService : IDisposable, IAsyncDisposable
                 for (var d = 0; d < entry.Diagnostics.Count; d++)
                 {
                     var diag = entry.Diagnostics[d];
-                    sb.AppendLine($"  [{diag.Severity}] {diag.Code} ({diag.Stage}): {diag.Message}");
+                    var safeCode = DiagnosticReportSanitizer.SanitizeText(diag.Code, entrySanitization);
+                    var safeStage = DiagnosticReportSanitizer.SanitizeText(diag.Stage, entrySanitization);
+                    var safeMessage = DiagnosticReportSanitizer.SanitizeText(diag.Message, entrySanitization);
+                    sb.AppendLine($"  [{diag.Severity}] {safeCode} ({safeStage}): {safeMessage}");
                 }
             }
         }
 
-        return sb.ToString();
+        return DiagnosticReportSanitizer.SanitizeText(sb.ToString());
+    }
+
+    private static DiagnosticSanitizationOptions BuildEntrySanitizationOptions(string? projectKey)
+    {
+        if (string.IsNullOrWhiteSpace(projectKey))
+        {
+            return DiagnosticSanitizationOptions.CreateDefault();
+        }
+
+        var trimmed = projectKey.Trim();
+        if (trimmed.Length < DiagnosticSanitizationOptions.MinimumTokenLength)
+        {
+            return DiagnosticSanitizationOptions.CreateDefault();
+        }
+
+        return DiagnosticSanitizationOptions.CreateDefault(extraSensitiveTokens: new[] { trimmed });
+    }
+
+    private static string? SanitizeSessionIdForReport(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        var trimmed = sessionId.Trim();
+        if (Guid.TryParse(trimmed, out _))
+        {
+            return trimmed;
+        }
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(trimmed));
+        return $"sha256:{Convert.ToHexString(hash, 0, 8).ToLowerInvariant()}";
     }
 
     internal void MarkRunning(string taskId, string? detail, double? progressPercent)

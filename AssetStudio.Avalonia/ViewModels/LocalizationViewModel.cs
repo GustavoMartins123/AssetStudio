@@ -160,6 +160,9 @@ public sealed class LocalizationViewModel : ViewModelBase, IDisposable
     public string TaskCenterCancelAllLabel => _service.GetString("Action.CancelAll");
     public string TaskCenterClearCompletedLabel => _service.GetString("Action.ClearCompleted");
     public string TaskCenterCopyDiagnosticsLabel => _service.GetString("Action.CopyDiagnostics");
+    public string MenuPerformanceDiagnostics => _service.GetString("Menu.PerformanceDiagnostics");
+    public string PerformanceDiagnosticsLabel => _service.GetString("Action.PerformanceDiagnostics");
+    public string PerformanceDiagnosticsTooltip => _service.GetString("Action.PerformanceDiagnosticsTooltip");
     public string TaskCenterCloseLabel => _service.GetString("Action.Close");
     public string TaskCenterEmptyText => _service.GetString("TaskCenter.Empty");
     public string TaskCenterCancelTaskLabel => _service.GetString("TaskCenter.CancelTask");

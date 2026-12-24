@@ -176,5 +176,11 @@ namespace AssetStudio.Avalonia.Services
 
         Task<ViewModels.CSharpProjectExportDialogResult?> ShowCSharpProjectExportDialogAsync(ViewModels.CSharpProjectExportDialogRequest request)
             => Task.FromResult<ViewModels.CSharpProjectExportDialogResult?>(null);
+
+        Task ShowPerformanceDiagnosticsWindowAsync(ViewModels.PerformanceDiagnosticsViewModel viewModel)
+            => Task.CompletedTask;
+
+        Task OpenPerformanceDiagnosticsAsync(LocalizationService? localization = null, TaskCenterService? taskCenter = null)
+            => Task.CompletedTask;
     }
 }

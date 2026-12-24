@@ -213,6 +213,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     private readonly Func<Window?, IDialogService> _dialogServiceFactory;
     private readonly Func<Window?, IClipboardService> _clipboardServiceFactory;
     private readonly Lazy<IPreviewProviderRegistry> _previewProviderRegistryLazy;
+    private readonly Lazy<PerformanceDiagnosticsSampler> _performanceDiagnosticsSamplerLazy;
     private readonly bool _ownsSharedPreviewDevicePool;
     private long _workspaceGenerationCounter;
     private long _appOperationGenerationCounter;
@@ -298,6 +299,15 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             projectSessionFactory: CreateProjectSessionScope,
             workspaceFactory: session => CreateWorkspaceScope(projectSession: session),
             renderDeviceLeaseFactory: ownerTag => Scope.AcquireRenderDeviceLease(ownerTag));
+        _performanceDiagnosticsSamplerLazy = new Lazy<PerformanceDiagnosticsSampler>(
+            () => new PerformanceDiagnosticsSampler(
+                sessionsProvider: CapturePerformanceSessionSources,
+                adaptiveMemoryProvider: () => Scope.AdaptiveMemory,
+                memoryBudgetProvider: () => Scope.MemoryBudget,
+                gpuTelemetryHubProvider: () => Scope.GpuMemoryTelemetryHub,
+                sharedDevicePoolProvider: () => SharedPreviewDevicePool,
+                pendingThumbnailWritesProvider: () => Scope.AdaptiveMemoryBridge.GetPendingThumbnailWriteCount(),
+                taskCenter: Scope.TaskCenterService));
     }
 
     public ApplicationScope Scope { get; }
@@ -332,6 +342,34 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     public AdaptiveMemoryCoordinator AdaptiveMemory => Scope.AdaptiveMemory;
     public ResourceAccessCoordinator ResourceAccess => Scope.ResourceAccess;
     public ProjectSessionRegistry ProjectSessionRegistry { get; }
+    internal PerformanceDiagnosticsSampler PerformanceDiagnosticsSampler => _performanceDiagnosticsSamplerLazy.Value;
+
+    private System.Collections.Generic.IReadOnlyList<PerformanceSessionMetricsSource> CapturePerformanceSessionSources()
+    {
+        var activeSessions = Scope.ActiveSessionRegistry.GetSnapshot();
+        if (activeSessions.Count == 0)
+        {
+            return Array.Empty<PerformanceSessionMetricsSource>();
+        }
+
+        var result = new System.Collections.Generic.List<PerformanceSessionMetricsSource>(activeSessions.Count);
+        for (int i = 0; i < activeSessions.Count; i++)
+        {
+            var session = activeSessions[i];
+            if (session.IsTearingDownOrDisposed)
+            {
+                continue;
+            }
+
+            result.Add(new PerformanceSessionMetricsSource(
+                AssetsManager: session.AssetsManager,
+                IndexArena: session.ProjectIndex?.Arena,
+                SqliteIndexCache: session.SqliteIndexCache,
+                ThumbnailCache: null));
+        }
+
+        return result;
+    }
 
     public AppUpdateCoordinator? UpdateCoordinator
     {
@@ -651,6 +689,13 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
         return new UnreadableFilesWindow(this, viewModel);
     }
 
+    public PerformanceDiagnosticsWindow CreatePerformanceDiagnosticsWindow(PerformanceDiagnosticsViewModel viewModel)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ArgumentNullException.ThrowIfNull(viewModel);
+        return new PerformanceDiagnosticsWindow(viewModel);
+    }
+
     public MainWindowViewModel CreateMainWindowViewModel(
         WorkspaceScope workspaceScope,
         ProjectSessionScope? projectSession = null)
@@ -918,6 +963,11 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
 
     private void DisposePreviewServices()
     {
+        if (_performanceDiagnosticsSamplerLazy.IsValueCreated)
+        {
+            try { _performanceDiagnosticsSamplerLazy.Value.Dispose(); } catch { }
+        }
+
         if (!_ownsSharedPreviewDevicePool)
         {
             try { SharedPreviewDevicePool.AttachMemoryLedger(null); } catch { }
